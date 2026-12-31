@@ -23,6 +23,16 @@ fn offered(h: &Harness) -> bool {
     crate::theme_files::find("plugin:tints/night", &h.app.preferences.custom_themes).is_some()
 }
 
+/// A theme file saved with a byte order mark is offered under its own name, not its id.
+#[test]
+fn a_plugin_theme_saved_with_a_byte_order_mark_is_offered_by_name() {
+    let mut h = Harness::new();
+    let dir = install(&mut h);
+    std::fs::write(dir.join("tints/night.json"), format!("\u{feff}{GLASS}")).unwrap();
+    crate::plugins::tick(&mut h.app, &h.ctx, true);
+    assert!(crate::theme_files::plugin_theme_choices().contains(&("plugin:tints/night".into(), "Night".into())), "{:?}", h.app.status);
+}
+
 /// The offer lists an installed plugin's theme, which applies its colours while chosen; turning
 /// the plugin off, or removing it, turns the default theme on with one status line, once.
 #[test]

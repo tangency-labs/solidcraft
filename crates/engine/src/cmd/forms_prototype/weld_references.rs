@@ -81,10 +81,10 @@ pub(super) fn prepare(s: &Session, consumed: &BTreeMap<u64, Arc<crate::doc::Feat
     }
 
     // A disposable typed remap distinguishes producer/topology references from
-    // ordinary body selection. All probe identities are absent from the design.
+    // ordinary body selection. All probe identities are absent from the design. The probe id was
+    // never given out: a pattern can still keep places for a feature deleted since (#39109).
     let used = s.doc.features.iter().map(|feature| feature.id).collect::<BTreeSet<_>>();
-    let count = u64::try_from(used.len()).map_err(|_| invalid("Weld identity budget exceeded"))?;
-    let probe = (1..=count.saturating_add(1)).find(|id| !used.contains(id)).ok_or_else(|| invalid("Weld probe identity is unavailable"))?;
+    let probe = (s.doc.next_model_id()..u64::MAX).find(|id| !used.contains(id)).ok_or_else(|| invalid("Weld probe identity is unavailable"))?;
     let ids = consumed.keys().map(|&id| (id, probe)).collect::<BTreeMap<_, _>>();
     let names = consumed
         .values()

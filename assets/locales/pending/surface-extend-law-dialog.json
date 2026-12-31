@@ -1,42 +1,42 @@
 {
   "en": {
     "ui.extend_continue": "Continue",
-    "ui.extend_law": "Law",
-    "ui.extend_type_tip": "Continue: the surface goes on past the edges as the Continuity row sets it (Natural, Tangent (G1) or Curvature (G2)). Law: a strip built from the picked edges (trimmed edges too) that leaves them at the Angle you set: 0° is tangent to the surface, a positive angle turns toward the side the face's normal points to, and the angle stays between -90° and 90°."
+    "ui.extend_perpendicular": "Perpendicular",
+    "ui.extend_type_tip": "Continue: the surface goes on past the edges as the Continuity row sets it (Natural: the surface itself; Tangent (G1): flat, straight along the surface's tangent at the edges; Curvature (G2): bending on as the surface bends). Perpendicular: a strip from the picked edges (trimmed edges too) standing square to the surface, on the side the face's normal points to (Flip: the other side). Angle: a strip from the picked edges that leaves them at the Angle you set: 0° is tangent to the surface, a positive angle turns toward the side the face's normal points to, and the angle stays between −90° and 90°."
   },
   "ar": {
     "ui.extend_continue": "استمرار",
-    "ui.extend_law": "قانون",
-    "ui.extend_type_tip": "استمرار: يمتد السطح بعد الحواف كما يحدده صف الاستمرارية (طبيعي أو مماس (G1) أو انحناء (G2)). قانون: شريط يُبنى من الحواف المختارة (والحواف المقصوصة أيضًا) ويغادرها بالزاوية التي تحددها: 0° مماس للسطح، والزاوية الموجبة تميل نحو الجهة التي يشير إليها اتجاه الوجه العمودي، وتبقى الزاوية بين -90° و90°."
+    "ui.extend_perpendicular": "عمودي",
+    "ui.extend_type_tip": "استمرار: يمتد السطح بعد الحواف كما يحدده صف الاستمرارية (طبيعي: السطح نفسه؛ مماس (G1): مستوٍ، مستقيم على طول مماس السطح عند الحواف؛ الانحناء (G2): ينحني كما ينحني السطح). عمودي: شريط من الحواف المختارة (والحواف المقصوصة أيضًا) قائم عموديًا على السطح، في الجهة التي يشير إليها عمودي الوجه (قلب: الجهة الأخرى). الزاوية: شريط من الحواف المختارة يغادرها بالزاوية التي تحددها: 0° مماس للسطح، والزاوية الموجبة تتجه نحو الجهة التي يشير إليها عمودي الوجه، وتبقى الزاوية بين −90° و90°."
   },
   "de": {
     "ui.extend_continue": "Fortsetzen",
-    "ui.extend_law": "Gesetz",
-    "ui.extend_type_tip": "Fortsetzen: Die Fläche läuft über die Kanten hinaus weiter, wie es die Zeile Stetigkeit festlegt (Natürlich, Tangential (G1) oder Krümmung (G2)). Gesetz: ein Streifen aus den gewählten Kanten (auch beschnittenen), der sie unter dem eingestellten Winkel verlässt: 0° ist tangential zur Fläche, ein positiver Winkel dreht zur Seite, in die die Flächennormale zeigt, und der Winkel bleibt zwischen -90° und 90°."
+    "ui.extend_perpendicular": "Senkrecht",
+    "ui.extend_type_tip": "Fortsetzen: Die Fläche läuft über die Kanten hinaus weiter, wie es die Zeile Stetigkeit festlegt (Natürlich: die Fläche selbst; Tangential (G1): eben, gerade entlang der Tangente der Fläche an den Kanten; Krümmung (G2): weiter gekrümmt, wie die Fläche sich krümmt). Senkrecht: ein Streifen aus den gewählten Kanten (auch beschnittenen), der senkrecht auf der Fläche steht, auf der Seite, in die die Flächennormale zeigt (Umkehren: auf der anderen Seite). Winkel: ein Streifen aus den gewählten Kanten, der sie unter dem eingestellten Winkel verlässt: 0° ist tangential zur Fläche, ein positiver Winkel dreht zur Seite, in die die Flächennormale zeigt, und der Winkel bleibt zwischen −90° und 90°."
   },
   "he": {
     "ui.extend_continue": "המשך",
-    "ui.extend_law": "חוק",
-    "ui.extend_type_tip": "המשך: המשטח ממשיך מעבר לקצוות כפי שקובעת שורת הרציפות (טבעי, משיק (G1) או עקמומיות (G2)). חוק: רצועה שנבנית מהקצוות שנבחרו (גם קצוות גזומים) ויוצאת מהם בזווית שקבעתם: 0° משיקה למשטח, זווית חיובית פונה לצד שאליו מצביע הנורמל של הפאה, והזווית נשארת בין -90° ל-90°."
+    "ui.extend_perpendicular": "ניצב",
+    "ui.extend_type_tip": "המשך: המשטח ממשיך מעבר לקצוות כפי ששורת הרציפות קובעת (טבעי: המשטח עצמו; משיק (G1): שטוח, ישר לאורך המשיק של המשטח בקצוות; עקמומיות (G2): ממשיך להתעקם כפי שהמשטח מתעקם). ניצב: רצועה מהקצוות שנבחרו (גם קצוות חתוכים) העומדת בניצב למשטח, בצד שאליו מצביע הנורמל של הפאה (היפוך: בצד השני). זווית: רצועה מהקצוות שנבחרו שיוצאת מהם בזווית שקבעת: 0° משיקה למשטח, זווית חיובית פונה לצד שאליו מצביע הנורמל של הפאה, והזווית נשארת בין ‎−90°‎ ל-90°."
   },
   "ja": {
     "ui.extend_continue": "継続",
-    "ui.extend_law": "法則",
-    "ui.extend_type_tip": "継続: 連続性の行の設定 (自然、接線 (G1)、曲率 (G2)) に従って、サーフェスをエッジの先へ延長します。法則: 選択したエッジ (トリムされたエッジも可) から作る帯状の面で、設定した角度でエッジから離れます。0° はサーフェスに接し、正の角度は面の法線が向く側へ傾きます。角度は -90° から 90° の間です。"
+    "ui.extend_perpendicular": "垂直",
+    "ui.extend_type_tip": "継続: サーフェスは連続性の行の設定どおりにエッジの先へ延びます（自然: サーフェスそのもの、接線 (G1): 平らに、エッジでのサーフェスの接線に沿ってまっすぐ、曲率 (G2): サーフェスの曲がりに沿って曲がり続けます）。垂直: 選んだエッジ（トリムされたエッジも可）からサーフェスに垂直に立つ帯を、面の法線が向く側に作ります（反転: 反対側）。角度: 選んだエッジから、設定した角度で離れる帯を作ります。0° はサーフェスに接し、正の角度は面の法線が向く側へ回り、角度は −90° から 90° の範囲です。"
   },
   "ko": {
     "ui.extend_continue": "계속",
-    "ui.extend_law": "법칙",
-    "ui.extend_type_tip": "계속: 연속성 행에서 정한 대로(자연, 접선(G1), 곡률(G2)) 서피스가 모서리 너머로 이어집니다. 법칙: 선택한 모서리(잘린 모서리 포함)로 만든 띠 면이 설정한 각도로 모서리를 떠납니다. 0°는 서피스에 접하고, 양의 각도는 면의 법선이 가리키는 쪽으로 기울며, 각도는 -90°와 90° 사이입니다."
+    "ui.extend_perpendicular": "수직",
+    "ui.extend_type_tip": "계속: 연속성 행에서 정한 대로 서피스가 모서리 너머로 이어집니다(자연: 서피스 그 자체, 접선(G1): 평평하게, 모서리에서 서피스의 접선을 따라 곧게, 곡률(G2): 서피스가 휘는 대로 계속 휘어짐). 수직: 선택한 모서리(잘린 모서리 포함)에서 서피스에 수직으로 서는 띠 면을, 면의 법선이 가리키는 쪽에 만듭니다(뒤집기: 반대쪽). 각도: 선택한 모서리에서 설정한 각도로 떠나는 띠 면입니다. 0°는 서피스에 접하고, 양의 각도는 면의 법선이 가리키는 쪽으로 돌며, 각도는 −90°와 90° 사이입니다."
   },
   "vi": {
     "ui.extend_continue": "Tiếp tục",
-    "ui.extend_law": "Quy luật",
-    "ui.extend_type_tip": "Tiếp tục: bề mặt được kéo dài qua các cạnh theo hàng Liên tục (Tự nhiên, Tiếp tuyến (G1) hoặc Độ cong (G2)). Quy luật: một dải dựng từ các cạnh đã chọn (kể cả cạnh đã cắt), rời cạnh theo Góc bạn đặt: 0° là tiếp tuyến với bề mặt, góc dương nghiêng về phía pháp tuyến của mặt, và góc nằm giữa -90° và 90°."
+    "ui.extend_perpendicular": "Vuông góc",
+    "ui.extend_type_tip": "Tiếp tục: bề mặt kéo dài qua các cạnh theo hàng Độ liên tục (Tự nhiên: chính bề mặt đó; Tiếp tuyến (G1): phẳng, thẳng theo tiếp tuyến của bề mặt tại các cạnh; Độ cong (G2): tiếp tục cong theo độ cong của bề mặt). Vuông góc: một dải từ các cạnh đã chọn (kể cả cạnh đã cắt) đứng vuông góc với bề mặt, về phía mà pháp tuyến của mặt hướng tới (Lật mặt: phía bên kia). Góc: một dải từ các cạnh đã chọn rời khỏi chúng theo góc bạn đặt: 0° là tiếp tuyến với bề mặt, góc dương quay về phía pháp tuyến của mặt hướng tới, và góc nằm trong khoảng từ −90° đến 90°."
   },
   "zh": {
     "ui.extend_continue": "延续",
-    "ui.extend_law": "法则",
-    "ui.extend_type_tip": "延续：曲面按连续性一行的设置（自然、相切 (G1) 或曲率 (G2)）越过边继续延伸。法则：由所选边（包括修剪过的边）生成的条带，按您设置的角度离开边：0° 与曲面相切，正角度朝面法向所指的一侧偏转，角度须在 -90° 到 90° 之间。"
+    "ui.extend_perpendicular": "垂直",
+    "ui.extend_type_tip": "延续：曲面按“连续性”一行的设置越过边继续延伸（自然：曲面本身；相切 (G1)：平直，沿边处曲面的切线方向笔直延伸；曲率 (G2)：随曲面的弯曲继续弯曲）。垂直：由所选边（包括修剪过的边）生成一条垂直于曲面的条带，位于面法线所指的一侧（翻转：另一侧）。角度：由所选边生成一条以所设角度离开它们的条带：0° 与曲面相切，正角度转向面法线所指的一侧，角度保持在 −90° 到 90° 之间。"
   }
 }

@@ -85,6 +85,9 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
 
     let scale = expr(p, "scale").unwrap_or_else(|| Expr::from("1"));
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.01 mm"));
+    for (key, e) in [("scale", &scale), ("tolerance", &tolerance)] {
+        super::features::typed(e).map_err(|why| bad(cmd, format!("{key}: {why}")))?;
+    }
     let flip_u = p.get("flip_u").and_then(Value::as_bool).unwrap_or(false);
     let flip_v = p.get("flip_v").and_then(Value::as_bool).unwrap_or(false);
     let swap_uv = p.get("swap_uv").and_then(Value::as_bool).unwrap_or(false);
@@ -269,5 +272,146 @@ mod tests {
         let m = solidcraft_kernel::measure(&copy.body).unwrap();
         assert!(m.bbox.min.x > 99.5 && m.bbox.max.x < 110.5, "Keep Original lost X offset: {:?}", m.bbox);
         assert!(m.bbox.min.z > 5.5 && m.bbox.max.z < 8.5, "Morph ignored CtrlSrf Z offset: {:?}", m.bbox);
+    }
+
+    /// `Block`, x and y from 2 to 8 and z from 13 to 15, lies on `Under`, a 10 x 10 x 3 box whose bottom is
+    /// at the parameter `Low` = 10, and is morphed (`Lift`) from the top of `Under`, z = 13, onto the top of
+    /// `Stand`, a box of the same size with its bottom at `High` = 20: z = 23. With `shift`, `Stand` is in a
+    /// part shown that far along x. `slot` cuts the top of `Stand` in two, 1 mm deep from x = 8.5 to 9, and
+    /// starts suppressed.
+    fn block_lifted_onto_a_stand(shift: f64, slot: bool) -> Session {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        for (name, at) in [("Low", "10 mm"), ("High", "20 mm")] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": at}));
+        }
+        if shift != 0.0 {
+            run(&mut s, "component.create", json!({"name": "StandPart", "grounded": false}));
+        }
+        let reference =
+            |z: &str, name: &str| json!({"corner": [0, 0, z], "length": 10, "width": 10, "height": 3, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", reference("High", "Stand"));
+        if shift != 0.0 {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "StandPart:1", "space": "world", "translate": [shift, 0, 0]}));
+        }
+        if slot {
+            let at = json!([8.5, -1, 22]);
+            let cut = json!({"corner": at, "length": 0.5, "width": 12, "height": 2, "operation": "cut", "targets": ["Stand"], "name": "Slot"});
+            run(&mut s, "solid.box", cut);
+            run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+        }
+        run(&mut s, "solid.box", reference("Low", "Under"));
+        run(&mut s, "solid.box", json!({"corner": [2, 2, 13], "length": 6, "width": 6, "height": 2, "operation": "new", "body_name": "Block"}));
+        let (base, control) = (json!([5, 5, 13]), json!([5.0 + shift, 5, 23]));
+        run(
+            &mut s,
+            "surface.morph",
+            json!({"body": "Block", "base": "Under", "base_face": base, "control": "Stand", "control_face": control, "name": "Lift"}),
+        );
+        s
+    }
+
+    /// `s` saved and opened as a design from before the reference faces were named.
+    fn without_face_names(s: &Session) -> Session {
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in saved["features"].as_array_mut().unwrap() {
+            feature.as_object_mut().unwrap().remove("face_names");
+        }
+        Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap())
+    }
+
+    /// The box of `Block` as it is shown: x, then z, each from and to.
+    fn block_box(s: &Session) -> [f64; 4] {
+        let b = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+        [b.min.x, b.max.x, b.min.z, b.max.z]
+    }
+
+    fn near(got: [f64; 4], want: [f64; 4]) -> bool {
+        got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3)
+    }
+
+    /// Morph keeps to the picked base and target faces when a parameter moves their bodies (#38548). The
+    /// tops are 3 above `Low` and `High`, and the block starts at z = 13, so it is lifted to
+    /// 13 + (High + 3) - (Low + 3) = 13 + High - Low. With `High` at 23, or `Low` at 13, the bottom of the
+    /// box lies where its top was picked, and was used instead. Saved and opened again, and with `Stand`
+    /// in a part shown 7 mm along x, it is the same.
+    #[test]
+    fn a_morph_follows_its_reference_faces_through_a_parameter_change() {
+        let changes = [("High", 23, 26.0), ("High", 17, 20.0), ("High", 20, 23.0), ("Low", 13, 20.0), ("Low", 7, 26.0), ("Low", 10, 23.0)];
+        for shift in [0.0, 7.0] {
+            let mut made = block_lifted_onto_a_stand(shift, false);
+            let lift = made.doc.find_feature("Lift").unwrap();
+            assert!(lift.face_names.len() == 2 && lift.face_names.iter().all(|n| !n.is_empty()), "{:?}", lift.face_names);
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&made.doc.to_json()).unwrap());
+            for s in [&mut made, &mut opened] {
+                let lifted = |z: f64| [2.0 + shift, 8.0 + shift, z, z + 2.0];
+                assert!(near(block_box(s), lifted(23.0)), "shifted {shift}: {:?}", block_box(s));
+                for (name, at, z) in changes {
+                    let r = run(s, "parameters.change", json!({"name": name, "expression": format!("{at} mm")}));
+                    assert_eq!(r["errors"], json!([]), "shifted {shift}, {name} = {at}: {r}");
+                    assert!(near(block_box(s), lifted(z)), "shifted {shift}, {name} = {at}: {:?}, not from {z}", block_box(s));
+                }
+            }
+        }
+    }
+
+    /// A design saved before the reference faces were named has only their points (#38548), and rebuilds as
+    /// it did: with `High` at 17, `Stand` is z 17 to 20 and has no face at z = 23. Picked again, the face is
+    /// named and followed, to 13 + 17 - 10 = 20.
+    #[test]
+    fn a_morph_saved_by_its_points_alone_finds_its_faces_there() {
+        let mut s = without_face_names(&block_lifted_onto_a_stand(0.0, false));
+        assert!(s.doc.find_feature("Lift").unwrap().face_names.is_empty());
+        assert!(near(block_box(&s), [2.0, 8.0, 23.0, 25.0]), "{:?}", block_box(&s));
+        let r = run(&mut s, "parameters.change", json!({"name": "High", "expression": "17 mm"}));
+        assert!(r["errors"].to_string().contains("Morph: no face of Stand at"), "{r}");
+        run(&mut s, "parameters.change", json!({"name": "High", "expression": "20 mm"}));
+        run(&mut s, "timeline.edit", json!({"feature": "Lift", "set": {"control_face": [5, 5, 23]}}));
+        let r = run(&mut s, "parameters.change", json!({"name": "High", "expression": "17 mm"}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert!(near(block_box(&s), [2.0, 8.0, 20.0, 22.0]), "{:?}", block_box(&s));
+    }
+
+    /// An edit that names another target body and sends no point takes the face at the point on that
+    /// body, not the name of the old one's face. `Twin`, z 21 to 23, has its top where `Stand` has it.
+    /// With `High` at 17 only `Stand` moves, so the block stays at 13 + 23 - 13 = 23; with `Low` at 13
+    /// it goes to 13 + 23 - 16 = 20.
+    #[test]
+    fn a_morph_edited_to_another_target_body_names_the_face_there() {
+        let mut s = block_lifted_onto_a_stand(0.0, false);
+        run(&mut s, "timeline.delete", json!({"feature": "Lift"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 21], "length": 10, "width": 10, "height": 2, "operation": "new", "body_name": "Twin"}));
+        run(
+            &mut s,
+            "surface.morph",
+            json!({"body": "Block", "base": "Under", "base_face": [5, 5, 13], "control": "Stand", "control_face": [5, 5, 23], "name": "Lift"}),
+        );
+        let old = s.doc.find_feature("Lift").unwrap().face_names.clone();
+        let r = run(&mut s, "timeline.edit", json!({"feature": "Lift", "set": {"control": "Twin"}}));
+        assert_eq!(r["errors"].as_array().map_or(0, Vec::len), 0, "{r}");
+        let new = s.doc.find_feature("Lift").unwrap().face_names.clone();
+        assert_eq!(old[0], new[0], "the base face keeps its name");
+        assert!(!new[1].is_empty() && new[1] != old[1], "{old:?}, then {new:?}");
+        for (name, at, z) in [("High", 17, 23.0), ("Low", 13, 20.0)] {
+            let r = run(&mut s, "parameters.change", json!({"name": name, "expression": format!("{at} mm")}));
+            assert_eq!(r["errors"], json!([]), "{name} = {at}: {r}");
+            assert!(near(block_box(&s), [2.0, 8.0, z, z + 2.0]), "{name} = {at}: {:?}, not from {z}", block_box(&s));
+        }
+    }
+
+    /// A slot that splits the target face after it was picked leaves the morph on the piece at the picked
+    /// point, as it was when only the point was kept (#38548): the feature does not ask for the face again.
+    #[test]
+    fn a_morph_target_split_by_a_slot_is_still_found() {
+        let mut named = block_lifted_onto_a_stand(0.0, true);
+        let mut by_point = without_face_names(&named);
+        let lift = named.doc.find_feature("Lift").unwrap().id;
+        let [with_names, with_points] = [&mut named, &mut by_point].map(|s| {
+            run(s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+            (s.model.result(lift).unwrap().error.clone(), block_box(s))
+        });
+        assert_eq!(with_names.0, with_points.0);
+        assert!(!with_names.0.unwrap_or_default().contains("reselect"));
+        assert!(near(with_names.1, with_points.1), "{:?}, by its point {:?}", with_names.1, with_points.1);
     }
 }

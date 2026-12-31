@@ -143,22 +143,53 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     else {
         return None;
     };
+    let turn = std::f64::consts::TAU;
+    if !(center.x.is_finite()
+        && center.y.is_finite()
+        && start.is_finite()
+        && sweep.is_finite()
+        && sweep != 0.0
+        && sweep.abs() < turn
+        && a.x.is_finite()
+        && a.y.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && a != center
+        && b != center)
+    {
+        return None;
+    }
     let s0 = (a.y - center.y).det_atan2(a.x - center.x);
     let s1 = (b.y - center.y).det_atan2(b.x - center.x);
-    let turn = std::f64::consts::TAU;
-    let mut sw = (s1 - s0).rem_euclid(turn);
-    if sweep < 0.0 {
-        sw -= turn;
-    }
-    // A cut that turned the arc round runs over the other side of the circle: its middle is
-    // opposite the arc's. A long arc cut much shorter keeps its middle on the arc's side, so the
-    // change in sweep alone is no test (an arc of TAU - 0.4 cut to 1.25 is right).
-    let middle_turn = (s0 + sw / 2.0) - (start + sweep / 2.0);
-    (sw.abs() > 1e-9 && sw.abs() < turn && middle_turn.det_cos() > 0.0).then_some(Seg2::Arc {
+    // Unwrap each endpoint relative to the original arc [0, orig] along `sign`: points on
+    // the arc keep their position in [0, orig]; points in the exterior gap represent a
+    // backward extension of `start` (`turn - u0 < PI`) or a forward extension of `end`
+    // (`u1 - orig < PI`). Reversed trims on the arc give `p1 < p0`, over-extensions across
+    // the gap give `p1 - p0 >= turn`, and extensions that shift the gap past its original
+    // midpoint stay valid as long as `p1 - p0 < turn - 1e-9`.
+    let sign = sweep.signum();
+    let orig = sweep.abs();
+    let half = std::f64::consts::PI;
+    let u0 = ((s0 - start) * sign).rem_euclid(turn);
+    let u1 = ((s1 - start) * sign).rem_euclid(turn);
+    let p0 = if u0 <= orig {
+        u0
+    } else if turn - u0 < half {
+        u0 - turn
+    } else {
+        return None;
+    };
+    let p1 = if u1 <= orig || u1 - orig < half {
+        u1
+    } else {
+        return None;
+    };
+    let span = p1 - p0;
+    (span > 1e-9 && span < turn - 1e-9).then_some(Seg2::Arc {
         center,
         radius,
         start: s0,
-        sweep: sw,
+        sweep: sign * span,
     })
 }
 
@@ -208,6 +239,37 @@ pub fn opening_corner(p: Vec2, tin: Vec2, q: Vec2, tout: Vec2, d: f64, round: bo
         ]
     };
     OpenCorner { end, start, pieces }
+}
+
+/// Which way a counter-clockwise loop runs past the rounded corner at each end of its line from
+/// `a` to `b`: whether the next line past the round goes to the loop's inside of that line
+/// (square to it or at a slant), or back out. At `a`, then at `b`; `None` at an end with no
+/// rounded corner, and at both where no line of `segs` runs from `a` to `b` within `tol`.
+#[must_use]
+pub fn past_rounds(segs: &[Seg2], a: Vec2, b: Vec2, tol: f64) -> [Option<bool>; 2] {
+    let n = segs.len();
+    let on =
+        |s: &Seg2| matches!(*s, Seg2::Line { a: p, b: q } if p.dist(a) <= tol && q.dist(b) <= tol);
+    let Some(k) = segs.iter().position(on) else {
+        return [None, None];
+    };
+    let inward = (b - a).perp();
+    let past = |back: bool| {
+        let at = |m: usize| segs.get(if back { (k + n - m) % n } else { (k + m) % n });
+        if matches!(at(1)?, Seg2::Line { .. }) {
+            return None;
+        }
+        let line = (2..n)
+            .filter_map(at)
+            .find(|s| matches!(s, Seg2::Line { .. }))?;
+        let way = if back {
+            line.start() - line.end()
+        } else {
+            line.end() - line.start()
+        };
+        Some(way.dot(inward) > 0.0)
+    };
+    [past(true), past(false)]
 }
 
 #[cfg(test)]
@@ -498,5 +560,185 @@ mod tests {
         assert!(arc_between(&moved, a, a).is_none());
         let line = Seg2::Line { a, b };
         assert!(arc_between(&line, a, b).is_none());
+    }
+
+    #[test]
+    fn arc_between_keeps_asymmetric_sub_arcs_and_rejects_reversed_near_zero_cuts() {
+        let pt = |angle: f64| Vec2::new(angle.det_cos(), angle.det_sin());
+        let o = Vec2::new(0.0, 0.0);
+        // 240° CCW arc trimmed asymmetrically to [0°, 40°] and [200°, 240°].
+        let wide_ccw = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 240.0_f64.to_radians(),
+        };
+        let Some(Seg2::Arc { sweep: s_first, .. }) =
+            arc_between(&wide_ccw, pt(0.0), pt(40.0_f64.to_radians()))
+        else {
+            panic!("first 40° sub-arc of 240° CCW arc must be kept");
+        };
+        assert!((s_first - 40.0_f64.to_radians()).abs() < 1e-12, "{s_first}");
+        let Some(Seg2::Arc { sweep: s_last, .. }) = arc_between(
+            &wide_ccw,
+            pt(200.0_f64.to_radians()),
+            pt(240.0_f64.to_radians()),
+        ) else {
+            panic!("last 40° sub-arc of 240° CCW arc must be kept");
+        };
+        assert!((s_last - 40.0_f64.to_radians()).abs() < 1e-12, "{s_last}");
+        assert!(arc_between(&wide_ccw, pt(40.0_f64.to_radians()), pt(0.0)).is_none());
+
+        // 240° CW arc trimmed asymmetrically to [0°, -40°].
+        let wide_cw = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: -240.0_f64.to_radians(),
+        };
+        let Some(Seg2::Arc { sweep: s_cw, .. }) =
+            arc_between(&wide_cw, pt(0.0), pt(-40.0_f64.to_radians()))
+        else {
+            panic!("first 40° sub-arc of 240° CW arc must be kept");
+        };
+        assert!((s_cw + 40.0_f64.to_radians()).abs() < 1e-12, "{s_cw}");
+        assert!(arc_between(&wide_cw, pt(-40.0_f64.to_radians()), pt(0.0)).is_none());
+
+        // Slightly reversed near-zero cut near the start of a long arc must be rejected.
+        let long_arc = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 4.0,
+        };
+        assert!(arc_between(&long_arc, pt(0.1), pt(0.1 - 1e-12)).is_none());
+
+        // Extension past original endpoints of a 90° arc.
+        let quarter = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::FRAC_PI_2,
+        };
+        let Some(Seg2::Arc { sweep: s_ext, .. }) = arc_between(
+            &quarter,
+            pt(-15.0_f64.to_radians()),
+            pt(105.0_f64.to_radians()),
+        ) else {
+            panic!("extended arc must be kept");
+        };
+        assert!((s_ext - 120.0_f64.to_radians()).abs() < 1e-12, "{s_ext}");
+        assert!(
+            arc_between(
+                &quarter,
+                pt(105.0_f64.to_radians()),
+                pt(-15.0_f64.to_radians())
+            )
+            .is_none()
+        );
+
+        // Moving-gap extension: a 350° CCW unit arc closed through (0.4, 0) and offset by
+        // d = 0.1 extends `start` past the original 355° gap midpoint (-5.216°) while `end`
+        // extends to -5.327°, leaving a valid ~359.889° CCW arc.
+        let almost_full = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 350.0_f64.to_radians(),
+        };
+        let almost_full_moved = Seg2::Arc {
+            center: o,
+            radius: 1.1,
+            start: 0.0,
+            sweep: 350.0_f64.to_radians(),
+        };
+        let apex = Vec2::new(0.4, 0.0);
+        let line_in = Seg2::Line {
+            a: apex,
+            b: almost_full.start(),
+        };
+        let line_out = Seg2::Line {
+            a: almost_full.end(),
+            b: apex,
+        };
+        let a_ext = moved_corner(
+            &line_in,
+            None,
+            &almost_full,
+            Some(&almost_full_moved),
+            almost_full.start(),
+            0.1,
+        )
+        .unwrap();
+        let b_ext = moved_corner(
+            &almost_full,
+            Some(&almost_full_moved),
+            &line_out,
+            None,
+            almost_full.end(),
+            0.1,
+        )
+        .unwrap();
+        let Some(Seg2::Arc {
+            sweep: s_moving, ..
+        }) = arc_between(&almost_full_moved, a_ext, b_ext)
+        else {
+            panic!("moving-gap extension past original midpoint must be kept");
+        };
+        assert!(
+            (s_moving - 359.88877262_f64.to_radians()).abs() < 1e-6,
+            "{s_moving}"
+        );
+        assert!(arc_between(&almost_full_moved, b_ext, a_ext).is_none());
+        // Over-extending past a full turn across the gap must still be rejected.
+        assert!(
+            arc_between(
+                &almost_full_moved,
+                pt(-6.0_f64.to_radians()) * 1.1,
+                pt(-5.0_f64.to_radians()) * 1.1,
+            )
+            .is_none()
+        );
+    }
+
+    /// A 10 x 4 plate with its right corners rounded by 1; then its top corner's round runs on
+    /// into a step that goes back out.
+    #[test]
+    fn a_line_says_which_way_the_loop_runs_past_its_rounds() {
+        let p = Vec2::new;
+        let line = |a, b| Seg2::Line { a, b };
+        let round = |x, y, start| Seg2::Arc {
+            center: p(x, y),
+            radius: 1.0,
+            start,
+            sweep: std::f64::consts::FRAC_PI_2,
+        };
+        let mut plate = vec![
+            line(p(0.0, 0.0), p(9.0, 0.0)),
+            round(9.0, 1.0, -std::f64::consts::FRAC_PI_2),
+            line(p(10.0, 1.0), p(10.0, 3.0)),
+            round(9.0, 3.0, 0.0),
+            line(p(9.0, 4.0), p(0.0, 4.0)),
+            line(p(0.0, 4.0), p(0.0, 0.0)),
+        ];
+        let right = (p(10.0, 1.0), p(10.0, 3.0));
+        assert_eq!(
+            past_rounds(&plate, right.0, right.1, 1e-9),
+            [Some(true), Some(true)]
+        );
+        assert_eq!(
+            past_rounds(&plate, p(0.0, 4.0), p(0.0, 0.0), 1e-9),
+            [None, None]
+        );
+        assert_eq!(
+            past_rounds(&plate, p(0.0, 1.0), p(5.0, 1.0), 1e-9),
+            [None, None]
+        );
+        plate[4] = line(p(9.0, 4.0), p(12.0, 4.5));
+        plate[5] = line(p(12.0, 4.5), p(0.0, 0.0));
+        assert_eq!(
+            past_rounds(&plate, right.0, right.1, 1e-9),
+            [Some(true), Some(false)]
+        );
     }
 }

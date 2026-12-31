@@ -197,6 +197,69 @@ fn fallback_canvas_must_have_a_different_kind() {
     assert_eq!(validate(&node("outer", canvas(CanvasKind::Chart, chart))), Err(vec![ValidationError::SameCanvasFallback { node: id("outer") }]));
 }
 
+fn projected_group(path: &str, fallback: Node) -> Node {
+    node(path, NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![fallback] })
+}
+
+#[test]
+fn manipulation_projection_replaces_only_unsupported_canvases_before_serialization() {
+    let wrap = |path, version, fallback| {
+        node(path, NodeKind::Canvas { kind: CanvasKind::ManipulationSet, data: json!({"version": version}), fallback: Box::new(fallback) })
+    };
+    let fallback = tree();
+    let current = wrap("current", 1, fallback.clone());
+    assert!(matches!(current.for_manipulation_version(Some(1)), std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(fallback.for_manipulation_version(None), std::borrow::Cow::Borrowed(_)));
+    for version in [None, Some(0), Some(2)] {
+        let wire = serde_json::to_string(&current.for_manipulation_version(version)).unwrap();
+        assert_eq!(wire, serde_json::to_string(&projected_group("current", fallback.clone())).unwrap());
+    }
+
+    // A supported canvas can itself have a fallback containing a future payload.
+    let future = wrap("future", 2, fallback.clone());
+    let projected = projected_group("future", fallback);
+    assert_eq!(future.for_manipulation_version(Some(2)).as_ref(), &projected);
+    let nested = node("chart", canvas(CanvasKind::Chart, future));
+    let expected = node("chart", canvas(CanvasKind::Chart, projected));
+    assert_eq!(wrap("current", 1, nested).for_manipulation_version(Some(1)).as_ref(), &wrap("current", 1, expected));
+    assert_eq!(manipulation_schema().get("title"), Some(&json!("ManipulationSet")));
+}
+
+#[test]
+fn manipulation_projection_reaches_collection_badges_and_actions_inside_a_fallback() {
+    // Synthetic canvases in action-only slots test traversal, not a valid input tree.
+    let wrap = |path, fallback| node(path, canvas(CanvasKind::ManipulationSet, fallback));
+    let NodeKind::Collection(mut list) = collection(0, 1, vec![row()]) else { panic!("collection fixture") };
+    let mut expected = list.clone();
+    let row = &mut expected.window.rows[0];
+    row.badges[0] = projected_group("badge", row.badges[0].clone());
+    row.actions[0] = projected_group("action", row.actions[0].clone());
+    expected.selection_actions[0] = projected_group("selection", expected.selection_actions[0].clone());
+    let r = &mut list.window.rows[0];
+    r.badges[0] = wrap("badge", r.badges[0].clone());
+    r.actions[0] = wrap("action", r.actions[0].clone());
+    list.selection_actions[0] = wrap("selection", list.selection_actions[0].clone());
+    let notice =
+        |list| node("notice", NodeKind::Notice { severity: Severity::Info, text: label(), actions: vec![list], lifetime: Lifetime::Persistent });
+    let feed = |list| node("feed", NodeKind::Feed { entries: vec![notice(list)] });
+    let root = wrap("root", feed(node("list", NodeKind::Collection(list))));
+    let projected = root.for_manipulation_version(None);
+    assert_eq!(projected.as_ref(), &projected_group("root", feed(node("list", NodeKind::Collection(expected)))));
+}
+
+#[test]
+fn manipulation_projection_keeps_the_split_default_addressable() {
+    let child = node("set/view", canvas(CanvasKind::ManipulationSet, node("set/edit", NodeKind::Action(action()))));
+    let set = node(
+        "set",
+        NodeKind::ActionSet { purpose: ActionSetPurpose::Split { default: id("set/view") }, label: None, children: vec![child], reorder: None },
+    );
+    let projected = set.for_manipulation_version(None);
+    assert_eq!(validate(&projected), Ok(()));
+    let NodeKind::ActionSet { purpose, .. } = &projected.kind else { panic!("expected action set") };
+    assert_eq!(purpose, &ActionSetPurpose::Split { default: id("set/view") });
+}
+
 #[test]
 fn row_window_bounds_include_the_empty_window_at_the_end() {
     assert!(validate(&node("list", collection(u32::MAX, u32::MAX, vec![]))).is_ok());
@@ -490,7 +553,7 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
     }
     let field = Field::control(
         "direction",
-        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"] },
+        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"], off: None },
     );
     assert!(validate(&[field]).is_err());
     let mut chosen = None;
@@ -519,6 +582,7 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
                 selected: &mut corner,
                 labels: &["Butt", "Overlap"],
                 icons: &["butt", "overlap"],
+                off: None,
                 leading: Some(IconAction { icon: "swap", label: "Swap sides", target: "swap", visible: true, clicked: &mut swap }),
             },
         )],
@@ -535,4 +599,505 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
     assert!(validate(&cards).is_err(), "repeated reference keys would share focus and disclosure state");
     assert!(hovered && swap);
     assert_eq!(corner, 1, "swapping sides must preserve the corner type");
+}
+
+fn manipulation_tool() -> Described {
+    use manipulation::{Authority, Binding, Datum, Motion, Operation, TurnDomain};
+    let mut result = Binding::length(id("tool/result"));
+    result.authority = Authority::Result;
+    let bindings = vec![
+        Binding::length(id("tool/depth")),
+        Binding::angle(id("tool/slope")),
+        Binding::length(id("tool/x")),
+        Binding::length(id("tool/y")),
+        result,
+    ];
+    let datum = Datum { reference: id("tool/base"), frame: manipulation::Frame::World, origin_mm: [0.0; 3] };
+    let operations = vec![
+        Operation { id: id("tool/pull"), datum: datum.clone(), motion: Motion::Span { length: id("tool/depth"), direction: [0.0, 0.0, 1.0] } },
+        Operation {
+            id: id("tool/tilt"),
+            datum: datum.clone(),
+            motion: Motion::Turn { angle: id("tool/slope"), axis: [1.0, 0.0, 0.0], domain: TurnDomain::Sweep },
+        },
+        Operation {
+            id: id("tool/slide"),
+            datum,
+            motion: Motion::Translate { offsets: [id("tool/x"), id("tool/y")], directions: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] },
+        },
+    ];
+    let mut result = node("tool/result", value(ValueType::Length, ValueData::Length(24.0)));
+    if let NodeKind::Value(field) = &mut result.kind {
+        field.availability = Availability::Disabled(label());
+    }
+    let children = vec![
+        node("tool/depth", value(ValueType::Length, ValueData::Length(12.0))),
+        node("tool/slope", value(ValueType::Angle, ValueData::Angle(0.1))),
+        node("tool/x", value(ValueType::Length, ValueData::Length(2.0))),
+        node("tool/y", value(ValueType::Length, ValueData::Length(3.0))),
+        result,
+    ];
+    let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children });
+    let kind = manipulation::ManipulationSet::new(bindings, operations).canvas(fallback).unwrap();
+    Described {
+        module: ModuleId::new("tool").unwrap(),
+        role: Role::ToolPanel,
+        instance: InstanceEpoch { module: "tool".into(), instance: 1 },
+        root: node("tool", NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![node("tool/spatial", kind)] }),
+    }
+}
+
+#[test]
+fn manipulation_tool_round_trips_with_one_canonical_group() {
+    let source = manipulation_tool();
+    let decoded: Described = serde_json::from_slice(&serde_json::to_vec(&source).unwrap()).unwrap();
+    assert_eq!(decoded, source);
+    validate(&decoded.root).unwrap();
+    let NodeKind::Group { children, .. } = &decoded.root.kind else { panic!("missing tool") };
+    let NodeKind::Canvas { data, fallback, .. } = &children[0].kind else { panic!("missing canvas") };
+    let set = manipulation::ManipulationSet::decode(data, fallback).unwrap();
+    assert_eq!(set.operations.len(), 3);
+    assert_eq!(set.bindings[4].authority, manipulation::Authority::Result);
+    let legacy = decoded.root.for_manipulation_version(None);
+    assert_eq!(&legacy.id, source.module.as_node_id());
+    let NodeKind::Group { children, .. } = &legacy.kind else { panic!("missing legacy tool") };
+    assert_eq!(children[0], projected_group("tool/spatial", fallback.as_ref().clone()));
+    validate(&legacy).unwrap();
+    assert!(!serde_json::to_string(&legacy).unwrap().contains("manipulation_set"));
+}
+
+#[test]
+fn manipulation_projection_preserves_module_root_and_attention_target() {
+    let NodeKind::Group { mut children, .. } = manipulation_tool().root.kind else { panic!("missing tool") };
+    let mut root = children.remove(0);
+    root.id = id("tool");
+    let NodeKind::Canvas { fallback, .. } = &mut root.kind else { panic!("missing canvas") };
+    let NodeKind::Group { children, .. } = &mut fallback.kind else { panic!("missing fields") };
+    children.push(node("tool/reveal", NodeKind::Attention { target: id("tool"), kind: AttentionKind::Reveal }));
+    validate(&root).unwrap();
+    let projected = root.for_manipulation_version(None);
+    validate(&projected).unwrap();
+    assert_eq!(projected.id, root.id);
+    let NodeKind::Group { children, .. } = &projected.kind else { panic!("missing wrapper") };
+    let NodeKind::Group { children, .. } = &children[0].kind else { panic!("missing fallback") };
+    assert!(matches!(&children.last().unwrap().kind, NodeKind::Attention { target, .. } if target == &projected.id));
+}
+
+#[test]
+fn manipulation_rejects_invalid_wire_data_and_fallbacks() {
+    let reject = |change: fn(&mut serde_json::Value, &mut Node)| {
+        let mut root = manipulation_tool().root;
+        let NodeKind::Group { children, .. } = &mut root.kind else { panic!("missing tool") };
+        let NodeKind::Canvas { data, fallback, .. } = &mut children[0].kind else { panic!("missing canvas") };
+        change(data, fallback);
+        assert!(validate(&root).unwrap_err().iter().any(|e| matches!(e, ValidationError::InvalidManipulation { .. })));
+    };
+    reject(|data, _| data["version"] = json!(2));
+    reject(|data, _| data["extra"] = json!(true));
+    reject(|data, _| data["operations"][0]["motion"]["span"]["length"] = json!("tool/missing"));
+    reject(|data, _| data["operations"][0]["motion"]["span"]["length"] = json!("tool/result"));
+    reject(|data, _| data["operations"][0]["id"] = json!("tool/slide"));
+    reject(|data, _| data["bindings"][1]["field"] = json!("tool/depth"));
+    reject(|data, _| data["bindings"][0]["unit"] = json!("radians"));
+    reject(|data, _| data["bindings"][0]["max"] = json!(10.0));
+    reject(|data, _| data["operations"][2]["motion"]["translate"]["offsets"] = json!(["tool/x", "tool/x"]));
+    reject(|data, _| data["bindings"][4]["authority"] = json!({"linked":{"driver":"tool/missing"}}));
+    reject(|data, _| data["bindings"][4]["authority"] = json!({"linked":{"driver":"tool/result"}}));
+    reject(|_, fallback| fallback.kind = NodeKind::Separator);
+    reject(|_, fallback| {
+        if let NodeKind::Group { children, .. } = &mut fallback.kind {
+            children.pop();
+        }
+    });
+}
+
+#[test]
+fn manipulation_inventory_matches_the_wire_kinds() {
+    let inventory = include_str!("../canvas-kinds.txt");
+    let names = inventory.lines().filter(|line| !line.starts_with('#')).collect::<Vec<_>>();
+    let schema = schemars::schema_for!(CanvasKind);
+    let mut variants = schema.get("enum").unwrap().as_array().unwrap().iter().map(|kind| kind.as_str().unwrap()).collect::<Vec<_>>();
+    variants.sort_unstable();
+    assert_eq!(names, variants);
+}
+
+fn registered_depth(expanded: bool, draft: &mut f64, edit: Option<&Intent>) -> Result<form::registration::Mode, String> {
+    use form::registration::{Input, Mode, Route};
+    use form::{CardDelete, Element, Field, Numeric};
+    use manipulation::{Binding, Datum, Frame, ManipulationSet, Motion, Operation};
+
+    let height = id("tool/edge:9/segment:17/height");
+    let datum = Datum { reference: id("tool/base"), frame: Frame::World, origin_mm: [0.0; 3] };
+    let motion = Motion::Span { length: height.clone(), direction: [0.0, 0.0, 1.0] };
+    let operation = Operation { id: id("tool/pull"), datum, motion };
+    let mut binding = Binding::length(height.clone());
+    binding.min = Some(0.0);
+    binding.max = Some(100.0);
+    let set = ManipulationSet::new(vec![binding], vec![operation]);
+    let mut remove = false;
+    let group = Field::removable_group(
+        "segment:17",
+        "Segment",
+        vec![Field::numeric("height", Numeric::BoundedLength("Height", draft, "mm", 2, 0.0..=100.0, 1.0))],
+        CardDelete { tooltip: "Remove", target: "remove", clicked: &mut remove },
+    );
+    let mut sibling = 37.0;
+    let mut from = "0".to_owned();
+    let mut to = "1".to_owned();
+    let pair = Field::control(
+        "range",
+        form::Control::TextPair {
+            label: "Range",
+            captions: ["From", "To"],
+            values: [&mut from, &mut to],
+            names: ["start", "end"],
+            hints: ["0", "1"],
+        },
+    );
+    let mut fields = [
+        Field::reference_card("edge:9", "Edge", "edge", expanded, vec![group, pair]),
+        Field::reference_card(
+            "edge:4",
+            "Other edge",
+            "edge",
+            true,
+            vec![Field::numeric("height", Numeric::BoundedLength("Height", &mut sibling, "mm", 2, 0.0..=100.0, 1.0))],
+        ),
+    ];
+    if !expanded {
+        fields.reverse();
+    }
+    // A stand-in for #31874's borrowed field visit. Do not retain or clone the draft.
+    let mut writes = 0;
+    fn visit(parent: &NodeId, fields: &mut [Field<'_>], edit: Option<&Intent>, writes: &mut usize) -> Vec<Node> {
+        let mut nodes = Vec::new();
+        for field in fields {
+            let path = parent.child(field.id).unwrap();
+            if let Some(children) = field.children_mut() {
+                nodes.extend(visit(&path, children, edit, writes));
+            } else if let Element::Numeric(Numeric::BoundedLength(_, current, ..)) = &mut field.element {
+                if let Some(intent) = edit.filter(|intent| intent.node == path)
+                    && let Act::Set(ValueData::Length(n)) = &intent.act
+                {
+                    **current = *n;
+                    *writes += 1;
+                }
+                nodes.push(node(path.as_str(), value(ValueType::Length, ValueData::Length(**current))));
+            }
+        }
+        nodes
+    }
+    let children = visit(&id("tool"), &mut fields, edit, &mut writes);
+    assert_eq!(writes, usize::from(edit.is_some()));
+    let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children });
+    let canvas = node("tool", set.canvas(fallback)?);
+    let inputs = [
+        Input { parameter: Some("height"), route: Route::Driver(height) },
+        Input { parameter: None, route: Route::NonSpatial { field: id("tool/edge:9/range/0"), reason: "Unitless fraction of the interval" } },
+        Input { parameter: None, route: Route::NonSpatial { field: id("tool/edge:9/range/1"), reason: "Unitless fraction of the interval" } },
+        Input { parameter: None, route: Route::PanelOnly { field: id("tool/edge:4/height"), reason: "Datum unavailable", reviewer: "fixture" } },
+    ];
+    let result = Mode::bind(id("split"), &id("tool"), &fields, &inputs, Some(&canvas));
+    drop(fields);
+    assert_eq!(sibling, 37.0);
+    result
+}
+
+#[test]
+fn registered_tool_accounts_for_collapsed_fields_and_every_command_input() {
+    use form::registration::{Registration, audit};
+
+    let mut draft = 12.0;
+    for expanded in [true, false] {
+        let edit = Intent {
+            instance: InstanceEpoch { module: "tool".into(), instance: 1 },
+            node: id("tool/edge:9/segment:17/height"),
+            act: Act::Set(ValueData::Length(18.0)),
+            phase: Phase::Commit,
+        };
+        registered_depth(expanded, &mut draft, (!expanded).then_some(&edit)).unwrap();
+        assert_eq!(draft, if expanded { 12.0 } else { 18.0 });
+    }
+    let definition = || {
+        Ok(Registration::Interactive {
+            command: "test.depth",
+            boundary: id("tool"),
+            modes: vec![registered_depth(false, &mut 12.0, None)?],
+            inventory: None,
+        })
+    };
+    let schema = |_: &str| Some(json!({"properties":{"height":{"type":"number"}}}));
+    assert!(audit(["test.depth"], "", &[definition], schema, |_| true).is_ok());
+    assert!(audit(["test.depth", "test.new"], "", &[definition], schema, |_| true).is_err());
+    assert!(audit(["test.depth"], "test.depth", &[definition], schema, |_| true).is_err());
+    assert!(
+        audit(["test.depth"], "", &[definition], |_| Some(json!({"properties":{"height":{"type":"number"},"side":{"type":"string"}}})), |_| true)
+            .is_err()
+    );
+    assert!(audit(["test.depth"], "", &[definition], |_| None, |_| true).is_err());
+    let mislabeled = || Ok(Registration::NonInteractive { command: "test.depth", reason: "Internal" });
+    assert!(audit(["test.depth"], "", &[mislabeled], schema, |_| true).is_err());
+}
+
+/// A new command without a definition is told by name, with the file, and the line to copy where it
+/// opens no tool. A removed command is told where its line stands.
+#[test]
+fn a_command_without_a_definition_says_what_to_add() {
+    let told = form::registration::audit(["test.a", "test.b", "test.old"], "test.old", &[], |_| None, |id| id == "test.b").unwrap_err();
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(lines.len(), 3, "{told}");
+    assert!(lines[0].starts_with("test.a has no definition") && lines[0].contains("REGISTRATIONS in crates/ui-egui/src/tools.rs"), "{told}");
+    assert_eq!(
+        lines[1].trim(),
+        "|| Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: \"test.a\", reason: \"why it never opens a tool\" }),"
+    );
+    assert!(lines[2].starts_with("test.b can open a tool") && lines[2].contains("docs/design/ui-architecture.md"), "{told}");
+
+    let removed = form::registration::audit(["test.a"], "test.gone", &[], |_| None, |_| false).unwrap_err();
+    assert!(removed.starts_with("test.gone is in xtask/viewport-legacy.txt") && removed.contains("Remove its line there."), "{removed}");
+}
+
+#[test]
+fn spatial_panel_omission_needs_a_reason_and_reviewer_per_binding() {
+    use form::registration::{Input, Mode, Route};
+    use form::{Field, Quantity};
+
+    let mut value = "12 mm".to_owned();
+    let fields = [Field::expr("depth", "Depth", &mut value, "").with_quantity(Quantity::Length)];
+    let check = |route| Mode::bind(id("one_side"), &id("tool"), &fields, &[Input { parameter: Some("depth"), route }], None);
+    assert!(Mode::bind(id("one_side"), &id("tool"), &fields, &[], None).is_err());
+    assert!(check(Route::Panel(id("tool/depth"))).is_err());
+    assert!(check(Route::Driver(id("tool/depth"))).is_err());
+    let omission = |reviewer| Route::PanelOnly { field: id("tool/depth"), reason: "No fixed datum in this mode", reviewer };
+    assert!(check(omission("")).is_err());
+    assert!(check(omission("reviewer")).is_ok());
+}
+
+#[test]
+fn registration_checks_nested_members_and_every_finite_mode() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    fn mode(name: &str) -> Mode {
+        let mut selected = 0;
+        let mut reverse = false;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"]), Field::toggle("reverse", "Reverse", &mut reverse)];
+        let inputs = [
+            Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) },
+            Input { parameter: Some("rows[].reverse"), route: Route::Panel(id("tool/reverse")) },
+            Input { parameter: Some("origin[0]"), route: Route::System { reason: "X from the support" } },
+            Input { parameter: Some("origin[1]"), route: Route::System { reason: "Y from the support" } },
+        ];
+        Mode::bind(id(name), &id("tool"), &fields, &inputs, None).unwrap()
+    }
+
+    let schema = json!({
+        "type":"object", "$defs":{
+            "row":{"properties":{"reverse":{"type":"boolean"}}},
+            "direction":{"type":"string","enum":["split","full"]}
+        },
+        "allOf":[{"properties":{
+            "mode":{"anyOf":[{"$ref":"#/$defs/direction"},{"type":"null"}]},
+            "rows":{"type":"array","items":{"$ref":"#/$defs/row"}},
+            "origin":{"type":"array","prefixItems":[{"type":"number"},{"type":"number"}],"items":false}
+        }}]
+    });
+    let definition =
+        || Ok(Registration::Interactive { command: "test.rows", boundary: id("tool"), modes: vec![mode("split"), mode("full")], inventory: None });
+    let check = |schema: serde_json::Value| audit(["test.rows"], "", &[definition], |_| Some(schema.clone()), |_| true);
+    check(schema.clone()).unwrap();
+    let mut changed = schema.clone();
+    changed["$defs"]["row"]["properties"]["spacing"] = json!({"type":"number"});
+    assert!(check(changed).unwrap_err().contains("rows[].spacing"));
+    let mut changed = schema.clone();
+    changed["$defs"]["direction"]["enum"] = json!(["split", "full", "mirrored"]);
+    assert!(check(changed).unwrap_err().contains("unclassified mode mirrored"));
+    let mut changed = schema.clone();
+    changed["$defs"]["row"] = json!({"$ref":"#/$defs/missing"});
+    assert!(check(changed).unwrap_err().contains("unresolved"));
+    let mut recursive = schema;
+    recursive["$defs"]["row"] = json!({"$ref":"#/$defs/row"});
+    assert!(check(recursive).unwrap_err().contains("recursive"));
+}
+
+#[test]
+fn registration_consumes_each_field_and_command_slot_exactly_once() {
+    use form::Field;
+    use form::registration::{Input, Mode, Route};
+    let (mut a, mut b) = (false, false);
+    let fields = [Field::toggle("a", "One", &mut a), Field::toggle("b", "Two", &mut b)];
+    let check = |parameter, field| {
+        let inputs =
+            [Input { parameter: Some("a"), route: Route::Panel(id("tool/a")) }, Input { parameter: Some(parameter), route: Route::Panel(id(field)) }];
+        Mode::bind(id("default"), &id("tool"), &fields, &inputs, None)
+    };
+    check("b", "tool/b").unwrap();
+    assert!(check("a", "tool/b").unwrap_err().contains("repeated input"));
+    assert!(check("b", "tool/a").unwrap_err().contains("repeated field"));
+}
+
+#[test]
+fn registration_preserves_authored_expressions_across_field_batches() {
+    use form::registration::{Input, Route, Visit};
+    use form::{Field, Quantity};
+    use manipulation::{Binding, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain};
+
+    let depth = id("tool/distance");
+    let taper = id("tool/advanced/taper");
+    let mut length = Binding::length(depth.clone());
+    length.max = Some(50.0);
+    let angle = Binding::angle(taper.clone());
+    let datum = Datum { reference: id("tool/profile"), frame: Frame::World, origin_mm: [0.0; 3] };
+    let set = ManipulationSet::new(
+        vec![length.clone(), angle.clone()],
+        vec![
+            Operation { id: id("tool/pull"), datum: datum.clone(), motion: Motion::Span { length: depth.clone(), direction: [0.0, 0.0, 1.0] } },
+            Operation { id: id("tool/turn"), datum, motion: Motion::Turn { angle: taper.clone(), axis: [1.0, 0.0, 0.0], domain: TurnDomain::Sweep } },
+        ],
+    );
+    let children = vec![
+        node(depth.as_str(), value(ValueType::Length, ValueData::Length(12.0))),
+        node(taper.as_str(), value(ValueType::Angle, ValueData::Angle(0.1))),
+    ];
+    let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children });
+    let canvas = node("tool/handles", set.canvas(fallback).unwrap());
+    let inputs = [
+        Input { parameter: Some("distance"), route: Route::Driver(depth.clone()) },
+        Input { parameter: Some("taper"), route: Route::Driver(taper.clone()) },
+    ];
+    let collect = || {
+        let mut distance = "width / 2".to_owned();
+        let mut slope = "0.1 rad".to_owned();
+        let first = Visit::new(id("tool")).batch(&[Field::expr("distance", "Distance", &mut distance, "").with_quantity(Quantity::Length)]).unwrap();
+        let step = Field::step("taper", "Taper", &mut slope, "", "1 deg", &|_, _| None);
+        first.batch(&[Field::advanced("advanced", vec![step])]).unwrap()
+    };
+    let finish = |binding, mm| {
+        collect()
+            .evaluate(binding, |source| {
+                assert_eq!(source, "width / 2");
+                Ok(mm)
+            })?
+            .evaluate(angle.clone(), |source| {
+                assert_eq!(source, "0.1 rad");
+                Ok(0.1)
+            })?
+            .finish(id("one_side"), &inputs, Some(&canvas))
+    };
+    let mode = finish(length.clone(), 12.0).unwrap();
+    let result = mode.expression(&depth).unwrap();
+    assert_eq!(result.source, "width / 2");
+    assert_eq!(result.binding, length);
+    assert_eq!(result.value, 12.0);
+    assert_eq!(mode.expression(&taper).unwrap().value, 0.1);
+    assert!(finish(length.clone(), 13.0).is_err());
+    assert!(finish(Binding::length(depth.clone()), 12.0).is_err());
+    assert!(collect().evaluate(Binding::angle(depth), |_| Ok(12.0)).is_err());
+    assert!(collect().evaluate(length, |_| Err("incomplete input".into())).is_err());
+    assert!(collect().batch(&[Field::toggle("distance", "Repeated", &mut false)]).is_err());
+}
+
+#[test]
+fn registration_one_resolved_pick_claims_explicit_nested_inputs() {
+    use form::registration::{Input, Route, Visit};
+    use form::{Accessory, Field, GeometryPick, PickOutcome};
+
+    let target = id("tool/field:abc");
+    let role = id("end_reference");
+    let collect = || {
+        let mut outcome = PickOutcome::default();
+        let pick = GeometryPick {
+            label: "To Object",
+            prompt: "Choose an object",
+            help: "",
+            active: true,
+            filled: false,
+            available: true,
+            clearable: false,
+            expanded: None,
+            chain: None,
+            listed: None,
+            colour: None,
+        };
+        let field = Field::accessory("pick_To Object", Accessory::GeometryPick(&pick, &mut outcome));
+        Visit::new(id("tool")).resolved_pick(target.clone(), &field).unwrap()
+    };
+    let check = |parameters: &[&str]| {
+        let input = Input { parameter: None, route: Route::PickGroup { field: target.clone(), role: role.clone(), parameters } };
+        collect().finish(id("to_object"), &[input], None)
+    };
+    let mode = check(&["to.sketch", "to.point", "to.plane"]).unwrap();
+    assert_eq!(mode.pick(&role), Some(&target));
+    assert!(check(&["to.plane", "to.plane"]).is_err());
+    assert!(check(&[]).is_err());
+}
+
+#[test]
+fn registration_checks_disabled_length_snapshots() {
+    use form::registration::{Input, Mode, Route};
+    use form::{Field, Numeric};
+    use manipulation::{Authority, Binding, Datum, Frame, ManipulationSet, Motion, Operation};
+
+    let check = |current: f64, upper: f64, angle: bool, enabled: bool| {
+        let mut depth = Binding::length(id("tool/depth"));
+        depth.min = Some(0.0);
+        depth.max = Some(100.0);
+        let mut result = if angle { Binding::angle(id("tool/result")) } else { Binding::length(id("tool/result")) };
+        result.authority = Authority::Result;
+        result.min = Some(0.0);
+        result.max = Some(upper);
+        let datum = Datum { reference: id("tool/base"), frame: Frame::World, origin_mm: [0.0; 3] };
+        let motion = Motion::Span { length: depth.field.clone(), direction: [0.0, 0.0, 1.0] };
+        let operation = Operation { id: id("tool/pull"), datum, motion };
+        let set = ManipulationSet::new(vec![depth, result], vec![operation]);
+        let kind = if angle { value(ValueType::Angle, ValueData::Angle(current)) } else { value(ValueType::Length, ValueData::Length(current)) };
+        let mut output = node("tool/result", kind);
+        if let NodeKind::Value(field) = &mut output.kind {
+            field.availability = Availability::Disabled(label());
+        }
+        let children = vec![node("tool/depth", value(ValueType::Length, ValueData::Length(12.0))), output];
+        let fallback = node("tool/fields", NodeKind::Group { purpose: GroupPurpose::Section, label: Some(label()), children });
+        let canvas = node("tool/handles", set.canvas(fallback).unwrap());
+        let mut draft = 12.0;
+        let mut borrowed = 5.0;
+        let fields = [
+            Field::numeric("depth", Numeric::BoundedLength("Depth", &mut draft, "mm", 2, 0.0..=100.0, 1.0)),
+            Field::numeric("result", Numeric::BoundedLength("Result", &mut borrowed, "mm", 2, 0.0..=100.0, 1.0)).enabled(enabled),
+        ];
+        let inputs = [
+            Input { parameter: Some("depth"), route: Route::Driver(id("tool/depth")) },
+            Input { parameter: None, route: Route::Derived(id("tool/result")) },
+        ];
+        Mode::bind(id("split"), &id("tool"), &fields, &inputs, Some(&canvas))
+    };
+    check(5.0, 100.0, false, false).unwrap();
+    for (current, upper, angle) in [(99.0, 100.0, false), (5.0, 90.0, false), (5.0, 100.0, true)] {
+        assert!(check(current, upper, angle, false).unwrap_err().contains("borrowed value or limits"));
+    }
+    assert!(check(5.0, 100.0, false, true).unwrap_err().contains("writable draft"));
+}
+
+#[test]
+fn registration_intersects_finite_mode_constraints() {
+    use form::Field;
+    use form::registration::{Input, Mode, Registration, Route, audit};
+
+    let definition = || {
+        let mut selected = 0;
+        let fields = [Field::choice("mode", "Mode", &mut selected, &["Split", "Full"])];
+        let inputs = [Input { parameter: Some("mode"), route: Route::Panel(id("tool/mode")) }];
+        let mode = Mode::bind(id("split"), &id("tool"), &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "test.span", boundary: id("tool"), modes: vec![mode], inventory: None })
+    };
+    let check = |schema: serde_json::Value| audit(["test.span"], "", &[definition], |_| Some(schema.clone()), |_| true);
+    check(json!({"properties":{"mode":{"allOf":[{"enum":["split","full"]},{"enum":["split"]}]}}})).unwrap();
+    check(json!({
+        "$defs":{"modes":{"anyOf":[{"const":"split"},{"const":"full"}]}},
+        "allOf":[{"properties":{"mode":{"$ref":"#/$defs/modes"}}},{"properties":{"mode":{"const":"split"}}}]
+    }))
+    .unwrap();
+    let remaining = json!({"properties":{"mode":{"allOf":[{"type":"string"},{"enum":["full","split"]}]}}});
+    assert!(check(remaining).unwrap_err().contains("unclassified mode full"));
+    let disjoint = json!({"properties":{"mode":{"allOf":[{"const":"split"},{"const":"full"}]}}});
+    assert!(check(disjoint).unwrap_err().contains("disjoint mode constraints"));
 }

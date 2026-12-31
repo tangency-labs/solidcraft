@@ -25,6 +25,7 @@ def emit():
             ("  notes: " + "; ".join(res["notes"])) if res.get("notes") else ""))
         if write:
             path = os.path.join(case, "expected.json")
+            old = {}
             if os.path.exists(path):
                 old = json.load(open(path))
                 if str(old.get("source", "")).startswith("analytic"):
@@ -48,6 +49,9 @@ def emit():
             for k in ("compare", "tolerance", "note"):
                 if k in res:
                     exp[k] = res[k]
+            # A known failure is ours, tracked in an issue, not FreeCAD's: a rebuild keeps it.
+            if old.get("known_failure"):
+                exp["known_failure"] = old["known_failure"]
             if res.get("stl_skipped"):
                 exp["note"] = (exp.get("note", "") + " " if exp.get("note") else "") + "No reference.stl: " + res["stl_skipped"] + "."
             with open(path, "w") as fh:

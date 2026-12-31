@@ -1,0 +1,1 @@
+| crates/kernel-solidcore/tests/fixtures/block-edges-bowed-off-their-faces.step | SolidCraft contributors | written by a script (a random block, eight of its edges bowed about 0.004 mm off their faces; #38238); no user part; Combine regression fixture | MIT OR Apache-2.0 |

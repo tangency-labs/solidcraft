@@ -97,5 +97,17 @@
     "drawing_export.batch_requires_folder": "导出所选图纸页需要目标文件夹。",
     "ui.drawing_export.selected_note": "每个所选图纸页都会作为单独的文件保存到目标文件夹。",
     "ui.drawing_export.selected_sheets": "所选图纸页"
+  },
+  "uk": {
+    "drawing_export.batch_cancelled": "Експорт скасовано. Записано {done} з {total} файлів.",
+    "drawing_export.batch_changed": "Креслення або вибрані аркуші змінилися. Відкрийте «Експортувати креслення» ще раз.",
+    "drawing_export.batch_exists": "Місце призначення вже існує. Виберіть іншу папку або перемістіть наявний файл.",
+    "drawing_export.batch_failed": "Записано {done} з {total} файлів. Не вдалося записати {path}. {reason}",
+    "drawing_export.batch_outside": "{status} Об'єктів поза аркушем: {count}.",
+    "drawing_export.batch_preparing": "Підготовка експорту аркушів",
+    "drawing_export.batch_progress": "Експорт аркуша {sheet} з {total}",
+    "drawing_export.batch_requires_folder": "Для експорту вибраних аркушів потрібна папка призначення.",
+    "ui.drawing_export.selected_note": "Кожен вибраний аркуш записується як окремий файл у папку призначення.",
+    "ui.drawing_export.selected_sheets": "Вибрані аркуші"
   }
 }

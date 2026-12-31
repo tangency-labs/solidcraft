@@ -48,4 +48,8 @@ impl Measures for Solidcore {
     fn faces_on_pull_plane(&self, body: &Body, pull: &Pull) -> Result<solidcraft_kernel_api::pull_side::PlaneFaces> {
         crate::pull_side::faces_on_pull_plane(body, pull)
     }
+
+    fn normals_past(&self, body: &Body, faces: &[usize], pull: &Pull, angle: f64) -> Result<Vec<solidcraft_kernel_api::pull_side::NormalsPast>> {
+        crate::pull_side::normals_past(body, faces, pull, angle)
+    }
 }
