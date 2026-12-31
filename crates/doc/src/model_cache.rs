@@ -1278,7 +1278,7 @@ impl Model {
                 records["rib_draft_records"] = json!(1);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
-                records["rim_anchor_records"] = json!(1);
+                records["rim_anchor_records"] = json!(rim_records(doc));
             }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
@@ -2148,6 +2148,18 @@ impl SavedModel {
         Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
     }
 
+    /// The features whose saved result the kernel's making of bodies (`make`) has changed since: their
+    /// record's tag has a lower number for that family than this build. A feature without a tag, or
+    /// that made nothing, is not among them.
+    #[must_use]
+    pub fn made_by_older_kernel(&self) -> std::collections::BTreeSet<u64> {
+        use kernel::result_versions::{Family, version};
+        let own = u64::from(version(Family::Make));
+        let made = |f: &Json| f.get("results").and_then(|tag| tag.get(Family::Make.name())).and_then(Json::as_u64);
+        let features = self.records.get("features").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+        features.iter().filter(|f| made(f).is_some_and(|n| n < own)).filter_map(|f| f.get("id").and_then(Json::as_u64)).collect()
+    }
+
     /// The features of `doc` that this model has built and that fail in `model`, the same design
     /// evaluated by this build (#36318), in history order, each with the state this model has just
     /// before it (`None` when that state was not kept).
@@ -2609,7 +2621,7 @@ impl Model {
         }
         // Another build's model is still shown as saved while it rebuilds. An extension held by an
         // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
-        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(rim_records(doc));
         if rim_anchors_missing && fingerprints_match {
             return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
@@ -3158,6 +3170,13 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
 
 fn has_rim_source(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
+}
+
+/// Which sheets of `doc`'s saved model have their place around the rim: 1 as a sketch made them, 2
+/// also after a step that keeps their sides (#40636), where `doc` has one.
+fn rim_records(doc: &Document) -> u64 {
+    let keeps_sides = |f: &Feature| matches!(f.kind, FeatureKind::SurfaceExtend { .. } | FeatureKind::ReverseNormal { .. });
+    if doc.features.iter().any(keeps_sides) { 2 } else { 1 }
 }
 
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:

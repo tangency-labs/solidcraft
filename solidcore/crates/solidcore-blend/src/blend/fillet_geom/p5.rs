@@ -2266,6 +2266,7 @@ impl FilletBrep {
 
         // get tolerance
         let approx_tol = fs1.approx_tol_3d;
+        let chamfer = matches!(fs1.fsg, Some(FilletSurfaceGenerator::Linear));
         let mut new_curves: Option<SrfSrfCurves> = None;
         // (not upstream) the knee of the end rib built here, if it has one
         let mut rib_knee: Option<EndRibKnee> = None;
@@ -2579,6 +2580,7 @@ impl FilletBrep {
                     surface2_id,
                     target,
                     [approx_tol, ang_tol],
+                    chamfer,
                 )
             };
             // Not upstream (#14073): where the split Turn's rib from a tangent seam is
@@ -2599,6 +2601,7 @@ impl FilletBrep {
                         surface2_id,
                         target,
                         [approx_tol, ang_tol],
+                        chamfer,
                     )
                 })
             } else {
@@ -2712,6 +2715,18 @@ impl FilletBrep {
     /// The side cut of fillet edge `ends` as the fillet surface's intersection with the
     /// side face's surface `surface` (`sm_SrfSrfIntersection`), leaving the start along
     /// `dir`; an original face's own surface with its trimmed surface cache.
+    ///
+    /// Not upstream: a chamfer round a rim of radius `r` ends on an older chamfer of all but its
+    /// own size. The cone and the plane touch along a line of the cone, or cross at the angle
+    /// `sqrt(2 e / r)` beside it, `e` the difference of the sizes. A point of the rail at the
+    /// distance `x` from that line is `x^2 / (2 r)` off the side edge, so a rail end placed to `tol`
+    /// lies anywhere within `sqrt(2 r tol)` of the line, far more than `tol`, and the curve the
+    /// intersector finds need not pass through it. Between two such ends the edge is the line on
+    /// one of the surfaces, taken only where all of it is proved to lie on the other within `tol`
+    /// ([`Self::line_on_both_fillets`]); an end further off, or a strip that runs past the side
+    /// face, has no such line and stays refused. Only a chamfer's (`chamfer`): straight from rail
+    /// to rail is its cross-section, never a round's. A round without a curve here is one too large
+    /// for the faces beside it, and is refused as that.
     #[allow(clippy::too_many_arguments)]
     fn side_face_intersection(
         &mut self,
@@ -2723,6 +2738,7 @@ impl FilletBrep {
         surface2_id: Option<ExecutiveErrorObject>,
         target: &mut Brep,
         [approx_tol, ang_tol]: [f64; 2],
+        chamfer: bool,
     ) -> Result<SrfSrfCurves> {
         match surface {
             Some(surface) => {
@@ -2742,7 +2758,7 @@ impl FilletBrep {
                     }
                     _ => None,
                 };
-                srf_srf_intersection_with_context(
+                let traced = srf_srf_intersection_with_context(
                     k,
                     self,
                     Some(start_fv),
@@ -2756,7 +2772,26 @@ impl FilletBrep {
                     false,
                     None,
                     face_context,
-                )
+                );
+                match traced {
+                    Err(err)
+                        if chamfer
+                            && matches!(
+                                err.blend_failure(),
+                                Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                            ) =>
+                    {
+                        let surfaces = [fillet_surface, surface];
+                        let line =
+                            self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol);
+                        Self::line_or(line, err).map(|line| SrfSrfCurves {
+                            curve_3d: line.curve_3d,
+                            uv_curve1: line.uv_curve1,
+                            uv_curve2: line.uv_curve2,
+                        })
+                    }
+                    traced => traced,
+                }
             }
             // NER(pSurf2)
             None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
@@ -5308,6 +5343,7 @@ mod tests {
                 None,
                 &mut Brep::new(),
                 [tol; 2],
+                false,
             )
         })
         .unwrap();
