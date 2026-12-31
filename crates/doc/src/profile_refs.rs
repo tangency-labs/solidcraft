@@ -1058,9 +1058,15 @@ fn selection_indices_in(
                     }
                     // An outline drawn twice, a hair apart (#38512): its area is bounded by the first
                     // drawing now, where the saved loop changed between the two at each crossing.
-                    // Only while a feature is evaluated: a command's pick stays exact.
+                    // Only while a feature is evaluated: a command's pick stays exact. A free curve is
+                    // saved once for all its pieces, so a loop of exactly these curves is the one
+                    // picked, also a strip between two outlines a few micrometres apart (#31446).
+                    let bounds = |profile: &solidcraft_sketch::Profile| {
+                        same_ids(curves, &profile.outer_curves)
+                            || (!repeated && same_ids(curves, &solidcraft_sketch::distinct_curves(&profile.outer_curves)))
+                    };
                     if notes.is_some()
-                        && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
+                        && !ss.profiles.iter().any(bounds)
                         && let Some(pick) = solidcraft_sketch::pick_drawn_twice(&ss.profiles, curves)
                     {
                         let mut add = |index: usize| {
