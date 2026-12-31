@@ -549,6 +549,17 @@ pub fn remap_plane_clone(
     Ok(())
 }
 
+/// [`remap_plane_clone`] for a line that a copied component gives (a published axis): an edge, a
+/// round face, a sketch line or a construction axis of its own.
+pub fn remap_geo_clone(geo: &mut crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+    let mut plane = PlaneRef::ThroughPoint { base: Box::new(PlaneRef::Origin { name: "XY".into() }), point: Box::new(geo.clone()) };
+    remap_plane_clone(&mut plane, ids, bodies, &BTreeMap::new(), None)?;
+    if let PlaneRef::ThroughPoint { point, .. } = plane {
+        *geo = *point;
+    }
+    Ok(())
+}
+
 /// The expressions a plane reads (an offset's distance, an angle), for the parameters a copy brings.
 pub fn plane_expressions(plane: &PlaneRef) -> Vec<String> {
     let mut out = Vec::new();

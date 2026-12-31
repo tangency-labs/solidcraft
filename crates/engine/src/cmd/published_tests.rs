@@ -499,6 +499,50 @@ fn a_bearing_whose_reference_is_used_outside_it_is_not_saved_to_its_own_file() {
     assert_eq!(serde_json::to_value(&*m.s.doc).unwrap(), before);
 }
 
+/// The copy has a plane and an axis of its own; its references are on those, not on the original's.
+#[test]
+fn a_copied_part_publishes_its_own_construction_plane_and_axis() {
+    let mut m = machine();
+    let bearing = m.bearing.clone();
+    run(&mut m.s, "component.activate", json!({"component": bearing}));
+    let plane = run(&mut m.s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "Above"}))["feature"].clone();
+    let axis =
+        run(&mut m.s, "construct.axis.two_points", json!({"a": {"vertex": [0, 0, 50]}, "b": {"vertex": [0, -10, 50]}, "name": "Pin"}))["feature"]
+            .clone();
+    run(&mut m.s, "component.activate", json!({"component": 0}));
+    let at = m.first.clone();
+    let on = |key: &str, value: Value| json!({"occurrence": at, key: value});
+    run(&mut m.s, "published.create", json!({"component": bearing, "name": "Mount", "kind": "plane", "origin": on("plane", json!("Above"))}));
+    run(&mut m.s, "published.create", json!({"component": bearing, "name": "Dowel", "kind": "axis", "origin": on("axis", json!("Pin"))}));
+    let edge = json!({"type": "geo", "geo": {"type": "edge", "at": [0, 0, 5]}});
+    run(&mut m.s, "published.create", json!({"component": bearing, "name": "Corner", "kind": "axis", "origin": on("axis", edge)}));
+
+    let pasted = run(&mut m.s, "component.paste_new", json!({"component": bearing}));
+    let new = pasted["component"].clone();
+    assert!(!pasted["notices"].to_string().contains("published reference"), "{pasted}");
+    let own = rows(&mut m.s, json!({"component": new}));
+    assert_eq!(own.len(), 7, "{own:?}");
+    assert!(own.iter().all(|r| r["error"].is_null()), "{own:?}");
+    let of = |c: &Value| -> String {
+        let c = c.as_u64().unwrap();
+        let snaps = m.s.doc.assembly.published.iter().filter(|r| r.component == c);
+        snaps.map(|r| serde_json::to_string(&r.source).unwrap()).collect::<Vec<_>>().join("\n")
+    };
+    let (was, now) = (of(&bearing), of(&new));
+    for feature in [&plane, &axis] {
+        let id = format!("\"feature\":{feature}}}");
+        assert!(was.contains(&id) && !now.contains(&id), "{id}: {was} and {now}");
+    }
+    // The original's plane is moved: the copy's reference stays at 25 on its own.
+    let offset = m.s.doc.feature(plane.as_u64().unwrap()).unwrap().param_names[0].clone();
+    run(&mut m.s, "parameters.change", json!({"name": offset, "expression": "40"}));
+    for (component, z) in [(&bearing, 40.0), (&new, 25.0)] {
+        let listed = rows(&mut m.s, json!({"component": component}));
+        let mount = listed.iter().find(|r| r["name"] == "Mount").unwrap();
+        assert!((mount["frame"]["origin"][2].as_f64().unwrap() - z).abs() < 1e-6, "{mount}");
+    }
+}
+
 /// `Old`, moved by (100, 0, 0) and placed once, with a sketch that an extrusion of the design is
 /// made from, and `New`: the session, the occurrence and the two components.
 fn sketch_used_outside() -> (Session, Value, Value, Value) {

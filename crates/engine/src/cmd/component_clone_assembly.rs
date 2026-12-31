@@ -303,6 +303,40 @@ fn copied_snap(
     Some(out)
 }
 
+/// [`copied_snap`] of a published reference: its plane or axis is the copy's own too. `None` when it
+/// is on something that was not copied.
+fn copied_published_snap(
+    snap: &solidcraft_doc::joints::Snap,
+    occurrences: &BTreeMap<u64, u64>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    doc: &Document,
+) -> Option<solidcraft_doc::joints::Snap> {
+    use solidcraft_doc::PlaneRef;
+    use solidcraft_doc::joints::{AxisRef, AxisTarget, Snap};
+    fn own(snap: &mut Snap, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> Option<()> {
+        match snap {
+            // A placement's datum is rewritten by `copied_snap`.
+            Snap::Plane { plane, .. } if !matches!(plane.as_ref(), PlaneRef::Datum { .. }) => {
+                solidcraft_doc::remap_plane_clone(plane, features, bodies, &BTreeMap::new(), None).ok()
+            }
+            Snap::Axis { axis, .. } => match axis.as_mut() {
+                AxisRef::Target(AxisTarget::Construction { feature }) => {
+                    feature.0 = *features.get(&feature.0)?;
+                    Some(())
+                }
+                AxisRef::Target(AxisTarget::Geo { geo }) => solidcraft_doc::remap_geo_clone(geo, features, bodies).ok(),
+                _ => Some(()),
+            },
+            Snap::BetweenFaces { snap: Some(inner), .. } => own(inner, features, bodies),
+            _ => Some(()),
+        }
+    }
+    let mut out = copied_snap(snap, occurrences, features, bodies, doc)?;
+    own(&mut out, features, bodies)?;
+    Some(out)
+}
+
 fn origin(
     origin: &JointOrigin,
     occurrences: &BTreeMap<u64, u64>,
@@ -363,7 +397,7 @@ fn copy_published(
         };
         let source = match &old.source {
             PublishedSource::Geometry { snap } => {
-                copied_snap(snap, occurrences, features, bodies, doc).map(|snap| PublishedSource::Geometry { snap })
+                copied_published_snap(snap, occurrences, features, bodies, doc).map(|snap| PublishedSource::Geometry { snap })
             }
             PublishedSource::Placement { occurrence, item } => {
                 occurrences.get(occurrence).map(|o| PublishedSource::Placement { occurrence: *o, item: *item })
