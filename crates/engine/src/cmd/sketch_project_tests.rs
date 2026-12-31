@@ -10832,7 +10832,8 @@ fn a_projected_corner_and_edge_are_found_again_when_the_slot_that_split_their_fa
         // The same corner; the edge runs the whole height now.
         let whole = if with.len() == 1 { with.clone() } else { vec![[20.0, 0.0], [20.0, 200.0]] };
         assert_eq!(projected_points(&s), whole, "{pick} without the slot");
-        assert!(!later_asks_to_check(&s), "{pick}: nothing moved, and the edge ends where the piece did");
+        // The corner is where it was. The edge is longer than the piece projected.
+        assert_eq!(later_asks_to_check(&s), with.len() == 2, "{pick} without the slot");
         // The corner and the edge go along, though the saved point stays where it was.
         run(&mut s, "timeline.edit", json!({"feature": "Block", "set": {"width": "25"}}));
         assert_eq!(projected_points(&s), deeper, "{pick} on a deeper block");
@@ -10885,7 +10886,6 @@ fn a_projected_edge_does_not_jump_to_a_stretch_moved_over_its_saved_point() {
     assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 20.0]]);
     set_suppressed(&mut s, "Slot", true);
     assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 60.0]]);
-    assert!(!later_asks_to_check(&s));
     run(&mut s, "parameters.change", json!({"name": "drop", "expression": "100 mm"}));
     let error = later_error(&s);
     assert!(error.contains("projected edge"), "{error}");
@@ -10893,21 +10893,29 @@ fn a_projected_edge_does_not_jump_to_a_stretch_moved_over_its_saved_point() {
     assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 60.0]]);
 }
 
-/// #44659: a piece between two slots is told apart by their walls alone. With both gone nothing but
-/// the saved point says which stretch it was: the edge is found, and the sketch asks to check it.
+/// #44659: a piece between two slots ends on their walls alone. Its name still lists the block's top,
+/// which the piece above the lower slot reached before the second one cut it. With both gone nothing
+/// but the saved point says which stretch it was: the edge is found, and the sketch asks to check it.
 #[test]
 fn a_projected_edge_between_two_slots_is_found_again_with_a_note_to_check_it() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
-    for (name, z) in [("Low", 20), ("High", 50)] {
-        run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 10, "corner": [0, 15, z], "operation": "cut", "name": name}));
+    for round in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 200, "corner": [0, 0, 0], "name": "Block"}));
+        for (name, z) in [("Low", 20), ("High", 50)] {
+            if round {
+                let slot = json!({"base": [-5, 20, z + 5], "axis": [1, 0, 0], "radius": 5, "height": 70, "operation": "cut", "name": name});
+                run(&mut s, "solid.cylinder", slot);
+            } else {
+                run(&mut s, "solid.box", json!({"length": 60, "width": 5, "height": 10, "corner": [0, 15, z], "operation": "cut", "name": name}));
+            }
+        }
+        project_later(&mut s, &json!({"edge": [0, 20, 40]}));
+        assert_eq!(projected_points(&s), [[20.0, 30.0], [20.0, 50.0]], "round: {round}");
+        assert!(!later_asks_to_check(&s), "round: {round}");
+        run(&mut s, "timeline.suppress", json!({"features": ["Low", "High"], "suppressed": true}));
+        assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 200.0]], "round: {round}");
+        assert!(later_asks_to_check(&s), "round: {round}");
     }
-    project_later(&mut s, &json!({"edge": [0, 20, 40]}));
-    assert_eq!(projected_points(&s), [[20.0, 30.0], [20.0, 50.0]]);
-    assert!(!later_asks_to_check(&s));
-    run(&mut s, "timeline.suppress", json!({"features": ["Low", "High"], "suppressed": true}));
-    assert_eq!(projected_points(&s), [[20.0, 0.0], [20.0, 200.0]]);
-    assert!(later_asks_to_check(&s));
 }
 
 /// #44659: the round wall of half a disc, its flat one and its top meet in two corners. With the
