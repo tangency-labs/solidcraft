@@ -49,6 +49,7 @@ pub mod conic_segment;
 pub mod constraint;
 pub mod corner_section;
 pub mod correlation;
+pub mod covariance;
 pub mod cover;
 pub mod csg;
 pub mod curve_joins;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use egui::{Painter, Shape};
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::point_cloud::{ColorBy, Keep, On, PLAIN, PointCloud, Source, VIEW_FILTERS, ViewKeep, byte};
+use solidcraft_engine::doc::point_cloud::{ColorBy, Filter, Keep, On, PLAIN, PointCloud, Source, VIEW_FILTERS, ViewKeep, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
 use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
 
@@ -34,10 +34,12 @@ struct Key {
     color: Option<[u32; 3]>,
     value: Option<String>,
     filtered: [Option<String>; FILTERS],
+    /// Drawn as splats, what crops them: they are filtered as their records are made.
+    splats: Option<Vec<Filter>>,
 }
 
 impl Key {
-    fn of(c: &PointCloud) -> Key {
+    fn of(c: &PointCloud, splats: bool) -> Key {
         let mut data = vec![
             Arc::as_ptr(c.points.values()).cast::<f32>() as usize,
             Arc::as_ptr(&c.colors.0).cast::<u8>() as usize,
@@ -54,12 +56,13 @@ impl Key {
             color: c.color.map(|k| k.map(f32::to_bits)),
             value: c.colored_property().map(str::to_string),
             filtered: std::array::from_fn(|k| c.filters.get(k).map(|f| f.property.clone())),
+            splats: splats.then(|| c.filters.clone()),
         }
     }
 }
 
-/// Records of a cloud's dots, segments and triangles.
-type Records = [Arc<Vec<u8>>; 3];
+/// Records of a cloud's dots, segments, triangles and splats.
+type Records = [Arc<Vec<u8>>; 4];
 
 thread_local! {
     /// Records by cloud id: what they were made from, their version and bytes.
@@ -88,7 +91,10 @@ pub(crate) fn color_range(ctx: &egui::Context, c: &PointCloud) -> Option<[f64; 2
     })
 }
 
-fn records(c: &PointCloud) -> Records {
+fn records(c: &PointCloud, splats: bool) -> Records {
+    if splats {
+        return [Vec::new(), Vec::new(), Vec::new(), crate::splats::records(c)].map(Arc::new);
+    }
     let world: Vec<[f32; 3]> = (0..c.len())
         .map(|i| {
             // Placed in double precision: the cloud's origin may be far from the design's.
@@ -173,7 +179,8 @@ fn records(c: &PointCloud) -> Records {
         fill(&mut cell, values);
         cloud_cell(&mut out[0], &cell);
     }
-    out.map(Arc::new)
+    let [dots, segments, triangles] = out;
+    [dots, segments, triangles, Vec::new()].map(Arc::new)
 }
 
 /// The coloured value and the filtered values of a cell, where it has them.
@@ -252,21 +259,23 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
         solidcraft_engine::view::shown_point_clouds(&app.session)
             .map(|raw_c| {
                 let c = previewed(app, raw_c);
-                let key = Key::of(&c);
-                let (version, [dots, segments, triangles]) = match m.get(&c.id) {
+                let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
+                let drawn = as_drawn(&c, playing);
+                let splats = !app.viewport.no_splats && crate::splats::drawn_as_splats(&drawn);
+                let key = Key::of(&drawn, splats);
+                let (version, [dots, segments, triangles, splats]) = match m.get(&c.id) {
                     Some((k, version, records)) if *k == key => (*version, records.clone()),
                     _ => {
                         let version = VERSION.with(|v| {
                             v.set(v.get() + 1);
                             v.get()
                         });
-                        let records = records(&c);
+                        let records = records(&drawn, splats);
                         m.insert(c.id, (key, version, records.clone()));
                         (version, records)
                     }
                 };
-                let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, &c, playing) }
+                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, splats, style: style(ctx, &c, playing) }
             })
             .collect()
     })

@@ -529,6 +529,7 @@ pub mod space_mouse;
 pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
+mod splats;
 pub mod stand_up;
 pub(crate) mod thickness_job;
 pub(crate) mod verify_job;
@@ -2220,6 +2221,7 @@ impl SolveApp {
         self.viewport.gpu = Some(installed);
         // wgpu rewrites each depth as `2z - w` there.
         self.viewport.rounded_depth = rs.adapter.get_info().backend == egui_wgpu::wgpu::Backend::Gl;
+        self.viewport.no_splats = !solidcraft_viewport_gpu::view::draws_splats(&rs.device);
         self.viewport.gpu_preparing = false;
         self.viewport.tess_ready = tess_ready;
         self.viewport.draw_stats = Some(stats);

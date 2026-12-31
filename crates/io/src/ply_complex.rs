@@ -193,6 +193,14 @@ pub(crate) fn read_ply_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
         }
     }
     let columns: Vec<Column> = columns.into_iter().map(|(_, values, c)| Column { values: Floats(values.into()), ..c }).collect();
+    // A Gaussian splat file has no colours but each splat's constant spherical harmonic.
+    if out.colors.is_none() {
+        let part = |name: &str| columns.iter().find(|c| c.on == On::Point && c.name == name).map(|c| &c.values.0);
+        if let (Some(r), Some(g), Some(b)) = (part("f_dc_0"), part("f_dc_1"), part("f_dc_2")) {
+            let byte = |v: &f32| solidcraft_doc::point_cloud::byte(0.5 + 0.282_094_8 * v);
+            out.colors = Some(r.iter().zip(g.iter()).zip(b.iter()).map(|((r, g), b)| [byte(r), byte(g), byte(b)]).collect());
+        }
+    }
     // Names only for whole-numbered properties the file has, the first comment for each.
     let mut names: Vec<Names> = Vec::new();
     for n in h.comments.iter().filter_map(|c| Names::parse(c)) {
@@ -213,6 +221,15 @@ fn e_max(elements: &[Element]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_splat_files_colours_are_its_constant_harmonics() {
+        let text = "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\n\
+            property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\nend_header\n0 0 0 1.7725 -1.7725 0\n1 0 0 9 -9 0\n";
+        let r = read_ply_cloud(text.as_bytes(), 10).unwrap();
+        assert_eq!(r.colors.unwrap(), [[255, 0, 128], [255, 0, 128]]);
+        assert!(r.complex.column("f_dc_0", On::Point).is_some(), "kept as they are too");
+    }
 
     #[test]
     fn edges_faces_and_every_property_are_kept() {

@@ -21,6 +21,8 @@ pub struct GpuCloud {
     pub dots: Arc<Vec<u8>>,
     pub segments: Arc<Vec<u8>>,
     pub triangles: Arc<Vec<u8>>,
+    /// [`super::SPLAT_SIZE`] bytes per Gaussian splat, written by [`super::splat_record`].
+    pub splats: Arc<Vec<u8>>,
     pub style: CloudStyle,
 }
 
@@ -292,7 +294,15 @@ mod tests {
 
     fn hashed(id: u128) -> u64 {
         let empty = Arc::new(Vec::new());
-        let cloud = GpuCloud { id, version: 1, dots: empty.clone(), segments: empty.clone(), triangles: empty, style: CloudStyle::default() };
+        let cloud = GpuCloud {
+            id,
+            version: 1,
+            dots: empty.clone(),
+            segments: empty.clone(),
+            triangles: empty,
+            splats: Default::default(),
+            style: CloudStyle::default(),
+        };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         hash_clouds(&[cloud], &mut h);
         h.finish()
