@@ -5454,6 +5454,12 @@ mod tests {
         let narrows = "invalid input: the fillet cannot be built: a face beside its edge narrows to a point at (-33.000, -13.000, \
                        12.000), where the edge touches another edge of that face tangentially, so no fillet of any size fits there";
         assert_eq!(crate::dialogs::fillet_plain_error(narrows, false), None);
+        // The kernel's own fault and its work limit are shown as they are, not as "another radius".
+        use solidcraft_engine::kernel::api::{BackendError, OpKind};
+        for error in [BackendError::Fault("the corner did not close".into()), BackendError::OutOfWork { op: OpKind::Fillet, allowed: 5000 }] {
+            let words = solidcraft_engine::kernel::KernelError::from(error).to_string();
+            assert_eq!(crate::dialogs::fillet_plain_error(&words, false), None, "{words}");
+        }
     }
 
     /// #10849: an oversized fillet refusal carrying SMLib's largest fitting size names that size

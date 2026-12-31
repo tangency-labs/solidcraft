@@ -1181,6 +1181,11 @@ pub enum BackendError {
     Numerical(String),
     /// The kernel made something, and it fails the shared check (§7).
     InvalidResult(String),
+    /// The kernel's own defect: it takes this input and should have done it. Plain words for what failed.
+    Fault(String),
+    /// The operation reached the most work the kernel lets one call do (`allowed`, in its own units).
+    /// It says nothing of the input.
+    OutOfWork { op: OpKind, allowed: u64 },
     /// Stopped by the cancel token.
     Cancelled,
     /// The kernel panicked (caught by `guard`).
@@ -1201,6 +1206,8 @@ pub enum BackendError {
 | `NoRoom` | `NoRoom`, `WallsTouch`, `WallFolds { largest }` | where the kernel names it | `Failed`, with the same text as today |
 | `Numerical` | `Status(_)`, `BlendNotCertified` | "numerical failure" | `Failed` |
 | `InvalidResult` | `NotSolid`, `NotSolidBecause(_)`, `Empty` where the input was solid | "invalid result" with the checker's issues | `Failed` |
+| `Fault` | none yet: its defects read as before | an internal failure it names itself | `Failed` ("a fault in the kernel: …") |
+| `OutOfWork` | none yet: its stops read as before | its work limit reached | `Stopped`, naming the limit, with a hint for a fillet or chamfer; never answered by solidcore in a design on a kernel of its own |
 | `Internal` | `guard` | `guard` | `Internal` |
 
 - **The solidcore row is today's mapping, moved, not changed.** The words a user sees on the

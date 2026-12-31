@@ -229,15 +229,21 @@ fn asked<T>(
     let name = kernel.backend().0;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
+    let mut out_of_work = false;
     let answer = || {
         bypassed(|| ask(&*kernel)).transpose().map_err(|e| {
+            out_of_work = matches!(e.kind(), solidcraft_kernel_api::BackendError::OutOfWork { .. });
             for at in e.places() {
                 log::info!("{what}: the kernel {name} failed at {at}");
             }
             crate::KernelError::from(e)
         })
     };
-    let why = match crate::guard(what, answer) {
+    let answer = crate::guard(what, answer);
+    // A kernel out of work stopped by itself, unless the user stopped it too: it goes the way of any
+    // other failure. A design on a kernel of its own reads it; solidcore runs only where it did before.
+    let by_itself = out_of_work && !solidcraft_kernel_api::watch::cancelled();
+    let why = match answer {
         Ok(Some(made)) => {
             counted(what, name, Outcome::Made);
             return Some(Ok(made));
@@ -249,7 +255,7 @@ fn asked<T>(
         }
         // The user stopped the work: no kernel's answer, so nothing to count and nothing for
         // solidcore to run instead.
-        Err(e) if stopped(&e) => return Some(Err(as_a_stop(e))),
+        Err(e) if stopped(&e) && !by_itself => return Some(Err(as_a_stop(e))),
         Err(e) if may_refuse && held_to().is_some() => {
             // The design's own kernel says why it did not make it: its error as it is, so a caller
             // reads its kind and the user its words.
@@ -657,5 +663,34 @@ mod tests {
         for made in in_every_run(&says_so).into_iter().chain(watching(Arc::new(Stop), || in_every_run(&other_words))) {
             assert!(matches!(&made, Err(KernelError::Stopped(_))), "{made:?}");
         }
+    }
+
+    /// A kernel that ran out of the work it allows one call stopped by itself, not for the user: a
+    /// design on that kernel reads its words, solidcore makes the body where it may, and a run that
+    /// refuses the fallback names the kernel. Once the user stopped the work, solidcore does not start.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_kernel_out_of_work_is_no_cancel_and_solidcore_may_run() {
+        use crate::KernelError;
+        use solidcraft_kernel_api::watch::{Watch, watching};
+        use solidcraft_kernel_api::{BackendError, OpKind};
+        struct Stop;
+        impl Watch for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let error = BackendError::OutOfWork { op: OpKind::Sphere, allowed: 5000 };
+        let kernel: Arc<dyn HeldKernel> = Arc::new(Fails(error.clone()));
+        let own = WorkKernel::only(kernel.clone()).run(a_ball).unwrap_err();
+        assert_eq!(own, KernelError::from(error));
+        assert!(own.to_string().contains("the limit is 5000 units"), "{own}");
+        let refused = with(kernel.clone(), || with_fallback(Fallback::Refuse, a_ball)).unwrap_err();
+        assert!(matches!(&refused, KernelError::Refused { kernel, why, .. } if kernel == "fails" && why.contains("5000 units")), "{refused:?}");
+        let ball = || with(kernel.clone(), || with_fallback(Fallback::Solidcore, a_ball));
+        assert!(ball().unwrap().held_body().is_none(), "solidcore's ball");
+        let stopped = watching(Arc::new(Stop), ball);
+        assert!(matches!(&stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
     }
 }

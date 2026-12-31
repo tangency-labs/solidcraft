@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::kernel_stamp::RunsOn;
+use solidcraft_kernel::api::{BackendError, HeldBody, OpKind, Primitive};
 use solidcraft_kernel::held_kernel::WorkKernel;
 
 use crate::Session;
@@ -740,4 +741,87 @@ fn a_fillet_is_reduced_on_the_designs_own_kernel() {
         let name = loopback.name();
         assert_eq!(rounded(RunsOn::only(loopback), commands, &round), (own, Some(name)));
     }
+}
+
+/// The probe, with a limit on the work of one call that a cylinder is past, and a box 7 long too where
+/// `tired` (an older version of it made that one).
+#[derive(Debug)]
+struct LimitedProbe {
+    tired: bool,
+}
+
+impl solidcraft_kernel::api::HeldKernel for LimitedProbe {
+    fn backend(&self) -> solidcraft_kernel::api::BackendId {
+        solidcraft_kernel_probe::ProbeKernel.backend()
+    }
+    fn version(&self) -> Option<String> {
+        solidcraft_kernel_probe::ProbeKernel.version()
+    }
+    fn primitive(&self, p: &solidcraft_kernel::api::Primitive) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        let past = match p {
+            Primitive::Box { a, b } => self.tired && (b.x - a.x).abs() == 7.0,
+            _ => true,
+        };
+        if past {
+            Some(Err(BackendError::OutOfWork { op: OpKind::of_primitive(p), allowed: 5000 }))
+        } else {
+            solidcraft_kernel_probe::ProbeKernel.primitive(p)
+        }
+    }
+    fn restore(&self, stored: &solidcraft_kernel::api::StoredBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        solidcraft_kernel_probe::ProbeKernel.restore(stored)
+    }
+    fn read_form(&self, form: &solidcraft_kernel::api::KernelForm) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        solidcraft_kernel_probe::ProbeKernel.read_form(form)
+    }
+}
+
+/// A design solidcore saved, with a step the designs' kernel runs out of work on, opens whole on
+/// solidcore with the bodies it was saved with, and says which step and what the limit is.
+#[test]
+fn a_step_out_of_work_opens_the_design_with_its_saved_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("both.sc").to_string_lossy().into_owned();
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    run(&mut from, "file.save", json!({"path": path}));
+    let s = solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(LimitedProbe { tired: false }), || {
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        s
+    });
+    let instead = s.doc.runs_on.instead_of().expect("on solidcore instead");
+    let [step] = &instead.steps[..] else { panic!("{:?}", instead.steps) };
+    assert_eq!(step.feature, s.doc.features[1].id);
+    assert!(step.why.contains("needs more work") && step.why.contains("5000 units"), "{}", step.why);
+    assert_eq!(s.model.state().bodies.len(), 2);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// A design saved on a kernel whose later version runs out of work on one of its steps keeps that
+/// step's body as it was saved, and the open says so, with the limit. The body is a box of 7 x 5 x 5 = 175 mm³.
+#[test]
+fn a_step_out_of_work_keeps_the_body_the_kernel_saved() {
+    use solidcraft_doc::kernel_stamp::DesignKernel;
+    let dir = tempfile::tempdir().unwrap();
+    let mut from = on_the_probe();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.box", json!({"corner": [100, 0, 0], "length": 7, "width": 5, "height": 5, "body_name": "Small", "operation": "new"}));
+    let mut doc = (*from.doc).clone();
+    doc.kernel = Some(DesignKernel { route: [("*".to_owned(), "probe".to_owned())].into(), ..Default::default() });
+    let saved = from.doc.runs_on.clone().run(|| from.model.saved(&from.doc)).unwrap();
+    let path = from.doc.runs_on.clone().run(|| crate::cmd::open_kept_tests::with_stale_model(dir.path(), "small.sc", &doc, &saved));
+    let (s, reply) = solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(LimitedProbe { tired: true }), || {
+        let mut s = Session::default();
+        let reply = run(&mut s, "doc.open", json!({"path": path}));
+        (s, reply)
+    });
+    let said = reply["warnings"].to_string();
+    assert_eq!((s.doc.runs_on.name(), not_the_probes(&s)), (Some("probe"), vec![]), "{said}");
+    assert!(said.contains("Box2 can't be rebuilt in this version") && said.contains("needs more work") && said.contains("5000 units"), "{said}");
+    let state = s.model.state();
+    let small = state.body("Small").unwrap_or_else(|| panic!("the saved body is kept: {said}"));
+    let bounds = small.body.exact_bounds().unwrap();
+    assert_eq!(<[f64; 3]>::from(bounds.max - bounds.min), [7.0, 5.0, 5.0], "{said}");
 }

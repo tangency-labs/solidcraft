@@ -8576,6 +8576,12 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
     {
         return Some(FilletRefusal::Plain(tr!("ui.fillet_error_setback_short", least = &format!("{least} mm"))));
     }
+    // The kernel's own fault, and a fillet past its work limit, say in plain words what happened: no
+    // other radius is known to help.
+    use solidcraft_engine::kernel::api::{KERNEL_FAULT, NEEDS_MORE_WORK};
+    if error.contains(KERNEL_FAULT) || error.contains(NEEDS_MORE_WORK) {
+        return None;
+    }
     // A narrow bump in the side it runs along: the refusal says where it is and what helps, which
     // no advice about the radius does (#36318).
     if let Some(note) = solidcraft_engine::doc::bump_note::bump_note(error) {

@@ -32,10 +32,11 @@ pub enum KernelError {
     /// The contact query could not prove whether the bodies meet. Carries the query's bounds in words.
     #[error("the operation failed: {0}")]
     ContactUndecided(String),
-    /// Work that stopped before it gave an answer: cancelled, out of fuel, or a call made inside
-    /// another (solidcore's stops, as its adapter's `ops_failure` reads them). Not a refusal of
-    /// the input: a caller passes it on rather than reading it as an answer. The same words as
-    /// [`KernelError::Failed`] of the same words, so what a user reads is unchanged.
+    /// Work that stopped before it gave an answer: cancelled, out of fuel or of the work a kernel
+    /// allows one call ([`BackendError::OutOfWork`]), or a call made inside another (solidcore's
+    /// stops, as its adapter's `ops_failure` reads them). Not a refusal of the input: a caller
+    /// passes it on rather than reading it as an answer. The same words as [`KernelError::Failed`]
+    /// of the same words, so what a user reads is unchanged.
     #[error("the operation failed: {0}")]
     Stopped(String),
     /// A full check refused a cut at a uniquely identified original target face.
@@ -283,7 +284,9 @@ impl From<BackendError> for KernelError {
             BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
             // A stop, not the kernel's answer about the input; the same words as a failure's.
             e @ BackendError::Cancelled(_) => KernelError::Stopped(e.to_string()),
-            e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
+            // Nor is a call that ran out of work: it says nothing of the input either.
+            e @ BackendError::OutOfWork { .. } => KernelError::Stopped(e.to_string()),
+            e @ (BackendError::Unsupported(_) | BackendError::Fault(_)) => KernelError::Failed(e.to_string()),
             BackendError::Numerical(m) | BackendError::InvalidResult(m) | BackendError::Failed(m) | BackendError::Exchange(m) => {
                 KernelError::Failed(m)
             }
@@ -319,6 +322,34 @@ mod tests {
         assert_eq!(sized.largest_fit(), Some(2.0));
         assert_eq!(KernelError::from(no_room(None)), KernelError::Failed("the walls touch".into()));
         assert_eq!(at(3).to_string(), "edge 3 of operand 0");
+    }
+
+    /// A fault says that it is the kernel's and what failed, also with a place. A call out of work is a
+    /// stop, no answer about the input: its words name the limit, and only a fillet or chamfer is told
+    /// to take fewer edges.
+    #[test]
+    fn a_fault_and_a_call_out_of_work_say_what_they_are() {
+        let fault = BackendError::Fault("the round's corner did not close".into());
+        let words = "the operation failed: a fault in the kernel: the round's corner did not close";
+        assert_eq!(KernelError::from(fault.clone()).to_string(), words);
+        let placed = BackendError::Located { error: Box::new(fault.clone()), at: vec![] };
+        assert_eq!((placed.kind(), KernelError::from(placed.clone()).to_string()), (&fault, words.to_owned()));
+
+        let out = |op| KernelError::from(BackendError::OutOfWork { op, allowed: 1 << 27 });
+        let limit = "needs more work than the kernel allows one operation (the limit is 134217728 units)";
+        for (op, words) in [
+            (crate::OpKind::Fillet, format!("the fillet {limit}. Try fewer edges in one fillet")),
+            (crate::OpKind::Chamfer, format!("the chamfer {limit}. Try fewer edges in one chamfer")),
+            (crate::OpKind::Shell, format!("the shell {limit}")),
+            (crate::OpKind::OffsetFaces, format!("this operation {limit}")),
+        ] {
+            assert_eq!(out(op), KernelError::Stopped(words));
+        }
+        for op in crate::OpKind::ALL {
+            let words = out(*op).to_string();
+            let edges = matches!(op, crate::OpKind::Fillet | crate::OpKind::Chamfer);
+            assert!(words.contains("134217728") && words.contains("fewer edges") == edges, "{op:?}: {words}");
+        }
     }
 
     /// Every kind's words, byte for byte as solidcore's adapter gave them before the error moved
