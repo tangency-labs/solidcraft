@@ -638,12 +638,17 @@ fn viewport_isolate_item(bodies: &[String], placements: &mut crate::dialogs::Pla
     }
 }
 
-/// Build `Show/Hide` and `Isolate` items for a viewport face or edge selection.
+/// Build `Show/Hide`, `Isolate` and, in a placement, `Disable` and `Select All Instances` items
+/// for a viewport face or edge selection.
 fn viewport_visibility_items(app: &SolveApp) -> Vec<Item> {
     // One table of placements for both.
     let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
     let mut out = hide_and_isolate_items(app, &selected_viewport_bodies(app), &mut placements);
-    out.extend(enable_item(app, &viewport_selected_paths(app, &mut placements)));
+    let placed = viewport_selected_paths(app, &mut placements);
+    out.extend(enable_item(app, &placed));
+    if !placed.is_empty() {
+        out.push(cmd(app, "select.components", "Select All Instances"));
+    }
     out
 }
 
@@ -1495,8 +1500,9 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(
                 tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
-            // A section flips from its menu (and its cutting line's) as by a double-click on an
-            // arrow: one `drawing.view.edit` of its line (#32740).
+            // What a section's menu (and its cutting line's) does to the line stands in one submenu.
+            let mut cutting_line = Vec::new();
+            // It flips as by a double-click on an arrow: one `drawing.view.edit` of the line (#32740).
             if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
                 && crate::drawing_workspace::kinds::grips(drawing, *one).is_some()
             {
@@ -1504,7 +1510,7 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 let params = flipped.as_ref().map_or(json!({}), |line| crate::drawing_workspace::section::line_edit(*one, line));
                 let mut item = cmd(app, "drawing.view.edit", tr!(app, "ui.drawing_panel.flip_direction")).with(params).on(flipped.is_ok());
                 item.icon = "pattern_flip".into();
-                v.push(item);
+                cutting_line.push(item);
             }
             // A full section's straight cutting line lines up on the sheet (#33230), one undo step each.
             if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
@@ -1517,8 +1523,11 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 ] {
                     let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
                     item.icon = icon.into();
-                    v.push(item);
+                    cutting_line.push(item);
                 }
+            }
+            if !cutting_line.is_empty() {
+                v.push(Item::submenu("ui.menu.cutting_line", tr!(app, "ui.drawing_panel.cutting_line"), "drawing_section_view", cutting_line));
             }
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
@@ -1879,7 +1888,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")));
         // The bodies of everything selected, as Show/Hide and Opacity take them.
         let touched = touched_bodies(app);
-        v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
+        v.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": touched })));
         v.push(act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": touched })));
         if let [Sel::Face { body, point, .. }] = sel
             && one_flat
@@ -1910,6 +1919,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(cmd(app, "solid.press_pull", "Press Pull"));
         }
         v.push(cmd(app, "select.boundary", "Select Boundary"));
+        let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
+        v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -1953,8 +1964,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             }
         }
         // Enable/Disable beside Isolate, as on a face or an edge.
-        if let Some(enable) = enable_item(app, &viewport_selected_paths(app, &mut placements)) {
-            let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+        let placed = viewport_selected_paths(app, &mut placements);
+        let at = items.iter().position(|item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence").map_or(items.len(), |i| i + 1);
+        if !placed.is_empty() {
+            items.insert(at, cmd(app, "select.components", "Select All Instances"));
+        }
+        if let Some(enable) = enable_item(app, &placed) {
             items.insert(at, enable);
         }
         v.extend(items);
@@ -1963,6 +1978,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({ "visible": all_hidden, "paths": occ_paths })));
         v.push(act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": occ_paths })));
         v.extend(enable_item(app, &occ_paths));
+        v.push(submenus::select(vec![cmd(app, "select.components", "Select All Instances")]));
         if let [path] = occ_paths.as_slice()
             && let Ok(placement) = app.session.occurrence_placement(path)
         {
@@ -2129,7 +2145,7 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
         Item::sep(),
         act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })),
         act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")).with(json!({ "bodies": names })),
-        act("ui.properties", "Properties", "measure").with(json!({ "bodies": names })),
+        act("ui.properties", "Properties", "mass_properties").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })),
         act("ui.sendToSlicer", "Send to Slicer", "export").with(json!({ "bodies": names })).on(crate::dialogs_save_mesh::available(app)),
@@ -2587,7 +2603,7 @@ fn open_body_design_items(app: &SolveApp, bodies: &[String]) -> Vec<Item> {
 /// placement, and "Relink Source…" for it alone when the component is placed more than once.
 fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let Ok(placement) = app.session.occurrence_placement(path) else { return Vec::new() };
-    let mut entries = component_items(app, placement.component, Some(placement.occurrence));
+    let mut entries = component_items(app, placement.component, Some(path));
     let shared_child = app.session.occurrence_scope_count(path).is_ok_and(|n| n > 1);
     if shared_child {
         entries.insert(0, Item::heading("Shared child: edits affect all copies of its parent"));
@@ -2734,6 +2750,11 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             .map_or_else(|| entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len()), |i| i + 1);
         entries.insert(at, enable);
     }
+    // Every placement of the same part, or of each selected one's, before Zoom to Selection.
+    let instances = cmd(app, "select.components", "Select All Instances");
+    let instances = if selected_paths.len() > 1 { instances } else { instances.with(json!({"component": placement.component})) };
+    let at = entries.iter().position(|item| item.id == "ui.zoomTo").unwrap_or(entries.len());
+    entries.insert(at, submenus::select(vec![instances]));
     // One placement of several can show another design on its own, above the row for all of them.
     if app.session.doc.links.contains_key(&placement.component)
         && app.session.doc.occurrences.iter().filter(|o| o.component == placement.component).count() > 1
@@ -2843,9 +2864,24 @@ fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     item
 }
 
+fn placement_order_items(app: &SolveApp, path: &[u64], organize: &mut Vec<Item>) {
+    use solidcraft_engine::doc::placement_order::Order;
+    let Some(current) = crate::browser::placement_order(app, path) else { return };
+    organize.push(Item::sep());
+    for (label, direction) in [
+        (tr!(app, "browser.name_asc"), Order::Ascending),
+        (tr!(app, "browser.name_desc"), Order::Descending),
+        (tr!(app, "browser.manual_order"), Order::Manual),
+    ] {
+        let params = json!({"path": path, "direction": direction});
+        organize.push(cmd(app, "browser.name_order", label).with(params).checked(current == direction));
+    }
+}
+
 /// The everyday actions stay on the menu; the placement, what concerns the component itself,
 /// export and organising the browser tree open in category flyouts.
-fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item> {
+fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
+    let occurrence = path.and_then(|p| p.last()).copied();
     let doc = &app.session.doc;
     let occ = doc.occurrence_of(id);
     let active = app.session.active_component == id;
@@ -2980,7 +3016,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     own.push(Item::sep());
     own.push(act("ui.rename", "Rename", "rename").key("F2").with(json!({ "component": id })));
-    own.push(act("ui.properties", "Properties", "measure").with(json!({ "component": id })));
+    own.push(act("ui.properties", "Properties", "mass_properties").with(json!({ "component": id })));
     if id != 0 {
         own.push(act("ui.partProperties", "ui.part_properties", "settings").with(json!({ "component": id })));
     } else {
@@ -3079,6 +3115,9 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
             )
             .with(json!({ "component": id })),
         );
+    }
+    if let Some(path) = path.or_else(|| (id == 0).then_some(&[][..])) {
+        placement_order_items(app, path, &mut organize);
     }
     organize.push(Item::sep());
     if id == 0 {
@@ -3858,7 +3897,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         "ui.librarySort" => {
             // Picked here, an order sets what the Parts Library's Sort by menu sets.
             if let Some(sort) = p.get("sort").and_then(Value::as_str).and_then(crate::prefs::LibrarySort::from_id) {
-                app.preferences.library_sort = sort;
+                crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
             }
         }
         id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
@@ -3883,6 +3922,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // Moving features into or out of a folder can rebuild them.
         id @ ("solid.convert_blend" | "timeline.move_to_group") => {
             let _ = app.run_heavy(id, p);
+        }
+        crate::paste_job::FEATURES => {
+            crate::paste_job::features(app, None, p, None);
         }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
@@ -5226,6 +5268,7 @@ mod tests {
             "ui.setHome",
             "ui.navigatorStyle",
             "ui.navigatorPosition",
+            "ui.navigatorSize",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",
@@ -7121,6 +7164,54 @@ mod tests {
         run_item(&mut h.app, &edge_isolate, Pos2::ZERO);
         assert!(h.app.session.body_visible("BoxA") && h.app.session.body_visible("BoxB"));
         assert!(!h.app.session.body_visible("BoxC"));
+    }
+
+    /// Every menu of a placement, in the Browser and in the view, selects all of its part's (#30151).
+    #[test]
+    fn a_placements_menus_select_every_instance_of_its_part() {
+        let (mut h, [occ_a, occ_b, occ_c]) = three_component_assembly();
+        let part = h.app.session.occurrence_placement(&[occ_a]).unwrap().component;
+        let copy = h.app.run("occurrence.copy", json!({"component": part, "translate": [0, 90, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+        let placed = |ids: &[u64]| ids.iter().map(|id| Sel::Occurrence { path: vec![*id] }).collect::<Vec<_>>();
+        let row = |h: &Harness, target: &Target| {
+            // One submenu away, never in the first list.
+            let select: Vec<Item> = shown(&h.app, target).into_iter().filter(|i| i.id == "ui.menu.select").collect();
+            assert_eq!(select.len(), 1);
+            assert!(!shown(&h.app, target).iter().any(|i| i.id == "select.components"));
+            let row = select[0].children.iter().find(|i| i.id == "select.components").expect("Select offers Select All Instances").clone();
+            assert_eq!(row.label, "Select All Instances");
+            assert!(row.enabled);
+            row
+        };
+
+        // The Browser row alone, whatever else is selected.
+        h.app.session.selection = placed(&[occ_c]);
+        let browser = row(&h, &Target::Occurrence { path: vec![occ_a] });
+        run_item(&mut h.app, &browser, Pos2::ZERO);
+        assert_eq!(h.app.session.selection, placed(&[occ_a, copy]));
+        assert_eq!(h.app.status.as_ref().map(|s| s.0.as_str()), Some("Instances selected: 2"));
+
+        // Several selected rows: the parts of all of them.
+        h.app.session.selection = placed(&[copy, occ_b]);
+        let several = row(&h, &Target::Occurrence { path: vec![occ_b] });
+        run_item(&mut h.app, &several, Pos2::ZERO);
+        assert_eq!(h.app.session.selection, placed(&[occ_a, occ_b, copy]));
+
+        // In the view: a body of a placement, one of its faces, and the placement itself.
+        let body = h.app.session.occurrence_bodies(&[occ_a], true).unwrap()[0].clone();
+        let face = Sel::Face { body: body.clone(), index: 0, point: cad_values::Vec3::new(0.0, 0.0, 0.0) };
+        for picked in [Sel::Body { name: body }, face, Sel::Occurrence { path: vec![copy] }] {
+            h.app.session.selection = vec![picked.clone()];
+            let view = row(&h, &Target::Viewport);
+            run_item(&mut h.app, &view, Pos2::ZERO);
+            assert_eq!(h.app.session.selection, placed(&[occ_a, copy]), "{picked:?}");
+        }
+
+        // A component picked in the Browser before is let go of: Delete takes the instances only.
+        h.app.tree.picked_components = vec![h.app.session.occurrence_placement(&[occ_c]).unwrap().component];
+        h.app.run("select.components", json!({"component": part})).unwrap();
+        let delete = crate::delete::selection_params(&h.app);
+        assert_eq!((delete["items"].as_array().map(Vec::len), &delete["occurrences"]), (Some(2), &json!([])), "{delete}");
     }
 
     #[test]

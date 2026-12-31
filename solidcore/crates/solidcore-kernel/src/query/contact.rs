@@ -1385,6 +1385,35 @@ pub fn meets_prepared(
     b: &mut Brep,
     tol: f64,
 ) -> Result<Contact> {
+    meets_limited(k, a, pa, b, tol, None)
+}
+
+/// [`meets`] that splits at most `splits` pairs of pieces past the first ones, for a caller
+/// with another way to answer: [`Verdict::Undecided`] where that is not enough.
+///
+/// # Errors
+///
+/// Those of [`meets`].
+pub fn meets_within(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    tol: f64,
+    splits: usize,
+) -> Result<Contact> {
+    let origin = common_origin(k, a, b)?;
+    let pa = Prepared::new(k, a, origin)?;
+    meets_limited(k, a, &pa, b, tol, Some(splits))
+}
+
+fn meets_limited(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    tol: f64,
+    splits: Option<usize>,
+) -> Result<Contact> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -1395,6 +1424,13 @@ pub fn meets_prepared(
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing.
+    let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
+    let first_limit = splits.map_or(FIRST_CONTACT_PAIRS, |more| {
+        pieces(pa)
+            .saturating_mul(pieces(&pb))
+            .saturating_add(more)
+            .min(MAX_CONTACT_PAIRS)
+    });
     let walk = |a: &mut Brep, b: &mut Brep, limit: usize| {
         bracket(
             k,
@@ -1409,8 +1445,9 @@ pub fn meets_prepared(
             &stop,
         )
     };
-    let mut first = walk(a, b, FIRST_CONTACT_PAIRS)?;
-    if !first.3 {
+    let mut first = walk(a, b, first_limit)?;
+    // (a caller with a limit of its own has another way to answer)
+    if !first.3 && splits.is_none() {
         let gap = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)?;
         // A walk that ends leaves the pair undecided where a point of one body can't be placed in
         // or out of the other, and callers choose by that: a Join puts a loose piece with the
