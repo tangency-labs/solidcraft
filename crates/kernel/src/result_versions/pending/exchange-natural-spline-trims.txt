@@ -1,0 +1,1 @@
+exchange: where the faces of an imported part are sewn one by one, an edge the sewing joins is raised to cover its trims, except an edge of more than 256 knots in a part with very long edges (#18923)

@@ -1,1 +1,0 @@
-exchange: a STEP ring on a closed spline whose two ends are a rounding apart comes in as a whole solid with its right volume
