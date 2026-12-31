@@ -23508,8 +23508,10 @@ mod tests {
             AllAreas(f64, usize),
             /// The last step is refused, and its message has this in it.
             Refused(&'static str),
+            /// The last step warns with this in its text, and the rest is as wanted.
+            Warns(&'static str, Box<Want>),
         }
-        use Want::{AllAreas, Areas, Refused, Volume};
+        use Want::{AllAreas, Areas, Refused, Volume, Warns};
 
         struct Row(&'static str, Vec<Vec<Step>>, Want);
 
@@ -23565,6 +23567,7 @@ mod tests {
             let bodies = |n: usize| (st.bodies.len() != n).then(|| format!("{} bodies, not {n}", st.bodies.len()));
             match want {
                 Refused(_) => Some("built, not refused".into()),
+                Warns(_, want) => differs(s, want, scale),
                 AllAreas(all, n) => bodies(*n).or_else(|| {
                     let got = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
                     off("all areas", got, all * scale * scale)
@@ -23603,8 +23606,12 @@ mod tests {
                     (Ok(reply), _) => {
                         // Stitch says of every open sheet that it is open.
                         let said = reply["warning"].as_str().unwrap_or_default();
-                        if !said.is_empty() && !(*command == "surface.stitch" && said.starts_with("Stitch result")) {
-                            return Some(format!("{name}: {command} warns: {said}"));
+                        let fine = match want {
+                            Warns(text, _) if last => said.contains(text),
+                            _ => said.is_empty() || (*command == "surface.stitch" && said.starts_with("Stitch result")),
+                        };
+                        if !fine {
+                            return Some(format!("{name}: {command} warns: {said:?}"));
                         }
                     }
                 }
@@ -24036,7 +24043,7 @@ mod tests {
                         wall("B", [-5.0, -9.5], [-5.0, -7.5], [5.0; 2], [15.0; 2], 0.0),
                         extend("S", json!([[0, -10, 10]]), json!({"up_to": {"body": "B"}})),
                     ],
-                    Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], [1, 0]),
+                    Warns("its edge stays open there", Box::new(Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], [1, 0]))),
                 ),
                 // Any plane through the axis leaves half the cylinder.
                 Row(
