@@ -145,6 +145,12 @@ fn ci_filter(root: &std::path::Path) -> Result<String, String> {
 
 /// The tests of `cargo xtask ci --affected`, with the `side` jobs alongside, graded as [`run`]'s are.
 pub fn run_affected(choice: &crate::affected::Choice, times: &crate::affected::Times, side: Vec<(String, Command)>) -> Result<(), String> {
+    if !choice.has_tests() {
+        // Asked for no test, nextest fails, as it should when a filter misses the ones there are.
+        let failed: Vec<String> =
+            side.into_iter().map(|job| run_job(job, check_status)).filter_map(|(label, r, _)| r.err().map(|e| format!("{label}: {e}"))).collect();
+        return if failed.is_empty() { Ok(()) } else { Err(format!("failed: {}", failed.join(", "))) };
+    }
     let prepared = prepare(choice.build_flags())?;
     let dir = prepared.cargo_metadata.parent().ok_or("nextest metadata has no folder")?;
     let filter = choice.filter(&ci_filter(&crate::root())?, times);
