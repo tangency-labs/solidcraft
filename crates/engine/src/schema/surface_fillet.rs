@@ -63,8 +63,19 @@ pub struct SurfaceFilletParams {
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
-    /// The radius of the rolling ball, a length (> 0).
-    pub radius: LengthExpr,
+    /// The radius of the rolling ball, a length (> 0). Required unless `hold` is given.
+    #[serde(default)]
+    pub radius: Option<LengthExpr>,
+    /// A hold line in place of `radius` (#30367): {"sketch": the sketch, "curves": its curve ids in
+    /// order (a piece in another sketch as {"sketch", "curve"})}, a chain of curves on `a`'s face
+    /// (each point taken to the nearest point of that face) running from one end of the seam to
+    /// the other. The round meets `a` along that line: at each point of it the radius is the
+    /// rolling ball's that touches `a` there and `b` too, so it varies along the seam. The two
+    /// surfaces must meet along one seam between one face of each; a line that touches `b`, crosses
+    /// the seam, turns back along it or stops short of an end of it is refused, saying which. Draw it
+    /// smooth: a slight corner builds, one of more than a degree or so is refused as a corner.
+    #[serde(default)]
+    pub hold: Option<HoldLine>,
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
@@ -83,8 +94,73 @@ pub struct SurfaceFilletParams {
     /// with false such surfaces are refused.
     #[serde(default)]
     pub extend: Option<bool>,
+    /// The round's cross-section, as Fillet's `type` names it. `constant` (the default): a
+    /// circular arc of `radius`. `chord`: a circular arc whose chord, the width across the round
+    /// between where it meets the two surfaces, is `radius`. `curvature` (also `g2`): a
+    /// curvature-continuous (G2) round, meeting the surfaces where a circular one of `radius`
+    /// would and matching their curvature there.
+    #[serde(default, rename = "type")]
+    pub kind: Option<SurfaceFilletTypeParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Fillet's hold line, as given (not `null`): one guide rail, {sketch, curves}, checked as
+/// `features::guide_rails` checks a rail. Whether the sketch and curves exist is the handler's to
+/// check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldLine(pub Value);
+
+impl<'de> Deserialize<'de> for HoldLine {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if !v.is_object() {
+            return Err(D::Error::custom(whole("`hold` must be a hold line: {sketch, curves: [ids]}")));
+        }
+        match super::types::guide_rails_problem(&Value::Array(vec![v.clone()]), None, false) {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(HoldLine(v)),
+        }
+    }
+}
+
+/// Surface Fillet's cross-section, as the handler spells it (any case; `g2` is `curvature`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceFilletTypeParam {
+    Constant,
+    Chord,
+    Curvature,
+}
+
+impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "constant" => Ok(SurfaceFilletTypeParam::Constant),
+                "chord" => Ok(SurfaceFilletTypeParam::Chord),
+                "curvature" | "g2" => Ok(SurfaceFilletTypeParam::Curvature),
+                _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+            },
+            _ => Err(D::Error::custom(whole("`type` must be constant, chord or curvature"))),
+        }
+    }
+}
+
+impl JsonSchema for HoldLine {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "HoldLine".into()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let sketch = generator.subschema_for::<super::types::SketchRef>();
+        schemars::json_schema!({
+            "description": "A hold line: {\"sketch\": the sketch its curves are in, \"curves\": its curve ids in order, 1 to 1000}; a piece drawn in another sketch is {\"sketch\": <sketch>, \"curve\": <id>}, the pieces meeting end to end.",
+            "type": "object",
+            "properties": {"sketch": sketch, "curves": super::types::rail_curves_schema()},
+            "required": ["sketch", "curves"],
+            "additionalProperties": false
+        })
+    }
 }
 
 /// What Surface Fillet leaves of the two surfaces, as the handler spells it (any case).
@@ -110,37 +186,63 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
     }
 }
 
+/// Which surface a two-sided Surface Chamfer's first distance is along, as the handler spells it
+/// (any case).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ChamferReferenceParam {
+    Upward,
+    First,
+    Second,
+}
+
+impl<'de> Deserialize<'de> for ChamferReferenceParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)?.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("upward") => Ok(ChamferReferenceParam::Upward),
+            Some("first") => Ok(ChamferReferenceParam::First),
+            Some("second") => Ok(ChamferReferenceParam::Second),
+            _ => Err(D::Error::custom(whole("`reference` must be upward, first or second"))),
+        }
+    }
+}
+
 /// Bevel the seam between two surface bodies, or between a surface body and a face of a solid
 /// body (`surface.chamfer`, #769): each is cut where the other meets it, keeping the side its
 /// point is on; the kept pieces are sewn into `a`'s body (`b`'s is then gone, with `trim` both)
 /// and the seam is bevelled `distance` back along each surface, or `distance` along the
 /// reference surface and `distance2` along the other, or `distance` along the reference surface
-/// at `angle` to it. The reference surface is not `a` by default: it is whichever of the two
-/// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (+Z);
-/// `flip` takes the one pointing most downward (-Z) instead. A surface may have several faces, as
+/// at `angle` to it. `reference` names the reference surface: `a` (first) or `b` (second), at
+/// every seam. It is not `a` by default (upward): it is whichever of the two
+/// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (along
+/// the design's +Z when the chamfer is made: a part tilted afterwards keeps it as it is, and so
+/// does an edit that leaves both surfaces picked where they were);
+/// `flip` takes the one pointing most downward (-Z) instead (with `reference` first or second, the
+/// other surface). A surface may have several faces, as
 /// for `surface.fillet`: the seam is bevelled across them, the bevels meeting in a mitre at a
 /// sharp edge of one surface. With a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
 /// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). Where they
-/// meet along more than one seam, every seam is bevelled, each with its own bevel and its
-/// reference surface chosen at that seam, so the reference may be `a` at one seam and `b` at
+/// meet along more than one seam, every seam is bevelled, each with its own bevel and, by default,
+/// its reference surface chosen at that seam, so the reference may be `a` at one seam and `b` at
 /// another; under the same `trim` (with `none`, one body per seam, as for `surface.fillet`); if
 /// any seam's bevel does not fit, nothing is made and the refusal names that seam by a point on
 /// it. A seam across several faces must keep one reference surface along its whole length: where
-/// the rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
-/// `angle` is refused, naming the seam (`distance` alone builds it); seams that touch at a point
-/// count as one seam here. Each surface must be kept in
+/// the default rule would pick `a` at some of its edges and `b` at others, a bevel by `distance2` or
+/// `angle` is refused, naming the seam (`distance` alone, or `reference` first or second, builds
+/// it); seams that touch at a point count as one seam here. Each surface must be kept in
 /// one piece, as for `surface.fillet`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
-    /// One of the two faces (not necessarily the reference surface: see `flip`). Its body keeps
+    /// One of the two faces (not necessarily the reference surface: see `reference`). Its body keeps
     /// the result with `trim` both or first.
     pub a: FilletFace,
     /// The other of the two faces.
     pub b: FilletFace,
     /// A length (> 0). Alone: how far back along each of the two surfaces the bevel reaches.
-    /// With `distance2` or `angle`: how far back along the reference surface (the one facing most
-    /// upward, +Z; most downward with `flip`).
+    /// With `distance2` or `angle`: how far back along the reference surface (by default the one
+    /// facing most upward, along the design's +Z when the chamfer is made; most downward with
+    /// `flip`; see `reference`).
     pub distance: LengthExpr,
     /// A length (> 0): how far back along the other surface (not the reference surface) the
     /// bevel reaches. Not with `angle`.
@@ -151,12 +253,22 @@ pub struct SurfaceChamferParams {
     /// Not with `distance2`.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
-    /// Default false: the reference surface (for `distance` with `distance2` or `angle`) is the
-    /// face whose normal at the middle of the seam points most upward (+Z); where there are
+    /// Which surface is the reference, for `distance` with `distance2` or `angle`. `upward` (the
+    /// default): the one facing most upward, as `flip` describes. `first`: `a`; `second`: `b`; each
+    /// at every seam and along all of it, whichever way the surfaces face, also where one of them is
+    /// a solid's face. No effect on an equal bevel (`distance` alone).
+    #[serde(default)]
+    pub reference: Option<ChamferReferenceParam>,
+    /// Default false: with `reference` upward, the reference surface (for `distance` with
+    /// `distance2` or `angle`) is the face whose normal at the middle of the seam points most upward, along the design's +Z when
+    /// the chamfer is made (a part tilted afterwards keeps it); where there are
     /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
     /// another; a seam across several faces whose edges would not all choose the same surface is
     /// refused. Which way a surface's normal points is the way it was made or sewn. True: the face
-    /// pointing most downward (-Z). Where both lean alike, either way takes the same face. No
+    /// pointing most downward (-Z). Where both lean alike in a tilted part, `a` is the reference, so
+    /// there the order of the two decides (with a solid the surface is, in either order; on a seam
+    /// across several faces, the one its other edges have); in a part that is not tilted, the seam's
+    /// first face is. True always swaps the two, also with `reference` first or second. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.
     #[serde(default)]

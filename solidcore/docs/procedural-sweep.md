@@ -167,10 +167,13 @@ There are two nets:
 - **Fitted** (`PathMotion::create`): the net `sweep_scale` skinned. Its parameter across the sweep
   is the skin's chord length: piece k's sections at the end of the pieces before it + their
   averaged normalised chord lengths (`find_nodes`, `chord_parameters`, replaying the skin's
-  `interp_params`). A piece along which the profile's first or last control point stays within
-  `MODEL_TOL` (a horn bend, where the profile's end sits on the arc's centre) has no chord
-  length to rescale G1 derivatives by, so `sweep_scale` skins it at the path's parameters with
-  C1 derivatives instead, and `SweepTrace::path_parameters` says so; its nodes are its path
+  `interp_params`), with the derivatives at its two ends rescaled (G1) so that those of the
+  profile's first and last control points run their whole chord length. Two kinds of piece are
+  skinned at the path's parameters with C1 derivatives instead: one along which the profile's
+  first or last control point stays within `MODEL_TOL` (a horn bend, where the profile's end sits
+  on the arc's centre), which has no chord length to rescale by, and one whose net the rescaled
+  derivatives would fold (`rescaled_rates_fold`: the profile's end nearly stands still on the
+  inside of a bend at the path's end). `SweepTrace::path_parameters` says so; its nodes are its path
   parameters, shifted to follow the piece before. A net whose domain does not end where the
   pieces do has no definition rather than a loose one.
 
@@ -220,7 +223,7 @@ its inner rail collapses to a point. After the continuity partition, the face bu
 at any interior knot iso curve whose positive-weight control points coincide within the
 B-rep tolerance. This leaves the pole on the resulting faces' boundaries, whatever the
 closed profile's seam. A patch whose isos collapse at every knot in a direction, its ends
-included, is thinner than the tolerance there rather than pinched, and stays whole. The exact natural UV trims are retained with `keep_exact_pcurves`,
+included, is thinner than the tolerance there rather than pinched, and stays whole. The faces keep their exact natural UV trims,
 so reprojection cannot choose another parameter at that pole. The rounded-rectangle
 regression checks both profile seams, with and without caps, against analytic area and volume.
 

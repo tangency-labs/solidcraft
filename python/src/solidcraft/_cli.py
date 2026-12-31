@@ -5,9 +5,10 @@
     uvx solidcraft run replay.json --in part.sc
     uvx solidcraft install-cli [--from FILE] [--force]   # put solidcraft-cli in a user bin folder
 
-The binary is the one the client uses (``locate_cli``): ``$SOLIDCRAFT_CLI``, the one downloaded for
-this version, a ``PATH`` one of the same minor version or newer, else this version's own, downloaded
-once (``_download``). With no arguments it prints the CLI's help.
+The binary is the one the client uses (``locate_cli``): ``$SOLIDCRAFT_CLI`` (set to ``package``
+or ``pinned`` to require this package's own version), the one downloaded for this version, a
+``PATH`` one of the same minor version or newer, else this version's own, downloaded once
+(``_download``). With no arguments it prints the CLI's help.
 """
 
 from __future__ import annotations

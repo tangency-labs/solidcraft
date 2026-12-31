@@ -219,6 +219,80 @@ fn spline_knots_that_do_not_fit_the_points_are_refused_and_the_sketch_is_unchang
     }
 }
 
+/// A knot or a weight past what a design file holds (1e9 either way) was taken, and the design
+/// then saved but did not open again: "damaged design: the number 10000000000 is out of range".
+/// It is refused, naming the list, the place in it and the number, and the sketch is unchanged.
+#[test]
+fn a_knot_or_a_weight_beyond_what_a_design_file_holds_is_refused() {
+    let points = json!([[2, 0], [2, 2], [0, 2]]);
+    let cases: Vec<(&str, Value, &str)> = vec![
+        ("a knot of 1e10", json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1e10, 1e10, 1e10]}), "`knots[3]` is 1e10"),
+        ("a knot of -1e300", json!({"points": points, "degree": 2, "knots": [-1e300, 0, 0, 1, 1, 1]}), "`knots[0]` is -1e300"),
+        ("a weight of 1e10", json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 1e10, 1]}), "`weights[1]` is 1e10"),
+    ];
+    for (what, params, said) in cases {
+        let mut s = new_sketch();
+        let before = s.doc.to_json();
+        let err = s.execute(KNOTS_CMD, &params).expect_err(what).to_string();
+        assert!(err.contains(said) && err.contains("1e9"), "{what}: {err}");
+        assert_eq!(s.doc.to_json(), before, "{what}: a refused spline changes nothing");
+    }
+    // The limit itself is a number a file holds: it is taken, and the design opens again.
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 2, "knots": [0, 0, 0, 1e9, 1e9, 1e9]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let saved = s.doc.to_json_checked().unwrap();
+    assert!(solidcraft_doc::Document::from_json(&saved).is_ok(), "a knot at the limit opens again");
+}
+
+/// The refusal names the parameter that is wrong, what it holds and what the points and degree
+/// need, in the command's own words: not solidcore's `invalid value: curve::fit_projection: ...`.
+#[test]
+fn refused_knots_and_weights_name_the_parameter_and_what_it_needs() {
+    let p4 = [[0.0, 0.0], [1.0, 2.0], [2.0, 2.0], [3.0, 0.0]];
+    let p3 = [[2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+    let p6 = [[0, 0], [1, 2], [2, 2], [3, 0], [4, 1], [5, 0]];
+    let p8 = [[0, 0], [1, 2], [2, 2], [3, 0], [4, 1], [5, 0], [6, 1], [7, 0]];
+    let max = solidcraft_sketch::MAX_SPLINE_POINTS;
+    let cases: Vec<(Value, String)> = vec![
+        (json!({"points": p4, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1]}), "`knots` has 7 values, but 4 points at degree 3 need 8 (points + degree + 1)".into()),
+        (json!({"points": p4, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1, 1]}), "`knots` has 9 values, but 4 points at degree 3 need 8 (points + degree + 1)".into()),
+        (json!({"points": p6, "degree": 3, "knots": [0, 0, 0, 0, 0.7, 0.3, 1, 1, 1, 1]}), "`knots` must not decrease, but 0.3 follows 0.7".into()),
+        (
+            json!({"points": p4, "degree": 3, "knots": [0, 0, 0, 0.2, 1, 1, 1, 1]}),
+            "`knots` must start with 4 equal values and end with 4 equal values, the last larger than the first; it starts [0.0, 0.0, 0.0, 0.2] and ends [1.0, 1.0, 1.0, 1.0]".into(),
+        ),
+        (
+            json!({"points": p8, "degree": 3, "knots": [0, 0, 0, 0, 0.5, 0.5, 0.5, 0.5, 1, 1, 1, 1]}),
+            "`knots` has an inner value that repeats more than `degree` (3) times, or equals the first or last value".into(),
+        ),
+        (
+            json!({"points": p3, "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1]}),
+            format!("`points` must hold more than `degree` (3) points and at most {max} for a spline with its own knots; 3 were given"),
+        ),
+        (
+            json!({"points": p3, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 0, 1]}),
+            "`weights` must all be above zero, but `weights[1]` is 0".into(),
+        ),
+        (
+            json!({"points": p3, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 2]}),
+            "`weights` has 2 values, but one for each of the 3 points is needed".into(),
+        ),
+        (
+            json!({"points": p3, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 1e-13, 1]}),
+            "`weights` differ too much: the largest (1) is more than 1e12 times the smallest (0.0000000000001)".into(),
+        ),
+    ];
+    for (params, said) in cases {
+        let mut s = new_sketch();
+        let err = s.execute(KNOTS_CMD, &params).expect_err("refused");
+        let EngineError::BadParams { cmd, msg } = &err else { panic!("{params}: {err:?}") };
+        assert_eq!(cmd, KNOTS_CMD, "{params}");
+        assert_eq!(msg, &said, "{params}");
+        assert!(!err.to_string().contains("fit_projection") && !err.to_string().contains("invalid value"), "{err}");
+    }
+}
+
 #[test]
 fn a_spline_with_its_own_knots_keeps_them_when_a_control_point_is_dragged() {
     let points = issue_points();

@@ -681,6 +681,52 @@ pub fn continuity_over_surfaces(
     Ok(out)
 }
 
+/// How far a curve is from one surface, at `stations` even steps over the part `part` of
+/// `interval` as [`continuity_over_surfaces`] steps (fractions of it, its ends included, each
+/// station's drop starting from the last one's foot): each station's point of the curve dropped on
+/// the surface, and its distance to the foot. The G0 seam of a sheet's side that runs along a
+/// curve with no face beside it (a T-spline side attached to sketch curves). Stations whose drop
+/// fails or whose normal there is zero are left out.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a part not finite; those of the curve's evaluation and the
+/// drop.
+pub fn gap_over_surface(
+    k: &Kernel,
+    curve: &Curve,
+    interval: Extent1d,
+    part: [f64; 2],
+    surface: &Surface,
+    stations: usize,
+) -> Result<Vec<f64>> {
+    let [f0, f1] = part;
+    if !(f0.is_finite() && f1.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a part of a curve that is not finite",
+        ));
+    }
+    let mut out = Vec::new();
+    let mut guess: Option<Point2> = None;
+    for step in fractions(stations, false) {
+        let f = f0 + (f1 - f0) * step;
+        let d = curve.evaluate(k, interval.evaluate(f), 0, true, false)?;
+        let Some(&point) = d.first() else {
+            continue;
+        };
+        if !finite(point) {
+            continue;
+        }
+        let Some(one) = side(k, surface, 1.0, point, guess)? else {
+            continue;
+        };
+        guess = Some(one.uv);
+        out.push(point.distance(one.foot));
+    }
+    Ok(out)
+}
+
 /// The seam of the B-spline surface `surface` closed in `closes` (its boundary rows at both ends
 /// of that parameter one curve: a clamped closed net, as a closed face's record holds it),
 /// measured as [`continuity_over_surfaces`] measures an edge at `stations` even steps of the

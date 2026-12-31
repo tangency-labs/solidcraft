@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.drawing_section.removed": "Removed",
+    "ui.drawing_section.revolved": "Revolved",
+    "ui.drawing_section.step_removed": "Click where the middle of the cut face goes.",
+    "ui.drawing_section.step_revolved": "Click on the side of the line to look from. The cut face is turned into the view."
+  },
+  "ar": {
+    "ui.drawing_section.removed": "منقول",
+    "ui.drawing_section.revolved": "مدوّر في مكانه",
+    "ui.drawing_section.step_removed": "انقر حيث يوضع منتصف وجه القطع.",
+    "ui.drawing_section.step_revolved": "انقر على جانب الخط الذي يُنظر منه. يُدار وجه القطع داخل المسقط."
+  },
+  "de": {
+    "ui.drawing_section.removed": "Herausgezogen",
+    "ui.drawing_section.revolved": "In Ansicht gedreht",
+    "ui.drawing_section.step_removed": "Klicken Sie, wo die Mitte der Schnittfläche liegen soll.",
+    "ui.drawing_section.step_revolved": "Klicken Sie auf die Seite der Linie, von der aus geschaut wird. Die Schnittfläche wird in die Ansicht gedreht."
+  },
+  "he": {
+    "ui.drawing_section.removed": "מוזז",
+    "ui.drawing_section.revolved": "מסובב במקום",
+    "ui.drawing_section.step_removed": "לחצו במקום שבו ימוקם אמצע פאת החתך.",
+    "ui.drawing_section.step_revolved": "לחצו בצד הקו שממנו מביטים. פאת החתך מסובבת לתוך המבט."
+  },
+  "ja": {
+    "ui.drawing_section.removed": "取り出し断面",
+    "ui.drawing_section.revolved": "回転断面",
+    "ui.drawing_section.step_removed": "切断面の中心を置く位置をクリックします。",
+    "ui.drawing_section.step_revolved": "見る側の線の横をクリックします。切断面はビューの中に回転して表示されます。"
+  },
+  "ko": {
+    "ui.drawing_section.removed": "이동 단면",
+    "ui.drawing_section.revolved": "회전 단면",
+    "ui.drawing_section.step_removed": "절단면의 중심이 놓일 곳을 클릭하세요.",
+    "ui.drawing_section.step_revolved": "바라보는 쪽의 선 옆을 클릭하세요. 절단면이 뷰 안으로 회전되어 표시됩니다."
+  },
+  "vi": {
+    "ui.drawing_section.removed": "Mặt cắt rời",
+    "ui.drawing_section.revolved": "Mặt cắt chập",
+    "ui.drawing_section.step_removed": "Nhấp vào nơi đặt tâm của mặt cắt.",
+    "ui.drawing_section.step_revolved": "Nhấp vào phía của đường mà từ đó nhìn vào. Mặt cắt được xoay vào trong hình chiếu."
+  },
+  "zh": {
+    "ui.drawing_section.removed": "移出断面",
+    "ui.drawing_section.revolved": "重合断面",
+    "ui.drawing_section.step_removed": "单击放置断面中心的位置。",
+    "ui.drawing_section.step_revolved": "在线的一侧单击，即观察的一侧。断面旋转到视图内。"
+  }
+}

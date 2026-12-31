@@ -1,4 +1,6 @@
 //! The Align dialog's command: what each From and To pick stands for, and the bodies it moves.
+pub(crate) mod cumulative;
+
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
@@ -6,6 +8,8 @@ use solidcraft_engine::{Sel, Session};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, plane_value, sels};
 use crate::selection::{SelectionExt as _, point_value as pt};
+
+pub(crate) mod frames;
 
 /// The Align dialog's command and its parameters: `solid.align` for bodies, `occurrence.align`
 /// for components.
@@ -72,11 +76,19 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
                 p["body_features"] = json!(features);
             }
         }
-        if *axes != [true; 3] {
+        if *axes != [true; 3] && !frames::enabled(d) {
             p["axes"] = json!(axes);
         }
         p
     };
+    if frames::enabled(d) {
+        if let Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) = sels(d, 2).first()
+            && moved.contains(body)
+        {
+            return Err("the To pick is on a body that moves: pick the target on another body".into());
+        }
+        return frames::command(app, d, p, *components, angle);
+    }
     // Round to round (Gabe, round 3): with both picks ends (a rim, or an end face for its rim) the
     // picked ends meet; with a side face on either, coaxial only: the part keeps its place along
     // the axis. Each pick stands for one of its rims either way. Only Auto (and the round snaps)
@@ -210,6 +222,9 @@ pub(crate) fn objects_tip(components: bool) -> &'static str {
 /// Why Flip has no effect, as a message id: it needs one side that faces a way. `None` while
 /// either side is unpicked or the command cannot be built yet (it says why).
 pub(crate) fn flip_blocked(app: &SolveApp, d: &Dialog) -> Option<&'static str> {
+    if frames::enabled(d) {
+        return (!frames::axes(d)[3..].contains(&true)).then_some("align.axes_tip");
+    }
     let (_, p) = command(app, d).ok()?;
     (!faces_a_way(&p, "from") && !faces_a_way(&p, "to")).then_some("dialog.align_flip_needs")
 }
@@ -296,7 +311,7 @@ fn is_round(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Whether edge `index` of `body` is a circle by its exact curve, whatever the display mesh draws.
-fn is_circle(s: &Session, body: &str, index: usize) -> bool {
+pub(crate) fn is_circle(s: &Session, body: &str, index: usize) -> bool {
     use solidcraft_engine::kernel;
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| matches!(kernel::guard("align edge circle", || Ok(kernel::edge_circle(&b.body, index))), Ok(Some(_))))

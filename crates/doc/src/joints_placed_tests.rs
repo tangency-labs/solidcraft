@@ -155,7 +155,9 @@ fn two_flexible() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -338,7 +340,9 @@ fn two_hinges_in_a_unit() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -464,7 +468,9 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut doc = Document {
         occurrences: vec![
@@ -806,7 +812,9 @@ fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look(
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let n = crate::assembly::MAX_OCCURRENCES as u64;
     let pairs = crate::joints::MAX_JOINTS as u64;
@@ -849,4 +857,18 @@ fn a_subassembly_reach_inside_a_flexible_linked_subassembly_moves_its_joint() {
     let within = reach(&doc, &st, &ask(ReachScope::Subassembly)).expect("so does the subassembly's own joint");
     assert!(!chain.values.is_empty());
     assert_eq!(within.values, chain.values);
+}
+
+#[test]
+fn sides_as_solved_with_reason_separates_elsewhere_from_not_found() {
+    let doc = two_flexible();
+    let st = ModelState::default();
+    let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
+    let bad = JointOrigin::new(10, Snap::Frame { origin: Vec3::ZERO, z: Vec3::ZERO, x: None });
+    let on_base = JointOrigin { occurrence: 10, inside: vec![20], snap: frame() };
+    let on_second = JointOrigin { occurrence: 10, inside: vec![31, 40], snap: frame() };
+    let got = doc.sides_as_solved_with_reason(&st, &[&on_base, &on_second, &bad]);
+    assert!(matches!(got[0], SolvedSide::Resolved(ref o) if o.occurrence == 10 && o.inside.is_empty()), "{got:?}");
+    assert_eq!(got[1], SolvedSide::Elsewhere);
+    assert_eq!(got[2], SolvedSide::NotFound);
 }

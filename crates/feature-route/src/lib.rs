@@ -7,6 +7,7 @@ pub mod shape;
 
 use std::f64::consts::PI;
 
+use cad_geom::cable_split::{Laid, laid_length};
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
@@ -326,6 +327,39 @@ fn rounded_pose(pose: &[Vec3], corners: &[(usize, f64)], build: bool) -> (Rounde
         RoundedOutcome::Fits(length)
     };
     (outcome, built)
+}
+
+/// Length along the route through `pose` from anchor `0` up to anchor `up_to` (inclusive), in mm,
+/// with `corners` rounded where marked. For `up_to == 0` returns `0.0`; for the last anchor
+/// returns the whole route's length. Returns `None` for invalid inputs, when the rounded corners do
+/// not fit at `pose`, or when `up_to` itself is a rounded corner: the route passes beside that
+/// anchor, not through it.
+pub fn prefix_length(pose: &[Vec3], corners: &[(usize, f64)], up_to: usize) -> Option<f64> {
+    if pose.len() < 2 || up_to >= pose.len() || pose.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    if up_to == 0 {
+        return Some(0.0);
+    }
+    if corners.is_empty() {
+        return Some(laid_length(pose[..=up_to].iter().map(|&p| Laid::Point(p))));
+    }
+    valid_corners(pose.len(), corners)?;
+    if corners.iter().any(|&(corner, _)| corner == up_to) {
+        return None;
+    }
+    let (outcome, built) = rounded_pose(pose, corners, true);
+    let RoundedOutcome::Fits(total) = outcome else {
+        return None;
+    };
+    if up_to + 1 == pose.len() {
+        return Some(total);
+    }
+    let laid = pose.iter().zip(&built).take(up_to + 1).map(|(&point, corner)| match corner {
+        Some(arc) => Laid::Corner { from: arc.from, to: arc.to, length: arc.radius * arc.sweep },
+        None => Laid::Point(point),
+    });
+    Some(laid_length(laid))
 }
 
 /// One pose's rounded centreline, as the ordered polyline the view draws: each anchor the
@@ -1047,5 +1081,26 @@ mod tests {
         assert!(rounded(&three, &[(1, 1.0), (1, 2.0)]).is_none());
         assert!(rounded(&three, &[(1, 0.0)]).is_none());
         assert!(rounded(&three, &[(1, f64::NAN)]).is_none());
+    }
+
+    #[test]
+    fn prefix_length_matches_straight_and_rounded_subpaths() {
+        let straight = [Vec3::ZERO, Vec3::new(120.0, 0.0, 0.0), Vec3::new(200.0, 0.0, 0.0)];
+        assert_eq!(super::prefix_length(&straight, &[], 0), Some(0.0));
+        assert_eq!(super::prefix_length(&straight, &[], 1), Some(120.0));
+        assert_eq!(super::prefix_length(&straight, &[], 2), Some(200.0));
+        assert_eq!(super::prefix_length(&straight, &[], 3), None);
+
+        // L-bend with R5 rounded corner at anchor 1, then a straight leg to anchor 3.
+        let bent = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 0.0), Vec3::new(10.0, 30.0, 0.0)];
+        let corners = [(1, 5.0)];
+        // The route rounds past anchor 1, so no length along it ends there.
+        assert_eq!(super::prefix_length(&bent, &corners, 1), None);
+        // Up to anchor 2: 5 mm straight + 5*pi/2 arc + 15 mm straight = 20 + 5*pi/2.
+        let to_2 = super::prefix_length(&bent, &corners, 2).unwrap();
+        assert!((to_2 - (20.0 + 5.0 * PI / 2.0)).abs() < 1e-12, "{to_2}");
+        // Up to anchor 3 (full length): 30 + 5*pi/2.
+        let full = super::prefix_length(&bent, &corners, 3).unwrap();
+        assert!((full - (30.0 + 5.0 * PI / 2.0)).abs() < 1e-12, "{full}");
     }
 }

@@ -157,7 +157,7 @@ form_case!(fillet, "sketch.fillet", ["Radius"]);
 form_case!(chamfer_equal, "sketch.chamfer.equal_distance", ["Chamfer Type", "Distance"]);
 form_case!(chamfer_two, "sketch.chamfer.two_distance", ["Chamfer Type", "Distance 1", "Distance 2"]);
 form_case!(chamfer_angle, "sketch.chamfer.distance_angle", ["Chamfer Type", "Distance 1", "Angle"]);
-form_case!(equation_curve, "sketch.equation_curve", ["Form", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
+form_case!(equation_curve, "sketch.equation_curve", ["Form", "Coordinates", "x(t)", "y(t)", "Start", "End", "Tolerance"]);
 
 /// #32977: the Equation Curve window is two cards wide, so a formula with a few parameter names
 /// in it can be read; the other sketch windows keep a card's width.
@@ -284,7 +284,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
 
     let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
     assert!(matches!(d.kind, Kind::SketchIntersect { bodies: true, projection_link: true, construction: false }));
-    assert_eq!(d.inputs[0].accept, super::BODIES);
+    assert_eq!(d.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     assert!(scenario::rect_of("dialog:row:ui.sketch_intersect_geometry").is_some());
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
@@ -296,7 +296,7 @@ fn intersect_dialog_filters_geometry_or_whole_bodies_and_controls_projection_lin
     assert!(h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
     h.step(&json!({"click":{"handle":"dialog:Selection Filter"}})).unwrap();
     h.step(&json!({"click":{"handle":"dialog:Selection Filter:Bodies"}})).unwrap();
-    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, super::BODIES);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: "Post".into() }]);
     h.step(&json!({"click":{"handle":"dialog:Projection Link"}})).unwrap();
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::SketchIntersect { projection_link: false, .. }));
@@ -345,7 +345,12 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
 
     h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
     let d = h.app.dialog.as_ref().unwrap();
-    let [Sel::ExternalSketchCurve { sketch, id }] = d.inputs[0].items.as_slice() else { panic!("the side is picked: {:?}", d.inputs[0].items) };
+    // Intersect takes axes too (#40752), so a straight side comes as Project picks it: the
+    // curve with its sketch. The command it sends is the same.
+    let (sketch, id) = match d.inputs[0].items.as_slice() {
+        [Sel::ExternalSketchCurve { sketch, id }] | [Sel::SketchCurve { id, sketch: Some(sketch) }] => (sketch, id),
+        other => panic!("the side is picked: {other:?}"),
+    };
     assert_eq!(*sketch, rectangle);
     let cmds = apply_commands(&h.app, d).unwrap();
     assert_eq!(
@@ -364,6 +369,49 @@ fn intersect_dialog_takes_a_line_of_another_sketch() {
     let at: Vec<_> = sk.sketch.link_points(link).iter().filter_map(|p| sk.sketch.point(*p)).map(|p| sk.plane.to_world(p)).collect();
     assert_eq!(at.len(), 1, "{at:?}");
     assert!(at[0].dist(cad_values::Vec3::new(20.0, 0.0, 0.0)) < 1e-6, "{at:?}");
+}
+
+/// #40752: Intersect takes a construction plane and an axis. A click on a plane 10 above XY picks
+/// it (it used to act like a click on empty space), and OK lays the line where it crosses the
+/// sketch on XZ, linked to the plane; a click on the Y axis picks it too, as `{axis}`.
+#[test]
+fn intersect_dialog_takes_a_construction_plane_and_an_axis_40752() {
+    let mut h = Harness::new();
+    let plane = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Plane1"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+    h.app.run("view.home", json!({})).unwrap();
+    h.app.start("sketch.intersect");
+    h.settle();
+    let d = h.app.dialog.as_ref().expect("Intersect opens an options dialog");
+    assert_eq!(d.inputs[0].accept & (crate::selection::PLANES | crate::selection::AXES), crate::selection::PLANES | crate::selection::AXES);
+
+    h.step(&json!({"click":{"world":[4,4,10]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let [Sel::Plane { feature, .. }] = d.inputs[0].items.as_slice() else { panic!("the plane is picked: {:?}", d.inputs[0].items) };
+    assert_eq!(*feature, Some(plane));
+    let [(command, params)] = apply_commands(&h.app, d).unwrap().try_into().unwrap();
+    assert_eq!(command, "sketch.intersect");
+    assert_eq!(params["refs"].as_array().unwrap().len(), 1, "{params}");
+    assert!(params["refs"][0]["plane"].is_string(), "{params}");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let state = h.app.session.world_state().unwrap();
+    let sk = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.sketch.links.len(), 1);
+    let link = &sk.sketch.links[0].id;
+    let at: Vec<_> = sk.sketch.link_points(link).iter().filter_map(|p| sk.sketch.point(*p)).map(|p| sk.plane.to_world(p)).collect();
+    assert_eq!(at.len(), 2, "{at:?}");
+    assert!(at.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 10.0).abs() < 1e-9), "{at:?}");
+
+    h.app.start("sketch.intersect");
+    h.settle();
+    h.step(&json!({"click":{"world":[0,6,0]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let [Sel::Axis { name, .. }] = d.inputs[0].items.as_slice() else { panic!("the axis is picked: {:?}", d.inputs[0].items) };
+    assert_eq!(name, "Y");
+    let [(_, params)] = apply_commands(&h.app, d).unwrap().try_into().unwrap();
+    assert_eq!(params["refs"][0]["axis"], "Y", "{params}");
 }
 
 /// A Project of an edge and a vertex beside it names both in the status line: the curve, and
@@ -401,7 +449,7 @@ fn project_dialog_keeps_geometry_targets_and_can_project_whole_bodies_unlinked()
 
     let d = h.app.dialog.as_ref().expect("Project opens an options dialog");
     assert!(matches!(d.kind, Kind::SketchProject { bodies: true, projection_link: true, construction: false }));
-    assert_eq!(d.inputs[0].accept, super::BODIES);
+    assert_eq!(d.inputs[0].accept, crate::selection::BODY_OR_FEATURE);
     assert_eq!(d.inputs[0].items, vec![Sel::Body { name: "Plate".into() }]);
     assert!(scenario::handle_at("dialog:Selection Filter").is_some());
     assert!(scenario::rect_of("dialog:row:Projection Link").is_some());
@@ -569,6 +617,26 @@ fn apply_commits_once_keeps_values_and_waits_for_new_selection_ok_closes() {
         h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none(), "{command}: OK closes");
+    }
+}
+
+/// OK in the Offset dialog follows the drawing line type, as the command does (#37055): construction
+/// curves in Construction mode, normal ones in Normal mode and in Centerline mode.
+#[test]
+fn ok_in_the_offset_dialog_follows_construction_mode() {
+    for (mode, construction) in [(1, true), (0, false), (2, false)] {
+        let mut h = fixture();
+        crate::sketch_palette::set_mode(&mut h.app, mode);
+        let sketch = |h: &Harness| h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap().clone();
+        let before = sketch(&h).curves.len();
+        h.app.dialog = Some(picked(&h, "sketch.offset"));
+        h.settle();
+        h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "mode {mode}: {:?}", h.app.status);
+        let made = sketch(&h).curves.split_off(before);
+        assert!(!made.is_empty() && made.iter().all(|c| c.construction == construction), "mode {mode}: {made:?}");
+        crate::sketch_palette::set_mode(&mut h.app, 0);
     }
 }
 
@@ -1371,6 +1439,66 @@ fn equation_curve_window_lifts_the_curve_with_z_in_a_3d_sketch() {
     assert_eq!(sk.equations.len(), 1, "one curve, one equation");
 }
 
+/// Choose `name` in the window's Coordinates list.
+fn pick_coordinates(h: &mut Harness, name: &str) {
+    for handle in ["dialog:Coordinates".to_string(), format!("dialog:Coordinates:{name}")] {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        h.settle();
+    }
+}
+
+/// The window's Coordinates (#35574): spherical ones name the rows after their formulas and start
+/// with a curve of their own, OK draws it, and the window reopens on them.
+#[test]
+fn equation_curve_window_takes_spherical_coordinates_in_a_3d_sketch() {
+    let mut h = fixture();
+    h.app.run("sketch.options", json!({"sketch_3d": true})).unwrap();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    pick_coordinates(&mut h, "Spherical");
+    for row in ["r(t)", "theta(t)", "phi(t)"] {
+        assert!(scenario::rect_of(&format!("dialog:row:{row}")).is_some(), "{row}");
+    }
+    assert!(scenario::rect_of("dialog:row:x(t)").is_none(), "the rows are named after the coordinates");
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the curve is made");
+    let sid = h.app.session.active_sketch.unwrap();
+    let eq = h.app.session.doc.sketch(sid).unwrap().equations.first().cloned().expect("an equation curve");
+    assert_eq!(eq.coordinates, solidcraft_engine::sketch::Coordinates::Spherical);
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.z.as_deref()), (Some("20"), "t / 2", Some("t")));
+    assert!(crate::sketch_modify_ui::edit_equation(&mut h.app, &eq.curve));
+    h.settle();
+    assert!(scenario::rect_of("dialog:row:theta(t)").is_some(), "reopens in its coordinates");
+    // A formula somebody wrote stays when the coordinates change.
+    let Some(Kind::SketchModify(Mod::Equation { x, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+    *x = "30".into();
+    h.settle();
+    pick_coordinates(&mut h, "Cylindrical");
+    let Some(Kind::SketchModify(Mod::Equation { x, y, z, .. })) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("no equation window") };
+    assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("30", "t / 2", "t"));
+}
+
+/// On the plane the choice is between x, y and polar coordinates (#35574).
+#[test]
+fn a_plane_sketchs_equation_window_takes_polar_coordinates() {
+    let mut h = fixture();
+    h.app.start("sketch.equation_curve");
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:Coordinates"}})).unwrap();
+    h.settle();
+    assert!(scenario::rect_of("dialog:Coordinates:Polar").is_some() && scenario::rect_of("dialog:Coordinates:Spherical").is_none());
+    h.step(&json!({"click": {"handle": "dialog:Coordinates:Polar"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "the curve is made");
+    let sid = h.app.session.active_sketch.unwrap();
+    let eq = h.app.session.doc.sketch(sid).unwrap().equations.first().cloned().expect("an equation curve");
+    assert_eq!(eq.coordinates, solidcraft_engine::sketch::Coordinates::Cylindrical);
+    assert_eq!((eq.x.as_deref(), eq.y.as_str(), eq.z), (Some("t / 9"), "t", None));
+}
+
 /// A plane sketch's window offers no z(t): its curves stay on the plane.
 #[test]
 fn a_plane_sketchs_equation_window_offers_no_z() {
@@ -1378,6 +1506,13 @@ fn a_plane_sketchs_equation_window_offers_no_z() {
     h.app.start("sketch.equation_curve");
     h.settle();
     assert!(scenario::rect_of("dialog:row:z(t)").is_none(), "no z(t) on the plane");
+    // One left from a 3D curve shows until it is cleared, as OK would send it (#35574).
+    for (left, shown) in [("t", true), ("", false)] {
+        let Some(Kind::SketchModify(Mod::Equation { z, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no equation window") };
+        *z = left.into();
+        h.settle();
+        assert_eq!(scenario::rect_of("dialog:row:z(t)").is_some(), shown, "z(t) = {left:?}");
+    }
     h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
     h.settle();
 }

@@ -81,6 +81,9 @@ impl Binomials {
     }
 }
 
+/// The rows [`Bernstein2::values_on`] keeps on hand for a low degree.
+const LOW_ROWS: usize = 8;
+
 /// A tensor-product Bernstein polynomial on `[0, 1]^2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bernstein2 {
@@ -459,8 +462,23 @@ impl Bernstein2 {
         if bu.len() != self.du + 1 || bv.len() != self.dv + 1 {
             return None;
         }
+        // a low degree's rows in a small array: clearing one for the highest degree the forms
+        // take cost more than the product itself
+        if self.du < LOW_ROWS {
+            self.values_by_rows::<N, LOW_ROWS>(bu, bv)
+        } else {
+            self.values_by_rows::<N, { MAX_DEGREE + 1 }>(bu, bv)
+        }
+    }
+
+    /// [`Self::values_on`] with room for `ROWS` rows of coefficients, at least `du + 1`.
+    fn values_by_rows<const N: usize, const ROWS: usize>(
+        &self,
+        bu: &[[f64; N]],
+        bv: &[[f64; N]],
+    ) -> Option<[[f64; N]; N]> {
         // along v first: row k of the coefficients at every vs[j]
-        let mut along_v = [[0.0; N]; MAX_DEGREE + 1];
+        let mut along_v = [[0.0; N]; ROWS];
         for (row, out) in self.rows().zip(along_v.iter_mut()) {
             for (&cj, b) in row.iter().zip(bv) {
                 for (o, &bj) in out.iter_mut().zip(b) {
@@ -845,6 +863,25 @@ impl Bounded {
         let f = self.f.restrict(0.0, 1.0, v0, v1);
         let (_, dv) = f.degrees();
         let err = rounded_up(self.err + gamma(dv) * self.f.max_abs_coefficient());
+        Self { f, err }
+    }
+
+    /// The polynomial on `[u0, u1] x [v0, v1]` (inside the square), reparametrised to the
+    /// unit square ([`Bernstein2::restrict`]): at most two de Casteljau splits in each
+    /// parameter, `2 (du + dv)` levels in all, each a convex combination `(1 - t) a + t b`
+    /// rounded three times (`1 - t`, the products, the sum; `gamma(3)` of the coefficients'
+    /// size) that carries the error with weights summing to within `gamma(1)` of one. The
+    /// split points are rounded, so the polynomial is that on a box within a few ulps of the
+    /// one asked for; a caller that must cover a box widens it by that much.
+    #[must_use]
+    pub fn restrict(&self, u0: f64, u1: f64, v0: f64, v1: f64) -> Self {
+        let f = self.f.restrict(u0, u1, v0, v1);
+        let (du, dv) = f.degrees();
+        let levels = 2 * (du + dv);
+        let err = rounded_up(
+            self.err * (1.0 + gamma(levels))
+                + gamma(3 * levels) * self.f.max_abs_coefficient().max(f.max_abs_coefficient()),
+        );
         Self { f, err }
     }
 
