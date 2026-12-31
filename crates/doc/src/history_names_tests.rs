@@ -24,6 +24,17 @@ fn piece_names_parse_into_stem_and_bounding_faces() {
     assert_eq!(strip_piece("#[]"), "#[]");
 }
 
+/// The pieces a Split Face or a Fold makes had names told by the rims around them, and are told by
+/// their side of the cut now: those rims are no earlier name of a converted sheet's rim (#42684).
+#[test]
+fn a_cut_pieces_neighbours_are_no_rim_by_the_bend() {
+    let piece = "F2:top#[F3:end0:F1:-y]";
+    assert!(names_rim_by_bend(piece, "F2:top#[F3:side(F1:+x|F1:-y)]"));
+    assert!(!names_rim_by_bend(piece, "F2:top:split:1"));
+    assert!(!names_rim_by_bend(piece, "F2:top:fold:3"));
+    assert!(names_rim_by_bend("F3:far:F1:-y", "F3:side(F1:+z|F1:-y)"));
+}
+
 fn named(names: &[&str]) -> Vec<Named> {
     names.iter().map(|n| Named { name: n.to_string(), verified: true, ..Named::default() }).collect()
 }
@@ -289,6 +300,25 @@ fn two_rounds_of_one_fillet_made_one_face_are_named_the_same_in_either_order() {
     let other = "F5:blend(F2:side:l1|F2:side:l2)";
     let m = merged(named(&[other, a]), 9).unwrap();
     assert_eq!((m.name.as_str(), m.synonyms.len(), m.aliases.as_slice()), (other, 0, [a.to_string()].as_slice()));
+}
+
+/// A round keeps the names it had before its wall was laid out anew (#26530) when it is joined with
+/// its twin, as it keeps its own; where both took part of the place of one round, the joined one is
+/// still a part. A face joined that is no twin leaves its earlier names behind.
+#[test]
+fn two_rounds_made_one_face_keep_the_earlier_names_of_both() {
+    let (a, b, wall) = ("F3:blend(F2:side:s4|F2:top)", "F3:blend(F2:side:s5|F2:top)", "F8:side:s7");
+    let (was_a, was_b, shared) = ("F3:blend(F2:side:s1|F2:top)", "F3:blend(F2:side:s2|F2:top)", "F3:blend(F2:side:s3|F2:top)");
+    let mut faces = named(&[b, a, wall]);
+    faces[0].earlier = [(was_b.to_string(), true), (shared.to_string(), false)].into();
+    faces[1].earlier = [(was_a.to_string(), true), (shared.to_string(), false)].into();
+    faces[2].earlier = [("F8:side:s6".to_string(), true)].into();
+    let names = qualify(vec![merged(faces, 9).unwrap()], &[]);
+    assert_eq!(names.faces[0], a);
+    for (saved, level) in [(b, Match::Exact), (was_a, Match::Exact), (was_b, Match::Exact), (shared, Match::Piece), (wall, Match::Alias)] {
+        assert_eq!(matches(&names, 0, saved), Some(level), "{saved}");
+    }
+    assert_eq!(matches(&names, 0, "F8:side:s6"), None);
 }
 
 /// Two rounds joined into one face, named after the first and answering to the second.
@@ -935,7 +965,7 @@ mod one_pass_lineage {
     /// A lineage over bodies of the model whose history is `history`.
     fn over_bodies(history: History) -> Lineage {
         let operands = (0..history.operands).map(|i| Arc::new(Operand::Body(format!("B{i}")))).collect();
-        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None }
+        Lineage { history, operands, cap_pieces: Vec::new(), pieces: None, placed: Vec::new() }
     }
 
     fn of(body: &Body, name: &str) -> Lineage {
@@ -1150,7 +1180,7 @@ fn a_stitched_wall_answers_to_its_place_in_kept_names_too() {
         "counters": {"c": 1, "k": 1},
     });
     let xy = json!({"type": "origin", "name": "XY"});
-    let doc = json!({"format": "solidcraft/102", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
+    let doc = json!({"format": "solidcraft/107", "units": "mm", "name": "tube", "next_id": 7, "params": [], "features": [
         {"id": 1, "name": "Low", "type": "sketch", "plane": xy, "sketch": circle},
         {"id": 2, "name": "High", "type": "sketch", "plane": {"type": "offset", "base": xy, "distance": "10"}, "sketch": circle},
         {"id": 3, "name": "Walls", "type": "surface_extrude", "sketch": 1, "profiles": {"type": "all"}, "body_names": ["Walls"],

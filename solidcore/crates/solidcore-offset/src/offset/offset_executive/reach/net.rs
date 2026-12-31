@@ -85,6 +85,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// every meeting is proved by its Krawczyk box).
 const GUESS_GRID: u32 = 8;
 
+/// The most boxes [`Net::runs_one_way`] cuts a net's parameters into in one direction.
+const ONE_WAY_BOXES: usize = 1024;
+
 /// The most pieces [`rows_coincide`] proves two boundary rows one over before it gives up.
 const ROW_PIECES: usize = 4096;
 
@@ -1189,7 +1192,7 @@ impl Net {
     /// # Errors
     ///
     /// A cancel, or those of the derivation that stop the operation.
-    fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
+    pub(super) fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
         if self.axis.is_some() {
             return Ok(self.axis);
         }
@@ -1472,6 +1475,64 @@ impl Net {
             rho: square.sqrt() + Ivl::new(-dr, dr),
             h: h + Ivl::new(-dh, dh),
         }))
+    }
+
+    /// Whether the net is proved to rise, or to fall, along `normal` all the way in one of its
+    /// parameter directions: each of its lines in that direction then meets a plane across `normal`
+    /// at most once, on the net and on its straight continuation. The partial's sign is enclosed over
+    /// boxes, each halved both ways where it is not decided, at most [`ONE_WAY_BOXES`] of them.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    #[allow(clippy::many_single_char_names)] // a box of the parameters and its middle
+    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        for along_u in [true, false] {
+            // which way it runs: as at the middle of the first box
+            let mut way: Option<f64> = None;
+            let mut boxes = vec![[u0, u1, v0, v1]];
+            let mut seen = 0_usize;
+            let proved = loop {
+                let Some([a, b, c, d]) = boxes.pop() else {
+                    break true;
+                };
+                seen += 1;
+                let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
+                // a middle that runs the other way, or level (round the axis, along an extrusion's
+                // outline), is no proof: the boxes need not be used up on it
+                let Some((about, su, sv)) = self.at(u, v)? else {
+                    break false;
+                };
+                let slope = (if along_u { su } else { sv }).dot(normal);
+                let way = *way.get_or_insert_with(|| slope.signum());
+                let runs_on = slope * way > 0.0;
+                if !runs_on {
+                    break false;
+                }
+                let decided = self
+                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, Some(about))?
+                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)))
+                    .is_some_and(|rate| {
+                        if way > 0.0 {
+                            rate.lo > 0.0
+                        } else {
+                            rate.hi < 0.0
+                        }
+                    });
+                if decided {
+                    continue;
+                }
+                if seen + boxes.len() + 4 > ONE_WAY_BOXES {
+                    break false;
+                }
+                boxes.extend([[a, u, c, v], [u, b, c, v], [a, u, v, d], [u, b, v, d]]);
+            };
+            if proved {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the net is taken offset from its stored control net.
@@ -2444,12 +2505,14 @@ fn intersect3(a: I3, b: I3) -> I3 {
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
-/// `guess` (falling back to the grid when Newton fails or jumps to a far branch).
+/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere, on
+/// an open net, or jumps to a far branch).
 fn solve_line_root(
     net: &Net,
     mx0: Vec3,
     mu: Vec3,
     guess: &Cell<Option<[f64; 3]>>,
+    near: bool,
 ) -> Result<Option<LineRoot>> {
     let at = |y: [f64; 3]| -> Result<Linearised<3>> {
         let [a, b, tau] = y;
@@ -2483,33 +2546,48 @@ fn solve_line_root(
             None => return Ok(None),
         },
     };
+    // Newton stops where its steps no longer shrink, which from a start far from any crossing can
+    // be where the line does not meet the net at all: no root
+    let meets = |y: [f64; 3]| -> Result<bool> {
+        let off = at(y)?.map(|([x, y, z], _)| Vec3::new(x, y, z).length());
+        Ok(off.is_some_and(|off| off <= net.tolerance))
+    };
     let mut root = newton(start, &at, &inverse_of_columns3)?;
+    // (a start carried from a distant piece that leads nowhere is no start to carry on either. Not
+    // on a net closed round its turn: the grid's point nearest the line can be the one across the
+    // turn, which the line meets too, and a wall reached to there was carried on by the whole turn's
+    // width and closed on itself no more. There the piece is left undecided and halved)
+    let closed = net.is_closed();
+    if let (Some(y), true) = (root, near && carried.is_some() && !closed) {
+        if !meets(y)? {
+            root = None;
+        }
+    }
     if root.is_none() && carried.is_some() {
         if let Some(g) = first(net)? {
             root = newton(g, &at, &inverse_of_columns3)?;
         }
     }
-    // On a closed net (e.g. a periodic spline extrusion), jumping between distant pieces
-    // in `interval_maximum`'s heap can carry a warm start from the opposite side of the
-    // loop and converge to a far crossing. When `|tau|` jumps far past the carried root's,
-    // also try Newton from the nearest point on the net and keep the nearer crossing.
-    if net.is_closed() {
-        if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
-            if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
-                let near_uv = if net.offset.is_some() {
-                    net.foot(mx0, None)?.map(|[a, b]| (a, b))
-                } else {
-                    net.nearest_on_grid(mx0)?
-                };
-                if let Some((a, b)) = near_uv {
-                    if let Some((p, _, _)) = net.at(a, b)? {
-                        if let Some(near) =
-                            newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
-                        {
-                            let [_, _, tau_n] = near;
-                            if tau_n.abs() < tau_r.abs() {
-                                root = Some(near);
-                            }
+    // Jumping between distant pieces in `interval_maximum`'s heap can carry a start from the
+    // opposite side of a closed net's loop, or from the other end of an open net's edge, and
+    // converge to a far crossing (on an open net, one of its extension). When `|tau|` jumps far
+    // past the carried root's, also try Newton from the nearest point on the net and keep the
+    // nearer crossing.
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried.filter(|_| near), root) {
+        if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
+            let near_uv = if net.offset.is_some() {
+                net.foot(mx0, None)?.map(|[a, b]| (a, b))
+            } else {
+                net.nearest_on_grid(mx0)?
+            };
+            if let Some((a, b)) = near_uv {
+                if let Some((p, _, _)) = net.at(a, b)? {
+                    if let Some(near) =
+                        newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
+                    {
+                        let [_, _, tau_n] = near;
+                        if tau_n.abs() < tau_r.abs() && (closed || meets(near)?) {
+                            root = Some(near);
                         }
                     }
                 }
@@ -2549,7 +2627,7 @@ pub(super) fn line_meets(
 ) -> Result<Option<Ivl>> {
     let (x0, u) = line;
     let (mx0, mu) = mid;
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, net.is_closed())? else {
         return Ok(None);
     };
     let value = |y: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
@@ -2586,7 +2664,7 @@ pub(super) fn line_meets_piece(
     guess: &Cell<Option<[f64; 3]>>,
 ) -> Result<Option<(Ivl, Option<Ivl>)>> {
     let (mx0, mu) = (piece.mid_x0, piece.mid_u);
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, true)? else {
         return Ok(None);
     };
     let [a_m, b_m, tau_m] = root;
