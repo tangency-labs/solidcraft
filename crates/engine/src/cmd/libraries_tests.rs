@@ -1150,3 +1150,13 @@ fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_loo
         assert_eq!(s.doc.appearances.bodies.get("Block").cloned(), before, "refused call must not clear existing look");
     }
 }
+
+/// #38826: `pbr` takes all three values or none, and the text of each command that lists them says so.
+#[test]
+fn a_command_that_lists_the_pbr_values_says_all_three_are_required() {
+    let listing: Vec<_> = crate::cmd::command_specs().into_iter().filter(|c| c.params.contains("pbr?: {")).collect();
+    assert!(listing.iter().any(|c| c.id == "appearance.assign") && listing.iter().any(|c| c.id == "material.create"));
+    for c in listing {
+        assert!(c.params.contains("dielectric_ior:1..3} (all three required"), "{}", c.id);
+    }
+}
