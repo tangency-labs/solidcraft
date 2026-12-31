@@ -368,7 +368,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 item.placed = placed_name(&path);
                 (item.component, item.path) = (dest, path);
-                about = about.or(Some(delta).filter(|_| n == 0));
+                about = about.or((n == 0).then_some(delta));
             }
         }
         if let Some(delta) = about {
