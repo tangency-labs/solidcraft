@@ -1,0 +1,43 @@
+# OpenSCAD export
+
+**File → Export → OpenSCAD…** writes a design as `.scad` code: its parameters as variables and one
+module for each step that shapes a body, so that the design can be read, changed and shared as
+code. Lengths are in millimetres, angles in degrees.
+
+- **Commands:** `file.export {"path": "bracket.scad"}`; `bodies` and `visible_only` choose what is
+  written. A chosen body comes with the parameters it reads; the whole design with all of them
+- **MCP:** the `export` tool with `format: "scad"`
+
+## What becomes code
+
+| Step | Written as |
+|---|---|
+| Box, Cylinder, Cone, Sphere, Torus | `cube`, `cylinder`, `sphere`, `rotate_extrude` |
+| Extrude (distance, two sides, symmetric, Through All) | `linear_extrude` of circles, squares and polygons; a circle alone is a `cylinder`, with a taper a cone |
+| Revolve | `rotate_extrude` |
+| Hole (plain, drilled, counterbore, countersink) | the cylinders and cones it takes away |
+| Join, Cut, Intersect, Combine | `union`, `difference`, `intersection` |
+| Rectangular and circular patterns | a `for` loop with the pattern's count and spacing |
+| Mirror, Move, placed components | `translate`, `rotate`, `multmatrix` |
+
+Dimensions keep their expressions (`width / 2 - wall`). The points of a sketch are written as
+numbers, at the values they have now: OpenSCAD has no sketch constraints. A circle with a radius or
+diameter dimension keeps the dimension. A dimension whose expression OpenSCAD cannot work out
+(`sinh(n) * wall`, a point's coordinate) is written as the number it has now, and does not follow its
+parameters.
+
+A pattern of features or joined bodies is one loop, so its count follows its parameter too. A pattern
+that makes bodies writes each of them as a body of its own: their places follow the spacing or the
+angle, but there are as many as when the file was written. A step that changes nothing in the design,
+such as a pattern with a count of 1, is not written.
+
+Components stand where the view shows them, also after a move that is not captured yet.
+
+## What doesn't
+
+A sheet body has no inside, so it is left out, and the reply names it. OpenSCAD has no word for a fillet, a chamfer, a shell, a loft, a sweep, a modelled thread or an
+imported body. Each such step is written as the body's facets (a `polyhedron`), and so is any step
+whose code would not give the same shape: before a step is written, its code is compared with the
+body at points on both sides of its faces and spread through its box. The reply and the messages
+name each step written that way. The facets don't follow the parameters. `facets = false;` at the
+top of the file leaves those steps out, and the rest of the design follows its variables again.

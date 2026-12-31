@@ -200,8 +200,15 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         if full_area.is_none()
             && let Some(boundary) = surface.boundary_samples(PANELS as u16)
         {
-            for uv in boundary {
-                let _ = samples.eval(surface, cut, uv);
+            // Just inside the box too: a trim can end on a pole, where the normal is rounding alone
+            // and can point the wrong way (#41971).
+            let [[u0, u1], [v0, v1]] = surface.uv_bounds();
+            // A point clearly outside the box, as on a trim a whole turn off, is left out.
+            let near = |value: f64, lo: f64, hi: f64| (value.clamp(lo, hi) - value).abs() <= (hi - lo) * 1e-6;
+            for [u, v] in boundary {
+                if near(u, u0, u1) && near(v, v0, v1) {
+                    let _ = samples.eval(surface, cut, [inside(u, u0, u1), inside(v, v0, v1)]);
+                }
             }
         }
         let mut steepest = samples.steepest?;
@@ -653,7 +660,7 @@ fn find_v_crossing(eval_at: &mut impl FnMut(f64) -> Option<Eval>, mut a: (f64, E
 #[cfg(test)]
 mod tests {
     use cad_geom::det::DetMath;
-    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, transform_matrix};
+    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, sphere, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 
     use super::*;
@@ -726,6 +733,49 @@ mod tests {
         assert!(under.unchecked_faces.is_empty(), "{under:?}");
         let [row] = under.faces.as_slice() else { panic!("expected the round alone in {under:?}") };
         assert!((row.area_mm2 - 85.208).abs() < 0.01, "{row:?}");
+        Ok(())
+    }
+
+    /// All faces of `body` are checked, and the steepest point of them all is at `angle` degrees
+    /// and height `z`.
+    fn steepest_is(body: &Body, plate_level: f64, angle: f64, z: f64, what: &str) -> Result<()> {
+        let report = report_body(body, DEFAULTS, plate_level)?;
+        assert!(report.unchecked_faces.is_empty(), "{what}: {report:?}");
+        let row = report.faces.iter().max_by(|a, b| a.steepest_angle_deg.total_cmp(&b.steepest_angle_deg)).expect("an overhang");
+        assert!((row.steepest_angle_deg - angle).abs() < 0.01, "{what}: {row:?}, expected {angle}");
+        assert!((row.steepest_point_mm[2] - z).abs() < 0.01, "{what}: {row:?}, expected z = {z}");
+        Ok(())
+    }
+
+    /// #41971: a ball sunk to its centre in a box, `offset` from the box's side: only what stands
+    /// out of the side below the box's top faces down. Its lowest point is the steepest one, not
+    /// the top of the ball, which faces up.
+    #[test]
+    fn a_ball_standing_out_of_a_boxs_side_is_steepest_at_its_lowest_point() -> Result<()> {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0))?;
+        for (radius, offset) in [(4.0, 1.0), (5.0, 2.0), (6.0, 4.0), (7.0, 3.0), (8.0, 5.0), (8.0, 2.0), (9.0, 1.0), (9.0, 6.0)] {
+            let ball = sphere(Vec3::new(20.0 - offset, 10.0, 10.0), radius)?;
+            let body = boolean(&block, &ball, BoolOp::Union)?.expect("one body");
+            let angle = (offset / radius).det_acos();
+            steepest_is(&body, 0.0, angle.to_degrees(), 10.0 - radius * angle.det_sin(), &format!("radius {radius}, offset {offset}"))?;
+        }
+        Ok(())
+    }
+
+    /// #41971: a ball at the origin with a flat base is steepest at the base's rim. A whole ball
+    /// is still steepest at its bottom, which faces straight down.
+    #[test]
+    fn a_ball_with_a_flat_base_is_steepest_at_the_bases_rim() -> Result<()> {
+        for radius in [4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0] {
+            let ball = sphere(Vec3::ZERO, radius)?;
+            for share in [0.75_f64, 0.9] {
+                let base = -share * radius;
+                let below = box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, base))?;
+                let body = boolean(&ball, &below, BoolOp::Cut)?.expect("a ball with a flat base");
+                steepest_is(&body, base, share.det_asin().to_degrees(), base, &format!("radius {radius}, base at {base}"))?;
+            }
+            steepest_is(&ball, -radius - 1.0, 90.0, -radius, &format!("whole ball, radius {radius}"))?;
+        }
         Ok(())
     }
 

@@ -363,7 +363,7 @@
   "expected": {
     "body_count": 1,
     "faces": 17,
-    "method": "40x20x20 box minus 20x10x10 open pocket at x in [10,30], y in [0,10], z in [10,20] (V0 = 14000 mm^3). Two vertical r=2 corner rounds of height 10 add 2 * 10 * (1 - pi/4) * 4 = 80 - 20*pi. The floor R=4 chain has three straight cylindrical segments of remaining length (10-4) + (20-8) + (10-4) = 24 mm, adding 24 * (1 - pi/4) * 16 = 384 - 96*pi. Each right-angle tight corner sweeps the circular arc cross-section linearly from the r=2 vertical quarter-cylinder (base radius r) to the apex P = (10+4, 10-4, 10) / (30-4, 10-4, 10) on the floor plane z=10; integrating the circular-corner wedge cross-section over theta in [0, pi/2] gives (R/3) * (R^2 - (1 - pi/4) * r^2) = (4/3)*(12 + pi) per corner, two corners = 32 + (8/3)*pi. Total exact analytic volume: 14496 - (340/3)*pi = 14139.952832593157 mm^3. Faces: 10 pocket faces + 2 vertical r=2 cylinders + 3 floor R=4 cylinders + 2 tight-corner patches = 17.",
+    "method": "40x20x20 box minus 20x10x10 open pocket at x in [10,30], y in [0,10], z in [10,20] (V0 = 14000 mm^3). Two vertical r=2 corner rounds of height 10 add 2 * 10 * (1 - pi/4) * 4 = 80 - 20*pi. The floor R=4 chain has three straight cylindrical segments of remaining length (10-4) + (20-8) + (10-4) = 24 mm, adding 24 * (1 - pi/4) * 16 = 384 - 96*pi. Each right-angle tight corner adds 20.12587740656704, the volume under the surface a ball of radius 2 rolls out between two R=4 rounds (#42251; Simpson's rule over the ball's stations, ball_corner in solidcore/tests/issue_2403_chain_over_end_curve.rs). Total volume: 14464 - 116*pi + 40.25175481313408 = 14139.827006996718 mm^3. Faces: 10 pocket faces + 2 vertical r=2 cylinders + 3 floor R=4 cylinders + 2 tight-corner patches = 17.",
     "outcome": "solid",
     "seam_tolerance_basis": "Extruded operands carry a 2e-5 mm intersection tolerance (1e-5 mm zone tolerance). Constant-radius fillet preparation uses 4x the edge zone tolerance (4e-5 mm), exported as an 8e-5 mm record intersection tolerance, so cap metadata at 8e-5 mm. Each tight-corner boundary is an exact quarter-circle on the vertical cylinder or an exact quarter-ellipse in the vertical plane through (V_i, P) on the flanking R-cylinder, meeting its neighbor G1 (normal dot = 1.0): require endpoints within 1e-9 mm, outward-normal dot within 1e-9 of 1.0, and every sampled edge/face gap plus rounding bound within 1e-6 mm.",
     "seams": [
@@ -489,7 +489,7 @@
     "tolerance": {
       "rel": 1e-09
     },
-    "volume_mm3": 14139.952832593157,
+    "volume_mm3": 14139.827006996718,
     "what": "40x20x20 block with 20x10x10 open pocket whose vertical corners are rounded r=2, then the entire floor tangent chain rounded R=4 (> r)"
   },
   "expressible": true,

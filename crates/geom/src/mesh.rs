@@ -436,17 +436,19 @@ impl MeshGeom for Mesh {
         let single = vec![edge];
         let Some(p) = self.edges.get(edge).filter(|p| p.len() >= 3) else { return single };
         let (Some(&a), Some(&b), Some(&c)) = (p.first(), p.get(p.len() / 2), p.last()) else { return single };
-        let (u, v) = (b - a, c - a);
-        let n = u.cross(v);
-        if !(n.len2() > u.len2() * v.len2() * 1e-12) {
+        let Some(circle) = cad_geom::circle_points::SpaceCircle::through(a, b, c) else { return single };
+        let tol = circle.tol;
+        let on_circle = |q: &Vec3| circle.holds(*q);
+        // The chain reads the whole mesh, so it is asked only of an edge that can be a piece of a
+        // rim: one that lies on its circle, with another edge that does as well. A thread's crest
+        // in hundreds of pieces read the mesh for each of them, seconds in one frame (#7961).
+        // Pinned by `a_helix_piece_is_told_from_a_rim_without_its_chain`.
+        let another = |(i, points): (usize, &Vec<Vec3>)| i != edge && !points.is_empty() && points.iter().all(on_circle);
+        if !p.iter().all(on_circle) || !self.edges.iter().enumerate().any(another) {
             return single;
         }
-        let center = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());
-        let radius = center.dist(a);
-        let normal = n.normalized().unwrap_or(Vec3::ZERO);
-        let tol = (radius * 1e-6).max(1e-9);
         let mut rim = self.tangent_chain(edge, TANGENT_CHAIN);
-        if rim.len() < 2 || !radius.is_finite() {
+        if rim.len() < 2 {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
@@ -491,7 +493,7 @@ impl MeshGeom for Mesh {
                 return single;
             }
             let Some(points) = self.edges.get(i) else { return single };
-            if points.iter().any(|q| !q.is_finite() || (q.dist(center) - radius).abs() > tol || (*q - center).dot(normal).abs() > tol) {
+            if !points.iter().all(on_circle) {
                 return single;
             }
             for end in [points.first(), points.last()].into_iter().flatten() {
