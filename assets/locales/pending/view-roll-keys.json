@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "cmd.view_roll_left": "تدوير العرض لليسار",
+    "cmd.view_roll_right": "تدوير العرض لليمين"
+  },
+  "de": {
+    "cmd.view_roll_left": "Ansicht nach links rollen",
+    "cmd.view_roll_right": "Ansicht nach rechts rollen"
+  },
+  "en": {
+    "cmd.view_roll_left": "Roll View Left",
+    "cmd.view_roll_right": "Roll View Right"
+  },
+  "he": {
+    "cmd.view_roll_left": "גלגול התצוגה שמאלה",
+    "cmd.view_roll_right": "גלגול התצוגה ימינה"
+  },
+  "ja": {
+    "cmd.view_roll_left": "ビューを左にロール",
+    "cmd.view_roll_right": "ビューを右にロール"
+  },
+  "ko": {
+    "cmd.view_roll_left": "뷰를 왼쪽으로 회전",
+    "cmd.view_roll_right": "뷰를 오른쪽으로 회전"
+  },
+  "vi": {
+    "cmd.view_roll_left": "Xoay khung nhìn sang trái",
+    "cmd.view_roll_right": "Xoay khung nhìn sang phải"
+  },
+  "zh": {
+    "cmd.view_roll_left": "向左滚转视图",
+    "cmd.view_roll_right": "向右滚转视图"
+  }
+}

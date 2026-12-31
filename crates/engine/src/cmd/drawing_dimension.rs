@@ -872,7 +872,7 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
         slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
-        if drawn.as_ref().is_none_or(|drawn| !still_sketched(s, record, request.slot, &drawn.view.basis)) {
+        if drawn.as_ref().is_none_or(|drawn| !still_sketched(s, record, request.slot, drawn)) {
             left = record.tolerance_from.take();
         }
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
@@ -907,16 +907,16 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether the reference `at` of `dimension`, just repaired, is what the sketch dimension whose
 /// tolerance it follows measures there: what Model Dimensions finds for that one now ([`shown_as`]),
-/// on a view looking along `basis`. The value can't tell, as another hole of the size reads the
-/// same. A circle, or its centre, is also found at the other rim of a cylinder the sketch made
-/// ([`one_wall`]); on a cone, a loft between two circles say, only where that one measures it.
-fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, basis: &cad_values::Plane) -> bool {
+/// on `view`. The value can't tell, as another hole of the size reads the same. A circle, or its
+/// centre, is also found at the other rim of a cylinder the sketch made ([`one_wall`]); on a cone, a
+/// loft between two circles say, only where that one measures it.
+fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, view: &crate::drawing_view::DrawnView) -> bool {
     let Some(ModelDimension::Sketch { sketch, constraint }) = &dimension.tolerance_from else { return false };
     let mut kind = dimension.kind.clone();
     let Ok(repaired) = slot(&mut kind, at) else { return false };
     let radial = matches!(dimension.kind, DimensionKind::Radial { .. });
     let circle = repaired.circle(radial);
-    shown_as(s, *sketch, constraint, basis).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
+    shown_as(s, *sketch, constraint, view).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
         (Some(a), Some(b)) => a == *b || one_wall(s, *sketch, &a, b),
         _ => found == repaired,
     })

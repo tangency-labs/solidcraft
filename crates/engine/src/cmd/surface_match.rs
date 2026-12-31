@@ -11,7 +11,7 @@ use solidcraft_kernel::{Construction, Continuity};
 use super::CommandSpec;
 use super::features::add_feature;
 use super::surface::pick_on_body;
-use crate::params::{bad, str_, vec3};
+use crate::params::{bad, listed_points, str_};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_match::MatchSurfaceParams;
 use crate::schema::{TypedContract, output_schema_for};
@@ -49,16 +49,13 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&target).is_none() {
         return Err(bad(cmd, format!("no body `{target}`")));
     }
-    let mut faces: Vec<solidcraft_kernel::api::record::Vec3> =
-        p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let mut faces = listed_points(p, "faces").ok_or_else(|| bad(cmd, "`faces` must list points [x, y, z] on the face to rebuild"))?;
     if faces.len() > 64 {
         return Err(bad(cmd, "too many points on the face to rebuild"));
     }
-    let mut edges: Vec<solidcraft_kernel::api::record::Vec3> =
-        p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if edges.is_empty() || edges.len() > 10_000 {
+    let Some(mut edges) = listed_points(p, "edges").filter(|edges| (1..=10_000).contains(&edges.len())) else {
         return Err(bad(cmd, "`edges` must list 1 to 10000 points on the target's edge chain"));
-    }
+    };
     let order = match p.get("order") {
         _ if mirror.is_some() => Continuity::G1,
         None => Continuity::G2,
