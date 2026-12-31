@@ -2880,6 +2880,49 @@ fn without_cuts(pieces: Vec<Region2>, cuts: &[Cut], dev: &Development, p: usize,
     Ok(left)
 }
 
+/// What the body `now` still has of the loose pieces of `sk`, which `was` had as the sheet has them.
+/// A loose piece lies outside its panel's outline, so the panel's own reading never sees it: one
+/// that a later cut took whole, with no wall left on it, would stay in the sheet (a piece parted
+/// at a bend relief's slot, then cut off with the plate's side up to the flange's end, #43134). A
+/// piece whose faces show what they showed stays as it is, and one of which neither face shows
+/// anything is gone. What walls square to the panel left of one is the piece now; any other
+/// change to one is refused. `frames` are the panels' frames in `was`, `at` those in `now` where
+/// they differ.
+fn loose_left(
+    sk: &SurfaceSheet,
+    frames: &[Option<Rigid3>],
+    at: Option<&[Rigid3]>,
+    (was, qa): (&Body, &Query),
+    (now, qb): (&Body, &Query),
+    tol: f64,
+) -> std::result::Result<Vec<Loose>, String> {
+    let t = sk.sheet.thickness;
+    let mut out = Vec::with_capacity(sk.loose.len());
+    for piece in &sk.loose {
+        let panel = sk.sheet.panels.get(piece.panel).filter(|panel| matches!(panel.surface, Surface::Plane));
+        let (Some(panel), Some(Some(frame))) = (panel, frames.get(piece.panel)) else {
+            out.push(piece.clone());
+            continue;
+        };
+        let own = std::slice::from_ref(&piece.region);
+        let before = on_panel(was, qa, frame, t, own, tol, tol, None).map_err(|e| e.to_string())?;
+        let after = on_panel(now, qb, at.and_then(|a| a.get(piece.panel)).unwrap_or(frame), t, own, tol, tol, None).map_err(|e| e.to_string())?;
+        // A zero test on a computed area (a sliver the booleans leave along a shared edge), not a
+        // geometric tolerance.
+        let slack = tol * 10.0 * perimeter(own).max(1.0);
+        let shown = |on: &OnPanel| area(&on.near) > slack || area(&on.far) > slack;
+        let plain = |on: &OnPanel| on.near_floors.is_empty() && on.far_floors.is_empty() && on.countersinks.is_empty();
+        if !shown(&before) || untouched(&before, &after, tol) {
+            out.push(piece.clone());
+        } else if !plain(&after) || (shown(&after) && !same_regions(&after.near, &after.far, tol)) {
+            return Err(format!("cuts a loose piece of {} other than square through it: not supported yet", panel.name));
+        } else if shown(&after) {
+            out.extend(union(after.near, tol).map_err(|e| e.to_string())?.into_iter().map(|region| Loose { panel: piece.panel, region }));
+        }
+    }
+    Ok(out)
+}
+
 /// Where joint `j` holds its `a` panel (`a`) or its `b` panel: the middle of a bend's zone along
 /// the anchor, else the anchor's origin.
 fn holds_at(j: &Joint, a: bool) -> Vec2 {
@@ -3716,6 +3759,13 @@ fn onto_panels(
     }
     out.recesses = recesses;
     out.countersinks = countersinks;
+    // The loose pieces the sheet had lie outside their panels' outlines, where no panel's reading
+    // looks: what the body still has of each is read on its own. Those this cut parted come after.
+    if strict && !sk.loose.is_empty() {
+        let fresh = out.loose.split_off(sk.loose.len().min(out.loose.len()));
+        out.loose = loose_left(sk, &frames, at, (was, &qa), (now, &qb), tol)?;
+        out.loose.extend(fresh);
+    }
     // Folded, a stretch of a bend beside which the cut took both panels' material, with no wall
     // of its own (the cut went through it whole), would come back with the sheet. A stretch that
     // a wall of the cut reaches was read with its walls (above). Whether a panel still holds one

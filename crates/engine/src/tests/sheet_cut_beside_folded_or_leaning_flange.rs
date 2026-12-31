@@ -122,3 +122,52 @@ fn a_cut_through_a_folded_flanges_relief_saved_by_0_76_0_opens_as_saved() {
     run(&mut s, "timeline.use_rebuilt", json!({}));
     near(&mut s, open, "rebuilt");
 }
+
+/// A plate 613 x 397 x 2 with a flange 28.2 high on y = 397, folded back by 160 degrees and set
+/// back 10 at both ends, its rectangular reliefs 4 wide and 1 deep at x = 6 to 10 and 603 to 607.
+/// The bend's line lies 4 tan 80° = 22.685 inside the plate's edge, at y = 374.315. The relief
+/// starts 1 inside it and is 1 + 2.88 x 160° (8.042) + (28.2 - 22.685) + 4 = 18.557 long, as
+/// [`relief_length`] has it for a relief 2 wide: it ends 5.128 short of the plate's edge.
+fn folded_back_wide() -> Session {
+    let mut s = Session::default();
+    let rule =
+        json!({"name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5, "relief_width": 4, "relief_depth": 1.0});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [613.0, 397.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "E"}));
+    let flange = json!({"edges": [[306.5, 397.0, 2]], "height": 28.2, "angle": "160 deg", "start_setback": 10.0, "end_setback": 10.0, "bend_relief_shape": "rectangular"});
+    run(&mut s, "sheet.flange", flange);
+    s
+}
+
+/// The plate's side off through the middle of the relief, x = 8, and then up to the flange's end,
+/// x = 10 (#43134). The first cut parts the plate at the relief: what is left of it past the
+/// relief's end, 2 x 5.128, is a loose piece (20.5 mm³). The second takes that piece whole, with
+/// no wall left on it, so it must go with the rest: after both, and after the second alone, all of
+/// the plate up to x = 10 is gone, which is 10 x 397 less the relief, 4 x 18.557, through 2.
+#[test]
+fn a_second_cut_up_to_a_folded_flanges_end_takes_the_piece_the_first_parted() {
+    let turn = 160.0_f64.to_radians();
+    let relief = 1.0 + 2.88 * turn + (28.2 - 4.0 * (turn / 2.0).det_tan()) + 4.0;
+    let side = |s: &mut Session, to: f64| {
+        let cut = json!({"corner": [-5, -5, -5], "length": to + 5.0, "width": 407.0, "height": 8.0, "operation": "cut", "targets": ["E"]});
+        run(s, "solid.box", cut);
+    };
+    for first in [Some(8.0), None] {
+        let mut s = folded_back_wide();
+        let whole = volume(&mut s);
+        if let Some(to) = first {
+            side(&mut s, to);
+            // Half the relief's width lies in the cut.
+            let want = 2.0 * (to * 397.0 - 2.0 * relief);
+            let took = whole - volume(&mut s);
+            assert!((took - want).abs() < 1e-3, "the first cut took {took}, not {want}");
+        }
+        side(&mut s, 10.0);
+        let want = 2.0 * (10.0 * 397.0 - 4.0 * relief);
+        let took = whole - volume(&mut s);
+        assert!((took - want).abs() < 1e-3, "after a first cut to {first:?}: took {took}, not {want}");
+    }
+}
