@@ -54,7 +54,8 @@ pub const MAX_SHELLS: usize = 1024;
 /// half the least tolerance the record can state for the face. A face with its own positive,
 /// finite tolerance takes the least of it and the body's, else the body's; the body's is half its
 /// zone (the record's tolerance), and the fit takes half of that, so the face's edges keep room
-/// within it.
+/// within it. Along a knot where the surface itself steps, a fit may be twice this from a side:
+/// the whole of that least tolerance.
 #[must_use]
 pub fn approximation_tolerance(face_tolerance: f64, body_tolerance: f64) -> f64 {
     let body = body_tolerance / 2.0;

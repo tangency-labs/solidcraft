@@ -333,6 +333,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let unlock = setting::unlock_opened_assemblies(app, ui);
+            crate::scenario::publish_target("prefs:unlock_opened_assemblies", unlock.rect);
             let heal = setting::heal_tolerance_defects(app, ui).on_hover_text(tr!(app, "prefs.heal_tolerance_defects_note"));
             crate::scenario::publish_target("prefs:heal_tolerance_defects", heal.rect);
         });

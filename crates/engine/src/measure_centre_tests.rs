@@ -3,7 +3,7 @@
 //! expected value is worked out by hand from the part's dimensions.
 
 use cad_geom::det::DetMath;
-use solidcraft_geom::prelude::*;
+use solidcraft_geom::{UnitVec3, prelude::*};
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec3;
@@ -655,6 +655,47 @@ fn an_elevated_circle_to_a_straight_edge_keeps_its_height_difference() {
     }
 }
 
+/// The top front edge ends at x = 10. From x = 14 the gap is the 3-4-5 triangle,
+/// while from x = 6 the perpendicular still falls inside the edge.
+#[test]
+fn a_cylinder_axis_measures_to_the_picked_edge_in_both_orders() {
+    for (x, foot, distance) in [(14.0, 10.0, 5.0), (6.0, 6.0, 3.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [x, 3, 0], "radius": 1, "height": 10}));
+        let wall = hole(&s, 1.0);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 1, "height": 5, "operation": "new_body", "body_name": "Block"}));
+        let edge = json!({"type": "edge", "body": "Block", "point": [5, 0, 5]});
+        for (items, from, to, sign) in
+            [(vec![wall.clone(), edge.clone()], "center_from", "center_to", 1.0), (vec![edge, wall], "center_to", "center_from", -1.0)]
+        {
+            let r = measure(&mut s, items);
+            assert!(r["measure"] == "center" && close(&r["center_distance"], distance, 1e-9), "{r}");
+            assert!(close(&r["min"], distance - 1.0, 1e-6), "{r}");
+            for (key, expected) in [(from, [x, 3.0, 5.0]), (to, [foot, 0.0, 5.0]), ("center_delta", [sign * (foot - x), -3.0 * sign, 0.0])] {
+                for (i, value) in expected.into_iter().enumerate() {
+                    assert!(close(&r[key][i], value, 1e-9), "{r}");
+                }
+            }
+        }
+    }
+}
+
+/// The datum runs through (x, 0, 10x). It comes nearest the cylinder axis at
+/// z = 140, well past the segment beside the 10 mm tall face.
+#[test]
+fn a_cylinder_axis_and_a_datum_axis_both_run_on_forever() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [14, 3, 0], "radius": 1, "height": 10}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [1, 0, 10]}, "name": "Slope"}));
+    let wall = hole(&s, 1.0);
+    let axis = json!({"type": "axis", "name": "Slope"});
+    for items in [vec![wall.clone(), axis.clone()], vec![axis, wall]] {
+        let r = measure(&mut s, items);
+        assert!(close(&r["center_distance"], 3.0, 1e-9), "{r}");
+        assert!(close(&r["center_from"][2], 140.0, 1e-9) && close(&r["center_to"][2], 140.0, 1e-9), "{r}");
+    }
+}
+
 #[test]
 fn a_hole_to_the_plate_edge_and_side_measures_from_its_axis() {
     let mut s = Session::default();
@@ -736,6 +777,46 @@ fn a_slot_cut_in_a_plate_reports_its_sizes_from_an_end() {
     assert!(close(&sl["width"], 8.0, 1e-9) && close(&sl["center_distance"], 20.0, 1e-9) && close(&sl["overall_length"], 28.0, 1e-9), "{r}");
     // The end is a half cylinder: R 4, half a turn.
     assert!(close(&r["radius"], 4.0, 1e-9) && close(&r["angle_deg"], 180.0, 1.0), "{r}");
+}
+
+/// The slot of an end is found on the exact faces and edges, without the display mesh (#42580). A
+/// slot 8 wide runs 5 deep from (20, 20) to (40, 20): its ends are half cylinders of radius 4, and
+/// the end at (20, 20) reaches (16, 20). Open to the side of the plate, with a whole hole of radius 4
+/// below it in line, it has one end only: a hole goes all the way round.
+#[test]
+fn a_slot_is_found_from_its_end_without_the_display_mesh() {
+    use crate::cmd::measure_shape::Shape;
+    for closed in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10}));
+        if !closed {
+            run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [40, 20, -1], "operation": "cut"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        let to = if closed { 40 } else { 80 };
+        run(&mut s, "sketch.slot.center_to_center", json!({"p0": [20, 20], "p1": [to, 20], "width": 8}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut", "profiles": "all"}));
+        let made = s.model.state().bodies.first().unwrap().body.clone();
+        // One end and the hole, or both ends.
+        let rounds = (0..made.face_count())
+            .filter(|f| matches!(solidcraft_kernel::face_surface(&made, *f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 4.0).abs() < 1e-9))
+            .count();
+        assert!(rounds >= 2, "{rounds}");
+        let b = solidcraft_doc::ModelBody::new("Plate".into(), made, 1);
+        let centre = Vec3::new(20.0, 20.0, 7.5);
+        let end = Shape::Round { center: centre, axis: UnitVec3::Z, radius: 4.0, angle: PI, planar: false, lo: -2.5, hi: 2.5 };
+        let on = [Vec3::new(20.0, 16.0, 7.5), Vec3::new(16.0, 20.0, 7.5), Vec3::new(20.0, 24.0, 7.5)];
+        let slot = crate::cmd::measure_sel::face_slot(&b, &end, &on);
+        if closed {
+            let slot = slot.unwrap();
+            assert!((slot.width - 8.0).abs() < 1e-9, "{slot:?}");
+            assert!(slot.centres.0.dist(centre) < 1e-9 && slot.centres.1.dist(Vec3::new(40.0, 20.0, 7.5)) < 1e-9, "{slot:?}");
+        } else {
+            assert!(slot.is_none(), "{slot:?}");
+        }
+        assert!(!b.mesh_in_place_made());
+    }
 }
 
 #[test]

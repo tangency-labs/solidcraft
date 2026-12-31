@@ -1123,6 +1123,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,
@@ -1203,6 +1204,7 @@ mod tests {
             values: Vec::new(),
             limits: Vec::new(),
             dynamics: Vec::new(),
+            reverse: false,
             flip: false,
             offset: 0.0,
             angle: 0.0,
