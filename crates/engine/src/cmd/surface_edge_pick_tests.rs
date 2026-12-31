@@ -1469,7 +1469,10 @@ fn right_side_noted(s: &mut Session) -> Value {
 /// part and has a round on the near wall and a drawing with a note on the right-hand one, and the part has a drawing
 /// file of its own with such a note. The part, opened alone, is narrowed from 40 to 20, and the round and the notes
 /// stay on their walls. (By the edges' numbers the round went to the hole's rim and both notes to the back wall, with
-/// nothing said.) They stay too when the patch was saved before it could name its edges and is then edited.
+/// nothing said.)
+///
+/// A patch saved before it could name its edges is edited first. A flat one shows no crown, so the update finds nothing
+/// changed, no wall's name either. Narrowed then to 36, where each number is still on its side, the walls are found.
 #[test]
 fn an_assembly_and_a_drawing_file_keep_their_walls_of_a_thickened_patch() {
     let dir = tempfile::tempdir().unwrap();
@@ -1493,15 +1496,19 @@ fn an_assembly_and_a_drawing_file_keep_their_walls_of_a_thickened_patch() {
 
         let mut part = window(&path);
         part.settle_recheck(true);
-        let w = if older { 40.0 } else { 20.0 };
+        let saved_and_updated = |part: &mut Session, assembly: &mut Session| {
+            run(part, "file.save", json!({}));
+            let r = run(assembly, "component.update_links", json!({}));
+            assert_eq!(r["warnings"], json!([]), "older {older}: {r}");
+            r["updated"].clone()
+        };
         if older {
             run(&mut part, "timeline.edit", json!({"feature": "Patch1", "set": {"crown": 0.1}}));
-        } else {
-            set(&mut part, "W", "20 mm");
+            assert_eq!(saved_and_updated(&mut part, &mut assembly), json!([]));
         }
-        run(&mut part, "file.save", json!({}));
-        let update = run(&mut assembly, "component.update_links", json!({}));
-        assert_eq!((&update["updated"], &update["warnings"]), (&json!(["Part"]), &json!([])), "older {older}");
+        let w = if older { 36.0 } else { 20.0 };
+        set(&mut part, "W", &format!("{w} mm"));
+        assert_eq!(saved_and_updated(&mut part, &mut assembly), json!(["Part"]), "older {older}");
         assert_round_is_near(&mut assembly, w, &format!("updated, older {older}"));
         assert_eq!(said(&mut assembly, "Fillet1"), "", "older {older}");
         run(&mut part, "drawing.open_file", json!({"path": drawing}));
