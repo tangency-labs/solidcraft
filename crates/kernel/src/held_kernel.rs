@@ -229,10 +229,13 @@ fn asked<T>(
     let name = kernel.backend().0;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
-    let mut out_of_work = false;
+    let (mut out_of_work, mut unsupported) = (false, None);
     let answer = || {
         bypassed(|| ask(&*kernel)).transpose().map_err(|e| {
             out_of_work = matches!(e.kind(), solidcraft_kernel_api::BackendError::OutOfWork { .. });
+            if let solidcraft_kernel_api::BackendError::Unsupported(this) = e.kind() {
+                unsupported = Some(crate::ErrorCode::unsupported(what, this));
+            }
             for at in e.places() {
                 log::info!("{what}: the kernel {name} failed at {at}");
             }
@@ -251,6 +254,7 @@ fn asked<T>(
         Ok(None) => {
             counted_with(what, name, Outcome::Declined, Some("does not take it"));
             fell_back(&format!("{what}: {name} does not take it"));
+            unsupported = Some(crate::ErrorCode::unsupported(what, what));
             "does not take it".to_owned()
         }
         // The user stopped the work: no kernel's answer, so nothing to count and nothing for
@@ -261,7 +265,7 @@ fn asked<T>(
             // reads its kind and the user its words.
             log::warn!("{what}: the kernel {name} failed ({e})");
             counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
-            return Some(Err(e));
+            return Some(Err(coded(e, unsupported)));
         }
         Err(e) => {
             log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
@@ -275,7 +279,16 @@ fn asked<T>(
             format!("failed ({e})")
         }
     };
-    (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+    (may_refuse && fallback() == Fallback::Refuse).then(|| {
+        let refused = crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why };
+        Err(coded(refused, unsupported))
+    })
+}
+
+/// `error` with the code of what its kernel doesn't support, where that is why it failed.
+#[cfg(feature = "solidcore")]
+fn coded(error: crate::KernelError, unsupported: Option<crate::ErrorCode>) -> crate::KernelError {
+    if unsupported.is_some() { crate::failure::with_code(error, unsupported) } else { error }
 }
 
 /// Whether a kernel's failure `e` is the user stopping the work: it says so, or it failed after the
@@ -403,7 +416,8 @@ pub(crate) fn only_solidcore(bodies: &[&crate::Body], what: &str) -> crate::Resu
     let Some(work) = held_to().filter(|w| w.name() != solidcraft_kernel_api::route::SOLIDCORE) else { return Ok(()) };
     let why = "does not take it";
     counted_with(what, work.name(), Outcome::Declined, Some(why));
-    Err(crate::KernelError::Refused { op: what.to_owned(), kernel: work.name().to_owned(), why: why.to_owned() })
+    let refused = crate::KernelError::Refused { op: what.to_owned(), kernel: work.name().to_owned(), why: why.to_owned() };
+    Err(coded(refused, Some(crate::ErrorCode::unsupported(what, what))))
 }
 
 /// Whether the kernel the route asks for operation `what` holds every body of `bodies`, or
@@ -692,5 +706,34 @@ mod tests {
         assert!(ball().unwrap().held_body().is_none(), "solidcore's ball");
         let stopped = watching(Arc::new(Stop), ball);
         assert!(matches!(&stopped, Err(KernelError::Stopped(_))), "{stopped:?}");
+    }
+
+    /// What a kernel says it doesn't support carries a code of the class `unsupported` that says what:
+    /// its own words, or the operation where it takes none. Another failure of it carries no such code.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn what_a_kernel_does_not_support_is_classed_and_named() {
+        use crate::ErrorCode;
+        use solidcraft_kernel_api::BackendError;
+        #[derive(Debug)]
+        struct TakesNothing;
+        impl HeldKernel for TakesNothing {
+            fn backend(&self) -> BackendId {
+                BackendId("takes nothing")
+            }
+        }
+        let code = |kernel: Arc<dyn HeldKernel>, on_it: bool| {
+            crate::failure::clear();
+            let made = if on_it { WorkKernel::only(kernel).run(a_ball) } else { with(kernel, || with_fallback(Fallback::Refuse, a_ball)) };
+            crate::failure::code_for(&made.unwrap_err())
+        };
+        for on_it in [true, false] {
+            let says: Arc<dyn HeldKernel> = Arc::new(Fails(BackendError::Unsupported("a whole ball".into())));
+            assert_eq!(code(says, on_it), Some(ErrorCode::unsupported("sphere", "a whole ball")), "{on_it}");
+            assert_eq!(code(Arc::new(TakesNothing), on_it), Some(ErrorCode::unsupported("sphere", "sphere")), "{on_it}");
+            for other in [BackendError::Fault("no section".into()), BackendError::Invalid("no".into())] {
+                assert_eq!(code(Arc::new(Fails(other)), on_it), None, "{on_it}");
+            }
+        }
     }
 }

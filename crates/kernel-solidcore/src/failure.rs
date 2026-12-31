@@ -84,6 +84,13 @@ pub(crate) fn remember(error: crate::KernelError, code: Option<ErrorCode>) -> cr
     error
 }
 
+/// The refusal of operation `op` in work held to the kernel `kernel`, which doesn't take it, with
+/// the code of the class `unsupported` ([`ErrorCode::unsupported`]).
+pub(crate) fn not_taken(op: &str, kernel: &str) -> crate::KernelError {
+    let refused = crate::KernelError::Refused { op: op.to_owned(), kernel: kernel.to_owned(), why: "does not take it".into() };
+    remember(refused, Some(ErrorCode::unsupported(op, op)))
+}
+
 /// `error` kept with `code` ([`code_for`] then gives `code` for `error`): a code read before the
 /// application reworded the error and before more kernel calls failed after it, so the reworded
 /// error keeps the code of the failure it tells of. With no code, no error keeps one by

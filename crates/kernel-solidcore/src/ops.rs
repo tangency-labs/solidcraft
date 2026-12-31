@@ -581,7 +581,7 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
         && let Some(h) = body.held_body()
         && solidcraft_kernel_api::asked::held_to().is_some()
     {
-        return Err(KernelError::Refused { op: "transform".into(), kernel: h.backend().0.into(), why: "does not take it".into() });
+        return Err(crate::failure::not_taken("transform", h.backend().0));
     }
     let exact = match Rigid::of_matrix(&m) {
         _ if held.is_some() => None,

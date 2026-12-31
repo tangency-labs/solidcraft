@@ -825,3 +825,20 @@ fn a_step_out_of_work_keeps_the_body_the_kernel_saved() {
     let bounds = small.body.exact_bounds().unwrap();
     assert_eq!(<[f64; 3]>::from(bounds.max - bounds.min), [7.0, 5.0, 5.0], "{said}");
 }
+
+/// `timeline.inspect` classes a step its kernel doesn't support as `unsupported` and says what that
+/// is: here the cylinder, which the probe doesn't make.
+#[test]
+fn an_unsupported_step_is_classed_and_named_in_the_inspect_reply() {
+    use solidcraft_doc::kernel_stamp::DesignKernel;
+    let mut from = Session::default();
+    run(&mut from, "solid.cylinder", json!({"radius": 5, "height": 10}));
+    let mut doc = (*from.doc).clone();
+    doc.kernel = Some(DesignKernel { route: [("*".to_owned(), "probe".to_owned())].into(), ..Default::default() });
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    let mut s = solidcraft_kernel::held_kernel::with_for_designs(probe, || Session::opened_at(doc, None, None));
+    let id = s.doc.features[0].id;
+    let step = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let code = json!({"call": "cylinder", "kind": 0, "operation": "cylinder", "class": "unsupported"});
+    assert_eq!(step["error_code"], code, "{step}");
+}

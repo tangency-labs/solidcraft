@@ -94,7 +94,8 @@ pub use solidcore_failure::{ErrorClass, FailureCode};
 /// (`"blend"`), the kernel's stable number for the kind of failure (`kind`), the kernel routine
 /// that failed (`operation`, a module path) and the kernel's class of the error (`class`:
 /// `refusal`, `defect`, `port_failure` or `unclassed`), copied from the kernel's code, never
-/// derived here. A failing feature's saved outcome keeps it (`crates/doc/src/model_cache.rs`), so
+/// derived here. What a kernel doesn't support has the class [`UNSUPPORTED`] instead
+/// ([`ErrorCode::unsupported`]). A failing feature's saved outcome keeps it (`crates/doc/src/model_cache.rs`), so
 /// its serde shape is a file format.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ErrorCode {
@@ -108,6 +109,19 @@ pub struct ErrorCode {
     /// class that claims nothing, so a report or result saved then still opens.
     #[serde(default = "unclassed")]
     pub class: String,
+}
+
+/// The class of what a kernel says it doesn't build: no defect, and no fault of the input.
+pub const UNSUPPORTED: &str = "unsupported";
+
+impl ErrorCode {
+    /// The code of `call`, which a kernel other than solidcore doesn't support: `what` of it, in the
+    /// kernel's words for the kind of thing ("a round over a smooth joint"), or the operation where
+    /// it takes none of them. Like every code it names nothing of the model. It has no number.
+    #[must_use]
+    pub fn unsupported(call: &str, what: &str) -> Self {
+        ErrorCode { call: call.to_owned(), kind: 0, operation: what.to_owned(), class: UNSUPPORTED.to_owned() }
+    }
 }
 
 /// The class of a code saved without one: `unclassed`.

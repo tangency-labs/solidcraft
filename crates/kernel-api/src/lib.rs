@@ -406,7 +406,9 @@ pub enum BackendError {
     /// index past its list.
     #[error("invalid input: {0}")]
     Invalid(String),
-    /// This kernel doesn't build this (yet).
+    /// This kernel doesn't build this (yet), and knows it: never a defect. Says what isn't supported
+    /// by its kind, without the model's names or sizes: failures are grouped by these words
+    /// ([`ErrorCode::unsupported`]).
     #[error("not supported yet: {0}")]
     Unsupported(String),
     /// A size too large for the geometry around it, with the largest size that builds where the

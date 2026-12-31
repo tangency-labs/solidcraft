@@ -31,7 +31,7 @@ fn ops_of(b: &Body) -> Result<crate::body::OpsForm> {
     b.ops_body_result(WHAT, || KernelError::Invalid(format!("{WHAT}: the part is a mesh body, not a solid or a sheet"))).map_err(|e| {
         match b.held_body() {
             Some(h) if b.own().is_none() && b.ops.refusal().is_some() && solidcraft_kernel_api::asked::held_to().is_some() => {
-                KernelError::Refused { op: WHAT.into(), kernel: h.backend().0.into(), why: "does not take it".into() }
+                crate::failure::not_taken(WHAT, h.backend().0)
             }
             _ => e,
         }

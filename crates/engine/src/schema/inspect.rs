@@ -1192,11 +1192,13 @@ pub struct ErrorCodeReply {
     /// operations library decided itself.
     pub kind: u16,
     /// The kernel routine that failed (a module path), or for kind 0 the library's name of the
-    /// error.
+    /// error. For the class `unsupported`: what the kernel doesn't support.
     pub operation: String,
     /// The kernel's class of the error: `refusal` (a fact of the geometry: change the input),
     /// `defect` (the kernel's fault), `port_failure` (a part of the kernel not ported, or a
-    /// preparation it needs), or `unclassed` (none of them, and every failure of kind 0).
+    /// preparation it needs), `unsupported` (the design's kernel knows it doesn't build this:
+    /// `operation` says what; no broken body, and nothing wrong with the input), or `unclassed`
+    /// (none of them, and every other failure of kind 0).
     pub class: String,
 }
 
