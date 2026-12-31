@@ -74,6 +74,22 @@ fn a_converted_mesh_does_not_enter_as_solidcores() {
     refused(&mut s, "mesh.convert", json!({"body": mesh}), "solidcore's");
 }
 
+/// A design opened over one that ran on the probe runs on the program's kernel, and so does what
+/// the open says of it: built where it was saved, it is not called rebuilt on another route.
+#[test]
+fn a_design_opened_over_one_on_its_own_kernel_is_not_called_rebuilt() {
+    let path = std::env::temp_dir().join(format!("solidcraft-own-kernel-open-{}.sc", std::process::id()));
+    let mut from = Session::default();
+    run(&mut from, "solid.box", a_block());
+    run(&mut from, "file.save_as", json!({"path": path.to_string_lossy(), "cache": false}));
+    let mut s = on_the_probe();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(s.doc.runs_on.name(), None);
+    let warnings = opened.get("warnings").map(Value::to_string).unwrap_or_default();
+    assert!(!warnings.contains("kernel route"), "{warnings}");
+}
+
 /// The sheet of a picked cut face is made on the design's own kernel, also when the window asks for
 /// it past a command, as here: solidcore's sheet does not stand in for it. The block is 10 x 20 x
 /// 30, cut at half its height.
