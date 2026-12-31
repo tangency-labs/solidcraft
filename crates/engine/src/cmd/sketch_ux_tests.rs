@@ -102,6 +102,40 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
 }
 
+/// #44833: two nearly parallel lines cross far below their ends. The angle's label stays where it
+/// was put when the value changes, as the dimension is made and later by its parameter, though the
+/// crossing runs far away.
+#[test]
+fn an_angles_label_stays_in_place_while_its_lines_crossing_runs_away() {
+    use cad_values::Vec2;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 60]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 60]], "connect": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l2.start"]}));
+    // Where the label is drawn, and the lines' crossing.
+    let label = |s: &Session| {
+        let sk = sketch(s);
+        let c = sk.constraints.iter().find(|c| c.kind.is_dimension()).cloned().expect("dimension");
+        let f = solidcraft_sketch::dim_frame_at(&sk, &c.kind, c.text).expect("frame");
+        let DimFrame::Angular { vertex, .. } = f else { panic!("{f:?}") };
+        (dim_layout(&f, c.text, 0.1, Vec2::ZERO).text, vertex)
+    };
+    let at = Vec2::new(8.0, -12.0);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": 6, "text_at": [at.x, at.y]}));
+    let (text, vertex) = label(&s);
+    assert!(text.dist(at) < 1e-6, "made at another value: {text:?}");
+    assert!(vertex.y < -150.0, "{vertex:?}");
+    let param = d["param"].as_str().expect("a driving dimension").to_string();
+    for angle in ["1 deg", "0.2 deg", "9 deg"] {
+        run(&mut s, "parameters.change", json!({"name": param, "expression": angle}));
+        let (text, vertex) = label(&s);
+        assert!(text.dist(at) < 1e-6, "{angle}: {text:?}, the lines cross at {vertex:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(label(&s).0.dist(at) < 1e-6);
+}
+
 /// Two lines that meet at a corner divide the plane around it into four sectors (the lines
 /// taken as extended past their ends): the text placed in one dimensions that sector's angle,
 /// and the arc is drawn there, in either of the two sectors past the corner that measure the
