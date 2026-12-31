@@ -160,6 +160,17 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    stays through those, lasts for the session and is not saved in the design.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
    In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
+   The chain can turn corners on a Form without local refinement, dissolved seams or Match: after
+   one edge, pick the edge beside it on the same face. That face becomes three four-sided faces,
+   with a new point inside.
+   Pick the first edge again to close the cut into a loop around one place. A chain with a corner
+   has to close like that or run from one open border to another, because a face beside its end
+   would get five sides. With mirror symmetry on, half a loop from the mirror plane back to it is
+   enough. Such a chain splits the cage, as Insert Edge's **Whole edge loop** does on an unrefined
+   Form: the surface moves slightly, and the cut lands nearer the middle of each edge than you
+   click, by up to a sixth of the edge. The preview shows about where. A chain that only goes
+   straight across faces refines them instead, lands where you click and may end anywhere. After
+   that the Form has local refinement, so make the cuts with corners first.
    Insert Point needs circular symmetry off; on a circular Form its card has a button for that.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
