@@ -17899,7 +17899,7 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
 #[test]
 fn a_point_on_a_corner_searches_for_it_once() {
     use crate::construct::{CORNER_SEARCHES, GeoRef, GoneCorner, PointDef};
-    let at = Vec3::splat(20.0);
+    let at = Vec3::new(20.0, 20.0, 20.0);
     let mut doc = Document::new("corner");
     block(&mut doc, "Block", Vec3::ZERO, [20.0; 3]);
     let mut model = Model::new();
