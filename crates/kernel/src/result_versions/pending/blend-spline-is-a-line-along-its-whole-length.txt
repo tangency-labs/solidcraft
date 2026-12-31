@@ -1,1 +1,0 @@
-blend: a spline counts as a straight line only when all of it lies within the tolerance of one, not just a few points along it (a narrow bump between them was lost)

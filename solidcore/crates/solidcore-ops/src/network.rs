@@ -8,8 +8,8 @@
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{
-    Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, MAX_STRENGTH,
-    MIN_STRENGTH,
+    Continuity, CurveId, Family, Fitted, NetworkSides, NetworkSurfaceRefusal, SideNote,
+    MAX_STRENGTH, MIN_STRENGTH,
 };
 
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
@@ -18,6 +18,7 @@ use solidcore::math::Vec3;
 use solidcore::nurbs::gordon::{gordon as kernel_gordon, NetworkRefusal, MAX_CURVES, MIN_CURVES};
 use solidcore::nurbs::network::{self as net, sources};
 use solidcore::surface::face_surface::spline_record;
+use solidcore::surface::surface::assert_valid::NET_FOLD_TESTS;
 use solidcore_convert::record_surface;
 use solidcore_record::brep::{Brep as Record, Curve, Surface};
 
@@ -272,6 +273,21 @@ pub fn boundary_surface_with_sides(
     cross: f64,
     fit: f64,
 ) -> Result<(Surface, NetworkSides)> {
+    boundary_surface_noted(u, v, cross, fit).map(|(s, sides, _)| (s, sides))
+}
+
+/// [`boundary_surface_with_sides`] with what the kernel says of the conditioned sides
+/// ([`SideNote`]): a tangent shortened because the full one turned the surface back over itself,
+/// or a surface that turns back whatever its length.
+///
+/// # Errors
+/// As [`boundary_surface`].
+pub fn boundary_surface_noted(
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+    cross: f64,
+    fit: f64,
+) -> Result<(Surface, NetworkSides, Vec<SideNote>)> {
     run("network::boundary_surface", |k| {
         let k: &Kernel = k;
         let mut nets = [Vec::new(), Vec::new()];
@@ -281,9 +297,15 @@ pub fn boundary_surface_with_sides(
             }
         }
         let [nu, nv] = nets;
-        match net::network_surface_with_sides(k, nu, nv, net::Tolerances { cross, fit })? {
-            Ok((s, sides)) => Ok(record_surface(spline_record(&s)?)
-                .map(|record| (record, sides))
+        match net::network_surface_noted(
+            k,
+            nu,
+            nv,
+            net::Tolerances { cross, fit },
+            &NET_FOLD_TESTS,
+        )? {
+            Ok((s, sides, notes)) => Ok(record_surface(spline_record(&s)?)
+                .map(|record| (record, sides, notes))
                 .map_err(|e| Error::Record(e.0.to_owned()))),
             Err(r) => Ok(Err(Error::Boundary(r))),
         }

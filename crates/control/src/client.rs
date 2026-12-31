@@ -240,6 +240,8 @@ pub struct Connection {
     /// The app's patient wait on the connection with this serial, once a read timed out there
     /// (`None`: the app answers "still running" within the client's own timeout).
     patient: Option<(u64, Option<Duration>)>,
+    /// The last request was sent a second time, on a new connection.
+    resent: bool,
 }
 
 impl Connection {
@@ -261,6 +263,7 @@ impl Connection {
             client_name: None,
             explicit_token: token.map(str::to_string),
             outstanding: None,
+            resent: false,
             settled: None,
             waits: Waits::default(),
             progress: |_| {},
@@ -353,6 +356,12 @@ impl Connection {
     /// open.
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// Whether the last request was sent a second time after its connection was lost: the app may
+    /// have run it twice.
+    pub fn resent(&self) -> bool {
+        self.resent
     }
 
     /// Whether a request of this connection is still running in the app.
@@ -870,6 +879,10 @@ impl Connection {
             self.settle_earlier(progress_step)?;
         }
         let again = retry_busy.then(|| params.clone());
+        // The questions about a request still running are not a request of their own.
+        if !method.starts_with("control.") {
+            self.resent = false;
+        }
         let sent = Instant::now();
         let line = self.request_line(&method, params);
         let step_before_read = *progress_step;
@@ -890,6 +903,7 @@ impl Connection {
                 if matches!(lost.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
                     return Err(lost);
                 }
+                self.resent = true;
                 self.roundtrip_with_timeout(&line, read_timeout, &what, progress_step)
                     .map_err(|e| if e.kind() == std::io::ErrorKind::NotConnected && lost.kind() != e.kind() { lost } else { e })
             })
@@ -933,8 +947,13 @@ impl Connection {
             && let Some(params) = again
         {
             self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
+            // The earlier one may be this one's own first copy.
+            let resent = self.resent;
             self.settle_earlier(progress_step)?;
-            return self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection, progress_step);
+            let reply =
+                self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection, progress_step);
+            self.resent |= resent;
+            return reply;
         }
         if *progress_step > step_before_read {
             *progress_step += 1;

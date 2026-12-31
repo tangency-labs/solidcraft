@@ -408,8 +408,10 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                 ([ss.plane.to_world(first), ss.plane.to_world(origin + line.direction * extent)], phase)
             }
         };
-        let stroke =
-            Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) });
+        let stroke = Stroke::new(
+            crate::prefs::sketch_line_width(&app.preferences, if selected { 2.0 } else { 1.0 }),
+            if selected { tokens.preview_new } else { tokens.sketch_accent.gamma_multiply(0.35) },
+        );
         crate::tools::paint_sketch_path(&points, if selected { style } else { 3 }, phase, painter, proj, stroke);
     }
     // After a segment's first click, its end's coordinates in grey beside the pointer, as the Line
@@ -447,13 +449,8 @@ fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2,
     if !app.preferences.sketch_cursor_coordinates {
         return;
     }
-    let shown = painter.text(
-        crate::tool_cursor::readout_at(painter, proj.rect, at),
-        egui::Align2::LEFT_TOP,
-        crate::sketch_cursor_readout::text(app, point),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-        solidcraft_theme::Tokens::view().text_dim,
-    );
+    let start = crate::tool_cursor::readout_at(painter, proj.rect, at);
+    let shown = crate::sketch_cursor_readout::paint(painter, start, crate::sketch_cursor_readout::text(app, point));
     crate::scenario::publish_rect("viewport:readout", shown);
 }
 

@@ -5,9 +5,9 @@
 //! kernel's.
 
 use solidcore::mesh_reconstruction::{
-    reconstruct_with_diagnostics, ReconstructionError, MAX_TRIANGLES,
+    convert, MeshReconstruction as KernelReconstruction, ReconstructionError, Strips, MAX_TRIANGLES,
 };
-pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
+pub use solidcore::mesh_reconstruction::{Overlaps, ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -25,6 +25,21 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
+}
+
+/// A source mesh as it is handed in: its corners (mm), and its triangles over them.
+pub type SourceMesh<'a> = (&'a [Vec3], &'a [[u32; 3]]);
+
+/// Which mesh [`reconstruct_repaired_mesh`] made its solid of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertedMesh {
+    /// The repaired mesh.
+    Repaired,
+    /// The mesh as it was given: the repaired one was refused for its open edges.
+    Given,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -37,6 +52,100 @@ pub fn reconstruct_mesh(
     triangles: &[[u32; 3]],
     tolerance: f64,
 ) -> Result<MeshReconstruction> {
+    reconstruct_mesh_with(positions, triangles, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_mesh`], with what becomes of parts of the mesh that run through each other.
+///
+/// # Errors
+/// As [`reconstruct_mesh`].
+pub fn reconstruct_mesh_with(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<MeshReconstruction> {
+    check_size((positions, triangles))?;
+    let native = native_points(positions);
+    let fitted = run("reconstruct mesh", |k| {
+        answered(convert(
+            k,
+            &native,
+            triangles,
+            tolerance,
+            Strips::Close,
+            overlaps,
+        ))
+    })??;
+    exported(fitted)
+}
+
+/// Convert `repaired`, what [`repair_mesh`] made of the source mesh `given`, as
+/// [`reconstruct_mesh`] does, but refuse it where strips of zero-area triangles leave its sides
+/// open instead of closing them: where both sides of a strip share a split point the repair can
+/// cut a notch, which those triangles would close into the solid (#38555). Where it is refused
+/// for its open edges, and for nothing else, `given` is converted by [`reconstruct_mesh`]'s rules
+/// instead. Also says which of the two the solid is made of.
+///
+/// # Errors
+/// As [`reconstruct_mesh`], of `repaired`; where both are refused, the refusal of `repaired`.
+pub fn reconstruct_repaired_mesh(
+    repaired: SourceMesh<'_>,
+    given: SourceMesh<'_>,
+    tolerance: f64,
+) -> Result<(MeshReconstruction, ConvertedMesh)> {
+    reconstruct_repaired_mesh_with(repaired, given, tolerance, Overlaps::Unite)
+}
+
+/// [`reconstruct_repaired_mesh`], with what becomes of parts of the mesh that run through each
+/// other.
+///
+/// # Errors
+/// As [`reconstruct_repaired_mesh`].
+pub fn reconstruct_repaired_mesh_with(
+    repaired: SourceMesh<'_>,
+    given: SourceMesh<'_>,
+    tolerance: f64,
+    overlaps: Overlaps,
+) -> Result<(MeshReconstruction, ConvertedMesh)> {
+    check_size(repaired)?;
+    let native = native_points(repaired.0);
+    let (fitted, converted) = run("reconstruct mesh", |k| {
+        let refusal = match convert(
+            k,
+            &native,
+            repaired.1,
+            tolerance,
+            Strips::LeaveOpen,
+            overlaps,
+        ) {
+            Err(ReconstructionError::Kernel(
+                refusal @ SolidError::MeshTopology { open: 1.., .. },
+            )) => refusal,
+            other => {
+                return Ok(answered(other)?.map(|fitted| (fitted, ConvertedMesh::Repaired)));
+            }
+        };
+        // Refused before anything was built: the kernel is as it was. A cancelled call must not
+        // start over.
+        k.check_cancelled("reconstruct mesh")?;
+        if check_size(given).is_err() {
+            return Err(refusal);
+        }
+        let native = native_points(given.0);
+        match convert(k, &native, given.1, tolerance, Strips::Close, overlaps) {
+            Ok(fitted) => Ok(Ok((fitted, ConvertedMesh::Given))),
+            Err(ReconstructionError::Kernel(stopped @ SolidError::Cancelled { .. })) => {
+                Err(stopped)
+            }
+            Err(_) => Err(refusal),
+        }
+    })??;
+    Ok((exported(fitted)?, converted))
+}
+
+/// Refuse a mesh past the conversion's size limits, with its counts.
+fn check_size((positions, triangles): SourceMesh<'_>) -> Result<()> {
     if triangles.len() > MAX_TRIANGLES {
         return Err(Error::Mesh(
             format!(
@@ -56,27 +165,45 @@ pub fn reconstruct_mesh(
             .into(),
         ));
     }
-    let native = positions.iter().copied().map(vec3).collect::<Vec<_>>();
-    let body = run("reconstruct mesh", |k| {
-        match reconstruct_with_diagnostics(k, &native, triangles, tolerance) {
-            Err(ReconstructionError::FacetedValidity { check, detail }) => {
-                let reason = detail.map_or_else(
-                    || check.into(),
-                    |detail| format!("{check}: {detail}").into(),
-                );
-                Ok(Err(Error::Mesh(reason)))
-            }
-            Err(ReconstructionError::Kernel(SolidError::InvalidInput {
-                operation: "reconstruct mesh",
-                reason,
-            })) => Ok(Err(Error::Mesh(reason.into()))),
-            Err(ReconstructionError::Kernel(error)) => Err(error),
-            Ok(body) => Ok(Ok(body)),
+    Ok(())
+}
+
+/// The mesh's corners as the kernel's points.
+fn native_points(positions: &[Vec3]) -> Vec<solidcore::Vec3> {
+    positions.iter().copied().map(vec3).collect()
+}
+
+/// The kernel's answer as a kernel call's ([`run`]): a refusal of the mesh in its own words, any
+/// other failure as the kernel's error.
+fn answered(
+    answer: std::result::Result<KernelReconstruction, ReconstructionError>,
+) -> solidcore::Result<Result<KernelReconstruction>> {
+    match answer {
+        Err(ReconstructionError::FacetedValidity { check, detail }) => {
+            let reason = detail.map_or_else(
+                || check.into(),
+                |detail| format!("{check}: {detail}").into(),
+            );
+            Ok(Err(Error::Mesh(reason)))
         }
-    })??;
-    let kind = body.kind;
-    let (body, _) = Body::new(body.body).to_record()?;
-    Ok(MeshReconstruction { body, kind })
+        Err(ReconstructionError::Kernel(SolidError::InvalidInput {
+            operation: "reconstruct mesh",
+            reason,
+        })) => Ok(Err(Error::Mesh(reason.into()))),
+        Err(ReconstructionError::Kernel(error)) => Err(error),
+        Ok(fitted) => Ok(Ok(fitted)),
+    }
+}
+
+/// The kernel's solid written as a record.
+fn exported(fitted: KernelReconstruction) -> Result<MeshReconstruction> {
+    let (kind, overlapping) = (fitted.kind, fitted.overlapping);
+    let (body, _) = Body::new(fitted.body).to_record()?;
+    Ok(MeshReconstruction {
+        body,
+        kind,
+        overlapping,
+    })
 }
 
 /// A source mesh repaired toward the closed boundary of a solid, with what was done to it.
@@ -218,6 +345,98 @@ mod tests {
         );
         let (body, _) = Body::from_record(&faceted.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 4. / 3.).abs() < 1e-7);
+    }
+
+    /// An axis box from the origin to `size`: 12 triangles.
+    fn box_mesh([x, y, z]: [f64; 3]) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+        let positions = [
+            [0., 0., 0.],
+            [x, 0., 0.],
+            [x, y, 0.],
+            [0., y, 0.],
+            [0., 0., z],
+            [x, 0., z],
+            [x, y, z],
+            [0., y, z],
+        ]
+        .map(|[x, y, z]| Vec3::new(x, y, z));
+        let triangles = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        (positions.to_vec(), triangles.to_vec())
+    }
+
+    /// The mesh as given is converted only where the repaired one is refused for open edges, and
+    /// the refusal of two refused meshes is the repaired one's. The two boxes, 2 x 3 x 4 = 24 mm3
+    /// and 2 x 3 x 5 = 30 mm3, tell which was converted. A box without its last triangle has that
+    /// triangle's three edges open; one with a triangle twice has three edges of three triangles.
+    #[test]
+    fn a_repaired_mesh_gives_way_to_the_given_one_only_for_its_open_edges() {
+        let (repaired, triangles) = box_mesh([2., 3., 4.]);
+        let (given, _) = box_mesh([2., 3., 5.]);
+        let open = triangles[..11].to_vec();
+        let mut doubled = triangles.clone();
+        doubled.push(triangles[0]);
+        let convert = |of_repaired: &[[u32; 3]], of_given: &[[u32; 3]], tolerance: f64| {
+            let (repaired, given) = (repaired.as_slice(), given.as_slice());
+            reconstruct_repaired_mesh((repaired, of_repaired), (given, of_given), tolerance)
+        };
+        let volume = |made: &MeshReconstruction| {
+            assert_eq!(made.body.faces.len(), 6);
+            let (body, _) = Body::from_record(&made.body, true).unwrap();
+            body.mass_properties(1e-7).unwrap().volume
+        };
+        let refused = |answer: Result<(MeshReconstruction, ConvertedMesh)>| match answer {
+            Err(Error::Mesh(why)) => why.to_string(),
+            other => panic!("expected a mesh refusal, got {other:?}"),
+        };
+
+        let (made, of) = convert(&triangles, &triangles, 0.05).unwrap();
+        assert_eq!(of, ConvertedMesh::Repaired);
+        assert!((volume(&made) - 24.).abs() < 1e-7);
+
+        let (made, of) = convert(&open, &triangles, 0.05).unwrap();
+        assert_eq!(of, ConvertedMesh::Given);
+        assert!((volume(&made) - 30.).abs() < 1e-7);
+
+        // Crowded edges alone, and a tolerance out of range, are no open edges.
+        let why = refused(convert(&doubled, &triangles, 0.05));
+        assert!(
+            why.contains("found 0 open edges, 3 non-manifold edges"),
+            "{why}"
+        );
+        let why = refused(convert(&open, &triangles, 2.));
+        assert!(why.contains("tolerance"), "{why}");
+
+        let why = refused(convert(&open, &doubled, 0.05));
+        assert!(
+            why.contains("found 3 open edges, 0 non-manifold edges"),
+            "{why}"
+        );
+    }
+
+    /// Cancelled work is cancelled, not refused for the mesh's edges.
+    #[test]
+    fn a_cancelled_conversion_of_a_repaired_mesh_is_cancelled() {
+        let (positions, triangles) = box_mesh([2., 3., 4.]);
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        let answer = crate::cancel::within(&token, || {
+            let (positions, triangles) = (positions.as_slice(), triangles.as_slice());
+            reconstruct_repaired_mesh((positions, &triangles[..11]), (positions, triangles), 0.05)
+        });
+        assert!(matches!(answer, Err(Error::Cancelled)), "{answer:?}");
     }
 
     #[test]
