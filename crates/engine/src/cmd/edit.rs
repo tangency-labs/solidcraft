@@ -3733,6 +3733,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
+    super::split_picks::after_edit(s, &f, &mut nf);
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
@@ -3799,7 +3800,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     keep_scale_thread_records(&f, &mut nf);
     keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
-    let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
+    if sets_path(set, "sections") {
+        s.flush_deferred_edits();
+    }
+    let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(s, &f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -6309,42 +6313,27 @@ fn saved_radii_dropped_note(name: &str) -> String {
 /// A loft saved leaning off its three or more rails (`rails_leaning`) keeps that shape through an
 /// edit or a redefine that leaves everything its shape is made from as it was: a new name, body
 /// name or operation moves none of its walls. One that changes an input makes it on its rails.
-/// True where the mark was dropped.
-fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -> bool {
+/// The sections are compared by the outlines they come to, since a window sends a whole sketch
+/// back as its profile. True where the mark was dropped.
+fn keep_rails_leaning_for_the_same_loft(s: &Session, before: &Feature, after: &mut Feature) -> bool {
+    if !matches!(before.kind, FeatureKind::Loft { rails_leaning: true, .. } | FeatureKind::SurfaceLoft { rails_leaning: true, .. }) {
+        return false;
+    }
+    let same_sections = solidcraft_doc::same_loft_sections(&s.doc, &s.model.state_before(before.id), before.component, &before.kind, &after.kind);
     match (&before.kind, &mut after.kind) {
         (
-            FeatureKind::Loft {
-                sections: s0,
-                rails: r0,
-                rail_fit: f0,
-                centerline: l0,
-                connectors: c0,
-                leave: e0,
-                continuity: g0,
-                rails_leaning: true,
-                ..
-            },
-            FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. },
+            FeatureKind::Loft { rails: r0, rail_fit: f0, centerline: l0, connectors: c0, leave: e0, continuity: g0, rails_leaning: true, .. },
+            FeatureKind::Loft { rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. },
         ) => {
             *rails_leaning =
-                sections == s0 && rails == r0 && rail_fit == f0 && centerline == l0 && connectors == c0 && leave == e0 && continuity == g0;
+                same_sections && rails == r0 && rail_fit == f0 && centerline == l0 && connectors == c0 && leave == e0 && continuity == g0;
             !*rails_leaning
         }
         (
-            FeatureKind::SurfaceLoft {
-                sections: s0,
-                rails: r0,
-                rail_fit: f0,
-                connectors: c0,
-                leave: e0,
-                continuity: g0,
-                crown: w0,
-                rails_leaning: true,
-                ..
-            },
-            FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, crown, rails_leaning, .. },
+            FeatureKind::SurfaceLoft { rails: r0, rail_fit: f0, connectors: c0, leave: e0, continuity: g0, crown: w0, rails_leaning: true, .. },
+            FeatureKind::SurfaceLoft { rails, rail_fit, connectors, leave, continuity, crown, rails_leaning, .. },
         ) => {
-            *rails_leaning = sections == s0 && rails == r0 && rail_fit == f0 && connectors == c0 && leave == e0 && continuity == g0 && crown == w0;
+            *rails_leaning = same_sections && rails == r0 && rail_fit == f0 && connectors == c0 && leave == e0 && continuity == g0 && crown == w0;
             !*rails_leaning
         }
         _ => false,
@@ -7964,7 +7953,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_scale_thread_records(&old, &mut new);
     keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     keep_pattern_path_start_for_the_same_picks(s, &old, &mut new);
-    let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
+    let on_its_rails = keep_rails_leaning_for_the_same_loft(s, &old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_rebuild_directions(&old.kind, &mut new.kind);
     keep_match_side(&old.kind, &mut new.kind);
@@ -8163,6 +8152,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.added_by_open = None;
         }
         slot.kind = kind;
+        super::split_picks::after_edit(s, &old, slot);
         edit_pattern_names(s, &old, slot, names_given);
         if let FeatureKind::Mirror { bodies: old_bodies, combine: false, .. } = &old.kind
             && !names_given
