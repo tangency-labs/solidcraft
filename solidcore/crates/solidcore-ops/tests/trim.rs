@@ -227,11 +227,13 @@ fn cubic_partition_tool(heights: [f64; 4]) -> (Body, Tool) {
 #[test]
 fn an_odd_order_crossing_cuts_and_an_even_order_contact_leaves_no_edge() {
     for (heights, want) in [
-        ([-64.0, 64.0, -64.0, 64.0], 40.0),
-        ([-96.0, 224.0 / 3.0, -160.0 / 3.0, 32.0], 60.0),
+        ([-3.2, 3.2, -3.2, 3.2], 40.0),
+        ([-4.8, 56.0 / 15.0, -8.0 / 3.0, 1.6], 60.0),
     ] {
         // With x=8u-4, x^3 has Bernstein coefficients [-64,64,-64,64]. Subtract
-        // 2*x^2, whose cubic coefficients are [32,-32/3,-32/3,32], for x^2(x-2).
+        // 2*x^2, whose cubic coefficients are [32,-32/3,-32/3,32], for x^2(x-2). Both are
+        // taken at a twentieth: at full height the net's rows turn back by over 170 degrees,
+        // which the check of a sheet refuses, and the height moves no crossing or contact.
         // The first crosses at 0: 4*10=40. The second touches at 0 and crosses at 2:
         // (2-(-4))*10=60. In either split only one line parts the sheet: two faces,
         // four original sides split at two points and one partition edge: 7 edges.
@@ -400,7 +402,7 @@ fn a_contact_preserves_the_sheets_existing_edge() {
     let (flat, _) = split_faces(&flat, &flat.own_order(), &[0], &[plane])
         .unwrap()
         .unwrap();
-    let (cutter, tool) = cubic_partition_tool([-96.0, 224.0 / 3.0, -160.0 / 3.0, 32.0]);
+    let (cutter, tool) = cubic_partition_tool([-4.8, 56.0 / 15.0, -8.0 / 3.0, 1.6]);
     let (split, _) = split_faces(&flat, &flat.own_order(), &[0, 1], &[tool])
         .unwrap()
         .unwrap();
