@@ -8099,12 +8099,28 @@ fn chain_fingerprint(
     } else {
         fp
     };
+    // An Unstitch without picked faces orders its pieces by the pieces themselves, not by how the
+    // kernel stored the faces (#42831), which no result number covers: a saved one rebuilds once.
+    let fp = if !rolled_back && !f.suppressed && orders_unstitched_pieces(f) { fp ^ unstitch_order_salt() } else { fp };
     // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
 
 fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
     !f.suppressed && f.kind.is_sheet() && before.surface_sheets.iter().any(|sk| sk.altered_by.is_some())
+}
+
+/// Whether `f` is an Unstitch without picked faces: the only one whose pieces are put in order.
+fn orders_unstitched_pieces(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Unstitch { faces, .. } if faces.is_empty())
+}
+
+/// The salt an Unstitch without picked faces adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this).
+fn unstitch_order_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "unstitch-piece-order-42831".hash(&mut h);
+    h.finish()
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.

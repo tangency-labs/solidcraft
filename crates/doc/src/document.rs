@@ -9177,6 +9177,12 @@ pub struct Document {
     /// Saved only while that is still to be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rounds_named_before: bool,
+    /// IDs of Unstitch features without explicit face picks read from a format before
+    /// `unstitch-piece-order`, whose piece names have not yet been settled against the saved model
+    /// (#42831). Settled active Unstitches are removed on open; suppressed or post-marker ones
+    /// stay listed until brought back; ignored by equality.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstitch_names_unsettled: Vec<u64>,
     /// The names that gave them, for a copy of the design edited meanwhile. Never saved; ignored by
     /// equality.
     #[serde(skip)]
@@ -10138,6 +10144,7 @@ impl Document {
             faces_renumbered: false,
             pieces_named_before: false,
             rounds_named_before: false,
+            unstitch_names_unsettled: Vec::new(),
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             threads_as_symbols: false,
@@ -10692,6 +10699,7 @@ impl Document {
             faces_renumbered: _,
             pieces_named_before: _,
             rounds_named_before: _,
+            unstitch_names_unsettled: _,
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
