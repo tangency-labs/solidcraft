@@ -6,6 +6,7 @@ use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
+use crate::values::Aabb3;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// A straight segment translated in a given direction, with thickness measured
@@ -38,6 +39,18 @@ impl DirectedWall {
             end: Vec2::new((b - a).len(), 0.0),
             step,
         })
+    }
+
+    /// The ends of the segment the wall starts from.
+    #[must_use]
+    pub fn line(&self) -> [Vec3; 2] {
+        [Vec2::ZERO, self.end].map(|at| self.plane.to_world(at))
+    }
+
+    /// The unit direction of the travel.
+    #[must_use]
+    pub fn along(&self) -> Vec3 {
+        self.start.normal()
     }
 
     /// Draft about the original sketch line, against the specified travel.
@@ -74,7 +87,7 @@ impl DirectedWall {
         // Square to the travel in the plane of the wall, out of it at the end of the run.
         let square = Vec2::new(self.step.y, -self.step.x);
         WallPlanes {
-            along: self.start.normal(),
+            along: self.along(),
             planes: [
                 (WallFace::Start, out(Vec2::ZERO, Vec2::new(0.0, -1.0))),
                 (WallFace::Far, out(self.step * travel, Vec2::new(0.0, 1.0))),
@@ -150,6 +163,14 @@ pub trait PlaneGeom {
     /// The plane turned about its normal by `angle` (radians, from its x axis towards its y axis):
     /// the same origin and normal.
     fn turned(&self, angle: f64) -> Plane;
+    /// Whether `now`, parallel to this plane, shows it turned round: from behind, or turned about
+    /// its normal. Two directions count as one when their cosine is within `near` of 1. A plane
+    /// that looks another way shows other things, and one that only moved is as it was: false.
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool;
+    /// Whether `now` shows this plane from the same side, turned about its normal by another angle
+    /// than half round: what is upright on the one is neither upright nor upside down on the other.
+    /// Directions count as one as in [`PlaneGeom::shown_turned_round`].
+    fn shown_turned_part_way(&self, now: &Plane, near: f64) -> bool;
     /// Intersection of the ray `o + t·dir` with the plane (t may be negative).
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3>;
 }
@@ -223,6 +244,16 @@ impl PlaneGeom for Plane {
             y: self.y * c - self.x * s,
         }
     }
+    fn shown_turned_round(&self, now: &Plane, near: f64) -> bool {
+        let along = 1.0 - near;
+        self.normal().dot(now.normal()).abs() >= along
+            && (self.x.dot(now.x) < along || self.y.dot(now.y) < along)
+    }
+    fn shown_turned_part_way(&self, now: &Plane, near: f64) -> bool {
+        self.shown_turned_round(now, near)
+            && self.normal().dot(now.normal()) > 0.0
+            && self.x.dot(now.x) > near - 1.0
+    }
     fn intersect_ray(&self, o: Vec3, dir: Vec3) -> Option<Vec3> {
         let n = self.normal();
         let den = dir.dot(n);
@@ -232,6 +263,13 @@ impl PlaneGeom for Plane {
         let t = (self.origin - o).dot(n) / den;
         t.is_finite().then(|| o + dir * t)
     }
+}
+
+/// A run of length `run` along the unit direction `across`, found from `inset`, a point just in from
+/// the curve's end `tip`, measured from the end itself; never behind it.
+#[must_use]
+pub fn run_from_tip(run: f64, tip: Vec2, inset: Vec2, across: Vec2) -> f64 {
+    (run + (inset - tip).dot(across)).max(0.0)
 }
 
 /// World points comparing a run across a sketch plane at a curve's tip and just in from it.
@@ -482,6 +520,68 @@ pub fn normal_towards(normal: Vec3, dir: Vec3, tol: f64, was_flipped: bool) -> (
 pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
     (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+}
+
+/// A box square to the world axes as the three slabs that leave it, along X, Y and Z: each a point
+/// of its middle plane on that axis, the axis and its thickness. A side shorter than `thinnest`
+/// (a flat body's) grows to it about its middle.
+#[must_use]
+pub fn box_slabs(b: &Aabb3, thinnest: f64) -> [(Vec3, Vec3, f64); 3] {
+    let (middle, size) = (b.center(), b.size());
+    [
+        (Vec3::X, middle.x, size.x),
+        (Vec3::Y, middle.y, size.y),
+        (Vec3::Z, middle.z, size.z),
+    ]
+    .map(|(axis, at, thickness)| (axis * at, axis, thickness.max(thinnest)))
+}
+
+/// The box three slabs leave ([`box_slabs`] the other way), each a point of its middle plane, its
+/// unit normal and its thickness: `None` unless there is one square to each world axis (its normal
+/// within 1e-9 of the axis, either way round), all finite. Squaring the faces to their axes
+/// must move them by at most 1e-6 mm across the box (the section join tolerance).
+#[must_use]
+pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
+    let &[a, b, c] = slabs else { return None };
+    let along = |axis: Vec3| {
+        let mut on = [a, b, c].into_iter().filter(|(_, n, _)| {
+            (n.dot(axis).abs() - 1.0).abs() <= 1e-9 && n.cross(axis).len() <= 1e-9
+        });
+        let (at, n, thickness) = on.next()?;
+        // Intersect both faces with the axis. The given point can be far from that axis.
+        let alignment = n.dot(axis);
+        let middle = n.dot(at) / alignment;
+        let half = thickness / (2.0 * alignment.abs());
+        let (lo, hi) = (middle - half, middle + half);
+        (on.next().is_none() && lo.is_finite() && hi.is_finite() && half >= 0.0).then_some((
+            lo,
+            hi,
+            n / alignment - axis,
+        ))
+    };
+    let (x0, x1, dx) = along(Vec3::X)?;
+    let (y0, y1, dy) = along(Vec3::Y)?;
+    let (z0, z1, dz) = along(Vec3::Z)?;
+    let bounds = Aabb3 {
+        min: Vec3::new(x0, y0, z0),
+        max: Vec3::new(x1, y1, z1),
+    };
+    // Away from the axis each intercept shifts by -d·p. Bound this over all eight corners.
+    let reach = bounds.max.max(-bounds.min);
+    [dx, dy, dz]
+        .into_iter()
+        .all(|d| d.max(-d).dot(reach) <= 1e-6)
+        .then_some(bounds)
+}
+
+/// Whether two planes (point, unit normal) keep the same half-space. Unlike
+/// [`same_cut`], the points may differ along the plane. Check both signed
+/// distances so the order does not matter. A faraway point on the plane
+/// must not increase the allowed distance between parallel planes.
+#[must_use]
+pub fn same_half_space(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
+    let delta = a.0 - b.0;
+    (a.1 - b.1).len() <= 1e-9 && a.1.dot(delta).abs() <= 1e-9 && b.1.dot(delta).abs() <= 1e-9
 }
 
 /// The point of a shape given as points (its corners, or samples along it) farthest from a plane
@@ -1002,6 +1102,77 @@ mod plane_cut_tests {
 }
 
 #[cfg(test)]
+mod shown_turned_round_tests {
+    use super::*;
+
+    /// Fuzz (#32741): any plane is shown turned round from behind and turned about its normal, and
+    /// not as it is, moved, turned by less than counts, tilted, or by a plane that isn't a number.
+    #[test]
+    fn a_plane_is_shown_turned_round_from_behind_or_turned_about_its_normal() {
+        let near = 1e-9;
+        let mut rng = crate::test_rng::Rng::new(0x3274_1003);
+        for case in 0..4000 {
+            let n = Vec3::new(
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+                rng.range(-1.0, 1.0),
+            );
+            let origin = Vec3::new(rng.range(-1e6, 1e6), rng.range(-1e6, 1e6), 3.0);
+            let Some(was) = Plane::from_normal(origin, n) else {
+                continue;
+            };
+            let was = was.turned(rng.range(-3.0, 3.0));
+            let some = rng.range(1e-3, 3.0);
+            for (what, now, want) in [
+                ("from behind", was.flipped(false), true),
+                ("from behind, the other way", was.flipped(true), true),
+                ("upside down", was.turned(std::f64::consts::PI), true),
+                ("turned", was.turned(some), true),
+                ("as it was", was, false),
+                ("moved", was.offset(some), false),
+                ("hardly turned", was.turned(1e-6), false),
+            ] {
+                assert_eq!(was.shown_turned_round(&now, near), want, "{case}: {what}");
+            }
+            let tilted = Plane {
+                y: was.normal(),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&tilted, near), "{case}: tilted");
+            let lost = Plane {
+                x: Vec3::new(f64::NAN, 0.0, 0.0),
+                ..was
+            };
+            assert!(!was.shown_turned_round(&lost, near), "{case}: no number");
+        }
+    }
+
+    /// Turned by a quarter either way, or by a hundredth of a degree less than half round, a plane is
+    /// turned part way; as it is, half round and from behind it is not.
+    #[test]
+    fn a_plane_is_turned_part_way_by_any_angle_but_half_round() {
+        let was = Plane::from_normal(Vec3::new(4.0, -7.0, 2.0), Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        let turned = |degrees: f64| was.turned(degrees.to_radians());
+        for (what, now, want) in [
+            ("as it was", turned(0.0), false),
+            ("a quarter", turned(90.0), true),
+            ("a quarter the other way", turned(-90.0), true),
+            ("nearly half round", turned(179.99), true),
+            ("half round", turned(180.0), false),
+            ("from behind", was.flipped(false), false),
+            ("from behind, the other way", was.flipped(true), false),
+            (
+                "from behind and a quarter",
+                turned(90.0).flipped(true),
+                false,
+            ),
+        ] {
+            assert_eq!(was.shown_turned_part_way(&now, 1e-9), want, "{what}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod face_onto_plane_tests {
     use super::*;
 
@@ -1480,6 +1651,72 @@ mod dir_to_local_tests {
 #[cfg(test)]
 mod same_cut_tests {
     use super::*;
+
+    /// A 20 x 10 x 10 box is three slabs and back; two slabs, a leaning one and two along one axis
+    /// are no box.
+    #[test]
+    fn a_box_is_three_slabs_square_to_the_axes() {
+        let b = Aabb3 {
+            min: Vec3::new(20.0, 15.0, 10.0),
+            max: Vec3::new(40.0, 25.0, 20.0),
+        };
+        let slabs = box_slabs(&b, 0.01);
+        assert_eq!(slabs[0], (Vec3::new(30.0, 0.0, 0.0), Vec3::X, 20.0));
+        assert_eq!(slabs[1], (Vec3::new(0.0, 20.0, 0.0), Vec3::Y, 10.0));
+        assert_eq!(slabs[2], (Vec3::new(0.0, 0.0, 15.0), Vec3::Z, 10.0));
+        // in any order, turned over, and through any other point of the middle plane
+        let [x, y, z] = slabs;
+        assert_eq!(
+            box_of_slabs(&[z, (y.0 + Vec3::new(3.0, 0.0, 9.0), -y.1, y.2), x]),
+            Some(b)
+        );
+        assert_eq!(box_of_slabs(&[x, y]), None);
+        assert_eq!(box_of_slabs(&[x, y, (z.0, y.1, z.2)]), None);
+        assert_eq!(
+            box_of_slabs(&[x, y, (z.0, Vec3::new(0.0, 0.6, 0.8), z.2)]),
+            None
+        );
+        assert_eq!(box_of_slabs(&[x, y, (z.0, z.1, f64::NAN)]), None);
+        // a flat side is `thinnest` thick, about where it lies
+        let flat = Aabb3 {
+            max: Vec3::new(40.0, 25.0, 10.0),
+            ..b
+        };
+        assert_eq!(
+            box_slabs(&flat, 0.01)[2],
+            (Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 0.01)
+        );
+    }
+
+    #[test]
+    fn almost_axial_slabs_keep_their_intercepts_only_when_the_faces_stay_close() {
+        let y = (Vec3::ZERO, Vec3::Y, 10.0);
+        let z = (Vec3::ZERO, Vec3::Z, 10.0);
+        // x + 1e-10 y = 0.01, whichever way the normal faces.
+        let n = Vec3::new(1.0, 1e-10, 0.0);
+        for normal in [n, -n] {
+            let x = (Vec3::new(0.0, 1e8, 0.0), normal, 10.0);
+            let b = box_of_slabs(&[x, y, z]).unwrap();
+            assert!((b.min.x + 4.99).abs() < 1e-12);
+            assert!((b.max.x - 5.01).abs() < 1e-12);
+            // At y = 1e8, snapping to the intercept would move the face by 0.01 mm.
+            assert!(box_of_slabs(&[x, (y.0, y.1, 2e8), z]).is_none());
+        }
+    }
+
+    #[test]
+    fn a_half_space_allows_a_different_point_on_the_plane_only() {
+        let a = (Vec3::new(0.0, 15.0, 0.0), Vec3::Y);
+        let b = (Vec3::new(1e8, 15.0, 2.0), Vec3::Y);
+        assert!(same_half_space(a, b) && same_half_space(b, a));
+        assert!(!same_half_space(a, (b.0, -b.1)));
+        assert!(!same_half_space(a, (Vec3::new(1e8, 15.001, 2.0), b.1)));
+        let n = Vec3::new(0.6, 0.8, 0.0);
+        assert!(same_half_space(
+            (Vec3::ZERO, n),
+            (Vec3::new(4.0, -3.0, 7.0), n)
+        ));
+    }
 
     /// A cut is the same as itself read back with a rounding, and not the same moved by a
     /// micrometre, turned over, or through another point of the same plane.

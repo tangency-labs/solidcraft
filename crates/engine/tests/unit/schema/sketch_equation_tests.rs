@@ -9,11 +9,11 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<EquationCurveParams>(),
-        &["construction", "end", "explicit", "sketch", "start", "tolerance", "variable_unit", "x", "y", "z"],
+        &["construction", "coordinates", "end", "explicit", "sketch", "start", "tolerance", "variable_unit", "x", "y", "z"],
     );
     assert_keys(
         input_schema_for::<EquationEditParams>(),
-        &["curve", "end", "explicit", "sketch", "start", "tolerance", "variable_unit", "x", "y", "z"],
+        &["coordinates", "curve", "end", "explicit", "sketch", "start", "tolerance", "variable_unit", "x", "y", "z"],
     );
 }
 
@@ -32,6 +32,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.equation_curve", json!({"x": "t", "y": "t", "start": 0, "end": 1, "variable_unit": "range"})),
         ("sketch.equation_curve", json!({"x": "t", "y": "t", "z": ["t"], "start": 0, "end": 1})),
         ("sketch.equation_curve", json!({"explicit": true, "y": "x", "z": "x", "start": 0, "end": 1})),
+        ("sketch.equation_curve", json!({"x": "t", "y": "t", "start": 0, "end": 1, "coordinates": "polar"})),
+        ("sketch.equation_curve", json!({"explicit": true, "y": "x", "start": 0, "end": 1, "coordinates": "cylindrical"})),
         ("sketch.equation_curve.edit", json!({"curve": 7})),
         ("sketch.equation_curve.edit", json!({"curve": "nope", "y": "t"})),
         ("sketch.equation_curve.edit", json!({"curve": "nope", "z": "t"})),

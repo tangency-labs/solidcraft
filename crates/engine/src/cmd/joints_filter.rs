@@ -174,7 +174,7 @@ pub(super) fn contents_groups(doc: &Document) -> HashMap<u64, u64> {
 }
 
 /// A joint type as the replies name it.
-pub(super) fn kind_name(kind: JointKind) -> String {
+pub(crate) fn kind_name(kind: JointKind) -> String {
     serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
