@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(super::model_selection::sketch_plane)
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<CreateResult>)
-        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
+        .params("plane: XY|XZ|YZ (sketch x, y along world +X, +Y on XY; +X, -Z on XZ; +Y, +Z on YZ) | construction plane name or id | {origin?: [x,y,z] in mm, default [0,0,0], each a number or a length expression (an origin whose expressions name parameters is kept, and the sketch follows them when they change), x_dir, y_dir} (in world coordinates unless frame says otherwise; a named plane is the active component's own) | {face: [world x,y,z], body?: exact world body, index?: face index, path?: complete occurrence ids, fixed?: bool}; new face attachments require a unique certified source (a flat face of a sheet metal body attaches to its panel instead, in the flat pattern's coordinates), fixed:true explicitly freezes the selected plane; attachment?: {origin?: point ref, along?: line ref or toward?: point ref, axis?: x|y, offset?: [dx,dy,dz], rotation?: [rx,ry,rz]} in local axes after flip; offset?: expr, flip?: bool | \"x\" | \"y\" (not on a face: sketch the plane from its other side, so the normal and the default extrude direction are reversed; a half turn about the plane's own x or y axis, true picks the one keeping the sketch's y axis upward; offset still moves along the unflipped normal), frame?: world (default) | component (which coordinates an explicit plane is in; the reply's `frame` says which, with a `note` when the active component is moved or turned), view?: open Model view id (defaults to focused or most recent Model), project_edges?: bool, activate_part?: bool (default false; on a face of a body of another component than the active one: activate that component at the picked placement first, as component.activate would, and make the sketch there; it stays active afterwards and the reply's `activated` names it), name?. The new sketch is left open for editing: the drawing commands work in it until sketch.finish or sketch.cancel"),
     CommandSpec::new("sketch.edit", "Edit Sketch", crate::checked!("sketch.edit", edit_sketch)).begins_edit()
         .noundo().icon("sketch")
         .contract(&EDIT_CONTRACT).output(output_schema_for::<EditResult>)
@@ -536,6 +536,24 @@ pub fn edit<T>(
     Ok((out, info.and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
 }
 
+/// [`edit`] with a last check of the sketch it is about to store, as the edit's own solve left it
+/// (`check` gets what `f` returned and that sketch): for a command that promises something about
+/// the stored geometry, which a solve inside `f` cannot vouch for. Nothing changes on a refusal.
+/// For a sketch of the design: its commands are not offered on a drawing sheet's sketch.
+pub(super) fn edit_checked<T>(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    strict: bool,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<T>,
+    check: impl FnOnce(&T, &Sketch) -> Result<()>,
+) -> Result<(T, Value)> {
+    let id = sketch_store::target(s, p, cmd)?;
+    let read = |out: T, sk: &Sketch| check(&out, sk).map(|()| out);
+    let (out, rep) = edit_solved_reading(s, id, strict, Analysis::Freedom, |sk, doc| Ok((f(sk, doc)?, Left::Unsolved)), read)?;
+    Ok((out, rep.as_ref().map(solve_info).and_then(|info| serde_json::to_value(info).ok()).unwrap_or(Value::Null)))
+}
+
 /// [`edit`] with the solve as its typed value (`None`: the edit did not solve the sketch again).
 pub(super) fn edit_solve<T>(
     s: &mut Session,
@@ -605,18 +623,19 @@ pub(super) fn edit_solved<T>(
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
 ) -> Result<(T, Option<SolveReport>)> {
-    edit_solved_reading(s, id, strict, analysis, f, |out, _| out)
+    edit_solved_reading(s, id, strict, analysis, f, |out, _| Ok(out))
 }
 
 /// [`edit_solved`], with `read` making the reply from what `f` returned and the solved sketch: the
 /// place for whatever holds a point by its index, since points a rebuilt offset left go after it.
+/// Nothing is stored when it refuses ([`edit_checked`]).
 fn edit_solved_reading<T, U>(
     s: &mut Session,
     id: u64,
     strict: bool,
     analysis: Analysis,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(T, Left)>,
-    read: impl FnOnce(T, &Sketch) -> U,
+    read: impl FnOnce(T, &Sketch) -> Result<U>,
 ) -> Result<(U, Option<SolveReport>)> {
     #[cfg(test)]
     design_copies::record();
@@ -634,7 +653,7 @@ fn edit_solved_reading<T, U>(
         sk.diametral_tapers.retain(|id| ids.contains(id.as_str()));
     }
     let mut rep = steps.finish(&doc, &mut sk, left, analysis)?;
-    let out = read(out, &sk);
+    let out = read(out, &sk)?;
     let gone = sk.drop_offset_leftovers();
     if let Some(rep) = rep.as_mut() {
         rep.forget_points(&gone);
@@ -853,6 +872,18 @@ fn shown_if_shrunk(
 ) -> Option<Sketch> {
     // The evaluated sketch says whether a curve shrank, so any other sketch costs no solve here.
     shrunk(sk, &s.model.state().sketch(id)?.sketch)?;
+    solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_some())
+}
+
+/// The stored sketch `sk` solved for the values it has now (`live_driven`: what the evaluated
+/// model's driven dimensions measure, as the edit's own solve reads them), which is the sketch as
+/// it shows: the stored one is solved for the values of its last edit, and a measurement another
+/// sketch takes may have changed since. `None` when that does not solve or throws points far away.
+fn solved_now(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
     let mut solved = sk.clone();
     solved.refresh_offsets().ok()?;
     #[cfg(test)]
@@ -861,7 +892,22 @@ fn shown_if_shrunk(
     let rep = doc.solve_sketch_with_analysis(&values, &mut solved, &sk.driving_values(), None, Analysis::StatusOnly).ok()?;
     // Its 3D curves are checked against the stored ones here: the edit's own check compares with
     // the sketch it starts from, so a 3D curve this solve moved too far would pass it.
-    (rep.keeps_orientation() && shrunk(sk, &solved).is_some() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+    (rep.keeps_orientation() && !flung(sk, &solved) && wire_collapse(sk, &solved).is_none()).then_some(solved)
+}
+
+/// [`solved_now`] for a command that works on the geometry as it shows, inside its `edit`: `None`
+/// also when the solve shrinks a curve to a point, which the edit's own solve is left to judge.
+/// The 3D curves are left as they are stored: such a command changes none, and a strict edit
+/// judges the ones that changed.
+pub(super) fn as_shown(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    sk: &Sketch,
+) -> Option<Sketch> {
+    let mut solved = solved_now(doc, live_driven, sk).filter(|solved| shrunk(sk, solved).is_none())?;
+    solved.wires.clone_from(&sk.wires);
+    solved.wire_constraints.clone_from(&sk.wire_constraints);
+    Some(solved)
 }
 
 /// An edit's solve outcome: with `strict`, a solve that fails or turns the sketch over is an
@@ -1731,6 +1777,7 @@ pub(crate) fn author_path_for_rebind(s: &Session, feature: &solidcraft_doc::Feat
         loop {
             match plane {
                 PlaneRef::Offset { base, .. }
+                | PlaneRef::Attached { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
                 | PlaneRef::Flipped { base, .. } => plane = base,
@@ -1973,6 +2020,16 @@ fn create_sketch_on(s: &mut Session, p: &Value, mut plane: PlaneRef, frame: Opti
     Ok(out)
 }
 
+/// Evaluate the local attachment in the same placement on create and redefine.
+pub(super) fn resolve_attached_frame(s: &Session, plane: &PlaneRef) -> Result<cad_values::Plane> {
+    let model = s.model.state();
+    let doc = s.design_document();
+    let frame = s.active_component_frame();
+    let mut state = solidcraft_doc::state_in_frame_at(&doc, &model, s.active_component, frame)?;
+    plane.frame_attachment(&doc, &mut state, s.active_component, &frame)?;
+    Ok(doc.resolve_plane_in(&s.doc.evaluation_values(), plane, 0, s.active_component, Some(&state))?)
+}
+
 /// `flip` of `sketch.create`: `None` keeps the plane's own side, otherwise the axis to turn
 /// about (`true`: about y when the plane's y axis points upward, so it stays up, else about x).
 pub(super) fn flip_param(s: &Session, p: &Value, plane: &PlaneRef, cmd: &str) -> Result<Option<bool>> {
@@ -2039,6 +2096,12 @@ pub(super) fn sketch_on_plane_with_translation(
         super::component::to_active_frame(s, &mut kind);
     }
     let comp = s.active_component;
+    if p.get("attachment").is_some_and(|v| !v.is_null())
+        && let FeatureKind::Sketch { plane, .. } = &mut kind
+    {
+        super::construct::attach(s, p, "sketch.create", plane)?;
+        resolve_attached_frame(s, plane)?;
+    }
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     if !s.selection.is_empty() {
@@ -2197,6 +2260,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         pending_joint_bases: s.pending_joint_bases.clone(),
         last_capture_state: s.last_capture_state.clone(),
         visibility: s.visibility.clone(),
+        bodies_hidden_together: s.bodies_hidden_together.clone(),
     }
 }
 
@@ -2467,6 +2531,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
+            bodies_hidden_together: entry.bodies_hidden_together.clone(),
             part: None,
             numbers: Vec::new(),
             section,
@@ -3348,16 +3413,26 @@ pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
     if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
 }
 
+/// The size `e` of a shape as its dimension keeps it: when it names a parameter, so that the shape
+/// follows it, or defines one (`r = 5 mm`, #4071), which the design then stores. Any other text is
+/// just the number it comes to. A drawing sheet (`paper`) defines no parameters of the design.
+fn driving_size(e: String, cmd: &str, paper: bool) -> Result<Option<String>> {
+    let defines = solidcraft_doc::expr::definition(&e).is_some();
+    if defines && paper {
+        return Err(bad(cmd, "a sheet dimension cannot define source parameters; use a paper expression or a read-only source parameter"));
+    }
+    Ok((defines || !solidcraft_doc::expr::references(&e).is_empty()).then_some(e))
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
-/// the expression when it names a parameter (then a dimension driven by them). A bare number
-/// reads in the design's unit, and an expression naming no parameter is just the number.
+/// the expression when a dimension is to keep it ([`driving_size`]). A bare number reads in the
+/// design's unit.
 pub(super) fn length_expr(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<(f64, Option<String>)> {
     let given = req_expr(cmd, p, key)?;
     crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
     let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
     let v = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
-    let driven = !solidcraft_doc::expr::references(&e).is_empty();
-    Ok((v, driven.then_some(e)))
+    Ok((v, driving_size(e, cmd, s.sheet_sketching())?))
 }
 
 /// A slot's `width`, read as [`circle_size`] reads a circle's radius (#15857): a number, or an
@@ -3372,8 +3447,7 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             crate::cmd::features::typed(given.as_str()).map_err(|e| bad(cmd, format!("width: {e}")))?;
             let e = s.doc.with_design_unit(given.as_str(), Kind::Length);
             let w = drawn_value(&s.doc, &e, Kind::Length, s.sheet_sketching()).map_err(|e| bad(cmd, format!("width: {e}")))?;
-            let driven = !solidcraft_doc::expr::references(&e).is_empty();
-            (w, driven.then_some(e))
+            (w, driving_size(e, cmd, s.sheet_sketching())?)
         }
         // A value that is there but is no number is not a missing one.
         Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
@@ -8061,6 +8135,26 @@ fn unlink_curve_group(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, UnlinkCurveGroupResult { removed, added, sketch: info, param_warnings: Vec::new() })
 }
 
+/// Before a move of sketch `id`'s points in a run a batch evaluates once
+/// (`Session::set_defer_edit_refreshes`): evaluates the moves before it when this sketch may read
+/// what they changed, through its links or the value of a driven dimension.
+fn evaluate_moves_read_by(s: &mut Session, id: u64) -> Result<()> {
+    if s.doc.has_driven_params() || super::sketch_project::refresh_reads_model(sketch_store::read(&s.doc, id)?) {
+        s.flush_deferred_edits();
+    }
+    Ok(())
+}
+
+/// After such a move: leaves the design to the next move of the run, or evaluates the run. A move
+/// on its own is evaluated once the command is done, as any edit is.
+fn moved_in_run(s: &mut Session) {
+    if s.defers_edit_refresh() && !s.sheet_sketching() {
+        s.defer_sketch_move();
+    } else {
+        s.flush_deferred_edits();
+    }
+}
+
 fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move_point";
     let to = req_vec2(cmd, p, "to")?;
@@ -8075,12 +8169,14 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"sketch": report}));
     }
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let (_, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
         let q = point_ref(sk, p.get("point"), cmd, "point")?;
         Ok(((), drag_entity(sk, Ent::Point(q), &[], to, to, false, last).1.solve_again()))
     })?;
+    moved_in_run(s);
     reply(cmd, MovePointResult { sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8095,6 +8191,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => num(p, "tolerance").filter(|t| *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a positive length (mm)"))?,
     };
     let id = sketch_store::target(s, p, cmd)?;
+    evaluate_moves_read_by(s, id)?;
     let state = s.model.result(id).map(|r| r.state.clone());
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let picks = |sk: &mut Sketch, _: &mut solidcraft_doc::Document| {
@@ -8168,7 +8265,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         };
         picked.into_iter().map(moved).collect()
     };
-    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, moved)?;
+    let (mut moved, rep) = edit_solved_reading(s, id, false, Analysis::Freedom, picks, |out, sk| Ok(moved(out, sk)))?;
     // A point of a rebuilt offset that the offset no longer needs is gone from the sketch.
     let kept = sketch_store::read(&s.doc, id)?;
     for row in &mut moved {
@@ -8176,6 +8273,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
             *row = MovedPoint { point: None, to: row.to, at: None, reached: false };
         }
     }
+    moved_in_run(s);
     reply(cmd, MovePointsResult { moved, sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
 
@@ -8266,7 +8364,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
     // Lines retain the grabbed material point through rotation. Other entities report how the
     // moving point that got furthest toward `to` moved (`Dragged::at`).
     let grabbed = |d: drag::Dragged, sk: &Sketch| (d.at(sk, from, to), d);
-    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, grabbed)?;
+    let ((at, d), rep) = edit_solved_reading(s, id, false, analysis, step, |out, sk| Ok(grabbed(out, sk)))?;
     let rep = rep.or_else(|| last.map(|ss| SolveReport { status: solidcraft_sketch::SolveStatus::Solved, failing: Vec::new(), ..ss.report.clone() }));
     let out = reply(
         cmd,

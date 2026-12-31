@@ -6,6 +6,7 @@ pub(crate) use notices::{RETURNED_SECONDS, STATUS_MS};
 
 #[derive(Default)]
 pub(crate) struct NoticeFrame {
+    pub(crate) driving: Option<crate::dim_view::DrivingOffer>,
     pub(crate) status_revision: u64,
     /// Whose history the status message is about ([`SolveApp::offers_undo`]).
     pub(crate) status_history: (u64, Option<u64>),
@@ -100,9 +101,12 @@ pub(crate) fn record(app: &mut SolveApp, ctx: &Context, card: notices::Painted<'
             publish_handle("status:chip", r.center());
             if let Some(button) = toast.buttons.first()
                 && let Some((text, _, true)) = &app.status
-                && solidcraft_engine::io::limits::import_limit_detail(text).is_some()
             {
-                publish_target("toast:import_settings", *button);
+                if solidcraft_engine::io::limits::import_limit_detail(text).is_some() {
+                    publish_target("toast:import_settings", *button);
+                } else if app.offers_convert_mesh().is_some() {
+                    publish_target("toast:convert_mesh", *button);
+                }
             }
         }
         "computing" => {

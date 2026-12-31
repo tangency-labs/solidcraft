@@ -32,7 +32,11 @@ pub(super) struct DepthPipelines {
     feedback_flat: wgpu::RenderPipeline,
 }
 impl DepthPipelines {
-    fn new(device: &wgpu::Device, uniform: &wgpu::BindGroupLayout, target: GpuTarget) -> Self {
+    pub(super) fn slope_pipelines(&mut self) -> [&mut wgpu::RenderPipeline; 6] {
+        [&mut self.built, &mut self.pbr, &mut self.planned, &mut self.instanced, &mut self.feedback_smooth, &mut self.feedback_flat]
+    }
+
+    fn new(device: &wgpu::Device, uniform: &wgpu::BindGroupLayout, target: GpuTarget, slope_bias: &slope_bias::Pipelines) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sc_product_highlight_depth"),
             source: wgpu::ShaderSource::Wgsl(DEPTH_SHADER.into()),
@@ -42,6 +46,7 @@ impl DepthPipelines {
             bind_group_layouts: &[Some(uniform)],
             immediate_size: 0,
         });
+        let create_pipeline = |desc: &wgpu::RenderPipelineDescriptor<'_>| slope_bias.create(device, desc);
         let pipeline = |buffers: &[Option<wgpu::VertexBufferLayout<'_>>], instanced: bool| {
             let (depth_stencil, push) = split_push(target.depth.map(|format| wgpu::DepthStencilState {
                 format,
@@ -51,7 +56,7 @@ impl DepthPipelines {
                 bias: depth_bias(target.reversed_depth(), with_slope_gain(FACE_BIAS, slope_gain(device.adapter_info().backend))),
             }));
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_product_highlight_depth"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -84,7 +89,7 @@ impl DepthPipelines {
             let fragment = source.fragment("fs_tri");
             let (depth_stencil, push) = split_push(highlight_depth(target.depth));
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_product_highlight_instanced"),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -197,12 +202,12 @@ impl Renderer {
             return;
         }
         if self.product_depth.is_none() {
-            self.product_depth = Some(DepthPipelines::new(device, &self.uniform_bgl.layout, self.target));
+            self.product_depth = Some(DepthPipelines::new(device, &self.uniform_bgl.layout, self.target, &self.slope_bias));
         }
         if !self.prepare_product_geometry(device, queue, frame) {
             return;
         }
-        self.pic.ss_ready = self.supersample(device, encoder, frame, false);
+        self.pic.ss_ready = self.supersample(device, queue, encoder, frame, false);
         self.pic.ss_key = self.pic.ss_ready.then_some(key);
     }
 
