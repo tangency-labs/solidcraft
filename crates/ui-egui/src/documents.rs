@@ -45,6 +45,8 @@ pub struct DocSlot {
     forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
+    /// The view its open Extrude turns back to when it closes (#9176).
+    pre_extrude_cam: Option<Camera>,
     pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
@@ -261,6 +263,7 @@ impl DocSlot {
             forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
+            pre_extrude_cam: None,
             sketch_last_views: Default::default(),
             pre_sketch_component: None,
             pre_edit_component: None,
@@ -322,6 +325,8 @@ impl LayoutFill {
 pub struct Documents {
     /// What the places of a layout without a view show ([`LayoutFill`]).
     pub(crate) layout_fill: LayoutFill,
+    /// A temporary picture, never part of a design's saved layout.
+    pub(crate) selection_preview: Option<Box<crate::view_tiles::SelectionPreview>>,
     slots: Vec<Option<DocSlot>>,
     pub active: usize,
     /// A tab waiting for the answer to "save changes?".
@@ -743,6 +748,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
@@ -871,6 +881,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
+        pre_extrude_cam: std::mem::replace(&mut app.pre_extrude_cam, slot.pre_extrude_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
         pre_sketch_component: std::mem::replace(&mut app.pre_sketch_component, slot.pre_sketch_component),
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
@@ -2174,6 +2185,9 @@ pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
         }
     }
     let mut slots = vec![0];
+    if let Some(preview) = &app.docs.selection_preview {
+        slots.push(preview.slot);
+    }
     collect(&app.docs.views, &mut app.docs.navigation, &mut slots);
     for slot in app.docs.slots.iter_mut().flatten() {
         collect(&slot.views, &mut slot.navigation, &mut slots);
@@ -2240,6 +2254,12 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
     let asked = v.get("id").and_then(Value::as_u64).unwrap_or(active);
     let place = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
     let id = match command {
+        "tab.view.preview_selection" => {
+            let request: solidcraft_engine::schema::tab_views::TabViewPreviewParams =
+                serde_json::from_value(v.clone()).map_err(|error| error.to_string())?;
+            app.docs.selection_preview = request.bodies.map(|names| crate::view_tiles::SelectionPreview::new(app, &names)).transpose()?;
+            return Ok(v);
+        }
         "tab.view.open" => {
             let kind = v.get("kind").and_then(Value::as_str).and_then(ViewKind::from_key).unwrap_or(app.docs.views.active().kind);
             let mut subject = v.get("subject").and_then(Value::as_str).map(str::to_owned);
@@ -4115,6 +4135,7 @@ pub(crate) fn release_panels(app: &mut SolveApp) {
 pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
+    app.pre_extrude_cam = None;
     app.pre_sketch_component = None;
 }
 
@@ -5950,6 +5971,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &SolveApp| {
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&app), [false; 2]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&app), [true; 2]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&app), [false; 2]);
     }
 
     #[test]
