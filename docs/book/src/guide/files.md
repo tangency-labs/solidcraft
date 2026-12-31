@@ -141,7 +141,8 @@ records stay the same.
 
 A STEP file can also hold the datums, feature control frames and dimensions you placed on the model.
 Check **Include PMI** in the same options. Each one is written twice: as data another
-program can calculate with, and as a drawing on its plane, linked to that data. Under **Write as** you
+program can calculate with, and as a drawing on its plane, linked to that data. One whose data STEP
+export can't write yet is only drawn, and Messages says so. Under **Write as** you
 can choose **Data only** or **Drawings only**. In a script, pass `"pmi": true` to `file.export_step`,
 with `"pmi_form": "data"` or `"drawings"` for one of the two. The reply lists what the file could not
 hold. The details are in [`docs/formats/step-pmi.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/step-pmi.md).

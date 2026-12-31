@@ -1,6 +1,6 @@
 # PMI in a STEP export
 
-`file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions, and the sketch dimensions that have a tolerance or are exact, into the STEP file as AP242 PMI, on the faces and edges they control. Each is written twice: as data that a program reads (semantic PMI), and as a drawing that a person looks at, linked to its data. Without `pmi` the file is the same as before.
+`file.export_step` with `pmi: true` writes the model annotations' datums, geometric tolerances and dimensions, and the sketch dimensions that have a tolerance or are exact, into the STEP file as AP242 PMI, on the faces and edges they control. Each is written twice: as data that a program reads (semantic PMI), and as a drawing that a person looks at, linked to its data when that can be written. Without `pmi` the file is the same as before.
 
 In the app, tick **Include PMI** under **File > Export > CAD & 2D > STEP options**. It starts off for each export, and is greyed out when the model has no datums, geometric tolerances or dimensions. The status line says how many were written, and Messages lists each one that was not, with the reason. An export without the tick says on the status line that they were left out. **Write as** under the tick chooses data and drawings, data only, or drawings only (`pmi_form`: `both`, `data` or `drawings`).
 

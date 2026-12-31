@@ -192,8 +192,8 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// With `pmi: true`, what is written of each annotation: `both`, `data` that a program reads or
-    /// `drawings` that are only looked at. Written both ways, each drawing is linked to its data and
-    /// to the faces it is about. Default: both.
+    /// `drawings` that are only looked at. Written both ways, a drawing is linked to its data when
+    /// that can be written, and to the faces it is about. Default: both.
     #[serde(default)]
     pub pmi_form: Option<StepPmiForm>,
     /// The height of the lettering of the drawings on the part, in mm: 0.05 to 1000. Default: one of
