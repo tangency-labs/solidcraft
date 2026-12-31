@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cancel;
+mod circle_lead_in;
 mod construct;
 mod construction_freedom;
 mod curves;
@@ -53,6 +54,7 @@ mod region_offset;
 mod released_offset;
 mod rounds;
 mod shape;
+mod slots;
 mod solver;
 mod sparse;
 mod spline_points;
@@ -312,6 +314,7 @@ pub use shape::point_on_segment_within;
 pub use shape::touches_by_corner;
 pub use shape::turned_to_axis;
 pub use shape::unit_direction;
+pub use slots::StraightSlot;
 pub use solver::Analysis;
 pub use solver::CONSISTENT;
 pub use solver::DrivenReadings;

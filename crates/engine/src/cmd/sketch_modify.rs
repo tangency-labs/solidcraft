@@ -27,14 +27,16 @@ use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletEditParams, FilletEditResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS,
     MAX_OFFSET_CURVES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetEnds,
-    OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SpatialMoveParams,
-    TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult, UsedUpLine,
+    OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SlotEditParams,
+    SlotEditResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
+    UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 #[path = "sketch_fillet_edit.rs"]
 mod fillet_edit;
+pub(super) use fillet_edit::{reach_asked, shown_lead_in};
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
@@ -48,6 +50,7 @@ const BREAK_CONTRACT: TypedContract<BreakParams> = TypedContract::new();
 const EXTEND_CONTRACT: TypedContract<ExtendParams> = TypedContract::new();
 const FILLET_CONTRACT: TypedContract<FilletParams> = TypedContract::new();
 const FILLET_EDIT_CONTRACT: TypedContract<FilletEditParams> = TypedContract::new();
+const SLOT_EDIT_CONTRACT: TypedContract<SlotEditParams> = TypedContract::new();
 const CHAMFER_EQUAL_CONTRACT: TypedContract<ChamferEqualParams> = TypedContract::new();
 const CHAMFER_TWO_CONTRACT: TypedContract<ChamferTwoParams> = TypedContract::new();
 const CHAMFER_DISTANCE_ANGLE_CONTRACT: TypedContract<ChamferDistanceAngleParams> = TypedContract::new();
@@ -78,6 +81,17 @@ pub static COMMANDS: &[CommandSpec] = &[
             "curves: [ids]: rounds of corners of two straight lines, each tangent to both; type?: constant (an arc) or curvature (alias g2), as in sketch.fillet; lead_in?: as in sketch.fillet, for rounds that are or become curvature-continuous. Give `type`, `lead_in` or both. \
              Each round keeps its id, its radius and its radius dimension (or its equal one), and the lines beside it get longer or shorter to its new ends; its mirror image changes with it. An arc that becomes a curvature-continuous round takes the usual lead-in (1) unless `lead_in` says otherwise; one that is so already keeps its own. \
              Refused, the sketch left as it was: a line without room for the new round (`lead_in` below 1 needs less), a fixed end, a constraint on an arc's centre or on what the other shape does not have, and a round that a pattern or an offset copies. Returns curves, released (constraints that went with the old shape's own points)",
+            sketch_target_doc!(),
+        )),
+    CommandSpec::new("sketch.slot.edit", "Edit Slot", crate::checked!("sketch.slot.edit", super::sketch_slot_ends::edit_slot))
+        .contract(&SLOT_EDIT_CONTRACT)
+        .output(output_schema_for::<SlotEditResult>)
+        .icon("slot")
+        .enabled(in_sketch)
+        .params(concat!(
+            "curves: [ids]: straight slots, each by one of its curves (a side, a round end, a lead-in or the centre line); continuity?: g1 (arcs tangent to the sides) or g2 (curvature-continuous ends), as the slot commands draw them; lead_in?: 0.2 to 3, for ends that are or become g2. Give `continuity`, `lead_in` or both. \
+             Each slot keeps the centres of its round ends (its outer ends instead, if sketch.slot.overall drew it), its width, its sides' and arcs' ids and its dimensions' values: one on a round end's radius or diameter, or on the length of a side, measures the slot's own width or the distance of its centres once the ends have lead-ins. Ends that become g2 take the usual lead-in (1) unless `lead_in` says otherwise; those that are so already keep theirs. A slot's mirror image changes with it, and features built from the slot follow. \
+             Refused, the sketch left as it was: a slot too short for the lead-ins (a smaller `lead_in` needs less), a fixed point, a constraint or a curve on what the other ends do not have, and a slot that a pattern or an offset copies. Returns slots [{curves, lead_ins}], released (constraints that went with the old ends' own points)",
             sketch_target_doc!(),
         )),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
@@ -4541,7 +4555,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let corners = corner_list(p, cmd)?;
     let curvature = SketchFilletType::read(p).map_err(|e| bad(cmd, e))? == Some(SketchFilletType::Curvature);
     let on_sheet = s.sheet_sketching();
-    let lead_in = fillet_edit::reach_asked(&s.doc, p, curvature, on_sheet, cmd)?;
+    let lead_in = fillet_edit::reach_asked(&s.doc, p, curvature, on_sheet, cmd, fillet_edit::ROUND)?;
     // For two parallel lines: which end of line `a` the half circle joins.
     let far_end = match str_(p, "end") {
         None | Some("start") => false,

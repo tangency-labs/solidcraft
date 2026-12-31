@@ -56,7 +56,7 @@ impl CurveKind {
     }
 
     /// Whether the curve has one radius, which a radius or a diameter dimension gives: a circle, an
-    /// arc or a lead-in round.
+    /// arc or a lead-in round, not the lead-in of a slot's round end.
     pub fn is_round(&self) -> bool {
         matches!(self, CurveKind::Circle { .. } | CurveKind::Arc { .. }) || self.lead_in().is_some()
     }
@@ -150,12 +150,13 @@ impl Sketch {
         self.radius(ci).or_else(|| self.lead_in_round(ci).map(|(_, r)| r))
     }
 
-    /// The points that are only a lead-in round's own, which nothing shows or picks: its inner points,
-    /// and its corner when nothing else reads that. A corner that a dimension, another constraint or
+    /// The points that are only lead-ins' own, which nothing shows or picks: their inner points, and
+    /// the corner of a round that nothing else reads. A corner that a dimension, another constraint or
     /// another curve uses is a virtual sharp corner, as one a fillet's arc leaves is.
     pub fn lead_in_own_points(&self) -> std::collections::BTreeSet<usize> {
         let mut own = std::collections::BTreeSet::new();
         let rounds: Vec<(usize, LeadInPoints)> = self.curves.iter().enumerate().filter_map(|(i, c)| Some((i, c.kind.lead_in()?))).collect();
+        own.extend(self.curves.iter().filter_map(|c| c.kind.circle_lead_in()).flat_map(|lead| lead.inner()));
         for (i, points) in rounds {
             own.extend(points.inner());
             let corner = points.corner;

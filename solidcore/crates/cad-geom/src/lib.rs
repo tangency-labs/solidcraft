@@ -55,6 +55,7 @@ pub mod chain;
 pub mod channel_cut;
 pub mod channel_walls;
 pub mod chord_step;
+pub mod circle_lead_in;
 pub mod circle_points;
 pub mod close_points;
 pub mod conic_segment;

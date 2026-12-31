@@ -77,7 +77,13 @@ pub(crate) const ROUND_TANGENT: usize = 0;
 pub(crate) const ROUND_CURVATURE: usize = 1;
 
 /// A curvature-continuous round's lead-in when nothing else is said (`lead_in` left out).
-const USUAL_LEAD_IN: &str = "1";
+pub(crate) const USUAL_LEAD_IN: &str = "1";
+
+/// The `lead_in` to send for what its row has: `None` for the usual one, which is what a command
+/// takes when it is told none, and for an emptied row.
+pub(crate) fn unusual_lead_in(lead_in: &str) -> Option<&str> {
+    Some(lead_in.trim()).filter(|text| !text.is_empty() && *text != USUAL_LEAD_IN)
+}
 
 /// The parametric form's coordinates (#35574), in the order of [`EQUATION_COORDINATES`]. On the
 /// sketch plane cylindrical coordinates are polar ones, and there are no spherical ones.
@@ -1411,8 +1417,7 @@ fn round_rows(host: &mut impl ToolBody, ctype: &mut usize, lead_in: &mut String)
 fn round_params(p: &mut Value, ctype: usize, lead_in: &str) {
     if ctype == ROUND_CURVATURE {
         p["type"] = json!("curvature");
-        let lead_in = lead_in.trim();
-        if !lead_in.is_empty() && lead_in != USUAL_LEAD_IN {
+        if let Some(lead_in) = unusual_lead_in(lead_in) {
             p["lead_in"] = json!(lead_in);
         }
     }

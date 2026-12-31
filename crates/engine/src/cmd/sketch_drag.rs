@@ -951,6 +951,18 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                 let ends = round.sides.into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o) * (1.0 / reach)))).collect();
                 return Some((Path::ArcRadius { o, ends, from: reach, to: reach * radius_to(o, grabbed) / grabbed }, hold));
             }
+            // A lead-in into an arc sizes that arc, and itself with it, in the same way.
+            let (c, kind, lead_in) = match kind.circle_lead_in() {
+                Some(lead) => {
+                    let into = |x: &CurveKind| matches!(x, CurveKind::Arc { a, b, .. } if lead.ends().iter().any(|q| q == a || q == b));
+                    let (arc, curve) = sk.curves.iter().enumerate().find(|(_, x)| into(&x.kind))?;
+                    if sk.curve_locked(arc) {
+                        return None;
+                    }
+                    (arc, curve.kind.clone(), true)
+                }
+                None => (c, kind, false),
+            };
             match kind {
                 CurveKind::Circle { c: cc, r } => {
                     let to_r = sk.point(cc).map_or(r, |o| radius_to(o, r));
@@ -963,7 +975,11 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let r = sk.radius(c).unwrap_or(0.0);
                     hold.points.extend([cc, a, b]);
                     let ends = [a, b].into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o).normalized()?))).collect();
-                    Path::ArcRadius { o, ends, from: r, to: radius_to(o, r) }
+                    let to_r = match from.dist(o) {
+                        grabbed if lead_in && grabbed > 1e-9 => r * radius_to(o, grabbed) / grabbed,
+                        _ => radius_to(o, r),
+                    };
+                    Path::ArcRadius { o, ends, from: r, to: to_r }
                 }
                 CurveKind::Ellipse { c: cc, m, r } => {
                     // Grabbed on the outline: the minor radius follows (the major stays).
