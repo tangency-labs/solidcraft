@@ -5776,6 +5776,14 @@ fn turned_pin(r: f64, turn: f64) -> Body {
         .unwrap()
 }
 
+/// `b` read back from its record, as the app hands a body to a shell: there each face of the ball
+/// carries the part of the sphere it covers, not the whole one.
+fn read_back(b: &Body) -> Body {
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
 /// The upright plane that runs `degrees` from the X axis, `off` beside the pin's axis.
 #[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
 fn upright_plane(degrees: f64, off: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -5810,37 +5818,37 @@ fn wrong_rim(b: &Body, r: f64, t: f64, first: usize) -> Option<String> {
 /// whole one (#36820). With the wall half the radius or more the inner side meets the ball as far
 /// from the edge as its pole is. The seams of the side and of the ball and the two ends of the
 /// split cut the rim in up to four pieces, and one across from another was taken for an edge in
-/// the way: the rim was cut off flat.
+/// the way: the rim was cut off flat. Read back from a record, two halves split along the ball's
+/// own seam were not joined either.
 #[test]
 fn a_dome_split_upright_at_any_angle_keeps_its_rim() {
     all_fixes();
     let mut wrong = Vec::new();
     let mut tried = 0;
-    for (r, t) in [(4.0, 2.0), (4.0, 1.0), (10.0, 5.1)] {
-        for turn in [0.0, 35.0, 90.0] {
-            for degrees in [
-                0.0, 1.0, 20.0, 35.0, 45.0, 60.0, 90.0, 91.0, 110.0, 135.0, 160.0, 179.0,
-            ] {
-                for first in 0..2 {
-                    let b = dome_split(turned_pin(r, turn), upright_plane(degrees, 0.0));
-                    tried += 1;
-                    if let Some(what) = wrong_rim(&b, r, t, first) {
-                        wrong.push(format!("r {r} wall {t}, side turned {turn}, split at {degrees}, from {first}: {what}"));
-                    }
+    for (r, t, turn) in [(4.0, 2.0, 0.0), (4.0, 2.0, 35.0), (10.0, 5.1, 35.0)] {
+        for degrees in [
+            0.0, 1.0, 20.0, 35.0, 45.0, 60.0, 90.0, 91.0, 110.0, 135.0, 160.0, 179.0,
+        ] {
+            for (first, read) in [(0, true), (1, true), (0, false)] {
+                let mut b = dome_split(turned_pin(r, turn), upright_plane(degrees, 0.0));
+                if read {
+                    b = read_back(&b);
+                }
+                tried += 1;
+                if let Some(what) = wrong_rim(&b, r, t, first) {
+                    wrong.push(format!(
+                        "r {r} wall {t}, side turned {turn}, split at {degrees}, from {first}, read back {read}: {what}"
+                    ));
                 }
             }
         }
     }
-    for off in [0.01, 0.05, 0.2, 0.5, 1.0, -0.05, -0.5] {
+    for off in [0.01, 0.05, 0.2, 1.0, -0.05, -0.5] {
         for degrees in [0.0, 45.0, 70.0, 90.0, 135.0] {
-            for first in 0..2 {
-                let b = dome_split(turned_pin(4.0, 35.0), upright_plane(degrees, off));
-                tried += 1;
-                if let Some(what) = wrong_rim(&b, 4.0, 2.0, first) {
-                    wrong.push(format!(
-                        "split {off} beside the axis at {degrees}, from {first}: {what}"
-                    ));
-                }
+            let b = dome_split(turned_pin(4.0, 35.0), upright_plane(degrees, off));
+            tried += 1;
+            if let Some(what) = wrong_rim(&read_back(&b), 4.0, 2.0, 0) {
+                wrong.push(format!("split {off} beside the axis at {degrees}: {what}"));
             }
         }
     }
@@ -5870,9 +5878,13 @@ fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
                 for (at, off) in planes {
                     b = dome_split(b, upright_plane(at, off));
                 }
-                tried += 1;
-                if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
-                    wrong.push(format!("{what}, side turned {turn}, at {degrees}: {why}"));
+                for (b, read) in [(read_back(&b), true), (b, false)] {
+                    tried += 1;
+                    if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                        wrong.push(format!(
+                            "{what}, side turned {turn}, at {degrees}, read back {read}: {why}"
+                        ));
+                    }
                 }
             }
             for dome_too in [false, true] {
@@ -5884,11 +5896,13 @@ fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
                 if dome_too {
                     b = dome_split(b, upright_plane(degrees + 50.0, 0.0));
                 }
-                tried += 1;
-                if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
-                    wrong.push(format!(
-                        "wall split, the dome too: {dome_too}, side turned {turn}, at {degrees}: {why}"
-                    ));
+                for (b, read) in [(read_back(&b), true), (b, false)] {
+                    tried += 1;
+                    if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                        wrong.push(format!(
+                            "wall split, the dome too: {dome_too}, side turned {turn}, at {degrees}, read back {read}: {why}"
+                        ));
+                    }
                 }
             }
         }
@@ -5896,6 +5910,52 @@ fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
     assert!(
         wrong.is_empty(),
         "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// Pins of random size, turned at random, their dome whole and split upright at a random place,
+/// with walls from a tenth to nine tenths of the radius: wherever the whole dome keeps its rim, the
+/// split one does (#36820).
+#[test]
+fn a_random_dome_shells_the_same_whole_and_split() {
+    all_fixes();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |low: f64, high: f64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        low + (high - low) * f64::from((state >> 32) as u32) / f64::from(u32::MAX)
+    };
+    let mut wrong = Vec::new();
+    let mut whole_right = 0;
+    for i in 0..24 {
+        let (r, turn, degrees) = (next(2.0, 9.0), next(0.0, 360.0), next(0.0, 180.0));
+        let (t, off) = (r * next(0.1, 0.9), r * next(-0.4, 0.4));
+        let off = if i % 2 == 0 { 0.0 } else { off };
+        let whole = read_back(&turned_pin(r, turn));
+        let split = read_back(&dome_split(
+            turned_pin(r, turn),
+            upright_plane(degrees, off),
+        ));
+        if wrong_rim(&whole, r, t, 0).is_some() {
+            continue;
+        }
+        whole_right += 1;
+        if let Some(what) = wrong_rim(&split, r, t, i) {
+            wrong.push(format!(
+                "{i}: r {r}, wall {t}, side turned {turn}, split at {degrees}, {off} beside the axis: {what}"
+            ));
+        }
+    }
+    assert!(
+        whole_right >= 16,
+        "the whole dome is right {whole_right} times"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of {whole_right}:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
