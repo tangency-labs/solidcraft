@@ -1035,9 +1035,12 @@ component.
 
 A short text pinned to a point of the model, drawn in the view as a callout that always faces
 the screen. It is for the people working on the design (a reminder, a review comment) and is saved
-with it; it is not printed on a drawing.
+with it; it is not printed on a drawing. A model note can be marked as part of the requirements: it
+is then an instruction for whoever makes or checks the part, a requirement note. Every other model
+note is a personal note.
 
-- **In SolidCraft:** Inspect › Add Note, and Add Note Here in the view's right-click menu;
+- **In SolidCraft:** Inspect › Add Note, with its Part of the requirements switch, and Add Note
+  Here in the view's right-click menu;
   `note.add`, `note.update`, `note.delete` and `note.list`; a design's `notes`.
 - **Don't use:** annotation (the wider kind of thing that includes dimensions and symbols);
   drawing note (see note).
@@ -1596,6 +1599,18 @@ until its key comes up or you click.
 - **Don't use:** magnet, osnap.
 - **Elsewhere:** object snap, inference, quick snap.
 - **For translators:** not a snap fit, which is a plastic part's catch.
+
+### spin edge
+
+A Form edit that turns the edge between two four-sided cage faces to the next pair of their corners.
+The faces run another way afterwards, and no point moves.
+
+- **In SolidCraft:** `form.prototype.topology` with `tool: "spin_edge"` and `edges`; Edit Form ›
+  Topology tools › Spin edge.
+- **Don't use:** rotate for this: Rotate moves points about an axis.
+- **Elsewhere:** rotate edge, edge spin, turn edge.
+- **For translators:** the edge changes the corners it joins. The part does not rotate, and no point
+  changes place.
 
 ### standard part
 

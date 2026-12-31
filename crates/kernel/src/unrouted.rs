@@ -1147,6 +1147,10 @@ mod tests {
         // Two sheets of 100 and 50 with one edge between them.
         let (left, right) = (given(&|| flat([0.0, 0.0], [10.0, 10.0], 0.0)), given(&|| flat([10.0, 0.0], [15.0, 10.0], 0.0)));
         out.push(("boundary_join", 150.0, 2, boundary_join(&left, &right).expect("joined")));
+        // A strip of 25 on half of the first sheet's side, from its corner: as many edges as the two
+        // had apart (#44508).
+        let strip = given(&|| flat([10.0, 0.0], [15.0, 5.0], 0.0));
+        out.push(("boundary_join, part of an edge", 125.0, 2, boundary_join(&left, &strip).expect("joined")));
         // A 2 mm cube without its top, closed by four quarters: the rim's edges split at their corners.
         let open = without(&boxed(v(0.0, 0.0, 0.0), v(2.0, 2.0, 2.0)), up);
         let lid = given(&|| {

@@ -15120,6 +15120,88 @@ fn deleting_part_of_a_pattern_names_the_pattern_it_releases() {
     assert!(s.active_sketch.is_none() && reply.get("released_patterns").is_none(), "{reply}");
 }
 
+/// A circle of radius `r` about the origin and its touching point at `deg` degrees, with the
+/// direction of the tangent there (counter-clockwise).
+fn touching(r: f64, deg: f64) -> (Vec2, Vec2) {
+    let along = Vec2::from_angle(deg.to_radians());
+    (along * r, Vec2::new(-along.y, along.x))
+}
+
+#[test]
+fn extend_a_line_and_an_arc_that_touch_meet_at_the_touching_point() {
+    // The line lies on the tangent at `t` and stops 50 before it; the arc of radius 50 starts 0.5 rad
+    // past it. Both grow to `t`, whichever way the rounding of the tangency falls.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let (t, u) = touching(50.0, deg);
+        let (a0, a1) = (touching(50.0, deg + 0.5_f64.to_degrees()).0, touching(50.0, deg + 1.5_f64.to_degrees()).0);
+        let (p, q) = (t - u * 100.0, t - u * 50.0);
+        let mut s = new_sketch();
+        let arc =
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[a0.x,a0.y],"end":[a1.x,a1.y],"connect":false}))["curves"])[0]
+                .clone();
+        let line = ids(&run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}))["curves"])[0].clone();
+
+        run(&mut s, "sketch.extend", json!({"curves": [line, arc], "at": [[q.x,q.y],[a0.x,a0.y]]}));
+
+        let sk = sketch(&s);
+        assert!(point_at(&sk, &format!("{line}.end")).dist(t) < 1e-5, "{deg}: the line reaches the touching point");
+        assert!(point_at(&sk, &format!("{arc}.start")).dist(t) < 1e-5, "{deg}: the arc reaches it");
+        assert_eq!(coincident_count(&sk), 1, "{deg}: one Coincident joins them");
+    }
+}
+
+#[test]
+fn extend_two_arcs_that_touch_meet_at_the_touching_point() {
+    // Circles of radius 50 about the origin and about 2t touch at `t`; each arc starts 0.5 rad past it.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let t = touching(50.0, deg).0;
+        let c2 = t * 2.0;
+        let on = |c: Vec2, deg: f64, past: f64| c + touching(50.0, deg + past.to_degrees()).0;
+        let (a0, a1) = (on(Vec2::ZERO, deg, 0.5), on(Vec2::ZERO, deg, 1.5));
+        let (b0, b1) = (on(c2, deg + 180.0, 0.5), on(c2, deg + 180.0, 1.5));
+        let mut s = new_sketch();
+        let mut arc = |c: Vec2, a: Vec2, b: Vec2| {
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[c.x,c.y],"start":[a.x,a.y],"end":[b.x,b.y],"connect":false}))["curves"])[0]
+                .clone()
+        };
+        let (one, two) = (arc(Vec2::ZERO, a0, a1), arc(c2, b0, b1));
+
+        run(&mut s, "sketch.extend", json!({"curves": [one, two], "at": [[a0.x,a0.y],[b0.x,b0.y]]}));
+
+        let sk = sketch(&s);
+        assert!(point_at(&sk, &format!("{one}.start")).dist(t) < 1e-5, "{deg}: the first arc reaches the touching point");
+        assert!(point_at(&sk, &format!("{two}.start")).dist(t) < 1e-5, "{deg}: the second arc reaches it");
+    }
+}
+
+#[test]
+fn extend_stops_a_line_at_a_circle_and_an_arc_at_a_line_it_touches() {
+    // The exact crossings missed the touch at 8 of these 36 angles for the line, which ran 45 past
+    // it, and at 8 for the arc, which grew on past the line.
+    for step in 0..36 {
+        let deg = f64::from(step) * 10.0 + 0.5;
+        let (t, u) = touching(5.0, deg);
+        let (p, q) = (t - u * 10.0, t - u * 5.0);
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": [0,0], "radius": 5}));
+        let line = ids(&run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}))["curves"])[0].clone();
+        run(&mut s, "sketch.extend", json!({"curve": line, "at": [q.x,q.y]}));
+        assert!(point_at(&sketch(&s), &format!("{line}.end")).dist(t) < 1e-5, "{deg}: the line stops at the circle");
+
+        let (a0, a1) = (touching(5.0, deg + 0.5_f64.to_degrees()).0, touching(5.0, deg + 1.5_f64.to_degrees()).0);
+        let (p, q) = (t - u * 5.0, t + u * 5.0);
+        let mut s = new_sketch();
+        let arc =
+            ids(&run(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[a0.x,a0.y],"end":[a1.x,a1.y],"connect":false}))["curves"])[0]
+                .clone();
+        run(&mut s, "sketch.line", json!({"points":[[p.x,p.y],[q.x,q.y]],"connect":false,"infer":false}));
+        run(&mut s, "sketch.extend", json!({"curve": arc, "at": [a0.x,a0.y]}));
+        assert!(point_at(&sketch(&s), &format!("{arc}.start")).dist(t) < 1e-5, "{deg}: the arc stops at the line");
+    }
+}
+
 /// Trim and Trim along a path name the pattern they release when they cut its source or one of its
 /// copies, and none when they cut a curve beside it. A dry run names it and keeps it. Break leaves
 /// a pattern of lines as it is and names none.
@@ -15229,4 +15311,69 @@ fn fit_point_spline_connect_merges_shared_endpoints_and_closes_profile() {
 
     // 4. Non-boolean connect is refused under ParamCheck::Strict.
     assert!(s.execute("sketch.spline.fit_point", &json!({"points": [[0, 0], [5, 5]], "connect": "yes"})).is_err());
+}
+
+/// How long sketch `id`'s curves are together, in the evaluated model.
+fn drawn_length(s: &Session, id: u64) -> f64 {
+    let state = s.model.state();
+    let sk = &state.sketch(id).unwrap().sketch;
+    (0..sk.curves.len()).map(|i| sk.polyline(i).windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum()
+}
+
+/// Sketch B projects a curve of sketch A, and sketch C projects B's projection. A Break or Trim
+/// of the curve in A leaves B and C showing all of what is left of it, not one piece.
+#[test]
+fn projections_of_a_cut_curve_take_in_every_piece() {
+    let line = json!({"points": [[0, 0], [30, 0]], "ids": ["a"]});
+    let circle = json!({"center": [0, 0], "radius": 10, "id": "a"});
+    let cases = [
+        ("break", "sketch.line", line.clone(), "sketch.break", json!({"curve": "a", "points": [[15, 0]]})),
+        ("trim the middle", "sketch.line", line.clone(), "sketch.trim", json!({"curve": "a", "at": [15, 0]})),
+        ("trim stroke crossing twice", "sketch.line", line.clone(), "sketch.trim.path", json!({"points": [[13, -6], [13, 6], [17, 6], [17, -6]]})),
+        ("break a circle", "sketch.circle.center", circle, "sketch.break", json!({"curve": "a", "points": [[10, 0], [-10, 0]]})),
+    ];
+    for (name, draw, curve, command, args) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, draw, curve);
+        if command != "sketch.break" {
+            for (x, id) in [(10, "m"), (20, "n")] {
+                run(&mut s, "sketch.line", json!({"points": [[x, -5], [x, 5]], "ids": [id]}));
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let b = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "A", "curve": "a"}]}));
+        // Hidden, to tell that the links the cut adds are hidden with it.
+        let link = s.doc.sketch(b).unwrap().links[0].id.clone();
+        run(&mut s, "sketch.link_visibility", json!({"links": [link], "visible": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let c = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}))["sketch"].as_u64().unwrap();
+        let first = s.model.state().sketch(b).unwrap().sketch.curves[0].id.clone();
+        run(&mut s, "sketch.project", json!({"refs": [{"sketch": "B", "curve": first}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let whole = drawn_length(&s, b);
+        let profiles = s.model.state().sketch(b).unwrap().profiles.len();
+        run(&mut s, "sketch.edit", json!({"sketch": "A"}));
+        let before = s.doc.to_json();
+        run(&mut s, command, args);
+        let after = s.doc.to_json();
+        // The new links go with the cut, in the one undo step.
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.to_json() == before, "{name}: one undo takes back the cut and its links");
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc.to_json() == after, "{name}: redo");
+        run(&mut s, "sketch.finish", json!({}));
+        let links = &s.doc.sketch(b).unwrap().links;
+        assert!(links.len() > 1 && links.iter().all(|l| l.hidden), "{name}: {links:?}");
+        // A trim takes out what lies between the two crossing lines; a break takes out nothing.
+        let left = if command == "sketch.break" { whole } else { whole - 10.0 };
+        for (which, id) in [("B", b), ("C", c)] {
+            let now = drawn_length(&s, id);
+            assert!((now - left).abs() < 0.1, "{name}: sketch {which} shows {now} of {left}");
+        }
+        assert_eq!(s.model.state().sketch(b).unwrap().profiles.len(), profiles, "{name}: B's profiles");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((drawn_length(&reopened, c) - left).abs() < 0.1, "{name}: reopened {}", drawn_length(&reopened, c));
+    }
 }
