@@ -1701,6 +1701,12 @@ pub(crate) mod exact_edge_lengths {
     }
 }
 
+thread_local! {
+    /// How many times this thread placed a design's bodies (`Session::world_state`) rather than reusing the
+    /// ones it had placed.
+    pub(crate) static WORLDS_PLACED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
 /// (`drawing_hardware_callout::holes`), for the perf tests.
 pub(crate) mod hardware_holes_read {
@@ -2178,6 +2184,131 @@ fn a_body_cut_in_pieces_twice_gets_pieces_of_their_own_names() {
     let unique: std::collections::BTreeSet<&String> = names.iter().collect();
     assert_eq!(unique.len(), 3, "{names:?}");
     assert!(names.contains(&"Bar (2)".to_string()), "{names:?}");
+}
+
+/// #41593: the pieces of a body left out of the mass stay out of it, and take its edge lines, triangle
+/// edges and collision shape too: those of Split Body, of a cut, and of a join that leaves blocks
+/// touching along an edge as bodies of their own. A piece split again passes on its own settings,
+/// not those of the first body.
+#[test]
+fn pieces_of_a_body_keep_whether_it_adds_mass_its_edges_and_its_collision_shape() {
+    use solidcraft_doc::CollisionShape;
+    let plane = |x: i32| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+    let slot = json!({"corner": [4, -1, -1], "length": 2, "width": 12, "height": 12, "operation": "cut", "targets": "Cable"});
+    let corner_block = json!({"corner": [10, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": "Cable"});
+    for (command, params, volume) in
+        [("solid.split_body", json!({"body": "Cable", "plane": plane(5)}), 500.0), ("solid.box", slot, 400.0), ("solid.box", corner_block, 1000.0)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Cable"], "material": "Steel"}));
+        run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+        run(&mut s, "body.edge_lines", json!({"body": "Cable", "show": false}));
+        run(&mut s, "body.collision", json!({"body": "Cable", "shape": "box"}));
+        // The command takes mesh bodies only.
+        s.doc_mut().triangle_edge_bodies.insert("Cable".into());
+        // Which bodies have each setting, and each body's volume and mass.
+        let settings = |s: &Session| {
+            let has = |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+            let boxes: Vec<String> =
+                s.doc.collision_shapes.iter().filter(|(_, shape)| **shape == CollisionShape::Box).map(|(name, _)| name.clone()).collect();
+            [has(&s.doc.massless_bodies), has(&s.doc.edgeless_bodies), has(&s.doc.triangle_edge_bodies), boxes]
+        };
+        let masses = |s: &mut Session| -> Vec<(String, f64, f64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let number = |body: &Value, key: &str| body[key].as_f64().unwrap_or_else(|| panic!("{key}: {body}"));
+            let bodies = measured["bodies"].as_array().unwrap();
+            bodies.iter().map(|b| (b["name"].as_str().unwrap().to_string(), number(b, "volume_mm3"), number(b, "mass_g"))).collect()
+        };
+        let steps = s.undo.len();
+        let reply = run(&mut s, command, params.clone());
+        assert_eq!(s.undo.len(), steps + 1, "{params}: one step");
+        let check = |s: &mut Session, when: &str| {
+            let found = masses(s);
+            assert_eq!(found.iter().map(|(name, ..)| name.as_str()).collect::<Vec<_>>(), ["Cable", "Cable (1)"], "{when} {params}: {reply}");
+            assert!(found.iter().all(|(_, v, mass)| (v - volume).abs() < 1e-6 && *mass == 0.0), "{when} {params}: {found:?}");
+            for names in settings(s) {
+                assert_eq!(names, ["Cable", "Cable (1)"], "{when} {params}");
+            }
+        };
+        check(&mut s, "made");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(settings(&s).iter().all(|names| *names == ["Cable"]), "undone {params}: {:?}", settings(&s));
+        run(&mut s, "edit.redo", json!({}));
+        check(&mut s, "redone");
+        let mut reopened = Session::default();
+        reopened.set_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        reopened.refresh();
+        check(&mut reopened, "saved and read again");
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "solid.split_body", json!({"body": "Cable", "plane": plane(5)}));
+    run(&mut s, "body.mass", json!({"body": "Cable (1)", "include": true}));
+    run(&mut s, "body.collision", json!({"body": "Cable (1)", "shape": "sphere"}));
+    // `Cable (1)` is the half from x = 0 to 5.
+    run(&mut s, "solid.split_body", json!({"body": "Cable (1)", "plane": plane(2)}));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Cable", "Cable (1)", "Cable (1) (1)"]);
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable"]);
+    assert_eq!(s.doc.collision_shapes.keys().collect::<Vec<_>>(), ["Cable (1)", "Cable (1) (1)"]);
+}
+
+/// #41593: a piece with settings of its own keeps them when the Split Body or the cut that made it is
+/// redefined, also with the history rolled back to before it, as a window's edit does. A piece that
+/// first appears with the edit takes the body's.
+#[test]
+fn a_piece_keeps_its_own_settings_when_its_split_or_cut_is_redefined() {
+    use solidcraft_doc::CollisionShape;
+    let cable = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cable"}));
+        run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+        run(&mut s, "body.edge_lines", json!({"body": "Cable", "show": false}));
+        run(&mut s, "body.collision", json!({"body": "Cable", "shape": "box"}));
+        s
+    };
+    let split = |x: i32| json!({"body": "Cable", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+    let cut = |x: i32, z: i32| json!({"corner": [x, -1, z], "length": 2, "width": 12, "height": 12, "operation": "cut", "targets": "Cable"});
+    let volumes = |s: &Session| -> Vec<(String, i64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), b.measure().unwrap().volume.round() as i64)).collect()
+    };
+    let shapes =
+        |s: &Session| -> Vec<(String, CollisionShape)> { s.doc.collision_shapes.iter().map(|(name, shape)| (name.clone(), *shape)).collect() };
+    let pieces = |first: i64, second: i64| [("Cable".to_string(), first), ("Cable (1)".to_string(), second)];
+    for (command, made, moved, then) in
+        [("solid.split_body", split(5), split(4), pieces(600, 400)), ("solid.box", cut(4, -1), cut(3, -1), pieces(500, 300))]
+    {
+        for rolled_back in [false, true] {
+            let mut s = cable();
+            let feature = run(&mut s, command, made.clone())["feature"].clone();
+            run(&mut s, "body.mass", json!({"body": "Cable (1)", "include": true}));
+            run(&mut s, "body.edge_lines", json!({"body": "Cable (1)", "show": true}));
+            run(&mut s, "body.collision", json!({"body": "Cable (1)", "shape": "sphere"}));
+            if rolled_back {
+                run(&mut s, "timeline.roll_to", json!({"position": 1}));
+            }
+            run(&mut s, "timeline.redefine", json!({"feature": feature, "command": command, "params": moved.clone()}));
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert_eq!(volumes(&s), then, "{command}, rolled back {rolled_back}");
+            assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable"], "{command}, rolled back {rolled_back}");
+            assert_eq!(s.doc.edgeless_bodies.iter().collect::<Vec<_>>(), ["Cable"], "{command}, rolled back {rolled_back}");
+            let own = [("Cable".to_string(), CollisionShape::Box), ("Cable (1)".to_string(), CollisionShape::Sphere)];
+            assert_eq!(shapes(&s), own, "{command}, rolled back {rolled_back}");
+        }
+    }
+
+    // A slot 5 mm deep splits nothing until it goes right through.
+    let mut s = cable();
+    let feature = run(&mut s, "solid.box", cut(4, 5))["feature"].clone();
+    assert_eq!(volumes(&s), [("Cable".to_string(), 900)]);
+    run(&mut s, "timeline.redefine", json!({"feature": feature, "command": "solid.box", "params": cut(4, -1)}));
+    assert_eq!(volumes(&s), pieces(400, 400));
+    assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable", "Cable (1)"]);
+    assert_eq!(s.doc.edgeless_bodies.iter().collect::<Vec<_>>(), ["Cable", "Cable (1)"]);
+    assert_eq!(shapes(&s), [("Cable".to_string(), CollisionShape::Box), ("Cable (1)".to_string(), CollisionShape::Box)]);
 }
 
 /// The pieces a cut leaves of a body are made of what the body was: each takes its physical
@@ -3969,6 +4100,7 @@ mod stitch_overlapping_solids_saved;
 mod stitch_squeezed_corner_saved;
 mod surface_fillet_arch_saved;
 mod surface_fillet_shelf_saved;
+mod surface_loft_tangent_ends_saved;
 mod surface_offset_apart_saved;
 mod surface_offset_far_saved;
 mod surface_pick_near_edge_end_saved;
@@ -7293,6 +7425,126 @@ fn section_lengths_are_in_the_design_units() {
     assert!((s.section_slices[&1] - 12.7).abs() < 1e-9, "{:?}", s.section_slices);
     run(&mut s, "inspect.section", json!({"plane": "XY", "at": "5 mm"}));
     assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
+}
+
+/// In an inch design the commands read a formula's bare numbers in mm, where a bare number alone is in
+/// inches (#43834). Scripts rely on both, so that waits for the versioned rule (#23215): a section, a
+/// Thickness limit and an inserted profile are what they were.
+#[test]
+fn a_scripts_formula_without_a_unit_reads_as_before_in_an_inch_design() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+    run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (i, (text, mm)) in [("0.25", 6.35), ("1/4", 0.25), ("p + 1/8", 3.3), ("1/4 in", 6.35)].into_iter().enumerate() {
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": text, "slice": text}));
+        assert!((only_cut(&s).0.z - mm).abs() < 1e-9, "{text}: {:?}", only_cut(&s));
+        assert!(s.section_slices.values().all(|t| (t - mm).abs() < 1e-9), "{text}: {:?}", s.section_slices);
+        let r = run(&mut s, "inspect.section.measure", json!({"plane": "XY", "offset": text}));
+        assert!((r["origin"][2].as_f64().unwrap() + mm).abs() < 1e-9, "{text}: {r}");
+        run(&mut s, "inspect.thickness", json!({"min": text, "edge_margin": text}));
+        let limits = match s.analysis {
+            Some(crate::SurfaceAnalysis::Thickness { min, edge_margin, .. }) => (min, edge_margin),
+            _ => panic!("no thickness analysis"),
+        };
+        assert!((limits.0 - mm).abs() < 1e-9 && (limits.1 - mm).abs() < 1e-9, "{text}: {limits:?}");
+        let bar = json!({"profile": {"kind": "bar", "width": text, "height": "1 in"}});
+        let r = run(&mut s, "frame.profile.properties", bar.clone());
+        assert!((r["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+        let mut beside = bar;
+        beside["at"] = json!([100 * i, 0]);
+        let r = run(&mut s, "frame.profile.insert", beside);
+        assert!((r["section"]["width"].as_f64().unwrap() - mm).abs() < 1e-9, "{text}: {r}");
+    }
+}
+
+/// A section that follows a plane keeps its offset as text and reads it again at every rebuild, with
+/// its bare numbers in mm. The window sends what is typed in an inch design with its unit
+/// (`typed_length_text`), so the cut stays a quarter of an inch from the plane: after another change, a
+/// change of `p` and of the design's units, and when the design is opened again. An offset given
+/// without a unit, by a script or in an older design, stays in mm.
+#[test]
+fn a_followed_sections_offset_keeps_its_length_in_an_inch_design() {
+    let design = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "p", "expression": "1/8"}));
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": "4", "width": "2", "height": "1"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "0.5", "name": "Mid"}));
+        s
+    };
+    let follow = |offset: &str| json!({"plane": "Mid", "follow": true, "save": "S", "offset": offset});
+    // How far below the plane, 12.7 mm up, the cut is on show and in the saved section.
+    let below = |s: &Session| (12.7 - only_cut(s).0.z, 12.7 - s.doc.saved_sections[0].planes[0].origin.z);
+    let at = |s: &Session, want: f64, when: &str| {
+        let (shown, saved) = below(s);
+        assert!((shown - want).abs() < 1e-9 && (saved - want).abs() < 1e-9, "{when}: {shown}, {saved}, not {want}");
+    };
+    let kept = |s: &Session| s.doc.saved_sections[0].planes[0].attachment.as_ref().unwrap().offset.clone();
+    // The offset, as it is kept, and its length when `p` is 1/8 in, then 1/2 in (`n` stays 2).
+    for (offset, text, first, then) in [
+        ("0.25", "0.25 in", 6.35, 6.35),
+        ("1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("=1/4", "(1/4) * 1 in", 6.35, 6.35),
+        ("n / 8", "(n / 8) * 1 in", 6.35, 6.35),
+        ("p", "p", 3.175, 12.7),
+        ("p + 1/8", "p + 1/8 in", 6.35, 15.875),
+        ("p + 1", "p + 1 in", 28.575, 38.1),
+        ("2 * p", "2 * p", 6.35, 25.4),
+        ("max(p, 1/4 in)", "max(p, 1/4 in)", 6.35, 12.7),
+        ("max(p, 0)", "max(p, 0)", 3.175, 12.7),
+    ] {
+        let mut s = design();
+        assert_eq!(s.typed_length_text(offset).as_deref(), Some(text), "{offset}");
+        run(&mut s, "inspect.section", follow(text));
+        assert_eq!(kept(&s), text, "{offset}");
+        at(&s, first, offset);
+        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": "1", "width": "1", "height": "1"}));
+        at(&s, first, &format!("{offset} after another change"));
+        let mut opened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut opened, "inspect.section.show", json!({"section": "S"}));
+        at(&opened, first, &format!("{offset} opened again"));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&opened, then, &format!("{offset} with p at 1/2 in"));
+        run(&mut opened, "document.units", json!({"units": "mm"}));
+        run(&mut opened, "parameters.change", json!({"name": "p", "expression": "12.7 mm"}));
+        at(&opened, then, &format!("{offset} in a millimetre design"));
+    }
+
+    // No place for the unit, now or at another `n`.
+    let mut s = design();
+    for offset in ["max(p, 1/4)", "p + (n - 2) / 8", "p + if(gt(n, 100), 1, 0)"] {
+        assert_eq!(s.typed_length_text(offset), None, "{offset}");
+    }
+
+    // Without a unit: in mm, now and later, given by a script or saved by an older version.
+    for (offset, first, then, typed) in
+        [("1/4", 0.25, 0.25, "(1/4) * 1 mm"), ("p + 1/8", 3.3, 12.825, "p + 1/8 mm"), ("max(p, 21/4)", 5.25, 12.7, "(max((p / 1 mm), 21/4)) * 1 mm")]
+    {
+        run(&mut s, "inspect.section", follow(offset));
+        assert_eq!(kept(&s), offset);
+        at(&s, first, &format!("a script's {offset}"));
+        let mut old = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut old, "inspect.section.show", json!({"section": "S"}));
+        at(&old, first, &format!("an old {offset}"));
+        // Typed again as the dialog shows it, it is where it was.
+        assert_eq!(old.kept_length_text(offset, "mm"), typed);
+        assert_eq!(old.typed_length_text(typed).as_deref(), Some(typed));
+        run(&mut old, "inspect.section", follow(typed));
+        at(&old, first, &format!("an old {offset} saved again"));
+        run(&mut old, "parameters.change", json!({"name": "p", "expression": "1/2"}));
+        at(&old, then, &format!("an old {offset} with p at 1/2 in"));
+    }
+
+    // A millimetre design keeps the text as it was typed.
+    let mut s = design();
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert_eq!(s.typed_length_text("p + 1/8").as_deref(), Some("p + 1/8"));
+    run(&mut s, "inspect.section", follow("p + 1/8"));
+    assert_eq!(kept(&s), "p + 1/8");
+    at(&s, 3.3, "a millimetre design");
 }
 
 /// Each plane of a section has its own flip: flipping one leaves the others as they are, and a
