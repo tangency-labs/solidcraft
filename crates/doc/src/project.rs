@@ -4531,6 +4531,14 @@ pub(crate) fn refresh_sketch_links_with(
                 lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             };
+            // The name keeps its face. Where the link's own pick lies on another feature's face
+            // now (a join that made one face of two parted again), say so.
+            if let Some(other) = st.body(body).and_then(|b| {
+                let other = crate::name_lookup::face_at_pick_instead(b, &[index], *at)?;
+                crate::naming::face_names(b).get(other).cloned()
+            }) {
+                warn.push(format!("projected {}", crate::name_lookup::picked_on_another("face", name, &other)));
+            }
             *at = p;
             named_face = Some((body.clone(), index, p));
         }
@@ -4589,7 +4597,20 @@ pub(crate) fn refresh_sketch_links_with(
                         .body(&body)
                         .and_then(|b| crate::name_lookup::recover_numbered_projected_edge(b, name, *at))
                         .is_some_and(|saved| saved.edge == hit.edge);
-                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                match hit.note(name) {
+                    Some(note) => warn.push(format!("projected {note}")),
+                    // The name keeps its edge. Where the link's own pick lies on another
+                    // feature's edge now (a join that made one edge of two parted again), say so.
+                    None if !hit.on_point => warn.extend(
+                        st.body(&body)
+                            .and_then(|b| {
+                                let other = crate::name_lookup::edge_at_pick_instead(b, hit.edge, *at)?;
+                                crate::naming::edge_name_index(b).names.get(other).cloned()
+                            })
+                            .map(|other| format!("projected {}", crate::name_lookup::picked_on_another("edge", name, &other))),
+                    ),
+                    None => {}
+                }
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }

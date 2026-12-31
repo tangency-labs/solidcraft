@@ -1,1 +1,0 @@
-offset: a fillet or chamfer put back after a face is moved ends on the face past a slight bend of its edge, where it was cut square to the edge (#43530)

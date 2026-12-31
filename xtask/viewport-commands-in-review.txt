@@ -49,7 +49,6 @@ tab.view.preview_selection
 timeline.relations
 tolerance.study.evaluate
 ui.notes
-view.body_styles
 workshop.library.install
 workshop.list
 workshop.refresh

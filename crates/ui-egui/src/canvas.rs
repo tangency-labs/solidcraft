@@ -1747,9 +1747,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 let thick = 2.0 * v.abs();
                 let thick = if crate::tool_modifiers::manipulator_free() { thick } else { (thick / step).round() * step };
                 if let Kind::Section { thickness, .. } = &mut d.kind {
-                    let s = format!("{:.4}", thick.max(0.0));
-                    let s = s.trim_end_matches('0').trim_end_matches('.');
-                    *thickness = format!("{} mm", if s.is_empty() { "0" } else { s });
+                    // In the design's unit, as the Distance arrow beside it writes.
+                    let thick = thick.max(0.0);
+                    *thickness = if crate::tool_modifiers::manipulator_free() {
+                        crate::length_input::model(&app.session.doc, (thick * 1e4).round() / 1e4)
+                    } else {
+                        format_len_triad_drag(&app.session.doc, thick, step, app.preferences.length_decimals)
+                    };
                 }
             }
             let ink = if r.hovered() || r.dragged() { t.accent } else { t.manipulator };
@@ -2373,7 +2377,7 @@ impl Drop for ToolWindow {
 /// top-left corner. `select_all` re-selects the whole field, both right after a pick and on every
 /// frame a drag is changing the value underneath it: without the latter, a drag that grows the
 /// text (e.g. "4 mm" -> "15 mm") would leave the stale, shorter selection from the pick in place,
-/// covering only part of the new text. With value stepping on, the box stays where it is while
+/// covering only part of the new text. With wheel stepping on, the box stays where it is while
 /// the pointer is over it: the wheel steps its value (`value_step`), which moves the arrow tip
 /// the box follows, and a box sliding out from under the pointer would hand the next notch to
 /// the camera.
@@ -2662,7 +2666,7 @@ fn value_box_full(
         let (r, pivot) = dock.clear_place(bar, box_size(ui, area, label, note), view, place)?;
         Some((pivot.pos_in_rect(&r), pivot))
     });
-    // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
+    // Held in place while the pointer is over it and the wheel can step it (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
     let held =

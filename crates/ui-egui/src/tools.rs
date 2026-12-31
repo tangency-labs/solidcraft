@@ -22,6 +22,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.datum_system.list",
+            reason: "lists the datum systems the saved tolerance frames use, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.zone.check",
             reason: "reads measured points a program gives it, and changes nothing",
         })
@@ -71,8 +77,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "browser.name_order",
             reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
         })
     },
     || {
@@ -143,6 +161,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "timeline.inspect_pick",
             reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })
@@ -167,6 +191,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.same_surface",
+            reason: "changes the selection at once, from the faces selected or named",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "tolerance.study.simulate",
             reason: "draws samples of a study a program gives it, and changes nothing",
         })
@@ -176,6 +206,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             command: "sketch.snap.hold",
             reason: "it holds the snap of the sketch tool that is already out",
         })
+    },
+    // A switch in the View and navigation bar menus: it opens no form, and starts with the other
+    // state than the one shown.
+    || {
+        use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+        let id = |path: &str| solidcraft_ui_intent::NodeId::new(path).map_err(|error| error.to_string());
+        let boundary = id("body_styles")?;
+        let mut enabled = true;
+        let fields = [solidcraft_ui_intent::form::Field::toggle("enabled", "Use Body Styles", &mut enabled)];
+        let inputs = [Input { parameter: Some("enabled"), route: Route::Panel(id("body_styles/enabled")?) }];
+        let mode = Mode::bind(id("switch")?, &boundary, &fields, &inputs, None)?;
+        Ok(Registration::Interactive { command: "view.body_styles", boundary, modes: vec![mode], inventory: None })
     },
 ];
 
