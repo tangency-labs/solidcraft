@@ -16916,29 +16916,39 @@ fn shell_outward_makes_every_wall_of_solids_that_touch() {
 }
 
 /// #45508: in the body of [`shell_outward_makes_every_wall_of_solids_that_touch`] the block's end lies
-/// on the middle of the cube's side. The point `model.faces` lists for either solid's faces lies on
-/// that face, and it picks that face wherever the face has a place of its own: the cube's side beside
-/// the block does, the block's end does not.
+/// on the middle of the cube's side. The point `model.faces` lists for a face lies on that face, and it
+/// picks the face wherever that has a place of its own: the cube's side beside the block does, the
+/// block's end doesn't, so a point on it names the first of the two in the file.
 #[test]
 fn listed_face_points_pick_the_faces_of_solids_that_touch() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-blocks.step");
-    let mut s = Session::default();
-    run(&mut s, "file.insert_step", json!({"path": path}));
-    let listed = run(&mut s, "model.faces", json!({"body": "Import"}));
-    let state = s.model.state();
-    let body = &state.body("Import").unwrap().body;
-    assert_eq!([body.face_count(), body.edge_count(), body.vertex_count()], [12, 24, 16]);
-    let mut shared = Vec::new();
-    for (index, face) in listed["faces"].as_array().unwrap().iter().enumerate() {
-        let at = |k: usize| face["point"][k].as_f64().unwrap();
-        let point = cad_values::Vec3::new(at(0), at(1), at(2));
-        assert!(body.point_lies_on_face(index, point, 1e-9).unwrap().is_some(), "{point:?} is off face {index}");
-        if body.face_at_point(point).unwrap() != Some(index) {
-            shared.push(face["area"].as_f64().unwrap());
+    let text = std::fs::read_to_string(path).unwrap();
+    let (before, rest) = text.split_once("SHELL_BASED_SURFACE_MODEL('',(").unwrap();
+    let (shells, after) = rest.split_once(')').unwrap();
+    let (block, cube) = shells.split_once(',').unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, order, hidden) in [("block-first.step", [block, cube], 0), ("cube-first.step", [cube, block], 1)] {
+        let file = dir.path().join(name);
+        std::fs::write(&file, format!("{before}SHELL_BASED_SURFACE_MODEL('',({}){after}", order.join(","))).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": file}));
+        let listed = run(&mut s, "model.faces", json!({"body": "Import"}));
+        let listed = listed["faces"].as_array().unwrap();
+        let state = s.model.state();
+        let body = &state.body("Import").unwrap().body;
+        assert_eq!([body.face_count(), body.edge_count(), body.vertex_count(), listed.len()], [12, 24, 16, 12], "{name}");
+        let mut unpicked = Vec::new();
+        for (index, face) in listed.iter().enumerate() {
+            let at = |k: usize| face["point"][k].as_f64().unwrap();
+            let point = cad_values::Vec3::new(at(0), at(1), at(2));
+            assert!(body.point_lies_on_face(index, point, 1e-9).unwrap().is_some(), "{name}: {point:?} is off face {index}");
+            if body.face_at_point(point).unwrap() != Some(index) {
+                unpicked.push(face["area"].as_f64().unwrap());
+            }
         }
+        // The block's end, 50 x 50 mm.
+        assert!(unpicked.len() == hidden && unpicked.iter().all(|area| rel(*area, 2500.0) < 1e-9), "{name}: {unpicked:?}");
     }
-    // The block's end, 50 x 50 mm, lies on the cube's side with all of its area.
-    assert!(shared.iter().all(|area| rel(*area, 2500.0) < 1e-9) && shared.len() <= 1, "{shared:?}");
 }
 
 /// #41893: the two blocks of [`shell_outward_makes_every_wall_of_solids_that_touch`] with a gap

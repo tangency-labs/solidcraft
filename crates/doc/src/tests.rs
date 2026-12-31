@@ -101,6 +101,20 @@ fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
     }
 }
 
+/// The middle of a sheet of 200 x 200 mm is a hole of radius 0.1 mm, less than a pick's reach on it: no
+/// other face is near, and the sheet's point still lies on the sheet, not in the hole (#45508).
+#[test]
+fn a_face_point_is_not_in_a_hole_of_a_sheet() {
+    use cad_values::{Loop2, Region2};
+    let outer = Loop2::polygon(&[Vec2::new(-100.0, -100.0), Vec2::new(100.0, -100.0), Vec2::new(100.0, 100.0), Vec2::new(-100.0, 100.0)]);
+    let sheet = solidcraft_kernel::patch_region(&Plane::XY, &Region2 { outer, holes: vec![Loop2::circle(Vec2::ZERO, 0.1)] }).unwrap();
+    assert_eq!(sheet.face_count(), 1);
+    let sheet = ModelBody::new("Sheet".into(), sheet, 1);
+    let p = crate::naming::face_spot(&sheet, 0).unwrap().point;
+    assert!(p.length() > 0.1 - 1e-9 && p.z.abs() < 1e-9, "{p} is in the hole or off the sheet");
+    assert!(sheet.body.point_lies_on_face(0, p, 1e-9).unwrap().is_some(), "{p}");
+}
+
 /// The rounds along a bar's top edge and round the boss it runs into meet in a corner patch of a few
 /// mm² (the kernel case `1207-fillet-bar-top-edge-and-boss-arc-together`). The kernel's point inside
 /// the patch lies 0.1 mm off it, nearer the boss's round (#44686): the patch's point is one on it, and
@@ -114,6 +128,10 @@ fn a_small_corner_patch_has_a_point_that_picks_it() {
     let arm = ModelBody::new("Arm".into(), arm, 1);
     let spots = crate::naming::face_spots(&arm);
     assert_eq!(spots.len(), arm.body.face_count());
+    // The bar and the boss are planes and a cylinder, the rounds a cylinder and a torus: the patch alone
+    // is of free form.
+    let patches = spots.iter().filter(|spot| spot.is_some_and(|spot| spot.surface.is_none())).count();
+    assert_eq!(patches, 1);
     for (face, spot) in spots.into_iter().enumerate() {
         let p = spot.unwrap().point;
         assert!(arm.body.point_lies_on_face(face, p, arm.body.tolerance()).unwrap().is_some(), "{p} is off face {face}");

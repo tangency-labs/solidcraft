@@ -2405,56 +2405,122 @@ pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
 }
 
 /// Where each of `faces` of `b` is ([`face_spot`]), asked of the kernel together: a point of the exact
-/// face where the exact body finds no other, never one of the display mesh. That is the first of these:
-/// - the centroid of a plane, cylinder, cone, sphere or torus face, taken onto it, clear of every
-///   other face by a pick's reach (it can lie in a hole of the face, or on a cylinder's axis);
+/// trimmed face, never one of the display mesh. Of the points the kernel gives it is the one that picks
+/// the face most surely ([`Picks`]), the first of equals:
+/// - the place on a plane, cylinder, cone, sphere or torus face nearest its centroid;
 /// - the kernel's point inside the face;
-/// - one of the kernel's points over the face ([`point_over`]): another solid's face can lie at the
-///   point inside, and the point inside a small corner patch can lie off it (#44686).
+/// - where neither picks the face, the kernel's points over it ([`points_over`]).
 ///
-/// A face with none of them (a solid's face that lies on another's with all of its area) keeps the
-/// point inside it. A mesh body's one face has a point on its largest triangle.
+/// A face no point picks (a solid's face that lies on another's with all of its area) has the first of
+/// them that lies on it. A mesh body's one face has a point on its largest triangle.
 pub fn face_spots_of(b: &ModelBody, faces: &[usize]) -> Vec<Option<FaceSpot>> {
     let surfaces: Vec<_> = faces.iter().map(|&face| solidcraft_kernel::face_surface(&b.body, face)).collect();
-    let centre = |(&face, surface): (&usize, &Option<solidcraft_kernel::FaceSurface>)| {
-        let on = surface.as_ref().filter(|_| !b.body.is_mesh())?;
-        Some((face, on.nearest(b.body.face_centroid(face).ok()??.1)?))
-    };
-    let centres: Vec<(usize, Vec3)> = faces.iter().zip(&surfaces).filter_map(centre).collect();
-    let mut points: HashMap<usize, Vec3> = alone(b, &centres, (b.body.size() * 1e-3).max(1e-3)).into_iter().collect();
-    let left: Vec<usize> = faces.iter().copied().filter(|face| !points.contains_key(face)).collect();
-    let inside = points_inside(b, &left);
-    points.extend(alone(b, &inside, b.body.tolerance()));
-    let over = std::cell::OnceCell::new();
-    let inside: HashMap<usize, Vec3> = inside.into_iter().collect();
-    for face in left {
-        if points.contains_key(&face) {
-            continue;
-        }
-        let inside = inside.get(&face).copied();
-        if let Some(point) = point_over(b, face, inside, over.get_or_init(|| points_over(b))).or(inside) {
-            points.insert(face, point);
-        }
-    }
+    let points: HashMap<usize, Vec3> =
+        if b.body.is_mesh() { points_inside(b, faces).into_iter().collect() } else { picking_points(b, faces, &surfaces) };
     faces.iter().zip(surfaces).map(|(face, surface)| Some(FaceSpot { point: *points.get(face)?, surface })).collect()
 }
 
-/// Those of the points `at`, each with its face, where the exact body has that face and no other
-/// within `reach`, in order.
-fn alone(b: &ModelBody, at: &[(usize, Vec3)], reach: f64) -> Vec<(usize, Vec3)> {
-    let points: Vec<Vec3> = at.iter().map(|(_, p)| *p).collect();
-    let all: Vec<usize> = (0..b.body.face_count()).collect();
-    let near = b.body.faces_within_each(&points, &all, reach).unwrap_or_else(|_| {
-        // One face that can't be measured fails them all: each point by itself then.
-        let one = |p: &Vec3| b.body.faces_within(*p, reach).unwrap_or_default().into_iter().map(|(face, _)| face).collect();
-        points.iter().map(one).collect()
-    });
-    at.iter().zip(near).filter(|((face, _), near)| near.as_slice() == [*face]).map(|(at, _)| *at).collect()
+/// How surely the exact body finds a point's face there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Picks {
+    /// The point isn't on the face, or another face is as near and found first.
+    Not,
+    /// Another face holds the point too (its edge, another solid's face), and this one is found first.
+    First,
+    /// No other face holds the point.
+    Alone,
+    /// No other face is within a pick's reach of it.
+    Clear,
 }
 
-/// The kernel's point inside each of `faces` that it has one in, in order.
+/// The point of each of `faces` that [`face_spots_of`] gives, the faces lying on `surfaces`.
+fn picking_points(b: &ModelBody, faces: &[usize], surfaces: &[Option<solidcraft_kernel::FaceSurface>]) -> HashMap<usize, Vec3> {
+    let mut best: HashMap<usize, (Picks, Vec3)> = HashMap::new();
+    let offer = |best: &mut HashMap<usize, (Picks, Vec3)>, at: &[(usize, Vec3)]| {
+        for (&(face, point), picks) in at.iter().zip(picks_of(b, at)) {
+            if picks > best.get(&face).map_or(Picks::Not, |(picks, _)| *picks) {
+                best.insert(face, (picks, point));
+            }
+        }
+    };
+    let open = |best: &HashMap<usize, (Picks, Vec3)>, enough: Picks| -> Vec<usize> {
+        faces.iter().copied().filter(|face| best.get(face).is_none_or(|(picks, _)| *picks < enough)).collect()
+    };
+    // (a free-form face's centroid can take seconds, and the point inside it does as well)
+    let centroid = |(&face, surface): (&usize, &Option<_>)| surface.as_ref().and_then(|_| Some((face, b.body.face_centroid(face).ok()??.1)));
+    let centres = on_faces(b, &faces.iter().zip(surfaces).filter_map(centroid).collect::<Vec<_>>());
+    offer(&mut best, &centres);
+    let inside = points_inside(b, &open(&best, Picks::Clear));
+    offer(&mut best, &inside);
+    let open = open(&best, Picks::First);
+    if !open.is_empty() {
+        let over = points_over(b);
+        for &face in &open {
+            let own = on_faces(b, &over.iter().filter(|(of, _)| *of == face).copied().collect::<Vec<_>>());
+            let picks = picks_of(b, &own);
+            let most = picks.iter().copied().max().filter(|most| *most > Picks::Not);
+            let equals: Vec<Vec3> = own.iter().zip(&picks).filter(|(_, picks)| Some(**picks) == most).map(|((_, p), _)| *p).collect();
+            // The middle one: the first is a corner where those on its edges alone lie on the face.
+            if let Some((most, point)) = most.zip(equals.get(equals.len() / 2)) {
+                best.insert(face, (most, *point));
+            }
+        }
+    }
+    let mut points: HashMap<usize, Vec3> = best.into_iter().map(|(face, (_, point))| (face, point)).collect();
+    let left: Vec<(usize, Vec3)> = inside.into_iter().filter(|(face, _)| !points.contains_key(face)).collect();
+    for (face, point) in centres.into_iter().chain(on_faces(b, &left)) {
+        points.entry(face).or_insert(point);
+    }
+    points
+}
+
+/// How surely each of the points `at`, given with its face, picks that face.
+fn picks_of(b: &ModelBody, at: &[(usize, Vec3)]) -> Vec<Picks> {
+    let held = faces_near(b, at, b.body.tolerance());
+    let near = faces_near(b, at, (b.body.size() * 1e-3).max(1e-3));
+    let found = b.body.faces_at_points(&at.iter().map(|(_, p)| *p).collect::<Vec<_>>());
+    let found: Vec<Option<usize>> = found.unwrap_or_else(|_| at.iter().map(|(_, p)| b.body.face_at_point(*p).ok().flatten()).collect());
+    let picks = |(i, &(face, _)): (usize, &(usize, Vec3))| {
+        let alone = |faces: &[Vec<usize>]| faces.get(i).is_some_and(|faces| faces.as_slice() == [face]);
+        let first = held.get(i).is_some_and(|held| held.contains(&face)) && found.get(i) == Some(&Some(face));
+        match (alone(&held), alone(&near)) {
+            (true, true) => Picks::Clear,
+            (true, false) => Picks::Alone,
+            _ if first => Picks::First,
+            _ => Picks::Not,
+        }
+    };
+    at.iter().enumerate().map(picks).collect()
+}
+
+/// The faces of the exact body within `reach` of each of the points `at`.
+fn faces_near(b: &ModelBody, at: &[(usize, Vec3)], reach: f64) -> Vec<Vec<usize>> {
+    let points: Vec<Vec3> = at.iter().map(|(_, p)| *p).collect();
+    let all: Vec<usize> = (0..b.body.face_count()).collect();
+    match b.body.faces_within_each(&points, &all, reach) {
+        Ok(near) => near,
+        Err(solidcraft_kernel::KernelError::Stopped(_)) => vec![Vec::new(); at.len()],
+        // One face that can't be measured fails them all: each point by itself then.
+        Err(_) => {
+            let one = |p: &Vec3| b.body.faces_within(*p, reach).unwrap_or_default().into_iter().map(|(face, _)| face).collect();
+            points.iter().map(one).collect()
+        }
+    }
+}
+
+/// The place on its face, as trimmed, nearest each of the points `at`; one the kernel finds none for is
+/// left out.
+fn on_faces(b: &ModelBody, at: &[(usize, Vec3)]) -> Vec<(usize, Vec3)> {
+    let found = b.body.closest_on_faces_with_normals(at).unwrap_or_default();
+    at.iter().zip(found).filter_map(|((face, _), found)| Some((*face, found?.0))).collect()
+}
+
+/// The kernel's point inside each of `faces` that it has one in.
 fn points_inside(b: &ModelBody, faces: &[usize]) -> Vec<(usize, Vec3)> {
-    let given = b.body.points_inside_faces(faces).unwrap_or_default();
+    let given = match b.body.points_inside_faces(faces) {
+        Err(solidcraft_kernel::KernelError::Stopped(_)) => return Vec::new(),
+        given => given.unwrap_or_default(),
+    };
     let point = |(i, &face): (usize, &usize)| {
         // (given with the normal there: a face without one is asked for its point alone)
         let point = given.get(i).copied().flatten().map(|(point, _)| point).or_else(|| b.body.point_inside_face(face).ok());
@@ -2463,36 +2529,14 @@ fn points_inside(b: &ModelBody, faces: &[usize]) -> Vec<(usize, Vec3)> {
     faces.iter().enumerate().filter_map(point).collect()
 }
 
-/// The kernel's points over the faces of `b`, for the few faces its point inside doesn't pick.
-fn points_over(b: &ModelBody) -> Vec<solidcraft_kernel::api::AreaSample> {
+/// The kernel's points over the faces of `b`, for the few faces its point inside doesn't pick: another
+/// solid's face can lie there too, and the point inside a small corner patch can lie off it (#44686).
+fn points_over(b: &ModelBody) -> Vec<(usize, Vec3)> {
     /// The points over the body for each side of its box, and the most of them.
     const ACROSS: f64 = 64.0;
     const MOST: usize = 4096;
-    b.body.area_samples(b.body.size() / ACROSS, MOST, solidcraft_kernel::api::AreaPart::ALL).map(|made| made.points).unwrap_or_default()
-}
-
-/// A point of face `face` that picks it where the kernel's point `inside` it isn't on that face alone.
-/// Of the points `over` the faces of `b`, the one that stands for the most of the face among those
-/// where the exact body finds it alone. Else a point where it is the face a pick finds: `inside` (a
-/// strip narrower than the body's tolerance), one of the points over it, or the middle one of those on
-/// its edges (of a small corner patch these alone can lie on it, #44686; the first is a corner).
-fn point_over(b: &ModelBody, face: usize, inside: Option<Vec3>, over: &[solidcraft_kernel::api::AreaSample]) -> Option<Vec3> {
-    let mut own: Vec<_> = over.iter().filter(|p| p.face == face).collect();
-    own.sort_by(|p, q| q.area.total_cmp(&p.area));
-    let at: Vec<(usize, Vec3)> = own.iter().map(|p| (face, p.point.into())).collect();
-    if let Some((_, point)) = alone(b, &at, b.body.tolerance()).first() {
-        return Some(*point);
-    }
-    let picks = |points: Vec<Vec3>| -> Vec<Vec3> {
-        let found = b.body.faces_at_points(&points).unwrap_or_default();
-        points.into_iter().zip(found).filter(|(_, found)| *found == Some(face)).map(|(p, _)| p).collect()
-    };
-    let (within, edges): (Vec<_>, Vec<_>) = own.into_iter().partition(|p| p.area > 0.0);
-    let first = inside.into_iter().chain(within.into_iter().map(|p| p.point.into())).collect();
-    picks(first).first().copied().or_else(|| {
-        let edges = picks(edges.into_iter().map(|p| p.point.into()).collect());
-        edges.get(edges.len() / 2).copied()
-    })
+    let made = b.body.area_samples(b.body.size() / ACROSS, MOST, solidcraft_kernel::api::AreaPart::ALL);
+    made.map(|made| made.points.into_iter().map(|p| (p.face, p.point.into())).collect()).unwrap_or_default()
 }
 
 /// Picks from the names listed by `model.faces` on one solid. The caller resolves any
@@ -2556,15 +2600,9 @@ pub fn named_face_point(st: &ModelState, body: Option<&str>, name: &str) -> Resu
     face_pick(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))
 }
 
-/// A point on face `face` of `b` that picks it (`None`: the kernel places no point in it): its
-/// [`face_spot`], where the kernel's nearest-point query finds the face. When that finds nothing, the
-/// spot itself is returned.
+/// A point on face `face` of `b` that picks it: its [`face_spot`].
 pub(crate) fn face_pick(b: &ModelBody, face: usize) -> Option<Vec3> {
-    let spot = face_spot(b, face)?;
-    match solidcraft_kernel::point_closest(spot.point, &b.body, solidcraft_kernel::Members::Faces(&[face])) {
-        Ok(Some(nearest)) => Some(nearest.to),
-        _ => Some(spot.point),
-    }
+    face_spot(b, face).map(|spot| spot.point)
 }
 
 /// The point on the face this name finds nearest `p`; `None` when the name finds no face (see

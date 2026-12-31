@@ -875,8 +875,8 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
     };
     st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
         let names = crate::naming::face_names(b);
-        let stray = |face: usize| crate::naming::face_spot(b, face).is_some_and(|spot| !on_an_axis(spot.point));
-        names.iter().enumerate().any(|(face, name)| is_bore(name) && stray(face))
+        let bores: Vec<usize> = names.iter().enumerate().filter(|(_, name)| is_bore(name)).map(|(face, _)| face).collect();
+        crate::naming::face_spots_of(b, &bores).into_iter().flatten().any(|spot| !on_an_axis(spot.point))
     })
 }
 
@@ -1234,16 +1234,12 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
     let (mut body, mut outward) = (None, None);
     for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let names = crate::naming::face_names(b);
-        if !names.iter().any(|n| n.starts_with(prefix)) {
-            continue;
-        }
-        for (face, name) in names.iter().enumerate() {
-            // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
-            // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
-            if !name.starts_with(prefix) || name.contains('@') {
-                continue;
-            }
-            let Some(spot) = crate::naming::face_spot(b, face) else { continue };
+        // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
+        // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
+        let own = |name: &str| name.starts_with(prefix) && !name.contains('@');
+        let bores: Vec<usize> = names.iter().enumerate().filter(|(_, name)| own(name)).map(|(face, _)| face).collect();
+        for (&face, spot) in bores.iter().zip(crate::naming::face_spots_of(b, &bores)) {
+            let Some(spot) = spot else { continue };
             // The wall is a cylinder along the axis. Its radius is checked wherever its spot lies:
             // a wall moved out lies past the radius the spots are looked for in below.
             let cylinder = match spot.surface {
