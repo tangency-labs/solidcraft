@@ -253,7 +253,7 @@ job (§5.1).
 | `OffsetFailure::WallsMeetAcross` | an inset's two opposite planar walls meet: their faces are exactly twice the distance apart across material, capped by a protrusion (a square boss inset by half its width), while the body keeps a cavity; or, in an unmerged inset (the merge alone changes topology, keeping the cavity's regions), a point of an offset face is closer than the distance to an opposite planar face, so the two insets crossed (a floor under a blind hole thinner than two walls); the points tested, both ways round, are each face's interior point, its vertices and the middles of its edges cut where, seen along the normal, they meet the other face's boundary, classified on the exact trims, within a budget past which nothing is refused | the face, the distance and `largest`, half the narrowest such gap | in the extended inset but the local operation: the meeting before the faces are offset, the crossing on the built faces before the stitch | `offset_executive/p2.rs`, `refuse_meeting_planar_insets`, `refuse_crossing_planar_insets` |
 | `OffsetFailure::WallsTouch`, `LoopsCross` | an offset face's loops touch or cross | the face | per their flags | `error/offset.rs` |
 | `OffsetFailure::EdgeVanishes` | a vertex moves to or past its edge's end and the edge cannot be squeezed out | the original edge, or the face when available | during loop-gap closure | `offset_executive/step_gaps.rs` |
-| `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin | the original planar face | after the manifold check refuses the result | `offset_executive/p2.rs`, `separated_mitre_face` |
+| `OffsetFailure::FacesApart` | a sharp outward offset loses its closed boundary, and a plane and shrinking cylinder beside an unmated edge are proved disjoint around the whole edge, including the offset distance and extension margin; or, in a local operation, the new surfaces of an edge's faces meet only along curves they cross the other way in than the faces did, or the curve left to choose lies farther from the old edge than such a curve while the intersection gave a piece without length nearer the old edge than the curve left to choose (the wall of a turned part moved out by less than the groove beside its flat end is deep: the next meeting lies past the crest, which would be cut away); the two curves are measured by one rule, from the middle of the old edge to the middle of the curve's trimmed interval, or, for a closed edge that shares its vertex with no other edge and a closed trim, to the trimmed curve's nearest point, and the piece without length by its point's distance from the nearest point of the old edge | the original planar face, or the edge's face | the disjoint plane and cylinder: after the manifold check refuses the result; the local-operation cases: while the edges are mated or trimmed, before the merge and the manifold check | `offset_executive/p2.rs`, `separated_mitre_face`; `offset_geometry_creation.rs`, `mate_edges`, `meets_elsewhere` |
 | `OffsetFailure::FaceCloses` | in a local operation, a band bounded by two faces (a ring, or a cone between a ring and a hole) whose surface and its two neighbours' are planes, cylinders and cones about one axis would close: its two sides, where the meridians of the new surfaces cross, pass over each other; a band that does not move is left out instead (§5.1), so this is a moved face that closes itself, a band whose sides do not split into matching arcs, or a second event once a band is gone | the face, its two neighbours and the largest move, the fraction of the move at which the edges meet times the move | before the executive, decided in closed form | `topology/brep/local_operation.rs`, `closing_band` |
 | `OffsetFailure::LoopGapUncertified` | the loop-gap solve could not establish a boundary within tolerance: neither the straight segment across the gap nor the face's section by a plane offset face (or a planar cap of an edge at the vertex) holding both ends was proved to lie on the face (the section is not sought where the gap's input vertex is not known; a failed intersection is kept as the cause) | the original input face, when available | always | `offset_executive/step_gaps.rs` |
 | `OffsetFailure::Unsound` (`FaceWithoutArea`, `EdgeWithoutInterval`) | a shell's result, after its difference and the edge clean-up, has a face whose parameter domain has no area (a point, or no width in u or v) or an edge whose parameter interval is empty: closed and manifold, yet no record of it validates (solidcraft#35746: a quarter ring rounded r 3 on its open end, wall 0.5, whose difference left the outer round a domain of a point until the cavity's merge splits were joined away, #35926) | the face's surface kind; nothing for an edge | at the shell's final gate, one pass over the faces' domains and the edges' intervals, no geometry evaluated | `offset_executive/p2.rs`; `topology/brep/validation/soundness.rs`, `empty_parameters` |
@@ -772,6 +772,18 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when the offset edges are matched to the input's). The far corner can lie on the curve too,
   where the face between them is a lens whose offset is empty. Where no end stands for the
   shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
+- **Ends that pass one another, or meet.** The two ends of an inset's edge can pass one another
+  (`TrimmedEdge`, `inverted`): its curve is then set the other way round. In a shell with faces
+  opened that is so where neighbours' surfaces cut both ends (a rib thinner than two walls), and
+  the faces that turned inside out are resolved before the merge. In any inset it is so where one
+  of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
+  than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
+  stays where it was: the upright edge between the two runs the other way, and its faces stay.
+  Where such ends are no farther apart than the gap a loop is left with for the merge to close
+  (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
+  it is not mated but squeezed out of both its faces
+  (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
+  left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
@@ -954,7 +966,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   `a_thin_shell_of_an_off_centre_reducer_builds`.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
-with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`).
+with spheres (`edgeuse_offset`, `vertex_offset`, `offset_geometry_creation.rs`). A vertex bounded
+by three arcs gets the largest of them revolved about that arc's own centre
+(`BSplineSurface::create_sphere_from_arcs`), so its form is a sphere to its rounding even where the
+arcs' centres are apart by theirs (an edge's round on a slanted side can end a few 1e-12 off the
+corner), and the sphere read off the form agrees with it.
 
 ## 6. Local operations: moved faces and drafts
 
@@ -1471,6 +1487,12 @@ round of radius r between two walls inset by t leaves an inside radius r − t. 
 is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
 tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
 sharp edge. This changes the inside shape. The outer round keeps its original radius.
+The shell says so: `SimpleShell::sharp_inside` gives each such outer round a point on it (none
+where none is found), r − t and the minimum, for the attempt whose body is returned
+(`ShellNotes` carries it to the caller). A round with r ≤ t, to the rounding of the two
+numbers, is not named: its inside corner is sharp in any shell
+(`a_shell_names_the_rounds_whose_inside_corner_it_left_sharp`,
+`a_shell_made_on_a_retry_names_its_sharp_inside_corner_once`, `solidcore-ops/src/offset/tests.rs`).
 
 The radius comes from a cylinder or an exact round with a line or circle spine. Both
 tangent supports must move and give straight lines in section. A line spine needs

@@ -92,6 +92,23 @@ or a law r(t).
   the distance's is 0; past it that offset is negative (the normals at the two feet meet behind the
   distance's face). The solver's radius is therefore the other offset, positive wherever the angle
   fits, and each rail's offset is a signed multiple of it (`StationSize::scale`).
+  They are held on an open edge and round a closed rim alike, wherever the faces' wedge changes
+  along it (a slanted cut through a cylinder or a cone, a cross hole), as equal distances are
+  (`prepare_sized_offsets`). Where a closed rim was held and can't be built so, it takes the offsets
+  of its sharpest wedge, and is noted as narrower than asked if a setback then falls under nine
+  tenths of its size there (`take_narrow_rim_chamfer`). A closed rim of one edge, or of edges with
+  one narrowest wedge, whose widest wedge the angle closes no triangle at is not held in the first
+  place: it takes the offsets of its sharpest wedge with no note. So does an open edge, wherever it
+  can't be held.
+  A rim that is one section all round isn't held: a ball cut by a plane is a circle, and where the
+  ball's seams split it, its pieces' wedges differ only by the rounding of their ends. It is measured
+  on that section, as a rim in one piece is (`one_exact_section`). Held, its sizes would be read on
+  the tangent planes at the chamfer's edges, up to 28% off there.
+  The proof of a held band can take a minute, and a later step may still refuse the chamfer. So a
+  chamfer by an angle is tried with its held bands sampled first (`Kernel::trying_size`), and
+  built with them proved only where that builds (`tried_first`).
+  Beside a curved face the held chamfer is stored as its certified net: the record has no form for a
+  held angle (`blend_definition_ledger/chamfer.md`).
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
@@ -929,6 +946,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   through both ends of that edge, the edge is the line on one round between them, taken only where
   it is proved to lie on the other within the tolerance (`line_on_both_fillets`). Test:
   `blend_crossing.rs` `rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round`.
+  The same line ends a blend on a side face it all but touches: a chamfer round a rim that meets an
+  older chamfer of its own size, or of one a rounding error away. There a rail's end placed to the
+  tolerance `t` can lie `sqrt(2 r t)` along the rim (`r` its radius) from the curve the intersector
+  finds (`side_face_intersection`). Test: `blend_chamfer_corner.rs`
+  `a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1592,6 +1614,15 @@ the crease's turn. Where the flat meets the plane of the face beyond before the 
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
 
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
+
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where
@@ -1780,10 +1811,7 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
-  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
-  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
-  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across
