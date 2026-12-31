@@ -153,6 +153,10 @@ pub struct EditJointParams {
     /// Whether b's z lies along a's instead of against it, as joint.create's `flip`.
     #[serde(default, deserialize_with = "present")]
     pub flip: Option<bool>,
+    /// Whether a revolute joint turns the other way for the same values, limits and drives, as
+    /// joint.create's `reverse`. Default: as it is.
+    #[serde(default, deserialize_with = "present")]
+    pub reverse: Option<bool>,
     /// The distance from a's frame to b's along z: a length, or an expression the joint follows.
     #[serde(default, deserialize_with = "present")]
     pub offset: Option<LengthExpr>,
@@ -813,6 +817,10 @@ pub struct CreateJointParams {
     /// or use joint.as_built, to keep a turned part where it is.
     #[serde(default)]
     pub flip: Option<bool>,
+    /// For a revolute joint, whether larger values turn b clockwise about a's z instead of
+    /// anticlockwise; its limits and drives go along. Default: false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
     /// The distance from a's frame to b's along z, in mm or an expression. Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
@@ -880,6 +888,7 @@ impl<'de> Deserialize<'de> for CreateJointParams {
             value,
             limits,
             flip: flag(&m, "flip")?,
+            reverse: flag(&m, "reverse")?,
             offset,
             offset_x,
             offset_y,
@@ -1614,6 +1623,9 @@ pub struct ListedJoint {
     pub values: Vec<NamedValue>,
     /// Whether b's z lies along a's.
     pub flip: bool,
+    /// Whether larger values of a revolute joint turn b clockwise about a's z. Left out when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
     /// The distance from a's frame to b's along z, in mm.
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.
@@ -2077,6 +2089,9 @@ pub struct InspectedJoint {
     pub visible: bool,
     /// Whether b's z lies along a's.
     pub flip: bool,
+    /// Whether larger values of a revolute joint turn b clockwise about a's z. Left out when not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
     /// The distance from a's frame to b's along z, in mm.
     pub offset: f64,
     /// The offsets along a's frame x and y, in mm, before the joint's motion.

@@ -543,9 +543,30 @@ fn crossing(side: &dyn Fn(f64) -> Option<f64>, from: f64, to: f64) -> Option<f64
     None
 }
 
+/// Angle (rad) from a quarter line within which a whole turn is started on the line
+/// ([`on_quarter`]). A knot span of 1e-12 to 1e-11 fails the kernel's surface routines and
+/// checks; one of 1e-11 and more does not, and there the turn keeps its start, so the seam's edge
+/// lies on the wall's seam.
+const SLIVER_ANGLE: f64 = 1e-11;
+
+/// Where a whole turn of the closed conic `c` starts: `start`, or the quarter line within
+/// [`SLIVER_ANGLE`] and `tol` of it. A conic's NURBS form has a knot at each quarter, so a turn
+/// started a rounding error beside one begins with a knot span as short, which the kernel takes
+/// for none (#8721). The seam's edge then lies as far off the seam, which its tolerance covers.
+fn on_quarter(c: &Curve, start: f64, tol: f64) -> f64 {
+    let reach = match c {
+        Curve::Circle { radius, .. } => *radius,
+        Curve::Ellipse { semi_axis_1, semi_axis_2, .. } => semi_axis_1.max(*semi_axis_2),
+        _ => return start,
+    };
+    let quarter = (start / FRAC_PI_2).round() * FRAC_PI_2;
+    let off = (start - quarter).abs();
+    if off < SLIVER_ANGLE && off * reach <= tol { quarter } else { start }
+}
+
 /// SURFACE_OF_LINEAR_EXTRUSION: the profile as an exact spline along u, degree 1 along the
 /// vector in v, over the face's reach along it.
-fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent) -> R<BSurface> {
+fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent, tol: f64) -> R<BSurface> {
     let c = basis(profile)?;
     let d = v3(direction) * magnitude;
     let dd = d.len2();
@@ -587,7 +608,10 @@ fn extrusion(profile: &Curve, direction: P3, magnitude: f64, ext: &Extent) -> R<
             let walks: Vec<Vec<f64>> = ext.walks.iter().map(|w| w.iter().filter_map(|q| onto(*q)).collect()).collect();
             let s = match trimmed_range(profile) {
                 Some(r) => Span::Open { inner: r, outer: r },
-                None => span(&ts, &seam, &walks, is_closed(c))?,
+                None => match span(&ts, &seam, &walks, is_closed(c))? {
+                    Span::Turn { start } => Span::Turn { start: on_quarter(c, start, tol) },
+                    open => open,
+                },
             };
             bounded(c, s)?
         }
@@ -987,7 +1011,7 @@ fn map_surface_in(
             b
         }
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
-        Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
+        Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext, tol)?,
         Surface::Offset { basis, distance, .. } => {
             // Along STEP's normal: the record's, or its opposite. If a rational B-spline basis
             // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
