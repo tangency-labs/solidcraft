@@ -354,7 +354,7 @@ impl View {
         self.assertFalse(self.between(self.NEW, "#[test]\n" + self.TEST, "#[test]\n" + self.NEW + self.TEST))
 
     def test_nor_under_an_attribute_over_several_lines_or_a_comment(self):
-        for end in ("))]\n// Main says why.\n", "))] // Main says why.\n", "))] /* why */\n"):
+        for end in ("))]\n// Main says why.\n", "))] // Main says why.\n", "))] /* why */\n", '), reason = "a // b")]\n', '), reason = "see # 4")]\n'):
             with self.subTest(end):
                 self.tearDown()
                 self.setUp()

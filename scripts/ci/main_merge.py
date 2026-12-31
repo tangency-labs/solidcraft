@@ -123,8 +123,9 @@ COMMENT = re.compile(r"$|//|/\*|\*( |/|$)|#(?!!?\[)")
 
 def attribute_above(lines, at):
     """The attribute that ends right above line number `at`, over blank lines and comments, or None."""
-    text = BEHIND.sub("", next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), ""))
-    return text if ATTRIBUTE.match(text) else None
+    text = next((t for t in (line.strip() for line in reversed(lines[:at])) if not COMMENT.match(t)), "")
+    # Both ways: what looks like a comment behind it may stand in a string.
+    return text if ATTRIBUTE.match(text) or ATTRIBUTE.match(BEHIND.sub("", text)) else None
 
 
 def code_below(lines, at):
