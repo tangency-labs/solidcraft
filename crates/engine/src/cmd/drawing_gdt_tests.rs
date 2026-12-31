@@ -1860,21 +1860,26 @@ fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_fac
     }
 }
 
-/// 400 cubes of 10 along X, and after them `Cleat` (step 401), 50 × 20 × 20 from (0, 100, 0): so late
-/// that its faces are named only by their place on it (`Cleat:face:0`).
+/// A cube `B0` of 10, then `Cleat` (step 401), 50 × 20 × 20 from (0, 100, 0), which 400 more steps move
+/// to and fro along X, back to where it was made: a history of its own so long that its faces are named
+/// only by their place on it (`Cleat:face:0`).
 fn past_the_naming_depth() -> Session {
-    let cube = |id: u64, name: String, corner: [u64; 3], size: [&str; 3]| {
+    let cube = |id: u64, name: &str, corner: [u64; 3], size: [&str; 3]| {
         let [length, width, height] = size;
         json!({
             "id": id, "name": name, "type": "box", "body_names": [name], "corner": corner,
             "length": length, "width": width, "height": height, "operation": "new_body"
         })
     };
-    let mut features: Vec<Value> = (0..400).map(|i| cube(i + 1, format!("B{i}"), [20 * i, 0, 0], ["10"; 3])).collect();
-    features.push(cube(401, "Cleat".into(), [0, 100, 0], ["50", "20", "20"]));
+    let moved = |id: u64| {
+        let along = if id.is_multiple_of(2) { "1" } else { "-1" };
+        json!({"id": id, "name": format!("Move {id}"), "type": "move", "bodies": ["Cleat"], "translate": [along, "0", "0"]})
+    };
+    let mut features = vec![cube(1, "B0", [0, 0, 0], ["10"; 3]), cube(401, "Cleat", [0, 100, 0], ["50", "20", "20"])];
+    features.extend((402..802).map(moved));
     let mut doc = solidcraft_doc::Document::new("Long");
     doc.features = serde_json::from_value(Value::Array(features)).unwrap();
-    doc.next_id = 402;
+    doc.next_id = 802;
     Session::new(doc)
 }
 
@@ -1941,9 +1946,12 @@ fn a_query_for_a_body_made_anew_past_the_naming_depth_leaves_out_what_was_on_the
     let (on_top, on_edge) = (asked(&mut s, &top), asked(&mut s, &edge));
     assert_eq!((ids(&on_top), ids(&on_edge)), (ids(&old)[..2].to_vec(), ids(&old)[2..].to_vec()));
 
+    // Made anew where it was in the timeline, so that the same steps move it.
     run(&mut s, "timeline.delete", json!({"feature": "Cleat"}));
+    run(&mut s, "timeline.rollback", json!({"position": 1}));
     let anew = json!({"corner": [0, 100, 0], "length": 50, "width": 20, "height": 20, "body_name": "Cleat", "name": "Cleat"});
     run(&mut s, "solid.box", anew);
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
     for on in [&top, &edge] {
         assert_eq!(asked(&mut s, on)["total"], 0, "{on}");
     }
