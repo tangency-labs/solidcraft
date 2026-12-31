@@ -642,3 +642,210 @@ fn identification_colors_keep_local_assignments_under_a_uniform_assembly() {
         assert_eq!(s.doc.to_json(), before);
     }
 }
+
+/// What the marks show on body `name`, by the feature that made each face: every colour with how
+/// many faces have it, `None` where nobody marked them. The picture draws the same.
+fn marked_faces(s: &mut Session, name: &str) -> std::collections::BTreeMap<u64, std::collections::BTreeMap<Option<[u8; 3]>, usize>> {
+    s.selection.clear();
+    s.execute("inspect.colored_components", &json!({"enabled": true})).unwrap();
+    let state = s.world_state().unwrap();
+    let at = state.bodies.iter().position(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
+    let body = &state.bodies[at];
+    let marks = s.doc.identification_marks(body);
+    let view = scene(s, &Camera::default()).unwrap();
+    let drawn = &view.meshes[at];
+    let mut out = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, _>>::new();
+    for (face, face_name) in solidcraft_doc::naming::face_names(body).iter().enumerate() {
+        let color = marks.faces.iter().find(|(f, _)| *f == face).map(|(_, c)| *c).or(marks.body.map(|tint| tint.color));
+        let shown = drawn.face_colors.iter().find(|(f, _, _)| *f as usize == face).map_or(drawn.color, |(_, c, _)| *c);
+        if let Some([r, g, b]) = color {
+            assert_eq!(shown, Rgb(r, g, b), "{face_name}");
+        }
+        let maker = solidcraft_doc::persistent_name::made_by(face_name).unwrap();
+        *out.entry(maker).or_default().entry(color).or_insert(0) += 1;
+    }
+    out
+}
+
+/// #45740: the plate, tool and control body of the report, by their features and body names.
+fn plate_tool_and_control(s: &mut Session) -> [u64; 3] {
+    let mut made = |name: &str, corner: [i32; 3], size: [i32; 3]| {
+        let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name});
+        s.execute("solid.box", &block).unwrap()["feature"].as_u64().unwrap()
+    };
+    [made("Plate", [0, 0, 0], [40, 30, 10]), made("Tool", [10, 10, 5], [12, 10, 10]), made("Control", [70, 0, 0], [10, 10, 10])]
+}
+
+const MARK: [u8; 3] = [224, 32, 64];
+
+#[test]
+fn a_marked_body_s_faces_keep_its_colour_through_a_combine_and_what_follows() {
+    for operation in ["join", "cut", "intersect"] {
+        for (target, tool) in [("Plate", "Tool"), ("Tool", "Plate")] {
+            let mut s = Session::default();
+            let [plate_feature, tool_feature, _] = plate_tool_and_control(&mut s);
+            let red = |faces: usize| std::collections::BTreeMap::from([(Some(MARK), faces)]);
+            s.execute("appearance.identification_color", &json!({"body": "Tool", "color": "#E02040"})).unwrap();
+            let joined = s.execute("solid.combine", &json!({"operation": operation, "target": target, "tools": [tool]})).unwrap();
+            let combine = joined["feature"].as_u64().unwrap();
+            let faces = marked_faces(&mut s, target);
+            assert_eq!(faces[&tool_feature], red(5), "{operation} into {target}");
+            assert!(faces[&plate_feature].keys().all(Option::is_none), "{faces:?}");
+            assert!(s.doc.identification_marks(s.world_state().unwrap().body("Control").unwrap()).is_empty());
+
+            // Undo and redo, a rename of the result, and another size of the tool.
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(marked_faces(&mut s, "Tool")[&tool_feature], red(6));
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(marked_faces(&mut s, target), faces);
+            s.execute("body.rename", &json!({"body": target, "name": "Part"})).unwrap();
+            assert_eq!(marked_faces(&mut s, "Part"), faces);
+            s.execute("timeline.edit", &json!({"feature": tool_feature, "set": {"height": "12 mm"}})).unwrap();
+            assert_eq!(marked_faces(&mut s, "Part"), faces);
+
+            // Saved with its model and opened again, then changed.
+            let path = std::env::temp_dir().join(format!("solidcraft-marks-{}-{operation}-{target}.solidcraft", std::process::id()));
+            s.execute("file.save", &json!({"path": path})).unwrap();
+            let mut open = Session::default();
+            open.execute("doc.open", &json!({"path": path})).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(marked_faces(&mut open, "Part"), faces);
+            open.execute("timeline.edit", &json!({"feature": tool_feature, "set": {"height": "14 mm"}})).unwrap();
+            assert_eq!(marked_faces(&mut open, "Part"), faces);
+
+            // A mark on the result covers all of it; without it the tool's shows again, and goes with
+            // the Combine only.
+            open.execute("appearance.identification_color", &json!({"body": "Part", "color": "#0060C0"})).unwrap();
+            let all = marked_faces(&mut open, "Part");
+            assert!(all.values().all(|colors| colors.keys().eq([&Some([0, 0x60, 0xC0])])), "{all:?}");
+            open.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(marked_faces(&mut open, "Part"), faces);
+            open.execute("timeline.delete", &json!({"feature": combine})).unwrap();
+            let bodies: Vec<String> = open.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+            assert_eq!(bodies.len(), 3, "{bodies:?}");
+        }
+    }
+}
+
+#[test]
+fn a_combine_s_colour_goes_to_its_tool_s_faces_or_says_why_not() {
+    let mut s = Session::default();
+    let [plate, tool, _] = plate_tool_and_control(&mut s);
+    let combine = s.execute("solid.combine", &json!({"operation": "cut", "target": "Plate", "tools": ["Tool"]})).unwrap();
+    let combine = combine["feature"].as_u64().unwrap();
+    s.execute("appearance.identification_color", &json!({"feature": combine, "color": "#E02040"})).unwrap();
+    let faces = marked_faces(&mut s, "Plate");
+    assert_eq!(faces[&tool], [(Some(MARK), 5)].into());
+    assert!(faces[&plate].keys().all(Option::is_none));
+    s.execute("appearance.identification_color", &json!({"feature": combine})).unwrap();
+    assert!(marked_faces(&mut s, "Plate").values().all(|colors| colors.keys().all(Option::is_none)));
+
+    // A tool wholly inside the plate it is joined to leaves no face, a suppressed Combine none either.
+    s.execute("timeline.edit", &json!({"feature": combine, "set": {"operation": "join"}})).unwrap();
+    s.execute("timeline.edit", &json!({"feature": tool, "set": {"corner": [10, 10, 2], "height": "5 mm"}})).unwrap();
+    let before = s.doc.to_json();
+    let mut why = |s: &mut Session| {
+        let error = s.execute("appearance.identification_color", &json!({"feature": combine, "color": "#E02040"})).unwrap_err().to_string();
+        assert!(s.doc.identification.features.is_empty());
+        error
+    };
+    assert!(why(&mut s).contains("no face of the result comes from a tool"));
+    assert_eq!(s.doc.to_json(), before);
+    s.execute("timeline.suppress", &json!({"feature": combine})).unwrap();
+    assert!(why(&mut s).contains("not in the model now"));
+    s.execute("appearance.identification_color", &json!({"feature": combine})).unwrap();
+}
+
+#[test]
+fn pattern_copies_and_their_own_marks_come_and_go() {
+    let mut s = Session::default();
+    let [plate, tool, _] = plate_tool_and_control(&mut s);
+    s.execute("appearance.identification_color", &json!({"body": "Tool", "color": "#E02040"})).unwrap();
+    s.execute("solid.combine", &json!({"operation": "join", "target": "Plate", "tools": ["Tool"]})).unwrap();
+    let row = json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50});
+    let row = s.execute("solid.pattern.rectangular", &row).unwrap()["feature"].as_u64().unwrap();
+    let copy = s.world_state().unwrap().bodies.iter().find(|b| b.feature == row).unwrap().name.clone();
+    let seed = marked_faces(&mut s, "Plate");
+    assert_eq!(seed[&tool], [(Some(MARK), 5)].into());
+    assert_eq!(marked_faces(&mut s, &copy), seed);
+    // Of its own: the whole copy, the seed as it was; cleared, the tool's faces are red again.
+    s.execute("appearance.identification_color", &json!({"body": copy, "color": "#0060C0"})).unwrap();
+    assert!(marked_faces(&mut s, &copy).values().all(|colors| colors.keys().eq([&Some([0, 0x60, 0xC0])])));
+    assert_eq!(marked_faces(&mut s, "Plate"), seed);
+    s.execute("appearance.identification_color", &json!({"body": copy})).unwrap();
+    assert_eq!(marked_faces(&mut s, &copy), seed);
+    // By the plate's feature, through another count and size.
+    s.execute("appearance.identification_color", &json!({"feature": plate, "color": "#00A040"})).unwrap();
+    s.execute("timeline.edit", &json!({"feature": row, "set": {"pattern": {"count1": 3}}})).unwrap();
+    s.execute("timeline.edit", &json!({"feature": plate, "set": {"length": "44 mm"}})).unwrap();
+    let copies: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| b.feature == row).map(|b| b.name.clone()).collect();
+    assert_eq!(copies.len(), 2);
+    for name in copies.iter().map(String::as_str).chain(["Plate"]) {
+        let faces = marked_faces(&mut s, name);
+        assert_eq!(faces[&plate], [(Some([0, 0xA0, 0x40]), 6)].into(), "{name}");
+        assert_eq!(faces[&tool], [(Some(MARK), 5)].into(), "{name}");
+    }
+}
+
+#[test]
+fn a_tool_renamed_after_its_combine_still_gives_its_faces_its_colour() {
+    for keep_tools in [false, true] {
+        let mut s = Session::default();
+        let [_, tool, _] = plate_tool_and_control(&mut s);
+        let join = json!({"operation": "join", "target": "Plate", "tools": ["Tool"], "keep_tools": keep_tools});
+        s.execute("solid.combine", &join).unwrap();
+        if !keep_tools {
+            s.execute("timeline.rollback", &json!({"position": 2})).unwrap();
+        }
+        s.execute("body.rename", &json!({"body": "Tool", "name": "Pin"})).unwrap();
+        s.execute("appearance.identification_color", &json!({"body": "Pin", "color": "#E02040"})).unwrap();
+        s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+        assert_eq!(marked_faces(&mut s, "Plate")[&tool], [(Some(MARK), 5)].into(), "tools kept: {keep_tools}");
+    }
+}
+
+#[test]
+fn a_cloned_component_s_marks_reach_as_far_as_the_original_s() {
+    let mut s = Session::default();
+    let part = s.execute("component.create", &json!({"name": "Part", "activate": true})).unwrap()["component"].as_u64().unwrap();
+    let [plate, tool, _] = plate_tool_and_control(&mut s);
+    s.execute("appearance.identification_color", &json!({"body": "Plate", "color": "#E02040"})).unwrap();
+    s.execute("solid.combine", &json!({"operation": "join", "target": "Plate", "tools": ["Tool"]})).unwrap();
+    let faces = marked_faces(&mut s, "Plate");
+    assert_eq!(faces[&plate], [(Some(MARK), 6)].into());
+    assert_eq!(faces[&tool], [(None, 5)].into());
+    let before: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("component.paste_new", &json!({"component": part})).unwrap();
+    let state = s.world_state().unwrap();
+    let copy = state.bodies.iter().find(|b| !before.contains(&b.name) && b.body.face_count() == 11).unwrap().name.clone();
+    let counts = |faces: std::collections::BTreeMap<u64, _>| faces.into_values().collect::<Vec<_>>();
+    assert_eq!(counts(marked_faces(&mut s, &copy)), counts(faces));
+}
+
+#[test]
+fn a_pattern_of_a_tool_and_its_combine_keeps_the_tool_s_colour_until_it_has_its_own() {
+    let mut s = Session::default();
+    let [plate, tool, _] = plate_tool_and_control(&mut s);
+    s.execute("timeline.edit", &json!({"feature": plate, "set": {"length": "80 mm"}})).unwrap();
+    s.execute("appearance.identification_color", &json!({"body": "Tool", "color": "#E02040"})).unwrap();
+    let cut = s.execute("solid.combine", &json!({"operation": "cut", "target": "Plate", "tools": ["Tool"]})).unwrap();
+    let row = json!({"features": [tool, cut["feature"]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25});
+    let row = s.execute("solid.pattern.rectangular", &row).unwrap()["feature"].as_u64().unwrap();
+    let count = |s: &mut Session, color: [u8; 3]| {
+        let faces = marked_faces(s, "Plate");
+        assert!(faces[&plate].keys().all(Option::is_none), "{faces:?}");
+        faces.values().filter_map(|colors| colors.get(&Some(color))).sum::<usize>()
+    };
+    assert_eq!(count(&mut s, MARK), 10);
+    let blue = [0, 0x60, 0xC0];
+    s.execute("appearance.identification_color", &json!({"feature": row, "color": "#0060C0"})).unwrap();
+    assert_eq!((count(&mut s, MARK), count(&mut s, blue)), (5, 5));
+    s.execute("appearance.identification_color", &json!({"feature": row})).unwrap();
+    assert_eq!((count(&mut s, MARK), count(&mut s, blue)), (10, 0));
+    s.execute("timeline.edit", &json!({"feature": tool, "set": {"width": "8 mm"}})).unwrap();
+    assert_eq!(count(&mut s, MARK), 10);
+    s.execute("appearance.identification_color", &json!({"body": "Tool"})).unwrap_err();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(count(&mut s, MARK), 10);
+}

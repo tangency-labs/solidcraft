@@ -3178,7 +3178,8 @@ struct AppearanceCache {
 #[derive(Default)]
 struct FaceAppearanceHashes {
     by_body: std::collections::HashMap<String, u64>,
-    features: Option<u64>,
+    /// What single faces' identification colours follow from.
+    marks: Option<u64>,
 }
 
 fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> FaceAppearanceHashes {
@@ -3190,11 +3191,7 @@ fn face_appearance_hashes(doc: &solidcraft_engine::doc::Document) -> FaceAppeara
         serde_json::to_string(f).ok().hash(&mut h);
         out.by_body.insert(f.body.clone(), h.finish());
     }
-    if !doc.identification.features.is_empty() {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        doc.identification.features.hash(&mut h);
-        out.features = Some(h.finish());
-    }
+    out.marks = doc.identification_faces_key();
     out
 }
 
@@ -3271,12 +3268,11 @@ fn look_key(doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::
     if colored.components {
         let tint = doc.identification_tint(b);
         tint.hash(&mut h);
-        if !tint.uniform
-            && let Some(features) = faces.features
-        {
+        if let Some(marks) = faces.marks {
             // Pattern copies can share triangles but have different feature names.
             name.hash(&mut h);
-            features.hash(&mut h);
+            b.component.hash(&mut h);
+            marks.hash(&mut h);
         }
     }
     h.finish()

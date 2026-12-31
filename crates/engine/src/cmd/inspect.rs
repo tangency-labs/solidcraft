@@ -2339,17 +2339,33 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
         (Some(name), None, None) => {
             let state = s.world_state()?;
             let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
-            let name = body.definition_name();
-            let bodies = &mut s.doc_mut().identification.bodies;
-            if let Some(tint) = tint {
-                bodies.insert(name.to_string(), tint);
-            } else {
-                bodies.remove(name);
-            }
+            let name = body.definition_name().to_string();
+            s.doc_mut().mark_identification_body(&name, tint);
         }
         (None, Some(id), None) => {
             if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
                 return Err(bad(CMD, "choose a feature that creates or changes a body"));
+            }
+            if color.is_some()
+                && let state = s.world_state()?
+                && let Some(why) = s.doc.combine_marks_nothing(&s.model, &state, id)
+            {
+                use solidcraft_doc::component_color::UnmarkedCombine;
+                return Err(bad(
+                    CMD,
+                    match why {
+                        UnmarkedCombine::NotBuilt => {
+                            "this Combine is not in the model now: it is suppressed, rolled back or failed. Bring it back, then colour it"
+                        }
+                        UnmarkedCombine::Mesh => {
+                            "this Combine made a mesh body, whose faces do not say which tool they came from. Colour the body instead"
+                        }
+                        UnmarkedCombine::NotRecorded => {
+                            "this file does not say which faces the Combine's tools brought. Run Compute All, then colour it"
+                        }
+                        UnmarkedCombine::NoToolFace => "no face of the result comes from a tool of this Combine, so there is nothing to colour",
+                    },
+                ));
             }
             let features = &mut s.doc_mut().identification.features;
             if let Some(color) = color {
@@ -2358,18 +2374,8 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
                 features.remove(&id);
             }
         }
-        (None, None, Some(0)) => s.doc_mut().identification.root = tint,
-        (None, None, Some(id)) => {
-            let doc = s.doc_mut();
-            let component = doc.components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(CMD, "unknown component"))?;
-            component.identification_color = color;
-            let assemblies = &mut doc.identification.assemblies;
-            if color.is_some() {
-                assemblies.insert(id, uniform);
-            } else {
-                assemblies.remove(&id);
-            }
-        }
+        (None, None, Some(id)) if s.doc_mut().mark_identification_component(id, tint) => {}
+        (None, None, Some(_)) => return Err(bad(CMD, "unknown component")),
         _ => return Err(bad(CMD, "choose exactly one body, feature or component")),
     }
     if color.is_some() {

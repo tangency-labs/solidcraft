@@ -6848,9 +6848,9 @@ impl Session {
                     changed = true;
                 }
                 if self.doc.identification_body(&copy).is_none()
-                    && let Some(tint) = self.doc.identification_body(&source)
+                    && let Some(mark) = self.doc.identification_body_mark(&source)
                 {
-                    self.doc_mut().identification.bodies.insert(copy.clone(), tint);
+                    self.doc_mut().set_identification_body_mark(&copy, Some(mark));
                     changed = true;
                 }
                 if !self.doc.body_visual_styles.contains_key(&copy)

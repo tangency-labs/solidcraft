@@ -2910,8 +2910,9 @@ fn cycle_color(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.cycle_color";
     let id = component(s, p, "component", cmd)?;
     let next = solidcraft_doc::component_color::next_color(s.doc.component_identification_color(id));
-    let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
-    c.identification_color = Some(next);
+    if !s.doc_mut().set_component_identification_color(id, Some(next)) {
+        return Err(bad(cmd, "choose a component below the design root"));
+    }
     s.colored_components = Some(());
     reply(CycleColorResult { component: id, color: next, param_warnings: Vec::new() })
 }
@@ -2928,10 +2929,8 @@ fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
             Some(crate::cmd::inspect::color_param(v).ok_or_else(|| bad(cmd, "color must be \"#rrggbb\" or [r, g, b] with values from 0 to 255"))?)
         }
     };
-    let c = s.doc_mut().components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(cmd, "choose a component below the design root"))?;
-    c.identification_color = color;
-    if color.is_none() {
-        s.doc_mut().identification.assemblies.remove(&id);
+    if !s.doc_mut().set_component_identification_color(id, color) {
+        return Err(bad(cmd, "choose a component below the design root"));
     }
     reply(SetColorResult { component: id, color: s.doc.component_identification_color(id), own: color.is_some(), param_warnings: Vec::new() })
 }
