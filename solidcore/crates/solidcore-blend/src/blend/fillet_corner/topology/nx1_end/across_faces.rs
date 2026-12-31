@@ -50,8 +50,10 @@ use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex}
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::surface::implicit::Implicit;
+use crate::surface::side::BoxSide;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
@@ -518,6 +520,36 @@ pub(super) fn end_across_faces(
         rail: missed.rail,
         other_contact: opposite + (rail_end - contact),
     }))
+}
+
+/// The sides over which H's surface is continued to hold the rib's piece and the cap's: past P
+/// they leave H along its axis only, between T's line and R, inside H's own arc. A net (a wall
+/// another step went over is held as one) is straight that way and is continued exactly however
+/// far, while its arc can only be continued by less than half a turn. A cylinder of its own kind
+/// is continued all round, as is a net whose parameters run neither way.
+///
+/// # Errors
+/// Those of the surface's domain and its evaluation.
+pub(super) fn wall_sides(
+    k: &Kernel,
+    surface: &Surface,
+    seam: &SeamEnd,
+) -> Result<&'static [BoxSide]> {
+    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
+        return Ok(&BoxSide::ALL);
+    }
+    let Ok(axis) = (seam.split - seam.at).unitize() else {
+        return Ok(&BoxSide::ALL);
+    };
+    let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+    let (_, du, dv) = surface.evaluate_1st_derivatives(k, middle, true, true)?;
+    let runs_along = |d: Vec3| d.cross(axis).length() <= DIR_TOL * d.length();
+    let sides: &[BoxSide] = match (runs_along(du), runs_along(dv)) {
+        (true, false) => &[BoxSide::UMin, BoxSide::UMax],
+        (false, true) => &[BoxSide::VMin, BoxSide::VMax],
+        _ => &BoxSide::ALL,
+    };
+    Ok(sides)
 }
 
 /// Places the contact line's end of an End across two faces ([`AcrossFaces`]) at R, where the

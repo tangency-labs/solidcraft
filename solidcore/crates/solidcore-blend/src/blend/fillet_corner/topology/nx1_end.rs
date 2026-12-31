@@ -3129,10 +3129,14 @@ impl FilletCorner {
                 target.face(wall)?.surface.as_ref(),
                 "the wall without surface",
             )?;
+            let wall_sides = match across {
+                Some(across) => across_faces::wall_sides(k, surface, &across.seam)?,
+                None => &BoxSide::ALL,
+            };
             let new_surface = surface
                 .extended_sides(
                     k,
-                    &BoxSide::ALL,
+                    wall_sides,
                     crate::surface::extend::Continuity::Natural,
                     ext_dist,
                 )?
