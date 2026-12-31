@@ -495,7 +495,7 @@ fn record_history(r: &Brep, operands: usize, faces: Vec<FaceProv>, edge: impl Fn
 
 /// The parameter box of a face's loops: the box of its pcurves' control points (each pcurve lies
 /// within its control polygon).
-fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
+pub(crate) fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
     let mut bx = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
     for l in loops {
         let b::Loop::Edges { edges } = l else { continue };
@@ -4284,14 +4284,16 @@ fn swept_sheet(
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
     let runs = smooth_runs(path)?;
-    let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
+    let controlled = ctl.varies() || ctl.is_placed();
     if controlled && runs.len() > 1 {
-        return Err(imp::refuse("sweep with a twist, an end scale, guide rails or an orientation direction along a path with corners"));
+        return Err(imp::refuse(
+            "sweep with a twist, an end scale, guide rails or an orientation by a direction or by faces along a path with corners",
+        ));
     }
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     // Chains drawn away from the path's start are carried there first, as the solid sweep's
     // profile is: the walls follow the whole path and pass through the chains where they lie.
-    let plane = &crate::smlib_sweeps::at_path_start(plane, chains.iter().flatten(), path, translate)?;
+    let plane = &crate::smlib_sweeps::placed_at_path_start(plane, chains.iter().flatten(), path, ctl)?;
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
@@ -7176,7 +7178,10 @@ mod imp {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
-        let (pts, tangents) = samples(path, n)?;
+        let (pts, tangents) = match &ctl.orientation {
+            crate::SweepOrientation::Stations(runs) => runs.iter().flatten().map(|s| (s.at, s.tangent)).unzip(),
+            _ => samples(path, n)?,
+        };
         let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
         let s0 = st.first().map(|s| s.at).ok_or_else(|| invalid("sweep path"))?;
         let maps: Vec<Affine> = st

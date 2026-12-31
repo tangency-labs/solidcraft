@@ -569,6 +569,50 @@ fn construction_axes_sharing_a_name_are_told_apart_by_id_and_named_when_deleted(
     }
 }
 
+/// A construction plane, axis or point that was deleted is named as deleted in the error of the
+/// feature built on it, which asks for another (#44700): a sketch on the plane, a pattern about
+/// the axis, and planes through the axis or the point. Before, the plane was given by its id, and
+/// the axis and the point as ones that must come earlier in the timeline. Each feature built on
+/// it is called `User`.
+#[test]
+fn a_deleted_construction_plane_axis_or_point_is_named_as_deleted_where_it_is_used() {
+    fn spin(s: &mut Session) {
+        run(s, "construct.axis.two_points", json!({"a": {"point": [30, 5, 0]}, "b": {"point": [30, 5, 10]}, "name": "Spin"}));
+    }
+    fn sketch_on_plane(s: &mut Session) {
+        run(s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Shelf"}));
+        run(s, "sketch.create", json!({"plane": "Shelf", "name": "User"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+        run(s, "sketch.finish", json!({}));
+    }
+    fn pattern_about_axis(s: &mut Session) {
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        spin(s);
+        run(s, "solid.pattern.circular", json!({"bodies": ["Box"], "axis": "Spin", "count": 3, "name": "User"}));
+    }
+    fn plane_through_axis(s: &mut Session) {
+        spin(s);
+        run(s, "construct.plane.axis_point", json!({"axis": {"axis": "Spin"}, "point": {"point": [0, 0, 0]}, "name": "User"}));
+    }
+    fn plane_through_point(s: &mut Session) {
+        run(s, "construct.point.vertex", json!({"point": {"point": [0, 0, 7]}, "name": "Pin"}));
+        let corners = json!({"a": {"construct_point": "Pin"}, "b": {"point": [10, 0, 7]}, "c": {"point": [0, 10, 7]}, "name": "User"});
+        run(s, "construct.plane.three_points", corners);
+    }
+    let cases: [(fn(&mut Session), &str, &str); 4] = [
+        (sketch_on_plane, "Shelf", "the construction plane `Shelf` was deleted; pick another plane"),
+        (pattern_about_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_axis, "Spin", "the construction axis `Spin` was deleted; pick another axis"),
+        (plane_through_point, "Pin", "the construction point `Pin` was deleted; pick another point"),
+    ];
+    for (make, gone, want) in cases {
+        let mut s = crate::session();
+        make(&mut s);
+        let deleted = run(&mut s, "timeline.delete", json!({"feature": gone}));
+        assert_eq!(deleted["failing"], json!([{"feature": "User", "error": want}]), "{gone}");
+    }
+}
+
 #[test]
 fn renamed_hidden_axes_and_points_stay_hidden_through_undo_redo() {
     let mut s = crate::session();
@@ -3724,6 +3768,42 @@ fn spherical_cap_face_centre_snaps_to_sphere_centre_not_circular_rim_edge() {
     let pt = point(&s, "SphereCentre");
     assert!(near(pt, Vec3::new(0.0, 0.0, 0.0)), "expected sphere centre (0, 0, 0), got {:?}", pt);
     assert!((pt.z - 6.0).abs() > 1.0, "incorrectly snapped to rim circle centre (0, 0, 6)");
+}
+
+/// A sheet lofted with a tangent start: circles make one wall, squares four.
+fn tangent_start_loft(circles: bool) -> Session {
+    let mut s = Session::default();
+    for (name, z, size) in [("A", 0, 4), ("B", 12, 8)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        if circles {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": size}));
+        } else {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-size, -size], "p1": [size, size]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = ["A", "B"].map(|sketch| json!({"sketch": sketch, "profiles": [0]}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet", "continuity": ["g1", "g0"]}));
+    s
+}
+
+/// #22855: before #22436 this loft numbered its one wall (`F3:face:0`). Another number, or several
+/// walls now, ask for the face again.
+#[test]
+fn plane_tangent_keeps_a_tangent_loft_wall_saved_by_number() {
+    let saved = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:0"}, "name": "T"});
+    let mut s = tangent_start_loft(true);
+    run(&mut s, "construct.plane.tangent", saved.clone());
+    let t = plane(&s, "T");
+    // That wall faced into the loft: up it crossed with the circle's direction.
+    assert!(on_plane(&t, Vec3::new(4.0, 0.0, 0.0)) && t.normal().dist(-Vec3::X) < 1e-6, "{t:?}");
+    let other = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:1"}, "name": "U"});
+    let refused = s.execute("construct.plane.tangent", &other).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:1` no longer exists as it was picked; reselect it"), "{refused}");
+
+    let mut s = tangent_start_loft(false);
+    let refused = s.execute("construct.plane.tangent", &saved).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:0` no longer exists as it was picked; reselect it"), "{refused}");
 }
 
 #[test]
