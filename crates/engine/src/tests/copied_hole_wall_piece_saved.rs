@@ -32,9 +32,9 @@ fn a_chamfer_0_69_0_lost_on_a_copied_holes_rim_is_made() {
     let error = |s: &Session| s.model.results.iter().find(|r| r.name == "Chamfer1").unwrap().error.clone();
     assert!(error(&s).is_some(), "0.69.0 refused Chamfer1: {:?}", s.model.results);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently"), "{said}");
-    holds(&mut s, "kept as saved", &saved);
-    run(&mut s, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Plate");
+    holds(&mut s, "Undo: as saved", &saved);
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Plate", 12000.0 - 500.0 * PI - 16.0 / 3.0 * PI, 9)]);
 }

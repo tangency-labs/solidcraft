@@ -334,9 +334,11 @@ fn root(app: &SolveApp) -> Option<PathBuf> {
 
 /// Show the library from `folder` (kept in the preferences).
 pub fn set_folder(app: &mut SolveApp, folder: &str) {
-    app.preferences.library_folder = folder.to_string();
+    crate::prefs::remember_send_choice(app, |p| {
+        folder.clone_into(&mut p.library_folder);
+        p.library_subfolder.clear();
+    });
     app.preferences.library_open = true;
-    app.preferences.library_subfolder.clear();
     app.parts_library.current = None;
     app.parts_library.listed = None;
     app.parts_library.entries.clear();
@@ -371,8 +373,8 @@ fn current(app: &SolveApp) -> Option<PathBuf> {
 
 /// Browse into `dir` (the library folder or one inside it) and remember it.
 fn enter(app: &mut SolveApp, ctx: &egui::Context, dir: PathBuf) {
-    app.preferences.library_subfolder =
-        root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    let sub = root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
     app.parts_library.current = Some(dir);
     app.parts_library.entries.clear();
     app.parts_library.error = None;
@@ -437,7 +439,7 @@ fn take_listing(app: &mut SolveApp, (dir, listing): Listing) {
         }
         Err(_) if app.parts_library.current.is_none() && !app.preferences.library_subfolder.is_empty() => {
             // The remembered subfolder is gone: the library folder instead.
-            app.preferences.library_subfolder.clear();
+            crate::prefs::remember_send_choice(app, |p| p.library_subfolder.clear());
             app.parts_library.listed = None;
         }
         Err(e) => {
@@ -613,10 +615,9 @@ fn drop_point(app: &SolveApp, proj: &crate::viewport::Proj, pos: egui::Pos2) -> 
 /// a design on a server share is the user's choice and its server is allowed for the insert,
 /// as Insert Design's file dialog allows it.
 pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
-    let hosts: Vec<String> = solidcraft_engine::io::vfs::network_host(&path.to_string_lossy()).into_iter().collect();
     if Kind::of(path) == Some(Kind::Design) {
         let mut request = crate::file_load::Request::new(&path.to_string_lossy(), crate::file_load::Kind::InsertDesign);
-        request.allow_hosts = hosts;
+        request.picked = true;
         request.options.insert("translate".into(), json!([at.x, at.y, at.z]));
         request.options.insert("reuse".into(), json!(true));
         request.choose_configuration = true;
@@ -625,18 +626,15 @@ pub fn insert(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
         request.note = Some(tr!(app, "parts_library.inserted", name = &name));
         return crate::file_load::begin_request(app, request);
     }
-    insert_allowing(app, path, at, &hosts)
+    insert_now(app, path, at)
 }
 
-/// [`insert`], allowing only the servers in `hosts` (none for `ui.library`, whose folder the
-/// caller may have set: a share then needs the server allowed as any other path does).
-fn insert_allowing(app: &mut SolveApp, path: &Path, at: Vec3, hosts: &[String]) -> Result<(), String> {
+/// [`insert`] without waiting, for `ui.library`, whose folder the caller may have set: a share
+/// needs the server allowed as any other path does.
+fn insert_now(app: &mut SolveApp, path: &Path, at: Vec3) -> Result<(), String> {
     let p = path.to_string_lossy().to_string();
     match Kind::of(path) {
-        Some(Kind::Design) => solidcraft_engine::io::vfs::allowing_hosts(hosts, || {
-            app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true}))
-        })
-        .map(|_| ()),
+        Some(Kind::Design) => app.run("component.insert_design", json!({"path": p, "translate": [at.x, at.y, at.z], "reuse": true})).map(|_| ()),
         Some(Kind::Step | Kind::Mesh) => {
             app.insert_path_async(&p);
             Ok(())
@@ -1080,7 +1078,7 @@ fn size_menu(app: &mut SolveApp, ui: &mut egui::Ui, at: egui::Rect) {
                 ..Default::default()
             },
         ) {
-            app.preferences.library_size = LibrarySize::ALL[size];
+            crate::prefs::remember_send_choice(app, |p| p.library_size = LibrarySize::ALL[size]);
         }
     });
     crate::scenario::publish_handle("library:size", menu.response.rect.center());
@@ -1311,13 +1309,15 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         app.preferences.library_open = b;
     }
     if let Some(v) = p.get("size") {
-        app.preferences.library_size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        let size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_size = size);
     }
     if let Some(v) = p.get("sort") {
-        app.preferences.library_sort = v
+        let sort = v
             .as_str()
             .and_then(LibrarySort::from_id)
             .ok_or("`sort` must be name_ascending, name_descending, modified_descending or modified_ascending")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
     }
     if let Some(sub) = p.get("subfolder").and_then(serde_json::Value::as_str) {
         let root = root(app).ok_or("no library folder set")?;
@@ -1327,7 +1327,8 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         if !plain || !dir.is_dir() {
             return Err(format!("{sub} is not a folder in the library"));
         }
-        app.preferences.library_subfolder = sub.replace('\\', "/");
+        let sub = sub.replace('\\', "/");
+        crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
         app.parts_library.current = Some(dir.clone());
         take_listing(app, (dir.clone(), list(&dir)));
     }
@@ -1357,7 +1358,7 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
                 )
             })
             .unwrap_or(Vec3::ZERO);
-        insert_allowing(app, &e.path, at, &[])?;
+        insert_now(app, &e.path, at)?;
     }
     let kind = |k: Kind| match k {
         Kind::Folder => "folder",

@@ -464,7 +464,7 @@ fn collinear(points: &[Point3]) -> bool {
 
 /// Gives each straight curve (collinear control points, unit weights) the weights of its
 /// column's rational curve: the same line, only its parametrization changes. Solidcore pairs
-/// curves by their weights; any other curve is left as it is and refused as not pairing.
+/// curves by their weights; any other curve is left as it is, for [`common_denominators`].
 fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> {
     let n = sections.first().map_or(0, Vec::len);
     for k in 0..n {
@@ -490,9 +490,30 @@ fn take_partner_weights(sections: &mut [Vec<(Plain, NurbCurve)>]) -> Result<()> 
     Ok(())
 }
 
-/// Put compatible rational splines over the product of their denominators.
+/// The homogeneous weight of a control point, 1 on a polynomial curve.
+fn weight_of(curve: &NurbCurve, p: &CPoint) -> f64 {
+    if curve.is_rational() {
+        p.w
+    } else {
+        1.0
+    }
+}
+
+/// Whether two curves on one knot vector have one denominator: their weights are the same but for
+/// rounding. Not as loosely as [`Plain::pairs`] tells, since the other denominators multiply what
+/// differs.
+fn one_denominator(a: &NurbCurve, b: &NurbCurve) -> bool {
+    a.cpts().iter().zip(b.cpts()).all(|(x, y)| {
+        let (x, y) = (weight_of(a, x), weight_of(b, y));
+        (x - y).abs() <= 1e-14 * (1.0 + x.abs())
+    })
+}
+
+/// Put compatible splines over the product of their denominators, a polynomial's being 1.
 /// Multiplying all four homogeneous coordinates by the other denominators leaves
 /// each curve and its parameter unchanged. Bernstein products are exact to rounding.
+/// Curves with one denominator count it once, so the degree grows with the denominators there
+/// are and not with the sections.
 fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
     use crate::nurbs::bezier::{func_multiply_crv_4d, product_matrix};
     let pieces = curves
@@ -500,6 +521,17 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
         .map(NurbCurve::decompose_bez)
         .collect::<Result<Vec<_>>>()?;
     let spans = pieces.first().map_or(0, Vec::len);
+    // the curve that stands for each curve's denominator: the first with it, itself if none
+    let mut stands_for: Vec<usize> = Vec::new();
+    for (i, c) in curves.iter().enumerate() {
+        let known = stands_for
+            .iter()
+            .enumerate()
+            .filter(|(j, at)| j == *at)
+            .map(|(j, _)| j)
+            .find(|j| curves.get(*j).is_some_and(|d| one_denominator(d, c)));
+        stands_for.push(known.unwrap_or(i));
+    }
     let mut outputs = Vec::new();
     for (own, source) in pieces.iter().enumerate() {
         let mut points = Vec::new();
@@ -517,17 +549,13 @@ fn common_denominators(curves: &mut [NurbCurve]) -> Result<()> {
             }
             degree = piece.degree();
             for (other, column) in pieces.iter().enumerate() {
-                if other == own {
+                if stands_for.get(other) != Some(&other) || stands_for.get(own) == Some(&other) {
                     continue;
                 }
                 let factor = column
                     .get(span)
                     .ok_or_else(|| invalid("compatible section spans"))?;
-                let weights: Vec<_> = factor
-                    .cpts()
-                    .iter()
-                    .map(|p| if factor.is_rational() { p.w } else { 1.0 })
-                    .collect();
+                let weights: Vec<_> = factor.cpts().iter().map(|p| weight_of(factor, p)).collect();
                 let next = degree
                     .checked_add(factor.degree())
                     .ok_or_else(|| invalid("section degree"))?;
@@ -585,18 +613,11 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
     }
     let mut curves: Vec<_> = plains.iter().map(|(_, n)| n.clone()).collect();
     crate::nurbs::crv_tool::p2::make_compatible_exact(&mut curves)?;
-    // Preserve the existing refusal for a bent polynomial partner. This
-    // conversion unifies rational denominators, rather than assigning an
-    // arc's weights to a polynomial curve.
-    if can_cover_column(sections, column)
-        && curves.windows(2).any(|pair| match pair {
-            [a, b] => a.cpts().iter().zip(b.cpts()).any(|(x, y)| {
-                let x = if a.is_rational() { x.w } else { 1.0 };
-                let y = if b.is_rational() { y.w } else { 1.0 };
-                (x - y).abs() > 1e-9 * (1.0 + x.abs())
-            }),
-            _ => false,
-        })
+    // A polynomial curve has the denominator 1. It is multiplied by its partners' as they are
+    // by its, so it stays the curve it was; an arc's weights are never assigned to it.
+    if curves
+        .windows(2)
+        .any(|pair| matches!(pair, [a, b] if !one_denominator(a, b)))
     {
         common_denominators(&mut curves)?;
     }
@@ -626,13 +647,6 @@ fn pair_section_column(sections: &mut [Vec<(Plain, NurbCurve)>], column: usize) 
     Ok(())
 }
 
-fn can_cover_column(sections: &[Vec<(Plain, NurbCurve)>], column: usize) -> bool {
-    sections
-        .iter()
-        .filter_map(|s| s.get(column))
-        .all(|(p, _)| p.is_rational() || collinear(&p.points))
-}
-
 fn check_section_curves(curves: &[&Curve]) -> Result<()> {
     if curves.is_empty() || curves.len() > MAX_CURVES {
         return Err(invalid("a section has 1 to 1000 curves"));
@@ -660,36 +674,10 @@ fn paired_sections(
     // Convert each corresponding piece to a common exact spline basis before pairing.
     // Keep already paired columns unchanged, including their parameter domains.
     let columns = sections.first().map_or(0, Vec::len);
-    // Preserve the established unsupported polynomial/rational pairing refusal.
-    // These columns cannot use denominator covering. Resolve them with the same
-    // compatibility implementation before admitting rails; all coverable columns
-    // and all warp refinement wait until admission succeeds.
-    let mut preflight = Vec::new();
-    if sections.iter().all(|s| s.len() == columns) {
-        for column in 0..columns {
-            if !can_cover_column(&sections, column) {
-                pair_section_column(&mut sections, column)?;
-                let lead = sections
-                    .first()
-                    .and_then(|s| s.get(column))
-                    .ok_or_else(|| invalid("sections"))?;
-                if sections
-                    .iter()
-                    .filter_map(|s| s.get(column))
-                    .any(|p| !lead.0.pairs(&p.0))
-                {
-                    return Err(unsupported(unpaired));
-                }
-                preflight.push(column);
-            }
-        }
-    }
     admission?;
     if sections.iter().all(|s| s.len() == columns) {
         for column in 0..columns {
-            if !preflight.contains(&column) {
-                pair_section_column(&mut sections, column)?;
-            }
+            pair_section_column(&mut sections, column)?;
         }
     }
     take_partner_weights(&mut sections)?;
