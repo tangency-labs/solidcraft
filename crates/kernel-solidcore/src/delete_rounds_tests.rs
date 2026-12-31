@@ -141,27 +141,56 @@ fn a_varying_round_cut_short_counts_by_what_is_left_of_it() {
     near(delete_rounds(&b, 3.1, Vec::new()).unwrap().steps.last().unwrap(), 15.0 * 30.0 * 20.0);
 }
 
-/// A block 60 x 60 x 20 with a post of radius 10 and an arm of radius 6 out of it: the round of 1
-/// where arm and post meet, free-form faces, cannot be taken off today; the block's edge round of
-/// 2 can. So one comes off and the other is named, with a point on it and the kernel's reason.
+/// Two posts of radius `r` from `foot` up to `top`, `1.2 r` each side of `foot` along x, and a web
+/// between them that ends in an arc of `0.3 r` tangent to both. The arc is a round that turns 135
+/// degrees. It can never come off: carried on, the posts' walls stay `0.4 r` apart and meet nowhere.
+fn bridged(b: &Body, foot: Vec3, top: f64, r: f64) -> Body {
+    let (up, height) = (v(0.0, 0.0, 1.0), top - foot.z);
+    let mut b = b.clone();
+    for side in [-1.2, 1.2] {
+        b = join(&b, &cylinder(v(foot.x + side * r, foot.y, foot.z), up, r, height).unwrap());
+    }
+    // The arc's centre is 1.3 r from each post's axis, 0.5 r in front of the line through both; it
+    // meets a post r of the way there.
+    let (half, front) = (1.2 * r * (1.0 - 1.0 / 1.3), 0.5 * r / 1.3);
+    let web = box_solid(v(foot.x - half, foot.y - 0.2 * r, foot.z), v(foot.x + half, foot.y + front, top)).unwrap();
+    cut(&join(&b, &web), &cylinder(v(foot.x, foot.y + 0.5 * r, foot.z), up, 0.3 * r, height).unwrap())
+}
+
+/// A block 60 x 60 x 20 with two bridged posts on it ([`bridged`]): the arc between them, of 1.5,
+/// cannot be taken off; the block's edge round of 2 can. So one comes off and the other is named,
+/// with a point on it and the kernel's reason.
 #[test]
 fn a_round_that_cannot_come_off_is_named_and_the_others_go() {
     let b = box_solid(Vec3::ZERO, v(60.0, 60.0, 20.0)).unwrap();
-    let b = join(&b, &cylinder(v(30.0, 30.0, 20.0), v(0.0, 0.0, 1.0), 10.0, 30.0).unwrap());
-    let b = join(&b, &cylinder(v(30.0, 30.0, 38.0), v(1.0, 0.0, 0.0), 6.0, 30.0).unwrap());
+    let b = bridged(&b, v(30.0, 30.0, 20.0), 50.0, 5.0);
     let b = fillet(&b, &[v(0.0, 30.0, 20.0)], 2.0).unwrap();
-    let b = fillet(&b, &[v(40.0, 30.0, 44.0)], 1.0).unwrap();
     let before = volume(&b);
     let off = delete_rounds(&b, 3.0, Vec::new()).unwrap();
     let taken: Vec<[f64; 2]> = off.taken.iter().map(|s| s.radii).collect();
     assert_eq!(taken, [[2.0, 2.0]]);
     let [kept] = off.kept.as_slice() else { panic!("{:?}", off.kept) };
-    assert!((kept.set.radii[1] - 1.0).abs() < 5e-3 && !kept.why.is_empty() && kept.at.is_some(), "{kept:?}");
+    assert!((kept.set.radii[1] - 1.5).abs() < 5e-3 && !kept.why.is_empty() && kept.at.is_some(), "{kept:?}");
     near(off.steps.last().unwrap(), before + (1.0 - PI / 4.0) * 4.0 * 60.0);
 }
 
-/// 25 posts of radius 6 on a plate, each with a round of 1 at its foot, and `stuck` of them with an
-/// arm whose round of 0.5, a ring of free-form faces round it, cannot be taken off today.
+/// A post of radius 10 and an arm of radius 6 out of it: the round of 1 where they meet, a ring of
+/// free-form faces, comes off, and the part is what it was before it was rounded.
+#[test]
+fn a_free_form_round_between_an_arm_and_a_post_comes_off() {
+    let b = box_solid(Vec3::ZERO, v(60.0, 60.0, 20.0)).unwrap();
+    let b = join(&b, &cylinder(v(30.0, 30.0, 20.0), v(0.0, 0.0, 1.0), 10.0, 30.0).unwrap());
+    let sharp = join(&b, &cylinder(v(30.0, 30.0, 38.0), v(1.0, 0.0, 0.0), 6.0, 30.0).unwrap());
+    let b = fillet(&sharp, &[v(40.0, 30.0, 44.0)], 1.0).unwrap();
+    let off = delete_rounds(&b, 1.5, Vec::new()).unwrap();
+    assert!(off.kept.is_empty(), "{:?}", off.kept);
+    let last = off.steps.last().unwrap();
+    near(last, volume(&sharp));
+    assert_eq!(last.face_count(), sharp.face_count());
+}
+
+/// 25 posts of radius 6 on a plate, each with a round of 1 at its foot, and beside `stuck` of them
+/// two bridged posts, whose arc of 0.75 cannot be taken off ([`bridged`]).
 fn posts(stuck: usize) -> Body {
     let up = v(0.0, 0.0, 1.0);
     let at: Vec<(f64, f64)> = (0..25).map(|i| (20.0 + 40.0 * f64::from(i / 5), 20.0 + 40.0 * f64::from(i % 5))).collect();
@@ -170,11 +199,10 @@ fn posts(stuck: usize) -> Body {
         b = join(&b, &cylinder(v(x, y, 10.0), up, 6.0, 24.0).unwrap());
     }
     for &(x, y) in &at[..stuck] {
-        b = join(&b, &cylinder(v(x, y, 22.0), v(1.0, 0.0, 0.0), 3.6, 16.0).unwrap());
+        b = bridged(&b, v(x + 20.0, y, 10.0), 34.0, 2.5);
     }
     let feet: Vec<Vec3> = at.iter().map(|&(x, y)| v(x, y + 6.0, 10.0)).collect();
-    let arms: Vec<Vec3> = at[..stuck].iter().map(|&(x, y)| v(x + 6.0, y, 25.6)).collect();
-    fillet(&fillet(&b, &feet, 1.0).unwrap(), &arms, 0.5).unwrap()
+    fillet(&b, &feet, 1.0).unwrap()
 }
 
 /// The work with 1, 5 and 20 refused rounds among 25 that come off, counted, so it cannot grow back

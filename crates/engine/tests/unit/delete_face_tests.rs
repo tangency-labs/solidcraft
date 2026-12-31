@@ -1037,17 +1037,24 @@ fn no_round_up_to_the_limit_is_a_warning() {
     assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
 }
 
-/// The 1 mm round where an arm leaves a post cannot come off today; the 2 mm round of the plate's
-/// edge can. One comes off, `2^2 (1 - pi / 4) * 60` of material comes back, and the warning names the
+/// Two posts of radius 5 stand 2 mm apart, and the web between them ends in an arc of 1.5 tangent to
+/// both. That round can never come off: carried on, the posts' walls meet nowhere. The 2 mm round of
+/// the plate's edge can. One comes off, `2^2 (1 - pi / 4) * 60` of material comes back, and the warning names the
 /// other. With a limit that finds only the other, the command is refused, naming it.
 #[test]
 fn a_round_that_stays_is_named_and_the_others_come_off() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 20, "body_name": "P"}));
-    run(&mut s, "solid.cylinder", json!({"base": [30, 30, 20], "radius": 10, "height": 30, "operation": "join"}));
-    run(&mut s, "solid.cylinder", json!({"base": [30, 30, 38], "axis": [1, 0, 0], "radius": 6, "height": 30, "operation": "join"}));
+    for x in [24, 36] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 30, 20], "radius": 5, "height": 30, "operation": "join"}));
+    }
+    // The arc's centre is 6.5 from each post's axis and 2.5 in front of them: it meets them 6 / 1.3
+    // to the side of their axes and 2.5 / 1.3 in front.
+    let (half, front) = (6.0 - 6.0 / 1.3, 2.5 / 1.3);
+    let web = json!({"corner": [30.0 - half, 29, 20], "length": 2.0 * half, "width": 1.0 + front, "height": 30, "operation": "join"});
+    run(&mut s, "solid.box", web);
+    run(&mut s, "solid.cylinder", json!({"base": [30, 32.5, 20], "radius": 1.5, "height": 30, "operation": "cut"}));
     run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 30, 20]], "radius": 2}));
-    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 30, 44]], "radius": 1}));
     let before = volume(&mut s, "P");
     let e = s.execute("face.delete", &json!({"rounds_up_to": 1.5})).unwrap_err().to_string();
     assert!(e.contains("could not take off") && e.contains(" mm at ("), "{e}");
