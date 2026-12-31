@@ -1539,6 +1539,32 @@ fn slot_mouth_rounds_reduced_by_0_77_0_open_as_saved_and_get_their_radius_once_e
     assert!(rel(volume(&mut s), rebuilt) < 1e-8, "at 3 mm: {} against {rebuilt}", volume(&mut s));
 }
 
+/// `slot-rim-round-narrow-slot-0.78.0.sc`, saved by SolidCraft 0.78.0 (tangency-labs/solidcore#3750):
+/// a wall that hangs over a plate by 3/4, both cut off by the side of a narrow slot, whose next wall
+/// stands 3 behind the plate's top. The wall's upright edge there is rounded 2, then the plate's edge
+/// at the slot 1. 0.78.0 ended the plate's round on the plane of the wall's front, and left a sharp
+/// wedge beside it, under the wall's rounded corner up to the slot's next wall. The part has
+/// `16150 - (1 - π/4) 2² 12.5` before that round. It took off `(1 - π/4) 20 + 3/4 (5/6 - π/4)` and
+/// takes off 4.644826569 (a quadrature of its section up to all three walls). It opens as saved, and
+/// the rebuild, which gives the whole round, is one step that Undo takes back.
+#[test]
+fn a_slot_rim_round_saved_short_of_the_slot_s_next_wall_by_0_78_0_is_whole_once_rebuilt() {
+    let section = 1.0 - PI / 4.0;
+    let part = 16_150.0 - section * 4.0 * 12.5;
+    let saved = part - section * 20.0 - 0.75 * (5.0 / 6.0 - PI / 4.0);
+    let whole = part - 4.644_826_569;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slot-rim-round-narrow-slot-0.78.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Body1");
+    assert_eq!(feature_error(&s, "Slot rim round"), None);
+    assert!(rel(volume(&mut s), saved) < 1e-9, "Undo: as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert!(rel(volume(&mut s), whole) < 1e-9, "built again: {} against {whole}", volume(&mut s));
+}
+
 /// What a round of radius `r` along the foot of a square-walled boss adds, the walls `perimeter`
 /// long and meeting at `corners` equal turns: at a distance x from the wall it stands
 /// `h = r - sqrt(r² - (r - x)²)` high along `perimeter + 2 x corners tan(turn / 2)`, so
