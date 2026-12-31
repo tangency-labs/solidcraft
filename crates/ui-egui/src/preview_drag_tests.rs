@@ -456,6 +456,17 @@ fn a_dragged_flange_offers_its_corners_for_the_current_size_only() {
         tops.push(pv.bounds.max.z);
     }
     assert!(tops.windows(2).all(|w| (w[1] - w[0] - 5.0).abs() < 1e-3), "{tops:?}");
+
+    // A height refused on the way is not reported for the one asked for since: the last good
+    // flange stays.
+    let (old, new) = (flanges(0), flanges(35));
+    let (tx, rx) = std::sync::mpsc::channel();
+    pv.running = Some((job_key(&old, s.revision, colors()), rx));
+    pv.running_stream_key = stream_key(&old, s.revision, colors());
+    tx.send(WorkerResult::settled(Err("the height is refused".into()))).unwrap();
+    pv.poll(job_key(&new, s.revision, colors()), stream_key(&new, s.revision, colors()));
+    assert!(pv.running.is_none() && pv.error.is_none() && pv.active, "{:?}", pv.error);
+    assert_eq!(Some(pv.bounds.max.z), tops.last().copied());
 }
 
 /// Which values of the sheet metal features stream (#37089), a flange's also in its rows for each
