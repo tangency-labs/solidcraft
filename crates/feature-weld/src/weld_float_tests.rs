@@ -881,3 +881,25 @@ fn along_a_long_wiggly_spline_the_weld_is_one_body() {
     near(volume(&body), AREA * length, "along a long, wiggly spline");
     assert_eq!(body.record().faces.len(), 5, "a face a side and one at each end");
 }
+
+/// #24180 W35: a floating groove weld's root gap, root face, root radius and pass height follow the
+/// parameter their expressions name, each field on its own.
+#[test]
+fn a_groove_s_lengths_follow_their_expressions() {
+    let fields = ["root_gap", "root_face", "root_radius", "pass_height"];
+    let saved = crate::weld::WeldSettings {
+        weld_type: "butt".into(),
+        groove: "u".into(),
+        size: [("t".to_owned(), 10.0)].into(),
+        path: Some(crate::weld::WeldPath { sketch: 1, curves: vec!["c1".into()], contours: Vec::new() }),
+        root_gap: Some(1.0),
+        root_face: Some(1.0),
+        root_radius: Some(1.0),
+        pass_height: Some(1.0),
+        expressions: fields.iter().zip(1..).map(|(f, n)| ((*f).to_owned(), format!("{n}"))).collect(),
+        ..Default::default()
+    };
+    saved.validate().unwrap();
+    let now = saved.followed(|text, _| text.parse().map_err(|_| "no number".into())).unwrap().unwrap();
+    assert_eq!([now.root_gap, now.root_face, now.root_radius, now.pass_height], [1.0, 2.0, 3.0, 4.0].map(Some));
+}

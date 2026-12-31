@@ -42,6 +42,8 @@ pub enum ValidationError {
     MultipleSelections { node: NodeId },
     #[error("canvas {node} has a fallback of the same kind")]
     SameCanvasFallback { node: NodeId },
+    #[error("invalid manipulation description at {node}: {reason}")]
+    InvalidManipulation { node: NodeId, reason: String },
     #[error("row window in {node} extends beyond the collection")]
     RowWindowOutOfBounds { node: NodeId },
 }
@@ -101,7 +103,12 @@ fn validate_nodes<'a>(
                     errors.push(ValidationError::MissingSplitDefault { node: id.clone(), default: default.clone() });
                 }
             }
-            NodeKind::Canvas { kind, fallback, .. } => {
+            NodeKind::Canvas { kind, data, fallback } => {
+                if *kind == crate::CanvasKind::ManipulationSet
+                    && let Err(reason) = crate::manipulation::ManipulationSet::decode(data, fallback)
+                {
+                    errors.push(ValidationError::InvalidManipulation { node: id.clone(), reason });
+                }
                 if matches!(&fallback.kind, NodeKind::Canvas { kind: other, .. } if other == kind) {
                     errors.push(ValidationError::SameCanvasFallback { node: id.clone() });
                 }

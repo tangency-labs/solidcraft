@@ -178,8 +178,8 @@ fn nose_through(points: &[Vec2]) -> Body {
     made.remove(0)
 }
 
-/// Five points of a nose whose section, cut a rounding error off square to its wall, comes back in many
-/// short pieces, some more than a micrometre off the wall.
+/// Five points of a nose whose section, cut a hair more than a rounding error off square to its wall,
+/// comes back in many short pieces, some more than a micrometre off the wall.
 const TRACED: [Vec2; 5] = [
     Vec2::new(6.219763, -8.313435),
     Vec2::new(8.822337, -2.942969),
@@ -189,7 +189,7 @@ const TRACED: [Vec2; 5] = [
 ];
 
 /// A section through a wall swept from a spline comes back as the wall's own curve where the plane is
-/// square to it to the last digit, and else traced in many short pieces. A part whose section is traced
+/// square to it but for rounding, and else traced in many short pieces. A part whose section is traced
 /// is read all the same, from its caps: without a cut by the kernel, in some hundred arcs, and with a few
 /// comparisons for each.
 #[test]
@@ -200,14 +200,16 @@ fn a_spline_nose_whose_section_is_traced_in_short_pieces_is_read_from_its_caps_i
     let walls: Vec<WallCurve> = (0..nose.face_count()).filter_map(|f| wall_curve(&nose, f, &plane)).collect();
     assert_eq!(walls.len(), 1);
     let band = crate::BAND * nose.size();
+    // Tilted by more than rounding, so that the kernel traces the wall instead of taking its own curve.
+    let tilted = Plane::from_normal(crate::Vec3::ZERO, crate::Vec3::new(1e-12, 0.0, 1.0)).unwrap();
     // Its section as the kernel cuts it: more pieces than the spline's four and the three lines, and no
     // trace of the wall.
-    let cut = crate::section(&nose, &plane.offset(2.5)).unwrap();
+    let cut = crate::section(&nose, &tilted.offset(2.5)).unwrap();
     assert!(cut[0].outer.segs.len() > 7, "{}", cut[0].outer.segs.len());
     assert!(bounded(&cut, &walls, band).is_none());
     // Read whole, without a cut.
     let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-    let read = crate::outlines(&nose);
+    let read = crate::tests::outlines(&nose);
     assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
     assert_eq!(read.len(), 1);
     let [layer] = read[0].layers.as_slice() else { panic!("one layer") };
@@ -242,7 +244,7 @@ fn only_a_layer_between_the_lowest_and_the_highest_of_a_part_with_a_spline_wall_
     let three = with(&two, &slab(1.5, -3.0, 1.0));
     for (part, layers, cuts) in [(one, 1, 0), (two, 2, 0), (three, 3, 1)] {
         let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-        let read = crate::outlines(&part);
+        let read = crate::tests::outlines(&part);
         assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, cuts, "{layers}");
         let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
         assert_eq!(o.layers.len(), layers);
@@ -295,7 +297,7 @@ fn a_layer_read_from_a_cap_that_faces_down_lies_where_the_part_does() {
     let slab = solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 4.0, 8.0).unwrap();
     let part = solidcraft_kernel::boolean(&nose_through(&TRACED), &slab, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
     let before = crate::SECTIONS_CUT.with(std::cell::Cell::get);
-    let read = crate::outlines(&part);
+    let read = crate::tests::outlines(&part);
     assert_eq!(crate::SECTIONS_CUT.with(std::cell::Cell::get) - before, 0);
     let o = read.iter().find(|o| o.plane.normal().z.abs() > 0.5).unwrap();
     assert_eq!(o.layers.len(), 2);
