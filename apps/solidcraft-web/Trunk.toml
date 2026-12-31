@@ -4,6 +4,10 @@ target = "index.html"
 dist = "../../dist/web"
 public_url = "./"
 filehash = true
+# Trunk's own links without the one that preloads the app's wasm: Safari downloaded the file twice
+# with it, and held the second copy (about 300 MB) for as long as the page was open (#42290).
+# `solidcraft-wasm` is a name browsers ignore: the link only tells the app which wasm the page runs.
+pattern_preload = '<link rel="modulepreload" href="{base}{js}" crossorigin="{crossorigin}"><link rel="solidcraft-wasm" href="{base}{wasm}">'
 
 [serve]
 addresses = ["127.0.0.1"]
