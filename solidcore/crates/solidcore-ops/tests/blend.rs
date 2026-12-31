@@ -51011,9 +51011,10 @@ fn a_chamfer_beside_a_flat_on_a_cone_with_its_distances_exchanged() {
 
 /// Neighbours that built before stay as they were: the same shafts with distances 15 % smaller, and a
 /// cylinder of radius 6 and height 14 with a flat parallel to its axis 3.7 off it. There the section is
-/// one all along: with the contact on the cylinder at the angle `t`, `6 sin t = -3.7 + dC cos t`, which
-/// gives an area of 0.1925030 mm2 for 0.8 along the cylinder and 0.6 along the flat, 0.1969073 for 0.6
-/// and 0.8, off the 97.9470979 mm2 of the section.
+/// one all along, and both distances are straight ones from the edge: the chord `dC` of the cylinder
+/// spans the angle `2 asin(dC / 12)`. The triangle of the edge and the two contacts and the
+/// cylinder's segment over that chord are 0.2055008 mm2 for 0.8 on the cylinder and 0.6 on the flat,
+/// 0.1990998 for 0.6 and 0.8, off the 97.9470979 mm2 of the section.
 #[test]
 fn chamfers_near_those_beside_a_flat_on_a_cone_stay_as_they_were() {
     let mut wrong = Vec::new();
@@ -51038,7 +51039,7 @@ fn chamfers_near_those_beside_a_flat_on_a_cone_stay_as_they_were() {
         height: 14.0,
         flat: 3.7,
         sizes: [0.8, 0.6],
-        left: [1_368.564_328_3, 1_368.502_667_6],
+        left: [1_368.382_358_9, 1_368.471_973_2],
     };
     for (i, sizes) in [[0.8, 0.6], [0.6, 0.8]].into_iter().enumerate() {
         let want = parallel.left[i];
