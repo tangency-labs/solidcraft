@@ -86,6 +86,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-route", Class::Layer(1)),
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
+    // tolerance analysis on plain numbers: no kernel, no document
+    ("feature-tolerance", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
     // Stretch (#20512): a part made longer, wider or taller, its details kept their size
     ("feature-stretch", Class::Layer(1)),
