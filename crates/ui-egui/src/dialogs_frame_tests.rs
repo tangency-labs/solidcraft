@@ -3945,16 +3945,85 @@ fn gusset_with_picked_supports() -> SolveApp {
         ("solid.box", json!({"corner":[20,-20,0],"length":300,"width":40,"height":40,"body_name":"Rail"})),
     ]);
     for (name, point, normal) in [("Post", [20., 0., 100.], [1., 0., 0.]), ("Rail", [100., 0., 40.], [0., 0., 1.])] {
-        let st = app.session.model.state();
-        let body = st.body(name).unwrap();
-        let point = cad_values::Vec3::new(point[0], point[1], point[2]);
-        let normal = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
-        let index = (0..body.body.face_count())
-            .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
-            .unwrap();
-        app.session.selection.push(Sel::Face { body: name.into(), index, point });
+        let face = flat_face(&app, name, point, normal);
+        app.session.selection.push(face);
     }
     app
+}
+
+/// The flat face of `name` through `point` with this normal, as a click on it picks it.
+fn flat_face(app: &SolveApp, name: &str, point: [f64; 3], normal: [f64; 3]) -> Sel {
+    let st = app.session.model.state();
+    let body = st.body(name).unwrap();
+    let point = cad_values::Vec3::new(point[0], point[1], point[2]);
+    let normal = cad_values::Vec3::new(normal[0], normal[1], normal[2]);
+    let index = (0..body.body.face_count())
+        .find(|i| body.body.planar_face(*i).is_some_and(|p| p.normal().dot(normal) > 0.999 && (p.origin - point).dot(normal).abs() < 1e-6))
+        .unwrap();
+    Sel::Face { body: name.into(), index, point }
+}
+
+/// #36486: the legs and the thickness follow the picked faces until the user types their own.
+#[test]
+fn gusset_suggests_sizes_that_fit_the_picked_faces_until_one_is_typed() {
+    let mut h = crate::scenario::Harness::new();
+    // The large joint, and two bars of 10 mm where a gusset has room for legs of 30 and 20 mm.
+    *h.app = gusset_with_picked_supports();
+    h.app.session.selection.clear();
+    for (name, corner, length, width) in [("Side", [500, 0, 0], 10, 40), ("Foot", [510, 0, 0], 20, 10)] {
+        h.app.session.execute("solid.box", &json!({"corner":corner,"length":length,"width":width,"height":10,"body_name":name})).unwrap();
+    }
+    h.app.session.selection.clear();
+    h.app.home.open = false;
+    let small = [flat_face(&h.app, "Side", [510., 20., 5.], [1., 0., 0.]), flat_face(&h.app, "Foot", [520., 10., 5.], [0., 1., 0.])];
+    let large = [flat_face(&h.app, "Post", [20., 0., 100.], [1., 0., 0.]), flat_face(&h.app, "Rail", [100., 0., 40.], [0., 0., 1.])];
+    let pick = |h: &mut crate::scenario::Harness, faces: &[Sel]| {
+        for (input, face) in h.app.dialog.as_mut().unwrap().inputs.iter_mut().zip(faces) {
+            input.items = vec![face.clone()];
+        }
+        h.frames(2);
+    };
+    let sizes = |h: &crate::scenario::Harness| {
+        let Kind::Gusset(g) = &h.app.dialog.as_ref().unwrap().kind else { panic!("wrong dialog") };
+        [g.leg1.clone(), g.leg2.clone(), g.thickness.clone()]
+    };
+    h.app.start("frame.gusset");
+    h.frames(2);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"]);
+    pick(&mut h, &small[..1]);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"], "one face says nothing yet");
+    pick(&mut h, &small);
+    assert_eq!(sizes(&h), ["30 mm", "20 mm", "6 mm"]);
+    pick(&mut h, &large);
+    assert_eq!(sizes(&h), ["75 mm", "75 mm", "6 mm"], "room for the sizes it opens with");
+
+    // A typed leg stays, whatever fits; the others still follow the faces.
+    let Kind::Gusset(g) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("wrong dialog") };
+    g.leg1 = "15 mm".into();
+    pick(&mut h, &small);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    run_all(&mut h.app, commands);
+    let fid = h.app.session.doc.features.last().unwrap().id;
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| b.feature == fid).unwrap();
+    assert!((body.mesh().measure().volume - 15. * 20. / 2. * 6.).abs() < 1e-5);
+
+    // Edit Feature shows the sizes it has.
+    h.app.dialog = edit_dialog(&h.app, fid, None);
+    h.frames(2);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+    pick(&mut h, &large);
+    assert_eq!(sizes(&h), ["15 mm", "20 mm", "6 mm"]);
+}
+
+/// Sizes suggested for other faces aren't remembered as the user's own (#36486).
+#[test]
+fn gusset_remembers_typed_sizes_only() {
+    let mut g = crate::dialogs_gusset::Gusset::default();
+    g.leg2 = "20 mm".into();
+    g.start_over();
+    assert_eq!([g.leg1.as_str(), g.leg2.as_str(), g.thickness.as_str()], ["75 mm", "20 mm", "6 mm"]);
 }
 
 #[test]
@@ -4337,6 +4406,123 @@ fn a_profile_switch_keeps_a_dimension_typed_that_both_profiles_have() {
     h.frames(2);
     let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(c[0].1["profile"], json!({"kind": "angle", "width": "60 mm", "height": "50 mm", "thickness": "5 mm"}), "{:?}", c[0].1);
+}
+
+/// Standard steel size picker: selecting Standard mode builds members by named size (`IPE 200`,
+/// `UPN 200`, `UA 100x50x8`), Edit Feature reopens in Standard mode on the same family and size,
+/// and switching back to Custom pre-fills the size's dimensions for custom edits.
+#[test]
+fn standard_size_picker_builds_reopens_and_copies_to_custom() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    let mut d = dialog_on(&mut app, &lines[..1]);
+    // Default stays Custom so existing behavior is unchanged.
+    assert!(!member(&mut d).standard_size);
+    let m = member(&mut d);
+    m.standard_size = true;
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "IPE 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+    assert_eq!(body_names(&app), ["IPE 200"]);
+
+    // Edit Feature restores Standard mode on IPE 200, then switches to UPN 200.
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(m.standard_size);
+    assert_eq!(m.selected_standard_size().map(|s| s.name.as_str()), Some("IPE 200"));
+    assert!(m.select_standard_size("UPN 200"));
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"]["profile"], json!({"size": "UPN 200"}), "{}", c[0].1);
+    run_all(&mut app, c);
+
+    // Reopen on UPN 200, then verify aliases and Custom fallback.
+    let mut e2 = edit_dialog(&app, f, None).unwrap();
+    let m2 = member(&mut e2);
+    assert!(m2.standard_size);
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UPN 200"));
+    assert!(m2.select_standard_size("HE 200 A"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("HEA 200"));
+    assert!(m2.select_standard_size("L 100x50x8"));
+    assert_eq!(m2.selected_standard_size().map(|s| s.name.as_str()), Some("UA 100x50x8"));
+    // Switching back to Custom keeps the loaded dimensions editable.
+    m2.load_dims_from_spec(&frame::ProfileSpec::of_size(m2.selected_standard_size().unwrap()));
+    m2.standard_size = false;
+    let c = apply_commands(&app, &e2).unwrap();
+    assert_eq!(c[0].1["params"]["profile"]["kind"], json!("angle"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["height"], json!("100 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["width"], json!("50 mm"), "{}", c[0].1);
+    assert_eq!(c[0].1["params"]["profile"]["thickness"], json!("8 mm"), "{}", c[0].1);
+}
+
+/// A saved member naming a standard size (`RSC 203x89`) whose saved dimensions differ from the
+/// catalogue (for example a height of 200 instead of 203.2) reopens on its plain profile with the
+/// saved dimensions, and confirming without changes keeps that height instead of replacing it from
+/// the table.
+#[test]
+fn editing_a_named_size_with_custom_saved_dimensions_keeps_them() {
+    let mut app = frame_app();
+    let lines = frame_lines(&app);
+    app.run("frame.member", json!({"sketch": sketch_id(&app, "Frame"), "lines": &lines[..1], "profile": {"size": "RSC 203x89"}})).unwrap();
+    let f = app.session.doc.features.last().unwrap().id;
+    let feat = app.session.doc_mut().feature_mut(f).unwrap();
+    if let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &mut feat.kind {
+        let mut saved = serde_json::to_value(&*profile).unwrap();
+        saved["height"] = json!("200");
+        *profile = serde_json::from_value(saved).unwrap();
+    } else {
+        panic!("expected a library frame member");
+    }
+
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let m = member(&mut e);
+    assert!(!m.standard_size, "mismatched saved dimensions must stay on the plain profile");
+    assert_eq!(frame::profile_kinds()[m.kind].kind, "channel");
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    let prof = &c[0].1["params"]["profile"];
+    assert_eq!(prof["kind"], json!("channel"), "{prof}");
+    assert!(prof.get("size").is_none(), "must not overwrite with table lookup: {prof}");
+    assert_eq!(prof["height"], json!("200 mm"), "{prof}");
+    run_all(&mut app, c);
+    let FeatureKind::FrameMember { profile: MemberProfile::Library { profile }, .. } = &app.session.doc.feature(f).unwrap().kind else {
+        panic!("expected a library frame member after redefine");
+    };
+    assert_eq!(profile.dims.get("height").map(|e| e.as_str()), Some("200 mm"));
+}
+
+/// Interactive UI check: choosing Standard Size in Profile exposes Family and Size dropdowns,
+/// builds a European section (`UPN 320`), and switching back to Channel copies its dimensions for
+/// custom editing.
+#[test]
+fn standard_size_picker_switches_family_and_size_in_the_dialog() {
+    let mut h = crate::scenario::Harness::new();
+    for (id, p) in frame_commands() {
+        h.app.run(id, p).unwrap();
+    }
+    let lines = frame_lines(&h.app);
+    h.app.session.selection = lines[..1].iter().map(|id| Sel::SketchCurve { id: id.clone(), sketch: None }).collect();
+    h.step(&json!({"start": "frame.member"})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Standard Size"}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:Family"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Family:UPN (Channel)"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Size"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Size:UPN 320"}})).unwrap();
+    h.frames(3);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"], json!({"size": "UPN 320"}), "{:?}", c[0].1);
+    h.step(&json!({"click": {"handle": "dialog:Profile"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Profile:Channel"}})).unwrap();
+    h.frames(4);
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["profile"]["kind"], json!("channel"), "{:?}", c[0].1);
+    assert_eq!(c[0].1["profile"]["height"], json!("320 mm"), "{:?}", c[0].1);
 }
 
 #[test]

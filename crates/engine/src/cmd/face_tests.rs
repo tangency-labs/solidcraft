@@ -219,7 +219,7 @@ fn internal_capture_does_not_bypass_missing_ambiguous_or_invalid_path_picks() {
     assert!(s.execute("solid.extrude", &json!({"face":[5,5,20],"distance":10,"operation":"new"})).is_err());
     assert_eq!(s.doc.to_json(), before);
     for pick in [json!({"face":[5,5,20]}), json!({"face":[500,5,20]}), json!({"face":[5,5,20],"body":"A","index":0,"path":[999999]})] {
-        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal").is_err(), "{pick}");
+        assert!(super::super::sketch::face::capture_internal(&s, &pick, "internal", None).is_err(), "{pick}");
     }
 }
 
@@ -323,6 +323,7 @@ fn internal_capture_in_another_component_anchors_an_offset_face_by_its_history_n
         &s,
         &json!({"face":[40,15,25],"body":"Stock","index":end.index,"path":[occurrence]}),
         "internal",
+        None,
     )
     .unwrap();
     let anchor = super::super::sketch::face::anchor(&plane).expect("an exact attachment");
@@ -761,6 +762,50 @@ fn an_old_wall_name_finds_the_one_edge_it_can_mean() {
     }
 }
 
+/// #2657: two joined extrudes, 80 x 20 x 10, whose lower faces are one now (`F2:start`, once
+/// `F4:start` beside it), a hole of radius 4 through the second, and a chamfer of 1 on the hole's
+/// lower rim. Older builds split the hole's wall in two, so the chamfer was saved with both halves of
+/// the rim beside `F4:start`. Both together are the whole rim; one alone still asks again.
+#[test]
+fn a_rim_saved_in_two_halves_is_found_beside_a_face_that_was_merged_since() {
+    let chamfered = |names: &[&str]| {
+        let mut s = Session::default();
+        for x in [0, 40] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 10, "operation": if x == 0 { "new" } else { "join" }}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [60, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[60, 14, 0]], "distance": 1}));
+        if !names.is_empty() {
+            let last = std::sync::Arc::make_mut(&mut s.doc).features.last_mut().unwrap();
+            assert_eq!(last.edge_names, ["F2:start|F6:side:c1"]);
+            let FeatureKind::Chamfer { edges, body, .. } = &mut last.kind else { panic!("no chamfer: {:?}", last.kind) };
+            *edges = [14.0, 6.0].iter().take(names.len()).map(|y| Vec3::new(60.0, *y, 0.0).into()).collect();
+            *body = None;
+            last.edge_names = names.iter().map(|n| (*n).into()).collect();
+        }
+        s.refresh();
+        (failures(&s), total_volume(&mut s))
+    };
+    let halves = ["F4:start|F6:side:c1#1", "F4:start|F6:side:c1#2"];
+    // The plate less the hole and the cone frustum's ring round its rim: pi (r a^2 + a^3 / 3).
+    let expected = 16000.0 - std::f64::consts::PI * (160.0 + 4.0 + 1.0 / 3.0);
+    for names in [&[][..], &halves] {
+        let (failed, volume) = chamfered(names);
+        assert_eq!(failed, Vec::<String>::new(), "{names:?}");
+        assert!((volume - expected).abs() < 1e-6 * expected, "{names:?}: {volume} against {expected}");
+    }
+    for lost in [&halves[..1], &["F6:side:c1#1|F9:start", "F6:side:c1#2|F9:start"]] {
+        let (failed, _) = chamfered(lost);
+        assert!(failed.len() == 1 && failed[0].contains("no longer exists as it was picked"), "{lost:?}: {failed:?}");
+    }
+}
+
 /// The round asks for its edge again where the old name could mean two edges (the disc cut right
 /// across), and where the edge has moved off the point it was picked at. It never takes another.
 #[test]
@@ -1187,6 +1232,51 @@ fn replace_face_moves_the_named_body_of_a_flush_face_and_warns_for_an_unnamed_on
     run(&mut s, "solid.replace_face", json!({"faces": [[15, 0, 7.5]], "target": target, "body": "Small"}));
     assert!((body_volume(&mut s, "Small") - 350.0).abs() < 1e-6, "{}", body_volume(&mut s, "Small"));
     assert!((body_volume(&mut s, "Big") - 24000.0).abs() < 1e-6);
+}
+
+/// #39338: a flat target face is taken though another body touches it there, flush or with a round
+/// wall, shown or hidden, and with no body named. Where the touching body has a flat face at another
+/// angle the point could mean either, and the refusal names both bodies.
+#[test]
+fn replace_face_takes_a_target_face_that_another_body_touches() {
+    let turned = json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    let flush = json!({"length": 10, "width": 20, "height": 10, "corner": [40, 0, 0], "operation": "new", "body_name": "Other"});
+    let round = json!({"base": [50, 10, 0], "axis": [0, 0, 1], "radius": 10, "height": 10, "operation": "new", "body_name": "Other"});
+    for (what, command, other) in
+        [("flush", "solid.box", &flush), ("hidden", "solid.box", &flush), ("round", "solid.cylinder", &round), ("turned", "solid.box", &turned)]
+    {
+        for body in [Some("Step"), None] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "operation": "new", "body_name": "Step"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "join", "targets": ["Step"]}),
+            );
+            run(&mut s, command, other.clone());
+            match what {
+                "hidden" => drop(run(&mut s, "browser.visibility", json!({"items": ["Other"], "visible": false}))),
+                // One upright edge on the target face, its two walls at 45 degrees to it.
+                "turned" => {
+                    drop(run(&mut s, "solid.move", json!({"bodies": ["Other"], "axis": [0, 0, 1], "angle": "-45 deg", "translate": [40, 10, 0]})))
+                }
+                _ => {}
+            }
+            let mut params = json!({"faces": [[20, 10, 15]], "target_face": [40, 10, 5]});
+            if let Some(body) = body {
+                params["body"] = json!(body);
+            }
+            let r = s.execute("solid.replace_face", &params);
+            if what == "turned" {
+                let said = r.unwrap_err().to_string();
+                assert!(said.contains("the target point [40, 10, 5] is on faces of Step and Other in different planes"), "{said}");
+                continue;
+            }
+            r.unwrap_or_else(|e| panic!("{what} {body:?}: {e}"));
+            let v = body_volume(&mut s, "Step");
+            assert!((v - 16000.0).abs() < 1e-6, "{what} {body:?}: {v}");
+        }
+    }
 }
 
 /// Replace Face on a named body takes the named body's face, though another body has a face a
@@ -2137,7 +2227,7 @@ fn face_at_on_mesh(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::cmd::mesh::point_triangle_dist(p, a, bb, c);
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
             if near.is_none_or(|(_, nd)| d < nd) {
                 near = Some((*f, d));
             }
@@ -2428,6 +2518,63 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
         let want = 6000.0 - 375.0 * PI;
         let got = body_volume(&mut s, "Block");
         assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
+    }
+}
+
+/// The area under the circle of radius `r` about (25, 0) from 10 to 40: by Pappus the part of
+/// [`turned_under_an_arc`] is 25 times its angle times this, as what is odd about 25 cancels.
+fn under_the_arc(r: f64) -> f64 {
+    15.0 * (r * r - 225.0).sqrt() + r * r * (15.0 / r).det_asin()
+}
+
+/// #36371's part: an arc of radius 25 through (40, 20), (25, 25) and (10, 20), closed by three lines
+/// and turned `degrees` about Z. It hangs below the XY plane.
+fn turned_under_an_arc(degrees: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 20], [10, 0], [40, 0], [40, 20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [25, 25], "end": [10, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "Z", "angle": format!("{degrees} deg")}));
+    s
+}
+
+/// Moves the top of [`turned_under_an_arc`] at `pick` by `d` and checks the part: its six faces, and
+/// the volume under the arc of radius `25 + d`, which carries on round its circle to both walls. The
+/// moved face is held to 1e-5 mm over an area under 50 · 33 times the angle.
+#[track_caller]
+fn moves_the_arc_top(degrees: f64, pick: [f64; 3], d: f64) {
+    let mut s = turned_under_an_arc(degrees);
+    run(&mut s, "solid.offset_face", json!({"body": "Body1", "faces": [pick], "distance": d}));
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{degrees}, {d}: {:?}", s.model.results);
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1, "{degrees}, {d}");
+    let body = &state.body("Body1").unwrap().body;
+    assert_eq!(body.face_count(), 6, "{degrees}, {d}");
+    let angle = degrees.to_radians();
+    let (v, want) = (solidcraft_kernel::measure(body).unwrap().volume, 25.0 * angle * under_the_arc(25.0 + d));
+    assert!((v - want).abs() < 0.02 * angle, "{degrees}, {d}: {v} vs {want}");
+}
+
+/// #36371: the torus-like top of a quarter turn, moved by itself, was refused at every distance,
+/// while the full turn built. The issue's part and pick, out 1 and in 1: 28834.40 and 26306.94 mm³.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_a_quarter_turn() {
+    for d in [1.0, -1.0] {
+        moves_the_arc_top(90.0, [27.522139848351216, 23.31402341013513, -22.41573637096966], d);
+    }
+}
+
+/// #36371: the same top at other angles, out 1, in 1 and out 0.01, picked 35.5 from the axis in the
+/// middle of the turn.
+#[test]
+fn offset_face_moves_the_torus_like_top_of_every_part_turn() {
+    for d in [1.0, -1.0, 0.01] {
+        for degrees in [30.0_f64, 155.0, 180.0, 270.0] {
+            let (at, high) = (degrees.to_radians() / 2.0, (625.0_f64 - 110.25).sqrt());
+            moves_the_arc_top(degrees, [35.5 * at.det_cos(), 35.5 * at.det_sin(), -high], d);
+        }
     }
 }
 

@@ -564,6 +564,40 @@ fn driving(s: &Session, kind: fn(&ConstraintKind) -> bool) -> String {
     s.doc.param(c.param.as_deref().unwrap()).unwrap().expr.clone()
 }
 
+/// In an inch design the commands read a formula that names no parameter in mm, where a number alone is
+/// in inches, and a fillet's radius in mm in both cases (#43711). Scripts rely on it, so that waits for
+/// the versioned rule (#23215): each is what it was.
+#[test]
+fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
+    let radius =
+        |s: &Session| sketch(s).constraints.iter().find_map(|c| if let ConstraintKind::Radius { value, .. } = c.kind { Some(value) } else { None });
+    for (text, number, formula) in [("0.25", 6.35, 0.25), ("1/4", 0.25, 0.25), ("1/4 in", 6.35, 6.35)] {
+        let inch = || {
+            let mut s = session();
+            run(&mut s, "document.units", json!({"units":"in"}));
+            s
+        };
+        let mut s = inch();
+        let out = run(&mut s, "sketch.circle.center", json!({"center":[text, 0],"radius":text}));
+        let sk = sketch(&s);
+        let circle = sk.curve_index(out["curves"][0].as_str().unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[circle].kind else { panic!("a circle") };
+        close(r, number);
+        close(sk.points[c].pos.x, number);
+        for command in [
+            ("sketch.rectangle.rounded", json!({"p0":[0,0],"p1":[90,90],"radius":text})),
+            ("sketch.fillet", json!({"points":["l1.end"],"radius":text})),
+        ] {
+            let mut s = inch();
+            if command.0 == "sketch.fillet" {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[90,90]}));
+            }
+            run(&mut s, command.0, command.1);
+            close(radius(&s).unwrap(), formula);
+        }
+    }
+}
+
 /// A typed box value `name = expression` defines the user parameter `name`, which drives the
 /// dimension, as the Dimension tool's value does (#7567).
 #[test]
@@ -593,6 +627,12 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     draw(&mut s, "sketch.slot.overall", slot.clone(), json!({"length":"len = 2","width":"0.5"}));
     close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 50.8);
 
+    // So is one in a formula: 5/2 is 2.5 in, longer than the 10 mm width (#43711).
+    let mut s = session();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    draw(&mut s, "sketch.slot.overall", slot, json!({"length":"5/2"}));
+    close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 63.5);
+
     // Both boxes of a rectangle may define a name.
     let mut s = session();
     let out = draw(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]}), json!({"width":"w = 30","height":"h=10"}));
@@ -605,6 +645,85 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     assert_eq!(lengths.len(), 2);
     close(lengths[0], 10.0);
     close(lengths[1], 30.0);
+}
+
+/// #44118: a circle, a polygon, an ellipse and every slot keep the name of a size typed as `r = 5 mm`,
+/// as a fillet does: the parameter is made, the shape's dimension uses it and follows it. The shape
+/// was drawn and the name dropped without a word.
+#[test]
+fn a_shapes_size_typed_as_a_definition_defines_the_parameter() {
+    // The command, its other values, and the key of the size.
+    let shapes = [
+        ("sketch.circle.center", json!({"center":[0,0]}), "radius"),
+        ("sketch.circle.center", json!({"center":[0,0]}), "diameter"),
+        ("sketch.polygon.circumscribed", json!({"center":[0,0],"sides":6}), "radius"),
+        ("sketch.polygon.circumscribed", json!({"center":[0,0],"sides":6}), "diameter"),
+        ("sketch.ellipse", json!({"center":[0,0],"major":[60,0]}), "minor_radius"),
+        ("sketch.slot.center_to_center", json!({"p0":[0,0],"p1":[60,0]}), "width"),
+        ("sketch.slot.overall", json!({"p0":[0,0],"p1":[60,0]}), "width"),
+        ("sketch.slot.center_point", json!({"center":[0,0],"end":[60,0]}), "width"),
+        ("sketch.slot.arc_three_point", json!({"start":[0,0],"through":[40,20],"end":[80,0]}), "width"),
+        ("sketch.slot.arc_center", json!({"center":[0,0],"start":[60,0],"end":[0,60]}), "width"),
+    ];
+    // What the dimension that `size` drives comes to in the evaluated sketch.
+    let measured = |s: &Session| {
+        let state = s.world_state().unwrap();
+        let sk = &state.sketch(1).unwrap().sketch;
+        let named = |name: &str| s.doc.param(name).is_some_and(|p| p.expr == "size");
+        let c = sk.constraints.iter().find(|c| c.param.as_deref().is_some_and(named)).expect("a dimension on the size");
+        solidcraft_sketch::measure_dimension(sk, &c.kind).unwrap()
+    };
+    for (command, params, key) in shapes {
+        for (units, text, expr, mm) in [
+            ("mm", "size = 8", "8", 8.0),
+            ("mm", "#size = 4 + 4", "4 + 4", 8.0),
+            ("in", "size = 0.5", "0.5 in", 12.7),
+            ("in", "size = 8 mm", "8 mm", 8.0),
+        ] {
+            let what = format!("{command} {key} `{text}` in {units}");
+            let mut s = session();
+            run(&mut s, "document.units", json!({"units":units}));
+            let undo = s.undo.len();
+            let mut p = params.clone();
+            p[key] = json!(text);
+            let out = run(&mut s, command, p);
+            assert_eq!((&out["defined"], s.undo.len()), (&json!("size"), undo + 1), "{what}: {out}");
+            let size = s.doc.param("size").unwrap();
+            assert_eq!((size.expr.as_str(), size.unit.as_str(), size.model), (expr, units, false), "{what}");
+            assert!((measured(&s) - mm).abs() < 1e-6, "{what}: {}", measured(&s));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "parameters.change", json!({"name":"size","expression":"10 mm"}));
+            assert!((measured(&s) - 10.0).abs() < 1e-6, "{what}, at 10 mm: {}", measured(&s));
+        }
+    }
+    // A name that is taken is refused and draws nothing; a size without a name makes no parameter.
+    let mut s = session();
+    run(&mut s, "parameters.add", json!({"name":"taken","expression":"3 mm"}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":"taken = 5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("already a parameter `taken`"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":"5 mm"}));
+    assert_eq!(s.doc.params.len(), 1);
+}
+
+/// A drawing sheet's shape defines no parameter of the design: refused, as its dimensions do.
+#[test]
+fn a_size_on_a_drawing_sheet_that_defines_a_parameter_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":5}));
+    let made = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]}));
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("sketch.circle.center", json!({"center":[20,20],"radius":"r = 5"})),
+        ("sketch.slot.center_to_center", json!({"p0":[20,20],"p1":[60,20],"width":"w = 5"})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("cannot define source parameters"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    run(&mut s, "sketch.circle.center", json!({"center":[20,20],"radius":"5"}));
 }
 
 #[test]
@@ -1069,4 +1188,105 @@ fn points_held_by_typed_points_are_not_joined_to_where_they_start() {
         clean_solve(&s);
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// #35713: an Overall Slot drawn with plain coordinates keeps points at its outer ends and spans
+/// its construction centre line between them through both arc centres, while Center to Center
+/// Slot keeps its centre line between the arc centres with no outer end points.
+#[test]
+fn overall_slot_keeps_outer_end_points_and_overall_centre_line() {
+    use solidcraft_kernel::api::record::Vec2;
+    use solidcraft_sketch::CurveKind;
+
+    let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6;
+    let span_sq = |a: Vec2, b: Vec2| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        dx * dx + dy * dy
+    };
+
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[10,20],"p1":[50,50],"width":10,"connect":false}));
+    assert_eq!(clean_solve(&s).dof, 5, "overall slot free dof: {out}");
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    assert!(sk.curves[axis].construction);
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    // Exact 3-4-5 triangle: (10, 20) to (50, 50) has delta (40, 30), length 50, radius 5 ->
+    // cap centres sit 5 * (0.8, 0.6) = (4, 3) inside the ends: (14, 23) and (46, 47).
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(10.0, 20.0)));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(50.0, 50.0)));
+    assert!(near(point_at(&s, &out["middle"]), Vec2::new(30.0, 35.0)));
+    let curves = out["curves"].as_array().unwrap();
+    let a1 = sk.curve_index(curves[1].as_str().unwrap()).unwrap();
+    let a0 = sk.curve_index(curves[3].as_str().unwrap()).unwrap();
+    let (CurveKind::Arc { c: k1, .. }, CurveKind::Arc { c: k0, .. }) = (&sk.curves[a1].kind, &sk.curves[a0].kind) else {
+        panic!("expected slot cap arcs");
+    };
+    let (k1, k0) = (*k1, *k0);
+    assert!(near(sk.point(k0).unwrap(), Vec2::new(14.0, 23.0)));
+    assert!(near(sk.point(k1).unwrap(), Vec2::new(46.0, 47.0)));
+    for (end, cap) in [(ax0, a0), (ax1, a1)] {
+        assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Midpoint { p, l } if p == end && l == cap)));
+    }
+
+    // Dimensioning the width and centre line sets the overall length while keeping the straight sides at 80 - 10 = 70.
+    let centre_line = out["centre_line"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[1]],"type":"diameter","value":10}));
+    run(&mut s, "sketch.dimension", json!({"entities":[centre_line],"value":80}));
+    assert_eq!(clean_solve(&s).dof, 3);
+    let sk = sketch(&s);
+    assert!((span_sq(sk.point(ax0).unwrap(), sk.point(ax1).unwrap()) - 80.0 * 80.0).abs() < 1e-4);
+    let l1 = sk.curve_index(curves[0].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: s0, b: s1 } = sk.curves[l1].kind else { panic!("expected side line") };
+    assert!((span_sq(sk.point(s0).unwrap(), sk.point(s1).unwrap()) - 70.0 * 70.0).abs() < 1e-4);
+
+    // Undo and redo preserve the outer end points and overall centre line.
+    let accepted = sketch(&s).clone();
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(sketch(&s).curves.is_empty());
+    for _ in 0..3 {
+        run(&mut s, "edit.redo", json!({}));
+    }
+    assert_eq!(sketch(&s), accepted);
+
+    // Fixing the slot outline pins both outer ends at their cap arc midpoints, so dragging an
+    // outer end toward the inner intersection (10, 0) cannot flip it off (0, 0).
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[0,0],"p1":[40,0],"width":10,"connect":false}));
+    let curves = out["curves"].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": curves}));
+    let end_id = {
+        let sk = sketch(&s);
+        let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+        let CurveKind::Line { a: ax0, .. } = sk.curves[axis].kind else { panic!("expected centre line") };
+        sk.points[ax0].id.clone()
+    };
+    let _ = s.execute("sketch.drag", &json!({"entity": end_id, "from": [0, 0], "to": [10, 0]}));
+    let sk = sketch(&s);
+    let ax0 = sk.resolve_point(&end_id).unwrap();
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(0.0, 0.0)));
+
+    // Starting at the origin with `connect: true` makes the outer end coincident with the origin
+    // (the origin is protected from merges).
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.overall", json!({"p0":[0,0],"p1":[40,0],"width":10}));
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    assert!(near(sk.point(ax0).unwrap(), Vec2::ZERO));
+    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == 0 && q == ax0) || (p == ax0 && q == 0))));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(40.0, 0.0)));
+    assert_eq!(clean_solve(&s).dof, 3);
+
+    // Center to Center Slot keeps its construction line between the arc centres without extra end points.
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.center_to_center", json!({"p0":[10,0],"p1":[50,0],"width":10,"connect":false}));
+    let sk = sketch(&s);
+    let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+    let CurveKind::Line { a: ax0, b: ax1 } = sk.curves[axis].kind else { panic!("expected centre line") };
+    assert!(near(sk.point(ax0).unwrap(), Vec2::new(10.0, 0.0)));
+    assert!(near(sk.point(ax1).unwrap(), Vec2::new(50.0, 0.0)));
+    assert_eq!(out["created"]["points"].as_array().unwrap().len(), 7);
 }
