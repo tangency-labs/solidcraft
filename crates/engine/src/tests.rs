@@ -4058,6 +4058,7 @@ mod seam_point_follows_height_saved;
 mod sheet_takes_moved_end;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_bar_across_edge_saved;
+mod shell_bars_that_part_at_their_ends;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_both_hollow_touching_saved;

@@ -1259,6 +1259,11 @@ pub trait OffsetExecutive<O> {
     fn note_closed_edgeuse(&mut self, original: O, point: Point3) {
         let _ = (original, point);
     }
+    /// Not upstream (#45104): whether [`Self::note_closed_edgeuse`] was called for `original`.
+    fn closes_to_a_point(&self, original: O) -> bool {
+        let _ = original;
+        false
+    }
     /// Not upstream (tangency-labs/solidcore#3411): the point [`Self::note_closed_edgeuse`]
     /// noted for `original` in an inset; `None` unless the adapter says so.
     fn closes_in_inset(&self, original: O) -> Option<Point3> {
@@ -13060,6 +13065,14 @@ impl OffsetGeometryCreation {
         let Some((curve_3d_found, uv_curve1_found, uv_curve2_found)) = min_curve else {
             if other_branch {
                 return Err(failed(OP_MATE, OffsetFailure::TangentBranchUncertified));
+            }
+            // (#45104) the edge closed to a point on one curve: that is where it went, whatever
+            // refused another (a piece of the same circle, split at a seam, that holds only the
+            // far crossing). It is squeezed out there, not refused
+            if executive.closes_to_a_point(edgeuse)
+                && (other_way || off_curve.as_ref().is_some_and(is_faces_apart))
+            {
+                return Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed));
             }
             // (an edge that waits is not refused before it is mated again)
             if pending && (other_way || off_curve.as_ref().is_some_and(is_faces_apart)) {
