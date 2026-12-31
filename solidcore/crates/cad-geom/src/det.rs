@@ -27,6 +27,8 @@
 
 mod atan2;
 
+pub(crate) use atan2::two_sum;
+
 /// The correctly rounded IEEE 754 square root, routed through the kernel's math API.
 #[inline]
 #[must_use]
@@ -218,6 +220,21 @@ pub fn cbrt(x: f64) -> f64 {
 #[must_use]
 pub fn hypot(x: f64, y: f64) -> f64 {
     libm::hypot(x, y)
+}
+
+/// The complementary error function `1 - erf x`, which keeps its relative accuracy far out where
+/// `1 - erf x` itself would round to zero.
+#[inline]
+#[must_use]
+pub fn erfc(x: f64) -> f64 {
+    libm::erfc(x)
+}
+
+/// The logarithm of the gamma function's magnitude, `ln |Gamma(x)|`: `ln (n!)` at `x = n + 1`.
+#[inline]
+#[must_use]
+pub fn ln_gamma(x: f64) -> f64 {
+    libm::lgamma(x)
 }
 
 /// `det`'s functions as methods of `f64` and `f32`, so `a.det_atan2(b)` reads as `a.atan2(b)` did.
