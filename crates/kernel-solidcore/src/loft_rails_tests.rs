@@ -602,6 +602,109 @@ fn arcs_of_different_turns_take_rails() {
     assert!(worst < 1e-6, "the rail is {worst} mm off the loft");
 }
 
+/// The second section's plane of the lofts below: turned 20° about y from the first's.
+fn turned_20() -> Plane {
+    let t = 20f64.to_radians();
+    Plane { origin: Vec3::new(-83.0, 0.0, -250.0), x: Vec3::new(t.det_cos(), 0.0, -t.det_sin()), y: Vec3::Y }
+}
+
+/// The volume of the loft of `sections` along `rails`, each segment drawn on its own.
+fn volume_along(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> (crate::Body, f64) {
+    let joins = vec![false; sections.iter().map(|(_, l)| l.segs.len()).sum()];
+    let b = crate::loft_with_rails_joined(sections, &joins, rails, RailFit::Scale).unwrap_or_else(|e| panic!("{} rails: {e:?}", rails.len()));
+    let v = measure(&b).unwrap().volume;
+    (b, v)
+}
+
+/// A rail from `p` on the first section to `q` on [`turned_20`]'s, bent by `bend` halfway.
+fn bent_rail(p: Vec2, q: Vec2, bend: Vec3) -> Vec<Vec3> {
+    let second = turned_20();
+    let (a, b) = (Vec3::new(p.x, p.y, 0.0), second.origin + second.x * q.x + second.y * q.y);
+    (0..=80).map(|i| f64::from(i) / 80.0).map(|t| a + (b - a) * t + bend * (4.0 * t * (1.0 - t))).collect()
+}
+
+/// Straight rails up a loft's own corners leave it as it is without them, where its stations
+/// are off their planes by about the tolerance (#41951, refused with status 1001).
+///
+/// Both sections are 10 mm strips bent by 1.5°: the first a 400 mm line, an arc (radius 800
+/// below, 790 above) and a 250 mm line, square across at its end; the second two lines, 400 and
+/// 350 mm, upright at its end, on a plane turned 20° about y. A point halfway between two
+/// matching points is then not quite in one plane with the others: the stations are 0.012 mm
+/// off, by half their thickness 0.009, either side of the 0.01 mm a section may be off a plane.
+///
+/// The volume, by hand. Matching points (x, y) of the first and (X, Y) of the second are joined
+/// by lines, so the point at v is (1 - v)(x, y, 0) + v(-83 + cX, Y, -250 - sX), c = cos 20°,
+/// s = sin 20°. The field (0, y, 0) has divergence 1 and runs along both end planes, so only the
+/// walls count, and integrating over v from 0 to 1 leaves an integral round the outline:
+///
+///   V = |∮ (250 + sX)(y/3 + Y/6) dx + (250c + s(83 + x))(y/6 + Y/3) dX|.
+///
+/// The points match by their share of the length of each long side, cut at both sections'
+/// corners: below, the first's 400 + 800a + 250 = 670.9440 mm (a = 1.5° = 0.0261799) to the
+/// second's 750 mm, so x = 0, 357.8368, 400 go with X = 0, 400, 447.1151 and so on. On a pair of
+/// lines the integrand is a cubic of the share, which Simpson's rule takes exactly, and on the
+/// 1.5° arcs within 1e-3 mm³: over the ten walls, 2,686,000.116 mm³.
+///
+/// A bent rail on the same outline was refused alike. Bent 3 mm outwards it swells the
+/// stations about their middles, more than 300 mm away, so the volume grows by less than
+/// (1 + 3/300)² - 1.
+#[test]
+fn rails_up_a_loft_whose_stations_are_a_hair_off_their_planes() {
+    let a = 1.5f64.to_radians();
+    let (along, up) = (Vec2::new(a.det_cos(), a.det_sin()), Vec2::new(-a.det_sin(), a.det_cos()));
+    let centre = Vec2::new(400.0, 800.0);
+    let (low, high) = (centre - up * 800.0, centre - up * 790.0);
+    let (low_end, high_end) = (low + along * 250.0, high + along * 250.0);
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let first = Loop2 {
+        segs: vec![
+            line(Vec2::ZERO, Vec2::new(400.0, 0.0)),
+            Seg2::Arc { center: centre, radius: 800.0, start: -PI / 2.0, sweep: a },
+            line(low, low_end),
+            line(low_end, high_end),
+            line(high_end, high),
+            Seg2::Arc { center: centre, radius: 790.0, start: a - PI / 2.0, sweep: -a },
+            line(Vec2::new(400.0, 10.0), Vec2::new(0.0, 10.0)),
+            line(Vec2::new(0.0, 10.0), Vec2::ZERO),
+        ],
+    };
+    let end = Vec2::new(400.0, 0.0) + along * 350.0;
+    let end_up = end + Vec2::new(0.0, 10.0);
+    let second = Loop2::polygon(&[Vec2::ZERO, Vec2::new(400.0, 0.0), end, end_up, Vec2::new(400.0, 10.0), Vec2::new(0.0, 10.0)]);
+    let sections = [(at(0.0), first), (turned_20(), second)];
+    let want = 2_686_000.116;
+
+    let still = Vec3::ZERO;
+    let rails =
+        [bent_rail(Vec2::ZERO, Vec2::ZERO, still), bent_rail(low_end, end, still), bent_rail(Vec2::new(0.0, 10.0), Vec2::new(0.0, 10.0), still)];
+    for n in 0..=rails.len() {
+        let (b, v) = volume_along(&sections, &rails[..n]);
+        assert!(close(v, want, 1e-7), "{n} rails: volume {v} vs {want}");
+        assert_eq!(b.face_count(), 12, "{n} rails: ten walls and two ends");
+    }
+
+    let r = bent_rail(Vec2::ZERO, Vec2::ZERO, Vec3::new(-3.0, 0.0, 0.0));
+    let (b, v) = volume_along(&sections, std::slice::from_ref(&r));
+    let worst = r.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+    assert!(worst < 1e-2, "the bent rail is {worst} mm off the loft");
+    assert!(v > want && v < want * 1.01 * 1.01, "bent rail: volume {v} vs {want}");
+}
+
+/// The same between sections of lines alone, a strip's joints and arcs left out: an outline with
+/// a notch whose corner moves by 0.207 mm from one section to the other. Its stations are up to
+/// 0.0090 mm off a plane by half their thickness and 0.0114 mm by their farthest corner.
+/// Corner goes with corner, so the integral above over the five pairs of sides is a sum of
+/// cubics: 5,516,018.7257 mm³.
+#[test]
+fn a_rail_up_a_notched_loft_whose_stations_are_a_hair_off_their_planes() {
+    let notched = |x: f64| Loop2::polygon(&[Vec2::ZERO, Vec2::new(200.0, 0.0), Vec2::new(200.0, 100.0), Vec2::new(x, 90.0), Vec2::new(0.0, 100.0)]);
+    let sections = [(at(0.0), notched(190.0)), (turned_20(), notched(190.207))];
+    let rail = bent_rail(Vec2::ZERO, Vec2::ZERO, Vec3::ZERO);
+    let (b, v) = volume_along(&sections, &[rail]);
+    assert!(close(v, 5_516_018.725_7, 1e-8), "volume {v}");
+    assert_eq!(b.face_count(), 7);
+}
+
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:
 /// enough for the normals.
 fn facing(x: Vec3, y: Vec3) -> crate::loft_rails::Section {

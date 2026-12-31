@@ -51,7 +51,7 @@ const ALPHA: f64 = 0.5;
 const BETA: f64 = 0.35;
 
 fn spec() -> IsoSpec<'static> {
-    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[] }
+    IsoSpec { tol: 1e-6, angle_tol: 0.05f64.to_radians(), crown: 0.0, corner_turn: 1f64.to_radians(), points: &[], least_degree: 1 }
 }
 
 /// The arc of the circle about `frame`'s z of radius `r` from angle `a0` to `a1`, on its NURBS
@@ -539,6 +539,110 @@ fn patches_about_a_centre_have_proper_corners_there() {
     }
 }
 
+/// The closed loop of lines through `corners`.
+fn closed_lines(corners: &[[f64; 3]]) -> Vec<IsoEdge> {
+    let point = |k: usize| {
+        let [x, y, z] = corners[k % corners.len()];
+        Vec3::new(x, y, z)
+    };
+    (0..corners.len()).map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![point(k), point(k + 1)], weights: None }).collect()
+}
+
+/// Edges with nothing asked across them.
+fn g0(_k: usize, ts: &[f64]) -> Result<Vec<Option<Across>>, String> {
+    Ok(vec![None; ts.len()])
+}
+
+/// Six corners round a circle of radius 100, 30 up and down in turn: the sides' middles are a flat
+/// regular hexagon, so bilinear patches about its centre join smoothly as they are, and stay
+/// bilinear. A patch's middle is the mean of its corners, a loop corner at +-30 and three points
+/// at nought: +-7.5.
+#[test]
+fn bilinear_patches_that_join_stay_bilinear() {
+    let corners: Vec<[f64; 3]> = (0..6)
+        .map(|k| {
+            let a = std::f64::consts::FRAC_PI_3 * f64::from(k);
+            [100.0 * a.det_cos(), 100.0 * a.det_sin(), if k % 2 == 0 { 30.0 } else { -30.0 }]
+        })
+        .collect();
+    let fill = iso_fill(&closed_lines(&corners), &mut g0, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 6);
+    for patch in &fill.patches {
+        assert_eq!(patch.surface.degree(), [1, 1]);
+        let z = patch.surface.eval(0.5, 0.5).unwrap().z;
+        assert!((z.abs() - 7.5).abs() < 1e-6, "{z}");
+    }
+}
+
+/// The same square with the middle 1 out and 3 up: bilinear patches halved to 16 spans join within
+/// the tolerance (0.75.0 built them so), and are kept. Eight corners of which no bilinear patches
+/// join on the finest space, 1.86 degrees apart in 0.75.0, which refused the loop, get degree two.
+#[test]
+fn bilinear_patches_are_raised_only_when_halving_is_used_up() {
+    let shallow = [[-100.0, -100.0, 0.0], [0.0, -101.0, 3.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
+    let fill = iso_fill(&closed_lines(&shallow), &mut g0, &spec()).unwrap();
+    assert_eq!(fill.patches.len(), 5);
+    for patch in &fill.patches {
+        assert_eq!((patch.surface.degree(), patch.surface.count()), ([1, 1], [17, 17]));
+    }
+    let jagged = [
+        [56.18, 26.135, 7.216],
+        [35.015, 65.095, 28.818],
+        [-15.792, 87.334, -19.696],
+        [-63.447, 9.895, -17.739],
+        [-83.519, -49.148, -10.939],
+        [-34.063, -77.899, 24.052],
+        [11.789, -96.05, -7.96],
+        [73.997, -30.943, -1.427],
+    ];
+    let fill = iso_fill(&closed_lines(&jagged), &mut g0, &spec()).unwrap();
+    assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
+    assert!(fill.patches.len() == 8 && fill.patches.iter().all(|p| p.surface.degree() == [2, 2]));
+}
+
+/// A fill stopped at any of its checks comes back as stopped, never as a refusal or as a fill, and one
+/// that isn't stopped is the same as without the checks. The loop is the one above that is halved four
+/// times: at least two checks in each of its five spaces.
+#[test]
+fn a_fill_stopped_at_any_check_says_so() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let shallow = closed_lines(&[[-100.0, -100.0, 0.0], [0.0, -101.0, 3.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]]);
+    let after = |limit: usize| {
+        let asked = AtomicUsize::new(0);
+        let fill = iso_fill_until(&shallow, &mut g0, &spec(), &|| asked.fetch_add(1, Ordering::Relaxed) >= limit);
+        (fill, asked.into_inner())
+    };
+    let (whole, checks) = after(usize::MAX);
+    assert_eq!(whole.unwrap(), Some(iso_fill(&shallow, &mut g0, &spec()).unwrap()));
+    assert!(checks >= 10, "{checks}");
+    for limit in 0..checks {
+        assert_eq!(after(limit).0, Ok(None), "stopped at check {limit}");
+    }
+}
+
+/// A square of lines with the middle of one side 2 out and 20 up, five corners: five patches that
+/// join smoothly at degree two, on the loop's own lines. The least-bending patches stay within the
+/// loop's heights, 0 to 20, as far as they are held to it. Four lines are still one bilinear patch.
+#[test]
+fn a_loop_of_five_lines_is_filled_about_a_centre() {
+    let corners = [[-100.0, -100.0, 0.0], [0.0, -102.0, 20.0], [100.0, -100.0, 0.0], [100.0, 100.0, 0.0], [-100.0, 100.0, 0.0]];
+    let fill = iso_fill(&closed_lines(&corners), &mut g0, &IsoSpec { least_degree: 2, ..spec() }).unwrap();
+    assert_eq!(fill.patches.len(), 5);
+    assert!(fill.achieved.normal_deviation <= spec().angle_tol, "{:?}", fill.achieved);
+    let (mut low, mut high) = (f64::MAX, f64::MIN);
+    for patch in &fill.patches {
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let z = patch.surface.eval(f64::from(i) / 20.0, f64::from(j) / 20.0).unwrap().z;
+                (low, high) = (low.min(z), high.max(z));
+            }
+        }
+    }
+    assert!(low > -0.02 && high < 20.02, "{low}..{high}");
+    let four = iso_fill(&closed_lines(&[corners[0], corners[1], corners[2], corners[3]]), &mut g0, &spec()).unwrap();
+    assert_eq!((four.patches.len(), four.patches[0].surface.degree()), (1, [1, 1]));
+}
+
 /// Half a round post's side, as SMLib holds it: its half circles are each two arcs, split at the
 /// cylinder's seam (35.12° round), so the loop has six edges but four corners. The seam vertices,
 /// where the loop runs straight on, are not corners of the region: one patch on four sides, each
@@ -632,7 +736,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0, &|| false).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
@@ -662,6 +766,106 @@ fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
         .collect::<Vec<_>>();
     let result = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &[Vec3::new(5.0, 5.0, 3.0)], crown: 0.05, ..spec() });
     assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
+}
+
+/// The hole at the blended corner of the crowned plate (#38006): the plate's corner is rounded
+/// R40 about (−110, −110), crowned by the cubic (−150, 25), (−115, 30), (−102, 30), (−90, 30)
+/// in (x, z) swept along both sides. The loop: the round's arc at z = 25 from (−150, −110, 25)
+/// to (−110, −150, 25); up the side on the crown of y's side; the R20 arc at z = 30 from
+/// (−70, −90, 30) to (−90, −70, 30); down the side on the crown of x's side. Each slanted side is
+/// the crown's curve over a straight line of the plan, so it is the cubic itself in all three
+/// coordinates (y = −110 + ⅔·(x + 150)).
+fn crown_corner() -> Vec<IsoEdge> {
+    let side = [[-150.0, -110.0, 25.0], [-115.0, -260.0 / 3.0, 30.0], [-102.0, -78.0, 30.0], [-90.0, -70.0, 30.0]];
+    let cubic = |points: Vec<Vec3>| IsoEdge { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points, weights: None };
+    let turn = [std::f64::consts::PI, 1.5 * std::f64::consts::PI];
+    vec![
+        arc(frame(Vec3::new(-110.0, -110.0, 25.0), Vec3::X, Vec3::Y), 40.0, turn, false),
+        cubic(side.iter().map(|[x, y, z]| Vec3::new(*y, *x, *z)).collect()),
+        arc(frame(Vec3::new(-70.0, -70.0, 30.0), Vec3::X, Vec3::Y), 20.0, turn, true),
+        cubic(side.iter().rev().map(|[x, y, z]| Vec3::new(*x, *y, *z)).collect()),
+    ]
+}
+
+/// The faces round [`crown_corner`], met G2: the crown `z = f(x)` (or `f(y)`) beside the slanted
+/// sides, the flat top beside the R20 arc, and nothing (G0) at the R40 arc. On the cubic at `s`,
+/// with `r = 1 − s`: `x′ = 3(35r² + 26rs + 12s²)`, `z′ = 15r²`, `x″ = −6(22r + s)`,
+/// `z″ = −30r`, so `f′ = z′/x′` and `f″ = (z″x′ − x″z′)/x′³`; the graph's normal is
+/// `(−f′, 0, 1)/L`, `L = |(f′, 0, 1)|`, and its second form `f″/L · vₓ²`.
+fn crown_beside(edges: &[IsoEdge]) -> impl FnMut(usize, &[f64]) -> Result<Vec<Option<Across>>, String> + '_ {
+    move |k, ts| {
+        ts.iter()
+            .map(|&t| {
+                if k == 0 {
+                    return Ok(None);
+                }
+                let p = eval_edge_h(&edges[k], t).unwrap().project().unwrap();
+                // The axis the crown varies along, and its slope and bend there.
+                let (axis, slope, bend) = if k == 2 {
+                    (Vec3::X, 0.0, 0.0)
+                } else {
+                    let s = if k == 1 { t } else { 1.0 - t };
+                    let r = 1.0 - s;
+                    let (dx, dz) = (3.0 * (35.0 * r * r + 26.0 * r * s + 12.0 * s * s), 15.0 * r * r);
+                    let (ddx, ddz) = (-6.0 * (22.0 * r + s), -30.0 * r);
+                    (if k == 1 { Vec3::Y } else { Vec3::X }, dz / dx, (ddz * dx - ddx * dz) / (dx * dx * dx))
+                };
+                let length = Vec3::new(slope, 0.0, 1.0).len();
+                let normal = (Vec3::Z - axis * slope) * (1.0 / length);
+                let cross = normal.cross(edges[k].tangent(t).unwrap()).normalized().unwrap();
+                let leave = if cross.dot(Vec3::new(-105.0, -105.0, p.z) - p) < 0.0 { cross * -1.0 } else { cross };
+                let (a, b) = (normal.cross(leave).dot(axis), leave.dot(axis));
+                let c = bend / length;
+                let mut forms = [[0.0; MAX_CONTINUITY + 1]; MAX_CONTINUITY - 1];
+                forms[0] = [c * a * a, 2.0 * c * a * b, c * b * b, 0.0, 0.0];
+                Ok(Some(Across { leave, normal, bend: None, jet: Some(crate::linkage::Jet { order: 2, forms }) }))
+            })
+            .collect()
+    }
+}
+
+/// Where the R40 arc leaves (−150, −110, 25) along −y it curves towards +x by 1/40, and the
+/// crown there has the normal `(−1, 0, 7)/√50` (slope 1/7) and no curvature along y: the arc's
+/// normal curvature `−1/(40·√50) = −0.0035` is not the face's 0, so no surface holding the arc is
+/// G2 to the crown there. At (−90, −70, 30) the crown is level and straight, and the level R20 arc
+/// lies on the flat top's plane curving within it: nothing is capped.
+#[test]
+fn a_g0_edge_that_curves_off_the_face_beside_caps_its_corner_at_g1() {
+    let edges = crown_corner();
+    let mut beside = crown_beside(&edges);
+    let angle = 0.05f64.to_radians();
+    let at = beside(3, &[1.0]).unwrap()[0].unwrap();
+    let points = edges[0].ring_points();
+    let ring = RingEdge { degree: edges[0].degree, knots: &edges[0].knots, points: &points };
+    let got = ring.curvature_beside(edges[0].domain()[0], &at.jet.unwrap(), at.normal, at.leave).unwrap();
+    assert!(got.out_of_plane < 1e-12, "{got:?}");
+    assert!((got.excess - 1.0 / (40.0 * Vec3::new(1.0, 0.0, 7.0).len())).abs() < 1e-12, "{got:?}");
+    assert_eq!(edge_agreement(&at, &edges[0], edges[0].domain()[0], 100.0, angle), 1);
+    let at = beside(3, &[0.0]).unwrap()[0].unwrap();
+    assert_eq!(edge_agreement(&at, &edges[2], edges[2].domain()[1], 100.0, angle), usize::MAX);
+}
+
+/// Asked G2 up to the R40 arc's corners, the fit folded its control net along that arc and Stitch
+/// refused the patch (#38006). Asked G1 near those corners only, every row and column of the net
+/// goes on the way it was going: no leg turns back past a right angle.
+#[test]
+fn a_patch_capped_at_its_g0_edge_has_a_net_that_does_not_turn_back() {
+    let edges = crown_corner();
+    let fill = iso_fill_at_edges(&edges, &mut crown_beside(&edges), &spec(), &|| false).unwrap().unwrap();
+    assert_eq!(fill.patches.len(), 1);
+    assert!(fill.achieved.normal_excess <= spec().angle_tol);
+    // The two corners of the R40 arc.
+    assert_eq!(fill.achieved.edge_corners, 2);
+    let surface = &fill.patches[0].surface;
+    let [nu, nv] = surface.count();
+    let at = |i: usize, j: usize| surface.point(i, j).project().unwrap();
+    let rows = (0..nv).map(|j| (0..nu).map(|i| at(i, j)).collect::<Vec<_>>());
+    let columns = (0..nu).map(|i| (0..nv).map(|j| at(i, j)).collect::<Vec<_>>());
+    for line in rows.chain(columns) {
+        for w in line.windows(3) {
+            assert!((w[1] - w[0]).dot(w[2] - w[1]) > 0.0, "the net turns back at {:?}", w[1]);
+        }
+    }
 }
 
 #[test]
