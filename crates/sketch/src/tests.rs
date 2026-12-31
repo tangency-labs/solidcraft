@@ -9138,6 +9138,53 @@ fn a_circle_that_touches_a_closed_spline_or_a_conic_leaves_both_areas() {
     }
 }
 
+/// #43948: a circle made tangent to a closed spline at one of the points it is drawn through. Of each of
+/// these the search with touches lost the circle's area, or took the spline and the circle for one.
+/// Both areas are found, or none is, which Extrude says.
+#[test]
+fn a_circle_tangent_to_a_closed_spline_at_its_point_never_loses_an_area_unsaid() {
+    let cases = [
+        (true, [(16.73, 0.0), (4.52, 14.34), (-12.63, 8.32), (-12.01, -8.75), (4.95, -14.87)], (13.729908958585684, -0.049999889485974065), 3.0),
+        (true, [(14.13, 0.0), (4.71, 14.96), (-11.93, 8.62), (-11.57, -7.96), (4.47, -14.62)], (-8.27, -5.69), 4.0),
+        (true, [(14.77, 0.0), (4.4, 13.06), (-12.34, 9.57), (-12.65, -8.38), (4.64, -14.41)], (-8.821042624292124, 6.580790759507669), 4.61),
+        (true, [(13.08, 0.0), (4.92, 13.29), (-11.47, 7.96), (-12.93, -9.85), (4.25, -14.06)], (9.619870062662573, -0.04999977488313508), 3.46),
+        (true, [(14.41, 0.0), (5.14, 13.52), (-11.23, 9.42), (-13.08, -8.34), (4.25, -12.74)], (4.02321706558672, 10.737645200097264), 3.0),
+        (true, [(15.29, 0.0), (4.96, 15.08), (-12.84, 7.79), (-13.54, -8.16), (4.89, -15.21)], (4.237471610312207, 12.734301486606876), 2.45),
+        (true, [(16.45, 0.0), (4.64, 13.78), (-12.45, 9.87), (-10.74, -7.67), (4.37, -14.12)], (-9.194427189814759, 7.545661578098708), 4.0),
+        (false, [(13.54, 0.0), (4.9, 15.73), (-10.72, 7.69), (-13.74, -8.72), (5.02, -12.69)], (-16.27, -10.33), 3.0),
+        (false, [(15.73, 0.0), (4.21, 13.22), (-13.12, 8.75), (-11.31, -8.75), (5.04, -15.7)], (-15.592215756999957, 10.451569632699304), 3.0),
+        (false, [(16.09, 0.0), (4.5, 13.72), (-13.3, 7.9), (-11.04, -9.44), (4.43, -14.03)], (20.18, 0.0), 4.09),
+        (false, [(14.04, 0.0), (4.32, 15.89), (-11.19, 8.06), (-11.81, -9.1), (4.75, -14.54)], (6.037509012157891, -18.32441499552202), 4.0),
+        (false, [(14.66, 0.0), (4.65, 14.49), (-10.96, 9.0), (-12.28, -9.92), (4.1, -15.69)], (5.942375658472727, 18.665228944044344), 4.37),
+        (false, [(14.69, 0.0), (5.02, 12.69), (-13.47, 9.23), (-13.62, -7.9), (4.18, -14.42)], (-16.9787547787297, -10.082479167534308), 4.0),
+        (false, [(16.6, 0.0), (4.36, 13.3), (-12.11, 9.19), (-10.72, -8.69), (5.14, -13.99)], (-14.530164569110278, 10.960123977153374), 3.0),
+        (false, [(13.94, 0.0), (5.11, 14.65), (-11.08, 8.03), (-13.21, -9.15), (4.75, -16.15)], (6.052769756047094, 17.49641043986685), 3.0),
+        (false, [(14.39, 0.0), (4.41, 13.3), (-13.21, 8.25), (-12.7, -8.66), (4.09, -15.15)], (5.482837877604078, -19.55696011163059), 4.62),
+        (false, [(14.5, 0.0), (4.74, 13.9), (-11.11, 8.02), (-11.18, -8.41), (4.39, -12.42)], (-13.549894171604501, -10.24992038692586), 3.0),
+        (false, [(16.6, 0.0), (4.92, 14.12), (-11.42, 9.16), (-12.41, -8.96), (4.7, -15.87)], (-14.54, 11.66), 4.0),
+        (false, [(15.01, 0.0), (4.88, 12.76), (-12.04, 7.81), (-12.83, -7.85), (4.76, -15.28)], (18.008889517242203, 0.19999588936767485), 3.0),
+    ];
+    for (inside, pts, (x, y), r) in cases {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<usize> = pts.map(|(x, y)| sk.add_point(v(x, y), None).unwrap()).to_vec();
+        pts.push(pts[0]);
+        let s = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        let c = sk.add_circle(v(x, y), r, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Tangent { a: s, b: c }, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        let mut alone = sk.clone();
+        alone.curves[c].construction = true;
+        let whole: f64 = find_profiles(&alone).iter().map(|p| p.area).sum();
+        let r = sk.radius(c).unwrap();
+        let round = r * r * PI;
+        let mut areas: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+        areas.sort_by(f64::total_cmp);
+        let rest = if inside { whole - round } else { whole };
+        let right = areas.len() == 2 && (areas[0] - round).abs() < 0.01 && (areas[1] - rest).abs() < 0.01;
+        assert!(right || areas.is_empty(), "at ({x}, {y}): {areas:?} for {round}, {rest}");
+    }
+}
+
 /// #43948: a line that touches the ellipse, the side of a triangle outside it, leaves both areas too.
 #[test]
 fn a_line_that_touches_an_ellipse_anywhere_leaves_both_areas() {

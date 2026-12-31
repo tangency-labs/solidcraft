@@ -2598,8 +2598,10 @@ fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cach
     // The whole sketch again, not only the curves beside the touch: with one area left out and another
     // kept, an extrusion of all of them would leave the one out without a message.
     let (crossing, ..) = search_touching(sk, max_edges, split, cached, listing, false);
-    let clear =
-        !crowded && found.profiles.iter().all(|p| corners_fit(&p.region, 2.0 * NODE_TOL)) && nothing_lost(&found.profiles, &crossing.profiles);
+    let clear = !crowded
+        && found.profiles.iter().all(|p| corners_fit(&p.region, 2.0 * NODE_TOL))
+        && nothing_lost(&found.profiles, &crossing.profiles)
+        && circles_apart(sk, &found.profiles);
     if clear { found } else { crossing }
 }
 
@@ -2622,6 +2624,40 @@ fn nothing_lost(found: &[Profile], crossing: &[Profile]) -> bool {
     area(found) >= area(crossing) - moved
         && found.len() >= drawn.len()
         && drawn.iter().all(|p| beside(p).iter().all(|q| found.iter().any(|f| f.contains(*q))))
+}
+
+/// Whether each circle that no other curve crosses is filled by areas of its own, none of which runs on
+/// past it. Beside a closed spline a touch at one of its points can leave a circle in it with no area, or
+/// take the spline and a circle outside it for one: the search without touches has no area there, so
+/// [`nothing_lost`] sees neither (#43948).
+fn circles_apart(sk: &Sketch, found: &[Profile]) -> bool {
+    let round = |ci: usize| match sk.curves.get(ci)?.kind {
+        CurveKind::Circle { c, r } => Some((sk.point(c)?, r)),
+        _ => None,
+    };
+    let curves = searched_curves(sk);
+    if !curves.iter().any(|&ci| round(ci).is_some()) {
+        return true;
+    }
+    let along = |s: &Seg2| [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| s.point_at(t));
+    let points: Vec<(usize, Vec<Vec2>)> = curves.iter().map(|&ci| (ci, sk.segs(ci).iter().flat_map(along).collect())).collect();
+    curves.iter().all(|&ci| {
+        let Some((c, r)) = round(ci) else { return true };
+        let crosses = |pts: &[Vec2]| {
+            let side = |out: f64| pts.iter().any(|p| (p.dist(c) - r) * out > TOLD_APART);
+            side(1.0) && side(-1.0)
+        };
+        if points.iter().any(|(other, pts)| *other != ci && crosses(pts)) {
+            return true;
+        }
+        // Just inside the circle, at places no drawing puts a corner or a chord on purpose.
+        let within = |p: &Profile| p.region.outer.segs.iter().flat_map(|s| [s.start(), s.point_at(0.5)]).all(|q| q.dist(c) <= r + TOLD_APART);
+        let rim = sk.segs(ci);
+        rim.iter().flat_map(|s| [0.137, 0.459, 0.823].map(|t| s.point_at(t))).all(|q| {
+            let q = c + (q - c) * 0.99;
+            found.iter().any(|p| within(p) && p.contains(q))
+        })
+    })
 }
 
 thread_local! {
