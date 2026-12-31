@@ -35,7 +35,7 @@ fn block() -> Body {
 const ABC: f64 = 6000.0;
 
 /// R(z) = base + (top-base) z/H. The frustum volume is
-/// pi H (base² + base top + top²)/3. Subtract integral_floor^H overlap(R(z), r, D) dz.
+/// pi H (base² + base top + top²)/3. Subtract `integral_floor^H overlap(R(z), r, D) dz`.
 /// This quadrature evaluates that hand-derived cross-section formula, not kernel output.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn bored_frustum_volume(base: f64, top: f64, height: f64, r: f64, d: f64, floor: f64) -> f64 {
