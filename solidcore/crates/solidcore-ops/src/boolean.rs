@@ -36,7 +36,9 @@ use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::api_queries::{longest_side, nearest_face_distances};
+use solidcore::query::api_queries::{
+    longest_side, nearest_face_distances, surface_closest_point, whole_face_box,
+};
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -55,6 +57,7 @@ use solidcore::topology::brep::p9::boundary_reach_of_vertex;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
+use solidcore::topology::face::p2::surface as face_surface;
 use solidcore::topology::face::p4::at_faces_between_voids;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::BrepId;
@@ -1916,8 +1919,8 @@ impl Witnesses {
     /// the largest of its own tolerance and the two bodies', and at [`CLEAR_OF_SIDE`] of the longer
     /// operand's longest side, is a point the result holds and
     /// that operand does not (the points around it too: [`void_around`], and no face
-    /// near it: [`off_boundary`]): the result keeps material outside it, and an intersection of the
-    /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
+    /// near it: [`off_boundary`], [`off_surfaces`]): the result keeps material outside it, and an
+    /// intersection of the operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
     /// difference, whose witnesses stand for the void, and for operands that are not all solids.
     ///
     /// The vertex is located in the operand as it was given, never in the result, so nothing
@@ -1945,9 +1948,18 @@ impl Witnesses {
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &points);
             for (&(at, reach), l) in points.iter().zip(located) {
-                if in_void(&l)
-                    && void_around(k, &check.against, at, reach)
-                    && off_boundary(k, &check.against, at, reach)?
+                if !in_void(&l) || !void_around(k, &check.against, at, reach) {
+                    continue;
+                }
+                // The boolean shares what it remembers of the faces it splits with the operand kept
+                // here, and a point on a ball was then placed outside it: a copy of its own is asked
+                // again, as in [`Witnesses::first_kept`].
+                let mut own = brep_copy(k, &check.against)?;
+                let again = locate_points_with_tolerances(k, &own, &[(at, reach)]);
+                if again.iter().all(in_void)
+                    && void_around(k, &own, at, reach)
+                    && off_boundary(k, &mut own, at, reach)?
+                    && off_surfaces(k, &own, at, reach)?
                 {
                     return Ok(Some(at));
                 }
@@ -2110,11 +2122,10 @@ fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
 ///
 /// # Errors
 /// A cancellation or a spent work budget.
-fn off_boundary(k: &mut Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
-    let mut b = b.clone_sharing_surface_caches();
+fn off_boundary(k: &mut Kernel, b: &mut Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
     let faces = b.face_list().to_vec();
     let id = BrepId::from_index(0);
-    match nearest_face_distances(k, &mut b, id, &faces, &[at.into()], 0.0) {
+    match nearest_face_distances(k, b, id, &faces, &[at.into()], 0.0) {
         Ok(near) => Ok(near
             .first()
             .and_then(Option::as_ref)
@@ -2122,6 +2133,35 @@ fn off_boundary(k: &mut Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelRes
         Err(stop) if stop.is_cancelled() => Err(stop),
         Err(_) => Ok(false),
     }
+}
+
+/// Not upstream (#38144): whether `at` lies more than `reach` off the surface of every face of `b`
+/// whose box holds it, wherever that face is trimmed. A face can be read as not there: most of a
+/// chamfer 0.04 mm wide in the bore of a tube was, and the corner of an intersection on its cone
+/// lay in the void by every reading of the body, 0.01 mm from the nearest face. Only a face whose
+/// box holds the point can be the one it lies on: the corner of a cube beside a box, level with
+/// the box's top, is on that plane and still outside. A distance that is not known is no evidence.
+///
+/// # Errors
+/// A cancellation; a read of the B-rep.
+fn off_surfaces(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
+    let at = Point3::from(at);
+    for &face in b.face_list() {
+        match whole_face_box(k, b, face) {
+            Ok(held) if held.is_defined() && !held.contains_point(at, reach) => continue,
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            _ => {}
+        }
+        let Some(surface) = face_surface(b, face)? else {
+            return Ok(false);
+        };
+        match surface_closest_point(k, surface, at) {
+            Ok(near) if near.closest.distance > reach => {}
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// How many zone tolerances from an operand a vertex of an intersection lies before it proves
