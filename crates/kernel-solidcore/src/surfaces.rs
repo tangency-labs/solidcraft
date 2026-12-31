@@ -8184,7 +8184,7 @@ mod tests {
             for orientation in [crate::SweepOrientation::Parallel, crate::SweepOrientation::Perpendicular] {
                 let options = crate::SweepOptions { orientation, ..crate::SweepOptions::default() };
                 for path in [&one, &three] {
-                    let at = format!("{degrees} degrees, {orientation:?}, {} lines", path.len());
+                    let at = format!("{degrees} degrees, {:?}, {} lines", options.orientation, path.len());
                     let sheet = sweep_sheet_whole_curves(&upright, std::slice::from_ref(&wave), path, &options, &one_curve)
                         .unwrap_or_else(|e| panic!("{at}: {e}"));
                     assert_eq!((faces_from(&sheet), sheet.edge_count()), (vec![vec![0, 1, 2, 3]], 4), "{at}");
