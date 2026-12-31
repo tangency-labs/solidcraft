@@ -2103,12 +2103,17 @@ fn law_in_one_blend(
 ) -> Result<Option<Body>> {
     let mut chains = Vec::with_capacity(edges.len());
     let mut chain_starts = Vec::with_capacity(edges.len());
+    let mut chain_ends: Vec<Option<[Vec3; 2]>> = Vec::with_capacity(edges.len());
     let mut taken: Vec<usize> = Vec::new();
     for (idx, p) in edges.iter().enumerate() {
         let picked = kernel::pick_edges(body, &[kernel::EdgePick::Point(*p)])?;
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
+        let ends = fillet_pick_endpoints(body, *p, tangent_chain).and_then(|[v0, v1]| {
+            let (p0, p1) = (body.vertex_point(v0)?, body.vertex_point(v1)?);
+            (p0.is_finite() && p1.is_finite()).then_some([p0, p1])
+        });
         if tangent_chain && !kernel::tangent_chain_closes(body, *p)? {
             taken.extend(kernel::tangent_chain_edges(body, &[*p])?);
             chains.push(kernel::tangent_chain(body, &[*p])?);
@@ -2117,6 +2122,7 @@ fn law_in_one_blend(
             chains.push(vec![*p]);
         }
         chain_starts.push(starts.get(idx).copied().unwrap_or(start));
+        chain_ends.push(ends);
     }
     if chains.len() < 2 {
         return Ok(None);
@@ -2124,9 +2130,29 @@ fn law_in_one_blend(
     let blend_start = if starts.is_empty() || chain_starts.is_empty() {
         start
     } else {
-        let sum = chain_starts.iter().copied().fold(Vec3::ZERO, |acc, v| acc + v);
-        let avg = sum * (1.0 / chain_starts.len() as f64);
-        if avg.is_finite() { avg } else { start }
+        // The joint-blend kernel call takes one `start` point for all chains: pick a single point
+        // that selects the same end as each chain's own resolved start, or skip the joint fallback
+        // so no chain's radius law is reversed.
+        let agrees = |cand: Vec3| -> bool {
+            if !cand.is_finite() {
+                return false;
+            }
+            chain_ends.iter().zip(&chain_starts).all(|(ends, &wanted)| {
+                let Some([p0, p1]) = ends else { return true };
+                let scale = p0.dist(*p1).max(1.0);
+                let (w0, w1) = (p0.dist(wanted), p1.dist(wanted));
+                if (w0 - w1).abs() <= scale * 1e-9 {
+                    return true;
+                }
+                let (c0, c1) = (p0.dist(cand), p1.dist(cand));
+                (c0 - c1).abs() > scale * 1e-9 && (c0 < c1) == (w0 < w1)
+            })
+        };
+        let avg = chain_starts.iter().copied().fold(Vec3::ZERO, |acc, v| acc + v) * (1.0 / chain_starts.len() as f64);
+        let Some(chosen) = [avg, start].into_iter().chain(chain_starts.iter().copied()).find(|&cand| agrees(cand)) else {
+            return Ok(None);
+        };
+        chosen
     };
     Ok(Some(kernel::fillet_variable_spline_chains(body, &chains, blend_start, law)?))
 }
@@ -22825,32 +22851,15 @@ fn fillet_start_name_on(mb: &ModelBody, vertices: &crate::naming::VertexNameInde
     vertices.names.get(chosen).filter(|n| !n.is_empty()).cloned()
 }
 
-/// Persistent vertex name of the corner nearest `start` on `mb` (used when a variable or spline
-/// fillet is defined by `faces` without explicit `edges`).
+/// Persistent vertex name when `start` lies on a vertex of `mb` (used for a variable or spline
+/// fillet defined by `faces` without explicit `edges`). An interior start point not on a vertex is
+/// left unnamed so it never snaps to a corner that would reverse a boundary edge.
 fn nearest_vertex_name_on(mb: &ModelBody, start: Vec3) -> Option<String> {
     if mb.body.is_mesh() || !start.is_finite() {
         return None;
     }
-    let vertices = crate::naming::vertex_name_index(mb);
-    if let Some(v) = crate::naming::vertex_index_at(mb, start) {
-        return vertices.names.get(v).filter(|n| !n.is_empty()).cloned();
-    }
-    let mut ranked: Vec<(f64, usize)> = (0..mb.body.topology().vertex_count())
-        .filter(|v| vertices.incident.get(*v).is_some_and(|fs| !fs.is_empty()))
-        .filter_map(|v| {
-            let pt = mb.body.vertex_point(v).filter(|p| p.is_finite())?;
-            let d = pt.dist(start);
-            d.is_finite().then_some((d, v))
-        })
-        .collect();
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let &(d0, v0) = ranked.first()?;
-    if let Some(&(d1, _)) = ranked.get(1)
-        && (d1 - d0).abs() <= mb.body.size().max(1.0) * 1e-9
-    {
-        return None;
-    }
-    vertices.names.get(v0).filter(|n| !n.is_empty()).cloned()
+    let v = crate::naming::vertex_index_at(mb, start)?;
+    crate::naming::vertex_name_index(mb).names.get(v).filter(|n| !n.is_empty()).cloned()
 }
 
 /// Persistent names of the start-end vertices for a variable or spline fillet (`FeatureKind::Fillet`),
@@ -23031,10 +23040,43 @@ fn resolved_fillet_starts(mb: &ModelBody, f: &Feature, edges: &[Vec3], on_body: 
         .collect()
 }
 
-/// Where each picked edge's radius-law `start` end sits on `st` (the model before `f`), indexed by
-/// saved edge pick (or a single entry for face-picked variable/spline fillets). Used by pattern and
-/// mirror replay to move the live start point before applying the copy transform.
-fn followed_fillet_starts_by_pick(doc: &Document, st: &ModelState, f: &Feature) -> Vec<Option<Vec3>> {
+/// Resolve the stored start vertex for a face-picked variable or spline fillet on `st`, using the
+/// same exact lookup + endpoint-face fallback that normal evaluation uses.
+fn resolve_face_fillet_start(
+    st: &ModelState,
+    f: &Feature,
+    body: &Option<crate::BodyName>,
+    faces: &[crate::FacePick],
+    saved_start: Vec3,
+    tangent_chain: bool,
+) -> Option<Vec3> {
+    let name = f.fillet_start_names.first().filter(|n| !n.is_empty())?;
+    for (slot, face) in faces.iter().enumerate() {
+        let Ok((ti, fi)) = fillet_face(st, f, body, slot, face) else { continue };
+        let Some(mb) = st.bodies.get(ti) else { continue };
+        if let Ok(hit) = crate::name_lookup::locate_vertex(mb, name, saved_start) {
+            return Some(hit.point);
+        }
+        let topology = mb.body.topology();
+        for edge in 0..topology.edge_count() {
+            let adjacent = topology.edge_faces(edge);
+            if adjacent.len() > 1
+                && adjacent.contains(&fi)
+                && let Ok(Some(mid)) = kernel::edge_middle(&mb.body, edge)
+                && let Some(pt) = resolve_fillet_start_opt(mb, saved_start, name, mid, tangent_chain)
+            {
+                return Some(pt);
+            }
+        }
+    }
+    None
+}
+
+/// For pattern and mirror replay of a variable or spline fillet `f`, resolve the live start point
+/// on `st` (the state before `f`) for each edge middle in `found` (`st.blend_edges[f.id]` order).
+/// Entries whose pick had no resolvable start name stay `None` so replay falls back to `f`'s saved
+/// `start` point rather than borrowing another pick's start.
+fn followed_fillet_starts_for_found(doc: &Document, st: &ModelState, f: &Feature, found: &[Vec3]) -> Vec<Option<Vec3>> {
     let FeatureKind::Fillet {
         edges,
         faces,
@@ -23046,46 +23088,115 @@ fn followed_fillet_starts_by_pick(doc: &Document, st: &ModelState, f: &Feature) 
     else {
         return Vec::new();
     };
-    if f.fillet_start_names.iter().all(String::is_empty) {
+    if f.fillet_start_names.iter().all(String::is_empty) || found.is_empty() {
         return Vec::new();
     }
-    if !edges.is_empty() {
-        let mut out = vec![None; edges.len()];
-        let Ok((_, found)) = resolve_saved_picks(doc, st, f, edges, body) else { return out };
-        for (ti, points) in found {
-            let Some(mb) = st.bodies.get(ti) else { continue };
-            for (i, q) in points {
-                if out.get(i).is_some_and(Option::is_some) {
+    if edges.is_empty() {
+        let face_start = resolve_face_fillet_start(st, f, body, faces, start.0, *tangent_chain);
+        return vec![face_start; found.len()];
+    }
+    let Ok((_, resolved_groups)) = resolve_saved_picks(doc, st, f, edges, body) else {
+        return Vec::new();
+    };
+    // Map each resolved (body_index, edge_index) on `st` to that pick's own resolved start point.
+    let mut by_edge: BTreeMap<(usize, usize), Option<Vec3>> = BTreeMap::new();
+    let mut body_indices: Vec<usize> = Vec::new();
+    for (ti, points) in resolved_groups {
+        let Some(mb) = st.bodies.get(ti) else { continue };
+        if !body_indices.contains(&ti) {
+            body_indices.push(ti);
+        }
+        for (i, q) in points {
+            let Some(&edge) = kernel::blend_edges(&mb.body, &[q]).ok().and_then(|es| es.first().copied()).as_ref() else {
+                continue;
+            };
+            let resolved =
+                f.fillet_start_names.get(i).filter(|n| !n.is_empty()).and_then(|name| resolve_fillet_start_opt(mb, start.0, name, q, *tangent_chain));
+            by_edge.entry((ti, edge)).or_insert(resolved);
+        }
+    }
+    found
+        .iter()
+        .map(|&p| {
+            // Find which body in `body_indices` holds edge middle `p` (preferring exact edge hit).
+            let mut best: Option<(f64, Option<Vec3>)> = None;
+            for &ti in &body_indices {
+                let Some(mb) = st.bodies.get(ti) else { continue };
+                let Some(edge) = kernel::blend_edges(&mb.body, &[p]).ok().and_then(|es| es.first().copied()) else {
                     continue;
-                }
-                let Some(name) = f.fillet_start_names.get(i).filter(|n| !n.is_empty()) else { continue };
-                if let Some(pt) = resolve_fillet_start_opt(mb, start.0, name, q, *tangent_chain)
-                    && let Some(slot) = out.get_mut(i)
-                {
-                    *slot = Some(pt);
+                };
+                if let Some(&val) = by_edge.get(&(ti, edge)) {
+                    let dist = kernel::edge_middle(&mb.body, edge).ok().flatten().map_or(f64::INFINITY, |m| m.dist(p));
+                    if best.is_none_or(|(bd, _)| dist < bd) {
+                        best = Some((dist, val));
+                    }
                 }
             }
-        }
-        return out;
-    }
-    if !faces.is_empty()
-        && let Some(name) = f.fillet_start_names.first().filter(|n| !n.is_empty())
-        && let Some(face) = faces.first()
-        && let Ok((ti, _)) = fillet_face(st, f, body, 0, face)
-        && let Some(mb) = st.bodies.get(ti)
-        && let Ok(hit) = crate::name_lookup::locate_vertex(mb, name, start.0)
-    {
-        return vec![Some(hit.point)];
-    }
-    Vec::new()
+            best.and_then(|(_, v)| v)
+        })
+        .collect()
 }
 
 /// Where the radius law's `start` end of the variable or spline fillet `f` sits on the bodies in
 /// `st`, the model as it was before `f`, as its evaluation finds it (#40866). `None` when `f` has
-/// no stored start vertex names or none resolves, and the saved `start` point stands. The Fillet
-/// editor reads this so Swap Ends matches the live end after upstream edits.
+/// no stored start vertex names, none resolves, or a multi-edge fillet's first resolved endpoint
+/// would reverse another picked edge (in which case the Fillet editor preserves the saved `start`
+/// point via `kept_start`).
 pub fn followed_fillet_start(doc: &Document, st: &ModelState, f: &Feature) -> Result<Option<Vec3>> {
-    Ok(followed_fillet_starts_by_pick(doc, st, f).into_iter().flatten().next())
+    let FeatureKind::Fillet {
+        edges,
+        faces,
+        body,
+        tangent_chain,
+        style: crate::FilletStyle::Variable { start, .. } | crate::FilletStyle::Spline { start, .. },
+        ..
+    } = &f.kind
+    else {
+        return Ok(None);
+    };
+    if f.fillet_start_names.iter().all(String::is_empty) {
+        return Ok(None);
+    }
+    if edges.is_empty() {
+        return Ok(resolve_face_fillet_start(st, f, body, faces, start.0, *tangent_chain));
+    }
+    let (_, found) = resolve_saved_picks(doc, st, f, edges, body)?;
+    // Collect `(pick_index, resolved_start, edge_endpoints)` for every resolved edge pick.
+    let mut entries: Vec<(usize, Option<Vec3>, Option<[Vec3; 2]>)> = Vec::new();
+    for (ti, points) in found {
+        let Some(mb) = st.bodies.get(ti) else { continue };
+        for (i, q) in points {
+            if entries.iter().any(|(idx, ..)| *idx == i) {
+                continue;
+            }
+            let resolved =
+                f.fillet_start_names.get(i).filter(|n| !n.is_empty()).and_then(|name| resolve_fillet_start_opt(mb, start.0, name, q, *tangent_chain));
+            let ends = fillet_pick_endpoints(&mb.body, q, *tangent_chain).and_then(|[v0, v1]| {
+                let (p0, p1) = (mb.body.vertex_point(v0)?, mb.body.vertex_point(v1)?);
+                (p0.is_finite() && p1.is_finite()).then_some([p0, p1])
+            });
+            entries.push((i, resolved, ends));
+        }
+    }
+    entries.sort_by_key(|(i, ..)| *i);
+    let Some(first_start) = entries.iter().find_map(|(_, pt, _)| *pt) else {
+        return Ok(None);
+    };
+    // For multi-edge fillets, only substitute the first edge's endpoint if it agrees with every
+    // other edge's own resolved start; otherwise let the editor keep the saved off-endpoint `start`.
+    for (_, wanted_opt, ends_opt) in &entries {
+        let (Some(wanted), Some([p0, p1])) = (wanted_opt, ends_opt) else { continue };
+        let scale = p0.dist(*p1).max(1.0);
+        let (w0, w1) = (p0.dist(*wanted), p1.dist(*wanted));
+        if (w0 - w1).abs() <= scale * 1e-9 {
+            continue;
+        }
+        let (c0, c1) = (p0.dist(first_start), p1.dist(first_start));
+        if (c0 - c1).abs() <= scale * 1e-9 || (c0 < c1) != (w0 < w1) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first_start))
 }
 
 /// The saved picks of blend `f` on the bodies in `st`: those lost, and per body those found, each
@@ -39471,9 +39582,10 @@ fn replay_planned(
             let copied = (blends_only && st.blend_edges.contains_key(&src.id))
                 .then(|| CopiedEdges::new(inputs.before(sources, src).ok(), body.as_deref(), &found));
             // For a variable or spline fillet whose start end follows a persistent vertex, resolve
-            // the live start end(s) on the state before `src` so each copy transforms the live end.
+            // the live start end(s) on the state before `src` in `found` order so each copy
+            // transforms its own live start end (or falls back to `src`'s saved start point).
             let src_starts: Vec<Option<Vec3>> = if !src.fillet_start_names.is_empty() {
-                inputs.before(sources, src).ok().map(|before| followed_fillet_starts_by_pick(doc, before, src)).unwrap_or_default()
+                inputs.before(sources, src).ok().map(|before| followed_fillet_starts_for_found(doc, before, src, &found)).unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -39659,13 +39771,21 @@ fn replay_planned(
                                 moved
                             };
                             let copy = moved_blend(src, m);
-                            let moved_starts: Vec<Vec3> = if src_starts.iter().any(Option::is_some) {
-                                let fallback = src_starts.iter().copied().flatten().next();
+                            let saved_src_start = match &src.kind {
+                                FeatureKind::Fillet {
+                                    style: crate::FilletStyle::Variable { start, .. } | crate::FilletStyle::Spline { start, .. },
+                                    ..
+                                } => Some(start.0),
+                                _ => None,
+                            };
+                            let moved_starts: Vec<Vec3> = if src_starts.iter().any(Option::is_some)
+                                && let Some(saved_start) = saved_src_start
+                            {
                                 idx.iter()
-                                    .filter_map(|&i| {
-                                        let at = src_starts.get(i).copied().flatten().or(fallback)?;
+                                    .map(|&i| {
+                                        let at = src_starts.get(i).copied().flatten().unwrap_or(saved_start);
                                         let copy_m = each.get(i).map_or(m, |(cm, _)| cm);
-                                        Some(crate::apply_point(copy_m, at))
+                                        crate::apply_point(copy_m, at)
                                     })
                                     .collect()
                             } else {

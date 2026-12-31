@@ -12338,6 +12338,12 @@ fn variable_fillet_keeps_start_end_when_box_length_changes() {
     let inspected = run(&mut reopened, "timeline.inspect", json!({"feature": fillet_id}));
     assert!(inspected["definition"].get("fillet_start_names").is_none(), "definition should omit internal bookkeeping: {inspected}");
 
+    // Re-sending the unchanged `style.start` while updating `radius2` preserves the followed +X end.
+    run(&mut reopened, "timeline.edit", json!({"feature": fillet_id, "set": {"style": {"start": [10, 0, 10], "radius2": "2.5 mm"}}}));
+    assert!(centroid_x(&reopened) > 17.5, "resending unchanged start must not flip to -X: {}", centroid_x(&reopened));
+    run(&mut reopened, "timeline.edit", json!({"feature": fillet_id, "set": {"style": {"radius2": "3 mm"}}}));
+    assert!((centroid_x(&reopened) - expected_35).abs() < 1e-4, "restored radius2 cx={}", centroid_x(&reopened));
+
     // Explicitly editing `start` to the -X end swaps the taper cleanly and updates the stored start name.
     run(&mut reopened, "timeline.edit", json!({"feature": fillet_id, "set": {"style": {"start": [0, 0, 10]}}}));
     assert!(

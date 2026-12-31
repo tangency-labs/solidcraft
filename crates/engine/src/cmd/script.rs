@@ -419,12 +419,6 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     }
     s.flush_deferred_edits();
     let st = s.model.state();
-    if need_fillet_start_names {
-        let names = solidcraft_doc::fillet_start_names_for(&st, &f.kind);
-        if names.iter().any(|n| !n.is_empty()) {
-            f.fillet_start_names = names;
-        }
-    }
     if has_edge_picks {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
@@ -523,6 +517,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
             f.piece_face_names = solidcraft_doc::offset_face_names_one_piece(&st, &f.kind, &names);
             f.sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &st, &f.kind, &names, f.component);
             f.face_names = names;
+        }
+    }
+    if need_fillet_start_names {
+        let names = solidcraft_doc::fillet_start_names_for_feature(&s.doc, &st, f);
+        if names.iter().any(|n| !n.is_empty()) {
+            f.fillet_start_names = names;
         }
     }
 }
