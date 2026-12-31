@@ -423,3 +423,62 @@ code such as H7. A dimension with a quantity (`4×`) is one entry, and the desig
 one feature it measures. A flatness with filter conditions lists them in `filters`, as its frame does.
 Dimensions of ordinary sketches are not in the answer yet: `annotation.list` has them. `standard` is a name and where it comes from, so another family of
 standards fits the same reply.
+
+## Which tolerance holds: the general tolerance of a component
+
+A component can have one general tolerance, for what has none of its own (#36553). It is saved in
+the design under `annotations.general` and set with `annotation.general.set`, or in the app with
+**General Tolerance…** in the menu of the Annotations folder, of an annotation plane or of a
+dimension on it, or by its name in the command search.
+
+```json
+{
+  "command": "annotation.general.set",
+  "params": {
+    "component": 0,
+    "sizes": {"unit": "mm", "angle_deg": 1, "ranges": [
+      {"up_to": 6, "deviation": 0.1}, {"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}
+    ]},
+    "applies_to": ["sizes", "distances", "angles"],
+    "surface": {"tolerance_mm": 0.3, "datums": [{"letters": "A"}, {"letters": "B"}], "except": [[80, 20, 15]]},
+    "text": "company standard 4711"
+  }
+}
+```
+
+A field that is left out stays as it is, and `null` takes it away. `path` reads the table from a
+CSV file instead: `up_to_mm,deviation_mm` or `up_to_in,deviation_in` in the first line, one range in
+each line after it, the last without an end, and `angle_deg,1` for angles. With `dry_run` the reply says
+what would change and nothing does. `annotation.general.clear` takes it away and
+`annotation.general.inspect` lists what each dimension and face takes. SolidCraft has no tables of
+any standard and reads no values out of a text: `ISO 2768-mK` stays words.
+
+What holds is worked out each time it is asked for and never saved, by these rules:
+
+- A dimension's own tolerance always goes first.
+- A theoretically exact or an auxiliary dimension never takes a general one.
+- The range is found by the dimension's value now, in the table's unit. A value at the end of a
+  range is in that range.
+- `sizes` are the sizes of one feature, such as a hole's diameter or the width between two faces
+  that look away from or at each other. `distances` are all other lengths, such as a step or the way from an edge to a
+  hole's centre. When the model doesn't tell which one a length is, it takes neither, and the
+  reply says that.
+- The general surface profile holds for each face of the component that has no surface profile of its own
+  and isn't in `except`. Any other tolerance on the face stands beside it. When a datum it names is missing, the reply names the
+  datum and the faces.
+- With `standard` set to `iso2768_2026` or `iso22081_2021` a table can't be for distances, since those
+  editions are only for sizes. The reply of a change to them names the dimensions that lose their
+  tolerance. Whether they are for a radius or for any angle isn't checked, and the reply says so in
+  `unchecked`.
+
+`annotation.list` gives `effective` for a dimension of a component with a general tolerance, `annotation.query` with
+`include_general`, and `annotation.check` lists each dimension that takes none. `effective` has the
+tolerance, its limits, where it is from (`source`), why (`reason`) and other tolerances of the same feature that say
+something else (`conflicts`).
+
+A drawing shows the general tolerance of the component its sheet documents in the title block's cell for
+general tolerances, before the note of its template. Text typed over that cell stays. A drawing of a
+component without one is as it was. A sheet dimension's `effective` says which tolerance holds
+for it; a chain, a baseline or ordinate set and a dimension on a flat pattern don't have it yet.
+
+A STEP export doesn't write the general tolerance, and its reply says so ([STEP PMI](formats/step-pmi.md)).
