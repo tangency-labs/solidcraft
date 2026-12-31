@@ -382,3 +382,39 @@ fn cancel_keeps_a_design_setting_changed_while_the_sketch_was_open() {
         assert!(now.units == set.units && now.materials == set.materials && now.appearances == set.appearances, "{command}: the change stays");
     }
 }
+
+#[test]
+fn cancel_keeps_a_body_renamed_and_grouped_while_the_sketch_was_open() {
+    let mut h = extrude_open();
+    sketch_two_squares(&mut h);
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.app.run("body.rename", json!({"body": body, "name": "Lid"})).unwrap();
+    h.app.run("browser.group", json!({"folder": "bodies", "name": "Kept group", "items": ["Lid"]})).unwrap();
+    h.app.start("sketch.finish");
+    h.frames(3);
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.world_state().unwrap().bodies[0].name, "Lid", "the body keeps its new name");
+    let doc = serde_json::to_string(&*h.app.session.doc).unwrap();
+    assert!(doc.contains("Kept group"), "the Browser group stays");
+}
+
+#[test]
+fn cancel_after_a_dimensioned_sketch_in_a_rolled_back_timeline_leaves_nothing() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("timeline.roll_to", json!({"position": 1})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    sketch_two_squares(&mut h);
+    h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": "10"})).unwrap();
+    h.app.start("sketch.finish");
+    h.frames(3);
+    assert!(h.app.session.doc.params.len() > doc.params.len(), "the dimension made a parameter");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert!(Arc::ptr_eq(&h.app.session.doc, &doc), "the sketch is gone");
+    assert_eq!(h.app.session.undo.len(), undo);
+}

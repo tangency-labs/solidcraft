@@ -3,8 +3,8 @@
 //! opens a sketch; finishing or cancelling the sketch brings the dialog back, with the new
 //! sketch's profile picked when it has only one (with more, the user picks). OK makes the sketch
 //! and the feature one undo step; Cancel leaves the design and its undo history as they were
-//! before New Sketch. Unless something else was changed while the dialog was back, or a setting
-//! of the design ([`same_settings`]) while its sketch was open: going back would lose it, Undo
+//! before New Sketch. Unless something else was changed while the dialog was back, or anything
+//! but the sketch ([`only_sketched`]) while its sketch was open: going back would lose it, Undo
 //! included, so Cancel then keeps the design as it is.
 //!
 //! The sketch stays a timeline entry of its own and the feature's command runs as from any other
@@ -58,34 +58,24 @@ impl InlineSketch {
         self.other_work || app.session.undo.iter().any(|step| Some(step.id) > self.back_at)
     }
 
-    /// Whether a setting was changed while the dialog was put aside: the design differs, or a
-    /// step made meanwhile (Cancel Sketch keeps what it took back as one) does.
-    fn settings_changed_aside(&self, app: &SolveApp) -> bool {
-        let differs = |doc: &Document| !same_settings(doc, &self.parked_doc);
+    /// Whether something but the sketch was changed while the dialog was put aside: the design
+    /// differs, or a step made meanwhile (Cancel Sketch keeps what it took back as one) does.
+    fn changed_aside(&self, app: &SolveApp) -> bool {
+        let differs = |doc: &Document| !only_sketched(&self.parked_doc, doc);
         differs(&app.session.doc) || app.session.undo.iter().any(|step| Some(step.id) > self.parked_at && differs(&step.doc))
     }
 }
 
-/// Whether two states of a design agree on what a person sets on it and drawing a sketch never
-/// writes: user parameters, units, materials, looks, per-body choices and saved views.
-fn same_settings(a: &Document, b: &Document) -> bool {
-    a.params.iter().filter(|p| !p.model).eq(b.params.iter().filter(|p| !p.model))
-        && a.text_params == b.text_params
-        && a.user_parameter_groups == b.user_parameter_groups
-        && a.units == b.units
-        && a.metadata == b.metadata
-        && a.materials == b.materials
-        && a.user_materials == b.user_materials
-        && a.appearances == b.appearances
-        && a.body_visual_styles == b.body_visual_styles
-        && a.edgeless_bodies == b.edgeless_bodies
-        && a.triangle_edge_bodies == b.triangle_edge_bodies
-        && a.massless_bodies == b.massless_bodies
-        && a.body_masses == b.body_masses
-        && a.named_views == b.named_views
-        && a.home_view == b.home_view
-        && a.named_selections == b.named_selections
-        && a.saved_sections == b.saved_sections
+/// Whether `now` is `then` with nothing changed but what drawing a sketch writes: new timeline
+/// features, their parameters, the ids they took and the marker moving past them.
+fn only_sketched(then: &Document, now: &Document) -> bool {
+    let is_old = |id: u64| then.feature(id).is_some();
+    let mut rest = now.clone();
+    rest.next_id = then.next_id;
+    rest.marker = now.marker.map(|m| now.features.iter().take(m).filter(|f| is_old(f.id)).count());
+    rest.features.retain(|f| is_old(f.id));
+    rest.params.retain(|p| !p.model || then.params.iter().any(|q| q.name == p.name));
+    rest == *then
 }
 
 /// The command of a dialog that offers New Sketch and the input its profiles go to. Editing a
@@ -230,7 +220,7 @@ fn resume(app: &mut SolveApp) {
     };
     let made = sketches(&inline.parked_doc);
     let no_sketch = sketches(&inline.start_doc).is_none();
-    inline.other_work |= inline.settings_changed_aside(app);
+    inline.other_work |= inline.changed_aside(app);
     if no_sketch && !inline.other_work {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint}));
         inline.checkpoint = app.session.checkpoint();
