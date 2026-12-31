@@ -2,7 +2,25 @@
   "en": {
     "measure.offsets_in_view": "Show offsets in view"
   },
+  "ar": {
+    "measure.offsets_in_view": "إظهار الإزاحات في العرض"
+  },
   "de": {
     "measure.offsets_in_view": "Abstände in der Ansicht zeigen"
+  },
+  "he": {
+    "measure.offsets_in_view": "הצגת היסטים בתצוגה"
+  },
+  "ja": {
+    "measure.offsets_in_view": "ビューにオフセットを表示"
+  },
+  "ko": {
+    "measure.offsets_in_view": "뷰에 오프셋 표시"
+  },
+  "vi": {
+    "measure.offsets_in_view": "Hiện độ lệch trong khung nhìn"
+  },
+  "zh": {
+    "measure.offsets_in_view": "在视图中显示偏移"
   }
 }
