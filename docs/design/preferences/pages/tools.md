@@ -38,6 +38,7 @@ Three toggle tiles (208.8 x 140).
 | Axis distances in Measure | Toggle tile (the figure shows "X 46", "Y 28") | `Prefs.measure_axis_distances` | `true` | none | `measure-axis-distances` | Moves from Graphics. |
 | Tool at the cursor | Toggle tile | `app.ui.tool_cursor` (app UI state; in the Snapshot; persisted on Apply) | `false` | none | `tool-cursor` | Moves from Navigation. Cancel restores the Snapshot; unapplied changes are not saved. No Prefs field or profile membership. |
 | Direct interaction | Toggle tile (the figure shows "+18 mm") | `Prefs.direct_interaction` | `false` | none (today: "Work on the model directly in the viewport. Press a flat face or a profile and pull: up extrudes, down into a body cuts, and sideways movement sets the step size") | `direct-interaction` | Moves from Navigation. The board has no hover on the tile; keep the existing help text as the tooltip. |
+| Drag arrow size | Slider, 100% to 200% in 25% steps, under the tiles | `Prefs.drag_arrow_scale` | `1.0` | "How large the arrows that drag a value in the view (Extrude, Fillet, Shell and others) are drawn, and how near a press takes them. 100% is the usual size." | none | Added for #38924. |
 
 ## Mismatches
 

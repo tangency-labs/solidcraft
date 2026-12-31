@@ -52,6 +52,21 @@ macro_rules! unpaged_preferences {
             /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
             /// away; no Preferences page shows or resets it, like a panel's place.
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
+            /// The Dimension tool puts each new value halfway between the ends of its dimension line, at
+            /// the pointer's distance, however far along the line the pointer is (#26661). A mode of the
+            /// Dimension tool, set in the Sketch Palette and kept for the next time; no Preferences page
+            /// shows or resets it. Values already placed, and a value dragged afterwards, stay where they
+            /// are. Off (the default): the value goes where the pointer is, as before.
+            dimension_values_centred: bool = false;
+            /// A driven (reference) dimension the Dimension tool places gets the readable name the name prompt
+            /// suggests (`sketch1_length`) as its read-only parameter, and a click on one without a name while a
+            /// value is typed names it without asking (#37434). A mode of the Dimension tool, set in the Sketch
+            /// Palette while it runs and kept; no Preferences page shows or resets it. Off (the default): a driven
+            /// dimension has no name until it is given one.
+            driven_dimension_auto_names: bool = false;
+            /// With `driven_dimension_auto_names`: the name starts with `sketch_`, unless it starts with `sketch`
+            /// already, as one made in Sketch1 does. Set below it in the Sketch Palette. Off by default.
+            driven_dimension_name_prefix: bool = false;
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
@@ -126,6 +141,10 @@ macro_rules! unpaged_preferences {
             /// [`migrate`] reads that as Modeled once and sets this, so a later Themed stays.
             #[serde(default)]
             navigator_texture_migrated: bool = true;
+            /// The user's own finishes, in their order: the Finish list of every design offers them first
+            /// (#36066, [`crate::finish_field`]). Edited in that list; no page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            own_finishes: Vec<String> = Vec::new();
             /// The Parameters dialog applies an expression as soon as its field is left (#9279). Off: the
             /// edits wait in the dialog until Apply or OK sets them together, in one rebuild and one undo
             /// step. Its checkbox is in the dialog itself.
@@ -166,6 +185,9 @@ macro_rules! unpaged_preferences {
             /// in any design and across restarts, so a name is typed once. Set by the window; no
             /// Preferences page shows or resets it. Empty until a row is added with one.
             revision_drawn_last: String = String::new();
+            /// Save as mesh: how curved faces were last meshed with the Custom quality (`shaped`, the
+            /// default, or `chord`: refined to the tolerance alone, in fewer triangles, #11654).
+            save_mesh_curved_faces: String = "shaped".into();
             /// Save as mesh: how flat faces were last meshed (`shaped`, the default, or `compact`: each
             /// flat face from its boundary alone, so a solid converted from a mesh keeps its triangle count).
             save_mesh_flat_faces: String = "shaped".into();
@@ -173,8 +195,11 @@ macro_rules! unpaged_preferences {
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
             save_mesh_format: String = "stl".into();
-            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747).
+            /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
+            /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
+            save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
             send_app: String = String::new();
             /// Send to Slicer: the format last sent to each slicer, by its key in the slicer list (`3mf`,

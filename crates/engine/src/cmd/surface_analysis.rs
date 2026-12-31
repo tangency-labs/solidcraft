@@ -294,7 +294,12 @@ fn overhang(s: &mut Session, p: &Value) -> Result<Value> {
     set(s, p, SurfaceAnalysis::Overhang { direction, angle: angle_deg, angle_tolerance_deg })
 }
 
-fn overhang_settings(cmd: &str, direction: Option<crate::schema::AxisDir>, angle: Option<f64>, tolerance: Option<f64>) -> Result<Settings> {
+pub(super) fn overhang_settings(
+    cmd: &str,
+    direction: Option<crate::schema::AxisDir>,
+    angle: Option<f64>,
+    tolerance: Option<f64>,
+) -> Result<Settings> {
     let angle_deg = angle.unwrap_or(45.0);
     let angle_tolerance_deg = tolerance.unwrap_or(0.0);
     if !(0.0..=90.0).contains(&angle_deg) {
@@ -499,10 +504,7 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`focus` must be true or false")),
     };
-    let edge_margin = match p.get("edge_margin") {
-        None | Some(Value::Null) => 0.0,
-        Some(_) => length_mm(s, p, "edge_margin", cmd)?,
-    };
+    let edge_margin = edge_margin_mm(s, p, cmd, 0.0)?;
     let places = match p.get("places") {
         None | Some(Value::Null) => 0,
         Some(v) => v
@@ -518,9 +520,6 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         && !(max > min && max < MAX_THICKNESS)
     {
         return Err(bad(cmd, format!("`max` must be more than `min` and less than {MAX_THICKNESS} mm")));
-    }
-    if !(0.0..MAX_THICKNESS).contains(&edge_margin) {
-        return Err(bad(cmd, format!("`edge_margin` must be at least 0 and less than {MAX_THICKNESS} mm")));
     }
     // A measurement stopped before it was done (Esc) is measured again when asked for again,
     // and one a stopped worker keeps after this no longer stands for a measurement.
@@ -728,6 +727,17 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
     shares
 }
 
+pub(super) fn edge_margin_mm(s: &Session, p: &Value, cmd: &str, default: f64) -> Result<f64> {
+    let edge_margin = match p.get("edge_margin") {
+        None | Some(Value::Null) => default,
+        Some(_) => length_mm(s, p, "edge_margin", cmd)?,
+    };
+    if !(0.0..MAX_THICKNESS).contains(&edge_margin) {
+        return Err(bad(cmd, format!("`edge_margin` must be at least 0 and less than {MAX_THICKNESS} mm")));
+    }
+    Ok(edge_margin)
+}
+
 /// Length parameter `key` in mm: a number in the design's length unit or an expression.
 fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
     let e = crate::params::req_expr(cmd, p, key)?;
@@ -814,7 +824,7 @@ fn thin_places(m: &crate::ThicknessMap, measured: &[(usize, f64)], min: f64, pla
 impl Session {
     /// Active Thickness analysis measurement settings `(method, edge_margin)`, or the default
     /// `(Ray, 0.0)` when another analysis (or none) is active.
-    fn thickness_settings(&self) -> (crate::ThicknessMethod, f64) {
+    pub(super) fn thickness_settings(&self) -> (crate::ThicknessMethod, f64) {
         match self.analysis {
             Some(SurfaceAnalysis::Thickness { method, edge_margin, .. }) => (method, edge_margin),
             _ => (crate::ThicknessMethod::Ray, 0.0),
@@ -917,6 +927,20 @@ impl Session {
         }
     }
 
+    /// A Thickness analysis's minimum, maximum and edge margin as given, for those given as
+    /// expressions that still give the limit on show: a command that repeats the settings sends
+    /// these, so the limits go on following their parameters.
+    #[must_use]
+    pub fn thickness_limit_expressions(&self) -> [Option<&str>; 3] {
+        let Some(SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) = self.analysis else { return [None; 3] };
+        let shown = [Some(min), max, Some(edge_margin)];
+        std::array::from_fn(|i| {
+            let text = self.thickness_limits.get(i)?.as_deref()?;
+            let now = expr_mm(self, text).ok()?;
+            (Some(now) == shown.get(i).copied().flatten()).then_some(text)
+        })
+    }
+
     /// Whether a Thickness analysis is on and a shown solid body has no measurement yet: what
     /// [`Session::start_thickness_job`] would measure.
     #[must_use]
@@ -1010,7 +1034,7 @@ impl ThicknessJob {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = ThicknessJob { progress: progress.clone(), done: done.clone(), total: names.len(), finished: finished.clone() };
-        let spawned = std::thread::Builder::new().name("thickness".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("thickness".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let body = |name: &String| st.bodies.iter().find(|b| &b.name == name);
             let shown: Vec<&solidcraft_doc::ModelBody> = all.iter().filter_map(body).collect();
             let shares = thickness_shares(&shown, method, edge_margin);
@@ -1043,12 +1067,13 @@ impl ThicknessJob {
             std::thread::scope(|scope| {
                 // A helper that cannot start leaves its bodies to the others.
                 for _ in 1..workers {
-                    let _ = std::thread::Builder::new().name("thickness".into()).spawn_scoped(scope, measure);
+                    let _ =
+                        std::thread::Builder::new().name("thickness".into()).spawn_scoped(scope, solidcraft_kernel::held_kernel::carrying(measure));
                 }
                 measure();
             });
             finished.store(true, Ordering::Release);
-        });
+        }));
         spawned.ok().map(|_| job)
     }
 
@@ -1281,13 +1306,86 @@ fn measure_thickness(
     } else {
         source_mesh.clone()
     };
-    let n = mesh.positions.len();
+    let face = point_faces(&mesh);
+    let WallMeasurements { thickness, centers, near_edge_mask, near_edge_count, unsettled, skipped, over_budget, spent } =
+        measure_walls(b, &mesh.positions, &face, orig_n, budget, method, edge_margin);
+    let values = std::sync::Arc::new(display_values(&mesh, &thickness, &face, &near_edge_mask));
+    crate::ThicknessMap {
+        body: b.name.clone(),
+        source_mesh: std::sync::Arc::downgrade(&source_mesh),
+        mesh,
+        thickness,
+        face,
+        values,
+        method,
+        edge_margin,
+        centers,
+        near_edge: near_edge_count,
+        unsettled,
+        skipped,
+        over_budget,
+        spent,
+        stopped: false,
+        request: 0,
+    }
+}
+
+/// A point query uses the same bounded ray and rolling-ball solvers as the map, without
+/// sampling the display mesh or interpolating a colour across an unmeasured region.
+pub(super) fn thickness_at(
+    b: &solidcraft_doc::ModelBody,
+    face: usize,
+    at: Vec3,
+    method: crate::ThicknessMethod,
+    edge_margin: f64,
+) -> std::result::Result<f64, &'static str> {
+    let face = u32::try_from(face).map_err(|_| "face index outside the measurement range")?;
+    let result = measure_walls(b, &[at], &[face], 1, ThicknessBudget::share(1), method, edge_margin);
+    if solidcraft_doc::progress::cancelled() {
+        return Err("measurement cancelled");
+    }
+    if let Some(reason) = result.skipped {
+        return Err(reason);
+    }
+    if result.near_edge_count > 0 {
+        return Err("within edge_margin of a sharp convex edge");
+    }
+    if result.over_budget > 0 {
+        return Err("measurement budget exhausted");
+    }
+    if result.unsettled > 0 {
+        return Err("the inscribed ball did not settle");
+    }
+    result.thickness.first().copied().filter(|v| v.is_finite() && *v >= 0.0).ok_or("no reliable opposite wall")
+}
+
+struct WallMeasurements {
+    thickness: Vec<f64>,
+    centers: Vec<Option<[f64; 3]>>,
+    near_edge_mask: Vec<bool>,
+    near_edge_count: usize,
+    unsettled: usize,
+    skipped: Option<&'static str>,
+    over_budget: usize,
+    spent: [usize; 3],
+}
+
+fn measure_walls(
+    b: &solidcraft_doc::ModelBody,
+    positions: &[Vec3],
+    face: &[u32],
+    orig_n: usize,
+    budget: ThicknessBudget,
+    method: crate::ThicknessMethod,
+    edge_margin: f64,
+) -> WallMeasurements {
+    let is_ball = method == crate::ThicknessMethod::Ball;
+    let n = positions.len();
     let mut thickness = vec![f64::NAN; n];
     let mut centers: Vec<Option<[f64; 3]>> = vec![None; n];
     let mut near_edge_mask = vec![false; n];
     let mut near_edge_count = 0usize;
     let mut unsettled = 0usize;
-    let face = point_faces(&mesh);
     let skipped = if b.body.is_mesh() {
         Some("a mesh body has no exact faces to measure from")
     } else if !b.is_closed() {
@@ -1305,7 +1403,7 @@ fn measure_thickness(
         let faces = b.body.face_count().max(1);
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
-        let mut order = measuring_order_interior_first(&face, orig_n);
+        let mut order = measuring_order_interior_first(face, orig_n);
         // Reserve at least half of `budget.face_tests` for thickness measuring so the
         // pre-filtering passes (edge-margin and ball-mode crease checks) cannot exhaust
         // the budget on parts with many faces and sharp edges.
@@ -1333,7 +1431,7 @@ fn measure_thickness(
                             break 'precheck;
                         }
                         spent[0] += sharp_cost;
-                        if mesh.positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin)) {
+                        if positions.get(i).is_some_and(|&p| q.point_near_edges(&sharp, p, edge_margin)) {
                             if let Some(slot) = near_edge_mask.get_mut(i) {
                                 *slot = true;
                             }
@@ -1348,7 +1446,7 @@ fn measure_thickness(
                             break 'precheck;
                         }
                         spent[0] += crease_cost;
-                        let Some(&p) = mesh.positions.get(i) else {
+                        let Some(&p) = positions.get(i) else {
                             checked += 1;
                             continue;
                         };
@@ -1377,7 +1475,7 @@ fn measure_thickness(
         let affordable = ray_face_budget / unit_cost;
         let chosen: Vec<usize> = order.iter().copied().take(affordable).collect();
         over_budget += order.len() - chosen.len();
-        let position = |i: usize| mesh.positions.get(i).copied();
+        let position = |i: usize| positions.get(i).copied();
         // Whether the ray from `p` along `d` runs along face `g`, not the point's `own`, to where it
         // is said to meet it `s` further on (a hole's wall, from the hole's rim): such a face is not
         // the other side of a wall, wherever along it rounding puts the meeting.
@@ -1399,7 +1497,7 @@ fn measure_thickness(
             if solidcraft_doc::progress::cancelled() {
                 break;
             }
-            inward.extend(inward_normals(b, &q, near, &mesh.positions, &face, batch));
+            inward.extend(inward_normals(b, &q, near, positions, face, batch));
             for (j, &i) in batch.iter().enumerate() {
                 let at = c * THICKNESS_BATCH + j;
                 if tried >= probes && answered == 0 {
@@ -1442,7 +1540,7 @@ fn measure_thickness(
             let rest = chosen.get(from..).unwrap_or(&[]);
             let more: Vec<usize> = rest.iter().copied().take(ray_general_budget.saturating_sub(exact.len())).collect();
             over_budget += rest.len() - more.len();
-            inward.extend(inward_normals(b, &q, near, &mesh.positions, &face, &more));
+            inward.extend(inward_normals(b, &q, near, positions, face, &more));
             exact.extend(more);
         }
         let way = |i: usize| inward.get(&i).copied();
@@ -1615,25 +1713,7 @@ fn measure_thickness(
             }
         }
     }
-    let values = std::sync::Arc::new(display_values(&mesh, &thickness, &face, &near_edge_mask));
-    crate::ThicknessMap {
-        body: b.name.clone(),
-        source_mesh: std::sync::Arc::downgrade(&source_mesh),
-        mesh,
-        thickness,
-        face,
-        values,
-        method,
-        edge_margin,
-        centers,
-        near_edge: near_edge_count,
-        unsettled,
-        skipped,
-        over_budget,
-        spent,
-        stopped: false,
-        request: 0,
-    }
+    WallMeasurements { thickness, centers, near_edge_mask, near_edge_count, unsettled, skipped, over_budget, spent }
 }
 
 /// The way into the material at each of `chosen`, positions of `positions` on face `face[i]` of
@@ -1799,18 +1879,7 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
                     feature: body.feature,
                 },
             });
-            rows.push(contract::EdgeReport {
-                edge: seam.edge,
-                length_mm: seam.length,
-                samples: seam.samples,
-                gap_mm: metric(seam.gap_mm),
-                normal_angle_deg: metric(seam.normal_angle_deg),
-                curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
-                curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
-                curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
-                order: seam.order.map(|g| g.as_str().to_string()),
-                verdict: verdict(seam.verdict),
-            });
+            rows.push(edge_report(seam));
         }
         summary.skipped += report.skipped;
         summary.unmeasured += report.unmeasured;
@@ -1853,6 +1922,22 @@ fn continuity(s: &mut Session, p: &Value) -> Result<Value> {
         param_warnings: Vec::new(),
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// One seam as the reply gives it: `inspect.continuity`'s, and a boundary surface's `sides`.
+pub(super) fn edge_report(seam: &kernel::SeamReport) -> contract::EdgeReport {
+    contract::EdgeReport {
+        edge: seam.edge,
+        length_mm: seam.length,
+        samples: seam.samples,
+        gap_mm: metric(seam.gap_mm),
+        normal_angle_deg: metric(seam.normal_angle_deg),
+        curvature_jump_per_mm: metric(seam.curvature_jump_per_mm),
+        curvature_change_jump_per_mm2: metric(seam.curvature_change_jump_per_mm2),
+        curvature_change_rate_jump_per_mm3: metric(seam.curvature_change_rate_jump_per_mm3),
+        order: seam.order.map(|g| g.as_str().to_string()),
+        verdict: verdict(seam.verdict),
+    }
 }
 
 fn verdict(value: kernel::SeamVerdict) -> contract::Verdict {
