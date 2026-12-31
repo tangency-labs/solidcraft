@@ -171,6 +171,11 @@ pub use unrouted::{
     thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_dropped_keep, trim_sheet_keep, untrim, wall_to_next,
 };
 
+/// Steps of the router's own [`blend_between`]: named here without `pub`, so the app reaches the
+/// blend only through it.
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_solidcore::{plain_blend, sew_blend};
+
 pub mod affine;
 #[cfg(feature = "solidcore")]
 pub mod assemble;
