@@ -456,8 +456,9 @@ fn edge_pcurve_gap(b: &Brep, edge: usize, most: f64) -> Result<Option<f64>> {
 
 /// Whether each trim of edge `edge` of `b`, lifted onto its face's surface, is proved within the
 /// zone of the edge's tolerance ([`zone_tolerance`]) of the edge's curve at every parameter
-/// ([`GapFace::holds`]). A use on a face whose trims the kernel builds itself from the edge
-/// ([`GapFace::new`] is `None`) has no trim of the record's to prove and is passed over.
+/// ([`GapFace::holds`]). It is not proved on a face with no trim of the record's to compare with
+/// ([`GapFace::new`] is `None`: an analytic label without the NURBS form a valid record gives it, or
+/// a surface the kernel refuses).
 ///
 /// # Errors
 /// [`Error::Argument`] for an edge, face or trim that is not in `b`; those of [`GapFace::new`] and
@@ -472,7 +473,7 @@ pub fn edge_trims_hold(b: &Brep, edge: usize) -> Result<bool> {
         };
         let trim = edges.get(u.position as usize).ok_or(Error::Argument)?;
         let Some(face) = GapFace::new(f.parameters(), f.domain)? else {
-            continue;
+            return Ok(false);
         };
         if !face.holds(e.parameters(), e.interval, &trim.pcurve, zone)? {
             return Ok(false);

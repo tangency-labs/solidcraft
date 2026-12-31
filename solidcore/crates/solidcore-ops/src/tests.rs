@@ -358,6 +358,47 @@ fn a_gap_between_the_places_the_record_check_looks_at_is_stated_as_its_edge_s_to
     );
 }
 
+/// An edge is proved on its faces from the record's trims: a cylinder's rims are, a rim 1e-3 mm wider
+/// is not, and neither is a rim of a side with no trims to compare with (a cylinder without the
+/// NURBS form its trims are drawn on), which used to be passed over and counted as proved.
+#[test]
+fn an_edge_on_a_face_without_trims_to_compare_is_not_counted_as_proved() {
+    use crate::curve_gap::edge_trims_hold;
+    use solidcore_record::brep::{Curve, Surface};
+
+    all_fixes();
+    let (record, _) = make_cylinder([0.0; 3], 6.0, 14.0)
+        .unwrap()
+        .to_record()
+        .unwrap();
+    let side = (0..record.faces.len())
+        .find(|&f| matches!(record.faces[f].surface, Surface::Cylinder { .. }))
+        .unwrap();
+    let rims: Vec<usize> = (0..record.edges.len())
+        .filter(|&e| matches!(record.edges[e].curve, Curve::Circle { .. }))
+        .collect();
+    assert_eq!(rims.len(), 2);
+    let mut bare = record.clone();
+    bare.faces[side].nurbs = None;
+    bare.faces[side].domain = [[0.0, std::f64::consts::TAU], [0.0, 14.0]];
+    for rim in rims {
+        assert_eq!(edge_trims_hold(&record, rim), Ok(true), "rim {rim}");
+        let mut wider = record.clone();
+        // (the circle itself, once round in its own angle: a NURBS form has a parameter of its own)
+        wider.edges[rim].nurbs = None;
+        wider.edges[rim].interval = [0.0, std::f64::consts::TAU];
+        if let Curve::Circle { radius, .. } = &mut wider.edges[rim].curve {
+            *radius += 1e-3;
+        }
+        assert_eq!(edge_trims_hold(&wider, rim), Ok(false), "wider rim {rim}");
+        assert_eq!(
+            edge_trims_hold(&bare, rim),
+            Ok(false),
+            "bare side, rim {rim}"
+        );
+    }
+}
+
 /// The vertices of an edge raised to state its gap hold at least its new tolerance (#40487),
 /// within their limit: a thousand times the least tolerance the record states, at which the
 /// kernel's check takes a vertex only where it proves its ball clear. The edge of
