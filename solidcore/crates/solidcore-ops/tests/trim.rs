@@ -234,15 +234,20 @@ fn an_odd_order_crossing_cuts_and_an_even_order_contact_leaves_no_edge() {
         // 2*x^2, whose cubic coefficients are [32,-32/3,-32/3,32], for x^2(x-2). The first is
         // taken at a sixth and the second at a twentieth: at full height the net's rows turn back
         // by over 170 degrees, which the check of a sheet refuses, and the height moves no
-        // crossing or contact. The first stays as steep as it can, as it runs flat through 0: the
-        // lower it is, the farther a height within the tolerance is from the crossing.
+        // crossing or contact.
         // The first crosses at 0: 4*10=40. The second touches at 0 and crosses at 2:
         // (2-(-4))*10=60. In either split only one line parts the sheet: two faces,
         // four original sides split at two points and one partition edge: 7 edges.
         let (flat, _, _) = flat_and_pipe(5.0, 8.0, 10.0, false, 0.0);
         let (cutter, tool) = cubic_partition_tool(heights);
         let kept = trim_sheet(&flat, &cutter, &[[-1.0, 5.0, 0.0]]).unwrap();
-        assert!(rel(area(&kept), want) < 1e-6);
+        // The cut may lie the zone tolerance, 1e-5, off along its 10. The first cutter runs flat
+        // through its crossing, so a height of nearly nothing is that far from it.
+        let kept_area = area(&kept);
+        assert!(
+            (kept_area - want).abs() < 10.0 * 1e-5,
+            "{kept_area}, not {want}"
+        );
         assert_eq!(kept.counts().unwrap(), [1, 4, 4]);
         let (split, made) = split_faces(&flat, &flat.own_order(), &[0], &[tool])
             .unwrap()
