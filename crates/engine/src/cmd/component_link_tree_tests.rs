@@ -3145,8 +3145,14 @@ fn a_sketch_in_a_pocket_cut_here_stays_when_a_link_starts_or_stops_keeping_compo
     }
 }
 
+/// The curves of sketch `Edge`: their link and their ends.
+fn projected(s: &mut Session) -> Vec<Value> {
+    let shown = run(s, "sketch.inspect", json!({"sketch": "Edge"}));
+    shown["curves"].as_array().unwrap().iter().map(|c| json!([c["link"], c["start_at"], c["end_at"]])).collect()
+}
+
 /// What such a sketch projects by hand from the second plate is read from that plate too, not from
-/// the first one: the long side that runs along Y from (100, 0).
+/// the first one: the long side that runs along Y from (100, 0). Also once the link is switched back.
 #[test]
 fn an_edge_projected_from_a_later_placement_stays_with_its_sketch_when_a_link_starts_to_keep_components() {
     let dir = scratch("on-faces-edge");
@@ -3157,17 +3163,88 @@ fn an_edge_projected_from_a_later_placement_stays_with_its_sketch_when_a_link_st
     run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": [80, 15, 10]}, "project_edges": false}));
     let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [100, 20, 10]}]}));
     run(&mut s, "sketch.finish", json!({}));
-    let projected = |s: &mut Session| -> Vec<Value> {
-        let shown = run(s, "sketch.inspect", json!({"sketch": "Edge"}));
-        shown["curves"].as_array().unwrap().iter().map(|c| json!([c["link"], c["start_at"], c["end_at"]])).collect()
-    };
     let before = projected(&mut s);
     assert_eq!(before.len(), 1, "{link}");
     let ends = before[0].to_string();
     assert!(ends.contains("[100.0,0.0]") && ends.contains("[100.0,40.0]"), "{ends}");
-    let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
-    assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])));
-    assert_eq!(projected(&mut s), before);
+    for structure in [true, false, true] {
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+        assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])), "kept {structure}");
+        assert_eq!(s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>(), Vec::<String>::new(), "kept {structure}");
+        assert_eq!(projected(&mut s), before, "kept {structure}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So does a 3D point the sketch holds to a face of that plate: the constraint finds the face.
+#[test]
+fn a_3d_point_held_to_a_later_placement_stays_held_when_a_link_starts_or_stops_keeping_components() {
+    for keeps in [false, true] {
+        let dir = scratch(&format!("on-faces-point-{keeps}"));
+        let unit = dir.join("unit.sc");
+        save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": keeps}))["component"].clone();
+        run(&mut s, "sketch.create", json!({"name": "Held", "plane": {"face": [80, 15, 10]}, "project_edges": false}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let point = run(&mut s, "sketch.point3d", json!({"point": [5, 5, 20]}))["point"].clone();
+        let named = if keeps { "Block (Unit:1/Plate:2)" } else { "Block (Plate:2)" };
+        run(&mut s, "sketch.constraint.on_plane", json!({"point": point, "plane": {"face": [80, 15, 10], "body": named}}));
+        run(&mut s, "sketch.finish", json!({}));
+        for structure in [!keeps, keeps] {
+            run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+            let said: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone().or_else(|| r.warning.clone())).collect();
+            assert_eq!(said, Vec::<String>::new(), "kept {keeps}, now {structure}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A sketch on one plate that projects an edge of the other one can't be given both: it fails, the
+/// switch names it, and it is right again once the link is switched back. It never reads the plate it
+/// is on instead. One that projects from another part of the unit stays.
+#[test]
+fn a_sketch_that_reads_another_placement_fails_rather_than_read_its_own_when_a_link_starts_to_keep_components() {
+    let dir = scratch("on-faces-other");
+    let unit = dir.join("unit.sc");
+    save_plates(&unit, [0, 0, 0], Some([100, 0, 0]));
+    // On the first plate from the second, and on the second from the first.
+    for (on, edge) in [([20, 15, 10], [100, 20, 10]), ([80, 15, 10], [20, 0, 10])] {
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
+        run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": on}, "project_edges": false}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": edge}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = projected(&mut s);
+        assert_eq!(before.len(), 1);
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": true}));
+        let warnings = switched["warnings"].to_string();
+        assert!(warnings.contains("feature Edge now fails"), "on {on:?}: {warnings}");
+        let back = run(&mut s, "component.link_mode", json!({"component": top, "structure": false}));
+        assert_eq!((failures(&s), &back["warnings"]), (vec![], &json!([])), "on {on:?}");
+        assert_eq!(projected(&mut s), before, "on {on:?}");
+    }
+
+    let parts = dir.join("parts.sc");
+    let mut source = Session::default();
+    for (name, corner, size) in [("Plate", [0, 0, 0], [40, 30, 10]), ("Rail", [0, 50, 0], [40, 5, 20])] {
+        run(&mut source, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut source, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name}));
+        run(&mut source, "component.activate", json!({"component": 0}));
+    }
+    run(&mut source, "file.save", json!({"path": parts}));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": parts, "structure": false}))["component"].clone();
+    run(&mut s, "sketch.create", json!({"name": "Edge", "plane": {"face": [20, 15, 10]}, "project_edges": false}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [20, 50, 20]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = projected(&mut s);
+    assert_eq!(before.len(), 1);
+    for structure in [true, false] {
+        let switched = run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+        assert_eq!((failures(&s), &switched["warnings"]), (vec![], &json!([])), "kept {structure}");
+        assert_eq!(projected(&mut s), before, "kept {structure}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

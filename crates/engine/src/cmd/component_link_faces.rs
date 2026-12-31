@@ -7,13 +7,18 @@
 //! and each placement of a part is a body of its own; with its components kept, a part is one body
 //! in its own component, placed as often as the design places it. The bodies are where they were in
 //! both, so an attachment is given the names its face has now, and stays in its place.
+//!
+//! A sketch on such a face can read the link's bodies by name as well. The name of the body it is
+//! on means the placement it is on, and any other name the first placement of that body or the one
+//! the world calls so. A sketch that would read another placement than before is left as it was: it
+//! fails and is named, and is right again when the link is switched back.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use cad_values::{Plane, Vec3};
 use solidcraft_doc::config::FaceCertificate;
 use solidcraft_doc::naming::faces_with_stem;
-use solidcraft_doc::{Document, FaceAnchor, FeatureKind, Mat, ModelBody, ModelState, PlaneRef};
+use solidcraft_doc::{Document, FaceAnchor, Feature, FeatureKind, Mat, ModelBody, ModelState, PlaneRef};
 
 use super::extract::{attached_planes, face_anchors};
 use crate::Session;
@@ -40,8 +45,13 @@ struct Attached {
     /// The world frame of the component that had the body, and that of the body's shape.
     component: Mat,
     body: Mat,
-    /// Whether the body stood in one place inside the linked component, so its name tells which.
-    placed_once: bool,
+    /// The component the feature is in.
+    author: u64,
+    /// The name the world gave the body in that place.
+    called: String,
+    /// The other bodies of the link that a sketch reads by name, and where it saw them from its own
+    /// frame.
+    reads: Vec<(String, Mat)>,
     /// For a face the linked design made.
     face: Option<LinkedFace>,
 }
@@ -59,8 +69,8 @@ struct LinkedFace {
 /// Where the face of an attachment is now.
 struct Found {
     anchor: FaceAnchor,
-    /// The face's name, and the name the world gives its body, when another body has the face now.
-    renamed: Option<(String, String)>,
+    /// The face's name, when another body has the face now.
+    renamed: Option<String>,
 }
 
 /// Each placement inside a linked component, by the component placed: the way down to it and its
@@ -84,6 +94,32 @@ impl Placements {
     fn showing(&self, d: &Document, made: &ModelState, name: &str) -> usize {
         made.bodies.iter().filter(|b| !self.of(d, b).is_empty() && !faces_with_stem(b, name).is_empty()).map(|b| self.of(d, b).len()).sum()
     }
+
+    /// Where a sketch of component `author` attached by `anchor` sees the link's body it calls `name`,
+    /// from its own frame: the first placement of the body with that name, else the placement the world
+    /// calls so. `None` when the link has no such body.
+    fn seen(&self, d: &Document, made: &ModelState, anchor: &FaceAnchor, author: u64, name: &str) -> Option<Mat> {
+        let frame = anchor.author_frame(d, author).ok()?;
+        let inverse = solidcraft_doc::mat_inverse(&frame)?;
+        if let Some(b) = made.bodies.iter().find(|b| b.definition_name() == name) {
+            return (!self.of(d, b).is_empty()).then(|| solidcraft_doc::body_frame_in(d, author, &frame, &inverse, &[], b));
+        }
+        let names = solidcraft_doc::WorldNames::new(d, made);
+        d.placements_as_designed().into_iter().filter(|(component, ..)| self.0.contains_key(component)).find_map(|(component, path, _)| {
+            let called = |b: &&ModelBody| d.model_body_component(b) == component && names.name(b.definition_name(), component, &path) == name;
+            let b = made.bodies.iter().find(called)?;
+            Some(solidcraft_doc::mat_mul(&inverse, &d.body_frame_at(b, &path).ok()?))
+        })
+    }
+}
+
+/// The bodies `f` reads by name alone, when it is a sketch: those of its links without a placement
+/// of their own, and those of the faces its 3D constraints hold to.
+fn read_by_name(f: &Feature) -> BTreeSet<&str> {
+    let FeatureKind::Sketch { sketch, .. } = &f.kind else { return BTreeSet::new() };
+    let links = sketch.links.iter().filter(|link| link.placement.is_none()).map(|link| &link.source);
+    let planes = sketch.wire_constraints.iter().filter_map(|c| c.kind.model_plane()).map(|plane| &plane.source);
+    links.chain(planes).flat_map(|source| source.bodies()).filter(|name| !name.is_empty()).collect()
 }
 
 impl LinkFaces {
@@ -99,7 +135,7 @@ impl LinkFaces {
                 for (nth, anchor) in face_anchors(f).into_iter().enumerate() {
                     let Some(at) = anchor.path.iter().position(|id| tops.contains(id)) else { continue };
                     let Some(above) = anchor.path.get(..=at) else { continue };
-                    attached.extend(Attached::of(d, &made.state, &placed, feature, (f.id, f.component, nth), above, anchor));
+                    attached.extend(Attached::of(d, &made.state, &placed, feature, (f, nth), above, anchor));
                 }
             }
         }
@@ -108,7 +144,7 @@ impl LinkFaces {
 
     /// Gives each attachment the names its face has in `d`, whose components are changed by now, and
     /// in `state`, the bodies the link's Import makes now. One whose face is not where it was keeps
-    /// the names it had, and its feature fails.
+    /// the names it had, and its feature fails; so does a sketch that would read another body.
     pub(super) fn keep(&self, d: &mut Document, state: &ModelState, top: u64) {
         if self.attached.is_empty() {
             return;
@@ -119,37 +155,31 @@ impl LinkFaces {
                 continue;
             };
             let Some(found) = was.find(d, state, &placed, &anchor) else { continue };
+            let body = found.anchor.target.body.clone();
+            let as_before = |(name, at): &(String, Mat)| {
+                *name != body && placed.seen(d, state, &found.anchor, was.author, name).is_some_and(|now| same_place(&now, at))
+            };
+            if !was.reads.iter().all(as_before) {
+                continue;
+            }
             let Some(kind) = d.feature_mut(was.feature).map(|f| &mut f.kind) else { continue };
-            if let FeatureKind::Sketch { sketch, .. } = kind
-                && let Some((_, world)) = &found.renamed
-            {
-                let was_called = &anchor.target.body;
-                let renames = HashMap::from([(was_called.clone(), world.clone())]);
-                for link in &mut sketch.links {
-                    match &mut link.source {
-                        // The outline of the face the sketch is on is read from the body and the
-                        // face the sketch is attached to, while it names the same.
-                        solidcraft_sketch::LinkSource::Face { body, .. } if link.auto_face => {
-                            if *body == *was_called {
-                                body.clone_from(&found.anchor.target.body);
-                                if link.face_name.is_some() {
-                                    link.face_name = Some(found.anchor.target.name.clone());
-                                }
-                            }
-                        }
-                        // What was projected from that body by hand is read from the same placement
-                        // of it, not from the first one. A body placed more than once doesn't say
-                        // by its name which placement was meant.
-                        source if was.placed_once && link.placement.is_none() => {
-                            rename_link_body(source, &renames);
-                        }
-                        _ => {}
+            if let FeatureKind::Sketch { sketch, .. } = kind {
+                let renames = HashMap::from([(anchor.target.body.clone(), body.clone()), (was.called.clone(), body)]);
+                for link in sketch.links.iter_mut().filter(|link| link.auto_face || link.placement.is_none()) {
+                    // The outline of the face the sketch is on is read from the face it is attached to.
+                    if rename_link_body(&mut link.source, &renames) && link.auto_face && link.face_name.is_some() && found.renamed.is_some() {
+                        link.face_name = Some(found.anchor.target.name.clone());
+                    }
+                }
+                for constraint in &mut sketch.wire_constraints {
+                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
+                        rename_link_body(&mut plane.source, &renames);
                     }
                 }
             }
             if let Some((name, held)) = attached_planes(kind).into_iter().filter_map(face_mut).nth(was.nth) {
                 *held = found.anchor;
-                if let Some((renamed, _)) = found.renamed {
+                if let Some(renamed) = found.renamed {
                     *name = Some(renamed);
                 }
             }
@@ -163,10 +193,11 @@ impl Attached {
         made: &ModelState,
         placed: &Placements,
         link_feature: u64,
-        (feature, author, nth): (u64, u64, usize),
+        (f, nth): (&Feature, usize),
         above: &[u64],
         anchor: &FaceAnchor,
     ) -> Option<Self> {
+        let author = f.component;
         let source = made.bodies.iter().find(|b| b.definition_name() == anchor.target.body)?;
         let body = d.body_frame_at(source, &anchor.path).ok()?;
         let face = || {
@@ -187,7 +218,13 @@ impl Attached {
             })
         };
         let component = d.placement_frame(&anchor.path).ok()?;
-        Some(Self { feature, nth, above: above.to_vec(), component, body, placed_once: placed.of(d, source).len() == 1, face: face() })
+        let called = d.world_body_name(made, source.definition_name(), d.model_body_component(source), &anchor.path);
+        let reads = read_by_name(f)
+            .into_iter()
+            .filter(|name| *name != anchor.target.body && *name != called)
+            .filter_map(|name| Some((name.to_string(), placed.seen(d, made, anchor, author, name)?)))
+            .collect();
+        Some(Self { feature: f.id, nth, above: above.to_vec(), component, body, author, called, reads, face: face() })
     }
 
     /// The attachment `anchor` on the face it was on. That is the same body while there is one with
@@ -238,7 +275,6 @@ impl Attached {
                 // face there lies in another plane.
                 let Ok(there) = d.capture_face_anchor_at((state, point), b, index, &face.plane, &path, 0, &[]) else { continue };
                 let name = b.picked_face_name(index, point).unwrap_or_else(|| there.target.name.clone());
-                let world = d.world_body_name(state, b.definition_name(), d.model_body_component(b), &path);
                 let renewed = FaceAnchor {
                     target: there.target,
                     coordinates: there.coordinates,
@@ -248,7 +284,7 @@ impl Attached {
                     held: None,
                     ..anchor.clone()
                 };
-                return Some(Found { anchor: self.moved(d, b, below, renewed)?, renamed: Some((name, world)) });
+                return Some(Found { anchor: self.moved(d, b, below, renewed)?, renamed: Some(name) });
             }
         }
         let (b, _) = known.filter(|_| face.alone && placed.showing(d, state, &target.name) == 1)?;
