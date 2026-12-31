@@ -41,6 +41,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "view.camera",
+            reason: "reads where the view looks from and to, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "view.roll_left",
             reason: "turns the view one step and opens nothing",
         })

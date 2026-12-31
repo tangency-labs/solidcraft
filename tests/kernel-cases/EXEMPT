@@ -933,6 +933,7 @@ view.back                         the view: camera, layout, display
 view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)
 view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
+view.camera                       the view: camera, layout, display
 view.delete                       the view: camera, layout, display
 view.fit                          the view: camera, layout, display
 view.frame                        the view: the design's own FRONT and TOP, no geometry (crates/engine/src/cmd/browser.rs tests)
