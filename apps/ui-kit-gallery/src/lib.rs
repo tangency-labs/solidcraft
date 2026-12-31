@@ -59,6 +59,8 @@ pub struct Demo {
     pub rows: Vec<(String, String)>,
     pub sort: ui_kit::Sort,
     pub lens: usize,
+    /// The row picked in the details card's findings.
+    pub finding: String,
     pub open_menu: bool,
     pub rename: String,
     pub status: ui_kit::StatusPresentation,
@@ -93,6 +95,7 @@ impl Default for Demo {
             rows: vec![("Width".into(), "40 mm".into()), ("Height".into(), "Width / 2".into()), ("Thickness".into(), "3 mm".into())],
             sort: ui_kit::Sort::Ascending,
             lens: 0,
+            finding: "f1".into(),
             open_menu: false,
             rename: "Sketch1".into(),
             status: ui_kit::StatusPresentation::default(),

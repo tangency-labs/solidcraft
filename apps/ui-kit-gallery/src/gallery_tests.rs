@@ -83,6 +83,29 @@ fn every_page_draws_in_light_and_dark_with_the_theme_panel_open() {
     }
 }
 
+/// A click on a row of the details card picks it: its value turns from the warning's look to the
+/// selection's, and the page's state holds the row.
+#[test]
+fn a_click_on_a_finding_of_the_details_card_picks_its_row() {
+    let ctx = context();
+    let mut gallery = Gallery::new(&ctx);
+    gallery.page = PAGES.iter().position(|page| page.id == "details").unwrap();
+    let mut at = None;
+    for _ in 0..3 {
+        at = frame(&ctx, &mut gallery, Vec::new()).shapes.into_iter().find_map(|shape| match shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Face 9" => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        });
+    }
+    let at = at.expect("the second row is drawn");
+    assert_eq!(gallery.demo.finding, "f1");
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+        frame(&ctx, &mut gallery, vec![event]);
+    }
+    assert_eq!(gallery.demo.finding, "f2");
+}
+
 #[test]
 fn reports_gallery_has_four_crash_cards_one_expanded_and_translated_actions() {
     let ctx = context();

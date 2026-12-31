@@ -194,10 +194,18 @@ let events = ui_kit::details(ui, "draft", &ui_kit::Details {
             ],
             findings_title: "Faces under the angle".into(),
             findings_count: Some("2".into()),
-            findings: vec![
-                ui_kit::DetailFinding { id: "f1".into(), label: "Face 4".into(), value: "1.2°".into(), warning: true, target: true },
-                ui_kit::DetailFinding { id: "f2".into(), label: "Face 9".into(), value: "0.4°".into(), warning: true, target: true },
-            ],
+            findings: [("f1", "Face 4", "1.2°"), ("f2", "Face 9", "0.4°")]
+                .into_iter()
+                .map(|(id, label, value)| ui_kit::DetailFinding {
+                    id: id.into(),
+                    label: label.into(),
+                    value: value.into(),
+                    tip: Some("The angle to the pull direction.".into()),
+                    warning: true,
+                    target: true,
+                    selected: d.finding == id,
+                })
+                .collect(),
             readout: vec![("Pull direction".into(), "+Z".into())],
             actions: vec![("export".into(), "Export report".into())],
         };
@@ -207,6 +215,9 @@ let events = ui_kit::details(ui, "draft", &ui_kit::Details {
                 && id == "angle"
             {
                 d.angle = *value;
+            }
+            if let ui_kit::DetailEvent::Target(id) = &event {
+                d.finding.clone_from(id);
             }
             d.said(format!("{event:?}"));
         }
