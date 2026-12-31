@@ -493,6 +493,7 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
             sketch,
             curves,
             along,
+            last_number: 0,
             thickness,
             depth,
             fillet,

@@ -6,8 +6,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::construct::GeoRef;
+use crate::document::RibNumbers;
 use crate::walk::Walk;
-use crate::{BodyName, Document, FeatureId, FeatureKind, FeatureName, PathEntry, PatternKind, SketchId, SweepRail};
+use crate::{BodyName, Document, FeatureId, FeatureKind, FeatureName, ObjectRef, PathEntry, PatternKind, RibCurve, SketchId, SweepRail};
 
 /// A reference a feature holds: `S` is `&SketchId` or `&mut SketchId`, and so on. `Feature`
 /// carries a feature id (pattern and mirror seeds, construction planes, axes and points);
@@ -130,6 +132,11 @@ impl Document {
     }
 }
 
+/// Curve `curve` of sketch `sketch`, as a Rib or Web that follows it on its own names it.
+fn on_sketch(sketch: u64, curve: &str) -> ObjectRef {
+    ObjectRef(GeoRef::SketchCurve { sketch, curve: curve.to_string() })
+}
+
 /// A list of a feature's curves: the ids of one sketch's curves, or a path's entries, each with
 /// its sketch.
 enum CurveList<'a> {
@@ -186,6 +193,18 @@ impl FeatureKind {
                 for curves in spatial_loops {
                     joined.ids(curves);
                     curves.sort_unstable();
+                }
+            }
+            FeatureKind::Rib { along: Some(along), last_number, .. } => {
+                let curves = &mut along.curves;
+                let mine: Vec<Option<&str>> = curves.iter().map(|c| c.of_sketch(sketch)).collect();
+                if !mine.contains(&Some(joined.new))
+                    && let Some(place) = joined.place(&mine)
+                {
+                    let mut numbers = RibNumbers::of(curves, *last_number);
+                    let new = RibCurve { on: on_sketch(sketch, joined.new), number: numbers.give() };
+                    Joined::put(curves, place, new);
+                    *last_number = numbers.last(curves);
                 }
             }
             _ => self.curve_lists(&mut |list| match list {
@@ -314,6 +333,23 @@ impl FeatureKind {
                     *line = Some(curves.remove(0));
                 }
                 curves.extend(rest);
+            }
+            // The piece that keeps the curve's id keeps the number of its wall.
+            FeatureKind::Rib { along: Some(along), last_number, .. } => {
+                let curves = &mut along.curves;
+                if let Some(i) = curves.iter().position(|c| c.of_sketch(sketch) == Some(curve))
+                    && let Some(number) = curves.get(i).map(|c| c.number)
+                {
+                    let mut numbers = RibNumbers::of(curves, *last_number);
+                    let number = |piece: &String| if piece == curve { number } else { numbers.give() };
+                    let new: Vec<RibCurve> = pieces
+                        .iter()
+                        .zip(pieces.iter().map(number))
+                        .map(|(piece, number)| RibCurve { on: on_sketch(sketch, piece), number })
+                        .collect();
+                    curves.splice(i..=i, new);
+                    *last_number = numbers.last(curves);
+                }
             }
             // A loop of three or four sides. A bridge between two curves can't take a side in
             // pieces, so it is left as it is.

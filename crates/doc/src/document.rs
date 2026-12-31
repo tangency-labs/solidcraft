@@ -1244,7 +1244,7 @@ pub struct RibCurve {
     /// An edge of a body, or a curve of a sketch, such as one drawn in 3D.
     pub on: ObjectRef,
     /// The number its walls carry in the names of their faces (`side:e1`), from 1. It stays when
-    /// another curve is taken out.
+    /// another curve is taken out, and is not given again then ([`RibNumbers`]).
     pub number: u32,
 }
 
@@ -1255,6 +1255,35 @@ impl RibCurve {
             (GeoRef::Edge { name: Some(a), .. }, GeoRef::Edge { name: Some(b), .. }) => a == b,
             (a, b) => a == b,
         }
+    }
+
+    /// The curve of sketch `sketch` it is, by its id.
+    pub(crate) fn of_sketch(&self, sketch: u64) -> Option<&str> {
+        match &self.on.0 {
+            GeoRef::SketchCurve { sketch: of, curve } if *of == sketch => Some(curve),
+            _ => None,
+        }
+    }
+}
+
+/// Gives the curves a Rib or Web follows their numbers. None is given twice, not even that of a
+/// curve taken out: a saved face of its wall would find the wall of another curve.
+pub(crate) struct RibNumbers(u32);
+
+impl RibNumbers {
+    /// For a rib along `curves` with this `last_number`.
+    pub(crate) fn of(curves: &[RibCurve], last_number: u32) -> Self {
+        Self(curves.iter().map(|c| c.number).fold(last_number, u32::max))
+    }
+
+    pub(crate) fn give(&mut self) -> u32 {
+        self.0 = self.0.saturating_add(1);
+        self.0
+    }
+
+    /// The `last_number` to save with `curves`: 0 while one of them has the highest.
+    pub(crate) fn last(&self, curves: &[RibCurve]) -> u32 {
+        if curves.iter().any(|c| c.number == self.0) { 0 } else { self.0 }
     }
 }
 
@@ -3168,6 +3197,10 @@ pub enum FeatureKind {
         /// The edges and 3D curves the walls follow, in place of sketch curves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         along: Option<RibAlong>,
+        /// The highest number a curve of `along` has had, where none there now has it
+        /// ([`RibNumbers`]); 0 otherwise.
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        last_number: u32,
         #[walk(length = "Thickness")]
         thickness: Expr,
         /// Depth from the curves; `None` = to the next face of the body.
@@ -6964,19 +6997,19 @@ impl FeatureKind {
     }
 
     /// An edit of the Rib or Web `was` into this one: a curve both follow keeps its number, so the
-    /// faces of its walls keep their names, and a new one takes a number neither had.
+    /// faces of its walls keep their names, and a new one takes a number none has had.
     pub fn keep_rib_curves(&mut self, was: &FeatureKind) {
-        let (FeatureKind::Rib { along: Some(was), .. }, FeatureKind::Rib { along: Some(now), .. }) = (was, self) else { return };
-        let mut next = was.curves.iter().map(|c| c.number).max().unwrap_or(0);
-        for curve in &mut now.curves {
-            curve.number = match was.curves.iter().find(|c| c.same_curve(curve)) {
-                Some(kept) => kept.number,
-                None => {
-                    next = next.saturating_add(1);
-                    next
-                }
-            };
+        let (FeatureKind::Rib { along: was, last_number: was_last, .. }, FeatureKind::Rib { along: now, last_number, .. }) = (was, self) else {
+            return;
+        };
+        let was = was.as_ref().map_or(&[][..], |along| &along.curves);
+        let mut numbers = RibNumbers::of(was, *was_last);
+        let mut none = Vec::new();
+        let now = now.as_mut().map_or(&mut none, |along| &mut along.curves);
+        for curve in now.iter_mut() {
+            curve.number = was.iter().find(|c| c.same_curve(curve)).map_or_else(|| numbers.give(), |kept| kept.number);
         }
+        *last_number = numbers.last(now);
     }
 
     /// How many walls a Rib or a Web has: one for each curve of a Web. 0 for another feature.

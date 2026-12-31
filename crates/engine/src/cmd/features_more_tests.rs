@@ -1043,6 +1043,131 @@ fn an_edited_web_keeps_the_numbers_of_the_edges_that_stay() {
     assert!((more - (2. * 5. * 50. - 5.)).abs() < 1e-6, "{more}");
 }
 
+/// A 3D line that a rib or web follows, broken in the middle: the wall keeps its 30 mm, on both
+/// pieces. The first keeps the number of the line and the other gets one of its own.
+#[test]
+fn a_wall_along_a_3d_line_keeps_its_length_when_the_line_is_broken() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = divider();
+        run(&mut s, "sketch.create3d", json!({"name":"Space"}));
+        run(&mut s, "sketch.line3d", json!({"points":[[0,0,10],[30,0,10]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.doc.features.last().unwrap().id;
+        let line = s.model.state().sketch(id).unwrap().sketch.wires[0].id.clone();
+        run(&mut s, command, json!({"sketch":"Space","curves":[line],"plane":"XZ","thickness":2,"depth":5}));
+        assert!((grown(&s, 1200.).0 - 300.).abs() < 1e-6);
+        run(&mut s, "sketch.break", json!({"sketch":"Space","curve":line,"points":[[15,0]]}));
+        assert_eq!(s.model.state().sketch(id).unwrap().sketch.wires.len(), 2);
+        let more = grown(&s, 1200.).0;
+        assert!((more - 300.).abs() < 1e-6, "{command}: {more}");
+        assert_eq!(along(&s).curves.iter().map(|c| c.number).collect::<Vec<_>>(), [1, 2]);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((grown(&reopened, 1200.).0 - 300.).abs() < 1e-6);
+    }
+}
+
+/// Two 3D lines at a corner that is then rounded with R 5: the rib goes round it, along 25 mm, a
+/// quarter of the circle and 15 mm.
+#[test]
+fn a_rib_along_two_3d_lines_goes_round_their_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[-5,-5,0],"length":40,"width":30,"height":10,"body_name":"Base"}));
+    run(&mut s, "sketch.create3d", json!({"name":"Space"}));
+    run(&mut s, "sketch.line3d", json!({"points":[[0,0,10],[30,0,10]]}));
+    run(&mut s, "sketch.line3d", json!({"points":[[30,0,10],[30,20,10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.doc.features.last().unwrap().id;
+    let lines: Vec<String> = s.model.state().sketch(id).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect();
+    run(&mut s, "solid.rib", json!({"sketch":"Space","curves":lines,"direction":"normal","thickness":2,"depth":5}));
+    let square = grown(&s, 12000.).0;
+    assert!((square - 500.).abs() < 1e-6, "{square}");
+    run(&mut s, "sketch.fillet", json!({"sketch":"Space","a":lines[0],"b":lines[1],"radius":5}));
+    let round = (25. + 15. + std::f64::consts::PI * 2.5) * 2. * 5.;
+    let more = grown(&s, 12000.).0;
+    assert!(rel(more, round) < 1e-6, "{more} for {round}");
+    assert_eq!(along(&s).curves.len(), 3);
+}
+
+/// The number of an edge taken out of a web is not given again (#36518): a chamfer on the wall of
+/// that edge stays lost when another edge is added, and does not go to the new wall. It is the
+/// same after saving and reopening, and with the web on a sketch in between.
+#[test]
+fn a_new_edge_of_a_web_does_not_take_the_number_of_one_taken_out() {
+    for by_sketch in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":10,"body_name":"Base"}));
+        run(&mut s, "sketch.create", json!({"name":"Flat","plane":"XY"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,10],[25,10]],"ids":["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let edges = |at: &[[f64; 3]]| {
+            let curves: Vec<_> = at.iter().map(|p| json!({"edge":p})).collect();
+            json!({"curves":curves,"plane":"XY","direction":"normal","thickness":2,"depth":5})
+        };
+        let redefine = |s: &mut Session, params: Value| {
+            run(s, "timeline.redefine", json!({"feature":"Walls","command":"solid.web","params":params}));
+        };
+        let reopen = |s: Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (front, back, right) = ([15., 0., 10.], [15., 20., 10.], [30., 10., 10.]);
+        let mut p = edges(&[front, back]);
+        p["name"] = json!("Walls");
+        run(&mut s, "solid.web", p);
+        // On the back wall's outer top edge, which takes 1 x 1 / 2 off along 30 mm.
+        run(&mut s, "solid.chamfer", json!({"name":"Bevel","edges":[[15,21,15]],"distance":1}));
+        assert!((grown(&s, 6000.).0 - 585.).abs() < 1e-6);
+        let bevel = s.doc.features.last().unwrap().id;
+        let lost = |s: &Session, when: &str| {
+            let error = &s.model.results.iter().find(|r| r.id == bevel).unwrap().error;
+            assert!(error.is_some(), "{when}, sketch between: {by_sketch}");
+        };
+        let volume = |s: &Session| body_volume(s, "Base") - 6000.;
+
+        redefine(&mut s, edges(&[front]));
+        lost(&s, "back edge out");
+        let mut s = reopen(s);
+        if by_sketch {
+            redefine(&mut s, json!({"sketch":"Flat","curves":["l1"],"direction":"normal","thickness":2,"depth":15}));
+            lost(&s, "on the sketch");
+            s = reopen(s);
+        }
+        redefine(&mut s, edges(&[front, right]));
+        lost(&s, "right edge in");
+        // The walls along 30 and 20 mm share 1 x 1 x 5 at the corner, and none is chamfered.
+        assert!((volume(&s) - 495.).abs() < 1e-6, "{}", volume(&s));
+        let s = reopen(s);
+        lost(&s, "reopened");
+        assert!((volume(&s) - 495.).abs() < 1e-6, "{}", volume(&s));
+    }
+}
+
+/// A damaged file can give two curves one number, or the highest there is, after which there is none
+/// left to give. The rib says so, and names no two walls alike.
+#[test]
+fn a_rib_whose_curves_share_a_number_is_refused() {
+    let mut s = divider();
+    let edges = |at: &[[f64; 3]]| {
+        let curves: Vec<_> = at.iter().map(|p| json!({"edge":p})).collect();
+        json!({"name":"Walls","curves":curves,"direction":"normal","thickness":2,"depth":5})
+    };
+    let (front, right, back) = ([15., 0., 10.], [30., 2., 10.], [15., 4., 10.]);
+    run(&mut s, "solid.rib", edges(&[front, right]));
+    let said = |s: &Session| s.model.results.last().unwrap().error.clone().unwrap_or_default();
+    let numbered = |s: &Session, numbers: [u32; 2]| {
+        let mut doc = s.doc.as_ref().clone();
+        let id = doc.features.last().unwrap().id;
+        let solidcraft_doc::FeatureKind::Rib { along: Some(along), .. } = &mut doc.feature_mut(id).unwrap().kind else { panic!("rib") };
+        for (curve, number) in along.curves.iter_mut().zip(numbers) {
+            curve.number = number;
+        }
+        Session::new(doc)
+    };
+    assert!(said(&numbered(&s, [7, 7])).contains("same number"));
+    let mut last = numbered(&s, [1, u32::MAX]);
+    assert_eq!(said(&last), "");
+    let _ = last.execute("timeline.redefine", &json!({"feature":"Walls","command":"solid.rib","params":edges(&[front, right, back])}));
+    let numbers: std::collections::BTreeSet<u32> = along(&last).curves.iter().map(|c| c.number).collect();
+    assert!(numbers.len() == along(&last).curves.len() || said(&last).contains("same number"));
+}
+
 /// The wall of a part that is moved and turned stands on its edge where it is shown, and its copies
 /// follow the rib's own edge although the wall has used it up.
 #[test]

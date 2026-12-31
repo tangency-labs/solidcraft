@@ -27,6 +27,11 @@ pub(super) struct Followed {
 
 /// Where the curves of `along` are in `st`, which has the bodies as `component` sees them.
 pub(super) fn followed(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, along: &RibAlong) -> Result<Followed> {
+    // The faces of the walls are found by these numbers: two alike would name two walls the same.
+    let mut numbers = std::collections::BTreeSet::new();
+    if !along.curves.iter().all(|c| numbers.insert(c.number)) {
+        return Err(DocError::Invalid("two curves of the rib have the same number: edit the feature and pick its curves again".into()));
+    }
     let found = along.curves.iter().map(|c| pieces(doc, st, component, c)).collect::<Result<Vec<_>>>()?;
     let facing = along.plane.as_ref().map(|plane| facing(doc, vals, st, component, plane)).transpose();
     let facing = facing.map_err(|e| DocError::Invalid(format!("the plane the walls grow in: {e}")))?;
