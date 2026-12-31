@@ -7,8 +7,8 @@
 //! whatever it did to the feature. Once the distance or the picks were changed there, the distances
 //! it put back are of a feature that is gone: read again, they would win over the edit on every
 //! pick but the first, or go to the wrong ones. Once a setting was changed that they are built by,
-//! they may be ones the feature can't be built with (a thickness that varies, on a curved sheet),
-//! where that build showed it with the one.
+//! they may be ones the feature can't be built with (a thickness that varies, on a curved sheet;
+//! two distances on one smooth chain), where that build showed it with the one.
 //!
 //! So a design's file says what they go with, the one distance, the picks and those settings
 //! ([`SavedWith`]), and they are read only with the same. Otherwise they are dropped with a
@@ -45,10 +45,11 @@ use cad_geom::constraint::values::distinct_points;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use solidcraft_kernel::OffsetCorners;
 
-use crate::expr::{Kind, is_bare_number, references};
+use crate::expr::{Kind, is_bare_number, is_literal, references, units_given};
 use crate::params::ParamUser;
-use crate::{BodyName, Document, Expr, Feature, FeatureKind, Mat, Position};
+use crate::{BodyName, DocError, Document, Expr, Feature, FeatureKind, Mat, Param, Position};
 
 /// The one distance, the picks and the settings that a feature's other distances were saved with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,9 +59,13 @@ pub struct SavedWith {
     pub picks: Vec<Position>,
     /// The settings that decide whether, and how, the other distances are built, by the names and
     /// values the feature saves them with; one at its default is not named. A setting that goes
-    /// with any distances (which side of the sheet) is not here.
+    /// with any distances (which side of the sheet, a tolerance) is not here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Value>,
+    /// The one sheet the picks are on, as [`picked_sheet`] tells it: the same points may be on another one
+    /// that the feature was given instead. `None` where nothing says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<Value>,
     /// `None` in a file that doesn't say: its distances are taken as they are.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<SavedInputs>,
@@ -84,7 +89,7 @@ const NOTE: &str = "distances_saved_with";
 const PLACES_ON: &str = "places_on";
 /// The distances this build reads beside a feature's one: the kind of feature, by the name a file
 /// has it under, and the field they are saved in.
-const READ: [(&str, &str); 1] = [("thicken", "varying")];
+const READ: [(&str, &str); 2] = [("thicken", "varying"), ("surface_offset", "face_distances")];
 
 /// Two picks this near (mm) are one: a window gives a pick back through its body's placement,
 /// which rounds.
@@ -96,6 +101,8 @@ struct Own<'a> {
     picks: Vec<Vec3>,
     /// [`SavedWith::settings`], as they are now.
     settings: BTreeMap<String, Value>,
+    /// [`SavedWith::sheet`], as it is now.
+    sheet: Option<Value>,
     /// Whether the feature goes by a distance at all (an extension that goes up to a target doesn't).
     by_distance: bool,
     /// How many of the feature's inputs are its other distances: the last ones.
@@ -119,8 +126,26 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
                 distance: thickness,
                 picks: Vec::new(),
                 settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                // (its sheets are among the settings)
+                sheet: None,
                 by_distance: true,
                 sizes: places.then.len(),
+                saved_with: distances_saved_with.as_ref(),
+            })
+        }
+        FeatureKind::SurfaceOffset { faces, body, distance, face_distances, distances_saved_with, chain, corners, .. }
+            if !face_distances.is_empty() =>
+        {
+            // `corners` is named where it isn't what a new offset has; not saved at all, the faces move apart
+            let apart = corners.unwrap_or(OffsetCorners::Apart) == OffsetCorners::Apart;
+            let settings = [("chain", chain.then_some(json!(true))), ("corners", apart.then(|| json!(OffsetCorners::Apart)))];
+            Some(Own {
+                distance,
+                picks: crate::plain(faces),
+                settings: settings.into_iter().filter_map(|(name, value)| Some((name.to_owned(), value?))).collect(),
+                sheet: Some(picked_sheet(body.as_ref().map_or("", |body| body.0.as_str()), earlier)),
+                by_distance: true,
+                sizes: face_distances.len(),
                 saved_with: distances_saved_with.as_ref(),
             })
         }
@@ -134,6 +159,16 @@ fn own<'a>(feature: &'a Feature, earlier: &[Feature]) -> Option<Own<'a>> {
 fn sheet_id(name: &str, earlier: &[Feature]) -> Value {
     let maker = earlier.iter().rev().find_map(|f| Some((f.id, f.body_names.iter().position(|made| made == name)?, f.component)));
     maker.map_or_else(|| json!(name), |(id, place, part)| if part == 0 { json!([id, place]) } else { json!([id, place, part]) })
+}
+
+/// The sheet that picks are on, as [`sheet_id`] tells it, in whichever component: they are points on it,
+/// and the same ones where it only went to another part.
+fn picked_sheet(name: &str, earlier: &[Feature]) -> Value {
+    let mut id = sheet_id(name, earlier);
+    if let Some(id) = id.as_array_mut() {
+        id.truncate(2);
+    }
+    id
 }
 
 /// The sheet whose own frame the places of a size that varies are in, where `kind` keeps them on one
@@ -174,26 +209,40 @@ const NAMED: usize = 8;
 
 /// The first [`NAMED`] saved distances as a message names them, and how many there are.
 fn each(kind: &FeatureKind) -> (Vec<String>, usize) {
-    let FeatureKind::Thicken { thickness, varying: Some(places), distances_saved_with, .. } = kind else { return (Vec::new(), 0) };
-    let first = distances_saved_with.as_ref().map_or(thickness, |was| &was.distance);
-    let sizes = std::iter::once(first).chain(places.then.iter().map(|next| &next.size));
-    (sizes.take(NAMED).map(shown).collect(), places.then.len().saturating_add(1))
+    match kind {
+        FeatureKind::Thicken { thickness, varying: Some(places), distances_saved_with, .. } => {
+            let first = distances_saved_with.as_ref().map_or(thickness, |was| &was.distance);
+            let sizes = std::iter::once(first).chain(places.then.iter().map(|next| &next.size));
+            (sizes.take(NAMED).map(shown).collect(), places.then.len().saturating_add(1))
+        }
+        FeatureKind::SurfaceOffset { face_distances, .. } => (face_distances.iter().take(NAMED).map(shown).collect(), face_distances.len()),
+        _ => (Vec::new(), 0),
+    }
 }
 
 /// Take the note out of `kind`, and with `all` the distances it goes with.
 fn take(kind: &mut FeatureKind, all: bool) {
-    if let FeatureKind::Thicken { varying, places_on, distances_saved_with, .. } = kind {
-        *distances_saved_with = None;
-        if all {
-            *varying = None;
-            *places_on = None;
+    match kind {
+        FeatureKind::Thicken { varying, places_on, distances_saved_with, .. } => {
+            *distances_saved_with = None;
+            if all {
+                *varying = None;
+                *places_on = None;
+            }
         }
+        FeatureKind::SurfaceOffset { face_distances, distances_saved_with, .. } => {
+            *distances_saved_with = None;
+            if all {
+                face_distances.clear();
+            }
+        }
+        _ => {}
     }
 }
 
 /// Write `note` into `kind`, where it is of a kind that has distances of its picks' own.
 fn put_note(kind: &mut FeatureKind, note: SavedWith) {
-    if let FeatureKind::Thicken { distances_saved_with, .. } = kind {
+    if let FeatureKind::Thicken { distances_saved_with, .. } | FeatureKind::SurfaceOffset { distances_saved_with, .. } = kind {
         *distances_saved_with = Some(note);
     }
 }
@@ -211,6 +260,7 @@ impl Own<'_> {
             distance: self.distance.clone(),
             picks: self.picks.iter().copied().map(Position).collect(),
             settings: self.settings.clone(),
+            sheet: self.sheet.clone(),
             inputs: Some(saved_inputs(feature, self.sizes, units)),
         }
     }
@@ -221,6 +271,7 @@ impl Own<'_> {
         self.saved_with.is_none_or(|was| {
             self.by_distance
                 && was.settings == self.settings
+                && (was.sheet.is_none() || was.sheet == self.sheet)
                 && shown(&was.distance) == shown(self.distance)
                 && was.picks.len() == self.picks.len()
                 && was.picks.iter().zip(&self.picks).all(|(a, b)| !distinct_points(a.0, *b, SAME_PICK))
@@ -238,7 +289,9 @@ fn saved_inputs(feature: &Feature, sizes: usize, units: &str) -> SavedInputs {
 /// What `kind`, just read, says its distances were read with.
 fn inputs_said(kind: &FeatureKind) -> Option<&SavedInputs> {
     match kind {
-        FeatureKind::Thicken { distances_saved_with, .. } => distances_saved_with.as_ref()?.inputs.as_ref(),
+        FeatureKind::Thicken { distances_saved_with, .. } | FeatureKind::SurfaceOffset { distances_saved_with, .. } => {
+            distances_saved_with.as_ref()?.inputs.as_ref()
+        }
         _ => None,
     }
 }
@@ -439,7 +492,9 @@ fn name_as_saved(design: &mut Document, kept: &[(usize, SavedInputs)]) {
 }
 
 /// The features of `kept` with a length that isn't the same in the design's units as in the ones it
-/// was saved in. An older build that changed the units left the lengths it reads as long as they were.
+/// was saved in, or that needn't stay so when a parameter changes ([`units_given`]: where that can't
+/// be told, it needn't). An older build that changed the units left the lengths it reads as long as
+/// they were.
 fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize> {
     let elsewhere = |saved: &SavedInputs| saved.units != design.units;
     // (one save writes every note, so they all say the same units)
@@ -447,10 +502,18 @@ fn read_otherwise(design: &Document, kept: &[(usize, SavedInputs)]) -> Vec<usize
     let mut then = design.clone();
     then.units.clone_from(&first.units);
     let (read_now, read_then) = (design.length_reader(), then.length_reader());
-    let same = |e: &str| match (read_now(e), read_then(e)) {
+    let (values, _) = design.param_values();
+    let look = |name: &str| values.get(name).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{name}`")));
+    // `1 mm + (w - 1)` is 1 mm in every unit while `w` is 1, and `max(w, 1)` is `w` while that is
+    // longer: they are other lengths once `w` changes, so being as long now says nothing of them
+    // (a number that is always 0, `(0)` or `1 - 1`, is as long in every unit; one that reads a parameter
+    // has no value here)
+    let in_every_unit = |e: &str| is_literal(e) || units_given(e, &look).is_some_and(|value| !value.unitless() || value.v == 0.0);
+    let as_long = |e: &str| match (read_now(e), read_then(e)) {
         (Some(now), Some(then)) => (now - then).abs() <= 1e-9 * then.abs().max(1.0),
         (now, then) => now == then,
     };
+    let same = |e: &str| in_every_unit(e) && as_long(e);
     let reads_the_same = |i: usize| {
         let inputs = design.features.get(i).map(|feature| feature.kind.inputs()).unwrap_or_default();
         inputs.iter().filter(|(_, _, kind)| *kind == Kind::Length).all(|(_, e, _)| same(e))
@@ -491,8 +554,14 @@ fn sizes_it_had(kind: &FeatureKind) -> String {
 /// a design of its own would lose with that design's warnings.
 ///
 /// A varying thickness always is: its sheets are told by the ids of the features that made them,
-/// every design counts those from 1, and nothing says which design they are of.
+/// every design counts those from 1, and nothing says which design they are of. The distances of a
+/// Surface Offset's faces go with its picks, which it has with it; its sheet goes by its name in any
+/// design, and is not compared.
 pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<String> {
+    if let FeatureKind::SurfaceOffset { distances_saved_with, .. } = &mut feature.kind {
+        *distances_saved_with = Some(SavedWith { sheet: None, ..saved_with });
+        return settle_one(feature, &[]);
+    }
     let FeatureKind::Thicken { thickness, varying: Some(_), distances_saved_with, .. } = &mut feature.kind else { return None };
     let everywhere = shown(thickness);
     *distances_saved_with = Some(saved_with);
@@ -501,6 +570,64 @@ pub fn settle_recorded(feature: &mut Feature, saved_with: SavedWith) -> Option<S
     Some(format!(
         "{sizes} are dropped, and it is {everywhere} thick everywhere: they go with a sheet of the design it was saved in, and nothing says that this is that sheet; give them again with surface.thicken"
     ))
+}
+
+/// Settle `feature`, a step's that [`settle_recorded`] left its sizes and that goes into `design` with
+/// the parameters `params`, by what they were read with when they were saved (`saved`), as a design's
+/// own are when it opens ([`settle`]). It is done before the step goes in: a name of sizes that are
+/// dropped is then no reason to refuse it.
+///
+/// Sizes the step has no names for, as an older build leaves them out, get those they were saved
+/// under where the design has them free. All are dropped where a length of them is another one in this
+/// design's units ([`read_otherwise`]: `1/4` typed in inches is 6.35 mm there and 0.25 mm in a design
+/// in mm), or reads one of those names that something else has here ([`readers_of_lost`]). What to say
+/// of those dropped; or, where all are kept, of the names that something else has here: their sizes get
+/// new ones, and what is added after the step and reads the old one reads that other input.
+pub fn settle_recorded_in(design: &Document, params: &[Param], feature: &mut Feature, saved: SavedInputs) -> Option<String> {
+    own(feature, &[])?;
+    // (as an older build saves none for them)
+    while feature.param_names.last().is_some_and(String::is_empty) {
+        feature.param_names.pop();
+    }
+    let mut with = design.clone();
+    with.params.extend(params.iter().cloned());
+    let at = with.features.len();
+    with.features.push(feature.clone());
+    let units = crate::expr::length_unit_or_mm(&saved.units).to_owned();
+    let kept = [(at, saved)];
+    name_as_saved(&mut with, &kept);
+    let why = if read_otherwise(&with, &kept).is_empty() {
+        let [(_, saved)] = &kept;
+        let has: HashSet<&str> = names_of_sizes(&with, at, saved).collect();
+        let taken: HashSet<&str> = with.taken_names().chain(with.driven_names()).collect();
+        let lost = saved.names.iter().filter(|name| !has.contains(name.as_str()) && taken.contains(name.as_str()));
+        let lost: Lost = lost.map(|name| (name.clone(), at)).collect();
+        readers_of_lost(&with, &kept, &lost).into_iter().next().map(|(_, name, _)| {
+            format!("one of them depends on `{name}`, the name of a size when they were saved, which something else in this design has")
+        })
+    } else {
+        Some(format!("they were saved with `{units}` as the design's units, and with this design's one of its lengths is another"))
+    };
+    let Some(why) = why else {
+        let [(_, saved)] = &kept;
+        let now = names_of_sizes(&with, at, saved);
+        let others: Vec<String> =
+            saved.names.iter().zip(now).filter(|(was, now)| !was.is_empty() && now.is_empty()).map(|(was, _)| format!("`{was}`")).collect();
+        feature.param_names = with.features.pop()?.param_names;
+        let more = others.len().saturating_sub(NAMED);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        return (!others.is_empty()).then(|| {
+            format!(
+                "sizes of it were saved under names that something else in this design has ({}{more}) and get new ones: \
+                 what is added after it and reads one of those names doesn't read its size",
+                others.into_iter().take(NAMED).collect::<Vec<_>>().join(", ")
+            )
+        });
+    };
+    let sizes = sizes_it_had(&feature.kind);
+    take(&mut feature.kind, true);
+    feature.param_names.truncate(feature.kind.inputs().len());
+    Some(format!("{sizes} are dropped, and one size is used for the whole feature: {why}"))
 }
 
 /// Leave out of `raw`, a feature of a newer build's file, the distances [`settle`] dropped from
@@ -541,6 +668,9 @@ pub fn in_file(design: &Document) -> Cow<'_, Document> {
     Cow::Owned(noted)
 }
 
+#[cfg(test)]
+#[path = "pick_distances_face_tests.rs"]
+mod face_tests;
 #[cfg(test)]
 #[path = "pick_distances_tests.rs"]
 mod tests;

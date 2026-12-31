@@ -1959,8 +1959,34 @@ pub(super) fn eval(
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, picks_on_bodies, corners } => {
+        FeatureKind::SurfaceOffset {
+            faces,
+            body,
+            distance,
+            face_distances,
+            distances_saved_with: _,
+            chain,
+            tolerance,
+            stays_surface,
+            shown_pick,
+            picks_on_bodies,
+            corners,
+        } => {
             let d = val(vals, distance, Kind::Length)?;
+            // each pick's own distance (#34044), one per point of `faces`, in its order
+            let each: Option<Vec<f64>> = if face_distances.is_empty() {
+                None
+            } else if face_distances.len() != faces.len() {
+                return Err(DocError::Invalid(format!(
+                    "Offset: {} distances for {} picked faces: give one per face, in the order of the faces",
+                    face_distances.len(),
+                    faces.len()
+                )));
+            } else {
+                let mut each = face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<Vec<_>>>()?;
+                make_rounded_ones_equal(&mut each);
+                Some(each)
+            };
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
@@ -1973,20 +1999,62 @@ pub(super) fn eval(
                 let i = body_at(st, body, &faces)?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &faces) } else { faces.clone() };
+                let face_at = |p: Vec3| {
+                    crate::appearance::face_index_at(mb, p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))
+                };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
-                    let fi = crate::appearance::face_index_at(mb, *p)
-                        .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
+                    let fi = face_at(*p)?;
                     if !picked.contains(&fi) {
                         picked.push(fi);
                     }
                 }
-                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                // each picked face at its pick's distance (with `chain`, the pick's whole chain's);
+                // a face two picks give different distances is refused, naming it
+                let distances: Vec<f64> = match &each {
+                    None => vec![d; picked.len()],
+                    Some(each) => {
+                        let mut of: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+                        for (p, dist) in faces.iter().zip(each) {
+                            // a pick on a face that has a distance is in that one's chain, whose faces all have it
+                            let reach = if *chain && !of.contains_key(&face_at(*p)?) { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
+                            for q in reach {
+                                let fi = face_at(q)?;
+                                match of.get(&fi) {
+                                    None => {
+                                        of.insert(fi, *dist);
+                                    }
+                                    Some(given) if given == dist => {}
+                                    Some(given) => {
+                                        return Err(DocError::Invalid(format!(
+                                            "Offset: the face of {} at {q} is given two distances, {} mm and {} mm: give each face one",
+                                            mb.name,
+                                            super::show_mm(*given),
+                                            super::show_mm(*dist)
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        picked
+                            .iter()
+                            .map(|fi| {
+                                of.get(fi).copied().ok_or_else(|| DocError::Invalid(format!("Offset: no distance for face {fi} of {}", mb.name)))
+                            })
+                            .collect::<Result<_>>()?
+                    }
+                };
+                let (moved, kept_apart) = kernel::offset_surface_each(&mb.body, &picked, &distances, tol, corners)?;
                 // Joined, two faces that share no corner can still move through each other: said,
                 // and built as it always was (#40106). Moved apart, faces may cross as asked.
-                let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
+                // (with a distance per face the first may be 0 and others not, #34044)
+                let moves = distances.iter().any(|d| *d != 0.0);
+                let cross = if moves && corners == kernel::OffsetCorners::Extended {
                     match kernel::offsets_that_cross(&mb.body, &moved) {
-                        Ok(cross) => cross.map(|c| offsets_cross(&c, &mb.name)),
+                        Ok(cross) => cross.map(|c| {
+                            let by = |face: usize| picked.iter().zip(&distances).find(|(f, _)| **f == face).map(|(_, d)| *d);
+                            offsets_cross(&c, &mb.name, c.faces.map(by))
+                        }),
                         Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
                         Err(e) => {
                             log::warn!("Surface Offset `{}`: its faces could not be compared for crossing each other: {e}", f.name);
@@ -5382,6 +5450,27 @@ fn space_connector_points(
     Ok(out)
 }
 
+/// Make those of `distances` equal that differ by the rounding of an expression alone (`3.3` and
+/// `1.1*3`, 4e-16 mm apart): two faces that meet smoothly, and two picks on one face, take one distance.
+/// Each is compared with the next one as it was given, so two that are taken as one stay so whatever
+/// the other picks' are.
+fn make_rounded_ones_equal(distances: &mut [f64]) {
+    // far below any length a design is made to, far above the rounding of the longest
+    const ROUNDING: f64 = 1e-9;
+    let mut in_order: Vec<&mut f64> = distances.iter_mut().collect();
+    in_order.sort_by(|a, b| a.total_cmp(b));
+    let (mut last, mut one) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for distance in in_order {
+        let given = *distance;
+        if given - last <= ROUNDING {
+            *distance = one;
+        } else {
+            one = given;
+        }
+        last = given;
+    }
+}
+
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
 /// length on the part of it `between` two shares of its length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
 /// along the run with no curvature to repeat there.
@@ -5395,12 +5484,19 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize, between: [f64; 2]) -
 }
 
 /// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered
-/// as [`crate::face_numbers`] numbers them, with a place on the crossing to a thousandth of a mm.
-fn offsets_cross(c: &kernel::OffsetsCross, body: &str) -> String {
+/// as [`crate::face_numbers`] numbers them, with a place on the crossing to a thousandth of a mm, and
+/// with the distances the two moved `by` where they are not the same (#34044).
+fn offsets_cross(c: &kernel::OffsetsCross, body: &str, by: [Option<f64>; 2]) -> String {
     // Without a minus sign on a value that rounds to zero.
     let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    let shorter = match by {
+        [Some(one), Some(other)] if one != other => {
+            format!("shorter distances than {} mm and {} mm keep them apart", super::show_mm(one), super::show_mm(other))
+        }
+        _ => "a shorter distance keeps them apart".to_string(),
+    };
     format!(
-        "the offsets of {} of `{body}` cross each other at [{}, {}, {}] and are not trimmed there: a shorter distance keeps them apart",
+        "the offsets of {} of `{body}` cross each other at [{}, {}, {}] and are not trimmed there: {shorter}",
         crate::face_numbers::faces(&c.faces),
         mm(c.at.x),
         mm(c.at.y),
@@ -5583,6 +5679,22 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two distances 7.5e-10 mm apart are one, also with a third one as close to the first of them,
+    /// which is 1.5e-9 from the second; one a hundredth of a micrometre away stays its own (#34044).
+    #[test]
+    fn distances_apart_by_rounding_are_one_whatever_the_others_are() {
+        let (first, second) = (2.0 + 7.5e-10, 2.0 + 1.5e-9);
+        for (given, want) in [
+            (vec![first, second], vec![first, first]),
+            (vec![2.0, first, second], vec![2.0; 3]),
+            (vec![second, 2.00001, 2.0, first], vec![2.0, 2.00001, 2.0, 2.0]),
+        ] {
+            let mut distances = given.clone();
+            make_rounded_ones_equal(&mut distances);
+            assert_eq!(distances, want, "{given:?}");
+        }
+    }
 
     /// A Surface Fillet, extended, of a shelf z = −1 from x = −1 to 8, picked at x = 4, in a V
     /// (−3, 3), (0, −5), (20, 3) short of it at both ends (x, z along y = 2…8), by radius `r`, each
@@ -5831,14 +5943,13 @@ mod tests {
     }
 
     /// #40106: two offsets that cross are named by the numbers a person reads and the indices a
-    /// script takes, with the body and the place.
+    /// script takes, with the body and the place, and with their distances where these differ (#34044).
     #[test]
     fn offsets_that_cross_are_named_with_the_place() {
         let c = kernel::OffsetsCross { faces: [0, 2], at: Vec3::new(-0.0001, 40.31139, 5.0) };
-        assert_eq!(
-            offsets_cross(&c, "P"),
-            "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
-        );
+        let place = "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there";
+        assert_eq!(offsets_cross(&c, "P", [Some(3.0); 2]), format!("{place}: a shorter distance keeps them apart"));
+        assert_eq!(offsets_cross(&c, "P", [Some(4.0), Some(1.5)]), format!("{place}: shorter distances than 4 mm and 1.5 mm keep them apart"));
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.

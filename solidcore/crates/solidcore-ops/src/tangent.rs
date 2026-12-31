@@ -443,20 +443,40 @@ pub fn edges_smooth_ordered(
     if !angle_ok(angle) {
         return Err(Error::Argument);
     }
+    let each: Vec<(usize, f64)> = edges.iter().map(|&i| (i, angle)).collect();
+    edges_smooth_ordered_each(body, order, &each)
+}
+
+/// [`edges_smooth_ordered`] with an angle for each edge: `edges` are record indices, each with
+/// the angle its faces are to meet within. All are decided on one copy of the body. An edge
+/// listed more than once is decided at each of its angles.
+///
+/// # Errors
+/// As for [`edges_smooth_ordered`], where any of the angles is refused.
+pub fn edges_smooth_ordered_each(
+    body: &Body,
+    order: &Order,
+    edges: &[(usize, f64)],
+) -> Result<Vec<Option<bool>>> {
+    if !edges.iter().all(|&(_, angle)| angle_ok(angle)) {
+        return Err(Error::Argument);
+    }
     if edges.is_empty() {
         return Ok(Vec::new());
     }
     let (copy, mapped) = body.copy_with_order(order)?;
     with_body("edges_smooth_ordered", &copy, |k, b| {
-        let mut smooth = Smooth {
-            known: BTreeMap::new(),
-        };
+        // (what is known of an edge is known at one angle)
+        let mut smooth: BTreeMap<u64, Smooth> = BTreeMap::new();
         let mut out = Vec::with_capacity(edges.len());
-        for &i in edges {
+        for &(i, angle) in edges {
             let Some(&e) = mapped.edges.get(i) else {
                 return Ok(Err(Error::Argument));
             };
-            out.push(match smooth.of(k, b, e, angle)? {
+            let known = smooth.entry(angle.to_bits()).or_insert_with(|| Smooth {
+                known: BTreeMap::new(),
+            });
+            out.push(match known.of(k, b, e, angle)? {
                 Some(Tangency::Tangent) => Some(true),
                 Some(Tangency::NotTangent) | None => Some(false),
                 Some(Tangency::Undecided { .. }) => None,

@@ -103,8 +103,19 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         Some(read) => read,
         None => read(&RecordedFormat::current())?.ok_or_else(|| bad(cmd, "invalid feature"))?,
     };
-    let (Recorded { mut feature, params, dropped }, step_raw) = read;
+    let (Recorded { mut feature, params, dropped, inputs }, step_raw) = read;
     capture_pick_names(s, &step_raw, &mut feature);
+    // The sizes of its picks were read in the units they were saved in, and the step says in which they
+    // are typed (`design_units`): they are kept where those are the same, and keep their size below.
+    let of_sizes = dropped.or_else(|| {
+        let saved = inputs?;
+        let typed_in = units.as_ref().filter(|units| **units != s.doc.units).map(|units| {
+            let mut design = Document::clone(&s.doc);
+            design.units.clone_from(units);
+            design
+        });
+        solidcraft_doc::settle_recorded_in(typed_in.as_ref().unwrap_or(&s.doc), &params, &mut feature, saved)
+    });
     let id = s.doc_mut().insert_feature(feature, params)?;
     // A length typed as arithmetic without a unit (`1/4`, `w+1`) keeps the size it had in a design
     // with other units, as a pasted feature's does (#43131). Its parameters are this design's.
@@ -124,7 +135,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     s.refresh();
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let r = s.model.result(id);
-    let said: Vec<String> = dropped.into_iter().chain(other_size).chain(r.and_then(|r| r.warning.clone())).collect();
+    let said: Vec<String> = of_sizes.into_iter().chain(other_size).chain(r.and_then(|r| r.warning.clone())).collect();
     let reply = AddResult {
         feature: id,
         name,
@@ -289,6 +300,8 @@ struct Recorded {
     params: Vec<Param>,
     /// What to say of the feature's sizes that were dropped.
     dropped: Option<String>,
+    /// What those it kept were read with when they were saved, where the step says so.
+    inputs: Option<solidcraft_doc::SavedInputs>,
 }
 
 /// The step's `format` and `format_pending`, read by the design reader's own
@@ -322,6 +335,10 @@ fn recorded_format(cmd: &str, p: &Value) -> Result<RecordedFormat> {
     Ok(RecordedFormat { header, upgrades, version, applied })
 }
 
+/// The names a step may give its inputs: one for each pick a command takes (10,000), as a size of its
+/// own on each has one, and room for the feature's other inputs.
+const MAX_INPUT_NAMES: usize = 11_000;
+
 /// The feature, through the checks a design file gets when it opens (numbers, sketch sizes, 3D
 /// curves, face attachments…), so a script step can hold nothing a design could not. The design
 /// says the step's `format`: a feature recorded at an older one gets the steps a design of that
@@ -346,7 +363,7 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
     // below; the real design names them instead (`Document::insert_feature`).
     let inputs = match raw.get("param_names") {
         None => Vec::new(),
-        Some(Value::Array(a)) if a.len() <= 1000 => {
+        Some(Value::Array(a)) if a.len() <= MAX_INPUT_NAMES => {
             a.iter().map(|n| n.as_str().map(str::to_string)).collect::<Option<Vec<_>>>().ok_or_else(|| bad(cmd, "`param_names` must be names"))?
         }
         Some(_) => return Err(bad(cmd, "`param_names` must be a list of names")),
@@ -376,8 +393,14 @@ fn recorded_feature(cmd: &str, raw: &Map<String, Value>, format: &RecordedFormat
         })
         .collect();
     let params = if format.upgrades { std::mem::take(&mut d.params) } else { params.to_vec() };
+    let inputs = saved_with.as_ref().and_then(|with| with.inputs.clone());
     let dropped = saved_with.and_then(|saved_with| solidcraft_doc::settle_recorded(&mut f, saved_with));
-    Ok(Some(Recorded { feature: f, params, dropped }))
+    // The names of the sizes dropped go with them: one that the design has already is no reason to
+    // refuse a step that has no use for it.
+    if dropped.is_some() {
+        f.param_names.truncate(f.kind.inputs().len());
+    }
+    Ok(Some(Recorded { feature: f, params, dropped, inputs }))
 }
 
 fn has_edge_picks(kind: &FeatureKind) -> bool {

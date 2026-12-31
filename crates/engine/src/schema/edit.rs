@@ -2121,7 +2121,8 @@ pub struct TimelineRedefined {
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
     /// loft saved leaning off its guide rails follows them after this edit, or a reduced fillet,
-    /// kept at the radius an older version saved it with, gets the size this version builds, or
+    /// kept at the radius an older version saved it with, gets the size this version builds, or that
+    /// a face of a Surface Offset picked at another point lost the distance of its own it had, or
     /// which bodies an edit that names its bodies leaves the material and colour of behind. Also
     /// what went from the configuration table with an input the edit took away, and the cells that
     /// still read one.

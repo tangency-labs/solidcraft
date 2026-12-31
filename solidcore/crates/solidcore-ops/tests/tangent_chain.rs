@@ -25,7 +25,8 @@ use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::tangent::{
-    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+    curve_chain_ordered, edges_smooth_ordered, edges_smooth_ordered_each,
+    tangent_face_chain_ordered,
 };
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
@@ -493,6 +494,41 @@ fn edges_smooth_reads_each_edge_as_the_chains_do() {
             "{angle}"
         );
     }
+}
+
+/// Walls that turn at two of their vertical edges, by atan(1/4) = 0.2450 rad and by
+/// atan(4/3) - atan(1/4) = 0.6823 rad: each edge is smooth at an angle above its turn and not at one
+/// below it, asked in one call with an angle for each edge, each of the two at two angles. An angle
+/// that is refused refuses the call.
+#[test]
+fn edges_smooth_takes_an_angle_for_each_edge() {
+    let corners = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [18.0, 2.0],
+        [21.0, 6.0],
+        [0.0, 6.0],
+    ];
+    let profile: Vec<Curve> = (0..corners.len())
+        .map(|i| {
+            let ([x, y], [u, v]) = (corners[i], corners[(i + 1) % corners.len()]);
+            Curve::Line {
+                start: [x, y, 0.0],
+                end: [u, v, 0.0],
+            }
+        })
+        .collect();
+    let corner = DraftCorner::default();
+    let walls = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, corner, true).unwrap();
+    let (r, order) = walls.to_record().unwrap();
+    let gentle = edge(&r, [10.0, 0.0, 0.0], [10.0, 0.0, H]);
+    let sharp = edge(&r, [18.0, 2.0, 0.0], [18.0, 2.0, H]);
+    let asked = [(gentle, 0.25), (sharp, 0.67), (gentle, 0.24), (sharp, 0.69)];
+    assert_eq!(
+        edges_smooth_ordered_each(&walls, &order, &asked).unwrap(),
+        [Some(true), Some(false), Some(false), Some(true)]
+    );
+    assert!(edges_smooth_ordered_each(&walls, &order, &[(gentle, 0.25), (sharp, 0.0)]).is_err());
 }
 
 /// A pick on a stadium's vertical edge at [0, 0, H/2], where the wall y = 0 runs on into the

@@ -1647,6 +1647,10 @@ mod tests {
             assert!(refused(&crate::offset_on_face(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3).unwrap_err()));
             let rim = crate::OffsetFrom::Edge(v(5.0, 0.0, 10.0));
             assert!(refused(&crate::offset_on_face_to(&probes, 0, rim, 1.0, v(5.0, 5.0, 5.0), 1e-3, false).unwrap_err()));
+            // A distance per face (#34044) is solidcore's alone.
+            let each = |body| crate::offset_surface_each(body, &[0, 1], &[1.0, 2.0], 0.01, crate::OffsetCorners::Apart);
+            assert!(refused(&each(&probes).unwrap_err()));
+            assert_eq!(each(&own).unwrap().0.face_count(), 2);
         });
         WorkKernel::solidcore().run(|| {
             assert!(refused(&surface(&probes).unwrap_err()) && refused(&loft(&probes).unwrap_err()));

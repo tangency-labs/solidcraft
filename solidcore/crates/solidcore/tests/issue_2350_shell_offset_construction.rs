@@ -2515,7 +2515,7 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
     assert!(!brep_turns_sharply(&k, &mut sewn, opts.tangency_tol_rad).unwrap());
     for d in [0.2, -0.2] {
         assert!(
-            sheet_meets_sharply(&k, &mut sewn, d, &opts).unwrap(),
+            sheet_meets_sharply(&k, &mut sewn, &[d], &opts).unwrap(),
             "by {d}: the tilt between stations is a sharp edge"
         );
     }
@@ -7111,7 +7111,7 @@ fn s6_offset(k: &mut Kernel, source: &mut Brep, d: f64) -> solidcore::Result<Bre
     use solidcore::offset::construction::extract::ConstructionOptions;
     use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
     s6_tag(source);
-    construct_offset_sheet(k, source, d, &ConstructionOptions::default())
+    construct_offset_sheet(k, source, &[d], &ConstructionOptions::default())
 }
 
 /// The area of `b` (each face once).

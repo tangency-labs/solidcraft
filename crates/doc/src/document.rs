@@ -4735,11 +4735,24 @@ pub enum FeatureKind {
         body: Option<BodyName>,
         #[walk(length = "Distance")]
         distance: Expr,
+        /// What those distances go with, in the file only ([`crate::SavedWith`]): `None` in an open
+        /// design.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distances_saved_with: Option<crate::SavedWith>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Tolerance")]
         tolerance: Option<Expr>,
+        /// Each pick's own distance (#34044), one per point of `faces` in its order (with
+        /// `chain`, for the pick's whole chain); `distance` is then the first. Empty, every face
+        /// moves by `distance`, as features saved before it do
+        /// (`format/pending/surface-offset-face-distances.rs`).
+        /// After the tolerance: a build that doesn't read these saves the names of the inputs by their
+        /// order, and would give the first of these names to it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Face distance")]
+        face_distances: Vec<Expr>,
         /// A result whose shells close stays a surface body (#21969). New features save it;
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

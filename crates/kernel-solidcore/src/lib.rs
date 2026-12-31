@@ -920,7 +920,7 @@ pub use surface_kind::terminals;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::{offset_surface, offset_surface_picks, offset_surface_with, offsets_that_cross};
+pub use surface_offset::{offset_surface, offset_surface_each, offset_surface_picks, offset_surface_with, offsets_that_cross};
 pub use surface_replace::replace_matched_face;
 pub use surface_replace::replace_matched_face_with;
 pub use surface_ruled::Ruled;

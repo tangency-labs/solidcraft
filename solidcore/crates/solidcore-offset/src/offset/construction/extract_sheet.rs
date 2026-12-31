@@ -3,7 +3,7 @@
 //! extended until their offsets meet or trimmed where they cross.
 //!
 //! The model: the offset sheet `O(F, d)` is the `d` side of the one-sided thicken of the faces
-//! `F` from `0` to `d` ([`OffsetSpec::Thicken`], S1 to S4): the pieces of the material's
+//! `F` from `0` to `d` ([`OffsetSpec::Thicken`](super::mitres::OffsetSpec::Thicken), S1 to S4): the pieces of the material's
 //! boundary `∂M` that come from an offset sheet at displacement `d`. Each face of `O` lies on
 //! its source face's exact or certified offset (S1); two faces sharing an edge share their
 //! mitre (S2); a free edge, or one shared with an unpicked face, maps to the image of that
@@ -33,6 +33,14 @@
 //! two. Where a face has only pieces with such a border (a whole face past the crossing, or a
 //! wall that crosses a less deep one and goes round it), what belongs to `O` is not decided, and
 //! the faces are not joined.
+//!
+//! At one distance a point of an offset inside what another face sweeps is nearer to that face
+//! than the distance, so past such a border it is past that face. A longer distance reaches into
+//! a neighbour's shorter sweep, and through it, without being past it, so where the distances
+//! differ (tangency-labs/solidcraft#34044) the border alone does not say which side of it is `O`.
+//! The image of an edge two of the faces share does: `O` is joined there. A rest is left out then
+//! only where it holds no such image and each of its faces keeps a piece that does; else the
+//! faces are not joined.
 //!
 //! **Not joined.** Where Stage S2 cannot build or certify `Σ` closed (a gap its closedness
 //! check finds, or a step of its own failing as the kernel's fault), or S3, S4 or the
@@ -78,8 +86,8 @@ use super::extract::{
 };
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
-    assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, MitreVertexId, OffsetSpec,
-    RawOffsetSurface, SheetId, SheetRole, SheetSide, VertexGraphCorner, VertexProvenance,
+    assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, MitreVertexId, RawOffsetSurface,
+    SheetDistances, SheetId, SheetRole, SheetSide, VertexGraphCorner, VertexProvenance,
     OP as MITRES_OP,
 };
 
@@ -180,18 +188,23 @@ fn closed_beside_open(k: &Kernel, brep: &Brep) -> Result<Option<FaceId>> {
     Ok(None)
 }
 
-/// The faces of the sheet (or closed set of faces) `source` offset by `distance` along their
-/// normals as one sheet: the module's model, S1 to S4 of the one-sided thicken
-/// `Thicken { d1: 0, d2: distance }`, then [`extract_sheet`].
+/// The faces of the sheet (or closed set of faces) `source` offset by `distances` along their
+/// normals as one sheet: the module's model, S1 to S4 of the one-sided thicken of each face
+/// from `0` to its distance ([`OffsetSpec::ThickenEach`](super::mitres::OffsetSpec::ThickenEach); one distance for every face is
+/// `Thicken { d1: 0, d2: distance }`), then [`extract_sheet`]. `distances` holds one distance
+/// for every face, or one per face in `source`'s face-list order (tangency-labs/solidcraft#34044):
+/// across a sharp edge the faces still meet where their offsets do, each at its own distance.
 ///
 /// The caller gives faces that face one way across their shared edges (a thicken's own
-/// precondition).
+/// precondition), and distances of one sign ([`SheetDistances::of`]).
 ///
 /// # Errors
 ///
-/// [`OffsetFailure::DistanceUnresolved`] for a `distance` that is not finite or shorter than
+/// [`OffsetFailure::DistanceUnresolved`] for a distance that is not finite or shorter than
 /// the model tolerance (the two sides of the thicken would not part; the tolerance itself is
 /// resolved, as the offset executive and ops' remedy take it);
+/// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for distances
+/// [`SheetDistances::of`] does not take (a list of another length, a 0, two signs);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
 /// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from,
@@ -203,16 +216,18 @@ fn closed_beside_open(k: &Kernel, brep: &Brep) -> Result<Option<FaceId>> {
 pub fn construct_offset_sheet(
     k: &mut Kernel,
     source: &mut Brep,
-    distance: f64,
+    distances: &[f64],
     options: &ConstructionOptions,
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
     let resolution = source.tolerance();
-    if !(distance.is_finite() && distance.abs() >= resolution) {
-        return Err(failed(OffsetFailure::DistanceUnresolved {
-            distance: distance.abs(),
-            resolution,
-        }));
+    for &distance in distances {
+        if !(distance.is_finite() && distance.abs() >= resolution) {
+            return Err(failed(OffsetFailure::DistanceUnresolved {
+                distance: distance.abs(),
+                resolution,
+            }));
+        }
     }
     if let Some(edge) = non_manifold_edge(k, source)? {
         return Err(failed(OffsetFailure::SheetNonManifold { edge }));
@@ -220,11 +235,9 @@ pub fn construct_offset_sheet(
     if let Some(face) = closed_beside_open(k, source)? {
         return Err(failed(OffsetFailure::SheetClosedBesideOpen { face }));
     }
-    let spec = OffsetSpec::Thicken {
-        d1: 0.0,
-        d2: distance,
-    };
-    let built = thicken_and_extract(k, source, &spec, distance, options);
+    let distances = SheetDistances::of(source, distances)?;
+    let distance = distances.side();
+    let built = thicken_and_extract(k, source, &distances, options);
     built.map_err(|e| {
         if matches!(
             e.offset_failure(),
@@ -251,20 +264,45 @@ pub fn construct_offset_sheet(
 fn thicken_and_extract(
     k: &mut Kernel,
     source: &mut Brep,
-    spec: &OffsetSpec,
-    distance: f64,
+    distances: &SheetDistances,
     options: &ConstructionOptions,
 ) -> Result<Brep> {
+    let spec = &distances.spec();
+    let distance = distances.side();
     // S2's refusals of the input (a face that folds, a face not certified, ...) and a
     // cancellation stay as they are; any other failure of S2 is its own limit, which the
     // faces are moved apart for, said (the location best-effort: it only names the place)
     let raw = assemble_raw_offset_surface(k, source, spec, &options.mitre)
         .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?;
+    // Two faces meeting smoothly at different distances (#34044): their offsets run apart
+    // along the whole edge and never meet, and S2 bridges them with a step wall, which is no
+    // part of either face's offset. A thicken's own side walls bridge a face's unmoved copy (0)
+    // and its offset, so a wall between two moved rails is such a step: not joined there.
+    if let Some(edge) = raw.sheets.iter().find_map(|s| match s.role {
+        SheetRole::StepWall {
+            edge,
+            from_displacement,
+            to_displacement,
+        } if from_displacement != 0.0 && to_displacement != 0.0 => Some(edge),
+        _ => None,
+    }) {
+        return Err(failed(OffsetFailure::SheetNotJoined {
+            defect: SMOOTH_AT_DIFFERENT_DISTANCES,
+            stage: S2_BUILD,
+            cause: None,
+            face: None,
+            edge: Some(edge),
+            unextended: None,
+        }));
+    }
     // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
     // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
     // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
     if let Some(face) = turned_face(k, source, &raw, distance)? {
-        return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
+        return Err(failed(OffsetFailure::SheetFaceVanishes {
+            face,
+            distance: distances.of_face(face),
+        }));
     }
     // Where its neighbours' mitres meet past an edge of a face, its loop runs back over
     // itself there, which S3 cannot cut: the face trimmed away whole is refused naming it, as
@@ -273,7 +311,10 @@ fn thicken_and_extract(
         .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?
     {
         Some(TurnedOver::Face(face)) => {
-            return Err(failed(OffsetFailure::SheetFaceVanishes { face, distance }));
+            return Err(failed(OffsetFailure::SheetFaceVanishes {
+                face,
+                distance: distances.of_face(face),
+            }));
         }
         Some(TurnedOver::Edge { face, edge }) => {
             return Err(failed(OffsetFailure::SheetNotJoined {
@@ -313,7 +354,7 @@ fn thicken_and_extract(
         &raw,
         &arrangement,
         &labelled,
-        distance,
+        distances,
         &options.extract,
     )
     .map_err(|e| not_joined(EXTRACTION, None, e))
@@ -420,6 +461,9 @@ fn corner_not_joined(corner: &VertexGraphCorner) -> SolidError {
 /// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
 /// meet past it, the face keeping some of itself ([`turned_over`]).
 const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitres meet past it";
+const SMOOTH_AT_DIFFERENT_DISTANCES: &str =
+    "two faces meeting smoothly at the edge are offset by different distances, so their offsets \
+     never meet";
 
 /// A failure `e` of the step `stage` of the joined construction as
 /// [`OffsetFailure::SheetNotJoined`]: the step, the kind of `e`, what it found (a defect's own
@@ -820,18 +864,47 @@ fn d_side_pieces(
 /// no other offset, and that [`loose_pieces`] cannot leave out.
 const RUNS_PAST: &str = "a face's offset runs on past the end of one it meets";
 
+/// The pairs of sheets of `raw` that share an edge of it, each both ways round: two `d`-side
+/// sheets share the image of an edge their faces share.
+///
+/// # Errors
+///
+/// A cancellation (polled per sheet).
+fn sheets_sharing_an_edge(
+    k: &Kernel,
+    raw: &RawOffsetSurface,
+) -> Result<BTreeSet<(SheetId, SheetId)>> {
+    let mut by_edge: BTreeMap<MitreEdgeId, BTreeSet<SheetId>> = BTreeMap::new();
+    for sheet in &raw.sheets {
+        k.check_cancelled(OP)?;
+        for oe in sheet.loops.iter().flat_map(|l| &l.edges) {
+            by_edge.entry(oe.edge).or_default().insert(sheet.id);
+        }
+    }
+    let mut pairs = BTreeSet::new();
+    for sheets in by_edge.values() {
+        for &a in sheets {
+            pairs.extend(sheets.iter().filter(|&&b| b != a).map(|&b| (a, b)));
+        }
+    }
+    Ok(pairs)
+}
+
 /// The pieces of `kept` past a crossing (module docs, "What lies past a crossing"): those joined,
 /// across the edges the kept pieces share, to a border where a piece's sheet runs on into the
 /// material and no other kept piece ends, when each of their source faces also keeps a piece
-/// joined to no such border.
+/// joined to no such border. Where the `distances` differ, the piece kept must hold the image of
+/// an edge its face shares, and those left out none.
 ///
 /// # Errors
 ///
 /// [`OffsetFailure::SheetNotJoined`] naming the first face (in `kept`'s order) that has such a
-/// piece and no other; a cancellation (polled per edge); kernel topology errors.
+/// piece and none it may keep for it; a cancellation (polled per edge); kernel topology errors.
 fn loose_pieces(
     k: &Kernel,
+    raw: &RawOffsetSurface,
     arrangement: &Arrangement,
+    distances: &SheetDistances,
     kept: &BTreeMap<FaceId, KeptPiece>,
 ) -> Result<BTreeSet<FaceId>> {
     let pieces: BTreeMap<FaceId, usize> = arrangement
@@ -844,6 +917,18 @@ fn loose_pieces(
         let piece = pieces.get(&f).and_then(|&i| arrangement.pieces.get(i));
         piece.is_some_and(|p| p.sheet_winding(sheet) == 1)
     };
+    let own_runs_on = |f: FaceId, on: &[FaceId]| {
+        let own = kept.get(&f);
+        own.is_some_and(|own| on.iter().any(|&o| o != f && covers(o, own.sheet)))
+    };
+    let differ = distances.differ();
+    let shared = if differ {
+        sheets_sharing_an_edge(k, raw)?
+    } else {
+        BTreeSet::new()
+    };
+    // the pieces with the image of a shared edge on them: two sheets that share it end there
+    let mut at_shared: BTreeSet<FaceId> = BTreeSet::new();
     let mut loose: BTreeSet<FaceId> = BTreeSet::new();
     let mut beside: BTreeMap<FaceId, BTreeSet<FaceId>> = BTreeMap::new();
     for e in bp1::edges(&arrangement.complex, None)? {
@@ -856,14 +941,20 @@ fn loose_pieces(
             .collect();
         for &f in ends.iter().filter(|_| ends.len() > 1) {
             beside.entry(f).or_default().extend(ends.iter().copied());
+            let image = |o: FaceId| {
+                let sheets = kept.get(&f).zip(kept.get(&o));
+                sheets.is_some_and(|(a, b)| shared.contains(&(a.sheet, b.sheet)))
+                    && !own_runs_on(f, &on)
+                    && !own_runs_on(o, &on)
+            };
+            if differ && ends.iter().any(|&o| image(o)) {
+                at_shared.insert(f);
+            }
         }
         let (Some(&f), 1) = (ends.first(), ends.len()) else {
             continue;
         };
-        let runs_on = kept
-            .get(&f)
-            .is_some_and(|own| on.iter().any(|&o| o != f && covers(o, own.sheet)));
-        if runs_on {
+        if own_runs_on(f, &on) {
             loose.insert(f);
         }
     }
@@ -878,11 +969,14 @@ fn loose_pieces(
     }
     let stays: BTreeSet<FaceId> = kept
         .iter()
-        .filter(|(f, _)| !loose.contains(f))
+        .filter(|(f, _)| !loose.contains(f) && (!differ || at_shared.contains(f)))
         .map(|(_, p)| p.source)
         .collect();
-    let mut sources = loose.iter().filter_map(|f| kept.get(f)).map(|p| p.source);
-    if let Some(face) = sources.find(|f| !stays.contains(f)) {
+    let undecided = loose.iter().find_map(|f| {
+        let source = kept.get(f)?.source;
+        (at_shared.contains(f) || !stays.contains(&source)).then_some(source)
+    });
+    if let Some(face) = undecided {
         return Err(failed(OffsetFailure::SheetNotJoined {
             defect: RUNS_PAST,
             stage: EXTRACTION,
@@ -914,8 +1008,8 @@ fn loose_pieces(
 ///
 /// [`OffsetFailure::SheetOffsetEmpty`] when no piece is kept;
 /// [`OffsetFailure::SheetFaceVanishes`] naming the first face (in `source`'s face order) that
-/// keeps no piece or has a piece turned inside out; [`OffsetFailure::SheetNotJoined`] as
-/// [`loose_pieces`]; [`OffsetFailure::Defect`] for an
+/// keeps no piece or has a piece turned inside out, with its own distance;
+/// [`OffsetFailure::SheetNotJoined`] as [`loose_pieces`]; [`OffsetFailure::Defect`] for an
 /// arrangement whose pieces or faces do not match; kernel errors.
 pub fn extract_sheet(
     k: &mut Kernel,
@@ -923,10 +1017,11 @@ pub fn extract_sheet(
     raw: &RawOffsetSurface,
     arrangement: &Arrangement,
     labelled: &LabelledArrangement,
-    distance: f64,
+    distances: &SheetDistances,
     options: &ExtractOptions,
 ) -> Result<Brep> {
     k.check_cancelled(OP)?;
+    let distance = distances.side();
     let (mut kept, inverted) = d_side_pieces(k, raw, arrangement, labelled, distance)?;
     if kept.is_empty() {
         return Err(failed(OffsetFailure::SheetOffsetEmpty { distance }));
@@ -936,13 +1031,13 @@ pub fn extract_sheet(
         if inverted.contains(&f) || !with_piece.contains(&f) {
             return Err(failed(OffsetFailure::SheetFaceVanishes {
                 face: f,
-                distance,
+                distance: distances.of_face(f),
             }));
         }
     }
 
     // Every face still keeps a piece: a face's pieces are left out only beside one that stays.
-    let loose = loose_pieces(k, arrangement, &kept)?;
+    let loose = loose_pieces(k, raw, arrangement, distances, &kept)?;
     kept.retain(|f, _| !loose.contains(f));
 
     let (mut brep, copy_map) = extract_material_mapped(k, arrangement, labelled)?;
@@ -1159,7 +1254,7 @@ mod tests {
         let options = ConstructionOptions::default();
         let distance = block.tolerance() / 2.0;
         assert!(distance > 0.0);
-        let error = construct_offset_sheet(&mut k, &mut block, distance, &options).unwrap_err();
+        let error = construct_offset_sheet(&mut k, &mut block, &[distance], &options).unwrap_err();
         assert!(
             matches!(
                 error.offset_failure(),
@@ -1168,6 +1263,54 @@ mod tests {
             "{error}"
         );
         assert_eq!(error.sm_status(), Some(SM_ERR_INVALID_INPUT));
+    }
+
+    /// A distance that is not finite is the caller's input too for those who come past
+    /// [`construct_offset_sheet`]: [`SheetDistances::of`] and `sheet_meets_sharply`, with one
+    /// distance or one per face, and a per-face thicken refuse it with the reason's own status.
+    #[test]
+    fn a_distance_that_is_not_finite_is_invalid_input_to_every_caller() {
+        use solidcore_kernel::error::SM_ERR_INVALID_INPUT;
+
+        use super::super::mitres::sheets::build_offset_sheets;
+        use super::super::mitres::{sheet_meets_sharply, MitreOptions, OffsetSpec};
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&block, None).unwrap();
+        let options = MitreOptions::default();
+        let refused = |e: Option<SolidError>, what: &str| {
+            let e = e.expect(what);
+            assert!(
+                matches!(
+                    e.offset_failure(),
+                    Some(OffsetFailure::DistanceUnresolved { .. })
+                ),
+                "{what}: {e}"
+            );
+            assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{what}");
+        };
+        for d in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut each = vec![1.0; faces.len()];
+            each[1] = d;
+            for given in [&[d][..], &each[..]] {
+                refused(
+                    SheetDistances::of(&block, given).err(),
+                    &format!("the distances {given:?}"),
+                );
+                refused(
+                    sheet_meets_sharply(&k, &mut block, given, &options).err(),
+                    &format!("the turn at {given:?}"),
+                );
+            }
+            let to = faces.iter().copied().zip(each).collect();
+            refused(
+                build_offset_sheets(&k, &mut block, &OffsetSpec::ThickenEach { to }, &options)
+                    .err(),
+                &format!("the sheets at {d}"),
+            );
+        }
     }
 
     /// The scans of the input before S2 (an edge three faces share, a closed set beside an
@@ -1345,6 +1488,132 @@ mod tests {
                 edge: None,
                 unextended: None,
             }
+        );
+    }
+
+    /// tangency-labs/solidcraft#34044: one distance for every face is the one-sided thicken
+    /// `Thicken { d1: 0, d2: d }`, sheet for sheet (each face's two sheets at `max(0, d)` and
+    /// `min(0, d)`, in the same order), so the joined offset at one distance is what it was. Each
+    /// face's own distance gives its sheets its own; a list of another length, a 0 or two signs
+    /// are refused, and the side is the sign every distance has. A body with no faces, and a
+    /// per-face thicken missing a face, are refused as the caller's input, the latter naming
+    /// the face.
+    #[test]
+    fn a_distance_per_face_is_the_one_sided_thicken_of_each_face() {
+        use super::super::mitres::sheets::build_offset_sheets;
+        use super::super::mitres::{MitreOptions, OffsetSpec};
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+        let faces = bp1::faces(&block, None).unwrap();
+        let sheets = |k: &Kernel, block: &mut Brep, spec: &OffsetSpec| {
+            let plan = build_offset_sheets(k, block, spec, &MitreOptions::default()).unwrap();
+            let each: Vec<(FaceId, SheetSide, f64)> = plan
+                .sheets
+                .iter()
+                .map(|s| (s.source_face, s.side, s.displacement))
+                .collect();
+            (each, plan.displacements, plan.is_thicken)
+        };
+        for d in [2.0, -2.0] {
+            let one = SheetDistances::of(&block, &[d]).unwrap();
+            assert_eq!(one.side(), d);
+            let thicken = OffsetSpec::Thicken { d1: 0.0, d2: d };
+            assert_eq!(
+                sheets(&k, &mut block, &one.spec()),
+                sheets(&k, &mut block, &thicken),
+                "by {d}"
+            );
+            // and the whole raw offset surface S2 builds from them (S3 reads only that, and S4
+            // reads the spec where ThickenEach and Thicken are one arm), each from a fresh block
+            let raw = |spec: &OffsetSpec| {
+                let mut k = Kernel::default();
+                let mut block =
+                    create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+                format!(
+                    "{:?}",
+                    assemble_raw_offset_surface(&k, &mut block, spec, &MitreOptions::default())
+                )
+            };
+            assert_eq!(raw(&one.spec()), raw(&thicken), "S2 by {d}");
+            let listed = SheetDistances::of(&block, &vec![d; faces.len()]).unwrap();
+            assert_eq!(
+                listed, one,
+                "by {d}: a list of one distance is that distance"
+            );
+        }
+        // each face its own, all out: face i by i + 1
+        let mut own: Vec<f64> = Vec::new();
+        for _ in &faces {
+            own.push(own.last().copied().unwrap_or(0.0) + 1.0);
+        }
+        let each = SheetDistances::of(&block, &own).unwrap();
+        assert_eq!(each.side(), own.last().copied().unwrap());
+        let (built, _, _) = sheets(&k, &mut block, &each.spec());
+        for (i, f) in faces.iter().enumerate() {
+            assert_eq!(each.of_face(*f), own[i]);
+            let moved: Vec<f64> = built
+                .iter()
+                .filter(|(of, _, _)| of == f)
+                .map(|(_, _, d)| *d)
+                .collect();
+            assert_eq!(
+                moved,
+                vec![own[i], 0.0],
+                "face {i}: forward at its own, reversed at 0"
+            );
+        }
+        // the caller's distances that do not fit: invalid input naming the counts, never a
+        // defect of the kernel (tangency-labs/solidcraft#35565 review)
+        let unfit = |r: Result<SheetDistances>, given: usize| {
+            let e = r.err();
+            let failure = e.as_ref().and_then(SolidError::offset_failure);
+            failure
+                == Some(&OffsetFailure::SheetDistancesUnfit {
+                    faces: faces.len(),
+                    given,
+                })
+                && failure.is_some_and(|f| {
+                    f.kind() == solidcore_kernel::error::ErrorKind::InvalidInput && !f.is_defect()
+                })
+        };
+        assert!(unfit(SheetDistances::of(&block, &[1.0, 2.0]), 2));
+        let mut mixed = own.clone();
+        mixed[0] = -1.0;
+        assert!(unfit(SheetDistances::of(&block, &mixed), faces.len()));
+        mixed[0] = 0.0;
+        assert!(unfit(SheetDistances::of(&block, &mixed), faces.len()));
+        assert!(unfit(SheetDistances::of(&block, &[]), 0));
+
+        // the caller's other input that does not fit, each named and invalid input, never a
+        // defect (tangency-labs/solidcraft#35565 review): a body with no faces (with one
+        // distance or none), and a per-face thicken that lists no distance for a face of the
+        // body (the last face left out), which names that face
+        let refused = |e: Option<SolidError>, want: OffsetFailure, entity: Option<EntityRef>| {
+            let e = e.expect("refused");
+            assert_eq!(e.offset_failure(), Some(&want), "{e}");
+            assert_eq!(
+                e.kind(),
+                solidcore_kernel::error::ErrorKind::InvalidInput,
+                "{e}"
+            );
+            assert!(!e.is_defect(), "{e}");
+            assert_eq!(e.entity(), entity, "{e}");
+        };
+        for given in [&[1.0][..], &[][..]] {
+            let e = SheetDistances::of(&Brep::new(), given).err();
+            refused(e, OffsetFailure::SheetWithoutFaces, None);
+        }
+        let last = *faces.last().unwrap();
+        let mut to: BTreeMap<FaceId, f64> = faces.iter().map(|f| (*f, 1.0)).collect();
+        to.remove(&last);
+        let spec = OffsetSpec::ThickenEach { to };
+        let e = build_offset_sheets(&k, &mut block, &spec, &MitreOptions::default()).err();
+        refused(
+            e,
+            OffsetFailure::SheetFaceWithoutDistance { face: last },
+            Some(EntityRef::Face(last)),
         );
     }
 }

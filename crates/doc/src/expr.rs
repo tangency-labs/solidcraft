@@ -901,6 +901,12 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
     rename_where(s, lookup, is_reference)
 }
 
+/// [`rename_references`], or `None` where the result would be longer than `longest` bytes. It is
+/// given up as soon as that shows, so no longer text is ever built.
+pub fn rename_references_within<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, longest: usize) -> Option<String> {
+    rename_where_within(s, lookup, is_reference, longest)
+}
+
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
@@ -935,7 +941,18 @@ pub fn rename_word(s: &str, old: &str, new: &str) -> String {
 
 /// `s` with each identifier `old` that `rename` (tokens, its index, `old`) picks replaced by `new`.
 fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: impl Fn(&[Tok], usize, &str) -> bool) -> String {
-    let Ok(spans) = lex_spans(s) else { return s.to_string() };
+    rename_where_within(s, lookup, rename, usize::MAX).unwrap_or_else(|| s.to_string())
+}
+
+/// [`rename_where`], or `None` where the result would be longer than `longest` bytes.
+fn rename_where_within<'a>(
+    s: &str,
+    lookup: &dyn Fn(&str) -> Option<&'a str>,
+    rename: impl Fn(&[Tok], usize, &str) -> bool,
+    longest: usize,
+) -> Option<String> {
+    let fits = |len: usize| len <= longest;
+    let Ok(spans) = lex_spans(s) else { return fits(s.len()).then(|| s.to_string()) };
     let toks: Vec<Tok> = spans.iter().map(|(t, _, _)| t.clone()).collect();
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
@@ -951,12 +968,15 @@ fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: i
             if after_number && joins_number(new, s.get(*a..*b).unwrap_or_default(), s.get(*b..).unwrap_or_default()) {
                 out.push(' ');
             }
+            if !fits(out.len().saturating_add(new.len())) {
+                return None;
+            }
             out.push_str(new);
             last = *b;
         }
     }
     out.push_str(s.get(last..).unwrap_or_default());
-    out
+    fits(out.len()).then_some(out)
 }
 
 /// Whether the name `new`, written where `old` was straight after a number and before `rest`,
@@ -998,23 +1018,31 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
-/// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
-/// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
-/// with `n` a count). This is so for every value of the parameters: both branches of an `if`
-/// count, and so does a number that makes no difference now. A result without a unit is the
-/// caller's to read.
+/// `e`'s value when it means the same whatever unit the design is in, `None` where it doesn't, or
+/// has no value now. As [`units_given`], but a power that a parameter gives is the one it is now: with
+/// `w` a length and `n` 2, `w ^ n / w` is a length, and no number in it needs a unit.
 pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
-    let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
-    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
-    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
-    for count in [1.0, 0.5, 2.0] {
-        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
-        if eval_with(e, &counted).is_ok() {
-            eval_with_defaults(e, &counted, unknown).ok()?;
-            break;
-        }
-    }
-    eval_with_defaults(e, lookup, unknown).ok()
+    let given = |name: &str| lookup(name).map(|value| Given { any: Value { v: f64::NAN, ..value }, now: Some(value) });
+    parse::<Given>(e, &given, None, NO_DESIGN_UNIT).ok()?;
+    eval_with_defaults(e, lookup, NO_DESIGN_UNIT).ok()
+}
+
+/// Numbers read in no design's unit: one that needs it as a length, an area or a volume is refused
+/// ([`scale_bare`]).
+const NO_DESIGN_UNIT: Defaults = Defaults { len: f64::NAN, ang: std::f64::consts::PI / 180.0, mass: 1000.0, vol: f64::NAN, area: f64::NAN };
+
+/// What `e` is a value of (its powers) when it means the same whatever unit the design is in; `None`
+/// when a number in it is read as a length, an area or a volume without a unit of its own
+/// (`max(w, 1)`, `n + 1 mm` with `n` a count), and where that can't be told (`w ^ n`, a length or
+/// not as `n` is). A result without a unit is the caller's to read.
+///
+/// It is told by how `e` is written and by what kind of value each parameter is, never by the
+/// values: each parameter stands for every number (its value here is NaN, and so is that of all
+/// that is worked out with it), so `1 mm + (w - 1)` needs a unit also while the count `w` is 1.
+/// A number that no parameter changes is what it is: 0 is 0 in every unit, and so is `0 * w`.
+pub fn units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
+    let any = |name: &str| lookup(name).map(|value| Given { any: Value { v: f64::NAN, ..value }, now: None });
+    parse::<Given>(e, &any, None, NO_DESIGN_UNIT).ok().map(|given| given.any)
 }
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
@@ -1302,6 +1330,73 @@ impl Number for Value {
     }
 }
 
+/// What [`units_given`] works with: a value that stands for every number a parameter can make it.
+#[derive(Clone, Copy)]
+struct Given {
+    /// The value, its number NaN where a parameter changes it.
+    any: Value,
+    /// The value now, for a power a parameter gives; `None` where that isn't asked for.
+    now: Option<Value>,
+}
+
+impl Given {
+    /// `f` of the values of `a` and `b` now, where both are asked for.
+    fn both(a: Self, b: Self, f: impl Fn(Value, Value) -> Result<Value, DocError>) -> Result<Option<Value>, DocError> {
+        a.now.zip(b.now).map(|(a, b)| f(a, b)).transpose()
+    }
+}
+
+impl From<Value> for Given {
+    fn from(value: Value) -> Self {
+        Given { any: value, now: Some(value) }
+    }
+}
+
+impl Number for Given {
+    fn dims(&self) -> Dims {
+        self.any.dims()
+    }
+    fn neg(self) -> Self {
+        Given { any: self.any.neg(), now: self.now.map(Number::neg) }
+    }
+    fn plus_inches(self, inches: Self) -> Self {
+        let now = self.now.zip(inches.now).map(|(feet, inches)| feet.plus_inches(inches));
+        Given { any: self.any.plus_inches(inches.any), now }
+    }
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError> {
+        Ok(Given { any: add(self.any, b.any, sub, d)?, now: Self::both(self, b, |a, b| add(a, b, sub, d))? })
+    }
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError> {
+        let mut any = mul(self.any, b.any, div)?;
+        // 0 times every number is 0
+        if self.any.v == 0.0 || (b.any.v == 0.0 && !div) {
+            any.v = 0.0;
+        }
+        Ok(Given { any, now: Self::both(self, b, |a, b| mul(a, b, div))? })
+    }
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError> {
+        Ok(Given { any: modulo(self.any, b.any, d)?, now: Self::both(self, b, |a, b| modulo(a, b, d))? })
+    }
+    fn pow(self, e: Self) -> Result<Self, DocError> {
+        let now = Self::both(self, e, pow)?;
+        let any = match e.now {
+            // the powers of the result are those it has now, its number any
+            Some(power) if e.any.v.is_nan() => Value { v: f64::NAN, ..pow(self.any, power)? },
+            _ => pow(self.any, e.any)?,
+        };
+        Ok(Given { any, now })
+    }
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError> {
+        if let ("pow", [base, power]) = (f, args) {
+            return base.pow(*power);
+        }
+        let values: Vec<Value> = args.iter().map(|arg| arg.any).collect();
+        let any = if values.iter().any(|value| value.v.is_nan()) { call_with_any(f, &values, d)? } else { call(f, &values, d)? };
+        let now = args.iter().map(|arg| arg.now).collect::<Option<Vec<Value>>>();
+        Ok(Given { any, now: now.map(|now| call(f, &now, d)).transpose()? })
+    }
+}
+
 struct Parser<'a, N> {
     toks: Vec<Tok>,
     /// Each token's byte range in the source: whether a fraction is written closed up.
@@ -1533,7 +1628,7 @@ impl<N: Number> Parser<'_, N> {
 }
 
 /// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
-/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+/// every unit. A default that is NaN refuses the number ([`units_given`]).
 fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
         Some(k) if x.unitless() && x.v != 0.0 => {
@@ -1623,6 +1718,19 @@ fn quarter_turns(a: f64) -> Option<i64> {
 /// quarter-turn and rounding checks count it; an angle that small is below what a design holds.
 fn snap_to_one(x: f64) -> f64 {
     if (x.abs() - 1.0).abs() <= 4.0 * f64::EPSILON { x.signum() } else { x }
+}
+
+/// [`call`] where one of `args` stands for every number ([`units_given`]): so does the result, whose
+/// kind is that of any call with such arguments.
+fn call_with_any(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
+    // (these take only some numbers, and 1 is one of them for each but `atanh`)
+    let within = |x: f64| args.iter().map(|arg| if arg.v.is_nan() { Value { v: x, ..*arg } } else { *arg }).collect::<Vec<_>>();
+    let made = match f {
+        "asin" | "acos" | "acosh" => call(f, &within(1.0), d)?,
+        "atanh" => call(f, &within(0.0), d)?,
+        _ => call(f, args, d)?,
+    };
+    Ok(Value { v: f64::NAN, ..made })
 }
 
 fn call(f: &str, args: &[Value], d: Defaults) -> Result<Value, DocError> {
@@ -2258,6 +2366,60 @@ mod tests {
         ] {
             assert_eq!(eval_with_units_given(e, &look), None, "{e}");
         }
+    }
+
+    /// Whether a unit is needed is a matter of how it is written, not of the values, here all 1 or
+    /// 1 mm: `one - 1` is 0 now, and 0 mm in every unit, but 1 in or 1 mm once `one` is 2; the same of
+    /// a comparison, a function and a power that a parameter gives. What no parameter changes stays as
+    /// it is (`2 - 2`), and an expression without a value now (`w / (one - 1)`) needs no unit for that.
+    #[test]
+    fn whether_a_unit_is_needed_is_told_by_the_expression_alone() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(1.0)),
+            "one" => Ok(Value::num(1.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for e in [
+            "1 mm + (one - 1)",
+            "(one - 1) + w",
+            "max(w, one - 1)",
+            "w + ln(one)",
+            "w + acos(one) / (1 rad)",
+            "w + gt(one, 2)",
+            "w + if(one, 0, 1)",
+            "w + min(one, 0)",
+            "mod(w, one)",
+            "w + other",
+        ] {
+            assert_eq!(units_given(e, &look), None, "{e}");
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+        for e in [
+            "w + (2 - 2)",
+            "1 mm + (one - 1) * 1 mm",
+            "w * (one - 1)",
+            "w / (one - 1)",
+            "w * (1 + asin(one) / (1 rad))",
+            "w * acosh(one) * atanh(one / 2)",
+            "w ^ (4 / 2) / w",
+            "if(gt(one, 2), w, 0)",
+            "sqrt(w * w + w ^ 2)",
+            "w + (one - 1) * 0",
+            "w + 0 * one",
+        ] {
+            assert_eq!(units_given(e, &look).and_then(|v| v.kind()), Some(Kind::Length), "{e}");
+        }
+        // A power a parameter gives: a length or not as the parameter is, and a length now.
+        for e in ["w ^ one", "w * w ^ (one - 1) + 0 mm", "w ^ (one + 1) / w", "pow(w, one)", "sqrt(w ^ (2 * one))"] {
+            assert_eq!(units_given(e, &look), None, "{e}");
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(1.0)), "{e}");
+        }
+        for e in ["w ^ (one + 1) / w + 1", "w + w ^ (one - 1)", "w + 0 ^ one"] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+        assert_eq!(eval_with_units_given("w + 0 * one", &look), Some(Value::length(1.0)));
+        assert_eq!(eval_with_units_given("w / (one - 1)", &look), None, "no value now");
+        assert_eq!(units_given("one - 1", &look).and_then(|v| v.kind()), Some(Kind::Unitless));
     }
 
     /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
@@ -3112,6 +3274,17 @@ mod tests {
         for bad in ["servo.", "servo..width", ".servo.width", "servo.missing"] {
             assert!(eval_with(bad, &|_| Err(DocError::Expr("unknown".into()))).is_err());
         }
+    }
+
+    /// The length asked for is the result's, to the byte, and a text left as it is counts too.
+    #[test]
+    fn a_rename_that_grows_past_the_length_given_is_none() {
+        let within = |s: &str, longest| rename_references_within(s, &|name| (name == "a").then_some("width"), longest);
+        assert_eq!(within("a + 2a", 14).as_deref(), Some("width + 2width"));
+        assert_eq!(within("a + 2a", 13), None);
+        assert_eq!(within("a + 1", 8), None, "what follows the last name counts");
+        assert_eq!((within("b", 1).as_deref(), within("bb", 1)), (Some("b"), None));
+        assert_eq!((within("1 $ a", 5).as_deref(), within("1 $ a", 4)), (Some("1 $ a"), None), "text that doesn't lex is kept");
     }
 
     #[test]

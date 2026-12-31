@@ -24,7 +24,8 @@ use crate::{KernelError, OffsetCorners, OffsetKeptApart, OffsetsCross, Result};
 /// way past a refused offset. Surface Offset ([`offset_surface_with`]) offsets faces whose sources
 /// share no edge apart instead (#34218).
 pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
-    let picked = picked(body, faces, distance, tolerance)?;
+    // one distance for every face, so what `picked` gives back is that distance for each
+    let (picked, _) = picked(body, faces, &vec![distance; faces.len()], tolerance)?;
     crate::surfaces::offset_faces_as_stitched(body, &picked, distance, tolerance)
 }
 
@@ -35,7 +36,7 @@ pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f6
 /// A mesh body, a distance or tolerance out of range, no face, or a face `body` doesn't have.
 pub fn offset_surface_picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
     body.refuse_mesh("offset")?;
-    picks(body, faces, distance, tolerance)
+    Ok(picks(body, faces, &vec![distance; faces.len()], tolerance)?.0)
 }
 
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
@@ -52,10 +53,31 @@ pub fn offset_surface_with(
     tolerance: f64,
     corners: OffsetCorners,
 ) -> Result<(Body, Vec<OffsetKeptApart>)> {
-    let picked = picked(body, faces, distance, tolerance)?;
+    offset_surface_each(body, faces, &vec![distance; faces.len()], tolerance, corners)
+}
+
+/// [`offset_surface_with`] with each face `faces[k]` moved by its own signed `distances[k]`
+/// (tangency-labs/solidcraft#34044): one per face, a face listed twice at the same distance
+/// taken once. Across a sharp edge two faces at different distances meet where their offsets
+/// do, each extended or trimmed to that edge, as at one distance; two faces that meet smoothly
+/// at different distances to one side never meet and are refused with [`OffsetCorners::Extended`] (with
+/// [`OffsetCorners::Apart`] they move apart, as every face does there). One distance for every
+/// face is [`offset_surface_with`] at it.
+///
+/// # Errors
+/// A list of distances not one per face, a face listed twice at different distances, a distance
+/// not finite, the smooth pair above, and the offset's own refusals.
+pub fn offset_surface_each(
+    body: &Body,
+    faces: &[usize],
+    distances: &[f64],
+    tolerance: f64,
+    corners: OffsetCorners,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    let (picked, distances) = picked(body, faces, distances, tolerance)?;
     match corners {
-        OffsetCorners::Apart => Ok((crate::surfaces::offset_faces(body, &picked, distance, tolerance)?, Vec::new())),
-        OffsetCorners::Extended => crate::surfaces::offset_faces_joined(body, &picked, distance, tolerance),
+        OffsetCorners::Apart => Ok((crate::surfaces::offset_faces_each(body, &picked, &distances, tolerance)?, Vec::new())),
+        OffsetCorners::Extended => crate::surfaces::offset_faces_joined_each(body, &picked, &distances, tolerance),
     }
 }
 
@@ -63,9 +85,10 @@ pub fn offset_surface_with(
 /// whose boxes meet count: an ordinary offset has none or a few.
 const MAX_CROSSING_PAIRS: usize = 64;
 
-/// Two faces of `body` whose offsets in `moved` ([`offset_surface_with`]'s result over `body`)
-/// cross each other (#40106). Neighbours are joined where their offsets meet, but nothing trims
-/// two faces that share no corner, so a sheet moved too far passes through itself.
+/// Two faces of `body` whose offsets in `moved` ([`offset_surface_with`]'s or
+/// [`offset_surface_each`]'s result over `body`) cross each other (#40106), by whatever distances.
+/// Neighbours are joined where their offsets meet, but nothing trims two faces that share no
+/// corner, so a sheet moved too far passes through itself.
 ///
 /// Faces that share a corner of `body` (neighbours across an edge among them) are not compared:
 /// the offset joins them, or says it moved them apart, and their offsets may meet at that corner.
@@ -107,16 +130,19 @@ pub fn offsets_that_cross(body: &Body, moved: &Body) -> Result<Option<OffsetsCro
     Ok(Some(OffsetsCross { faces: [a.min(b), a.max(b)], at: found.at.into() }))
 }
 
-/// The faces `faces` of `body` each once, in the order given, with the distance and tolerance
-/// checked: [`offset_surface`]'s arguments.
-fn picked(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
+/// The faces `faces` of `body` each once, in the order given, each with its distance, and the
+/// distances and tolerance checked: [`offset_surface_each`]'s arguments.
+fn picked(body: &Body, faces: &[usize], distances: &[f64], tolerance: f64) -> Result<(Vec<usize>, Vec<f64>)> {
     body.require_brep("offset")?;
-    picks(body, faces, distance, tolerance)
+    picks(body, faces, distances, tolerance)
 }
 
 /// [`picked`] of a body known to have exact faces.
-fn picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Vec<usize>> {
-    if !(distance.is_finite() && distance.abs() < 1e6) {
+fn picks(body: &Body, faces: &[usize], distances: &[f64], tolerance: f64) -> Result<(Vec<usize>, Vec<f64>)> {
+    if distances.len() != faces.len() {
+        return Err(KernelError::Invalid("the offset takes one distance for each picked face".into()));
+    }
+    if !distances.iter().all(|d| d.is_finite() && d.abs() < 1e6) {
         return Err(KernelError::Invalid("the offset distance must be finite".into()));
     }
     if !(tolerance.is_finite() && (1e-6..=10.0).contains(&tolerance)) {
@@ -124,18 +150,32 @@ fn picks(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<
     }
     let count = body.face_count();
     let mut picked: Vec<usize> = Vec::new();
-    for &i in faces {
+    let mut at: Vec<f64> = Vec::new();
+    let mut given_at: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+    for (&i, &d) in faces.iter().zip(distances) {
         if i >= count {
             return Err(KernelError::Invalid("no such face".into()));
         }
-        if !picked.contains(&i) {
-            picked.push(i);
+        match given_at.get(&i).copied() {
+            None => {
+                given_at.insert(i, d);
+                picked.push(i);
+                at.push(d);
+            }
+            Some(given) if given == d => {}
+            Some(given) => {
+                return Err(KernelError::Invalid(format!(
+                    "face {i} is picked twice, at {} mm and at {} mm: give each face one distance",
+                    crate::blend::trimmed_mm(given),
+                    crate::blend::trimmed_mm(d)
+                )));
+            }
         }
     }
     if picked.is_empty() {
         return Err(KernelError::Invalid("pick the faces to offset".into()));
     }
-    Ok(picked)
+    Ok((picked, at))
 }
 
 #[cfg(test)]
@@ -477,6 +517,56 @@ mod tests {
         }
     }
 
+    /// #40106 with a distance per face (#34044): a floor from x = -10 to 10 on y = 0 with a wall 45
+    /// long at each end, each leaning 10° in, 40 high. With c = cos 10° and s = sin 10°, the floor moved
+    /// in by f lies on y = f, the right wall by a on x c + y s = 10 c - a and the left by b on
+    /// -x c + y s = 10 c - b. Those two cross at x = (b - a) / (2 c), y = (20 c - a - b) / (2 s),
+    /// and the walls end at y = 45 c - a s and 45 c - b s. By 4 and 1 they cross at (-1.523, 42.316), short
+    /// of both ends (43.62 and 44.14), as by 1 and 4 on the other side; by 3 and 1 they would at
+    /// y = 45.20, past them: the ends stay 0.49 clear.
+    ///
+    /// With the floor by 0 they are moved apart, which is said, uncut (20 + 45 + 45 long), and cross. With
+    /// the floor by 2 the three are joined: the walls begin on y = 2, the floor is 20 - (a + b) / c - 4 s / c
+    /// long, and the walls run up from there, uncut to (45 c - a s - 2) / c and (45 c - b s - 2) / c. By 4
+    /// and 1 both end where they cross, (y - 2) / c long, so 96.093 of 99.274 are left in one sheet, and
+    /// nothing crosses.
+    #[test]
+    fn walls_moved_by_their_own_distances_cross_where_those_say() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let (x, y) = (10.0 - 45.0 * s, 45.0 * c);
+        let u = extruded(&[vec![(x, y), (10.0, 0.0), (-10.0, 0.0), (-x, y)]]);
+        let middle = |side: f64| Vec3::new(side * (10.0 + x) / 2.0, y / 2.0, 5.0);
+        let (right, left) = (middle(1.0), middle(-1.0));
+        let faces = [Vec3::new(0.0, 0.0, 5.0), right, left].map(|p| face_at(&u, p));
+        for (floor, a, b, meet) in
+            [(2.0, 4.0, 1.0, true), (2.0, 1.0, 4.0, true), (0.0, 4.0, 1.0, true), (2.0, 3.0, 1.0, false), (0.0, 3.0, 1.0, false)]
+        {
+            let what = format!("by {floor}, {a}, {b}");
+            let (out, notes) = offset_surface_each(&u, &faces, &[floor, a, b], 0.01, OffsetCorners::Extended).unwrap();
+            let said: Vec<&str> = notes.iter().map(|n| n.defect.as_str()).collect();
+            let joined = floor != 0.0;
+            assert_eq!(said, if joined { vec![] } else { vec![OffsetKeptApart::SIDES_DIFFER] }, "{what}");
+            let at = ((b - a) / (2.0 * c), (20.0 * c - a - b) / (2.0 * s));
+            let lengths = if joined {
+                let ends = if meet { 2.0 * at.1 } else { 2.0 * y - (a + b) * s };
+                (ends - 2.0 * floor) / c + 20.0 - (a + b) / c - 2.0 * floor * s / c
+            } else {
+                20.0 + 90.0
+            };
+            let area = measure(&out).unwrap().area;
+            assert!(rel(area, 40.0 * lengths) < 1e-9, "{what}: {area} for {}", 40.0 * lengths);
+            if joined {
+                assert_eq!((out.shell_count(), out.face_count()), (1, 3), "{what}");
+            }
+            let cross = offsets_that_cross(&u, &out).unwrap();
+            assert_eq!(cross.is_some(), meet && !joined, "{what}: {cross:?}");
+            if let Some(cross) = cross {
+                assert_eq!(cross.faces, faces_at(&u, right, left), "{what}");
+                assert!((cross.at.x - at.0).abs() < 1e-6 && (cross.at.y - at.1).abs() < 1e-6, "{what}: {cross:?} for {at:?}");
+            }
+        }
+    }
+
     /// A floor `w` wide with a wall at each end leaning `lean` degrees in, `right` and `left` long,
     /// 40 deep: a positive distance moves its faces into it.
     fn leaning_walls(w: f64, lean: f64, right: f64, left: f64) -> Body {
@@ -511,6 +601,32 @@ mod tests {
             assert!(rel(m.area, want) < 1e-9 && (m.bbox.max.y - top).abs() < 1e-6, "{what}: {} against {want}, up to {}", m.area, m.bbox.max.y);
             assert_eq!(out.face_count(), 3, "{what}");
             offsets_of(&out, &[0, 1, 2]);
+        }
+    }
+
+    /// #43256 with a distance per face (#34044): the floor of the sheet above moved by f and its walls by
+    /// a and b cross at x = (b - a) / (2 cos 10°), y = (20 cos 10° - a - b) / (2 sin 10°), and both end
+    /// there whichever is longer and whichever moves further: the floor is
+    /// 20 - (a + b + 2 f sin 10°) / cos 10° wide and each wall runs from the height f up to the crossing.
+    #[test]
+    fn walls_that_cross_by_their_own_distances_end_there_whatever_their_lengths() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        for (right, left) in [(45.0, 45.0), (45.0, 48.0), (48.0, 45.0), (45.0, 200.0)] {
+            let sheet = leaning_walls(20.0, 10.0, right, left);
+            let wall = |side: f64, long: f64| face_at(&sheet, Vec3::new(side * (10.0 - long / 2.0 * s), long / 2.0 * c, 20.0));
+            let faces = [face_at(&sheet, Vec3::new(0.0, 0.0, 20.0)), wall(1.0, right), wall(-1.0, left)];
+            for (f, a, b) in [(2.0, 4.0, 1.0), (2.0, 1.0, 4.0), (1.0, 2.0, 4.0)] {
+                let what = format!("walls {right} and {left} long, by {f}, {a}, {b}");
+                let (out, notes) = offset_surface_each(&sheet, &faces, &[f, a, b], 0.01, OffsetCorners::Extended).unwrap();
+                assert!(notes.is_empty(), "{what}: {notes:?}");
+                let top = (20.0 * c - a - b) / (2.0 * s);
+                let want = 40.0 * (20.0 - (a + b + 2.0 * f * s) / c + 2.0 * (top - f) / c);
+                let m = measure(&out).unwrap();
+                assert!(rel(m.area, want) < 1e-9, "{what}: {} against {want}", m.area);
+                assert!((m.bbox.max.y - top).abs() < 1e-6 && (m.bbox.min.y - f).abs() < 1e-6, "{what}: {:?}", m.bbox);
+                assert_eq!((out.shell_count(), out.face_count()), (1, 3), "{what}");
+                assert_eq!(offsets_that_cross(&sheet, &out).unwrap(), None, "{what}");
+            }
         }
     }
 
@@ -565,6 +681,92 @@ mod tests {
         let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
         let want = 40.0 * (45.0 + 20.0 + 60.0 + last);
         assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} against {want}", measure(&out).unwrap().area);
+    }
+
+    /// The same with a distance per face (#34044): the floor by 2, the short wall by 4, the longer by 1 and
+    /// the face past the crossing by 2. They move apart, each by its own distance: the short wall's
+    /// foot comes to y = -4 sin 10°, the lowest point.
+    #[test]
+    fn a_face_past_the_crossing_moves_the_faces_apart_by_their_own_distances() {
+        let (s, c) = (10f64.to_radians().det_sin(), 10f64.to_radians().det_cos());
+        let end = (60.0 * s - 10.0, 60.0 * c);
+        let sheet = extruded(&[vec![(10.0 - 45.0 * s, 45.0 * c), (10.0, 0.0), (-10.0, 0.0), end, (40.0, 80.0)]]);
+        let middle = |a: (f64, f64), b: (f64, f64)| face_at(&sheet, Vec3::new((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0, 20.0));
+        let faces = [
+            middle((-10.0, 0.0), (10.0, 0.0)),
+            middle((10.0, 0.0), (10.0 - 45.0 * s, 45.0 * c)),
+            middle((-10.0, 0.0), end),
+            middle(end, (40.0, 80.0)),
+        ];
+        let (out, notes) = offset_surface_each(&sheet, &faces, &[2.0, 4.0, 1.0, 2.0], 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        let mut named = note.faces.clone();
+        named.sort_unstable();
+        assert_eq!(named, [0, 1, 2, 3]);
+        assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{note}");
+        let last = f64::sqrt((40.0 - end.0) * (40.0 - end.0) + (80.0 - end.1) * (80.0 - end.1));
+        let m = measure(&out).unwrap();
+        assert!(rel(m.area, 40.0 * (45.0 + 20.0 + 60.0 + last)) < 1e-9 && out.face_count() == 4, "{}", m.area);
+        assert!((m.bbox.min.y + 4.0 * s).abs() < 1e-6, "{:?}", m.bbox);
+    }
+
+    /// With a distance per face (#34044), an offset can come through a neighbour's shorter one and out
+    /// past it: a round of radius 10 about the origin from 40° the long way round to 135°, 265° in all,
+    /// and a line from there to x = 40 at y = 10 sin 45° = 7.071, 10 deep. The round by 8 and the line by 1,
+    /// outward and up, meet at x = -16.089, where their edge goes, and again at x = 16.089, short of
+    /// the round's end at (13.79, 11.57). Between, the round runs into what the line sweeps at 23.1°, the
+    /// line into what the round sweeps at x = 9.62: only the two ends past the second meeting, 4.20 and
+    /// 23.91 long, were kept, with nothing said. Which part is the offset is not decided, so the two move
+    /// apart: 18 (265° in radians) + 40 + 7.071 long. The same mirrored, and drawn the other way.
+    ///
+    /// The round by 0.5 stays under the line: the two are joined at x = -√(10.5² - 8.071²) = -6.716.
+    #[test]
+    fn a_far_moved_face_that_comes_through_its_neighbours_offset_is_not_cut_to_its_ends() {
+        use solidcore_record::{Seg2, Vec2};
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let round =
+            |from: f64, turn: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: from.to_radians(), sweep: turn.to_radians() };
+        let line = |a: f64, b: f64| Seg2::Line { a: Vec2::new(a, h), b: Vec2::new(b, h) };
+        for (what, chain, end, sign) in [
+            ("as drawn", vec![round(40.0, -265.0), line(-h, 40.0)], 1.0, -1.0),
+            ("mirrored", vec![line(-40.0, h), round(45.0, -265.0)], -1.0, -1.0),
+            ("the other way", vec![line(40.0, -h), round(135.0, 265.0)], 1.0, 1.0),
+        ] {
+            let sheet = wall_of(chain);
+            let faces = [face_at(&sheet, Vec3::new(0.0, -10.0, 5.0)), face_at(&sheet, Vec3::new(20.0 * end, h, 5.0))];
+            let by = |of_round: f64| offset_surface_each(&sheet, &faces, &[sign * of_round, sign], 0.01, OffsetCorners::Extended).unwrap();
+            let (out, notes) = by(8.0);
+            let [note] = notes.as_slice() else { panic!("{what}: {notes:?}") };
+            assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{what}: {note}");
+            let want = 10.0 * (18.0 * 265f64.to_radians() + 40.0 + h);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9 && out.face_count() == 2, "{what}: {got} against {want}");
+
+            let (out, notes) = by(0.5);
+            assert!(notes.is_empty(), "{what}: {notes:?}");
+            let x = f64::sqrt(10.5 * 10.5 - (h + 1.0) * (h + 1.0));
+            // the round ends where it meets the line, at atan2(h + 1, -x)
+            let turn = 2.0 * std::f64::consts::PI + 40f64.to_radians() - (h + 1.0).det_atan2(-x);
+            let want = 10.0 * (10.5 * turn + 40.0 + x);
+            let got = measure(&out).unwrap().area;
+            assert!(rel(got, want) < 1e-9 && out.face_count() == 2 && out.shell_count() == 1, "{what}: {got} against {want}");
+        }
+    }
+
+    /// The vase of `a_sheet_that_falls_in_two_at_its_waist_keeps_both` with one wall by 8.5 and the rest by 9
+    /// (#34044): the corners at the waist, images of edges the walls share, come out past the walls opposite.
+    /// At one distance they are past them; at two that isn't told from the case above, so the five faces
+    /// move apart, 40 + 4 L long in all, and the note says why.
+    #[test]
+    fn a_shared_edge_past_a_crossing_is_not_left_out_where_the_distances_differ() {
+        let vase = extruded(&[vec![(20.0, 60.0), (3.0, 30.0), (20.0, 0.0), (-20.0, 0.0), (-3.0, 30.0), (-20.0, 60.0)]]);
+        let faces = [(11.5, 45.0), (11.5, 15.0), (0.0, 0.0), (-11.5, 15.0), (-11.5, 45.0)].map(|(x, y)| face_at(&vase, Vec3::new(x, y, 20.0)));
+        let (out, notes) = offset_surface_each(&vase, &faces, &[8.5, 9.0, 9.0, 9.0, 9.0], 0.01, OffsetCorners::Extended).unwrap();
+        let [note] = notes.as_slice() else { panic!("{notes:?}") };
+        assert!(note.to_string().contains("runs through another face's offset and out past that face"), "{note}");
+        let want = 40.0 * (40.0 + 4.0 * f64::sqrt(17.0 * 17.0 + 30.0 * 30.0));
+        let got = measure(&out).unwrap().area;
+        assert!(rel(got, want) < 1e-9 && out.face_count() == 5, "{got} against {want}");
     }
 
     /// Curved and closed (#40106): an outline of two rounds of radius 10 and, between them, two
@@ -1332,6 +1534,318 @@ mod tests {
         let (lo, hi) = gaps(&solid, inner);
         assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
         eprintln!("offset again and thickened in {:?}", started.elapsed());
+    }
+
+    // ---- a distance per face (tangency-labs/solidcraft#34044) ------------------------------
+
+    /// The issue's L: lines (0,0)-(20,0)-(20,20) extruded 10 along z, so face 1 (on y = 0) faces
+    /// -y and face 2 (on x = 20) faces +x. Face 1 moved by `d1` lies on y = -d1, face 2 by `d2`
+    /// on x = 20 + d2, and joined their shared edge is where those planes meet, (20 + d2, -d1):
+    /// face 1 runs x = 0 … 20 + d2 and face 2 y = -d1 … 20, so the sheet is 10 (20 + d2) +
+    /// 10 (20 + d1). By (2, 4): 240 + 220 = 460 mm², y = -2 and x = 24; by (4, 2) the same area,
+    /// y = -4 and x = 22; by (-2, -4) (both moved in): 160 + 180 = 340 mm², y = 2 and x = 16; by
+    /// (1, 5): 250 + 210 = 460 mm², face 1 reaching 5 past its edge (each sheet is extended as far
+    /// as its neighbour's offset at the neighbour's own distance meets it, not at its own 1).
+    #[test]
+    fn each_face_moves_by_its_own_distance_and_the_corner_is_where_the_offsets_meet() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(20.0, 20.0) }];
+        let l = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
+        let faces = [face_at(&l, Vec3::new(10.0, 0.0, 5.0)), face_at(&l, Vec3::new(20.0, 10.0, 5.0))];
+        for (d1, d2) in [(2.0, 4.0), (4.0, 2.0), (-2.0, -4.0), (1.0, 5.0)] {
+            let (out, kept_apart) = offset_surface_each(&l, &faces, &[d1, d2], 0.01, OffsetCorners::Extended).unwrap();
+            assert!(kept_apart.is_empty(), "({d1}, {d2}): {kept_apart:?}");
+            let m = measure(&out).unwrap();
+            let want = 10.0 * (20.0 + d2) + 10.0 * (20.0 + d1);
+            assert!(out.is_surface() && rel(m.area, want) < 1e-9, "({d1}, {d2}): {m:?} against {want}");
+            assert_eq!((out.face_count(), edges(&out)), (2, 7), "({d1}, {d2}): one sheet sharing its mitre");
+            // face 1 on y = -d1, face 2 on x = 20 + d2, the sheet from x = 0 and up to y = 20
+            assert!((m.bbox.min.y + d1).abs() < 1e-9 && (m.bbox.max.x - (20.0 + d2)).abs() < 1e-9, "({d1}, {d2}): {m:?}");
+            assert!(m.bbox.min.x.abs() < 1e-9 && (m.bbox.max.y - 20.0).abs() < 1e-9, "({d1}, {d2}): {m:?}");
+            offsets_of(&out, &faces);
+        }
+    }
+
+    /// One distance for every face, given as a list, is the offset at that distance, bit for bit,
+    /// joined or apart: the L, the box corner and the tangent sheet below, by ±2.
+    #[test]
+    fn a_list_of_one_distance_is_the_offset_at_it_bit_for_bit() {
+        let l = l_sheet(90.0);
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let corner = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| face_at(&b, p));
+        let tangent = tangent_sheet();
+        for (body, faces) in [(&l, vec![0, 1]), (&b, corner.to_vec()), (&tangent, vec![0, 1])] {
+            for d in [2.0, -2.0] {
+                for corners in [OffsetCorners::Extended, OffsetCorners::Apart] {
+                    let (one, one_notes) = offset_surface_with(body, &faces, d, 0.01, corners).unwrap();
+                    let (each, each_notes) = offset_surface_each(body, &faces, &vec![d; faces.len()], 0.01, corners).unwrap();
+                    assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "{faces:?} by {d}, {corners:?}");
+                    assert_eq!(format!("{:?}", each.history()), format!("{:?}", one.history()), "{faces:?} by {d}, {corners:?}");
+                    assert_eq!(each_notes, one_notes);
+                }
+            }
+        }
+    }
+
+    /// A box corner's three faces moved by their own distances, the top (z = 10) by 1, the front
+    /// (y = 0) by 2 and the right (x = 10) by 3, meet at the one point of the three offset planes,
+    /// (13, -2, 11): the top is 13 × 12, the front 13 × 11, the right 12 × 11, 156 + 143 + 132 =
+    /// 431 mm², three faces sharing three mitres (9 edges), from (0, -2, 0) to (13, 10, 11).
+    #[test]
+    fn a_box_corner_at_three_distances_meets_at_the_three_offset_planes_point() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0)].map(|p| face_at(&b, p));
+        let (out, kept_apart) = offset_surface_each(&b, &faces, &[1.0, 2.0, 3.0], 0.01, OffsetCorners::Extended).unwrap();
+        assert!(kept_apart.is_empty(), "{kept_apart:?}");
+        let m = measure(&out).unwrap();
+        assert!(out.is_surface() && rel(m.area, 431.0) < 1e-9, "{m:?}");
+        assert_eq!((out.face_count(), edges(&out)), (3, 9));
+        let (lo, hi) = (m.bbox.min, m.bbox.max);
+        assert!(lo.x.abs() + (lo.y + 2.0).abs() + lo.z.abs() < 1e-9, "{m:?}");
+        assert!((hi.x - 13.0).abs() + (hi.y - 10.0).abs() + (hi.z - 11.0).abs() < 1e-9, "{m:?}");
+        let at = |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9);
+        assert!(out.record().vertices.iter().any(|v| at(v.point, [13.0, -2.0, 11.0])), "the corner vertex");
+        offsets_of(&out, &faces);
+    }
+
+    /// A line and a quarter cylinder (radius 10, centre (10, 0)) meeting square at the origin,
+    /// extruded 10: the plane faces -y and the cylinder its axis (+x at the origin), so the
+    /// plane by 2 lies on y = -2 and the cylinder by 4 has radius 6. They meet where y = -2 cuts
+    /// the circle of radius 6, x* = 10 - √32: the plane runs x = -20 … x* and the cylinder,
+    /// extended past its start, from that point (angle π + asin(1/3)) to its end (π/2):
+    /// 10 (20 + x*) + 10 · 6 (π/2 + asin(1/3)) mm².
+    #[test]
+    fn a_plane_and_a_cylinder_at_a_sharp_edge_meet_at_their_offsets_own_distances() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(0.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(10.0, 0.0), radius: 10.0, start: std::f64::consts::PI, sweep: -std::f64::consts::FRAC_PI_2 },
+        ];
+        let sheet = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
+        let faces = [face_at(&sheet, Vec3::new(-10.0, 0.0, 5.0)), face_at(&sheet, Vec3::new(10.0 - 10.0 / 2f64.sqrt(), 10.0 / 2f64.sqrt(), 5.0))];
+        let (out, kept_apart) = offset_surface_each(&sheet, &faces, &[2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap();
+        assert!(kept_apart.is_empty(), "{kept_apart:?}");
+        let x = 10.0 - 32f64.sqrt();
+        let want = 10.0 * (20.0 + x) + 10.0 * 6.0 * (std::f64::consts::FRAC_PI_2 + (1.0_f64 / 3.0).det_asin());
+        let m = measure(&out).unwrap();
+        assert!(rel(m.area, want) < 1e-3, "{m:?} against {want}"); // (measured on meshes)
+        assert_eq!(out.face_count(), 2);
+        assert!((m.bbox.min.y + 2.0).abs() < 1e-6 && (m.bbox.min.x + 20.0).abs() < 1e-9, "{m:?}");
+        offsets_of(&out, &faces);
+    }
+
+    /// A line and an arc tangent to it, extruded 10.
+    fn tangent_sheet() -> Body {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let segs = vec![
+            Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(0.0, 0.0) },
+            Seg2::Arc { center: Vec2::new(0.0, -10.0), radius: 10.0, start: std::f64::consts::FRAC_PI_2, sweep: -std::f64::consts::FRAC_PI_2 },
+        ];
+        crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
+    }
+
+    /// The joined construction itself never joins two faces meeting smoothly at different
+    /// distances (#34044): asked straight (SMLib, below the refusal above), it refuses them, so a
+    /// caller moves them apart. Here S1's reach finds the two offsets meet nowhere near their
+    /// edge (`FacesApart`, face 0); a pair S2 bridges with a step wall between two moved rails is
+    /// not joined either (`SheetNotJoined`, naming the edge).
+    #[test]
+    fn the_construction_does_not_join_faces_meeting_smoothly_at_different_distances() {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let sheet = tangent_sheet();
+        let (sm, _) = crate::native::smlib_record_ordered(sheet.record()).unwrap();
+        match sm.offset_sheet_joined(&[2.0, 4.0]).err() {
+            Some(Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) => match refusal {
+                Ops::OffsetRefused { face, why: Why::FacesApart } => assert!(matches!(face, Some(0)), "{face:?}"),
+                Ops::OffsetRefused { why: Why::SheetNotJoined { defect, edge, .. }, .. } => {
+                    assert!(defect.contains("meeting smoothly") && defect.contains("never meet"), "{defect}");
+                    assert!(edge.is_some(), "the edge is named");
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A plane and a cylinder meeting smoothly at different distances, 2 and 4, lie 2 apart along
+    /// their whole shared edge and never meet: joined, refused naming both faces and the gap;
+    /// apart, each face moves on its own (2 faces, unsewn). At one distance they stay sewn, as
+    /// before. Not moved to one side (2 and -2, or 0 and 4) they are moved apart with the note that sharp
+    /// ones have.
+    #[test]
+    fn faces_meeting_smoothly_at_different_distances_are_refused_joined_and_move_apart_apart() {
+        let sheet = tangent_sheet();
+        let e = offset_surface_each(&sheet, &[0, 1], &[2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("faces 0 and 1 meet smoothly") && e.contains("by 2 mm and 4 mm") && e.contains("lie 2 mm apart"), "{e}");
+        let apart = offset_surface_each(&sheet, &[0, 1], &[2.0, 4.0], 0.01, OffsetCorners::Apart).unwrap().0;
+        assert_eq!((apart.face_count(), edges(&apart)), (2, 8), "the two offsets share no edge");
+        let sewn = offset_surface_each(&sheet, &[0, 1], &[2.0, 2.0], 0.01, OffsetCorners::Extended).unwrap().0;
+        assert_eq!(edges(&sewn), edges(&sheet));
+        for distances in [[2.0, -2.0], [0.0, 4.0]] {
+            let (out, notes) = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Extended).unwrap();
+            assert_eq!((out.face_count(), edges(&out)), (2, 8), "{distances:?}");
+            let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+            assert_eq!(note.defect.as_str(), OffsetKeptApart::SIDES_DIFFER, "{distances:?}");
+        }
+    }
+
+    /// Three faces in a row on one plane, 10 × 10 each, by 2, 4 and -3: they are not all moved to one
+    /// side, so they come apart, said, also the first two, which alone meet smoothly at different
+    /// distances and are refused. Two more faces beside them, joined to none of the three, are judged
+    /// on their own: refused by 2 and 4, and sewn as they were by 2 and 2.
+    #[test]
+    fn a_smooth_pair_in_a_component_moved_to_both_sides_is_moved_apart() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let row = |from: f64, faces: usize| {
+            let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+            let at = |i: usize| Vec2::new(from + 10.0 * i as f64, 0.0);
+            let segs = (0..faces).map(|i| Seg2::Line { a: at(i), b: at(i + 1) }).collect::<Vec<_>>();
+            crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
+        };
+        let three = row(0.0, 3);
+        assert_eq!((three.face_count(), edges(&three)), (3, 10));
+        let faces = [5.0, 15.0, 25.0].map(|x| face_at(&three, Vec3::new(x, 0.0, 5.0)));
+        let e = offset_surface_each(&three, &faces[..2], &[2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("meet smoothly"), "{e}");
+        for distances in [[2.0, 4.0, -3.0], [2.0, 4.0, 0.0]] {
+            let (out, notes) = offset_surface_each(&three, &faces, &distances, 0.01, OffsetCorners::Extended).unwrap();
+            assert!(rel(measure(&out).unwrap().area, 300.0) < 1e-9 && (out.face_count(), edges(&out)) == (3, 12), "{distances:?}");
+            let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+            assert_eq!((note.faces.len(), note.defect.as_str()), (3, OffsetKeptApart::SIDES_DIFFER), "{note}");
+        }
+        let both = crate::stitch(&[&three, &row(100.0, 2)], 1e-6).unwrap();
+        let faces = [5.0, 15.0, 25.0, 105.0, 115.0].map(|x| face_at(&both, Vec3::new(x, 0.0, 5.0)));
+        let e = offset_surface_each(&both, &faces, &[2.0, 4.0, -3.0, 2.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains(&format!("faces {} and {} meet smoothly", faces[3].min(faces[4]), faces[3].max(faces[4]))), "{e}");
+        let (out, notes) = offset_surface_each(&both, &faces, &[2.0, 4.0, -3.0, 2.0, 2.0], 0.01, OffsetCorners::Extended).unwrap();
+        assert_eq!((notes.len(), out.face_count(), edges(&out)), (1, 5, 12 + 7), "{notes:?}");
+    }
+
+    /// Faces of one sheet whose distances do not all move them to one side (one at 0 beside one
+    /// moved, or one out and one in) are moved apart, as corners "apart" moves them, with a note
+    /// naming them: the face at 0 is the face itself.
+    #[test]
+    fn faces_moved_to_different_sides_are_kept_apart_saying_so() {
+        let l = l_sheet(90.0);
+        for distances in [[2.0, -3.0], [0.0, 4.0]] {
+            let (out, notes) = offset_surface_each(&l, &[0, 1], &distances, 0.01, OffsetCorners::Extended).unwrap();
+            let apart = offset_surface_each(&l, &[0, 1], &distances, 0.01, OffsetCorners::Apart).unwrap().0;
+            assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()), "{distances:?}");
+            let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+            assert_eq!((note.faces.as_slice(), note.defect.as_str()), ([0, 1].as_slice(), OffsetKeptApart::SIDES_DIFFER), "{note}");
+            assert!(note.to_string().starts_with("faces 0, 1 kept apart: their distances do not all move them to one side"), "{note}");
+            // each face its own 40 × 50 and 40 × 80, the one at 0 where it was
+            assert!(rel(measure(&out).unwrap().area, 5200.0) < 1e-9 && edges(&out) == 8, "{distances:?}");
+        }
+    }
+
+    /// Faces not moved to one side whose offsets meet within the tolerance of 0.01 all the same (one at 0
+    /// beside one by 0.001, or by 0.001 to each side) are sewn there, as corners "apart" sews them, on the
+    /// square L and where they meet smoothly: the two faces have their 7 edges, one of them shared. The note
+    /// says that, and not that they are apart.
+    #[test]
+    fn faces_moved_to_different_sides_within_the_tolerance_are_sewn_saying_so() {
+        for sheet in [l_sheet(90.0), tangent_sheet()] {
+            for distances in [[0.0, 0.001], [-0.001, 0.001]] {
+                let (out, notes) = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Extended).unwrap();
+                let apart = offset_surface_each(&sheet, &[0, 1], &distances, 0.01, OffsetCorners::Apart).unwrap().0;
+                assert_eq!(format!("{:?}", out.record()), format!("{:?}", apart.record()), "{distances:?}");
+                assert_eq!((out.face_count(), edges(&out)), (2, 7), "{distances:?}");
+                let [note] = notes.as_slice() else { panic!("{distances:?}: one note: {notes:?}") };
+                assert_eq!((note.faces.as_slice(), note.defect.as_str()), ([0, 1].as_slice(), OffsetKeptApart::SIDES_DIFFER_SEWN), "{note}");
+                assert!(!note.to_string().contains("apart"), "{note}");
+            }
+        }
+    }
+
+    /// The distances are checked: one per picked face, a face picked twice takes one distance (the
+    /// same twice is the one pick), and none may be past 1e6 or not finite.
+    #[test]
+    fn a_distance_per_face_is_checked() {
+        let l = l_sheet(90.0);
+        let e = offset_surface_each(&l, &[0, 1], &[2.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("one distance for each picked face"), "{e}");
+        let e = offset_surface_each(&l, &[0, 1, 0], &[2.0, 3.0, 4.0], 0.01, OffsetCorners::Extended).unwrap_err().to_string();
+        assert!(e.contains("face 0 is picked twice, at 2 mm and at 4 mm"), "{e}");
+        let twice = offset_surface_each(&l, &[0, 1, 0], &[2.0, 3.0, 2.0], 0.01, OffsetCorners::Extended).unwrap().0;
+        let once = offset_surface_each(&l, &[0, 1], &[2.0, 3.0], 0.01, OffsetCorners::Extended).unwrap().0;
+        assert_eq!(format!("{:?}", twice.record()), format!("{:?}", once.record()));
+        for bad in [f64::NAN, f64::INFINITY, 2e6] {
+            assert!(offset_surface_each(&l, &[0, 1], &[2.0, bad], 0.01, OffsetCorners::Extended).is_err(), "{bad}");
+        }
+    }
+
+    /// #34218 at a distance per face: the same block's top moved in by 5 and its bottom by 15 both
+    /// land on z = 15 with one outline, which the stitch of both refuses. Each keeps its own
+    /// distance when the two are offset one by one and put side by side: 2 faces, 2 shells, 8
+    /// edges, 2 · 100 · 60 = 12000 mm², every point at z = 15, with either corners.
+    #[test]
+    fn faces_moved_onto_each_other_by_their_own_distances_come_out_side_by_side() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let faces = [face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0))];
+        for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+            let (out, notes) = offset_surface_each(&b, &faces, &[-5.0, -15.0], 0.01, corners).unwrap_or_else(|e| panic!("{corners:?}: {e}"));
+            assert!(notes.is_empty(), "{corners:?}: {notes:?}");
+            assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8), "{corners:?}");
+            let m = measure(&out).unwrap();
+            assert!(rel(m.area, 12000.0) < 1e-9, "{corners:?}: {m:?}");
+            assert!((m.bbox.min.z - 15.0).abs() < 1e-9 && (m.bbox.max.z - 15.0).abs() < 1e-9, "{corners:?}: {m:?}");
+            offsets_of(&out, &faces);
+        }
+    }
+
+    /// A face at 0 beside a moved one is the offset of its source like the other, whichever way the
+    /// two are built, so its name does not change with the other's distance: the block's bottom
+    /// stays on z = 0 while its top moves in by 19 (z = 1, one stitch) or by 20 (onto the bottom,
+    /// which the stitch refuses: side by side). 2 faces, 2 shells, 12000 mm². So too beside a
+    /// joined corner: an L of two 20 × 10 faces moved out by 2, 10 · (22 + 22) = 440, with a
+    /// separate 10 × 10 face at 0 in the same body, 540 mm² in two shells.
+    #[test]
+    fn a_face_at_zero_is_the_offset_of_its_source_however_it_is_built() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let [top, bottom] = [20.0, 0.0].map(|z| face_at(&b, Vec3::new(50.0, 30.0, z)));
+        for by in [-19.0, -20.0] {
+            for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+                let out = offset_surface_each(&b, &[top, bottom], &[by, 0.0], 0.01, corners).unwrap_or_else(|e| panic!("{by}, {corners:?}: {e}")).0;
+                assert_eq!((out.face_count(), out.shell_count()), (2, 2), "{by}, {corners:?}");
+                let m = measure(&out).unwrap();
+                assert!(rel(m.area, 12000.0) < 1e-9 && m.bbox.min.z.abs() < 1e-9, "{by}, {corners:?}: {m:?}");
+                assert!((m.bbox.max.z - (20.0 + by)).abs() < 1e-9, "{by}, {corners:?}: {m:?}");
+                offsets_of(&out, &[top, bottom]);
+            }
+        }
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+        let chains = [vec![line((0.0, 0.0), (20.0, 0.0)), line((20.0, 0.0), (20.0, 20.0))], vec![line((100.0, 0.0), (110.0, 0.0))]];
+        let sheets = crate::surfaces::extrude_sheet(&plane, &chains, 0.0, 10.0).unwrap();
+        let faces = [(10.0, 0.0), (20.0, 10.0), (105.0, 0.0)].map(|(x, y)| face_at(&sheets, Vec3::new(x, y, 5.0)));
+        let (out, notes) = offset_surface_each(&sheets, &faces, &[2.0, 2.0, 0.0], 0.01, OffsetCorners::Extended).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!((out.face_count(), out.shell_count()), (3, 2));
+        assert!(rel(measure(&out).unwrap().area, 540.0) < 1e-9);
+        offsets_of(&out, &faces);
+    }
+
+    /// #33587 at a distance per face: a 10 × 2 × 1 box's top moved in by 1 lies on z = 0, y 0…2,
+    /// and its front (y = 0) moved in by 2 on y = 2, z 0…1, so the top's far edge and the front's
+    /// bottom edge are both (x, 2, 0). They are not the images of the edge the two share, (x, 0, 1),
+    /// which go to (x, 0, 0) and (x, 2, 1), so with corners apart they are not sewn: two shells of
+    /// 4 free edges, 10 · 2 + 10 · 1 = 30 mm².
+    #[test]
+    fn free_edges_that_coincide_at_the_faces_own_distances_are_not_sewn() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 2.0, 1.0)).unwrap();
+        let faces = [face_at(&b, Vec3::new(5.0, 1.0, 1.0)), face_at(&b, Vec3::new(5.0, 0.0, 0.5))];
+        let out = offset_surface_each(&b, &faces, &[-1.0, -2.0], 0.01, OffsetCorners::Apart).unwrap().0;
+        assert!(rel(measure(&out).unwrap().area, 30.0) < 1e-9);
+        assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8));
+        assert_eq!(sewn_soundly(&out), (true, 8));
+        offsets_of(&out, &faces);
     }
 
     /// #34218: a 100 × 60 × 20 block's top (z = 20, normal +z) and bottom (z = 0, normal −z)

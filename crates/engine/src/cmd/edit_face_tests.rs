@@ -1975,6 +1975,19 @@ fn a_change_of_units_that_would_resize_an_open_edit_face_is_refused() {
     assert!(changed.is_err_and(|e| e.to_string().contains("`max(lift, 1)`")));
     assert_eq!((s.doc.units.as_str(), kept(&s).as_str()), ("mm", "max(lift, 1)"));
 
+    // A power that a count gives needs no unit, a count that is taken from does, though it is 0 now.
+    for (by, changes) in [("lift ^ two / lift", true), ("lift + 0 * two", true), ("lift + (two - 2)", false)] {
+        let mut s = Session::default();
+        box_and_lift(&mut s);
+        run(&mut s, "parameters.add", json!({"name": "two", "expression": "2", "unit": ""}));
+        open(&mut s, by);
+        let changed = s.execute("document.units", &json!({"units": "in"}));
+        assert_eq!(changed.is_ok(), changes, "{by}: {changed:?}");
+        assert_eq!(kept(&s), by);
+        run(&mut s, "form.prototype.commit", json!({}));
+        box_is(&s, by, 1200.0);
+    }
+
     // mm, then inches, then Edit Face: Undo would make the inch a millimetre.
     let mut s = Session::default();
     box_and_lift(&mut s);
