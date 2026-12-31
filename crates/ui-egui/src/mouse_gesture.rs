@@ -905,7 +905,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(path) = path {
                 match solidcraft_engine::io::vfs::write(&path, text.as_bytes()) {
                     Ok(()) => app.set_status(tr!(app, "ui.mouse_gestures_exported"), false),
-                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_invalid_file")), true),
+                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_export_failed")), true),
                 }
             }
         });
