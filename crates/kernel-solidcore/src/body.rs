@@ -4295,13 +4295,6 @@ impl Body {
         if let Some(held) = self.held_bounds() {
             return held;
         }
-        self.record_outline_bounds()
-    }
-
-    /// [`Body::outline_bounds`] read from the body's own record (skipping [`HeldBody::bounds`]),
-    /// used by solidcore operations that already work on the record so their tool bounds match
-    /// whether the body is unheld or held by another kernel.
-    pub(crate) fn record_outline_bounds(&self) -> Aabb3 {
         let mut b = Aabb3::EMPTY;
         if let Some(m) = &self.mesh {
             for p in &m.positions {

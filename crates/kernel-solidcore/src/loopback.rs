@@ -3022,14 +3022,39 @@ mod tests {
     }
 
     #[test]
-    fn a_held_curved_sheet_has_the_same_record_outline_bounds_for_splitting() {
-        use solidcore_record::{Plane, Seg2, Vec2};
-        // A cubic Bézier curve whose interior control points lie outside the curve's own
-        // exact box, so `record_outline` (control hull) differs from `exact_bounds` (tight box).
+    fn a_held_curved_sheet_has_the_same_split_reach_including_face_interiors() {
+        use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+        use solidcraft_geom::bspline::NurbsSurface;
+
+        // 1. A cubic Bézier sheet whose edge control hull differs from its exact box still gives
+        // the same split reach whether held or unheld, without exporting the held record.
         let spline = Seg2::Cubic { p0: Vec2::new(-50.0, 0.0), p1: Vec2::new(-20.0, 15.0), p2: Vec2::new(20.0, 15.0), p3: Vec2::new(50.0, 0.0) };
         let sheet = crate::surfaces::extrude_sheet(&Plane::XY, &[vec![spline]], 0.0, 40.0).unwrap();
         let held = hold(sheet.clone());
-        assert!(held.outline_bounds().max.y < sheet.outline_bounds().max.y - 1.0, "held exact box is tighter than control-hull box");
-        assert_eq!(held.record_outline_bounds(), sheet.record_outline_bounds(), "record outline bounds match for solidcore splitting");
+        assert_eq!(crate::splitface::reach_of(&held), crate::splitface::reach_of(&sheet));
+        assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "reading held split reach must not export its record");
+
+        // 2. A 20x20 biquadratic dome with boundary edges at z=0 and center control at z=400
+        // peaks at z=100; split reach must cover face interiors and cut cleanly on both kernels.
+        let mut pts = Vec::with_capacity(9);
+        for i in 0..3 {
+            for j in 0..3 {
+                let z = if i == 1 && j == 1 { 400.0 } else { 0.0 };
+                pts.push(Vec3::new((i * 10) as f64, (j * 10) as f64, z));
+            }
+        }
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let surf = NurbsSurface::new([2, 2], [knots.clone(), knots], &pts, &[1.0; 9]).unwrap();
+        let dome = crate::surfaces::tensor_sheet(&surf).unwrap();
+        let held_dome = hold(dome.clone());
+        let reach = crate::splitface::reach_of(&dome);
+        assert!(reach.max.z > 100.0, "split reach must include face interiors past z=100: {reach:?}");
+        assert_eq!(crate::splitface::reach_of(&held_dome), reach);
+        assert!(!held_dome.held_record_reads().is_some_and(|(made, _)| made));
+        let mid_plane = crate::SplitTool::Plane(Plane { origin: Vec3::new(10.0, 10.0, 50.0), x: Vec3::X, y: Vec3::Y });
+        let cut_unheld = crate::split_faces(&dome, &[0], &mid_plane).unwrap();
+        let cut_held = crate::split_faces(&held_dome, &[0], &mid_plane).unwrap();
+        assert_eq!(cut_unheld.face_count(), 2);
+        assert_eq!(cut_held.face_count(), 2);
     }
 }

@@ -539,8 +539,8 @@ impl Patch {
 }
 
 /// A box past the body (by its own size), which every unbounded patch is cut to.
-fn reach_of(body: &Body) -> Aabb3 {
-    let b = body.record_outline_bounds();
+pub(crate) fn reach_of(body: &Body) -> Aabb3 {
+    let b = body.exact_bounds().unwrap_or_else(|_| body.outline_bounds());
     let pad = Vec3::new(1.0, 1.0, 1.0) * (b.diagonal() + 1.0);
     Aabb3 { min: b.min - pad, max: b.max + pad }
 }
