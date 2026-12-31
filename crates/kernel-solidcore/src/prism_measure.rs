@@ -635,8 +635,8 @@ pub fn certified_prism_equivalent(a: &crate::Body, b: &crate::Body) -> crate::Re
         if a.is_mesh() || b.is_mesh() || !a.size().is_finite() || !b.size().is_finite() {
             return Ok(None);
         }
-        let (ra, rb) = (crate::native::brep_record(a)?, crate::native::brep_record(b)?);
-        Ok(equivalent(&ra, a.size(), &rb, b.size()))
+        let (ra, rb) = (a.try_record()?, b.try_record()?);
+        Ok(equivalent(ra, a.size(), rb, b.size()))
     })
 }
 
@@ -953,7 +953,7 @@ mod tests {
         );
         let mut displaced = actual;
         displaced.faces[wall].surface = shifted;
-        if let Some(nurbs) = &mut displaced.faces[wall].nurbs {
+        if let Some(nurbs) = displaced.faces[wall].nurbs.as_deref_mut() {
             match nurbs {
                 Surface::Spline { points, .. } => points.iter_mut().flatten().for_each(|p| p[2] += 1000.),
                 Surface::RationalSpline { homogeneous, .. } => homogeneous.iter_mut().flatten().for_each(|p| p[2] += 1000. * p[3]),

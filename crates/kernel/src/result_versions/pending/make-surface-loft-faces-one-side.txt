@@ -1,1 +1,0 @@
-make: every face of a Surface Loft faces one way where its faces were left facing apart, one curve split into several faces or walls leaving the first section to both sides (#36364)

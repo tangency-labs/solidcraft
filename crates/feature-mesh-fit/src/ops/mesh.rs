@@ -2,13 +2,13 @@
 //! repair (`solidcraft_kernel::mesh_fit`), which convert at the record boundary.
 //!
 //! The calls need the `mesh-convert` feature (on by default); without it only the
-//! representation kinds and the face order version are here, which designs' names keep using.
+//! types a conversion's options and answer use and the face order version are here.
 
 #[cfg(feature = "mesh-convert")]
 use solidcraft_kernel::api::record::Vec3;
+pub use solidcraft_kernel::mesh_fit::{ConvertedMesh, FACE_ORDER_VERSION, Overlaps, ReconstructionKind};
 #[cfg(feature = "mesh-convert")]
-pub use solidcraft_kernel::mesh_fit::{ConvertedMesh, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport as RepairReport, SourceMesh};
-pub use solidcraft_kernel::mesh_fit::{FACE_ORDER_VERSION, ReconstructionKind};
+pub use solidcraft_kernel::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport as RepairReport, SourceMesh};
 
 #[cfg(feature = "mesh-convert")]
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -16,8 +16,8 @@ pub use solidcraft_kernel::mesh_fit::{FACE_ORDER_VERSION, ReconstructionKind};
 ///
 /// # Errors
 /// Malformed source meshes, invalid tolerances and failures during construction or record export.
-pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError> {
-    solidcraft_kernel::mesh_fit::reconstruct_mesh(positions, triangles, tolerance)
+pub fn reconstruct_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, overlaps: Overlaps) -> Result<MeshReconstruction, MeshFitError> {
+    solidcraft_kernel::mesh_fit::reconstruct_mesh(positions, triangles, tolerance, overlaps)
 }
 
 #[cfg(feature = "mesh-convert")]
@@ -30,8 +30,9 @@ pub fn reconstruct_repaired_mesh(
     repaired: SourceMesh<'_>,
     given: SourceMesh<'_>,
     tolerance: f64,
+    overlaps: Overlaps,
 ) -> Result<(MeshReconstruction, ConvertedMesh), MeshFitError> {
-    solidcraft_kernel::mesh_fit::reconstruct_repaired_mesh(repaired, given, tolerance)
+    solidcraft_kernel::mesh_fit::reconstruct_repaired_mesh(repaired, given, tolerance, overlaps)
 }
 
 #[cfg(feature = "mesh-convert")]
