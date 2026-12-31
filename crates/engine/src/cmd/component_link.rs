@@ -3877,10 +3877,11 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
             let folder = part.doc.model_body_group_path(source);
             let massless = !part.doc.adds_mass(key);
             let mass = part.doc.body_mass(key);
-            let origin = flat.then(|| solidcraft_doc::measurements::MeasuredSource {
+            // With the design's components kept, one body here stands for it in all its placements.
+            let origin = Some(solidcraft_doc::measurements::MeasuredSource {
                 maker: source.feature,
                 body: key.to_string(),
-                path: paths.get(&source.name).cloned().unwrap_or_default(),
+                path: if flat { paths.get(&source.name).cloned().unwrap_or_default() } else { Vec::new() },
             });
             SourceProperties {
                 origin,
@@ -4656,12 +4657,14 @@ fn resume_linked_measurements(s: &mut Session, feature: u64, sources: &[SourcePr
     }
     let mut measurements = s.doc.measurements.clone();
     let mut changed = false;
-    for item in measurements.iter_mut().flat_map(|m| &mut m.items) {
-        if waiting(item)
-            && let Some(Some(local)) = item.deferred.as_ref().and_then(|origin| bodies.get(origin))
-        {
-            item.resume_linked_body(local);
-            changed = true;
+    for item in measurements.iter_mut().flat_map(|m| &mut m.items).filter(|item| waiting(item)) {
+        let Some(mut origin) = item.deferred.clone() else { continue };
+        // A link that keeps the design's components has one body for all its placements.
+        if s.doc.links.get(&item.component).is_some_and(|link| link.tree.is_some()) {
+            origin.path.clear();
+        }
+        if let Some(Some(local)) = bodies.get(&origin) {
+            changed |= super::measurements::resume_linked(&s.doc, item, local);
         }
     }
     if changed {

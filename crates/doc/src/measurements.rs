@@ -35,7 +35,7 @@ pub struct KeptMeasurement {
     pub callout_position: Option<[f32; 2]>,
 }
 
-/// A body in the source design of a flat link, before the import assigns local names.
+/// A body in the source design of a link, before the import assigns local names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MeasuredSource {
     pub maker: u64,

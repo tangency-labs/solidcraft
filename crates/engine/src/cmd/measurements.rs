@@ -274,14 +274,18 @@ pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
 
 /// Where each available pick stands and where to split the path of a temporarily unavailable
 /// one at the new link. An already lost pick must never be revived by the import.
-pub(super) fn standing_for_link(s: &Session, inside: &BTreeSet<u64>, own: &BTreeSet<u64>) -> (Vec<Option<Stood>>, BTreeMap<usize, usize>) {
+pub(super) fn standing_for_link(s: &Session, inside: &BTreeSet<u64>, own: &BTreeSet<u64>) -> (Vec<Option<Stood>>, Waiting) {
     let mut waiting = BTreeMap::new();
     let stood = standing_with(s, |index, item| {
-        if item.deferred.is_none()
-            && inside.contains(&item.maker)
+        if inside.contains(&item.maker)
             && let Some(at) = item.path.iter().position(|o| own.contains(o))
         {
-            waiting.insert(index, at + 1);
+            // One that waits for a link inside goes along as what that link will bring back.
+            let mut item = item.clone();
+            let body = item.deferred.as_ref().map(|source| source.body.clone());
+            if body.is_none_or(|body| resume_linked(&s.doc, &mut item, &body)) {
+                waiting.insert(index, (at + 1, item));
+            }
         }
     });
     (stood, waiting)
@@ -319,16 +323,78 @@ fn standing_with(s: &Session, mut unavailable: impl FnMut(usize, &MeasuredItem))
     s.doc.measurements.iter().flat_map(|m| &m.items).enumerate().map(stood).collect()
 }
 
+/// The picks a link is to bring back, by their place among all: where to split each one's path,
+/// and the pick.
+pub(super) type Waiting = BTreeMap<usize, (usize, MeasuredItem)>;
+
+/// `item`, which waits for a linked body, on that body, `local` here. `false`, and nothing changed,
+/// where the link does not say which placement it is in.
+pub(super) fn resume_linked(doc: &solidcraft_doc::Document, item: &mut MeasuredItem, local: &str) -> bool {
+    let Some(source) = &item.deferred else { return false };
+    // A link that keeps the design's components has the body in the one it is in there. Any other
+    // has it in the linked component itself.
+    if let Some(tree) = doc.links.get(&item.component).and_then(|link| link.tree.as_ref()) {
+        let Some(inside) = source.path.iter().map(|o| tree.occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { return false };
+        if !stand_inside(doc, item, inside) {
+            return false;
+        }
+    }
+    item.resume_linked_body(local);
+    true
+}
+
+/// Put `item` in the placement `inside` the one it is in.
+fn stand_inside(doc: &solidcraft_doc::Document, item: &mut MeasuredItem, inside: Vec<u64>) -> bool {
+    let Some(last) = inside.last() else { return true };
+    let Some(occurrence) = doc.occurrences.iter().find(|o| o.id == *last) else { return false };
+    (item.component, item.placed) = (occurrence.component, occurrence.name.clone());
+    item.path.extend(inside);
+    true
+}
+
+/// The history a link's bodies are made by came in its place: a pick that waited for the link's
+/// Import `import` waits for the copied feature that makes its body.
+pub(super) fn wait_for_history(s: &mut Session, component: u64, import: u64, copied: &super::component_clone::Copied) {
+    let maps = &copied.config_maps;
+    let waits = |item: &MeasuredItem| item.component == component && item.maker == import && item.deferred.is_some();
+    if !s.doc.measurements.iter().flat_map(|m| &m.items).any(waits) {
+        return;
+    }
+    let mut measurements = s.doc.measurements.clone();
+    for item in measurements.iter_mut().flat_map(|m| &mut m.items).filter(|item| waits(item)) {
+        let mut found = item.clone();
+        let Some(source) = found.deferred.take() else { continue };
+        let Some(&maker) = maps.features.get(&source.maker) else { continue };
+        let Some(inside) = source.path.iter().map(|o| copied.occurrences.get(o).copied()).collect::<Option<Vec<_>>>() else { continue };
+        let faces = found.name.split('|').filter(|name| !name.is_empty());
+        let faces = faces.map(|name| super::component_clone_assembly::face_name(name, &maps.features, &maps.bodies));
+        let Some(mut faces) = faces.collect::<Option<Vec<_>>>() else { continue };
+        faces.sort_unstable();
+        if !stand_inside(&s.doc, &mut found, inside) {
+            continue;
+        }
+        found.name = faces.join("|");
+        found.body = maps.bodies.get(&source.body).cloned().unwrap_or(source.body);
+        found.maker = maker;
+        *item = found;
+    }
+    s.doc_mut().measurements = measurements;
+}
+
 /// Keep the placement outside the link here and the remaining path in the source design.
-pub(super) fn defer_link(s: &mut Session, waiting: &BTreeMap<usize, usize>, component: u64, import: u64) {
+pub(super) fn defer_link(s: &mut Session, waiting: &Waiting, component: u64, import: u64) {
     if waiting.is_empty() {
         return;
     }
     let mut measurements = s.doc.measurements.clone();
     for (index, item) in measurements.iter_mut().flat_map(|m| &mut m.items).enumerate() {
-        let Some(&split) = waiting.get(&index) else { continue };
-        item.deferred =
-            Some(solidcraft_doc::measurements::MeasuredSource { maker: item.maker, body: item.body.clone(), path: item.path.split_off(split) });
+        let Some((split, pick)) = waiting.get(&index) else { continue };
+        *item = pick.clone();
+        item.deferred = Some(solidcraft_doc::measurements::MeasuredSource {
+            maker: item.maker,
+            body: item.body.clone(),
+            path: item.path.split_off((*split).min(item.path.len())),
+        });
         item.placed = placed_name(s, &item.path);
         item.component = component;
         item.maker = import;

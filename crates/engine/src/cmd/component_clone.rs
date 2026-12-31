@@ -486,6 +486,8 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
     pub config_maps: solidcraft_doc::config::ConfigCloneMaps,
     pub joints: BTreeMap<u64, u64>,
+    /// The copy of each placement inside, by its id in the source.
+    pub occurrences: BTreeMap<u64, u64>,
     /// Why the parameters only the configuration table names were left behind, and with them
     /// the table ([`Source::with_configs`]).
     pub table_refused: Option<String>,
@@ -2637,7 +2639,7 @@ fn build_to(
     })?;
     let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters, config_maps, joints: joint_map, table_refused }))
+    Ok((scratch, out, Copied { parameters, config_maps, joints: joint_map, occurrences, table_refused }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`
