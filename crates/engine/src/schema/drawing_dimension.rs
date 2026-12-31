@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
-use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
+use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, Extreme, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextDirection, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_geom::paper::annotate::EndStyle;
 
@@ -32,7 +32,7 @@ const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
 const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
 const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge}, \
-                      {slot_centre: a round end of a slot}, {extreme: a circle or an arc, side: low or high} or {intersection: {a, b}}, with path?";
+                      {slot_centre: a round end of a slot}, {extreme: a circle, an arc or another curved edge, side: low or high} or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner}, {face: a face} or {centre: a centre annotation}; a candidate of the slot's kind passes as it stands";
 const CENTRE_PICK: &str =
     "a centre annotation is {mark}, {line_end: {line, end: a or b}}, {line}, {circle} or {radius: {circle, hole}}, each by its id";
@@ -416,7 +416,7 @@ impl JsonSchema for CornerParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle or an arc that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, {extreme: an edge that is a circle or an arc, side: \"low\" or \"high\"} for its point least far or farthest along a dimension's direction (horizontally, vertically or along a direction; only drawing.dimension.add and a set's new targets, and not on a section view), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
+            "description": "A corner: a point [x, y, z] in the design's frame, or {point} (on a dimension measured horizontally, vertically or along a direction, a point where no corner is can be the outermost point of a circle, an arc or another curved edge that way, or the other way, saved as that edge), {edges: [2 to 16 edges that meet there, or one edge: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} for its centre (a hole's), {midpoint: a straight edge} for its middle, {extreme: an edge that is a circle, an arc or another curve, side: \"low\" or \"high\"} for its point least far or farthest along a dimension's direction (horizontally, vertically or along a direction; only drawing.dimension.add and a set's new targets, and not on a section view), or {intersection: {a, b}} for the virtual sharp where two lines meet (each line {edge: an edge} or {axis: a cylinder or cone face}, with its own path?), with path? as an edge's.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -584,6 +584,11 @@ pub enum KindParam {
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "bool")]
         diameter: Option<bool>,
+        /// A diameter shown as a linear dimension running this way (`horizontal`, `vertical` or
+        /// `{"along": [x, y]}`), its extension lines from the circle's two sides. Left out: a leader.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        linear: Option<LinearDirection>,
     },
     /// A pitch circle's diameter (a PCD), by the circle's id: a centre circle on the same view. It
     /// follows the holes the circle goes through, and is lost while the circle is deleted. Its text
@@ -890,6 +895,64 @@ pub struct AddParams {
     pub dry_run: Option<bool>,
 }
 
+/// One reviewed pair. A match is never inferred from a number, a label or proximity.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CompareParams {
+    /// Annotation plane and the dimension constraint on it (annotation.list).
+    pub plane: u64,
+    pub constraint: String,
+    /// Sheet and view ids from drawing.inspect in the open drawing.
+    pub sheet: String,
+    pub view: String,
+    pub dimension: DimensionIdParam,
+    /// Reviewed occurrence path from the root, explicitly [] for the root itself.
+    #[serde(deserialize_with = "deserialize_path")]
+    #[schemars(with = "Vec<u64>")]
+    pub path: Vec<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparisonStatus {
+    Equivalent,
+    Changed,
+    Ambiguous,
+    Unresolved,
+}
+
+/// Unrounded values, in mm or degrees. Limits are absolute, even for signed deviations.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DimensionReading {
+    pub nominal: f64,
+    pub lower: Option<f64>,
+    pub upper: Option<f64>,
+}
+
+/// One comparison, scoped to the explicit match. No differences are claimed without both readings.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ComparisonResult {
+    pub drawing: String,
+    pub sheet: String,
+    pub view: String,
+    pub dimension: String,
+    pub plane: u64,
+    pub constraint: String,
+    pub path: Vec<u64>,
+    pub status: ComparisonStatus,
+    pub why: Option<String>,
+    /// Effective paper to model ratio. Never applied to a measured model length.
+    pub scale: Option<f64>,
+    pub model_unit: String,
+    pub sheet_unit: String,
+    /// Common unit of both readings.
+    pub unit: Option<String>,
+    pub model: Option<DimensionReading>,
+    pub on_sheet: Option<DimensionReading>,
+    pub differences: Vec<String>,
+}
+
 /// What `drawing.dimension.inspect` takes.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -983,6 +1046,11 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
+    /// How its text sits: `aligned` with and above its line, or `unidirectional` (horizontal), or
+    /// `null` to sit as the drawing's standard sets it again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub text_direction: Option<Option<TextDirection>>,
     /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
     /// drawing does again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -997,11 +1065,12 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub alternate_unit: Option<SecondUnitChoice>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
-    /// `null` to remove it.
+    /// `null` to remove it. Refused while it shows that of the sketch dimension it was brought in
+    /// from: `sketch.dimension_tolerance` changes it there.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
     /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
-    /// boxed); an auxiliary or exact one takes no tolerance.
+    /// boxed); an auxiliary or exact one takes no tolerance. Refused as `tolerance` is.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RoleParam")]
     pub role: Option<RoleParam>,
@@ -1027,6 +1096,11 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub diameter: Option<bool>,
+    /// A diameter's: shown as a linear dimension running this way (`horizontal`, `vertical` or
+    /// `{"along": [x, y]}`), or `null` for a leader again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Value")]
+    pub linear: Option<Option<LinearDirection>>,
     /// A drag: where the text's centre goes, in paper mm from the sheet's lower-left corner. It sets
     /// `offset_mm` and `text`. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can
     /// refuse a line between the measured ends.
@@ -1114,6 +1188,10 @@ pub struct EditResult {
     pub dimension: String,
     /// The fields the edit changed.
     pub changed: Vec<String>,
+    /// What to know about it: a sketch dimension's tolerance it no longer shows, as it measures
+    /// another way.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
@@ -1137,6 +1215,16 @@ pub struct MemberResult {
     /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
+}
+
+/// What the sketch dimension a dimension follows says beside its value.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FollowedResult {
+    /// The tolerance beside the value this reads: deviations and limits in mm, or radians for an angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<Value>,
+    /// `normal`, `auxiliary` or `exact`.
+    pub role: RoleParam,
 }
 
 /// An arrowhead of a dimension on its sheet.
@@ -1201,6 +1289,10 @@ pub struct DimensionResult {
     /// dimension whose text hides it would show again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measured_text: Option<String>,
+    /// The tolerance and role of the sketch dimension it was brought in from (`record.tolerance_from`),
+    /// when that one has any and this still reads its value: shown unless the record has its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub followed: Option<FollowedResult>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<MemberResult>,
