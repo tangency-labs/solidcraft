@@ -222,7 +222,7 @@ fn arenas_of(ir: &CadIr) -> Result<Arenas, String> {
         .and_then(|n| n.arenas().get("objects"))
         .into_iter()
         .flatten()
-        .filter_map(|r| Some((r.field("id")?.as_str()?.to_string(), r.field("type_name")?.as_str()?.to_string())))
+        .filter_map(|r| Some((r.id().to_string(), r.field("type_name")?.as_str()?.to_string())))
         .collect();
     let types =
         features.iter().filter_map(|f| Some((f.get("id")?.as_str()?.to_string(), objects.get(f.get("native_ref")?.as_str()?)?.clone()))).collect();
