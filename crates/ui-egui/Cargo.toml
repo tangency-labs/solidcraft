@@ -118,7 +118,9 @@ winreg = { workspace = true }
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 craft-plugin-wasm = { workspace = true }
 dhat = { workspace = true }
-solidcraft-io = { workspace = true }
+# trust-unknown-source: the tests read back the models they save, though no program has set the
+# evaluation source (solidcraft_io::set_evaluation_source).
+solidcraft-io = { workspace = true, features = ["trust-unknown-source"] }
 # A kernel that never gives a record, for tests of what the UI reads of a body.
 solidcraft-kernel-probe = { workspace = true }
 # Tests report a context locked inside its own lock (#21091).
