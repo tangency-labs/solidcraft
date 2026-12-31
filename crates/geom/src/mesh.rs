@@ -445,8 +445,20 @@ impl MeshGeom for Mesh {
         let radius = center.dist(a);
         let normal = n.normalized().unwrap_or(Vec3::ZERO);
         let tol = (radius * 1e-6).max(1e-9);
+        if !radius.is_finite() {
+            return single;
+        }
+        let on_circle = |q: &Vec3| q.is_finite() && (q.dist(center) - radius).abs() <= tol && (*q - center).dot(normal).abs() <= tol;
+        // The chain reads the whole mesh, so it is asked only of an edge that can be a piece of a
+        // rim: one that lies on its circle, with another edge that does as well. A thread's crest
+        // in hundreds of pieces read the mesh for each of them, seconds in one frame (#7961).
+        // Pinned by `a_helix_piece_is_told_from_a_rim_without_its_chain`.
+        let another = |(i, points): (usize, &Vec<Vec3>)| i != edge && !points.is_empty() && points.iter().all(on_circle);
+        if !p.iter().all(on_circle) || !self.edges.iter().enumerate().any(another) {
+            return single;
+        }
         let mut rim = self.tangent_chain(edge, TANGENT_CHAIN);
-        if rim.len() < 2 || !radius.is_finite() {
+        if rim.len() < 2 {
             return single;
         }
         // The two surfaces an edge separates, seam-split pieces counted as one surface.
@@ -491,7 +503,7 @@ impl MeshGeom for Mesh {
                 return single;
             }
             let Some(points) = self.edges.get(i) else { return single };
-            if points.iter().any(|q| !q.is_finite() || (q.dist(center) - radius).abs() > tol || (*q - center).dot(normal).abs() > tol) {
+            if !points.iter().all(on_circle) {
                 return single;
             }
             for end in [points.first(), points.last()].into_iter().flatten() {

@@ -227,7 +227,7 @@ pub(crate) fn ops_of(solver: &mut SolverObject) -> &mut dyn FilletSolverOps {
 }
 
 /// `m_dFilletRadii` of a solver of `SmConstantRadiusFS`'s class.
-fn constant_radii(solver: &SolverObject) -> Option<[f64; 2]> {
+pub(super) fn constant_radii(solver: &SolverObject) -> Option<[f64; 2]> {
     match solver {
         SolverObject::ConstantRadius(s) => Some(s.fillet_radii),
         SolverObject::SurfaceSurface(s) => Some(s.base.fillet_radii),
@@ -244,7 +244,8 @@ pub fn rolls_a_ball(solver: &SolverObject) -> (bool, bool) {
         return (r0 > 0.0 && (r1 - r0).abs() <= EFF_ZERO * (1.0 + r0), false);
     }
     match solver {
-        SolverObject::VariableRadius(_) => (true, true),
+        // not upstream: a chamfer whose two offsets each follow their own law rolls no ball
+        SolverObject::VariableRadius(s) if s.ratio.is_none() => (true, true),
         _ => (false, false),
     }
 }
@@ -270,6 +271,9 @@ pub fn ball_law(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> Result
         return Ok(law);
     }
     if let SolverObject::VariableRadius(vr) = solver {
+        if vr.ratio.is_some() {
+            return Ok(law); // two offsets, each on its own law: no ball
+        }
         // SmVariableRadiusFS::GetBallLaw
         let t = pnt.user_doubles.first().copied().unwrap_or(0.0);
         law.r = vr.law.evaluate(t, &vr.law_interval, vr.law_orientation)?;
@@ -3265,7 +3269,7 @@ mod tests {
 
     /// The support of a circle of radius 7 at z 10 over the fan from `normals`, and its pipe.
     fn circle_support(k: &Kernel, normals: [Vec3; 2]) -> (Surface, Surface) {
-        use crate::blend::edge_support::edge_support;
+        use crate::blend::edge_support::{edge_support, FanReach};
         use crate::curve::ellipse::Ellipse;
         use crate::geom::axis2_placement::Axis2Placement;
         use crate::geom::extent1d::Extent1d;
@@ -3276,7 +3280,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9)
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9, FanReach::Normals)
             .unwrap()
             .unwrap();
         let base = e.surface.clone();

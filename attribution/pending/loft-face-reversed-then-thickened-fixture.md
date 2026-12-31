@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/loft-face-reversed-then-thickened-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a Surface Loft between two wavy splines, one face turned with Reverse Normal, thickened by 1 mm, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

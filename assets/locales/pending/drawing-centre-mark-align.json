@@ -1,0 +1,53 @@
+{
+  "en": {
+    "cmd.drawing.center_mark.align": "Align Center Marks to Edge",
+    "ui.drawing_centre_mark_tool.align_to_edge": "Align to Edge",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "Align to Sheet",
+    "ui.drawing_centre_mark_tool.align_pick": "Click a straight edge in the view to align the marks to it."
+  },
+  "ar": {
+    "cmd.drawing.center_mark.align": "محاذاة علامات المركز مع حافة",
+    "ui.drawing_centre_mark_tool.align_to_edge": "محاذاة مع حافة",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "محاذاة مع الورقة",
+    "ui.drawing_centre_mark_tool.align_pick": "انقر على حافة مستقيمة في المسقط لمحاذاة العلامات معها."
+  },
+  "de": {
+    "cmd.drawing.center_mark.align": "Mittelpunktmarkierungen an Kante ausrichten",
+    "ui.drawing_centre_mark_tool.align_to_edge": "An Kante ausrichten",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "Am Blatt ausrichten",
+    "ui.drawing_centre_mark_tool.align_pick": "Klicken Sie auf eine gerade Kante in der Ansicht, um die Markierungen daran auszurichten."
+  },
+  "en-GB": {
+    "cmd.drawing.center_mark.align": "Align Centre Marks to Edge"
+  },
+  "he": {
+    "cmd.drawing.center_mark.align": "יישור סימוני מרכז לקצה",
+    "ui.drawing_centre_mark_tool.align_to_edge": "יישור לקצה",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "יישור לגיליון",
+    "ui.drawing_centre_mark_tool.align_pick": "יש ללחוץ על קצה ישר במבט כדי ליישר אליו את הסימונים."
+  },
+  "ja": {
+    "cmd.drawing.center_mark.align": "中心マークをエッジに揃える",
+    "ui.drawing_centre_mark_tool.align_to_edge": "エッジに揃える",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "シートに揃える",
+    "ui.drawing_centre_mark_tool.align_pick": "ビュー内の直線エッジをクリックすると、マークをそのエッジに揃えます。"
+  },
+  "ko": {
+    "cmd.drawing.center_mark.align": "중심 표시를 모서리에 정렬",
+    "ui.drawing_centre_mark_tool.align_to_edge": "모서리에 정렬",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "시트에 정렬",
+    "ui.drawing_centre_mark_tool.align_pick": "뷰에서 직선 모서리를 클릭하면 표시를 그 모서리에 정렬합니다."
+  },
+  "vi": {
+    "cmd.drawing.center_mark.align": "Căn dấu tâm theo cạnh",
+    "ui.drawing_centre_mark_tool.align_to_edge": "Căn theo cạnh",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "Căn theo tờ giấy",
+    "ui.drawing_centre_mark_tool.align_pick": "Nhấp vào một cạnh thẳng trong hình chiếu để căn các dấu theo cạnh đó."
+  },
+  "zh": {
+    "cmd.drawing.center_mark.align": "将中心标记与边对齐",
+    "ui.drawing_centre_mark_tool.align_to_edge": "与边对齐",
+    "ui.drawing_centre_mark_tool.align_to_sheet": "与图纸对齐",
+    "ui.drawing_centre_mark_tool.align_pick": "单击视图中的直边，使标记与其对齐。"
+  }
+}

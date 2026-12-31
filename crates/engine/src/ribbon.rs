@@ -165,6 +165,7 @@ pub const SECTIONS: &[Section] = &[
             "form.pipe",
             "form.surface",
             "form.extrude",
+            "form.revolve",
             "form.edit_face",
             "form.refined_weld",
             "form.blend.import",
@@ -245,14 +246,14 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
-    // opening the four choices, its icon the one chosen.
+    // opening the choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
     // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
     // (`forms_prototype::start_from_header`).
     // The ways to start a Form's shape from the design, as Form tools.
-    Section { tab: FORM_TAB, panel: "CREATE", promoted: 3, ids: &["form.surface", "form.pipe", "form.extrude"] },
+    Section { tab: FORM_TAB, panel: "CREATE", promoted: 4, ids: &["form.surface", "form.pipe", "form.extrude", "form.revolve"] },
     Section {
         tab: FORM_TAB,
         panel: "EDIT",
@@ -716,6 +717,25 @@ pub fn destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
     legacy_render_destination(c).filter(|(tab, _)| !tab.starts_with("RENDER"))
 }
 
+/// The first section that lists the command. Asked for every command by every section when the
+/// ribbon is laid out, so it is looked up, not searched for.
+fn first_section(id: &str) -> Option<(&'static str, &'static str)> {
+    type Homes = std::collections::HashMap<&'static str, (&'static str, &'static str)>;
+    static HOMES: std::sync::OnceLock<Homes> = std::sync::OnceLock::new();
+    HOMES
+        .get_or_init(|| {
+            let mut homes = Homes::new();
+            for section in SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS) {
+                for id in section.ids {
+                    homes.entry(id).or_insert((section.tab, section.panel));
+                }
+            }
+            homes
+        })
+        .get(id)
+        .copied()
+}
+
 pub fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'static str)> {
     // A few shared commands have a canonical home that differs from their first occurrence.
     let primary = match c.id {
@@ -730,9 +750,7 @@ pub fn legacy_render_destination(c: &CommandSpec) -> Option<(&'static str, &'sta
         "config.table" | "config.configure" => Some(("MANAGE", "CONFIGURATIONS")),
         _ => None,
     };
-    primary
-        .or_else(|| SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&c.id)).map(|s| (s.tab, s.panel)))
-        .or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
+    primary.or_else(|| first_section(c.id)).or_else(|| PLACEMENTS.iter().find(|(t, p, ..)| *t == c.tab && *p == c.panel).map(|(_, _, t, p)| (*t, *p)))
 }
 
 /// Ordered menu commands, with the promoted commands first. Empty sections are omitted by
@@ -839,4 +857,25 @@ pub fn placements(id: &str) -> Vec<Placement> {
     .get(id)
     .cloned()
     .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn searched(id: &str) -> Option<(&'static str, &'static str)> {
+        SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).find(|s| s.ids.contains(&id)).map(|s| (s.tab, s.panel))
+    }
+
+    #[test]
+    fn a_commands_first_section_is_the_first_that_lists_it() {
+        let listed = SECTIONS.iter().chain(LEGACY_RENDER_SECTIONS).flat_map(|s| s.ids).copied();
+        let mut several = 0;
+        for id in listed.chain(crate::command_specs().iter().map(|c| c.id)).chain(["no.such.command"]) {
+            assert_eq!(first_section(id), searched(id), "{id}");
+            several += usize::from(SECTIONS.iter().filter(|s| s.ids.contains(&id)).count() > 1);
+        }
+        assert!(several > 0, "no command is in two sections, so the order is not tested");
+        assert_eq!(first_section("no.such.command"), None);
+    }
 }
