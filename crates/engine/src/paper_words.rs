@@ -335,8 +335,24 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.callout.through": "通孔"}"#,
     );
     static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", r#"{"drawing.paper.view_label.view": "視圖"}"#);
+    static RUSSIAN: Catalog = Catalog::new(
+        "ru",
+        "Русский",
+        concat!(
+            r#"{"drawing.paper.frame.duplicate_inventory": "Инв. № дубл.", "drawing.paper.frame.first_used": "Перв. примен."#,
+            r#", "drawing.paper.frame.format": "Формат", "drawing.paper.frame.original_inventory": "Инв. № подл."#,
+            r#", "drawing.paper.frame.reference_number": "Справ. №", "drawing.paper.frame.replacement_inventory": "Взам. инв. №"#,
+            r#", "drawing.paper.frame.signature_date": "Подп. и дата", "drawing.paper.gost.change.document": "№ докум."#,
+            r#", "drawing.paper.gost.change.number": "Изм.", "drawing.paper.gost.change.signature": "Подп."#,
+            r#", "drawing.paper.gost.date": "Дата", "drawing.paper.gost.letter": "Лит.", "drawing.paper.gost.role.approved": "Утв."#,
+            r#", "drawing.paper.gost.role.checked": "Пров.", "drawing.paper.gost.role.developed": "Разраб."#,
+            r#", "drawing.paper.gost.role.standards_check": "Н.контр.", "drawing.paper.gost.role.technical_check": "Т.контр."#,
+            r#", "drawing.paper.gost.sheets": "Листов", "drawing.paper.cell.mass": "Масса", "drawing.paper.cell.scale": "Масштаб"#,
+            r#", "drawing.paper.cell.sheet": "Лист"}"#,
+        ),
+    );
     static WRAPPED: OnceLock<Catalog> = OnceLock::new();
-    static LOCALES: OnceLock<[&Catalog; 7]> = OnceLock::new();
+    static LOCALES: OnceLock<[&Catalog; 8]> = OnceLock::new();
     let locales = LOCALES.get_or_init(|| {
         let numbered = NUMBERED_NAMES.map(|(prefix, id)| (id, format!("{prefix}{NUMBER}")));
         let english = MESSAGES.iter().map(|(id, english)| (*id, english.to_string())).chain([(UNTITLED.1, UNTITLED.0.to_string())]).chain(numbered);
@@ -344,7 +360,7 @@ pub(crate) fn install_test_catalogs() {
         let wrapped: BTreeMap<&str, String> = english.map(|(id, english)| (id, format!("{PSEUDO_OPEN}{english}{PSEUDO_CLOSE}"))).collect();
         let json = serde_json::to_string(&wrapped).unwrap_or_default();
         let pseudo = WRAPPED.get_or_init(|| Catalog::new(PSEUDO, "Pseudo", Box::leak(json.into_boxed_str())));
-        [&ENGLISH, &FRENCH, &GERMAN, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL, pseudo]
+        [&ENGLISH, &FRENCH, &GERMAN, &HEBREW, &CHINESE, &CHINESE_TRADITIONAL, &RUSSIAN, pseudo]
     });
     solidcraft_ui_text::pin_system_language();
     solidcraft_ui_text::install(locales);

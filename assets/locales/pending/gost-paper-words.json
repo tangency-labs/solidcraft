@@ -52,11 +52,11 @@
     "drawing.paper.gost.change.signature": "Sign.",
     "drawing.paper.gost.date": "Date",
     "drawing.paper.gost.letter": "Letter",
-    "drawing.paper.gost.role.approved": "Approved",
+    "drawing.paper.gost.role.approved": "Appr.",
     "drawing.paper.gost.role.checked": "Checked",
-    "drawing.paper.gost.role.developed": "Developed",
-    "drawing.paper.gost.role.standards_check": "Norm. control",
-    "drawing.paper.gost.role.technical_check": "Tech. control",
+    "drawing.paper.gost.role.developed": "Drawn",
+    "drawing.paper.gost.role.standards_check": "Norm.",
+    "drawing.paper.gost.role.technical_check": "Tech.",
     "drawing.paper.gost.sheets": "Sheets"
   },
   "he": {
