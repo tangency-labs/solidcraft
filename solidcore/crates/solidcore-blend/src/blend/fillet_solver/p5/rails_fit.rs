@@ -53,7 +53,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure};
-use crate::error::{ignored, EntityRef, Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::intersect::api_intersectors::curve_plane_parameters;
@@ -401,7 +401,7 @@ fn first_edge_on_the_way(
             continue;
         };
         // an edge that lies in the plane has no crossing of its own
-        let crossings = ignored(curve_plane_parameters(
+        let crossings = crate::error::ignored(curve_plane_parameters(
             k,
             curve,
             &edge::interval(target, e)?,
@@ -1525,7 +1525,8 @@ impl FilletSolver {
                 // the rail's point in the section plane, nearest the edge's middle
                 let mut contact: Option<(f64, Point3)> = None;
                 let whole = curve.natural_interval();
-                let crossings = ignored(curve_plane_parameters(k, curve, &whole, middle, along))?;
+                let crossings =
+                    crate::error::ignored(curve_plane_parameters(k, curve, &whole, middle, along))?;
                 for t in crossings.unwrap_or_default() {
                     let p = curve.evaluate_point(k, t)?;
                     let far = (p - middle).length();
