@@ -382,6 +382,8 @@ fn a_sheet_metal_parts_fields() {
     assert_eq!(read(&SheetMetal::of(&[turned], "mm", Point))[1..3], ["300.25 mm", "120.50 mm"], "length is the longer side");
     let k = |k_factor| SheetMetal::of(&[SheetBody { k_factor, ..al2() }], "mm", Point).k_factor;
     assert_eq!([k(0.5), k(1.0 / 3.0), k(0.0), k(f64::NAN)], [Some("0.5".into()), Some("0.333".into()), Some("0".into()), None]);
+    // One worked out from a bend allowance can be negative: with a minus sign (#40333), none where it reads 0.
+    assert_eq!([k(-0.125), k(-0.0001)], [Some("−0.125".into()), Some("0".into())]);
     // A note reads them as text around them.
     let sheet = SheetMetal::of(&[al2()], "mm", Point);
     let bracket = Component {

@@ -86,7 +86,7 @@ pub(crate) fn plate() -> Session {
 }
 
 /// [`front_and_top`]'s drawing of the design `s`.
-fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
+pub(crate) fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
     run(&mut s, "drawing.create", json!({}));
     let mut d = (**s.drawing("test").unwrap()).clone();
     Arc::make_mut(&mut d.sheets[0]).set_title_block(None);

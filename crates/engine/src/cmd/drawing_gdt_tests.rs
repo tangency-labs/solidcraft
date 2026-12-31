@@ -6095,6 +6095,23 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
 
+/// A model dimension that measures against its direction has a minus sign (U+2212) as on a drawing (#40333), beside its
+/// lower deviation's, and one that reads zero has none.
+#[test]
+fn a_model_dimensions_negative_number_has_a_minus_sign() {
+    let read = |kind: Value, value: f64, scale: f64| {
+        let mut c = json!({"id": "k1", "tolerance": {"plus": 0.2, "minus": 0.05}});
+        c.as_object_mut().unwrap().extend(kind.as_object().unwrap().clone());
+        super::super::annotation::dimension_text(&serde_json::from_value(c).unwrap(), value, scale)
+    };
+    let across = json!({"type": "distance_x", "p": 0, "q": 1, "value": 0.0});
+    assert_eq!(read(across.clone(), -20.0, 1.0), "−20 +0.2/−0.05");
+    assert_eq!(read(across.clone(), -0.00001, 1.0), "0 +0.2/−0.05");
+    assert!(read(across, -25.4, 1.0 / 25.4).starts_with("−1 "), "in inches");
+    let angle = json!({"type": "angle", "a": 0, "b": 1, "value": 0.0, "flip": false});
+    assert!(read(angle, -30_f64.to_radians(), 1.0).starts_with("−30° "), "an angle");
+}
+
 /// A cylindrical wall on two placements of the same block. The ordinary reply stays empty.
 #[test]
 fn annotation_check_coverage_on_two_bores_is_opt_in() {

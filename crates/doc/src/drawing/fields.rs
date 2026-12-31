@@ -39,7 +39,7 @@ use solidcraft_geom::revision::{Field, RevisionRow};
 use solidcraft_geom::title_block::{CellKind, TitleBlock, compact_block, default_block, iso_7200_block};
 
 use super::Drawing;
-use crate::display_units::{DecimalMarker, format_length};
+use crate::display_units::{DecimalMarker, format_length, with_minus};
 use crate::{ComponentNameSplit, DocError, Metadata, Result};
 
 const COMPONENT: [&str; 7] = ["name", "part_number", "description", "revision", "finish", "material", "mass"];
@@ -153,14 +153,14 @@ impl SheetMetal {
     }
 }
 
-/// A unit-less number to at most three decimals, without trailing zeros (`0.44`, `0.5`).
+/// A unit-less number to at most three decimals, without trailing zeros (`0.44`, `0.5`, `−0.12`).
 fn unitless(v: f64) -> Option<String> {
     if !v.is_finite() {
         return None;
     }
     let text = format!("{v:.3}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    Some(if text == "-0" { "0".into() } else { text.into() })
+    Some(with_minus(text).into_owned())
 }
 
 /// The component a sheet documents, as its fields find it.

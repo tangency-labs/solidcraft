@@ -160,17 +160,18 @@ pub enum LabelKind {
 
 /// Round a length or angle on its decimal digits as the tolerance beside it is, then apply the
 /// profile's number format. At two places, 3/8 in reads 0.38 even if the unit conversion left it
-/// a fraction below 0.375. The default format keeps the drawing's hyphen-minus (#15539).
+/// a fraction below 0.375. A negative one has a minus sign (U+2212) in every profile (#40333).
 fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64, number: NumberFormat) -> String {
-    let default = number == NumberFormat::default();
-    match format_value(value, kind, unit, decimals, &number) {
-        Ok(shown) if default => shown.text.replace('\u{2212}', "-"),
-        Ok(shown) => shown.text,
-        Err(_) if !default && converted.is_finite() => {
-            decimal_text(&format!("{:.*}", usize::from(decimals), converted.abs()), converted.is_sign_negative(), &number)
-        }
-        Err(_) => format!("{:.*}", usize::from(decimals), converted),
+    if let Ok(shown) = format_value(value, kind, unit, decimals, &number) {
+        return shown.text;
     }
+    let text = format!("{:.*}", usize::from(decimals), converted);
+    let text = display_units::with_minus(&text);
+    if !converted.is_finite() {
+        return text.into_owned();
+    }
+    let digits = text.strip_prefix('−');
+    decimal_text(digits.unwrap_or(&text), digits.is_some(), &number)
 }
 
 /// A length this short, in model millimetres, is none: two places in line that the model's arithmetic
