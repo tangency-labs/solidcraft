@@ -435,6 +435,35 @@ fn a_body_the_view_leaves_out_is_skipped_as_not_drawn() {
     assert!(why.contains("doesn't draw that part: its source draws only the occurrences it chose"), "{why}");
 }
 
+/// A part whose occurrence the view hides brings in none of its sizes (#44553): the features of both
+/// boxes are the design's own, so nothing but the view tells them apart. A view that chooses the
+/// visible part instead of hiding the other brings in the same two.
+#[test]
+fn a_part_hidden_in_the_view_brings_in_no_dimensions() {
+    let path = |s: &Session, body: &str| s.doc.first_path(s.doc.model_body_component(s.model.state().body(body).unwrap()));
+    for hides in [true, false] {
+        // Its own drawing each time: a dimension it already shows isn't brought in again.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Visible"}));
+        run(&mut s, "solid.box", json!({"length": 90, "width": 20, "height": 70, "corner": [5, -25, 5], "operation": "new", "body_name": "Hidden"}));
+        run(&mut s, "component.from_bodies", json!({"bodies": ["Visible", "Hidden"]}));
+        let (visible, hidden) = (path(&s, "Visible"), path(&s, "Hidden"));
+        let set = if hides { json!({"hide": [hidden]}) } else { json!({"source": {"occurrences": [visible]}}) };
+        let front = view(&mut s, json!("front"), [150.0, 150.0]);
+        run(&mut s, "drawing.view.edit", json!({"view": front, "set": set}));
+        let reply = brought(&mut s, &front, json!({}));
+        let mut read = added(&mut s, &reply);
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(
+            matches!(read.as_slice(), [(h, high), (l, long)] if h == "Height" && l == "Length" && near(*high, 80.0) && near(*long, 100.0)),
+            "{set}: {reply}"
+        );
+        let mut left = skipped_for(&reply, "not_drawn");
+        left.sort();
+        assert_eq!(left, ["Height", "Length", "Width"], "{set}: {reply}");
+    }
+}
+
 /// Whether `reply` brought in the plate's sketch's two dimensions, `width` reading 100 and `height` 60,
 /// as a top view of the plate reads them.
 fn brought_the_plates_two(s: &mut Session, reply: &Value, [width, height]: &[String; 2]) -> bool {
