@@ -2055,7 +2055,7 @@ fn column_in_a_foot_round([z, q]: [f64; 2], r: f64, height: f64) -> f64 {
     (0..strips)
         .map(|i| {
             let a = (f64::from(i) + 0.5) * step;
-            (c - before(z - q * a.det_cos())) * 2.0 * (q * a.det_sin()).powi(2) * step
+            (c - before(z - q * a.det_cos())) * 2.0 * (q * a.det_sin()).det_powi(2) * step
         })
         .sum()
 }
@@ -2076,7 +2076,7 @@ fn a_hole_through_a_rib_stays_open_with_both_sides_rounded_in_one_fillet() {
         let round = ("solid.fillet", json!({"edges": [[3, 10, 0], [3, 14, 0]], "radius": r}));
         let drilled: Vec<_> = holes.iter().map(|&hole| across_the_rib(hole, 5.0, 14.0)).collect();
         let bare = rib(height);
-        let whole = built(&[&bare[..], &[round.clone()]].concat()).unwrap();
+        let whole = built(&[&bare[..], std::slice::from_ref(&round)].concat()).unwrap();
         let taken: f64 = holes.iter().map(|&[_, z, q]| PI * q * q * 4.0 + 2.0 * column_in_a_foot_round([z, q], r, height)).sum();
         let made = built(&[&bare[..], &drilled, &[round]].concat()).unwrap();
         assert!((made - (whole - taken)).abs() < 1e-4, "{height} {r} {holes:?}: {made} against {}", whole - taken);
