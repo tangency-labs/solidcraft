@@ -6,7 +6,7 @@
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use solidcraft_kernel_api::asked::{active_for, held_to};
+use solidcraft_kernel_api::asked::{active_for, held_to, noted, noting};
 use solidcraft_kernel_api::import::nodes;
 use solidcraft_kernel_api::{HeldKernel, StepNode, StepReadMode, StepSource};
 use solidcraft_kernel_solidcore as adapter;
@@ -133,13 +133,17 @@ pub fn step_import_of_design(
     saved: &[StepNode],
 ) -> Result<Arc<StepImport>> {
     // As a new import first: the command that read the file reads it so, and that reading is taken here.
-    match by_its_kernel(&source(text, body_index, read, None, workers)) {
-        None => adapter::step_import_of_design(text, workers, body_index, read, saved),
-        Some(Ok(import)) if body_index.is_none() && import.chose_other_shapes_than(saved) => {
-            by_its_kernel(&source(text, None, read, Some(saved), workers)).unwrap_or(Ok(import))
-        }
-        Some(import) => import,
+    // Where another reading takes its place, what its kernel said of it goes too.
+    let (first, notes) = noting(|| by_its_kernel(&source(text, body_index, read, None, workers)));
+    if let Some(Ok(import)) = &first
+        && body_index.is_none()
+        && import.chose_other_shapes_than(saved)
+        && let Some(as_saved) = by_its_kernel(&source(text, None, read, Some(saved), workers))
+    {
+        return as_saved;
     }
+    noted(notes);
+    first.unwrap_or_else(|| adapter::step_import_of_design(text, workers, body_index, read, saved))
 }
 
 /// [`adapter::step_import_shared_with_workers`], by the kernel the work runs on.
@@ -242,8 +246,6 @@ mod tests {
     use solidcraft_kernel_probe::{NAME, ProbeBox, ProbeKernel};
 
     use super::*;
-    use solidcraft_kernel_api::asked::noting;
-
     use crate::held_kernel::{WorkKernel, with};
     use crate::{Body, KernelError, box_solid, sphere, step_export};
 
@@ -273,7 +275,8 @@ mod tests {
         fn read(&self, source: &StepSource<'_>) -> std::result::Result<HeldImport, BackendError> {
             let mut import = ProbeKernel.read(source)?.with_bodies(CheckedInRead, |body| {
                 let [min, max] = body.bounds().unwrap();
-                let read = ProbeBox::new(min, max).unwrap().noting(vec![Note { text: "a note".into(), at: vec![] }]);
+                let text = source.kept.map_or("a note", |_| "a note on the design's shapes").into();
+                let read = ProbeBox::new(min, max).unwrap().noting(vec![Note { text, at: vec![] }]);
                 Ok::<_, BackendError>(match self {
                     Reads::NoTopology => Arc::new(Bare(read)) as Arc<dyn HeldBody>,
                     _ => Arc::new(read),
@@ -284,7 +287,6 @@ mod tests {
                 let items = import.tree[0].items.clone();
                 import.representations =
                     vec![PartShape { definition: 1, part: "part".into(), name: String::new(), tessellated: false, used: true, items }];
-                import.description = format!("{:?}", source.kept.map(<[StepNode]>::len));
             }
             Ok(import)
         }
@@ -362,20 +364,24 @@ mod tests {
     }
 
     /// A command reads a file and the timeline then reads the text its design keeps: that is one reading.
-    /// Only a design that holds other shapes of the file's parts has it read again, by its own tree.
+    /// Only a design that holds other shapes of the file's parts has it read again, by its own tree, and
+    /// is told what the kernel notes about those shapes alone.
     #[test]
     fn the_timeline_takes_the_reading_of_the_command() {
         let text = exported(&[&a_box(13.5)]);
-        let of_design = |saved: &[StepNode]| step_import_of_design(&text, None, None, StepReadMode::default(), saved).unwrap();
+        let of_design = |saved: &[StepNode]| {
+            let (import, notes) = noting(|| step_import_of_design(&text, None, None, StepReadMode::default(), saved).unwrap());
+            (import, notes.into_iter().map(|note| note.text).collect::<Vec<_>>())
+        };
         let read = |kernel: Reads| {
             WorkKernel::only(Arc::new(kernel)).run(|| {
                 let command = step_import_shared(&text).unwrap();
-                let (timeline, older) = (of_design(&command.tree), of_design(&[]));
-                (Arc::ptr_eq(&command, &timeline), Arc::ptr_eq(&command, &older), older.description.clone())
+                [of_design(&command.tree), of_design(&[])].map(|(import, notes)| (Arc::ptr_eq(&command, &import), notes))
             })
         };
-        assert_eq!(read(Reads::Noting), (true, true, String::new()), "one shape of each part");
-        assert_eq!(read(Reads::OtherShapes), (true, false, "Some(0)".into()), "a design from before the tree was kept");
+        let (same, own) = ((true, vec!["a note".to_owned()]), (false, vec!["a note on the design's shapes".to_owned()]));
+        assert_eq!(read(Reads::Noting), [same.clone(), same.clone()], "one shape of each part");
+        assert_eq!(read(Reads::OtherShapes), [same, own], "the second design is from before the tree was kept");
     }
 
     /// What the kernel says of a body it read reaches the import step also where the reading is a kept one.
