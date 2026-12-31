@@ -9263,3 +9263,144 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// Bracket with a 20 mm block, made in the design and moved aside, beside the design's own Plate.
+/// Gives the harness with the design active, the Bracket and its placement's path.
+fn part_beside_the_designs_own_body() -> (Harness, u64, Vec<u64>) {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":8,"body_name":"Plate"})).unwrap();
+    let bracket = h.app.run("component.create", json!({"name":"Bracket","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"body_name":"Block"})).unwrap();
+    let component = bracket["component"].as_u64().unwrap();
+    let path = vec![bracket["occurrence"].as_u64().unwrap()];
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":path[0],"translate":[100,0,0]})).unwrap();
+    (h, component, path)
+}
+
+/// The edge of `body` that runs through `point`, as a click there picks it.
+fn edge_pick(h: &Harness, body: &str, point: Vec3) -> Sel {
+    let world = crate::open_meshing::session_world(&h.app.session);
+    let mesh = world.body(body).unwrap().mesh();
+    let through = |e: &Vec<Vec3>| e.windows(2).any(|w| point.dist_to_segment(w[0], w[1]) < 1e-9);
+    Sel::Edge { body: body.into(), index: mesh.edges.iter().position(through).unwrap(), point }
+}
+
+/// #24153: with the design active, a chamfer of a part's edge says that it goes into the design
+/// and offers to make the part active; that keeps the pick, and the chamfer is then the part's.
+/// Left alone, it goes into the design as before.
+#[test]
+fn a_feature_on_another_component_s_body_says_where_it_goes_and_can_go_into_that_component() {
+    for activate in [false, true] {
+        let (mut h, component, path) = part_beside_the_designs_own_body();
+        let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+        let before = volume(&mut h);
+        let edge = edge_pick(&h, "Block", Vec3::new(110.0, 0.0, 20.0));
+        h.app.run("select.set", json!({"items":[edge]})).unwrap();
+        h.step(&json!({"start":"solid.chamfer"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs[0].items.len() == 1), "the edge is picked");
+        assert_eq!(h.app.session.active_component, 0);
+        let button = json!({"click": {"handle": "dialog:other_part_activate"}});
+        if activate {
+            h.step(&button).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.session.active_component, component);
+            assert_eq!(h.app.session.active_occurrence_path.as_ref(), Some(&path));
+            assert!(h.app.dialog.as_ref().is_some_and(|d| d.inputs[0].items.len() == 1), "the edge is still picked");
+            assert!(h.step(&button).is_err(), "nothing more to say");
+        }
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        for _ in 0..500 {
+            if h.app.dialog.is_none() && h.app.applying.is_none() {
+                break;
+            }
+            h.frame();
+        }
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        let chamfer = h.app.session.doc.features.last().unwrap();
+        assert_eq!(chamfer.component, if activate { component } else { 0 }, "{activate}");
+        assert!(volume(&mut h) < before - 1.0, "{activate}: the block is chamfered");
+    }
+}
+
+/// The note of #24153 stays away where it would say nothing new: a pick on the active component's
+/// own body, picks in two components, a feature being edited, and a tool that takes bodies of
+/// several components.
+#[test]
+fn a_feature_says_nothing_about_components_where_it_goes_where_its_picks_are() {
+    let (mut h, component, path) = part_beside_the_designs_own_body();
+    let button = json!({"click": {"handle": "dialog:other_part_activate"}});
+    let own = edge_pick(&h, "Plate", Vec3::new(30.0, 0.0, 8.0));
+    let part = edge_pick(&h, "Block", Vec3::new(110.0, 0.0, 20.0));
+    let said = |h: &mut Harness, command: &str, items: Value| {
+        h.app.run("select.set", json!({"items":items})).unwrap();
+        h.step(&json!({"start":command})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_some(), "{command}");
+        let said = h.step(&button).is_ok();
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(2);
+        said
+    };
+    assert!(!said(&mut h, "solid.fillet", json!([own])));
+    assert!(!said(&mut h, "solid.fillet", json!([own, part])));
+    assert!(!said(&mut h, "solid.move", json!([{"type":"body","name":"Block"}])));
+    h.app.run("component.activate", json!({"component":component,"occurrence":path[0],"path":path})).unwrap();
+    assert!(!said(&mut h, "solid.fillet", json!([part])));
+    // the design's own body with a part active: there is no component to name, only the design
+    assert!(!said(&mut h, "solid.fillet", json!([own])));
+}
+
+/// The note of #24153 also reads a finished sketch's points, as Hole takes them, and a profile. It
+/// goes when Operation is New Component, whose feature is in the component it makes.
+#[test]
+fn the_part_note_reads_sketch_picks_and_leaves_new_component_alone() {
+    let (mut h, component, path) = part_beside_the_designs_own_body();
+    h.app.run("component.activate", json!({"component":component,"occurrence":path[0],"path":path})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[2,2],"p1":[8,8]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[15,10],"id":"p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    let note = |h: &Harness| super::other_part::picked_component(&h.app.session, h.app.dialog.as_ref().unwrap());
+
+    h.app.start("solid.hole");
+    let d = h.app.dialog.as_mut().unwrap();
+    set_hole_placement(d, true);
+    d.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:p") });
+    assert_eq!(note(&h), Some(component), "the hole's point is in the part's sketch");
+    crate::dialogs::cancel(&mut h.app);
+
+    h.app.run("select.set", json!({"items":[Sel::Profile { sketch, index: 0 }]})).unwrap();
+    h.app.start("solid.extrude");
+    assert_eq!(note(&h), Some(component));
+    let Kind::Extrude { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Extrude") };
+    *operation = crate::dialogs_new_component::NEW_COMPONENT;
+    assert_eq!(note(&h), None, "the extrude goes into the component it makes");
+}
+
+/// The note's button says why it did nothing when the part can't be made active just now.
+#[test]
+fn the_part_note_s_button_says_why_it_was_refused() {
+    let (mut h, _, _) = part_beside_the_designs_own_body();
+    let edge = edge_pick(&h, "Block", Vec3::new(110.0, 0.0, 20.0));
+    h.app.run("select.set", json!({"items":[edge]})).unwrap();
+    h.step(&json!({"start":"solid.chamfer"})).unwrap();
+    h.frames(3);
+    let [x, y] = h.at(&json!({"handle": "dialog:other_part_activate"})).unwrap();
+    let at = egui::pos2(x as f32, y as f32);
+    let (_running, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    // `Harness::step` would wait for the save to end first
+    for pressed in [true, false] {
+        h.frame_with(vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ]);
+    }
+    h.frame();
+    assert_eq!(h.app.session.active_component, 0);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.contains("file operation")), "{:?}", h.app.status);
+}

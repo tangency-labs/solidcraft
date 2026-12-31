@@ -30,6 +30,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+mod other_part;
 mod pick_list;
 pub(crate) mod section;
 pub(crate) mod section_box;

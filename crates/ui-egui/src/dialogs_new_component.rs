@@ -39,7 +39,8 @@ fn offers(d: &Dialog) -> bool {
     }
 }
 
-fn chosen(d: &Dialog) -> bool {
+/// Whether the window's Operation is New Component.
+pub(crate) fn chosen(d: &Dialog) -> bool {
     offers(d)
         && matches!(
             d.kind,
