@@ -36,6 +36,8 @@ use crate::viewport::Proj;
 
 pub(crate) const ALIGNMENTS: crate::selection::Accept = FACES | EDGES | AXES | PLANES;
 
+#[path = "dialogs_groove_insert.rs"]
+pub mod groove_insert;
 mod markers;
 #[path = "dialogs_trace.rs"]
 mod trace;
@@ -230,6 +232,8 @@ pub enum Asm {
         asked: (String, String, bool),
         check: Option<Check>,
     },
+    /// Check Groove Insert (#45010): a groove's sizes, and whether an insert goes into it.
+    GrooveInsert(Box<groove_insert::GrooveInsertForm>),
     /// Motion Trace: a picked point's path, previewed; OK keeps it as a 3D sketch spline.
     Trace(Box<TraceForm>),
 }
@@ -619,6 +623,7 @@ impl Asm {
             Asm::Constrain(_) => "CONSTRAIN",
             Asm::Interference { .. } => "INTERFERENCE",
             Asm::SocketReach { .. } => "SOCKET REACH",
+            Asm::GrooveInsert(_) => "cmd.inspect.groove_insert",
             Asm::Trace(_) => "MOTION TRACE",
         }
     }
@@ -687,6 +692,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             },
             vec![SelInput::new("Bodies (all if none)", crate::selection::BODY_OR_FEATURE, true)],
         ),
+        "inspect.groove_insert" => {
+            let (form, inputs) = groove_insert::start(s);
+            (Asm::GrooveInsert(Box::new(form)), inputs)
+        }
         "inspect.socket_reach" => (
             Asm::SocketReach {
                 diameter: crate::length_input::model(&s.doc, 19.0),
@@ -2778,6 +2787,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 socket_reach_rows(app, host, r);
             }
         }
+        Asm::GrooveInsert(f) => enter |= groove_insert::rows(app, host, f, inputs),
         Asm::Trace(f) => enter |= trace::rows(app, host, f, inputs),
     }
     enter
@@ -4443,7 +4453,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         Asm::Cam(f) => return crate::dialogs_coupling::cam::commands(app, f, inputs),
         Asm::Constrain(f) => return crate::dialogs_constrain::commands(app, f, inputs),
         // The check runs from its Compute button; OK only closes.
-        Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
+        Asm::Interference { .. } | Asm::SocketReach { .. } | Asm::GrooveInsert(_) => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
     })
 }
@@ -4777,6 +4787,13 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
                 shaded_mesh(painter, proj, m, t.interference, 210);
             }
         }
+        return;
+    }
+    if let Asm::GrooveInsert(f) = k {
+        for (mesh, colour, alpha) in groove_insert::filled(f) {
+            shaded_mesh(painter, proj, mesh, colour, alpha);
+        }
+        groove_insert::overlay(painter, proj, f);
         return;
     }
     if let Asm::Trace(f) = k {

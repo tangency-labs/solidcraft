@@ -4464,7 +4464,7 @@ fn measure_line(
     let own = if circle.is_some() { label_in_view(proj, beside) } else { beside };
     let rect = moved_label(proj, own, labels.offset(0));
     if circle.is_none() {
-        pick_numbers(painter, sa, sb, rect);
+        pick_numbers(painter, sa, sb, rect, "measure:item");
     }
     crate::scenario::publish_target("measure:label", rect);
     if circle.is_none() && app.preferences.measure_axis_distances {
@@ -4543,9 +4543,9 @@ fn measure_spacing(
     }
 }
 
-/// "1" and "2" beside the measured line's ends (#6020), as the panel lists the picks: each just
-/// past its end, away from the line and from the distance `label`.
-fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) {
+/// "1" and "2" beside a line's ends (#6020), as the panel lists what is there: each just past its
+/// end, away from the line and from its `label`, and published as `handle` with its number.
+pub(crate) fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect, handle: &str) {
     let t = Tokens::get();
     let galleys = ["1", "2"].map(|n| painter.layout_no_wrap(n.to_string(), egui::FontId::proportional(t.font_label), t.text));
     let size = galleys.iter().map(|g| g.size()).fold(egui::Vec2::ZERO, |a, b| a.max(b)) + vec2(8.0, 4.0);
@@ -4553,7 +4553,7 @@ fn pick_numbers(painter: &egui::Painter, sa: Pos2, sb: Pos2, label: egui::Rect) 
     for ((n, galley), rect) in ["1", "2"].into_iter().zip(galleys).zip(rects) {
         painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
         painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
-        crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
+        crate::scenario::publish_target(&format!("{handle}:{n}"), rect);
     }
 }
 

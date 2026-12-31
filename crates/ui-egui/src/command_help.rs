@@ -133,6 +133,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.curvature_map",
     "inspect.draft",
     "inspect.environment_map",
+    "inspect.groove_insert",
     "inspect.interference",
     "inspect.isocurve",
     "inspect.measure",
