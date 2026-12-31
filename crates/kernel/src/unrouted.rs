@@ -1641,6 +1641,51 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// On the wall of a bore, whose front looks at its axis, and on a round bar, whose front looks away
+    /// from it, the two sides of one ring change over. The ring of radius 5 at z = 10 runs
+    /// counter-clockwise from above. At x = 5 its tangent is +y and the bore's front looks along -x, so
+    /// left, front x tangent, is down: 1 to the left is the ring at z = 9, 1 to the right the one at
+    /// z = 11. On the bar left is up. Any kernel has to answer so, whichever way its surface runs; a flat
+    /// sheet doesn't show it.
+    #[test]
+    fn the_sides_of_a_ring_change_over_between_a_bore_and_a_bar() {
+        use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
+        use solidcraft_kernel_api::record::brep::{Curve, Frame};
+        let v = solidcraft_kernel_api::record::Vec3::new;
+        let bar = crate::cylinder(Vec3::ZERO, v(0.0, 0.0, 1.0), 5.0, 20.0).expect("a bar");
+        let block = crate::box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).expect("a block");
+        let bore = crate::boolean(&block, &bar, BoolOp::Cut).expect("cut").expect("something left");
+        let frame = Frame { origin: [0.0, 0.0, 10.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let ring = [(Curve::Circle { frame, radius: 5.0 }, [0.0, std::f64::consts::TAU])];
+        let check = |who: &str, what: &str, body: &Body, sides: [(CurveSide, f64); 2]| {
+            let wall = (0..body.face_count()).find(|&f| body.planar_face(f).is_none()).expect("a round wall");
+            for (side, z) in sides {
+                let toward = OffsetToward::Side(side);
+                let made = offset_on_face_to(body, wall, OffsetFrom::Curves(&ring), 1.0, toward, 1e-5, false)
+                    .unwrap_or_else(|e| panic!("{who}, {what}, {side:?}: {e}"));
+                assert_eq!((made.side, made.curves.len(), made.clipped), (Some(side), 1, false), "{who}, {what}");
+                let (curve, [from, to]) = made.curves.first().expect("a curve");
+                for k in 0..=8 {
+                    let p = crate::curves::curve_point(curve, from + (to - from) * f64::from(k) / 8.0).expect("a point");
+                    let off = (p.x * p.x + p.y * p.y).sqrt() - 5.0;
+                    assert!((p.z - z).abs() < 1e-4 && off.abs() < 1e-4, "{who}, {what}, {side:?}: {p}, by hand z = {z}");
+                }
+            }
+        };
+        let (left, right) = (CurveSide::Left, CurveSide::Right);
+        check("solidcore", "a bore", &bore, [(left, 9.0), (right, 11.0)]);
+        check("solidcore", "a bar", &bar, [(left, 11.0), (right, 9.0)]);
+        #[cfg(feature = "backend-loopback")]
+        {
+            use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+            let (bore, bar) = (hold(bore), hold(bar));
+            crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel)).run(|| {
+                check("another kernel", "a bore", &bore, [(left, 9.0), (right, 11.0)]);
+                check("another kernel", "a bar", &bar, [(left, 11.0), (right, 9.0)]);
+            });
+        }
+    }
+
     /// Inputs solidcore refuses are refused in its words before another kernel is asked for an offset
     /// along a face.
     #[cfg(feature = "backend-loopback")]
