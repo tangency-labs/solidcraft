@@ -9139,6 +9139,11 @@ pub struct Document {
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub copy_looks_due: bool,
+    /// The features with a sketch profile picked by its place in the list, in a design saved by a build that
+    /// listed profiles of its size in an order this one can't tell ([`crate::old_profile_places`]): the open
+    /// says to check them. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub unsure_picks: Vec<u64>,
     /// Its modelled threads are drawn as symbols, in a drawing view's copy of the design (#30710): each sets
     /// its face to the thread's size and cuts its chamfered ends as ever, but no groove, and is listed as a
     /// cosmetic thread. Never saved; part of equality and of what a thread is evaluated from.
@@ -10075,6 +10080,7 @@ impl Document {
             threads_as_symbols: false,
             tangents_estimated: false,
             copy_looks_due: false,
+            unsure_picks: Vec::new(),
             joins_saved_as_one: Default::default(),
             body_name_log: NameLog::default(),
             param_name_log: NameLog::default(),
@@ -10626,6 +10632,7 @@ impl Document {
             pieces_never_asked: _,
             tangents_estimated: _,
             copy_looks_due: _,
+            unsure_picks: _,
             threads_as_symbols,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,

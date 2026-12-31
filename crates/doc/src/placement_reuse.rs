@@ -1402,6 +1402,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         pieces_never_asked: _,
         tangents_estimated: _,
         copy_looks_due: _,
+        unsure_picks: _,
         threads_as_symbols,
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
