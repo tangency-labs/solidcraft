@@ -36,6 +36,7 @@ pub mod plane;
 #[allow(missing_docs)]
 pub mod profile;
 pub mod projection;
+pub mod shared;
 pub mod threads;
 pub mod vec;
 
@@ -46,5 +47,6 @@ pub use profile::MAX_BEZIER_CTRL;
 pub use profile::MAX_BEZIER_DEGREE;
 pub use profile::Region2;
 pub use profile::Seg2;
+pub use shared::Shared;
 pub use vec::Vec2;
 pub use vec::Vec3;

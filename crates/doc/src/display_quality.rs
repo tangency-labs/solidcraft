@@ -104,6 +104,11 @@ impl DisplayQuality {
     pub fn refined_angle(self, k: u8) -> f64 {
         self.angle() / std::f64::consts::SQRT_2.det_powi(i32::from(k.min(MAX_REFINE)))
     }
+
+    /// Both, for the display plan of a body of this size.
+    pub fn refined_tolerance(self, size: f64, k: u8) -> solidcraft_kernel::MeshTolerance {
+        solidcraft_kernel::MeshTolerance { chord: self.refined_chord(size, k), angle: Some(self.refined_angle(k)) }
+    }
 }
 
 /// The refinement step a body should be drawn at (0: the chosen level), from `err_px`: the
