@@ -5,17 +5,22 @@
 
 use crate::record::Vec3;
 use crate::record::brep;
+use crate::sweep::SpaceBezier;
 
 /// Why a delete grown past the pick (`delete_faces_grown`) deleted faces beyond it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
+    /// The other pieces of a picked curved face, which the body holds as several faces on one
+    /// surface: a round opened by a later cut and parted along its surface's seam.
+    Continued,
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
     /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
     /// a notch.
     Emptied,
     /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
+    /// wall whose top, ends and other side are picked, or the small end face that closed the
+    /// picked strip of a chamfer when the strip past it was deleted.
     Stranded,
     /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
     /// short of a side or its top.
@@ -131,6 +136,11 @@ pub struct Ruled {
     /// A point on the face the directions are taken from, for the edges it borders; elsewhere
     /// the face beside the most picked edges (the first in face order on a tie).
     pub face: Option<Vec3>,
+    /// One chain edge and its prior traversal direction `(point, tangent)` saved when an edit
+    /// changes `edges`: if the current chain runs the opposite way along that edge, the stitched
+    /// sheet is turned over so downstream offsets and thickens stay on the same side (#43662).
+    /// `None` keeps the natural chain direction (every unedited or older feature).
+    pub chain_side: Option<(Vec3, Vec3)>,
 }
 
 /// How a surface continues past its edge.
@@ -221,8 +231,10 @@ pub enum ExtendLimit<'a, B> {
     UpTo(&'a crate::SplitTool<'a, B>),
     /// To where it first runs into a whole body (natural or law): its faces as they are where they
     /// stop all of the extension; where the body is smaller than the extension, the surfaces of
-    /// the faces it meets first, extended (as up to one face). An extension that meets no face of
-    /// the body from in front, or runs on past those surfaces too, is refused.
+    /// the faces it meets first, extended (as up to one face). Where it meets no face from in front
+    /// but passes beside a surface body, the surfaces of the faces along that body's border stop
+    /// it, extended. An extension that none of these stops, or that passes beside a solid, is
+    /// refused.
     UpToBody(&'a B),
     /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
     /// parameter box, an analytic surface's the box of the face's own span.
@@ -282,6 +294,62 @@ pub enum ExtendNote {
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
     TangentFollowsSurface,
+    /// An extension up to a whole body ends past that body, wholly or in part: there it stops on
+    /// the surfaces of the body's faces, extended, and its end stays free.
+    EndsPastBody {
+        /// A point of the free end, off the body.
+        at: Vec3,
+        /// How far from the body the farthest of the places measured along the free end lies: the end
+        /// runs at least this far from it, and may run farther between two of those places.
+        farthest: f64,
+        /// How many edges of the extension were seen to end off the body.
+        edges: usize,
+        /// Why the rest of the end could not be measured, in the kernel's words: more of it may end
+        /// off the body, and farther. `None` where all of it was measured.
+        unchecked: Option<String>,
+    },
+    /// The end of an extension up to a whole body, which stops on the surfaces of the body's faces,
+    /// extended, could not be measured against the body everywhere, and nowhere it could be was it
+    /// off it: it may end past the body ([`ExtendNote::EndsPastBody`]) unseen.
+    EndUnchecked {
+        /// Why the end could not be measured, in the kernel's words.
+        why: String,
+    },
+}
+
+/// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
+/// that can't be the asked width out from its edge all along, or a saved side reference that could
+/// no longer be found on the chain.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RuledNote {
+    /// The edge bends tighter than the strip is wide, so the strip folds over itself.
+    Folds {
+        /// The point of the edge where it bends the tightest.
+        at: Vec3,
+        /// The widest strip that does not fold there.
+        up_to: f64,
+    },
+    /// The strip is flat and runs into itself further along: across the neck of a horseshoe.
+    CrossesItself {
+        /// The middle of the edge.
+        at: Vec3,
+    },
+    /// The edge saved to keep the strip's side after an edit could not be found on the chain, so
+    /// the strip fell back to its natural side (#43662).
+    SideNotFound {
+        /// The saved point that was looked for on the chain.
+        at: Vec3,
+    },
+}
+
+/// Where an extended surface has come away from a sheet a side of it lay on (`side_parted`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePart {
+    /// The point of the side's new stretch farthest from that sheet.
+    pub at: Vec3,
+    /// How far it is from it, the shortest way (mm).
+    pub gap: f64,
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -359,6 +427,12 @@ pub struct LoftShape {
     /// otherwise along the section's extrusion drafted by it, outward from its inside when
     /// positive (a body's drafted walls, where the section is its face).
     pub draft: [f64; 2],
+    /// Whether a section loop that is one full circle, after a full circle on a parallel section,
+    /// starts at the angle the circle before starts at (`true`, the default: where a circle was
+    /// drawn from does not twist the walls), or keeps the start it was drawn from (`false`: a
+    /// ruled loft between circles drawn a quarter turn apart is a hyperboloid). Only the plain
+    /// skin moves a circle's start; with connectors or an end angle every start is kept anyway.
+    pub align_circle_seams: bool,
     /// The sections are spaced as before #33625, by the distances between their homogeneous
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
@@ -381,6 +455,7 @@ impl Default for LoftShape {
             leave: [LoftLeave::default(); 2],
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
+            align_circle_seams: true,
             homogeneous_spacing: false,
             control_point_ends: false,
             steady_halves: false,
@@ -729,6 +804,29 @@ pub struct Taper {
 pub enum SpaceLoftSection {
     Planar { plane: crate::record::Plane, segs: Vec<crate::record::Seg2> },
     Space(crate::PointPath),
+}
+
+/// What pairs the sections of a surface loft in space ([`SpaceLoftSection`]) beside the order of
+/// their curves.
+#[derive(Clone, Copy, Debug)]
+pub enum SpaceLoftGuides<'a> {
+    /// Guide rails (polylines from the first section to the last), `fit` saying how they reshape
+    /// the sections between; none: the plain loft.
+    Rails { rails: &'a [Vec<Vec3>], fit: crate::RailFit },
+    /// Connectors, each a point on every section, in the sections' order.
+    Connectors(&'a [Vec<SpaceLoftPoint>]),
+}
+
+/// A section of a loft through closed sections, one of them at least a body's edges. `B` is the
+/// kernel's body.
+#[derive(Debug)]
+pub enum ClosedLoftSection<'a, B: ?Sized> {
+    /// A closed chain of `body`'s edges, each picked by a point on it.
+    Edges { body: &'a B, edges: &'a [crate::record::Vec3] },
+    /// A closed chain of sketch curves, and which segments of a planar one are the chord after the
+    /// segment before on one drawn curve the sketch gives only as chords (none given: none). A
+    /// path in space says so itself: a polyline is one drawn curve.
+    Curves { section: &'a SpaceLoftSection, chords: &'a [bool] },
 }
 
 /// A point of a loft section drawn in a 3D sketch ([`SpaceLoftSection::Space`]) and where on it:
@@ -1206,14 +1304,30 @@ impl PatchSpec {
     }
 }
 
+pub use solidcore_nurbs::loop_bulge::PastLoop;
+
+/// How far a patch leaves the heights of its loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PastHeights {
+    /// The kernel didn't look: no number, and no word that it stays within them.
+    #[default]
+    NotMeasured,
+    /// By nothing worth telling, or by no more than its crown asks for.
+    Within,
+    /// By this much.
+    Past(PastLoop),
+}
+
 /// What a general fill achieved (all zero for a planar or height-field patch, which meet their
-/// edges within `face_tolerance` and ask nothing else).
+/// edges within `face_tolerance` and ask nothing else, but for `past`). The default knows nothing:
+/// `gap` and `point_gap` are `None` and `past` is not measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PatchReport {
     /// Whether the general fill made the face.
     pub general: bool,
-    /// The farthest loop station from the surface.
-    pub gap: f64,
+    /// The farthest loop station from the surface. `None`: the kernel doesn't know, which is not
+    /// the same as 0. Solidcore gives 0 for an edge met within its face tolerance.
+    pub gap: Option<f64>,
     /// The largest angle (degrees) between the patch's normal and a G1/G2 neighbour's, away from
     /// corners where the neighbours themselves disagree, and anywhere.
     pub normal_deviation_deg: f64,
@@ -1226,8 +1340,23 @@ pub struct PatchReport {
     /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
     /// (3) and that rate's (4) (the general fill's `Achieved::jumps`).
     pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
-    /// The farthest point from the surface.
-    pub point_gap: f64,
+    /// The farthest point from the surface, 0 with no points asked. `None`: the kernel doesn't know.
+    pub point_gap: Option<f64>,
+    /// The corners near which the patch is only tangent (G1) where curvature (G2) or more was
+    /// asked: an edge asked only for position (G0) curves differently there from the face beside
+    /// the other edge, and no surface meets both.
+    pub tangent_corners: usize,
+    /// How far a patch that only has to meet its edges (G0, no points) leaves the heights of its
+    /// loop.
+    pub past: PastHeights,
+}
+
+impl PatchReport {
+    /// The farthest the patch is from its loop and from the points it passes through: `None` where
+    /// the kernel doesn't know one of the two.
+    pub fn farthest(&self) -> Option<f64> {
+        Some(self.gap?.max(self.point_gap?))
+    }
 }
 
 /// Where a curve of a boundary surface comes from, `B` the kernel's body.
@@ -1656,6 +1785,8 @@ pub enum EdgeSpec {
         degree: usize,
         ctrl: std::sync::Arc<[Vec3]>,
     },
+    /// One rational Bézier piece: of degree 2, any conic (an ellipse's arc, exactly).
+    Rational(Box<SpaceBezier>),
 }
 
 impl EdgeSpec {
@@ -1665,6 +1796,7 @@ impl EdgeSpec {
             EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
             EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
             EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
+            EdgeSpec::Rational(s) => EdgeSpec::Rational(Box::new(s.reversed())),
         }
     }
 }
@@ -1682,9 +1814,18 @@ pub enum SurfSpec {
     /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
     /// boundary edges.
     Ruled { a: EdgeSpec, b: EdgeSpec },
+    /// The rational Bézier patch of these control rows (2 to 10, all of one degree), which may bend
+    /// both ways. The face is the whole of it: its one loop is the patch's own sides (the first and
+    /// the last row, and the curves of the rows' first and of their last control points), each an
+    /// [`EdgeSpec::Rational`] of the side's control points and weights (the weights to a common
+    /// factor), or an [`EdgeSpec::Line`] where a side is two points of one weight. One side may be
+    /// a single point; the loop then leaves it out. The way the loop runs tells the outward side:
+    /// no probe is needed.
+    Patch { rows: Vec<SpaceBezier> },
 }
 
-/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
+/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces other
+/// than a [`SurfSpec::Patch`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceSpec {
     pub loops: Vec<Vec<EdgeSpec>>,
@@ -1956,6 +2097,16 @@ pub enum SweepToPlane {
     OutOfReach,
     /// The axis direction is zero or not finite.
     Invalid,
+}
+
+/// Result of `mutual_trim_extending_first`: either both surfaces met (with `extended_second`
+/// recording the gap closed in mm when the second surface was extended within its gap cap, and
+/// `further` what came of the first one's further sides), or the second surface stopped short of
+/// the first by `gap` mm.
+#[derive(Clone, Debug)]
+pub enum SecondTrim<B> {
+    Trimmed { a: B, b: B, further: Vec<crate::FurtherSide>, extended_second: Option<f64> },
+    Short { gap: f64 },
 }
 
 #[cfg(test)]

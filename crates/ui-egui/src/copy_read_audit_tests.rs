@@ -61,7 +61,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("model.body_features", "walks the evaluated timeline's bodies, no geometry computed"),
     ("model.control_net", "one face's control net"),
     ("model.threads", "lists the threads the evaluation holds"),
-    ("joint.inspect", "the joints' records and values, no geometry computed"),
     ("frame.end_plate.inspect", "one end plate's record"),
     ("material.inspect", "one material's record"),
     ("timeline.inspect", "one feature's definition"),
@@ -70,9 +69,11 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.frame.inspect", "one annotation's record"),
     ("form.prototype.inspect", "the form prototype's record"),
     // Lists of records, catalogs and settings: nothing computed.
+    ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
+    ("assembly.clash_review.list", "lists records"),
     ("assembly.intended_contact.list", "lists records"),
     ("bend_note.list", "lists records"),
     ("browser.find", "searches browser item names in document records, bounded with no geometry computed"),
@@ -88,7 +89,6 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("file.slicers", "asks the system, not the design"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
-    ("joint.list", "lists records"),
     ("library.entry.list", "lists a library"),
     ("library.inspect", "reads a library"),
     ("library.places.list", "lists the library places"),
@@ -174,6 +174,129 @@ fn untimed(v: &Value) -> Value {
     }
 }
 
+/// Two parts, the second turning on the first, in a design whose history is short and that no
+/// view placed yet: a design just opened.
+fn a_hinge_just_opened() -> solidcraft_engine::Session {
+    let mut s = solidcraft_engine_app::session();
+    for (id, params) in [
+        ("component.create", json!({"name": "Base", "grounded": true})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10})),
+        ("component.activate", json!({"component": "root"})),
+        ("component.create", json!({"name": "Door"})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]})),
+        ("component.activate", json!({"component": "root"})),
+        ("joint.as_built", json!({"type": "revolute", "name": "Hinge", "a": "Base", "b": "Door"})),
+    ] {
+        s.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+    }
+    let opened = solidcraft_engine::Session::opened((*s.doc).clone(), None);
+    assert!(opened.undo.is_empty() && opened.cached_world_state().is_none(), "not placed yet");
+    opened
+}
+
+/// `joint.list` and `joint.inspect` solve every joint of the design: 22 s on the window thread
+/// for a large assembly just opened. They are answered from a copy, as on the window.
+#[test]
+fn joints_are_listed_and_inspected_from_a_copy_as_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.session = a_hinge_just_opened();
+    let hinge = h.app.session.doc.assembly.joints.first().map(|j| j.id).unwrap();
+    h.app.session.visibility.hidden_joints.push(hinge);
+    for (id, params) in [
+        ("joint.list", json!({})),
+        ("joint.list", json!({"quiet": true, "summary": true})),
+        ("joint.inspect", json!({})),
+        ("joint.inspect", json!({"joint": "Hinge"})),
+    ] {
+        let here = h.app.session.execute(id, &params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert_eq!(here["joints"][0]["visible"], false, "{here}");
+        let doc = h.app.session.doc.clone();
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{id} left the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{id} answered"));
+        assert_eq!(beside["ok"], true, "{id}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{id}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
+    }
+}
+
+/// A reading left on the window thread does not place the parts of a design no view placed yet,
+/// only to know whether the view has a first body to fit.
+#[test]
+fn a_reading_behind_another_tab_places_no_part() {
+    let mut s = a_hinge_just_opened();
+    let feature = s.doc.features.first().map(|f| f.id).unwrap();
+    for (id, params) in [("component.list", json!({})), ("timeline.inspect", json!({"feature": feature})), ("joint.list", json!({}))] {
+        crate::control::tests::run_behind(&mut s, id, params).unwrap_or_else(|e| panic!("{id}: {e}"));
+        assert!(s.cached_world_state().is_none(), "{id} placed the parts");
+    }
+}
+
+/// A pick is compared with a checkpoint on a copy that has that checkpoint, and answers as on the
+/// window.
+#[test]
+fn a_pick_read_at_a_checkpoint_is_answered_from_a_copy_as_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    for (id, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+        ("sketch.line", json!({"points": [[0, 0], [100, 0], [100, 40], [60, 40], [60, 70], [0, 70]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "Outline", "distance": 15, "operation": "new_body"})),
+        ("solid.fillet", json!({"edges": [[100, 40, 7]], "radius": 5, "name": "Round"})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let checkpoint = h.app.session.checkpoint();
+    // The step whose corner was rounded goes, so the fillet fails.
+    for (id, params) in [
+        ("sketch.edit", json!({"sketch": "Outline"})),
+        ("sketch.delete", json!({"entities": ["l2", "l3", "l4", "l5"]})),
+        ("sketch.line", json!({"points": ["l1.end", [100, 70], "l6.start"]})),
+        ("sketch.finish", json!({})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    let id = "timeline.inspect_pick";
+    let params = json!({"feature": "Round", "index": 0, "checkpoint": checkpoint});
+    let here = h.app.run(id, params.clone()).unwrap();
+    assert_eq!(here["checkpoint"], checkpoint);
+    let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let (req, reply) = ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+    assert!(copy_read_for(&h.app.session, &req).is_some(), "read on a copy");
+    assert!(req.ticket.take());
+    assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "left the window thread");
+    let beside = (0..3000)
+        .find_map(|_| {
+            h.app.poll_control_jobs(&h.ctx);
+            let answer = reply.try_recv().ok();
+            if answer.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            answer
+        })
+        .expect("answered");
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(untimed(&beside["result"]), untimed(&here));
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(history, h.app.session.undo.len());
+}
+
 /// The long readings an agent sent alone ran on the window thread (`inspect.compare` cuts two
 /// bodies one from the other, `inspect.classify_points` is called for points by the thousand):
 /// they are read on a copy now, the window's design untouched, and answer as on the window. A
@@ -189,17 +312,22 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"})),
         ("solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "copy": true})),
         ("solid.box", json!({"length": 10, "width": 8, "height": 0.5, "corner": [10, 10, 9.5], "operation": "cut", "targets": ["A (2)"]})),
+        ("measurement.add", json!({"value": "area", "items": [{"type": "face", "body": "A (2)", "at": [5, 5, 10]}]})),
+        ("measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "A (2)"}]})),
     ] {
         h.app.run(id, params).unwrap();
     }
     let readings = [
+        ("inspect.check_body", json!({"tiny_mm": 1})),
         ("inspect.compare", json!({"a": "A", "b": "A (2)"})),
         ("inspect.classify_points", json!({"body": "A", "points": [[20, 15, 5], [100, 100, 100]]})),
         ("inspect.hole_stacks", json!({})),
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
+        ("inspect.section.curves", json!({"bodies": ["A", "A (2)"], "planes": [{"plane": "XY", "at": 5}]})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
+        ("measurement.list", json!({})),
     ];
     for (id, params) in readings {
         let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
@@ -226,4 +354,77 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
     let (coloured, _reply) =
         ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": {"a": "A", "b": "A (2)", "color": true}}));
     assert!(copy_read_for(&h.app.session, &coloured).is_none(), "colouring the faces is a change of the design: it runs here");
+}
+
+/// `pointcloud.deviation` finds the closest point on a body's exact faces for up to two million
+/// scanned points, and an agent's call held the window until it was done. A scan mesh and a cloud
+/// are measured on a copy, as on the window: with the points a filter leaves out, with the Point
+/// Clouds folder hidden, and where a drag shows the body meanwhile.
+#[test]
+fn a_scan_is_measured_against_a_body_on_a_copy_as_on_the_window() {
+    let mut h = Harness::new();
+    let dir = h.dir.clone();
+    let file = |name: &str, text: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, text).unwrap();
+        path.to_string_lossy().to_string()
+    };
+    let scan = file("scan.obj", "v 2 2 10.5\nv 8 2 9.75\nv 2 8 10\nf 1 2 3\n");
+    let cloud = file(
+        "cloud.ply",
+        "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nend_header\n5 5 10.5\n5 5 12\n",
+    );
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    // Off: only a reading on a copy leaves the window thread.
+    h.app.preferences.agent_off_thread = false;
+    let s = &mut h.app.session;
+    s.execute("component.create", &json!({"name": "Part"})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    let part = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+    let mesh = s.execute("file.insert_mesh", &json!({"path": scan, "units": "mm"})).unwrap()["bodies"][0].clone();
+    s.execute("pointcloud.insert", &json!({"path": cloud, "name": "Cloud", "units": "mm"})).unwrap();
+    s.execute("pointcloud.edit", &json!({"cloud": "Cloud", "filters": [{"property": "z", "range": [0, 11]}]})).unwrap();
+    let folder = solidcraft_engine::view::POINT_CLOUDS_FOLDER.to_string();
+    for (params, hidden, dragged, sampled, max) in [
+        (json!({"mesh": mesh, "body": "Box", "per_point": true}), false, false, 3, Some(0.5)),
+        (json!({"cloud": "Cloud", "body": "Box"}), false, false, 2, Some(2.0)),
+        (json!({"cloud": "Cloud", "body": "Box", "shown_only": true}), false, false, 1, Some(0.5)),
+        (json!({"cloud": "Cloud", "body": "Box", "shown_only": true}), true, false, 0, None),
+        // The box is shown 10 mm lower: the scan's highest vertex is 10.5 mm above it.
+        (json!({"mesh": mesh, "body": "Box"}), false, true, 3, Some(10.5)),
+    ] {
+        let s = &mut h.app.session;
+        s.visibility.hidden_folders.retain(|f| *f != folder);
+        if hidden {
+            s.visibility.hidden_folders.push(folder.clone());
+        }
+        s.drag_preview = dragged.then(|| {
+            let (id, mut pose) = part;
+            pose[3][2] -= 10.0;
+            solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() }
+        });
+        let here = s.execute("pointcloud.deviation", &params).unwrap_or_else(|e| panic!("{params}: {e}"));
+        assert_eq!(here["sampled"], sampled, "{params}: {here}");
+        assert_eq!(here["max_abs_mm"].as_f64().map(|d| (d * 1e6).round() / 1e6), max, "{params}: {here}");
+        let (doc, history) = (s.doc.clone(), s.undo.len());
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "pointcloud.deviation", "params": params}));
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "{params} left the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{params} answered"));
+        assert_eq!(beside["ok"], true, "{params}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{params}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the design is as it was");
+        assert_eq!(history, h.app.session.undo.len(), "{params}");
+    }
 }

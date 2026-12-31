@@ -36,19 +36,22 @@ pub struct MinSpacing {
 
 impl MinSpacing {
     /// For points whose coordinates are at most `reach` from zero. `None` when the spacing is not
-    /// positive, or so small beside `reach` that its cells can't be told apart.
+    /// positive, so small that its square is zero, or so small beside `reach` that its cells
+    /// can't be told apart.
     #[must_use]
     pub fn new(spacing: f64, reach: f64) -> Option<Self> {
         // Cell numbers stay well below 2^53, where doubles stop holding every whole number.
         const CELLS: f64 = (1u64 << 51) as f64;
         let per_unit = 0.5 / spacing;
+        let least = (spacing * TIE) * (spacing * TIE);
         let fits = spacing.is_finite()
             && spacing > 0.0
+            && least > 0.0
             && per_unit.is_finite()
             && per_unit > 0.0
             && reach * per_unit < CELLS;
         fits.then(|| Self {
-            least: (spacing * TIE) * (spacing * TIE),
+            least,
             spacing,
             per_unit,
             kept: Vec::new(),
@@ -197,6 +200,8 @@ mod tests {
         for spacing in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e-320, 1e-9] {
             assert!(MinSpacing::new(spacing, 1e10).is_none(), "{spacing}");
         }
+        // Its cells could be told apart, but no two points are nearer than a distance of zero.
+        assert!(MinSpacing::new(1e-170, 1e-160).is_none());
         let mut m = MinSpacing::new(1.0, 1e10).unwrap();
         assert!(!m.offer([f32::NAN, 0.0, 0.0]) && !m.offer([0.0, f32::INFINITY, 0.0]));
         assert!(m.offer([0.0; 3]) && !m.offer([0.0; 3]));

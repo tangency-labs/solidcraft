@@ -23,8 +23,10 @@ fn schemas_and_the_key_check_agree() {
             "relief_side",
             "relief_tab_roots",
             "seed",
+            "slot_plate_features",
             "slot_plates",
             "spacing",
+            "tab_plate_features",
             "tab_plates",
             "tab_width",
             "thickness_clearance",
@@ -40,6 +42,9 @@ fn the_contract_refuses_what_the_handler_refuses() {
     let root = schema.as_value();
     let ok = json!({"tab_plates": ["Wall", {"body": "Back", "near": [0, 0, 0]}], "slot_plates": ["Bottom"], "count": 3, "clearance": "0.1 mm"});
     assert!(conforms(root, root, &ok));
+    // The feature lists alone stand for the plates of their side.
+    let by_features = json!({"tab_plate_features": ["WallPat"], "slot_plate_features": ["BottomPat"], "count": 3});
+    assert!(conforms(root, root, &by_features), "{by_features}");
     for bad in [json!({"slot_plates": ["Bottom"]}), json!({"tab_plates": ["Wall"], "slot_plates": ["Bottom"], "extra": 1})] {
         assert!(!conforms(root, root, &bad), "{bad}");
     }

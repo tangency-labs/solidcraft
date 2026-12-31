@@ -172,6 +172,7 @@ fn mime_of(path: &Path) -> &'static str {
         "dwg" => "image/vnd.dwg",
         "step" | "stp" => "model/step",
         "stpz" | "stepz" => "model/step+zip",
+        "stpx" => "model/step+xml",
         "iges" | "igs" => "model/iges",
         "stl" => "model/stl",
         "obj" => "model/obj",
