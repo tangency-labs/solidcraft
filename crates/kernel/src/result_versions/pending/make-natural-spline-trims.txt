@@ -1,0 +1,1 @@
+make: a face made on the parameter rectangle of a surface that is not a plane (a cylinder, cone, sphere, torus or spline surface) stores its natural sides as degree-one spline trims, not analytic UV lines, so their distance from their edges is bounded; an edge a stitch joins is raised to cover its trims (#18923)
