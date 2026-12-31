@@ -7257,6 +7257,7 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool, faile
                         image_queue: &mut image_queue,
                         rename_queue: &mut rename_queue,
                         tie_queue: &mut tie_queue,
+                        face_queue: &mut face_queue,
                         realigned_features: &mut realigned_features,
                         post_entries: &mut post_entries,
                         read_components: &mut read_components,
