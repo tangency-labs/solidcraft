@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
@@ -389,6 +390,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
@@ -493,6 +495,7 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+mod sketch_freedom;
 mod sketch_group_canvas;
 mod sketch_group_tree;
 #[cfg(test)]
@@ -535,6 +538,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_pmi_preview;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
@@ -556,6 +560,7 @@ pub mod timeline_2d;
 mod timeline_fold;
 mod timeline_folders;
 pub mod timeline_left;
+mod timeline_pick;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
@@ -1167,6 +1172,8 @@ pub struct SolveApp {
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
     drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
+    /// What STEP options says the file will leave out ([`step_pmi_preview`]).
+    step_pmi_preview: step_pmi_preview::Preview,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1300,6 +1307,7 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
     pub delete_check: Option<deferred::DeleteCheck>,
@@ -1818,6 +1826,7 @@ impl SolveApp {
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
+            step_pmi_preview: Default::default(),
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1885,6 +1894,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            pick_history: None,
             delete_check: None,
             apply_off_thread: None,
             read_answers: None,
@@ -2866,7 +2876,7 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
@@ -3159,7 +3169,9 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "view.roll_left" | "view.roll_right" => crate::navigation::roll(self, id == "view.roll_right", crate::navigation::ROLL_STEP_DEGREES),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
+                crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -3211,7 +3223,10 @@ impl SolveApp {
                 // The command and the preference are one setting.
                 "diagnostics.validation" => self.preferences.validation = self.session.validation(),
                 "view.grid" => {
-                    if let Some(sketch) = crate::sketch_view::active_sketch(self) {
+                    // A sketch's own grid is saved in the design, which the view-only embed leaves alone.
+                    if !self.embedded
+                        && let Some(sketch) = crate::sketch_view::active_sketch(self)
+                    {
                         let current = !viewport::active_view(self).hide_grid;
                         let on = v.get("on").and_then(Value::as_bool).unwrap_or(!current);
                         if on != current
@@ -3220,7 +3235,7 @@ impl SolveApp {
                             self.set_status(error, true);
                         } else {
                             // Kept for the next new sketch, as the Sketch Palette's own box is.
-                            self.preferences.sketch_grid_hidden = !on;
+                            prefs::remember_send_choice(self, |p| p.sketch_grid_hidden = !on);
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -3954,6 +3969,10 @@ impl SolveApp {
             opacity_menu::ask_for_selection(self);
             return;
         }
+        if id == "browser.see_through" {
+            opacity_menu::toggle_see_through(self);
+            return;
+        }
         // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
         // preference decides while the design keeps no choice of its own.
         if id == "browser.swap_visibility" {
@@ -4090,19 +4109,15 @@ impl SolveApp {
         // The Dependents button of INSPECT ▸ HISTORY asks for the dependents of ONE
         // feature, so it needs a target. With nothing selected it used to run the
         // command with no feature and the engine answered "Feature Dependents:
-        // `feature` must be an id or name". It reports the dependents of what is
-        // selected, one command call per selected feature.
+        // `feature` must be an id or name". The status line names the features
+        // that use what is selected.
         if id == "timeline.dependents" {
             let selected = timeline::selected_feature_ids(self);
             if selected.is_empty() {
                 self.set_status(tr!(self, "ui.dependents_select_first"), false);
                 return;
             }
-            for feature_id in selected {
-                if let Err(why) = self.run("timeline.dependents", json!({ "feature": feature_id })) {
-                    self.set_status(why, true);
-                }
-            }
+            timeline::show_dependents(self, &selected);
             return;
         }
         // Toggle Driven Dimension and Toggle Radius / Diameter take the dimension to act on as
@@ -4251,6 +4266,8 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.roll_left"
+                | "view.roll_right"
                 | "select.dimensions_on_click"
                 | "view.tool.zoom"
                 | "view.pan_mode"
@@ -4271,6 +4288,7 @@ impl SolveApp {
                 | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
+                | crate::snap_cycle::HOLD
                 | "tab.view.open"
                 | "tab.view.preview_selection"
                 | "tab.view.reopen"
@@ -4696,11 +4714,15 @@ impl SolveApp {
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+            let open = self.session.doc.sketch(sketch).ok();
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    // A point kept from a sketch finished before names that sketch, not this one.
+                    // A point kept from a sketch finished before names that sketch, not this one,
+                    // unless this one has a point of that whole id.
                     let id = id.as_str();
-                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    let own = open.is_some_and(|open| open.resolve_point(id).is_some());
+                    let named = solidcraft_engine::Sel::point_sketch(id).filter(|_| !own);
+                    let (sketch, id) = named.unwrap_or((sketch, id));
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
@@ -5648,7 +5670,7 @@ impl SolveApp {
     /// Everything shown as selected, including the Assistant's temporary highlights.
     pub fn highlighted(&self) -> Vec<solidcraft_engine::Sel> {
         // A colour previewed on the picked objects shows as it is, not under the selection's blue.
-        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live) {
+        if matches!(self.dialog.as_ref().map(|d| &d.kind), Some(dialogs::Kind::Appearance(k)) if k.live.is_some()) {
             return Vec::new();
         }
         let mut v = self.session.selection.clone();
@@ -6869,6 +6891,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         self.control_click.keeps = value_step::control_click_steps(ctx);
@@ -6923,6 +6946,7 @@ impl SolveApp {
         thickness_job::tick(self, ctx);
         kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
+        step_pmi_preview::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_last_edited(self);
@@ -7017,7 +7041,7 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded {
+            if self.pick_history.is_none() {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {
@@ -7064,6 +7088,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
@@ -7438,12 +7463,14 @@ impl SolveApp {
         plugin_panels::prepare(self, ui.ctx());
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
-        value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
+        let set = &self.preferences;
+        value_step::configure(ui.ctx(), set.step_values, set.wheel_steps_values(), set.wheel_focused_only);
         value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
-            self.preferences.value_box_dock = canvas::BarDock::pref(dock).to_owned();
+            let dock = canvas::BarDock::pref(dock);
+            prefs::remember_send_choice(self, |p| dock.clone_into(&mut p.value_box_dock));
         }
         canvas::set_box_dock(ui.ctx(), canvas::BarDock::from_pref(&self.preferences.value_box_dock));
         // #9841: dialog buttons answer their first letter only when the preference says so;
@@ -7656,6 +7683,7 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
+        timeline_pick::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
