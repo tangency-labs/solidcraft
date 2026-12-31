@@ -27,7 +27,7 @@ Read what landed on `main` since the PR branched, and the open or merged PRs on 
 - Would it bring back old behaviour, or add a second way to do the same thing?
 
 ## Choose before you push
-- **MODERNIZE:** still useful and the right shape. Rebase, resolve each conflict by the PR's intent and `main`'s newer rules, compare with `git range-diff`, run `cargo xtask fast`, push.
+- **MODERNIZE:** still useful and the right shape. Rebase, resolve each conflict by the PR's intent and `main`'s newer rules, compare with `git range-diff`, run `cargo xtask ci` or `ci --affected` (for `solidcore/` code, `cargo xtask fast` too), push.
 - **REWORK:** the goal is useful, the shape is wrong now. Describe the smallest rewrite, and stop unless you were asked to do it.
 - **CLOSE:** superseded, obsolete or wrong. Name the evidence: the PR or commit on `main` that solved it, the code that moved.
 

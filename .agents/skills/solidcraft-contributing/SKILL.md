@@ -76,7 +76,8 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
   a limitation part of the design is held until the cause is fixed.
 - **One topic and one issue per PR.** Never commit `plan/`, build directories (`target*/`) or generated
   reference data; check `git ls-files` before pushing. Run `cargo xtask ci` before pushing: it runs what
-  your change needs.
+  your change needs. `cargo xtask ci --affected`, which runs only the tests your change is likely to
+  break, is enough too.
   Commit after every feature arc that builds.
 - **Merge flow.** The heavy CI jobs start when a maintainer adds `approved-for-ci`. Contributors don't
   queue or merge their own PRs: a maintainer or steward adds `ready to merge` (and `approved-for-ci` for
@@ -263,10 +264,14 @@ Use the affected crate and test module in commands such as:
 cargo test --profile ci -p solidcraft-engine --lib -- tests::feature_inputs_are_parameters
 cargo clippy -p solidcraft-engine --all-targets -- -D warnings
 cargo xtask fmt --check
-cargo xtask ci
+cargo xtask ci              # or: cargo xtask ci --affected
 ```
 
-Run `cargo xtask ci` before pushing: it runs what your change needs. Report exactly what passed and what could not run; do not claim the full
+Before pushing, run `cargo xtask ci`, which runs what your change needs, or the quicker
+`cargo xtask ci --affected`, which runs only the tests your change is likely to break. If `--affected`
+stops because it has no test times, ask your user to log in with `gh auth login`, and tell them that
+the run takes several times as long without it; `--without-times` is for when they can't. Report which
+of the two you ran, exactly what passed and what could not run; do not claim the full
 suite passed. Follow
 [testing guidance](../../../docs/book/src/dev/testing.md) for applicable checks.
 Review the diff, keep one topic, and commit the finished change. Before an approved

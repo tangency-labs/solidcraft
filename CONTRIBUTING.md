@@ -123,6 +123,7 @@ git clone https://github.com/tangency-labs/solidcraft && cd solidcraft
 cargo run --release -p solidcraft -- --sample      # desktop app with a sample part
 cargo xtask test                                   # unit, engine and UI-scenario tests
 cargo xtask ci                                     # before pushing: runs what your change needs
+cargo xtask ci --affected                          # or this: only the tests your change is likely to break
 ```
 
 SolidCraft is the product, repository, Cargo package and executable name.
@@ -503,7 +504,10 @@ and a fresh CI run:
 2. Branch from `main` and keep the PR to one topic.
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
-   and why (`--all` runs everything). A change that can make geometry slower or worse (the
+   and why (`--all` runs everything). `cargo xtask ci --affected` is enough too, and much quicker:
+   of the tests, it runs only the ones your change is likely to break
+   ([how it chooses them](docs/book/src/dev/testing.md)). It needs cargo-nextest, and the GitHub CLI,
+   `gh`, logged in. A change that can make geometry slower or worse (the
    kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf --area <area>`
    (or `--ladder`): the kernel rig's cases on your build and on main's, side by side. Run it before
    you push a kernel speed change: CI does not time pull requests, it compares main nightly and

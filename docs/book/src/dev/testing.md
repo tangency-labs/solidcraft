@@ -16,7 +16,7 @@ It numbers each step as it starts and times it as it ends (`ci: [7/17] clippy -D
 Clippy builds in a target directory of its own (`target/clippy`), so it and the test build don't
 rebuild each other's crates.
 
-`cargo xtask fast` is the check before a commit and a push: it checks only what your change
+`cargo xtask fast` is a narrower check for while you work: it tests only the packages your change
 touches. It compares your branch with `origin/main` (`--base REF` for another), counting
 committed, uncommitted and untracked files, and:
 
@@ -45,7 +45,7 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-`cargo xtask ci --affected` is a shorter `ci` that you ask for. It makes the same checks, but of the
+`cargo xtask ci --affected` is a shorter `ci`, and enough before a push. It makes the same checks, but of the
 tests it runs only the ones your change is likely to break:
 
 - every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`), or of the whole

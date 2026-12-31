@@ -61,7 +61,8 @@ Generated browser labels use named templates while their underlying model names 
 
 Catalogs are parsed once and looked up through ordered maps. This is offline localization,
 not a claim of zero runtime overhead. The catalog tests check registered locale IDs,
-translation keys, and placeholder consistency. Run `cargo xtask ci` before submitting changes.
+translation keys, and placeholder consistency. Run `cargo xtask ci`, or the
+quicker `cargo xtask ci --affected`, before submitting changes.
 
 ## Terms
 
