@@ -733,6 +733,11 @@ pub(crate) fn outline_on_edge(
         s.inverse(p, None)
             .is_some_and(|uv| s.point(across(uv)).dist(p) <= slack)
     });
+    // A grid cell of the face beyond: its bounds are as long to find as its boundary.
+    let cell_beyond = std::cell::LazyCell::new(|| {
+        let (lo, hi) = beyond?.1.uv_bounds()?;
+        Some([hi[0] - lo[0], hi[1] - lo[1]].map(|side| side / GRID as f64))
+    });
     let off = std::cell::Cell::new(0f64);
     let is_outline = |t: f64| {
         let p = c.at(t);
@@ -745,8 +750,11 @@ pub(crate) fn outline_on_edge(
         };
         let turns = || facing(across(uv), !end).is_some_and(|there| (there > 0.) != (here > 0.));
         let goes_on = || {
+            let beside =
+                |((next, trim), cell)| facing_beside(next, trim, cell, p, s.normal(uv)?, d);
             beyond
-                .and_then(|(next, trim)| facing_beside(next, trim, p, s.normal(uv)?, d))
+                .zip(*cell_beyond)
+                .and_then(beside)
                 .is_some_and(|there| (there > 0.) == (here > 0.) && !on_border(there, here))
         };
         let outline = if closed { turns() } else { !goes_on() };
@@ -794,22 +802,21 @@ pub(crate) fn outline_on_edge(
     (out, off.get())
 }
 
-/// `normal . d` of the face `s` a grid cell inside it from the point `p` of its boundary, the normal
-/// on the side of `own`, that of a face it goes on from smoothly there: the largest across and along
-/// the chart. `None` where the two meet at an angle or the face is narrower than that at `p`.
-fn facing_beside(s: &S3, trim: &Trim, p: Vec3, own: Vec3, d: Vec3) -> Option<f64> {
-    let (lo, hi) = trim.uv_bounds()?;
+/// `normal . d` of the face `s` a grid cell (`cell` its sides) inside it from the point `p` of its
+/// boundary, the normal on the side of `own`, that of a face it goes on from smoothly there: the
+/// largest across and along the chart. `None` where the two meet at an angle or the face is narrower
+/// than that at `p`.
+fn facing_beside(s: &S3, trim: &Trim, cell: [f64; 2], p: Vec3, own: Vec3, d: Vec3) -> Option<f64> {
     let uv = s.inverse(p, None)?;
     let same = s.normal(uv)?.dot(own);
     if same.abs() < 0.99 {
         return None;
     }
-    let cell = |k: usize| (vec::at(hi, k) - vec::at(lo, k)) / GRID as f64;
     [(0, 1.), (0, -1.), (1, 1.), (1, -1.)]
         .into_iter()
         .filter_map(|(k, way)| {
             let mut q = uv;
-            vec::set(&mut q, k, vec::at(uv, k) + way * cell(k));
+            vec::set(&mut q, k, vec::at(uv, k) + way * vec::at(cell, k));
             (trim.contains(q) == Some(true)).then(|| s.normal(q).map(|n| n.dot(d)))?
         })
         .max_by(|a, b| a.abs().total_cmp(&b.abs()))
