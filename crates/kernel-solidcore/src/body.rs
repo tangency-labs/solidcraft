@@ -1643,11 +1643,11 @@ impl Body {
         }
     }
 
-    /// Whether another kernel holds the body in work held to one kernel
-    /// ([`solidcraft_kernel_api::asked::held_to`]): SMLib has no say on it, and its kernel's own
-    /// check is the check of it.
+    /// Whether this thread's work is held to the very kernel that holds the body
+    /// ([`solidcraft_kernel_api::asked::held_to`]): SMLib has no say on it, its kernel's own check is
+    /// the check of it, and it is kept in that kernel's form. Not so on the program's route.
     pub(crate) fn its_kernels_alone(&self) -> bool {
-        self.held_body().is_some() && solidcraft_kernel_api::asked::held_to().is_some()
+        self.held_body().is_some_and(|held| solidcraft_kernel_api::asked::held_to().is_some_and(|kernel| kernel.name() == held.backend().0))
     }
 
     /// The body made ready for exact queries by the kernel holding it

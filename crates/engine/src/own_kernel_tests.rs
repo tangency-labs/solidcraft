@@ -468,6 +468,41 @@ fn a_kept_body_its_kernel_cant_read_is_left_out_by_name() {
     });
 }
 
+/// A design on solidcore that links one with a body kept in another kernel's form can't take that body:
+/// it takes the others and names the one it lacks, when it is linked and when the link is updated.
+#[test]
+fn a_link_names_a_body_kept_in_another_kernels_form() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    let mut part = Session::default();
+    run(&mut part, "solid.box", a_block());
+    run(&mut part, "file.save", json!({"path": path("part.sc")}));
+    let save_middle = |mut s: Session| {
+        run(&mut s, "component.insert_design", json!({"path": path("part.sc")}));
+        run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Loose"}));
+        run(&mut s, "file.save_as", json!({"path": path("middle.sc"), "cache": false}));
+    };
+    let exact = |s: &Session| s.model.state().bodies.iter().filter(|b| !b.body.is_mesh()).count();
+    let names_it = |s: &Session, reply: &Value| {
+        let words = format!("{reply} {}", said(s));
+        assert!(words.contains("Block") && words.contains("which this design does not run on"), "{words}");
+    };
+
+    save_middle(Session::default());
+    let mut updated = Session::default();
+    run(&mut updated, "component.insert_design", json!({"path": path("middle.sc")}));
+    assert_eq!(exact(&updated), 2);
+
+    save_middle(on_the_probe());
+    let mut linked = Session::default();
+    let reply = run(&mut linked, "component.insert_design", json!({"path": path("middle.sc")}));
+    assert_eq!(exact(&linked), 1);
+    names_it(&linked, &reply);
+    let reply = run(&mut updated, "component.update_links", json!({}));
+    assert_eq!(exact(&updated), 1);
+    names_it(&updated, &reply);
+}
+
 /// A body whose steps are removed is kept in the design's kernel's form as well.
 #[test]
 fn a_body_without_its_history_stays_with_the_designs_kernel() {

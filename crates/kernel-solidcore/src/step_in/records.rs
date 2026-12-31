@@ -404,7 +404,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut issues = Vec::new();
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
-        let own_form = entry.body.held_body().and_then(|held| held.write_form()).transpose()?;
+        let own_form = write_own_form(entry.body)?;
         if own_form.is_none() {
             entry.body.require_brep("linked design body")?;
         }
@@ -764,11 +764,21 @@ fn native_part_of(r: &RecordBody, bytes: u64) -> std::result::Result<Part, Strin
     })
 }
 
+/// `body` in the form of the kernel holding it, in work held to that kernel. `None` for any other: on
+/// the program's route the design has no kernel of its own, and a build without this one could not
+/// read the body back.
+fn write_own_form(body: &Body) -> Result<Option<KernelForm>> {
+    let Some(held) = body.held_body().filter(|_| body.its_kernels_alone()) else { return Ok(None) };
+    crate::guard("keep a body", || Ok(solidcraft_kernel_api::asked::bypassed(|| held.write_form()).transpose()?))
+}
+
 /// The body another kernel wrote as `form`, held by that kernel again. Only the kernel this thread
 /// asks is asked: a design never gets a body its own kernel can't take.
 fn read_own_form(form: &KernelForm) -> std::result::Result<Body, String> {
     let KernelForm { kernel, version, .. } = form;
-    let kept = format!("it is kept in the form of the kernel {kernel} ({version})");
+    // Both are from a file, which may name anything.
+    let short = |name: &str| name.chars().take(40).collect::<String>();
+    let kept = format!("it is kept in the form of the kernel {} ({})", short(kernel), short(version));
     let Some(asked) = solidcraft_kernel_api::asked::active().filter(|k| k.backend().0 == *kernel) else {
         return Err(format!("{kept}, which this design does not run on"));
     };
