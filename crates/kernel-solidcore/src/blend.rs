@@ -10407,7 +10407,7 @@ mod tests {
     fn a_hair_beside_a_round_wall_is_right_or_refused() {
         let taken = |r: f64, t: f64| if t < r { r - (r * r - (r - t) * (r - t)).max(0.0).sqrt() } else { 0.0 };
         let mut wrong = Vec::new();
-        for [a, b, h, big] in [[7.0, 8.0, 10.0, 60.0], [20.0, 30.0, 40.0, 300.0]] {
+        for [a, b, h, big] in [[7.0_f64, 8.0, 10.0, 60.0], [20.0, 30.0, 40.0, 300.0]] {
             let half = h / 2.0;
             let out = (big * big - half * half).sqrt();
             let wall = |t: f64| out - (big * big - (t - half) * (t - half)).sqrt();
