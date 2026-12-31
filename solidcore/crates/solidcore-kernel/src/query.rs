@@ -32,6 +32,7 @@ pub mod edge_turn;
 )]
 pub mod exact;
 pub mod face;
+pub mod face_ball;
 pub mod face_chart;
 pub mod face_normal_angle;
 mod face_surface;
@@ -49,6 +50,7 @@ pub mod normal;
 pub mod offset_wall;
 pub mod open_slots;
 pub mod overhangs;
+pub mod path_drop;
 pub mod path_plane;
 mod planar_disjoint;
 pub mod plane_touch;

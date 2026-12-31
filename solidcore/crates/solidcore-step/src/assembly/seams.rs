@@ -50,7 +50,7 @@ use crate::kernel::{CurveEval, Starts, SurfaceEval};
 use crate::topology::swept::spline_circle;
 use solidcore::blend::fillet_section::interval::Ivl;
 use solidcore::nurbs::math::gamma;
-use solidcore_ops::pcurve;
+use solidcore_ops::pcurve::{self, LoopArea};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface, Vertex};
 
@@ -2243,6 +2243,139 @@ impl Assembly<'_> {
         Ok(completed)
     }
 
+    /// Complete a closed spline's exterior around one clockwise rim. A closed parameter and
+    /// two collapsed sides have the topology of a sphere, even after an affine map has made
+    /// its geometry neither a sphere nor a surface of revolution. The neighbouring faces must
+    /// confirm the rim, as for an analytic sphere. Its existing pcurve construction measures
+    /// the patch on a copy; a clockwise patch is a hole, not a face to turn over.
+    ///
+    /// The seam is an exact boundary isocurve, seated in a gap proved by the pcurves' control
+    /// hulls. Pole vertices already on the rim are reused so that touching loops can be joined.
+    /// No seam is added where the rim's side or a free isocurve cannot be established.
+    pub(super) fn complete_spline_outsides(&mut self, shells: &[Vec<(u32, bool)>]) -> R<usize> {
+        let sides: HashMap<usize, bool> = shells.iter().flatten().map(|&(f, side)| (f as usize, side)).collect();
+        let users = self.edge_users();
+        let mut completed = 0;
+        for fi in 0..self.faces.len() {
+            super::go_on()?;
+            let Some(face) = self.faces.get(fi) else { continue };
+            if !sides.contains_key(&fi) || !matches!(face.surface, BSurface::Spline { .. } | BSurface::RationalSpline { .. }) {
+                continue;
+            }
+            let Some(mut loops) = edge_bounds(face) else { continue };
+            // A producer may have joined the hole to its seam already. The seam's two uses
+            // bound no patch; classify the actual rim, as for analytic sphere completion.
+            if loops.iter().any(|l| !both_ways(l).is_empty()) {
+                let Ok(Some((rings, seams, _))) = self.rings_and_seams(&loops) else { continue };
+                if seams.iter().any(|e| users.get(e).is_none_or(|u| u.len() != 2 || u.iter().any(|&(g, _)| g != fi))) {
+                    continue;
+                }
+                loops = rings;
+            }
+            if loops.len() != 1 {
+                continue;
+            }
+            let Ok(eval) = SurfaceEval::new(&face.surface) else { continue };
+            let dom = eval.domain();
+            let d = match dom.period {
+                [Some(_), None] => 0,
+                [None, Some(_)] => 1,
+                _ => continue,
+            };
+            let Some([[u0, u1], [v0, v1]]) = natural_box(&face.surface) else { continue };
+            let (along, across) = if d == 0 { ([u0, u1], [v0, v1]) } else { ([v0, v1], [u0, u1]) };
+            let at = |a, b| if d == 0 { [a, b] } else { [b, a] };
+            let poles = across.map(|b| {
+                let uv = at(along[0], b);
+                let p = eval.point(uv)?;
+                (eval.iso_reach(uv, d, (along[0], along[1]), p, self.tol).ok()? == Some(true)).then_some(p)
+            });
+            let [Some(low), Some(high)] = poles else { continue };
+            if low.dist(high) <= self.tol || !self.patch_beside(fi, &loops, &users, &sides, |_| false) {
+                continue;
+            }
+            // Ask the one pcurve implementation which patch this rim bounds. Nothing that
+            // construction writes (including a turned face or raised tolerances) is retained.
+            let mut patch = self.clone();
+            let Some(patch_face) = patch.faces.get_mut(fi) else { continue };
+            patch_face.loops = loops.iter().cloned().map(Bound::Edges).collect();
+            patch_face.outer = Some(0);
+            patch_face.extent = None;
+            patch_face.given = None;
+            let Ok((pcs, _, true, _)) = patch.face_pcurves(fi) else { continue };
+            let Some(patch_face) = patch.faces.get(fi) else { continue };
+            let Some(patch_loops) = edge_bounds(patch_face) else { continue };
+            let measured = super::loop_areas(&patch_loops, &pcs, [false; 2], &[])
+                .is_ok_and(|areas| areas.iter().all(|a| a.is_some_and(|a| a.clockwise() == Some(false))));
+            if !measured {
+                continue;
+            }
+            let Some(range) = natural_box(&patch_face.surface).and_then(|b| b.get(d).copied()) else { continue };
+            let spans: Option<Vec<[f64; 2]>> = pcs.iter().flatten().map(|c| super::pcurve_span(c, d)).collect();
+            let Some(spans) = spans else { continue };
+            let surface = if let Some(at) = super::reseam::gap_middle_of(&spans, range) {
+                let Some(surface) = super::reseam::reseamed(&patch_face.surface, d, at) else { continue };
+                surface
+            } else if spans.iter().all(|s| s[0] > range[0] && s[1] < range[1]) {
+                patch_face.surface.clone()
+            } else {
+                continue;
+            };
+            let mut vertices = Vec::new();
+            for &(e, _) in loops.iter().flatten() {
+                for &v in &self.edges.get(e as usize).ok_or("edge reference")?.vertices {
+                    if (self.at(v, low)? || self.at(v, high)?) && !vertices.contains(&v) {
+                        vertices.push(v);
+                    }
+                }
+            }
+            // A rim through both poles needs one joined boundary, not an outer seam and a
+            // hole touching it twice. It remains the existing lune/seam construction's job.
+            if vertices.len() > 1 {
+                continue;
+            }
+            let bounds: Vec<Bound> = vertices.into_iter().map(Bound::Vertex).collect();
+            let edge_count = self.edges.len();
+            let vertex_count = self.vertices.len();
+            let Ok((mut seam, repaired)) = patch.whole_spline(&surface, &bounds) else { continue };
+            seam.extend(loops.iter().cloned().map(Bound::Edges));
+            if !bounds.is_empty() {
+                let starts: R<Vec<Vec<u32>>> = seam
+                    .iter()
+                    .map(|l| match l {
+                        Bound::Edges(es) => es.iter().map(|&u| patch.start(u)).collect(),
+                        Bound::Vertex(_) => Err("a spline seam's edge loop".into()),
+                    })
+                    .collect();
+                let Ok(starts) = starts else { continue };
+                // At the one certified pole all longitudes name the same place. Join by the
+                // existing topology walk before pcurves can mistake them for distinct places.
+                let joins = super::touching::join(&starts, Some(0), &[true, true], &|_, _| true);
+                let [(_, walk)] = joins.walks.as_slice() else { continue };
+                let joined: Option<Vec<(u32, bool)>> = walk
+                    .iter()
+                    .map(|&(l, k)| match seam.get(l)? {
+                        Bound::Edges(es) => es.get(k).copied(),
+                        Bound::Vertex(_) => None,
+                    })
+                    .collect();
+                let Some(joined) = joined else { continue };
+                seam = vec![Bound::Edges(joined)];
+            }
+            // Only the new seam topology is taken, not the patch's orientation or tolerances.
+            self.edges.extend(patch.edges.into_iter().skip(edge_count));
+            self.vertices.extend(patch.vertices.into_iter().skip(vertex_count));
+            let face = self.faces.get_mut(fi).ok_or("face reference")?;
+            face.loops = seam;
+            face.surface = repaired.unwrap_or(surface);
+            face.outer = Some(0);
+            face.extent = None;
+            face.given = None;
+            completed += 1;
+        }
+        Ok(completed)
+    }
+
     /// The faces each edge bounds and the way each runs it, so a face's neighbours are found
     /// without a pass over all faces, or over a neighbour's own loops.
     fn edge_users(&self) -> HashMap<u32, Vec<(usize, bool)>> {
@@ -2580,10 +2713,8 @@ impl Assembly<'_> {
             r == Some(true)
                 && self.faces.get(gi).is_some_and(|g| {
                     (kin(g) && *agree.get_or_insert_with(|| self.kin_agree(fi, users, sides, &kin)))
-                        || (matches!(
-                            g.surface,
-                            BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. }
-                        ) && self.runs_right(gi, &rim) == Some(true))
+                        || (matches!(g.surface, BSurface::Cylinder { .. } | BSurface::Cone { .. }) && self.runs_right(gi, &rim) == Some(true))
+                        || flat(&g.surface, self.tol).ok().flatten().is_some_and(|plane| self.runs_right_on(gi, &rim, &plane) == Some(true))
                 })
         })
     }
@@ -2632,7 +2763,7 @@ impl Assembly<'_> {
     }
 
     /// Face `gi`, on `plane` ([`flat`]), has its loops the right way round: the loop that certainly encloses
-    /// the most, by the areas integrated along the pcurves ([`Self::plane_areas`], the measure and
+    /// the most, by the areas proved of the pcurves ([`Self::plane_areas`], the measure and
     /// the choice the reader makes of every face's outer loop, [`super::largest_loop`]), runs
     /// counter-clockwise about the plane's natural normal. The answer only decides whether a face
     /// is completed, so where the loops can't be measured (an error of the pcurve maker, such as a
@@ -2649,7 +2780,7 @@ impl Assembly<'_> {
             })
             .collect();
         let Some(sizes) = self.plane_areas(plane, &edge_loops) else { return false };
-        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|(area, _)| area > 0.0)
+        super::largest_loop(&sizes).and_then(|o| sizes.get(o).copied().flatten()).is_some_and(|a| a.clockwise() == Some(false))
     }
 
     /// Whether the loops of face `gi` with an edge in `rim` run the right way round, the face on a
@@ -2660,6 +2791,12 @@ impl Assembly<'_> {
     /// (an error of the pcurve maker, such as a face past its limit on edge uses) there is none,
     /// and the import goes on with the face as read.
     fn runs_right(&self, gi: usize, rim: &HashSet<u32>) -> Option<bool> {
+        let surface = &self.faces.get(gi)?.surface;
+        self.runs_right_on(gi, rim, surface)
+    }
+
+    /// [`Self::runs_right`] on the given support, including a flat spline's proved plane.
+    fn runs_right_on(&self, gi: usize, rim: &HashSet<u32>, surface: &BSurface) -> Option<bool> {
         let g = self.faces.get(gi)?;
         let loops: Vec<Vec<(u32, bool)>> = g
             .loops
@@ -2669,47 +2806,46 @@ impl Assembly<'_> {
                 Bound::Vertex(_) => None,
             })
             .collect();
-        let areas = match g.surface {
+        let areas = match surface {
             BSurface::Cylinder { .. } | BSurface::Cone { .. } => self.wall_areas(&g.surface, &loops)?,
-            _ => self.plane_areas(&g.surface, &loops)?.into_iter().enumerate().map(|(li, size)| (vec![li], size)).collect(),
+            _ => self.plane_areas(surface, &loops)?.into_iter().enumerate().map(|(li, size)| (vec![li], size)).collect(),
         };
         let outer = super::largest_loop(&areas.iter().map(|(_, size)| *size).collect::<Vec<_>>())?;
         for (i, (together, size)) in areas.iter().enumerate() {
-            if together.iter().filter_map(|li| loops.get(*li)).flatten().any(|(e, _)| rim.contains(e)) {
-                let (area, error) = (*size)?;
-                if !(if i == outer { area > error } else { area < -error }) {
-                    return Some(false);
-                }
+            if together.iter().filter_map(|li| loops.get(*li)).flatten().any(|(e, _)| rim.contains(e)) && (*size)?.clockwise() != Some(i != outer) {
+                return Some(false);
             }
         }
         Some(true)
     }
 
     /// The areas the loops of a face on a cylinder or cone enclose in its angle and height
-    /// ([`Self::sweep`]), each with the most it can be off by and the loops it is of. Loops that
+    /// ([`Self::sweep`]), each within the most it can be off by, and the loops it is of. Loops that
     /// go round the axis enclose nothing on their own: the two rims of a band do together (a wall
     /// written with no seam line), and one rim with the cone's tip, which heights are taken from.
     /// `None` where a loop can't be followed, or the loops round the axis bound no such face.
-    fn wall_areas(&self, surface: &BSurface, loops: &[Vec<(u32, bool)>]) -> Option<Vec<(Vec<usize>, Option<(f64, f64)>)>> {
+    fn wall_areas(&self, surface: &BSurface, loops: &[Vec<(u32, bool)>]) -> Option<Vec<(Vec<usize>, Option<LoopArea>)>> {
         let ax = axis(surface)?;
         let tip = ax.poles.iter().flatten().next().copied();
         let about = Perpendicular::about(tip.unwrap_or(ax.origin), ax.z);
         let mut areas = Vec::new();
-        let (mut round, mut turns, mut area, mut error) = (Vec::new(), 0, 0.0, 0.0);
+        let bounds = |area: Ivl| Some(LoopArea { lo: area.lo, hi: area.hi, cells: 0 });
+        let (mut round, mut turns, mut area) = (Vec::new(), 0, Ivl::from(0.0));
         // A slit encloses nothing: the wall's seam, written as a bound of its own.
         for (li, l) in loops.iter().enumerate().filter(|(_, l)| !super::seam_only(l)) {
             let s = self.sweep(l, &about)?;
+            let swept = Ivl::from(s.area) + Ivl::new(-s.error, s.error);
             if s.turns == 0 {
-                areas.push((vec![li], Some((s.area, s.error))));
+                areas.push((vec![li], bounds(swept)));
             } else {
                 round.push(li);
-                (turns, area, error) = (turns + s.turns, area + s.area, error + s.error);
+                (turns, area) = (turns + s.turns, area + swept);
             }
         }
         match (round.len(), turns) {
             (0, _) => {}
-            (2, 0) => areas.push((round, Some((area, error)))),
-            (1, 1 | -1) if tip.is_some() => areas.push((round, Some((area, error)))),
+            (2, 0) => areas.push((round, bounds(area))),
+            (1, 1 | -1) if tip.is_some() => areas.push((round, bounds(area))),
             _ => return None,
         }
         Some(areas)
@@ -2782,7 +2918,7 @@ impl Assembly<'_> {
         (turned.is_finite() && area.is_finite() && error.is_finite()).then_some(Sweep { turns: (turned / TAU).round() as i64, area, error })
     }
 
-    /// The areas the loops of a face on a plane enclose, with their errors, integrated along the
+    /// The areas the loops of a face on a plane enclose, within the bounds proved of their
     /// pcurves (the measure the reader takes of every face's loops). The pcurves are those of the
     /// edges' NURBS forms ([`nurbs_form`]), whose control points the plane's affine parameters map
     /// exactly (a circle on a plane has no closed form of its own); a use with none settles nothing.
@@ -2790,7 +2926,7 @@ impl Assembly<'_> {
     /// where they fall square on it ([`on_plane`]). Which way round a loop runs doesn't change by
     /// that, and the reader keeps such a face, its gap taken as the edges' tolerance: a ring whose
     /// flat was written 1e-5 mm off its edge came in as the piece ground off it (#39138).
-    fn plane_areas(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>]) -> Option<Vec<Option<(f64, f64)>>> {
+    fn plane_areas(&self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>]) -> Option<Vec<Option<LoopArea>>> {
         let mut forms: Vec<Vec<(BCurve, [f64; 2], u32, bool, f64)>> = Vec::new();
         for l in edge_loops {
             let mut loop_forms = Vec::new();
@@ -2801,7 +2937,7 @@ impl Assembly<'_> {
             }
             forms.push(loop_forms);
         }
-        if let Some(areas) = self.areas_on(surface, edge_loops, &forms) {
+        if let Some(areas) = self.areas_on(surface, edge_loops, &forms, &[]) {
             return Some(areas);
         }
         let (origin, normal) = super::plane_frame(surface)?;
@@ -2816,26 +2952,23 @@ impl Assembly<'_> {
                 gap = gap.max(off);
                 length += along;
             }
-            strips.push(gap * length * scale);
+            // (rounded up, with the scale's and the products' rounding)
+            strips.push(gap * length * scale * (1.0 + gamma(32)));
         }
-        let mut areas = self.areas_on(surface, edge_loops, &forms)?;
         // The loop could lie anywhere within its gap: a strip that wide along it is not known.
-        for (area, strip) in areas.iter_mut().zip(strips) {
-            if let Some((_, error)) = area {
-                *error += strip;
-            }
-        }
-        Some(areas)
+        self.areas_on(surface, edge_loops, &forms, &strips)
     }
 
     /// [`Self::plane_areas`] of loops whose edges' NURBS forms are `forms` (the curve, its
-    /// interval, the edge, the way the loop runs it, and its pcurve's tolerance).
+    /// interval, the edge, the way the loop runs it, and its pcurve's tolerance), each loop's area
+    /// known to within its `strips` of its pcurves'.
     fn areas_on(
         &self,
         surface: &BSurface,
         edge_loops: &[Vec<(u32, bool)>],
         forms: &[Vec<(BCurve, [f64; 2], u32, bool, f64)>],
-    ) -> Option<Vec<Option<(f64, f64)>>> {
+        strips: &[f64],
+    ) -> Option<Vec<Option<LoopArea>>> {
         let uses: Vec<Vec<pcurve::EdgeUse<'_>>> = forms
             .iter()
             .map(|l| {
@@ -2853,10 +2986,7 @@ impl Assembly<'_> {
             .collect();
         let exact = pcurve::exact_pcurves(surface, &uses, self.pcurve_tolerance(), None).ok()?;
         let pcs = exact.into_iter().map(|l| l.into_iter().collect::<Option<Vec<Curve2>>>()).collect::<Option<Vec<_>>>()?;
-        let size = |(l, pc): (&Vec<(u32, bool)>, &Vec<Curve2>)| {
-            super::loop_area(l, pc, [false, false]).and_then(|scale| super::loop_area_integrated(l, pc, scale.abs()))
-        };
-        Some(edge_loops.iter().zip(&pcs).map(size).collect())
+        super::loop_areas(edge_loops, &pcs, [false, false], strips).ok()
     }
 
     /// Complete face `fi`, on the sphere about `frame` of `radius`, when it is the outside of its
@@ -5080,16 +5210,9 @@ impl Assembly<'_> {
                 arcs.extend(pieces.iter().map(Piece::blocked));
                 continue;
             }
-            let n = pieces.len();
             arcs.extend(pieces.iter().filter(|p| p.runs.is_none()).map(Piece::blocked));
-            for (i, j) in overlapping_pairs(&pieces) {
-                let (Some(p), Some(q)) = (pieces.get(i), pieces.get(j)) else { continue };
-                let next = j == i + 1 || (i == 0 && j + 1 == n);
-                if next && p.runs.is_some() && p.runs == q.runs {
-                    continue;
-                }
-                arcs.extend(overlap(p.arc, q.arc).into_iter().map(|a| padded(a, p.pad.max(q.pad))));
-            }
+            // Too many to weigh: no angle is known to be clear.
+            arcs.extend(shared_arcs(&pieces, ALL_PAIRS, MOST_PAIRS).unwrap_or_else(|| vec![[0.0, TAU]]));
         }
         Ok(Some(Blocked { arcs }))
     }
@@ -5276,14 +5399,16 @@ fn nurbs_form(curve: &BCurve, interval: [f64; 2]) -> Option<(BCurve, [f64; 2])> 
 /// Move a NURBS curve square onto the plane through `origin` with unit `normal`, control point by
 /// control point: the curve's own projection, since that is affine. Returns how far off the plane
 /// its control points were at most, so no point of the curve was further, and the length of their
-/// polygon, which the curve's is no longer than. `None` for a curve in no NURBS form.
+/// polygon, which the curve's is no longer than, each rounded up. `None` for a curve in no NURBS
+/// form.
 fn on_plane(curve: &mut BCurve, origin: Vec3, normal: Vec3) -> Option<(f64, f64)> {
-    let (mut gap, mut length, mut last) = (0.0_f64, 0.0, None::<Vec3>);
+    let (mut gap, mut length, mut last, mut points_placed) = (0.0_f64, 0.0, None::<Vec3>, 0_usize);
     let mut place = |p: Vec3| {
         let off = (p - origin).dot(normal);
         let foot = p - normal * off;
-        gap = gap.max(off.abs());
+        gap = gap.max(off.abs() + gamma(16) * (p - origin).len());
         length += last.replace(foot).map_or(0.0, |l| (foot - l).len());
+        points_placed += 1;
         foot
     };
     match curve {
@@ -5300,6 +5425,7 @@ fn on_plane(curve: &mut BCurve, origin: Vec3, normal: Vec3) -> Option<(f64, f64)
         }
         _ => return None,
     }
+    let length = length * (1.0 + gamma(points_placed.saturating_add(16)));
     (gap.is_finite() && length.is_finite()).then_some((gap, length))
 }
 
@@ -5669,13 +5795,45 @@ pub(crate) fn angular_sign(a: &[[f64; 2]]) -> Option<i8> {
     Some(sign)
 }
 
+/// The angles two of a loop's `pieces` reach, each widened by the larger pad, save where two one
+/// after the other running the same way meet at their shared end only. `all` and `most`: see
+/// [`overlapping_pairs`].
+fn shared_arcs(pieces: &[Piece], all: usize, most: usize) -> Option<Vec<[f64; 2]>> {
+    let n = pieces.len();
+    let mut arcs = Vec::new();
+    for (i, j) in overlapping_pairs(pieces, all, most)? {
+        let (Some(p), Some(q)) = (pieces.get(i), pieces.get(j)) else { continue };
+        let next = j == i + 1 || (i == 0 && j + 1 == n);
+        if next && p.runs.is_some() && p.runs == q.runs {
+            continue;
+        }
+        arcs.extend(overlap(p.arc, q.arc).into_iter().map(|a| padded(a, p.pad.max(q.pad))));
+    }
+    Some(arcs)
+}
+
+/// Pairs of pieces [`overlapping_pairs`] names one by one, before it names only those that count.
+const ALL_PAIRS: usize = 200_000;
+/// Most pairs it names at all.
+const MOST_PAIRS: usize = 2_000_000;
+/// How many pieces that reach as far as a piece, with as wide a pad, make it needless: more than
+/// the piece's own copy a turn away and the two pieces next to another on its loop, which
+/// [`shared_arcs`] may pass over.
+const REACHED_BY_OTHERS: u8 = 4;
+
 /// The pairs `(i, j)`, `i < j`, of pieces whose arcs may share an angle ([`overlap`]), found by a
 /// sweep over the arcs' starts instead of every pair: each arc (under half a turn) is laid on the
 /// line from its start taken in `[0, 2π)`, and once more a turn before and after, so two arcs
 /// that meet across a whole turn meet there too; sorted by start, an arc meets those still open
 /// when it starts (an end at its start included). Every pair [`overlap`] finds is among them; the
 /// work is the sort and the pairs, not the square of the pieces.
-fn overlapping_pairs(pieces: &[Piece]) -> Vec<(usize, usize)> {
+///
+/// A rim that runs to and fro over the same angles has nearly the square of its pieces in pairs.
+/// Past `all` of them only the pairs that count are named: the angles an arc shares with those
+/// open at its start all begin there, so the one that reaches farthest, with the widest pad,
+/// blocks what the others do, and an open arc that [`REACHED_BY_OTHERS`] others reach past is left
+/// out. What the pairs block together stays the same. `None` past `most` pairs.
+fn overlapping_pairs(pieces: &[Piece], all: usize, most: usize) -> Option<Vec<(usize, usize)>> {
     let mut laid: Vec<(f64, f64, usize)> = Vec::new();
     for (i, p) in pieces.iter().enumerate() {
         let [a, b] = p.arc;
@@ -5690,16 +5848,49 @@ fn overlapping_pairs(pieces: &[Piece]) -> Vec<(usize, usize)> {
     laid.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut open: Vec<(f64, usize)> = Vec::new();
     let mut pairs = std::collections::BTreeSet::new();
-    for (start, end, i) in laid {
+    for &(start, end, i) in &laid {
         open.retain(|(e, _)| *e >= start);
         for &(_, j) in &open {
             if i != j {
                 pairs.insert((i.min(j), i.max(j)));
             }
         }
+        if pairs.len() > all {
+            return pairs_that_count(pieces, &laid, most);
+        }
         open.push((end, i));
     }
-    pairs.into_iter().collect()
+    Some(pairs.into_iter().collect())
+}
+
+/// [`overlapping_pairs`] past the pairs it names one by one, over the arcs `laid` by their starts.
+fn pairs_that_count(pieces: &[Piece], laid: &[(f64, f64, usize)], most: usize) -> Option<Vec<(usize, usize)>> {
+    // Each open arc: its end, its pad, its piece, and how many open arcs reach past it.
+    let mut open: Vec<(f64, f64, usize, u8)> = Vec::new();
+    let mut pairs = Vec::new();
+    for &(start, end, i) in laid {
+        let pad = pieces.get(i)?.pad;
+        open.retain(|(e, ..)| *e >= start);
+        pairs.extend(open.iter().filter(|o| o.2 != i).map(|o| (i.min(o.2), i.max(o.2))));
+        if pairs.len() > most {
+            return None;
+        }
+        let mut past = 0u8;
+        for (e, p, _, by) in &mut open {
+            if *e >= end && *p >= pad {
+                past = past.saturating_add(1);
+            } else if *e <= end && *p <= pad {
+                *by = by.saturating_add(1);
+            }
+        }
+        open.retain(|(.., by)| *by < REACHED_BY_OTHERS);
+        if past < REACHED_BY_OTHERS {
+            open.push((end, pad, i, past));
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    Some(pairs)
 }
 
 /// The angles two arcs both reach (none, one arc, or two where they meet round both ends).
@@ -5980,5 +6171,49 @@ mod tests {
         assert!(new_u0 > 0.4);
         let shifted_pc = given.pcurves[0][0].as_ref().unwrap();
         assert_eq!(super::super::pcurve_span(shifted_pc, 0), Some([1.01, 1.4]));
+    }
+}
+
+#[cfg(test)]
+mod shared_arc_tests {
+    use super::*;
+
+    /// The pairs that count block the angles all pairs do, over loops of pieces strewn round the
+    /// axis (few open at once, many, and pads of their own), and far fewer are named where the
+    /// pieces run to and fro over the same angles; past the most pairs none are.
+    #[test]
+    fn the_pairs_that_count_block_what_all_pairs_do() {
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            f64::from((seed >> 40) as u32) / f64::from(1u32 << 24)
+        };
+        let piece = |arc: [f64; 2], pad: f64, runs: Option<i8>| Piece { arc, pad, runs, on: [0.0, 1.0], heights: [0.0, 0.0], points: Vec::new() };
+        let everything = usize::MAX;
+        for (count, width) in [(12, 0.3), (60, 0.2), (400, 0.02), (400, 1.5)] {
+            for one_pad in [true, false] {
+                let mut pieces = Vec::new();
+                for _ in 0..count {
+                    let a = next() * 20.0 - 10.0;
+                    let pad = if one_pad { 1e-4 } else { 1e-2 * next() };
+                    let runs = [None, Some(1), Some(-1), Some(1)][(next() * 4.0) as usize];
+                    pieces.push(piece([a, a + width * next()], pad, runs));
+                }
+                let all = Blocked { arcs: shared_arcs(&pieces, everything, everything).unwrap() };
+                let some = Blocked { arcs: shared_arcs(&pieces, 0, everything).unwrap() };
+                for k in 0..5_000 {
+                    let angle = f64::from(k) * TAU / 5_000.0;
+                    assert_eq!(all.clear(angle), some.clear(angle), "{count} {width} {angle}");
+                }
+            }
+        }
+        // 2,000 passes over a hundredth of a turn.
+        let to_and_fro: Vec<Piece> = (0..2_000).map(|k| piece([0.0, 0.06], 1e-4, Some(if k % 2 == 0 { 1 } else { -1 }))).collect();
+        assert_eq!(overlapping_pairs(&to_and_fro, everything, everything).unwrap().len(), 1_999_000);
+        let some = overlapping_pairs(&to_and_fro, 1_000, everything).unwrap();
+        assert!(some.len() < 20_000, "{}", some.len());
+        let blocked = Blocked { arcs: shared_arcs(&to_and_fro, 1_000, everything).unwrap() };
+        assert!(!blocked.clear(0.03) && blocked.clear(0.07) && blocked.clear(6.2));
+        assert!(overlapping_pairs(&to_and_fro, 1_000, 5_000).is_none());
     }
 }

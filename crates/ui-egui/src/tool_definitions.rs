@@ -3,7 +3,7 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
-pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
+pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
@@ -25,10 +25,16 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
-        Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
-            let separate = *per_axis;
-            let mut fields = vec![Field::binary("scale_type", "Type", per_axis, ["scale.uniform", "scale.per_axis"])];
-            if separate {
+        Kind::Scale { factor, by, factor_x, factor_y, factor_z, size: [size_x, size_y, size_z], .. } => {
+            let now = *by;
+            let mut fields = vec![Field::choice("scale_type", "Type", by, &super::SCALE_TYPES)];
+            if now == super::SCALE_TO_SIZE {
+                fields.extend([
+                    Field::positive("size_x", "X", size_x, "").with_quantity(Quantity::Length),
+                    Field::positive("size_y", "Y", size_y, "").with_quantity(Quantity::Length),
+                    Field::positive("size_z", "Z", size_z, "").with_quantity(Quantity::Length),
+                ]);
+            } else if now == super::SCALE_PER_AXIS {
                 fields.extend([
                     Field::positive("x", "X", factor_x, "").with_quantity(Quantity::Unitless),
                     Field::positive("y", "Y", factor_y, "").with_quantity(Quantity::Unitless),
@@ -55,6 +61,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
             ..
         } => {
             const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
@@ -67,7 +74,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if *direction == 0 && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            let by_vector = *direction == 3;
+            // A wall along a chosen direction is centred on its line.
+            let (by_vector, along_sketch) = (*direction == 3, *direction < 2);
             let mut fields = vec![
                 Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
                     .reveals(&["Axis"]),
@@ -80,10 +88,11 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                     Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
                 ]);
             }
-            fields.extend([
-                Field::positive("thickness", "Thickness", thickness, ""),
-                Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
-            ]);
+            fields.push(Field::positive("thickness", "Thickness", thickness, ""));
+            if along_sketch {
+                fields.push(Field::choice("rib_thickness_side", "ui.rib_thickness_side", thickness_side, &super::RIB_THICKNESS_SIDE_LABELS));
+            }
+            fields.push(Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")));
             let has_distance = *start_mode == 2 || *end_mode == 2;
             for (key, label, mode, offset_key, offset, offset_label, gap_label) in [
                 ("start_mode", "ui.start", start_mode, "start_offset", start_offset, "ui.rib_start_offset", "ui.rib_start_gap"),
