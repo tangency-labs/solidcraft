@@ -226,8 +226,8 @@ pub fn mark_family(family: Family) {
 }
 
 /// Marks `used` on this thread: the families work on a helper thread used, taken there with
-/// [`take_used`], so the evaluation that handed it the work names them too.
-pub fn mark_used(used: Used) {
+/// [`take_used`] ([`Shared`]).
+fn mark_used(used: Used) {
     USED.with(|u| u.set(u.get() | used.0));
 }
 
