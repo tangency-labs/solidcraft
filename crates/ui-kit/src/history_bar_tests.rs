@@ -876,23 +876,100 @@ fn an_unrelated_shared_menu_keeps_offscreen_history_virtualized() {
     assert_eq!(QUIET_READS.with(Cell::get), 1);
 }
 
+/// A step open for editing is drawn stronger than a selected one: a fuller fill and a thicker edge in
+/// the bar's accent.
 #[test]
-fn horizontal_scrollbar_uses_four_point_lane_below_chips() {
+fn a_step_open_for_editing_is_drawn_stronger_than_a_selected_one() {
+    let mut rig = Rig::new(&["A", "B", "C", "D"], 4);
+    rig.marks = vec![
+        (StepState::default(), false),
+        (StepState { selected: true, ..StepState::default() }, false),
+        (StepState { selected: true, editing: true, ..StepState::default() }, false),
+        (StepState { recent: true, ..StepState::default() }, false),
+    ];
+    rig.frame(Vec::new());
+    let (_, output) = rig.output(Vec::new(), Modifiers::NONE);
+    let (rects, _) = painted(&output);
+    let chip = |label: &str| {
+        let rect = Rect::from_center_size(rig.at(&format!("test:{label}")), vec2(28.0, 28.0));
+        rects.iter().find(|r| r.rect == rect).cloned().unwrap_or_else(|| panic!("{label}'s chip is painted"))
+    };
+    let (plain, selected, editing, recent) = (chip("A"), chip("B"), chip("C"), chip("D"));
+    let accent = rig.bar.accent;
+    assert_eq!((selected.fill, selected.stroke.color), (accent.soft, accent.color));
+    assert_eq!((editing.fill, editing.stroke.color), (accent.color.gamma_multiply(0.4), accent.color));
+    assert!(editing.stroke.width > selected.stroke.width && selected.stroke.width >= plain.stroke.width, "a thicker edge");
+    // The last one edited, once closed: the accent edge on the plain fill, finer than the open one.
+    assert_eq!((recent.fill, recent.stroke.color), (plain.fill, accent.color));
+    assert!(recent.stroke.width > plain.stroke.width && recent.stroke.width < editing.stroke.width, "finer than the open one");
+}
+
+#[test]
+fn horizontal_scrollbar_is_grabbed_anywhere_under_the_chips() {
+    let t = Tokens::get();
     let labels = many(40);
+    // The 44-point History bar has a 40-point inner strip. Chips span 6..34. The bar is sensed
+    // from there to one point under the strip, 34..41, and drawn two points thick, 39..41.
+    for under_chips in [1.0, 3.0, 6.5] {
+        let mut rig = Rig::new(&labels, labels.len());
+        rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
+        rig.frame(Vec::new());
+        let first = rig.at("test:S0");
+        let chip_bottom = rig.rect.top() + CHIP_TOP + CHIP_SIZE;
+        // A click one point inside the chip's lower edge still selects it.
+        assert_eq!(rig.click(pos2(first.x, chip_bottom - 1.0)), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }]);
+        let y = chip_bottom + under_chips;
+        let actions = rig.drag(pos2(rig.rect.left() + 20.0, y), pos2(rig.rect.left() + 140.0, y));
+        assert!(actions.is_empty(), "dragging the scrollbar must not select or reorder steps: {actions:?}");
+        rig.frame(Vec::new());
+        assert!(rig.at("test:S0").x < first.x - t.space_16, "a drag {under_chips} points under the chips scrolls the strip");
+    }
+}
+
+#[test]
+fn nothing_under_the_chips_takes_the_pointer_when_all_steps_fit() {
+    let labels = many(3);
     let mut rig = Rig::new(&labels, labels.len());
-    // The 44-point History bar has a 40-point inner strip. Chips span 6..34,
-    // leaving a two-point gap before the scrollbar at 36..40.
     rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
     rig.frame(Vec::new());
     let first = rig.at("test:S0");
-    // Clicking two points above the bottom of the 28-point chip selects it.
-    assert_eq!(rig.click(pos2(first.x, first.y + 12.0)), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }]);
-    // Drag inside the expanded target and outside the two-point idle bar.
-    let bar_y = rig.rect.bottom() - 3.0;
-    let start = pos2(rig.rect.left() + 20.0, bar_y);
-    let end = pos2(rig.rect.left() + 140.0, bar_y);
-    let actions = rig.drag(start, end);
-    assert!(actions.is_empty(), "dragging the scrollbar lane must not select or reorder steps: {actions:?}");
-    rig.frame(Vec::new());
-    assert!(rig.at("test:S0").x < first.x - 20.0, "dragging three points above the bottom scrolls the strip");
+    let at = pos2(rig.rect.left() + 200.0, rig.rect.top() + CHIP_TOP + CHIP_SIZE + 3.0);
+    let press = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    rig.frame(vec![Event::PointerMoved(at)]);
+    rig.frame(vec![press]);
+    rig.frame(vec![Event::PointerMoved(at + vec2(60.0, 0.0))]);
+    assert_eq!(rig.ctx.dragged_id(), None);
+    assert_eq!(rig.at("test:S0"), first);
+}
+
+#[test]
+fn a_names_row_last_edited_has_an_accent_edge_on_its_plain_fill() {
+    let t = Tokens::get();
+    let accent = solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main);
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 24.0));
+    let ctx = egui::Context::default();
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))), ..Default::default() };
+    let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+        let chip = HistoryChip {
+            icon: "extrude",
+            name: "Extrude1",
+            icon_accent: None,
+            selected: false,
+            editing: false,
+            recent: true,
+            hovered: false,
+            dim: false,
+            suppressed: false,
+            error: false,
+            warning: false,
+            reference: false,
+            accent,
+            ink: None,
+        };
+        chip.paint(ui.painter(), rect, HistoryStyle::Names);
+    });
+    let (rects, _) = painted(&output);
+    let row = rects.iter().find(|r| r.rect == rect).unwrap_or_else(|| panic!("the row is painted"));
+    assert_eq!((row.fill, row.stroke.color), (egui::Color32::TRANSPARENT, accent.color));
+    assert!(row.stroke.width > 0.0);
 }

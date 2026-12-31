@@ -10,9 +10,10 @@ use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
-    GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
-    NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap,
+    BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FaceNet,
+    Falloff, FalloffShape, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair,
+    NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove,
+    RemovedKnot, RunGap, WeightedMove,
 };
 
 use crate::{Which, which};
@@ -86,11 +87,39 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.edit_nets(body, edits, limits),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+            Solidcore.edit_nets(body, edits, limits)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = (body, limits);
             Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// `body` with the faces `faces` names (each by its index in the body's record) on their exact
+/// NURBS forms ([`ControlNets::convert_to_nurbs`]): the same topology in the same order, every
+/// point where it was, a face on a B-spline surface already left as it is. The result counts in
+/// the Offset family, as the net edits do: it changes the surfaces of a body's faces in place.
+///
+/// # Errors
+/// [`ConvertRefused`]: no faces, no such face, a blend or sweep face, a face with no exact NURBS
+/// form, a result that fails a test of the kernel's check the body passed, a mesh body, the
+/// kernel's failure.
+pub fn convert_to_nurbs(body: &crate::Body, faces: &[usize]) -> Result<(crate::Body, Vec<FaceConverted>), ConvertRefused> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| ConvertRefused::Failed(e.to_string()))?;
+            Solidcore.convert_to_nurbs(body, faces)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, faces);
+            Err(ConvertRefused::NoRecord)
         }
     }
 }
@@ -106,7 +135,10 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
     crate::result_versions::mark_family(crate::result_versions::Family::Make);
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.sheet_from_net(net),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[], OpKind::ControlNets.name()).map_err(|e| NetSheetRefused::Failed(e.to_string()))?;
+            Solidcore.sheet_from_net(net)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = net;
@@ -120,13 +152,16 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
 ///
 /// # Errors
 /// As [`solidcraft_kernel_api::ControlNets::field_face`].
-pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<crate::Body, NetEditRefused> {
+pub fn field_face(body: &crate::Body, face: usize, field: &FaceField, keep_directions: bool) -> Result<crate::Body, NetEditRefused> {
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.field_face(body, face, field),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[body], OpKind::ControlNets.name()).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+            Solidcore.field_face(body, face, field, keep_directions)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
-            let _ = (body, field);
+            let _ = (body, field, keep_directions);
             Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
         }
     }
@@ -145,6 +180,46 @@ pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: F
         Which::Stub => {
             let _ = (body, moves, locks);
             Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// `field` with each of `moves` added (the moves of an Edit Face that follow an expression), as
+/// [`solidcraft_kernel_api::ControlNets::field_plus`] adds them.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::field_plus`].
+pub fn field_plus(field: &FaceField, moves: &[WeightedMove]) -> Result<FaceField, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.field_plus(field, moves),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (field, moves);
+            Err(NetEditRefused::Unsupported)
+        }
+    }
+}
+
+/// The points a move of `picks` with `falloff` takes on a net, each with its weight, as
+/// [`solidcraft_kernel_api::ControlNets::soft_points`] finds them.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::soft_points`].
+pub fn soft_points(
+    count: [usize; 2],
+    ties: &[Vec<[usize; 2]>],
+    picks: &[[usize; 2]],
+    falloff: Falloff,
+    locks: FieldLocks,
+) -> Result<Vec<([usize; 2], f64)>, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.soft_points(count, ties, picks, falloff, locks),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (count, ties, picks, falloff, locks);
+            Err(NetEditRefused::Unsupported)
         }
     }
 }
