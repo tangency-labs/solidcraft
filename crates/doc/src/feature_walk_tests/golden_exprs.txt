@@ -370,6 +370,11 @@ sweep_square_to_faces
     Angle to Faces = sweep.angle (Angle)
     Twist = sweep.twist (Angle)
   expressions: sweep.angle, sweep.twist
+sweep_short_of_path_ends
+  inputs:
+    Start offset = sweep.start_offset (Length)
+    End offset = sweep.end_offset (Length)
+  expressions: sweep.start_offset, sweep.end_offset
 shell
   inputs:
     Thickness = shell.thickness (Length)

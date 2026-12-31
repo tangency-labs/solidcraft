@@ -123,11 +123,25 @@ pub struct SweepOptions {
     pub rails: Vec<Vec<Vec3>>,
     /// How the rails reshape the profile.
     pub rail_fit: RailFit,
+    /// How far the profile is turned about the path from where an orientation direction has it, where
+    /// the path starts and where it ends (radians, right hand about the direction of travel). A
+    /// corner turns the profile off the direction and the run after it turns it back evenly: 0 at
+    /// both, but for a path cut short along such a run (`trimmed_sweep`). Only
+    /// [`SweepOrientation::Direction`] reads it.
+    pub off_direction: [f64; 2],
 }
 
 impl Default for SweepOptions {
     fn default() -> Self {
-        SweepOptions { orientation: SweepOrientation::Perpendicular, lean: 0.0, twist: 0.0, scale: 1.0, rails: Vec::new(), rail_fit: RailFit::Scale }
+        SweepOptions {
+            orientation: SweepOrientation::Perpendicular,
+            lean: 0.0,
+            twist: 0.0,
+            scale: 1.0,
+            rails: Vec::new(),
+            rail_fit: RailFit::Scale,
+            off_direction: [0.0; 2],
+        }
     }
 }
 
@@ -204,6 +218,9 @@ impl SweepOptions {
             && !(runs.iter().all(|r| (2..=Self::MAX_STATIONS).contains(&r.len()) && r.iter().all(|s| s.frame().is_some() && s.at.is_finite())))
         {
             return Err(KernelError::Invalid("the sweep's stations on the faces are out of range".into()));
+        }
+        if !self.off_direction.iter().all(|a| a.is_finite()) {
+            return Err(KernelError::Invalid("the turns off a sweep's direction must be numbers".into()));
         }
         if let SweepOrientation::Direction(d) = self.orientation
             && !(d.is_finite() && length(d) > 1e-9 && length(d) < 1e9)

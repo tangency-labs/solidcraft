@@ -2468,6 +2468,21 @@ pub fn sweep_whole_sides(
     refused("sweep whole sides")
 }
 
+/// The profile's plane, the path and the options of a sweep along `path` that stops `short` of the
+/// path's start and of its end, each distance a length along it, for `sweep_with` and `sweep_whole_sides`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn trimmed_sweep(
+    _plane: &Plane,
+    _region: &Region2,
+    _path: &[PathSeg],
+    _ctl: &SweepOptions,
+    _short: [f64; 2],
+) -> Result<(Plane, Vec<PathSeg>, SweepOptions)> {
+    refused("trimmed sweep")
+}
+
 /// `sweep` with sweep options. The default options are exactly `sweep`; a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
 ///

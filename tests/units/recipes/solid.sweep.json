@@ -3,6 +3,87 @@
     "call": {
       "command": "solid.sweep",
       "params": {
+        "end_offset": "$V",
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path",
+        "sketch": "Prof"
+      }
+    },
+    "field": ".end_offset",
+    "note": "the path runs 4 in down the X axis, so its body ends 0.25 in short of X -4 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": -95.25,
+        "text": -95.25,
+        "unit": -95.25
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Prof",
+          "plane": "YZ"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "-4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
         "face": [
           0,
           "$V",
@@ -184,6 +265,87 @@
       "text": "refused",
       "units": "takes no units",
       "why": "call step 1 (solid.sweep): invalid parameters for `solid.sweep`: profile point must be [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Prof",
+          "plane": "YZ"
+        }
+      },
+      {
+        "command": "sketch.circle.center",
+        "params": {
+          "center": [
+            0,
+            0
+          ],
+          "radius": "1 in"
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "name": "Path",
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "ids": [
+            "l1"
+          ],
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "4 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.finish",
+        "params": {}
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sweep",
+      "params": {
+        "path": [
+          "l1"
+        ],
+        "path_sketch": "Path",
+        "sketch": "Prof",
+        "start_offset": "$V"
+      }
+    },
+    "field": ".start_offset",
+    "note": "the path runs 4 in up the X axis, so its body begins at 0.25 in",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
     },
     "setup": [
       {

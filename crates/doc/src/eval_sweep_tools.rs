@@ -32,11 +32,15 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         rails,
         rail_fit,
         whole_curves,
+        start_offset,
+        end_offset,
         ..
     } = &f.kind
     else {
         return Ok(None);
     };
+    let offset = |e: &Option<crate::Expr>| e.as_ref().map_or(Ok(0.0), |e| val(vals, e, Kind::Length));
+    let short = [offset(start_offset)?, offset(end_offset)?];
     // The rails the sweep is built along: none where they run beside the path and are asked to be
     // left out.
     let rails_for = |start: Vec3, path: &[kernel::PathSeg]| -> Result<Option<&[crate::SweepRail]>> {
@@ -67,7 +71,7 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         let turn = sweep_faces::turn(doc, st, vals, f.component, orientation, twist.as_ref(), PathOn::Segs(&segs))?;
         return along_rails(doc, st, rails, f.component, path_start, &[rail_plane(&ss.plane)], |rails| {
             let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
-            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+            regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves, short)?))).collect()
         })
         .map(Some);
     }
@@ -105,9 +109,13 @@ pub(super) fn tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
         let ctl = sweep_control(vals, &turn, scale, rails, *rail_fit)?;
         // A path through 3D sketch curves: its drawn splines exactly, the rest as points.
         if let Some(path) = &points {
+            if short != [0.0; 2] {
+                let segs = kernel::path_segs(path)?;
+                return regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, false, short)?))).collect();
+            }
             return regions.iter().map(|r| Ok(tool(r, kernel::sweep_point_path_with(&ss.plane, r, path, &ctl)?))).collect();
         }
-        regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves)?))).collect()
+        regions.iter().map(|r| Ok(tool(r, swept_region(ss, r, &segs, &ctl, *whole_curves, short)?))).collect()
     })
     .map(Some)
 }
@@ -223,6 +231,8 @@ mod tests {
             operation: Operation::NewBody,
             targets: Vec::new(),
             whole_curves: false,
+            start_offset: None,
+            end_offset: None,
         };
         let sweep = doc.add_feature(kind, None).unwrap();
         let mut model = Model::new();

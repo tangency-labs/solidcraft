@@ -26990,16 +26990,27 @@ fn centered_extrude(
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
 /// or ellipse (and of lines in one straight line) is one wall, as Extrude's walls are (#11687): a
 /// profile with a fit spline through five points made four walls of it, each joint an edge. A
-/// sweep saved before keeps a wall per segment, so its stored face names resolve.
-fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &kernel::SweepOptions, whole_curves: bool) -> Result<Body> {
+/// sweep saved before keeps a wall per segment, so its stored face names resolve. `short`: how far
+/// the sweep stops short of the path's start and of its end (#37695).
+fn swept_region(
+    ss: &SolvedSketch,
+    r: &Region2,
+    segs: &[kernel::PathSeg],
+    ctl: &kernel::SweepOptions,
+    whole_curves: bool,
+    short: [f64; 2],
+) -> Result<Body> {
+    // Without a distance, the profile and the path as they always were.
+    let trimmed = if short == [0.0; 2] { None } else { Some(kernel::trimmed_sweep(&ss.plane, r, segs, ctl, short)?) };
+    let (plane, segs, ctl) = trimmed.as_ref().map_or((&ss.plane, segs, ctl), |(plane, kept, ctl)| (plane, kept.as_slice(), ctl));
     if !whole_curves {
-        return Ok(kernel::sweep_with(&ss.plane, r, segs, ctl)?);
+        return Ok(kernel::sweep_with(plane, r, segs, ctl)?);
     }
     let curves = crate::config::ExactSketchCurves::new(ss);
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
     };
-    Ok(kernel::sweep_whole_sides(&ss.plane, r, segs, ctl, &one_curve)?)
+    Ok(kernel::sweep_whole_sides(plane, r, segs, ctl, &one_curve)?)
 }
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
@@ -29731,7 +29742,7 @@ pub(crate) fn sweep_control(
         None => 1.0,
     };
     let Turn { orientation, lean, twist } = turn.clone();
-    let ctl = kernel::SweepOptions { orientation, lean, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
+    let ctl = kernel::SweepOptions { orientation, lean, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit), ..kernel::SweepOptions::default() };
     ctl.check()?;
     Ok(ctl)
 }
