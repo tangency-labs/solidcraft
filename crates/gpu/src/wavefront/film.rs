@@ -96,7 +96,7 @@ pub fn render_linear_scanlines(
             }
             for _ in 0..options.samples {
                 cancel.check()?;
-                run.pass().map_err(device_error)?;
+                run.tile_pass().map_err(device_error)?;
             }
             cancel.check()?;
             let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
@@ -161,15 +161,15 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
+        cancel,
     )
-    .map_err(device_error)?;
+    .map_err(core_setup_error)?;
     Ok((run, studio, sun, rgb, glass))
 }
 
 // Tiled Final is opt-in. The shared native memory ledger, the local
 // working/encode estimate and each negotiated GPU binding still apply.
 pub(super) const TILED_WORK_LIMIT: u64 = 2048 << 20;
-pub(super) const TILED_GEOMETRY_TRIANGLES: u64 = 1_250_000;
 const _: () = assert!(super::LIMITS.max_dimension <= 8192);
 
 /// Route a native image job to bounded film tiles without changing the
@@ -231,7 +231,9 @@ impl ImageExecutor for TiledExecutor {
         a.encoded_limit = pixels * 8 + 65536;
         a.pixel_scratch_bytes += pixels * 4 + plan.scanline_band_bytes();
         a.preparation_bytes += u64::from(request.width) * 16 + 4096;
-        a.estimated_total_bytes = a.geometry_bytes + a.pixel_scratch_bytes + a.preparation_bytes + a.encoded_limit + full_exr;
+        a.estimated_total_bytes =
+            super::geometry_admission::total_bytes([a.geometry_bytes, a.pixel_scratch_bytes, a.preparation_bytes, a.encoded_limit, full_exr])
+                .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film memory estimate overflow"))?;
         if a.estimated_total_bytes > TILED_WORK_LIMIT {
             return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra tiled film exceeds its bounded encode and working memory"));
         }
@@ -428,7 +430,7 @@ impl TiledWork {
                 run.reset_tile(&camera, w * h).map_err(device_error)?;
                 state.request = Some(request);
             }
-            run.pass().map_err(device_error)?;
+            run.tile_pass().map_err(device_error)?;
             if matches!(run.sample, 3 | 12) {
                 let request = state.request.as_ref().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional checkpoint raster"))?;
                 let raw = run.snapshot().map_err(device_error)?;
@@ -521,7 +523,7 @@ impl ImageWork for TiledWork {
         }
         let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
-            run.pass().map_err(device_error)?;
+            run.tile_pass().map_err(device_error)?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }
