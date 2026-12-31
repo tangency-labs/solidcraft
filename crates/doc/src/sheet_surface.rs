@@ -17,7 +17,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
-use crate::{DocError, Result};
+use crate::{DocError, Result, SurfaceSheet};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
 /// own lists names: [`DocError::Missing`] where the list has no such entry, never a panic.
@@ -368,7 +368,12 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], joints: &[Joint
     // each piece's corner there part of the way to it, the panel's and the zone's to two places,
     // and the folded pieces would not meet (#37952).
     let lines: Vec<[Vec2; 2]> = dev.zones.iter().flat_map(|z| [z.near, z.far]).collect();
-    let onto = |l: &Loop2| Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&l.segs, &lines, ON_LINE, ON_GRID) };
+    // An edge shorter than the planar booleans' vertices reach goes before that: they lost the
+    // panel or the bend it ran into (#41748).
+    let onto = |l: &Loop2| {
+        let segs = cad_geom::sketch::loop_without_short_pieces(&l.segs, ON_LINE);
+        Loop2 { segs: cad_geom::sketch::loop_corners_onto_lines(&segs, &lines, ON_LINE, ON_GRID) }
+    };
     let cuts: Vec<Region2> =
         dev.cuts.iter().map(|c| on_grid(&Region2 { outer: onto(&c.outer), holes: c.holes.iter().map(&onto).collect() })).collect();
     let (inside, across): (Vec<&Region2>, Vec<&Region2>) = cuts.iter().partition(|c| pieces.geometry.iter().any(|(_, r)| holds_clear(r, c)));
@@ -440,6 +445,18 @@ fn halved(mut pieces: Pieces, work: &mut FlatWork) -> Pieces {
     Regions { geometry, origins }
 }
 
+/// Closes the outlines of `regions` where a boolean left them open: where two cuts' outlines cross
+/// at a corner of each, a hair apart, it takes the corners for one and leaves the curves short of
+/// each other, and the folded faces would not close there (#41748). A gap in the flat grows on the
+/// outside of a bend, so one of a tenth of what the sew joins ([`CLEAR`]) is closed already.
+fn ends_met(regions: &mut [Region2]) {
+    let met = |l: &mut Loop2| l.segs = cad_geom::sketch::loop_with_ends_met(&l.segs, 0.1 * CLEAR, ON_LINE);
+    for r in regions {
+        met(&mut r.outer);
+        r.holes.iter_mut().for_each(met);
+    }
+}
+
 /// `pieces` less `cuts`, joined first: what each piece leaves, each a piece of the same kind.
 fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Result<Pieces> {
     if !charge_sources(work, pieces.origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 1, false) {
@@ -448,12 +465,14 @@ fn cut_from(mut pieces: Pieces, cuts: &[&Region2], work: &mut FlatWork) -> Resul
     if cuts.is_empty() {
         return Ok(pieces);
     }
-    let cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    let mut cuts = stage("joining what is cut from the flat", planar_union(Regions::unknown(cuts.iter().map(|c| (*c).clone()).collect()), work))?;
+    ends_met(&mut cuts.geometry);
     let mut out = Vec::with_capacity(pieces.geometry.len());
     let mut origins = Vec::new();
     for (k, (piece, region)) in pieces.geometry.into_iter().enumerate() {
         let source = pieces.origins.get(k).cloned().unwrap_or_else(|| RegionOrigins::unknown(&region));
-        let cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        let mut cut = stage("cutting the flat", boolean_past_holes(&[region], &cuts.geometry, BoolOp::Cut, &[source], &cuts.origins, work))?;
+        ends_met(&mut cut.geometry);
         out.extend(cut.geometry.into_iter().map(|r| (piece, r)));
         origins.extend(cut.origins);
     }
@@ -678,9 +697,26 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
     Ok(stage("joining the sheet's pieces", put_back(joined, carried, work))?.geometry)
 }
 
+impl SurfaceSheet {
+    /// On the shown flat, one entry per bend in bend order. A slot can split the center line
+    /// into several stretches within one box. A cut that takes the entire zone leaves `None`.
+    pub fn bend_zone_bounds(&self) -> Vec<Option<Aabb2>> {
+        // Use the same grid and exact queries as the flat. Reading its boundaries
+        // keeps even the holes carried past the booleans in `join_pieces` out of
+        // the boolean's size cap.
+        let clip = cad_geom::profile::RegionClip { close: CLOSE, on_grid: ON_GRID, crossings, contains: region_holds };
+        let mut boxes = Vec::with_capacity(self.bends.len());
+        for bend in &self.bends {
+            let bounds = clip.bounds(&on_grid(&bend.zone), &self.regions);
+            boxes.push((!bounds.is_empty()).then_some(bounds));
+        }
+        boxes
+    }
+}
+
 /// How long (mm) an edge two pieces of the flat share must be to join them: far longer than the
 /// booleans' rounding at the corners of a union, far shorter than any edge a sheet is drawn with.
-const SHARED: f64 = 1e-4;
+pub(crate) const SHARED: f64 = 1e-4;
 
 /// How a flange laid out in a hole meets another piece of the flat where nothing joins them (see
 /// [`refuse_overlaps`]).
@@ -999,7 +1035,7 @@ fn loop_box(l: &Loop2) -> Aabb2 {
 }
 
 /// Whether box `b` meets none of `of`.
-fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
+pub(crate) fn boxes_clear(b: &Aabb2, of: &[Aabb2]) -> bool {
     of.iter().all(|o| b.max.x < o.min.x || o.max.x < b.min.x || b.max.y < o.min.y || o.max.y < b.min.y)
 }
 
@@ -1220,6 +1256,10 @@ pub(crate) fn planar_union(mut regions: Regions, work: &mut FlatWork) -> Result<
                 Some(b) => next.push(planar_boolean(&a.geometry, &b.geometry, BoolOp::Union, &a.origins, &b.origins, work)?),
                 None => next.push(a),
             }
+        }
+        // The next round refuses an outline this one left open (#41748).
+        if next.len() > 1 {
+            next.iter_mut().for_each(|g| ends_met(&mut g.geometry));
         }
         groups = next;
     }

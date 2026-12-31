@@ -132,7 +132,7 @@ impl Rigid {
     }
 
     /// The curve moved; `None` for one on a blend by its definition ([`moved`]).
-    fn curve(&self, c: &Curve) -> Option<Curve> {
+    pub(crate) fn curve(&self, c: &Curve) -> Option<Curve> {
         Some(match c {
             Curve::Line { start, end } => Curve::Line { start: self.point(*start), end: self.point(*end) },
             Curve::Circle { frame, radius } => Curve::Circle { frame: self.frame(frame)?, radius: *radius },
@@ -152,7 +152,7 @@ impl Rigid {
 
     /// The surface moved; `None` for a blend by its definition, which the kernel moves with its
     /// net ([`moved`]).
-    fn surface(&self, s: &Surface) -> Option<Surface> {
+    pub(crate) fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
                 let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;
@@ -179,7 +179,7 @@ impl Rigid {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             // The revolution's own placement is composed with the motion; profile and axis stay
             // where the producer put them.
@@ -223,6 +223,12 @@ impl Rigid {
     /// their definition move by any rigid motion.
     pub fn is_exact(&self) -> bool {
         self.exact()
+    }
+
+    /// Whether this motion moves by at most [`NEAR`] and its rotation's entries are at most 1.5,
+    /// so it takes no record that is [`near_origin`] past the ceiling.
+    pub fn is_short(&self) -> bool {
+        near(self.translation) && self.rotation.iter().flatten().all(|r| r.abs() <= 1.5)
     }
 
     fn stored_point_fits(&self, p: [f64; 3]) -> bool {
@@ -288,7 +294,11 @@ impl Rigid {
             }
             Surface::BallPatch { center, .. } => self.stored_point_fits(*center),
             Surface::Spline { points, .. } => points.iter().flatten().all(|p| self.stored_point_fits(*p)),
-            Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
+            // (a net that is no surface is not stored: [`Self::surface`] gives `None`)
+            Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+                solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h))
+                    .map_or(true, |net| net.iter().flatten().all(|[x, y, z, _]| fits(*x) && fits(*y) && fits(*z)))
+            }
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
             Surface::Sweep { definition } => {
@@ -368,7 +378,7 @@ impl Rigid {
         Some(PlaneSupportRecord { origin: self.point(p.origin), x_axis, y_axis, uv_scale })
     }
 
-    fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {
+    pub(crate) fn support(&self, s: &SupportRecord) -> Option<SupportRecord> {
         Some(match s {
             SupportRecord::Nurbs { kind, form, revolution, plane } => SupportRecord::Nurbs {
                 kind: *kind,
@@ -396,7 +406,7 @@ impl Rigid {
         }
     }
 
-    fn nurbs_surface(&self, f: &NurbsSurfaceRecord) -> Option<NurbsSurfaceRecord> {
+    pub(crate) fn nurbs_surface(&self, f: &NurbsSurfaceRecord) -> Option<NurbsSurfaceRecord> {
         let weights = weights_of(f.weights.as_deref(), f.points.len())?;
         Some(NurbsSurfaceRecord { points: f.points.iter().enumerate().map(|(i, p)| self.stored(*p, weights(i))).collect(), ..f.clone() })
     }
@@ -478,6 +488,63 @@ pub fn within_coordinate_ceiling(brep: &Brep, motion: &Rigid) -> bool {
         && brep.faces.iter().all(|f| motion.surface_fits(&f.surface) && f.nurbs.as_ref().is_none_or(|n| motion.surface_fits(n)))
 }
 
+/// A coordinate up to which [`near_origin`] and [`Rigid::is_short`] hold, far below
+/// [`COORDINATE_CEILING`].
+const NEAR: f64 = 1e8;
+
+/// A homogeneous control point's weight up to which [`near_origin`] holds.
+const NEAR_WEIGHT: f64 = 1e3;
+
+fn near(p: [f64; 3]) -> bool {
+    p.into_iter().all(|x| x.abs() <= NEAR)
+}
+
+fn near_homogeneous(h: [f64; 4]) -> bool {
+    near([h[0], h[1], h[2]]) && h[3].abs() <= NEAR_WEIGHT
+}
+
+/// Whether every number of `brep` that [`within_coordinate_ceiling`] moves is so small that no
+/// motion with [`Rigid::is_short`] can take it past the ceiling: what is stored is at most
+/// `3 * 1.5 * NEAR + NEAR_WEIGHT * NEAR` for a control point, and less for every other form. It
+/// does not depend on the motion, so a part dragged through a design is walked once, not at every
+/// step (#35177).
+pub fn near_origin(brep: &Brep) -> bool {
+    brep.vertices.iter().all(|v| near(v.point))
+        && brep.edges.iter().all(|e| curve_near(&e.curve) && e.nurbs.as_ref().is_none_or(|n| curve_near(n)))
+        && brep.faces.iter().all(|f| surface_near(&f.surface) && f.nurbs.as_ref().is_none_or(|n| surface_near(n)))
+}
+
+/// [`Rigid::curve_fits`]'s numbers, before the motion.
+fn curve_near(c: &Curve) -> bool {
+    match c {
+        Curve::Line { start, end } => near(*start) && near(*end),
+        Curve::Circle { frame, .. } | Curve::Ellipse { frame, .. } => near(frame.origin),
+        Curve::Polyline { points } | Curve::Spline { points, .. } => points.iter().all(|p| near(*p)),
+        Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|h| near_homogeneous(*h)),
+        Curve::SurfaceIntersection { surfaces, leader, .. } => surfaces.iter().all(|s| surface_near(s)) && curve_near(leader),
+    }
+}
+
+/// [`Rigid::surface_fits`]'s numbers, before the motion.
+fn surface_near(s: &Surface) -> bool {
+    match s {
+        Surface::Plane { origin, u_axis, v_axis } => near(*origin) && near(*u_axis) && near(*v_axis),
+        Surface::PlaneThrough { origin, u_point, v_point } => near(*origin) && near(*u_point) && near(*v_point),
+        Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } | Surface::Sphere { frame, .. } | Surface::Torus { frame, .. } => {
+            near(frame.origin)
+        }
+        Surface::BallPatch { center, .. } => near(*center),
+        Surface::Spline { points, .. } => points.iter().flatten().all(|p| near(*p)),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| near_homogeneous(*h)),
+        Surface::PlacedRevolution { matrix, .. } => matrix.iter().all(|column| near_homogeneous(*column)),
+        Surface::Blend { .. } => true,
+        Surface::Sweep { definition } => {
+            let SweepMotion::Screw { origin, .. } = &definition.motion;
+            curve_near(&definition.profile) && near(*origin) && definition.normal_offset.is_none_or(|offset| offset.points.into_iter().all(near))
+        }
+    }
+}
+
 /// `a · b` of column-major 4×4 matrices.
 fn compose(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
     let mut out = [[0.0; 4]; 4];
@@ -521,7 +588,7 @@ pub fn moved(brep: &Brep, motion: &Rigid) -> Option<Brep> {
             Err(e) => {
                 log::warn!("face {i} of a moved record keeps its net alone: its offset's bound was not proved again ({e})");
                 if let Some(net) = f.nurbs.take() {
-                    f.surface = net;
+                    f.surface = net.into_inner();
                 }
             }
         }
@@ -535,21 +602,11 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
     let mut out = brep.clone();
     for f in &mut out.faces {
         f.surface = motion.surface(&f.surface)?;
-        f.nurbs = match &f.nurbs {
-            Some(n) => Some(motion.surface(n)?),
+        f.nurbs = match f.nurbs.as_deref() {
+            Some(n) => Some(motion.surface(n)?.into()),
             None => None,
         };
-        // A procedural blend's net is the face's NURBS form: its bound takes in the rounding of
-        // moving it, as the kernel's move does.
-        if let Surface::Blend { definition } = &mut f.surface
-            && let BlendDefinition::Procedural(d) = definition.as_mut()
-        {
-            d.bound = widened(d.bound, face_net(f.nurbs.as_ref()?)?);
-        }
-        // So is a screw sweep's.
-        if let Surface::Sweep { definition } = &mut f.surface {
-            definition.bound = widened(definition.bound, face_net(f.nurbs.as_ref()?)?);
-        }
+        take_in_rounding(&mut f.surface, f.nurbs.as_deref())?;
     }
     for e in &mut out.edges {
         // An edge on a blend or sweep by its definition is the kernel's: its curve's copy of the
@@ -559,8 +616,8 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
             return None;
         }
         e.curve = motion.curve(&e.curve)?;
-        e.nurbs = match &e.nurbs {
-            Some(n) => Some(motion.curve(n)?),
+        e.nurbs = match e.nurbs.as_deref() {
+            Some(n) => Some(motion.curve(n)?.into()),
             None => None,
         };
     }
@@ -568,6 +625,22 @@ pub(crate) fn moved_record(brep: &Brep, motion: &Rigid) -> Option<Brep> {
         v.point = motion.point(v.point);
     }
     Some(out)
+}
+
+/// The bound of a face's definition `surface`, moved with its `net`: a procedural blend's net is
+/// the face's NURBS form, and its bound takes in the rounding of moving it, as the kernel's move
+/// does; so does a screw sweep's. Other surfaces have no such bound and stay as they are.
+pub(crate) fn take_in_rounding(surface: &mut Surface, net: Option<&Surface>) -> Option<()> {
+    let bound = match surface {
+        Surface::Blend { definition } => match definition.as_mut() {
+            BlendDefinition::Procedural(d) => &mut d.bound,
+            _ => return Some(()),
+        },
+        Surface::Sweep { definition } => &mut definition.bound,
+        _ => return Some(()),
+    };
+    *bound = widened(*bound, face_net(net?)?);
+    Some(())
 }
 
 /// Whether `brep` is `source` moved by `motion`, whatever made it: the same record, its vertices
@@ -596,14 +669,14 @@ pub(crate) fn is_moved(brep: &Brep, source: &Brep, motion: &Rigid) -> bool {
 /// The vertices of a record and the numbers of its planes, lines and splines.
 fn points_of(brep: &mut Brep) -> Vec<&mut [f64; 3]> {
     let mut points = Vec::new();
-    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(&mut f.nurbs)) {
+    for s in brep.faces.iter_mut().flat_map(|f| std::iter::once(&mut f.surface).chain(f.nurbs.as_deref_mut())) {
         match s {
             Surface::Plane { origin, u_axis, v_axis } => points.extend([origin, u_axis, v_axis]),
             Surface::Spline { points: net, .. } => points.extend(net.iter_mut().flatten()),
             _ => {}
         }
     }
-    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(&mut e.nurbs)) {
+    for c in brep.edges.iter_mut().flat_map(|e| std::iter::once(&mut e.curve).chain(e.nurbs.as_deref_mut())) {
         match c {
             Curve::Line { start, end } => points.extend([start, end]),
             Curve::Spline { points: controls, .. } => points.extend(controls),
@@ -698,7 +771,7 @@ impl Affine {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             Surface::Cylinder { .. }
             | Surface::Cone { .. }
@@ -757,9 +830,9 @@ pub fn mapped(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<Brep> {
         f.surface = map.surface(&f.surface)?;
     }
     for e in &mut out.edges {
-        match &e.nurbs {
+        match e.nurbs.as_deref() {
             Some(nurbs) => {
-                e.nurbs = Some(map.curve(nurbs)?);
+                e.nurbs = Some(map.curve(nurbs)?.into());
                 e.curve = match e.curve {
                     Curve::Circle { .. } | Curve::Ellipse { .. } => map.conic(&e.curve)?,
                     _ => map.curve(&e.curve)?,
@@ -879,8 +952,8 @@ pub fn reflected(brep: &Brep, m: &[[f64; 4]; 4]) -> Option<solidcore_record::bre
         f.surface = map.surface(&f.surface)?;
     }
     for e in &mut out.edges {
-        e.nurbs = match &e.nurbs {
-            Some(n) => Some(map.curve(n)?),
+        e.nurbs = match e.nurbs.as_deref() {
+            Some(n) => Some(map.curve(n)?.into()),
             None => None,
         };
         e.curve = map.curve(&e.curve)?;
