@@ -1594,7 +1594,7 @@ fn freecad_copies_are_named_by_their_labels() {
     want.extend(cuts(&["Near", "Far"]));
     let want: Vec<(String, Option<String>)> = want.into_iter().map(|(part, copy)| (part.to_string(), copy.map(str::to_string))).collect();
 
-    // The STEP route: the file is the one root, and the copies are under it.
+    // By both routes the file is the one root, and the copies are under it.
     let (step, _) = staged::restate_as_step("copies.FCStd", &file, DEFAULT_MAX_BYTES).unwrap();
     assert!(!step.contains("fcstd:"), "{}", step.lines().filter(|l| l.contains("fcstd:")).collect::<Vec<_>>().join("\n"));
     let by_step = solidcraft_kernel::step_import(&step).unwrap();
@@ -1605,8 +1605,9 @@ fn freecad_copies_are_named_by_their_labels() {
 
     let imported = import(&file, Format::FreeCad, &ImportOptions::new("copies.FCStd")).unwrap();
     let by_records = solidcraft_kernel::records_import(&imported.records).unwrap();
+    let [root] = by_records.tree.as_slice() else { panic!("{:?}", by_records.tree) };
     let mut named = Vec::new();
-    copies(&by_records.tree, &by_records, &mut named);
+    copies(&root.children, &by_records, &mut named);
     assert_eq!(named, want, "the records");
 }
 
