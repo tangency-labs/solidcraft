@@ -59,6 +59,7 @@ Four toggle tiles, then a chip row.
 | Halo under sketch curves | Checkbox | `Prefs.sketch_halo` | `false` | none | none | |
 | Fade sketches of other components | Checkbox | `Prefs.fade_other_component_sketches` | `true` | `prefs.fade_other_component_sketches_help` | none | With a component active, its sketches stay lit and other components' sketches fade, as their bodies do. |
 | Show hidden edges of selected bodies | Checkbox | `Prefs.show_selected_hidden_edges` | `false` | `prefs.show_selected_hidden_edges_help` | none | Dims a selected whole body's hidden edges through the model. |
+| Show selected bodies through other bodies | Checkbox | `Prefs.selected_body_xray` | `true` | `prefs.selected_body_xray_help` | none | A selected body, or component, also shows through the bodies in front of it as a see-through tint. Off: tinted where visible only. |
 | Reference geometry through bodies | Checkbox | `Prefs.reference_geometry_through_bodies` | `false` | none | none | |
 | Grid follows the view | Checkbox | `Prefs.grid_follows_view` (no page id in the table today) | `false` | "Side views show the grid on the facing plane." | none | |
 | Single surface analysis | Checkbox | `Prefs.single_surface_analysis` | `true` | "Shading and Continuity share one analysis." | none | |
