@@ -844,7 +844,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
         .keep_open(true)
         .on_if(shown);
     let mut cad = vec![row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown)];
-    // Keep STEP and its shortcut going straight to Save, even when the design has face groups or GD&T.
+    // Keep STEP and its shortcut going straight to Save, even when the design has face groups or PMI.
     cad.push(row("export_step_options", tr!(app, "file_menu.step_options"), "", "export", shown && FileAction::Export("step").enabled(app)));
     cad.push(row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown));
     cad.push(row("export_iges_options", tr!(app, "file_menu.iges_options"), "", "export", shown && FileAction::Export("igs").enabled(app)));
@@ -1341,12 +1341,12 @@ fn export_filename(app: &SolveApp, ext: &str) -> String {
     format!("{}.{ext}", crate::export_name::offered(app, body.as_deref(), &app.session.doc.name))
 }
 
-/// Whether a STEP file's GD&T and dimensions are written, and read in, unless the person says
+/// Whether a STEP file's PMI is written, and read in, unless the person says
 /// otherwise: where the STEP options' and the import options' tick starts, and what an export or an
 /// import that shows no options does.
 pub(crate) const STEP_PMI_BY_DEFAULT: bool = false;
 
-/// Whether the shown design's STEP export starts with its GD&T and dimensions included.
+/// Whether the shown design's STEP export starts with its PMI included.
 fn step_pmi_default(app: &SolveApp) -> bool {
     STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
@@ -1370,7 +1370,7 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
     app.dialog = Some(crate::dialogs::Dialog::new(kind, Vec::new()));
 }
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T (`pmi`, the index into
+/// Only SolidCraft's STEP writer supports named faces and PMI (`pmi`, the index into
 /// [`STEP_PMI_FORMS`] of what is written of it), both in a flat file, a later
 /// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
 /// usual writer and assembly structure alone when the options are as they start.
@@ -1481,8 +1481,8 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
     exported_design(app, path, result, visible_only, has_pmi);
 }
 
-/// [`exported`] for a design that may not be the one shown any more; `has_pmi`: it has GD&T or
-/// dimensions, so a STEP file without them says so.
+/// [`exported`] for a design that may not be the one shown any more; `has_pmi`: it has PMI,
+/// so a STEP file without it says so.
 pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, visible_only: bool, has_pmi: bool) {
     use crate::i18n::LocaleNames as _;
 
@@ -1509,7 +1509,7 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
     if visible_only {
         line.push_str(tr!(language, "ui.exported_visible_only"));
     }
-    // What of the GD&T the file holds, and each item it leaves out in Messages.
+    // What of the PMI the file holds, and each item it leaves out in Messages.
     if let Some(pmi) = result.get("pmi") {
         let count = |key: &str| pmi.get(key).and_then(Value::as_u64).unwrap_or(0).to_string();
         let (datums, tolerances, dimensions) = (count("datums"), count("tolerances"), count("dimensions"));
@@ -1533,7 +1533,7 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
     app.set_localized_status(line, false);
 }
 
-/// The items of a STEP file's GD&T that were not written, or not read: each with its reason in
+/// The items of a STEP file's PMI that were not written, or not read: each with its reason in
 /// Messages, and how many on the status line `line`.
 fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, items: Option<&Value>, line: &mut String, item: &str) {
     use crate::i18n::LocaleNames as _;
@@ -1548,7 +1548,7 @@ fn say_pmi_left_out(app: &mut SolveApp, language: solidcraft_ui_text::Locale, it
     }
 }
 
-/// After a STEP file is opened or inserted with its GD&T: what came in on the status line, and each
+/// After a STEP file is opened or inserted with its PMI: what came in on the status line, and each
 /// item that did not in Messages. `joins`: the status line is about this file, and keeps its text,
 /// its error and what it offers (Undo) with the counts added.
 pub(crate) fn say_pmi_read(app: &mut SolveApp, reply: &Value, joins: bool) {
@@ -4728,7 +4728,7 @@ mod header_report_tests {
         h.app.run("solid.box", json!({"length":14,"width":14,"height":8,"body_name":"Air"})).unwrap();
         h.app.session.doc_mut().name = "Airbox".into();
         h.app.run("named_selection.save", json!({"name":"parts","items":[{"type":"body","name":"Air"}]})).unwrap();
-        // STEP options is always offered, for its GD&T; the face names only with a group of faces.
+        // STEP options is always offered, for its PMI; the face names only with a group of faces.
         assert_eq!(options_enabled(&file_rows(&h.app)), Some(true));
         run_file_row(&mut h.app, "export_step_options");
         h.frames(3);
@@ -4776,7 +4776,7 @@ mod header_report_tests {
         }
     }
 
-    /// STEP options › Include GD&T and dimensions: greyed out while the model has none; ticked, the
+    /// STEP options › Include PMI: greyed out while the model has none; ticked, the
     /// file holds them, the status line says how many, and what is left out is in Messages. The
     /// file opened with the same tick brings the datums and tolerances back, and that design, which
     /// has a component, exports them again.
@@ -4802,7 +4802,7 @@ mod header_report_tests {
         };
         let status = |h: &crate::scenario::Harness| h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
         assert!(!export(&mut h, "none.step").contains("DATUM"), "greyed out: a click leaves it off");
-        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+        assert!(!status(&h).contains("PMI"), "{}", status(&h));
 
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
         h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
@@ -4822,11 +4822,11 @@ mod header_report_tests {
         let text = export(&mut h, "gdt.step");
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "{text}");
         let line = status(&h);
-        assert!(line.contains("GD&T written: datums 1, tolerances 1, dimensions 1.") && line.contains("Left out: 1"), "{line}");
+        assert!(line.contains("PMI written: datums 1, tolerances 1, dimensions 1.") && line.contains("Left out: 1"), "{line}");
         assert!(line.contains("Drawings 3, linked to their data 3."), "{line}");
         assert_eq!(text.matches("DRAUGHTING_CALLOUT(").count(), 3, "drawings are written unless something else is chosen");
         let said = |h: &crate::scenario::Harness, text: &str| h.app.messages.iter().any(|m| m.text.contains(text));
-        assert!(said(&h, "GD&T not written: 1 note"), "the note is listed with why");
+        assert!(said(&h, "PMI not written: 1 note"), "the note is listed with why");
 
         // The plain STEP… row writes none, and says so. A format that never holds it says nothing.
         let path = h.dir.join("plain.step");
@@ -4835,10 +4835,10 @@ mod header_report_tests {
         h.frames(3);
         h.settle();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("DATUM_FEATURE("));
-        let left_out = "GD&T and dimensions left out: STEP options… can include them.";
+        let left_out = "PMI left out: STEP options… can include it.";
         assert!(status(&h).ends_with(left_out), "{}", status(&h));
         exported(&mut h.app, "plain.stl", &json!({}), false);
-        assert!(!status(&h).contains("GD&T"), "{}", status(&h));
+        assert!(!status(&h).contains("PMI"), "{}", status(&h));
 
         // Open it with the tick on.
         let file = h.dir.join("gdt.step").to_string_lossy().into_owned();
@@ -4849,8 +4849,8 @@ mod header_report_tests {
         h.settle();
         assert!(h.app.session.doc.annotations.has_pmi() && !h.app.session.doc.occurrences.is_empty());
         let line = status(&h);
-        assert!(line.contains("GD&T read in: datums 1, tolerances 1.") && line.contains("Left out: 1"), "{line}");
-        assert!(said(&h, "GD&T not read in:"), "the dimension is listed with why");
+        assert!(line.contains("PMI read in: datums 1, tolerances 1.") && line.contains("Left out: 1"), "{line}");
+        assert!(said(&h, "PMI not read in:"), "the dimension is listed with why");
         let text = export(&mut h, "again.step");
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
     }
@@ -4868,9 +4868,9 @@ mod header_report_tests {
         let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
         h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 15, 0]}, "at": [0, -10]})).unwrap();
         for (form, data, drawings, says) in [
-            (None, 1, 1, "GD&T written: datums 1, tolerances 0, dimensions 0. Drawings 1, linked to their data 1."),
-            (Some("step_export.pmi_data"), 1, 0, "GD&T written: datums 1, tolerances 0, dimensions 0."),
-            (Some("step_export.pmi_drawings"), 0, 1, "GD&T written as drawings only: 1."),
+            (None, 1, 1, "PMI written: datums 1, tolerances 0, dimensions 0. Drawings 1, linked to their data 1."),
+            (Some("step_export.pmi_data"), 1, 0, "PMI written: datums 1, tolerances 0, dimensions 0."),
+            (Some("step_export.pmi_drawings"), 0, 1, "PMI written as drawings only: 1."),
         ] {
             run_file_row(&mut h.app, "export_step_options");
             h.frames(3);
@@ -5006,7 +5006,7 @@ mod header_report_tests {
         }
     }
 
-    /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
+    /// The PMI counts join the status about the file: its text, its error and its Undo stay. A
     /// status about something else is replaced.
     #[test]
     fn the_gdt_counts_keep_what_the_status_line_says_and_offers() {
@@ -5015,13 +5015,13 @@ mod header_report_tests {
         app.set_status("1 body could not be read", true);
         app.status_undo = true;
         say_pmi_read(&mut app, &reply, true);
-        let counts = "GD&T read in: datums 2, tolerances 3.";
+        let counts = "PMI read in: datums 2, tolerances 3.";
         assert_eq!(app.status.as_ref().map(|s| (s.0.clone(), s.2)), Some((format!("1 body could not be read · {counts}"), true)));
         assert!(app.status_undo);
         say_pmi_read(&mut app, &reply, false);
         assert_eq!(app.status.as_ref().map(|s| (s.0.as_str(), s.2)), Some((counts, false)));
         say_pmi_read(&mut app, &json!({}), false);
-        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its GD&T says nothing of it");
+        assert_eq!(app.status.as_ref().map(|s| s.0.as_str()), Some(counts), "a file read without its PMI says nothing of it");
     }
 
     /// File › Export MJCF… offers the usual `.xml` name and writes MuJoCo's format there, which a
@@ -6583,7 +6583,7 @@ mod header_report_tests {
     }
 
     /// An export that ends while another design is shown is still said for its own (#40098): its log
-    /// lines, written or refused, go to the design exported, and STEP's status line says GD&T was
+    /// lines, written or refused, go to the design exported, and STEP's status line says PMI was
     /// left out when that design has some, whatever the one shown has.
     #[test]
     fn an_export_that_ends_behind_another_tab_is_said_for_the_design_exported() {
@@ -6625,7 +6625,7 @@ mod header_report_tests {
     }
 
     /// The tab closed while its design is exported (#40098): the file is written and said, with the
-    /// GD&T it leaves out, and the design still open gets none of the log lines.
+    /// PMI it leaves out, and the design still open gets none of the log lines.
     #[test]
     fn an_export_whose_tab_is_closed_is_written_and_leaves_the_other_design_alone() {
         let mut h = crate::scenario::Harness::new();

@@ -1255,7 +1255,7 @@ pub(crate) fn export_command(app: &mut SolveApp, path: &str, command: &'static s
 
 /// What File › Export and the right-click Export… say once the export has run: where the file
 /// went with its warnings ([`crate::toolbar::exported`]), and for File › Export a failure again.
-/// `has_pmi`: the exported design has GD&T or dimensions; it need not be the one shown now.
+/// `has_pmi`: the exported design has PMI; it need not be the one shown now.
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>, has_pmi: bool) {
     let Kind::Export { status_error, .. } = request.kind else { return };
     match r {

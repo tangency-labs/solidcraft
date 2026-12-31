@@ -785,7 +785,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             SdfExport(crate::dialogs_sdf::SdfExport),
             StepExport {
                 named_selections: bool,
-                /// Write the GD&T and dimensions on the model (`pmi`).
+                /// Write the PMI on the model (`pmi`).
                 pmi: bool,
                 /// What is written of each of them: an index into `toolbar::STEP_PMI_FORMS`.
                 pmi_form: usize,

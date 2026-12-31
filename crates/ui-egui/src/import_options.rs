@@ -124,7 +124,7 @@ impl Values {
         self.fields.iter().any(|f| f.param == param && f.value == Choice::Bool(true))
     }
 
-    /// Whether the row for `param` can be changed: GD&T goes onto the bodies of the design the file
+    /// Whether the row for `param` can be changed: PMI goes onto the bodies of the design the file
     /// is read into, and a file saved as separate files has none there.
     fn applies(&self, param: &str) -> bool {
         param != "pmi" || !self.on("split_to_files")
@@ -459,7 +459,7 @@ fn request(app: &SolveApp, ask: &Ask) -> file_load::Request {
     let kind = if ask.insert { file_load::Kind::Insert } else { file_load::Kind::Open };
     let mut request = file_load::Request::new(&ask.path, kind);
     request.options = ask.values.params_now(&ask.path, &file_load::preferred_options(app, &ask.path));
-    // Only SolidCraft's own reader reads the GD&T, whichever reader the preferences name.
+    // Only SolidCraft's own reader reads the PMI, whichever reader the preferences name.
     if request.options.get("pmi") == Some(&json!(true)) {
         request.options.insert("reader".into(), json!("solidcraft"));
     }
@@ -612,7 +612,7 @@ mod tests {
         assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
     }
 
-    /// The GD&T tick is off, reads with SolidCraft's own reader whichever the preferences name, and
+    /// The PMI tick is off, reads with SolidCraft's own reader whichever the preferences name, and
     /// is not sent for a file saved as separate files.
     #[test]
     fn the_gdt_tick_is_sent_with_the_reader_that_reads_it() {
