@@ -80,6 +80,8 @@ pub struct Body {
     splits: Option<Arc<Vec<Vec<Vec3>>>>,
     /// The physical material a STEP export is to state for it, as the solidcore build keeps it.
     material: Option<Arc<PhysicalMaterial>>,
+    /// A STEP export is to write it as hidden, as the solidcore build keeps it.
+    hidden: bool,
 }
 
 /// The body behind [`Body::queries`]: the body's own calls, the stub keeping nothing between them.
@@ -198,7 +200,7 @@ impl Body {
     /// The body `held`, which its own kernel holds.
     #[must_use]
     pub fn held(held: Arc<dyn HeldBody>) -> Body {
-        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None, material: None }
+        Body { held, numbered: Arc::new(OnceLock::new()), color: None, paint: None, splits: None, material: None, hidden: false }
     }
 
     /// The body's topology in canonical order and the kernel's id of each index, walked once from
@@ -1374,6 +1376,20 @@ impl Body {
     #[must_use]
     pub fn with_material(mut self, m: Option<PhysicalMaterial>) -> Body {
         self.material = m.map(Arc::new);
+        self
+    }
+
+    /// Whether a STEP export writes the body as hidden.
+    #[must_use]
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// The same body, `hidden` in the STEP file it is exported to or shown there, as the solidcore
+    /// build keeps it.
+    #[must_use]
+    pub fn with_hidden(mut self, hidden: bool) -> Body {
+        self.hidden = hidden;
         self
     }
 

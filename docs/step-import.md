@@ -151,6 +151,12 @@ colours remain the fallback under explicit design appearances and materials; fac
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
 
+A face's colour in the file wins over its body's, and a body's over the one its part has. A body
+that several parts share has each part's own colour in that part, and a part's colour also reaches a
+body it places by a mapped item. A style that overrides another (`OVER_RIDING_STYLED_ITEM`) replaces
+the one it names, wherever the two are in the file; a body that only the replaced style hid
+(`INVISIBILITY`) is shown.
+
 ## Inspect work instructions
 
 When SolidCraft reads an AP242 Edition 4 text file with task records, `doc.open` and
