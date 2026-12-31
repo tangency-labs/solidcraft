@@ -185,6 +185,9 @@ pub(super) struct Side<'a> {
     pub(super) faces: Vec<Option<Rc<PlacedCell>>>,
     /// The cylinder, cone or sphere each face lies on, placed.
     pub(super) round: Vec<Option<Implicit>>,
+    /// How many cells the search placed, and how many of them it was the first to split off.
+    pub(super) placed: usize,
+    pub(super) new_cells: usize,
 }
 
 impl<'a> Side<'a> {
@@ -200,6 +203,8 @@ impl<'a> Side<'a> {
             stand,
             faces: Vec::new(),
             round: Vec::new(),
+            placed: 0,
+            new_cells: 0,
         };
         side.faces = prep
             .faces
@@ -337,8 +342,13 @@ impl<'a> Side<'a> {
         }
         let (fp, _) = self.face(face)?;
         let mut parts = Vec::new();
+        let new = cell.cell.parts.get().is_none();
         for part in cell.cell.split(k, self.brep, fp)? {
             parts.push(Rc::new(self.place(fp, part)));
+        }
+        self.placed = self.placed.saturating_add(parts.len());
+        if new {
+            self.new_cells = self.new_cells.saturating_add(parts.len());
         }
         Ok(cell.parts.get_or_init(|| parts).clone())
     }

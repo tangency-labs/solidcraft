@@ -97,6 +97,10 @@ pub const MAX_PAIRS: usize = 1 << 16;
 /// 10 mm takes 73 499 pairs at 0.005 mm from its hole and 192 499 at 0.002 mm.
 const MAX_GAP_PAIRS: usize = 1 << 21;
 
+/// The most cells of the two bodies such a search makes: they, not the pairs, take its memory, about
+/// 1.7 KB each.
+const MAX_GAP_CELLS: usize = 1 << 19;
+
 /// The most piece pairs made for one contact answer: more than a distance gets, as faces
 /// close beside each other need finer pieces before the clearance is decided.
 pub const MAX_CONTACT_PAIRS: usize = 1 << 18;
@@ -1532,7 +1536,7 @@ fn walk(
             }
             return Ok((lower.min(best.upper), true));
         }
-        if made >= limit {
+        if made >= limit || (solid_gap && a.placed.saturating_add(b.placed) >= MAX_GAP_CELLS) {
             return Ok((lower, false));
         }
         let (ia, x) = &pair.a;
@@ -2275,12 +2279,12 @@ pub struct GapBody {
     brep: Brep,
     prep: Prepared,
     cells: Vec<Option<Arc<FaceCell>>>,
-    /// The pairs made since `cells` was: past [`MAX_KEPT_PAIRS`] they are made anew.
-    pairs: usize,
+    /// How many cells were split off since `cells` was made.
+    kept: usize,
 }
 
-/// The most pairs a [`GapBody`]'s searches make before it drops the cells it kept.
-const MAX_KEPT_PAIRS: usize = 1 << 19;
+/// The most cells a [`GapBody`] keeps from one search to the next.
+const MAX_KEPT_CELLS: usize = 1 << 16;
 
 impl GapBody {
     /// `brep` made ready.
@@ -2299,13 +2303,24 @@ impl GapBody {
             brep,
             prep,
             cells,
-            pairs: 0,
+            kept: 0,
         })
     }
 
     fn side(&mut self, frame: Matrix, common: Point3) -> Side<'_> {
         let stand = Stand::new(frame, &self.prep, common);
         Side::new(&mut self.brep, &self.prep, &self.cells, Some(stand))
+    }
+
+    /// Keep the cells a search made, `new` of them, for the next one; past [`MAX_KEPT_CELLS`] let them
+    /// all go, so a search that made very many holds their memory only while it runs.
+    fn keep(&mut self, k: &Kernel, new: usize) -> Result<()> {
+        self.kept = self.kept.saturating_add(new);
+        if self.kept > MAX_KEPT_CELLS {
+            self.cells = cells_of(k, &mut self.brep, &self.prep)?;
+            self.kept = 0;
+        }
+        Ok(())
     }
 }
 
@@ -2329,13 +2344,6 @@ pub fn placed_gap(
         return Ok(None);
     }
     let _exact = NetScope::exact(k);
-    for body in [&mut *a, &mut *b] {
-        body.pairs = body.pairs.saturating_add(PAIRS_BEFORE_A_LOOK_INSIDE);
-        if body.pairs > MAX_KEPT_PAIRS {
-            body.cells = cells_of(k, &mut body.brep, &body.prep)?;
-            body.pairs = 0;
-        }
-    }
     let at = |frame: Matrix, p: Point3| Transform { m: frame }.transform_point(p);
     let (pa, pb) = (at(frame_a, a.prep.origin), at(frame_b, b.prep.origin));
     let common = pa + (pb - pa) * 0.5;
@@ -2344,7 +2352,7 @@ pub fn placed_gap(
         .flat_map(|(p, size)| p.to_array().map(|x| x.abs() + size))
         .fold(1.0, f64::max);
     let limit = placement.witness_limit(scale);
-    let (mut a, mut b) = (a.side(frame_a, common), b.side(frame_b, common));
+    let (mut side_a, mut side_b) = (a.side(frame_a, common), b.side(frame_b, common));
     let known = Contact {
         verdict: Verdict::Undecided,
         lower: 0.0,
@@ -2356,7 +2364,11 @@ pub fn placed_gap(
     } else {
         [0, 0]
     };
-    settle_gap(k, &mut a, &mut b, placement, limit, known, pairs).map(Some)
+    let gap = settle_gap(k, &mut side_a, &mut side_b, placement, limit, known, pairs);
+    let new = (side_a.new_cells, side_b.new_cells);
+    a.keep(k, new.0)?;
+    b.keep(k, new.1)?;
+    gap.map(Some)
 }
 
 fn gap_apart(lower: f64) -> Contact {
@@ -5369,6 +5381,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_body_lets_the_cells_of_its_searches_go_past_the_most_it_keeps() {
+        use crate::boolean::api_brep::boolean_difference;
+        // The cone of the test above, 0.01 above its pocket. Every cell split off is counted once,
+        // however many searches split it.
+        fn cells(body: &GapBody) -> usize {
+            let mut open: Vec<Arc<FaceCell>> = body.cells.iter().flatten().cloned().collect();
+            let mut count = 0;
+            while let Some(cell) = open.pop() {
+                count += 1;
+                open.extend(cell.parts.get().into_iter().flatten().cloned());
+            }
+            count
+        }
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-25.0, -25.0, 0.0), 50.0, 50.0, 38.0).unwrap();
+        let hollow = create_cone(&mut k, Point3::new(0.0, 0.0, 2.0), 0.0, 19.0, 38.0).unwrap();
+        let pocket = boolean_difference(&mut k, block, hollow).unwrap();
+        let cone = create_cone(&mut k, Point3::new(0.0, 0.0, 2.01), 0.0, 16.0, 32.0).unwrap();
+        let mut pocket = GapBody::new(&k, pocket).unwrap();
+        let mut cone = GapBody::new(&k, cone).unwrap();
+        // 0.01 / sqrt(5) = 0.0045 apart, so further than 0.002: only cells much smaller than the rim
+        // tell that.
+        let identity = cad_geom::affine::IDENTITY;
+        let placement = GapPlacement::new(&identity, &identity, 1e-5, 0.002)
+            .unwrap()
+            .settling_for(0.16, 0);
+        let gap = |a: &mut GapBody, b: &mut GapBody| {
+            let gap = placed_gap(&k, a, b, &placement).unwrap().unwrap();
+            assert_eq!(gap.verdict, Verdict::No, "{gap:?}");
+        };
+        let made = [cells(&pocket), cells(&cone)];
+        gap(&mut pocket, &mut cone);
+        let kept = [pocket.kept, cone.kept];
+        assert!(kept[0] + kept[1] > 0);
+        gap(&mut pocket, &mut cone);
+        assert_eq!([pocket.kept, cone.kept], kept);
+        for (body, (made, kept)) in [&mut pocket, &mut cone]
+            .into_iter()
+            .zip(made.into_iter().zip(kept))
+        {
+            assert_eq!(cells(body), made + kept);
+            body.keep(&k, MAX_KEPT_CELLS - kept).unwrap();
+            assert_eq!(cells(body), made + kept);
+            body.keep(&k, 1).unwrap();
+            assert_eq!((cells(body), body.kept), (made, 0));
+        }
+        gap(&mut pocket, &mut cone);
+        assert_eq!([pocket.kept, cone.kept], kept);
     }
 
     #[test]
