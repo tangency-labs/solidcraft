@@ -1874,14 +1874,13 @@ fn a_ray_along_a_flat_face_meets_the_edge_where_the_face_ends() {
 
 /// The flat sheet at z = 0 bounded by the lines through `corners`.
 fn flat_sheet(corners: &[[f64; 2]]) -> Body {
-    let at = |i: usize| {
-        let [x, y] = corners[i % corners.len()];
-        [x, y, 0.0]
-    };
-    let sides: Vec<SweepCurve> = (0..corners.len())
-        .map(|i| SweepCurve::Line {
-            start: at(i),
-            end: at(i + 1),
+    let ends = corners.iter().cycle().skip(1);
+    let sides: Vec<SweepCurve> = corners
+        .iter()
+        .zip(ends)
+        .map(|(&[x0, y0], &[x1, y1])| SweepCurve::Line {
+            start: [x0, y0, 0.0],
+            end: [x1, y1, 0.0],
         })
         .collect();
     planar_faces(&sides).unwrap()
