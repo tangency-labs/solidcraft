@@ -13,8 +13,10 @@
 
 #![allow(clippy::wildcard_imports)]
 
+use cad_geom::plane_geom::PlaneGeom as _;
+use cad_geom::vec_geom::Vec3Geom as _;
 use solidcraft_kernel_api::op_values::SpaceLoftGuides;
-use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
+use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
@@ -934,6 +936,178 @@ pub fn fitted_nurbs_region_sheet(surface: &TensorSurface, boundaries: &[Vec<[f64
     solidcraft_kernel_solidcore::fitted_nurbs_region_sheet(surface, boundaries, tolerance)
 }
 
+// The makers below were called straight in solidcore's adapter. Each is only held to the rule that
+// the body decides, and marks no family, as before: a design that uses one keeps the result tag it
+// is saved with.
+
+/// [`solidcraft_kernel_solidcore::dome`], refused on a body another kernel holds.
+pub fn dome(body: &Body, face: usize, height: f64, shape: DomeShape, reverse: bool) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "dome")?;
+    solidcraft_kernel_solidcore::dome(body, face, height, shape, reverse)
+}
+
+/// [`solidcraft_kernel_solidcore::sew`]: a body made from nothing, so solidcore's work only.
+pub fn sew(faces: &[FaceSpec]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "sew")?;
+    solidcraft_kernel_solidcore::sew(faces)
+}
+
+/// [`solidcraft_kernel_solidcore::solid_from_faces`]: a body made from nothing, as [`sew`].
+pub fn solid_from_faces(solid: &solidcraft_kernel_api::faces::Solid) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "solid from faces")?;
+    solidcraft_kernel_solidcore::solid_from_faces(solid)
+}
+
+/// [`solidcraft_kernel_solidcore::sweep_smooth`]: a body made from nothing, as [`sew`].
+pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance: f64, ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    crate::held_kernel::only_solidcore(&[], OpKind::Sweep.name())?;
+    solidcraft_kernel_solidcore::sweep_smooth(plane, region, path, tolerance, ends)
+}
+
+/// [`solidcraft_kernel_solidcore::paired_riser_rounds`]. On a body another kernel holds the fillet's
+/// own refusal stands: the pair is solidcore's second try at what it refused.
+pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if crate::held_kernel::only_solidcore(&[body], OpKind::Fillet.name()).is_err() {
+        return Err(refused);
+    }
+    solidcraft_kernel_solidcore::paired_riser_rounds(refused, body, edges, radius, turn)
+}
+
+/// [`solidcraft_kernel_solidcore::rounded_parts`], refused on a body another kernel holds.
+pub fn rounded_parts(body: &Body, a: Vec3, b: Vec3) -> Result<(Body, Vec<Body>)> {
+    crate::held_kernel::only_solidcore(&[body], "rounded parts")?;
+    solidcraft_kernel_solidcore::rounded_parts(body, a, b)
+}
+
+/// [`solidcraft_kernel_solidcore::faces_crossed_from`], refused on a body another kernel holds.
+pub fn faces_crossed_from(
+    solid: &Body,
+    sheet: &Body,
+    at: Vec3,
+    kept: Vec3,
+    extend: bool,
+    sides: ShortSides,
+) -> Result<Option<(Body, Option<FurtherSide>)>> {
+    crate::held_kernel::only_solidcore(&[solid, sheet], "faces a seam crosses")?;
+    solidcraft_kernel_solidcore::faces_crossed_from(solid, sheet, at, kept, extend, sides)
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_rejoined`], refused on a body another kernel holds.
+pub fn seam_ends_rejoined(apart: &SeamEndsSetApart, blended: &Body) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[blended], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_rejoined(apart, blended)
+}
+
+/// [`solidcraft_kernel_solidcore::split_at_facing_side`], refused on a body another kernel holds.
+pub fn split_at_facing_side(tool: &Body, sheet: &Body, face: usize, near: Vec3, travel: Vec3) -> Result<Vec<Body>> {
+    crate::held_kernel::only_solidcore(&[tool, sheet], OpKind::Split.name())?;
+    solidcraft_kernel_solidcore::split_at_facing_side(tool, sheet, face, near, travel)
+}
+
+/// [`solidcraft_kernel_solidcore::trim_dropped_keep`], refused on a body another kernel holds.
+pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep: TrimKeep) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[body], "trim")?;
+    solidcraft_kernel_solidcore::trim_dropped_keep(body, plane, curves, keep)
+}
+
+/// [`solidcraft_kernel_solidcore::bridge`]: a body made from nothing, as [`sew`].
+pub fn bridge(a: &[Frame], b: &[Frame], orders: [Continuity; 2], crown: [f64; 2]) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[], "bridge")?;
+    solidcraft_kernel_solidcore::bridge(a, b, orders, crown)
+}
+
+/// The most rounds a search for the radius that fits builds on another kernel, those that ask
+/// which groups of edges fit as they are and the one it ends on included: twice what solidcore's
+/// search spends on one radius. A refusal that names the size settles it in a few.
+const MOST_ROUNDS: usize = 44;
+
+/// [`solidcraft_kernel_solidcore::fillet_max_each_removing`]. On a body another kernel holds the same
+/// search builds that kernel's rounds ([`crate::fillet_removing`]), at most [`MOST_ROUNDS`] of them,
+/// and stops before the next one on a cancel.
+#[allow(clippy::type_complexity)]
+pub fn fillet_max_each_removing(
+    body: &Body,
+    edges: &[Vec3],
+    radius: f64,
+    turn: FilletTurn,
+    hint: Option<f64>,
+) -> Result<Option<(Vec<f64>, Body, Vec<Vec3>)>> {
+    if !crate::held_kernel::on_another(&[body], "reduced fillet")? {
+        return solidcraft_kernel_solidcore::fillet_max_each_removing(body, edges, radius, turn, hint);
+    }
+    let at = |picks: &[Vec3], r: f64| crate::fillet_removing(body, picks, r, turn);
+    // The interface's rounds at a radius per edge don't say which edges are gone.
+    let each = |radii: &[f64]| crate::fillet_each(body, edges, radii, turn).map(|b| (b, None));
+    // Of all the rounds tried only the one kept says something about the result.
+    let search = || solidcraft_kernel_solidcore::fillet_max_each_by(body, edges, radius, hint, MOST_ROUNDS, &at, &each);
+    let found = crate::held_kernel::noting(search).0.map_err(crate::held_kernel::or_a_stop)?;
+    if let Some(kept) = found.as_ref().and_then(|(_, made, _)| made.held_body()) {
+        crate::held_kernel::noted(kept.notes());
+    }
+    Ok(found)
+}
+
+/// [`solidcraft_kernel_solidcore::chamfer_max_why`], refused on a body another kernel holds: the
+/// sizes solidcore builds there are not that kernel's.
+pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_max_why(body, edges, distance, hint)
+}
+
+/// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].
+pub fn chamfer_sides_max_why(
+    body: &Body,
+    edges: &[Vec3],
+    d1: f64,
+    side: ChamferSide,
+    first: impl Into<solidcraft_kernel_api::FirstFace>,
+) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest chamfer")?;
+    solidcraft_kernel_solidcore::chamfer_sides_max_why(body, edges, d1, side, first)
+}
+
+/// [`solidcraft_kernel_solidcore::revolve_about_axis`]. In work that runs on another kernel that
+/// kernel turns the same profile, as [`crate::revolve`] asks it.
+#[must_use]
+pub fn revolve_about_axis(at: Vec3, dir: Vec3, pts: &[[f64; 2]]) -> Vec<Body> {
+    if crate::held_kernel::held_to().is_none_or(|work| work.name() == solidcraft_kernel_api::route::SOLIDCORE) {
+        return solidcraft_kernel_solidcore::revolve_about_axis(at, dir, pts);
+    }
+    let up = -dir;
+    let Some(plane) = Plane::new(at, up.any_perp(), up) else { return Vec::new() };
+    let pts: Vec<Vec2> = pts.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let region = Region2 { outer: Loop2::polygon(&pts), holes: Vec::new() };
+    crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap_or_else(|e| {
+        log::warn!("a profile turned about an axis: {e}");
+        Vec::new()
+    })
+}
+
+/// [`solidcraft_kernel_solidcore::seam_ends_set_apart`], refused on a body another kernel holds.
+pub fn seam_ends_set_apart(sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
+    crate::held_kernel::only_solidcore(&[sewn], "seam ends")?;
+    solidcraft_kernel_solidcore::seam_ends_set_apart(sewn)
+}
+
+/// [`solidcraft_kernel_solidcore::split_by_plane`]; a body another kernel holds is parted by that
+/// kernel, each side by [`half_space_part`].
+pub fn split_by_plane(body: &Body, plane: &Plane) -> Result<Vec<Body>> {
+    if body.held_body().is_none() {
+        return solidcraft_kernel_solidcore::split_by_plane(body, plane);
+    }
+    let mut out = Vec::new();
+    for positive in [true, false] {
+        out.extend(half_space_part(body, plane, positive)?);
+    }
+    Ok(out)
+}
+
+/// [`solidcraft_kernel_solidcore::reduce_mesh_with_cleanup`], as [`reduce_mesh`].
+pub fn reduce_mesh_with_cleanup(body: &Body, target: usize) -> Result<(Body, usize, usize)> {
+    crate::held_kernel::only_solidcore(&[body], OpKind::Exchange.name())?;
+    solidcraft_kernel_solidcore::reduce_mesh_with_cleanup(body, target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,7 +1307,8 @@ mod tests {
     }
 
     /// The operations made of routed ones refuse the same on another kernel's bodies as on
-    /// solidcore's, in the same words; where the kernel itself fails, its name is put before them.
+    /// solidcore's, in the same words, also where the kernel itself fails: a design's own kernel is
+    /// not named before each of them. The log names it, and so do a problem report and a crash report.
     #[cfg(feature = "backend-loopback")]
     #[test]
     fn operations_made_of_routed_ones_refuse_the_same_on_another_kernel() {
@@ -1142,14 +1317,7 @@ mod tests {
         assert!(want.iter().all(|w| w != "made"), "{want:?}");
         let work = crate::held_kernel::WorkKernel::only(std::sync::Arc::new(LoopbackKernel));
         let got = work.run(|| refused_of_routed(hold));
-        assert_eq!(got.len(), want.len());
-        for (got, want) in got.iter().zip(&want) {
-            if want.starts_with("invalid input") {
-                assert_eq!(got, want);
-            } else {
-                assert!(got.contains("the kernel loopback failed") && got.contains(want.as_str()), "{got:?}, not {want:?}");
-            }
-        }
+        assert_eq!(got, want);
     }
 
     /// Outside work on one kernel a mesh body can stand beside a body another kernel holds: the
