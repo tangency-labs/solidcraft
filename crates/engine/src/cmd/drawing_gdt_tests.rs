@@ -5985,7 +5985,8 @@ fn a_plane_dimensions_text_reads_in_the_designs_unit_as_the_window_does() {
     assert_eq!(text("in").as_deref(), Some("⌀0.4724 ±0.05"));
 }
 
-/// A cylindrical wall on two placements of the same block. The ordinary reply stays empty.
+/// A cylindrical wall on two placements of the same block. The ordinary reply only names the part's
+/// standard.
 #[test]
 fn annotation_check_coverage_on_two_bores_is_opt_in() {
     let mut s = Session::default();
@@ -6000,7 +6001,8 @@ fn annotation_check_coverage_on_two_bores_is_opt_in() {
     let second = run(&mut s, "occurrence.copy", json!({"component":part,"translate":[200,0,0]}))["occurrence"].as_u64().unwrap();
     let saved = (s.doc.to_json(), s.undo.len(), s.redo.len());
     let ordinary = run(&mut s, "annotation.check", json!({}));
-    assert_eq!(ordinary, json!({"findings":[],"counts":[]}));
+    let standard = json!({"component": part, "standard": "iso", "editions": ["ISO 1101:2017", "ISO 5459:2024"], "source": "units"});
+    assert_eq!(ordinary, json!({"standards":[standard],"findings":[],"counts":[]}));
     assert_eq!(run(&mut s, "annotation.check", json!({"coverage":false})), ordinary);
     let mut result = run(&mut s, "annotation.check", json!({"coverage":true}));
     let report = result.as_object_mut().unwrap().remove("coverage").unwrap();
