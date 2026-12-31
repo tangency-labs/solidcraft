@@ -87,15 +87,33 @@ fn support_gauge_and_extents_for_pair_and_single_cleat() {
     let single_pos = cleat_extents(CleatSides::Positive, 7.1, 90.0, 90.0, 190.0).unwrap();
     assert!(single_pos.positive.is_some() && single_pos.negative.is_none());
     assert!(single_pos.overall.min.distance(Vec3::new(0.0, 3.55, -95.0)) < 1e-12);
-    assert!(single_pos.overall.max.distance(Vec3::new(90.0, 93.55, 95.0)) < 1e-12);
+    assert!(
+        single_pos
+            .overall
+            .max
+            .distance(Vec3::new(90.0, 93.55, 95.0))
+            < 1e-12
+    );
     assert!((single_pos.overall_width - 90.0).abs() < 1e-12);
     assert!((single_pos.lateral_reach - 93.55).abs() < 1e-12);
 
     // Single cleat on -y only (unequal angle: leg_web = 100, leg_sup = 75).
     let single_neg = cleat_extents(CleatSides::Negative, 7.1, 100.0, 75.0, 190.0).unwrap();
     assert!(single_neg.positive.is_none() && single_neg.negative.is_some());
-    assert!(single_neg.overall.min.distance(Vec3::new(0.0, -78.55, -95.0)) < 1e-12);
-    assert!(single_neg.overall.max.distance(Vec3::new(100.0, -3.55, 95.0)) < 1e-12);
+    assert!(
+        single_neg
+            .overall
+            .min
+            .distance(Vec3::new(0.0, -78.55, -95.0))
+            < 1e-12
+    );
+    assert!(
+        single_neg
+            .overall
+            .max
+            .distance(Vec3::new(100.0, -3.55, 95.0))
+            < 1e-12
+    );
     assert!((single_neg.overall_width - 75.0).abs() < 1e-12);
     assert!((single_neg.lateral_reach - 78.55).abs() < 1e-12);
 

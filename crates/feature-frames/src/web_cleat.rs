@@ -270,7 +270,7 @@ fn positive_in_range(v: f64) -> bool {
 }
 
 fn non_negative_in_range(v: f64) -> bool {
-    v.is_finite() && v >= 0.0 && v <= MAX_DIMENSION
+    (0.0..=MAX_DIMENSION).contains(&v)
 }
 
 fn validate_optional_positive(v: Option<f64>, reason: &'static str) -> Result<()> {

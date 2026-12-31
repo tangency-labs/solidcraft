@@ -466,10 +466,7 @@ pub fn cleat_length(rows: usize, pitch: f64, end_distance: f64) -> Option<f64> {
 /// with `pitch <= 0`, or any coordinate is not finite.
 #[must_use]
 pub fn bolt_row_offsets(rows: usize, pitch: f64) -> Option<Vec<f64>> {
-    if rows == 0
-        || rows > MAX_ROWS
-        || !is_non_negative_finite(pitch)
-        || (rows > 1 && pitch <= 0.0)
+    if rows == 0 || rows > MAX_ROWS || !is_non_negative_finite(pitch) || (rows > 1 && pitch <= 0.0)
     {
         return None;
     }
