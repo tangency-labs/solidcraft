@@ -1,0 +1,1 @@
+blend: a round whose rail passes an inner corner of its face before it reaches the end face ends on the wall behind that corner; it left a sharp wedge there, was reduced to fit or was refused (tangency-labs/solidcore#3750)
