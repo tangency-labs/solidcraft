@@ -1541,7 +1541,7 @@ fn take() -> Kernel {
 /// same after any history and on any kernel of the pool, so calls side by side on several threads
 /// give what they give one after another. (The kernel's other caches never change a result, only
 /// its speed, and stay.)
-fn start_clean(k: &mut Kernel) {
+pub(crate) fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
     k.set_seam_rules(SeamRules::default());
     k.context.set_doing_boolean(false);

@@ -64,7 +64,7 @@ use crate::body::{
 };
 use crate::measure::{locate_points_beside, locate_points_with_tolerances, Located};
 use crate::session::{
-    combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking,
+    combines, failed_so_far, failure_back, later_try, read_locked, run_on, run_taking, start_clean,
     trying_again, BallReading,
 };
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
@@ -685,6 +685,8 @@ fn with_seam_retry<T>(
     let Some(unsound) = retry else {
         return first;
     };
+    // the first try may have failed part way, with its boolean still marked as under way
+    start_clean(k);
     k.set_seam_rules(SeamRules::on());
     let second = trying_again(|| run(k, again));
     k.set_seam_rules(SeamRules::default());
@@ -2807,6 +2809,7 @@ mod tests {
     use super::*;
     use crate::session::{self, set_failure_hook, Failure};
     use crate::{make_cylinder, CheckLevel};
+    use solidcore::math::det;
     use solidcore_record::brep::Brep as Record;
 
     std::thread_local! {
@@ -3809,6 +3812,39 @@ mod tests {
         assert!((a.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((overlap.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
         assert!((flush.volume(1e-10).unwrap() - 1.0).abs() < 1e-9);
+    }
+
+    /// A first try that fails part way leaves the kernel saying a boolean is under way, and
+    /// solves on a surface go by that: the second try starts without it, as a call does.
+    #[test]
+    fn a_second_seam_try_starts_with_no_boolean_under_way() {
+        all_fixes();
+        // the notch 1e-5 beside the seam of a half torus, on the side the seam rules decide
+        let angle = -(0.06 + 1e-5) / 500.5;
+        let torus = crate::make_torus([0.0; 3], 500.0, 0.5).unwrap();
+        let below = make_box([-501.0, -501.0, -1.0], [1002.0, 1002.0, 1.0]).unwrap();
+        let half = boolean(torus, below, BooleanOp::Subtract).unwrap().unwrap();
+        let base = [500.5 * det::cos(angle), 500.5 * det::sin(angle), 0.0];
+        let notch = make_cylinder(base, 0.06, 0.25).unwrap();
+        let under_way = Mutex::new(Vec::new());
+        let done = run_on("seam_tries", &[("half", &half), ("notch", &notch)], |k| {
+            with_seam_retry(k, (), Some(()), |k, ()| {
+                under_way.lock().unwrap().push(k.context.doing_boolean());
+                let a = read_locked(&half, |b| brep_copy(k, b))?;
+                let b = read_locked(&notch, |b| brep_copy(k, b))?;
+                sm::boolean_with_empty_crossing_diagnostic(
+                    k,
+                    a,
+                    b,
+                    operation(BooleanOp::Subtract),
+                )?;
+                k.context.set_doing_boolean(true);
+                Ok(Done::Refused(Error::NotSolid))
+            })
+        })
+        .unwrap();
+        assert!(matches!(done, Done::Refused(Error::NotSolid)));
+        assert_eq!(*under_way.lock().unwrap(), [false, false]);
     }
 
     /// solidcraft#37976: a result that is the first operand whole is refuted by a vertex of the
