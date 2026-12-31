@@ -11,13 +11,21 @@ use serde_json::{Value, json};
 pub type ControlResponse = Value;
 
 /// Design state and editing context a person saw when approving an edit.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DesignGuard {
     pub document_id: String,
     pub design_revision: u64,
     pub session_revision: u64,
-    /// The Form being edited, which the design's revision leaves out (`Session::form_revision`).
-    pub form_revision: Option<(u64, u64)>,
+}
+
+/// The design an agent's call began in, for its request to go back while it works in another tab.
+#[derive(Clone, Debug)]
+pub struct HomeGuard {
+    pub document_id: String,
+    /// The design's revision and the Form's being edited, as they must still be: going back takes
+    /// back everything since. What the window shows or has selected is no part of it. `None` for a
+    /// request that only forgets a checkpoint.
+    pub unchanged: Option<(u64, Option<(u64, u64)>)>,
 }
 
 pub struct ControlRequest {
@@ -32,6 +40,9 @@ pub struct ControlRequest {
     /// A reviewed edit may only land on the design and revision it was previewed on.
     /// This is set by the host after approval, never taken from wire parameters.
     pub design_guard: Option<DesignGuard>,
+    /// A request to go back that was sent on to the design its call began in runs only there. Set
+    /// by the host too.
+    pub home_guard: Option<HomeGuard>,
     /// The `document_id` of the design it named in `document`, set as the app takes that out of
     /// `params` to run it, or of the one it was computed for when it named none. One that has to
     /// wait again still goes to that design.
@@ -63,6 +74,7 @@ impl ControlRequest {
                 started: Default::default(),
                 chat_turn: None,
                 design_guard: None,
+                home_guard: None,
                 design: None,
                 app_only: false,
                 connection: None,

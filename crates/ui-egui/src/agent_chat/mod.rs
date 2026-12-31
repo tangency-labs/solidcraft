@@ -476,8 +476,7 @@ struct Undoable {
 /// The design a call began in.
 #[derive(Clone, Debug)]
 struct Home {
-    /// A request sent on to it runs only on the design as it was then.
-    guard: solidcraft_control::DesignGuard,
+    document_id: String,
     seen: Seen,
     /// It still holds the call's checkpoint.
     held: bool,
@@ -523,7 +522,7 @@ impl Undoable {
 
     /// The design the call began in, when a request's `params` name it.
     fn home_named(&self, params: &Value) -> Option<&Home> {
-        self.home.as_ref().filter(|home| home.held && params["document"] == home.guard.document_id.as_str())
+        self.home.as_ref().filter(|home| home.held && params["document"] == home.document_id.as_str())
     }
 }
 
@@ -537,7 +536,7 @@ fn find_home(chat: &mut AgentChat, shown: &mut solidcraft_engine::Session, docs:
         return;
     };
     let (now, held) = (Seen::of(session), session.checkpoints().any(|id| id == c.checkpoint));
-    c.home = Some(Home { guard: design_guard(session), seen: now, held });
+    c.home = Some(Home { document_id: session.document_id.clone(), seen: now, held });
     if !c.sent_home {
         return;
     }
@@ -547,16 +546,6 @@ fn find_home(chat: &mut AgentChat, shown: &mut solidcraft_engine::Session, docs:
         // With a change of anyone else's it can only have been forgotten.
         let back = !c.changed_meanwhile && now != c.seen;
         call_went_back(chat, now, back, |id| session.checkpoints().any(|held| held == id));
-    }
-}
-
-/// `session`'s design as it is now, for a request that may only run on that.
-fn design_guard(session: &mut solidcraft_engine::Session) -> solidcraft_control::DesignGuard {
-    solidcraft_control::DesignGuard {
-        document_id: session.document_id.clone(),
-        design_revision: session.design_revision(),
-        session_revision: session.revision,
-        form_revision: session.form_revision(),
     }
 }
 
@@ -614,9 +603,10 @@ fn send_home(chat: &mut AgentChat, session: &solidcraft_engine::Session, req: &m
     }
     let named = names_document(req);
     let home = if named { c.home_named(&req.params) } else { c.home.as_ref().filter(|home| home.held && !session.checkpoints().any(|id| id == to)) };
-    let Some(Home { guard, seen, .. }) = home.cloned() else { return Ok(()) };
+    let Some(Home { document_id, seen, .. }) = home.cloned() else { return Ok(()) };
     c.changed_meanwhile |= seen != c.seen;
-    if !named && req.params["params"]["forget"] != true {
+    let forgets = req.params["params"]["forget"] == true;
+    if !named && !forgets {
         if c.changed_meanwhile {
             c.refused = true;
             return Err(format!("{} the design was changed in the meantime (external edit detected)", solidcraft_control::NOT_RUN));
@@ -625,8 +615,8 @@ fn send_home(chat: &mut AgentChat, session: &solidcraft_engine::Session, req: &m
         req.params["params"]["expected_revision"] = json!(c.seen.revision);
     }
     c.sent_home = true;
-    req.params["document"] = json!(guard.document_id);
-    req.design_guard = Some(guard);
+    req.params["document"] = json!(document_id);
+    req.home_guard = Some(solidcraft_control::HomeGuard { document_id, unchanged: (!forgets).then_some((seen.revision, seen.form)) });
     Ok(())
 }
 
@@ -4760,21 +4750,28 @@ pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Va
 }
 
 fn matches_review_document(session: &mut solidcraft_engine::Session, guard: &solidcraft_control::DesignGuard) -> bool {
-    guard.document_id == session.document_id
-        && guard.session_revision == session.revision
-        && guard.design_revision == session.design_revision()
-        && guard.form_revision == session.form_revision()
+    guard.document_id == session.document_id && guard.session_revision == session.revision && guard.design_revision == session.design_revision()
 }
 
+fn is_home(session: &mut solidcraft_engine::Session, home: &solidcraft_control::HomeGuard) -> bool {
+    home.document_id == session.document_id
+        && home.unchanged.is_none_or(|unchanged| unchanged == (session.design_revision(), session.form_revision()))
+}
+
+/// Answer a request that may not run on `session` any more: a reviewed edit when the design isn't as
+/// it was reviewed, one [`send_home`] sent on when its own design was changed since.
 pub(crate) fn refuse_stale_review(session: &mut solidcraft_engine::Session, request: &ControlRequest) -> bool {
-    let Some(guard) = &request.design_guard else { return false };
-    if matches_review_document(session, guard) {
+    let why = if request.design_guard.as_ref().is_some_and(|guard| !matches_review_document(session, guard)) {
+        "the design changed after the edit was reviewed"
+    } else if request.home_guard.as_ref().is_some_and(|home| !is_home(session, home)) {
+        "the design was changed in the meantime (external edit detected)"
+    } else {
         return false;
-    }
+    };
     request.ticket.cancel();
     let _ = request.reply.send(json!({
         "ok": false,
-        "error": format!("{} the design changed after the edit was reviewed", solidcraft_control::NOT_RUN)
+        "error": format!("{} {why}", solidcraft_control::NOT_RUN)
     }));
     true
 }

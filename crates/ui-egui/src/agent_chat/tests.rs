@@ -977,6 +977,10 @@ fn a_stopped_script_goes_back_over_a_new_design() {
 /// The answer to `command`, over as many frames as another tab takes for it.
 fn answered_in_time(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Value) -> Value {
     let reply = ask(tx, "engine.execute", command);
+    answer_in_time(app, &reply)
+}
+
+fn answer_in_time(app: &mut SolveApp, reply: &Receiver<Value>) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         frame(app);
@@ -1037,6 +1041,35 @@ fn a_stopped_script_goes_back_in_the_tab_it_began_in() {
         crate::documents::switch(&mut app, usize::from(follow));
         end_turn(&mut app);
         assert_eq!(notices(&app), ["Stopped, 2 steps undone", "The new design stays open in its own tab."], "{case}");
+    }
+}
+
+/// The request to go back waits for its turn, and the user shows the first tab or selects something
+/// there meanwhile. That changes nothing in the design: it goes back, or forgets, all the same.
+#[test]
+fn a_look_at_the_first_tab_does_not_stop_a_script_from_going_back() {
+    for (stopped, forget) in [(true, false), (false, false), (false, true)] {
+        let case = format!("stopped {stopped}, forget {forget}");
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        let mut left = app.session.design_revision();
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
+        own_step(&mut app, &tx, boxed(0.0), &mut left);
+        if stopped {
+            cancel(&mut app);
+        }
+        let mut back = restore_from(&taken, left);
+        back["params"]["forget"] = json!(forget);
+        let reply = ask(&tx, "engine.execute", back);
+        poll(&mut app, &crate::fonts::test_context());
+        assert!(reply.try_recv().is_err(), "{case}: it has not run yet");
+        let shown = app.docs.slot_mut(0).unwrap().session.revision;
+        crate::documents::switch(&mut app, 0);
+        app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Body1".into() }];
+        assert_ne!(app.session.revision, shown, "{case}: the look is a change of what the window shows");
+        let back = answer_in_time(&mut app, &reply);
+        assert_eq!(back["ok"], true, "{case}: {back}");
+        assert_eq!(features_by_tab(&app), [usize::from(forget), 1], "{case}");
+        assert!(held(&app.session).is_empty(), "{case}");
     }
 }
 
