@@ -1,0 +1,34 @@
+{
+  "en": {
+    "move.from_pivot_open": "The turn about W is still open. Pick U edges or type an angle to set it.",
+    "move.from_pivot_point": "The destination is only a point and has no direction, so the part does not turn. Pick a round edge, a face or a component to turn it."
+  },
+  "ar": {
+    "move.from_pivot_open": "ما زال الدوران حول W مفتوحًا. اختر حواف U أو اكتب زاوية لتحديده.",
+    "move.from_pivot_point": "الوجهة مجرد نقطة بلا اتجاه، لذلك لا يدور الجزء. اختر حافة مستديرة أو وجهًا أو مكوّنًا لتدويره."
+  },
+  "de": {
+    "move.from_pivot_open": "Die Drehung um W ist noch offen. U-Kanten wählen oder einen Winkel eingeben, um sie festzulegen.",
+    "move.from_pivot_point": "Das Ziel ist nur ein Punkt ohne Richtung, deshalb dreht sich das Teil nicht. Zum Drehen eine runde Kante, eine Fläche oder eine Komponente wählen."
+  },
+  "he": {
+    "move.from_pivot_open": "הסיבוב סביב W עדיין פתוח. יש לבחור קצוות U או להקליד זווית כדי לקבוע אותו.",
+    "move.from_pivot_point": "היעד הוא נקודה בלבד ואין לו כיוון, ולכן החלק אינו מסתובב. כדי לסובב אותו יש לבחור קצה עגול, פאה או רכיב."
+  },
+  "ja": {
+    "move.from_pivot_open": "W 回りの回転はまだ決まっていません。U のエッジを選択するか、角度を入力して決めます。",
+    "move.from_pivot_point": "移動先は点だけで向きがないため、部品は回転しません。回転させるには円形エッジ、面、またはコンポーネントを選択します。"
+  },
+  "ko": {
+    "move.from_pivot_open": "W 축 회전이 아직 정해지지 않았습니다. U 모서리를 선택하거나 각도를 입력하여 정하세요.",
+    "move.from_pivot_point": "목적지가 방향이 없는 점이므로 부품이 회전하지 않습니다. 회전하려면 원형 모서리, 면 또는 컴포넌트를 선택하세요."
+  },
+  "vi": {
+    "move.from_pivot_open": "Góc xoay quanh W vẫn chưa xác định. Chọn các cạnh U hoặc nhập một góc để đặt.",
+    "move.from_pivot_point": "Đích chỉ là một điểm, không có hướng, nên chi tiết không xoay. Chọn một cạnh tròn, một mặt hoặc một thành phần để xoay."
+  },
+  "zh": {
+    "move.from_pivot_open": "绕 W 的旋转仍未确定。选择 U 边或输入角度来确定。",
+    "move.from_pivot_point": "目标只是一个点，没有方向，因此零件不旋转。要旋转零件，请选择圆边、面或组件。"
+  }
+}
