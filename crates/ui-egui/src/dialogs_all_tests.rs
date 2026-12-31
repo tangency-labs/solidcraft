@@ -1359,6 +1359,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
         "ui.living_hinge.bend_axis" | "ui.living_hinge.clip" => Role::ComboBox,
+        "ui.rib_thickness_side" => Role::ComboBox,
         "Radius" if command == "joint.rack_pinion" => Role::Label,
         "thread.series" | "Hand" | "thread.interleaved_grooves" | "Extent" | "Chamfer" | "End" if command == "solid.thread" => Role::ComboBox,
         "Automatic size" | "Reverse" | "Other side" | "All Lines" | "Mirror" => Role::CheckBox,
@@ -2158,7 +2159,7 @@ fn scale_about_follows_the_features_before_it() {
 form_case!(offset_faces, "solid.offset_face", ["Distance"]);
 form_case!(section, "inspect.section", ["Distance"]);
 form_case!(move_copy, "solid.move", ["Move Type", "X Distance", "Y Distance", "Z Distance", "X Angle", "Y Angle", "Z Angle"]);
-form_case!(rib, "solid.rib", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
+form_case!(rib, "solid.rib", ["Direction", "Thickness", "ui.rib_thickness_side", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 
 /// Extend ends is opt-in (#13019): a new Rib or Web starts with it off, so it builds as before
 /// unless it is ticked.
@@ -2167,7 +2168,7 @@ fn a_new_rib_starts_with_extend_ends_off() {
     let h = Harness::new();
     for command in ["solid.rib", "solid.web"] {
         let d = Dialog::for_command(&h.app, command).unwrap();
-        assert!(matches!(&d.kind, Kind::Rib { extend: false, .. }), "{command}");
+        assert!(matches!(&d.kind, Kind::Rib { extend: false, thickness_side: 0, .. }), "{command}");
     }
 }
 
@@ -2295,7 +2296,7 @@ fn inclined_rib_dialog_keeps_the_direction_and_releases_a_hidden_pick() {
     }
 }
 
-form_case!(web, "solid.web", ["Direction", "Thickness", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
+form_case!(web, "solid.web", ["Direction", "Thickness", "ui.rib_thickness_side", "Depth", "ui.start", "ui.end", "ui.rib_root_fillet"]);
 form_case!(emboss, "solid.emboss", ["Depth", "Type", "Offset X", "Offset Y", "Angle"]);
 form_case!(
     cell_grid,
@@ -6919,21 +6920,48 @@ fn every_selection_field_label_is_translated() {
 fn fields_of_one_purpose_take_the_same_picks() {
     use crate::selection::Purpose;
     /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
-    /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`, `SelInput::frame`)
-    /// instead of adding it here. Living Hinge's Anchor takes fewer kinds until its command keeps
-    /// the point picked. Align's sides take no component for bodies, which follow a frame on their
-    /// own component only, and no sketch point for components.
-    const EXCEPTIONS: [&str; 6] = [
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::direction`, `SelInput::plane`,
+    /// `SelInput::point`, `SelInput::frame`) instead of adding it here.
+    ///
+    /// Why they differ, and what has to come first:
+    /// - A line whose place counts as well is no direction: Axis Through Edge's Edge, Perpendicular
+    ///   Plane's Line, the two edges of Plane Through Two Edges, and the axis of Plane Through Axis
+    ///   and Point, which takes any sketch curve.
+    /// - The Line of Plane Square to Line and Rotate Member's Parallel To take any sketch curve too.
+    /// - Axis Perpendicular to Face takes a curved face, at the point picked beside it.
+    /// - Align Scan finds a direction or a plane through several points as well.
+    /// - A sketch pattern's directions are lines of the sketch being edited.
+    /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    /// - Split Body's planes are several origin and construction planes, and no face.
+    /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
+    /// - Align's sides take no component for bodies, which follow a frame on their own component
+    ///   only, and no sketch point for components.
+    const EXCEPTIONS: [&str; 19] = [
+        "construct.axis.edge: Edge",
+        "construct.axis.normal_to_face: Face or plane",
         "construct.plane.axis_point: Axis",
+        "construct.plane.perpendicular: Line",
+        "construct.plane.square_to_line: Line",
+        "construct.plane.two_edges: First edge",
+        "construct.plane.two_edges: Second edge",
+        "frame.rotate_member: ui.rotate_member.parallel_to",
+        "inspect.section: Plane",
         "occurrence.align, frames: From",
         "occurrence.align, frames: To",
+        "scan.align: Direction",
+        "scan.align: Primary plane",
+        "sketch.pattern.rectangular: Direction",
+        "sketch.pattern.rectangular: Direction 2",
         "solid.align, frames: From",
         "solid.align, frames: To",
         "solid.living_hinge: Anchor",
+        "solid.split_body, keep one side: planes",
     ];
     let kinds = |purpose| match purpose {
         Purpose::Other => None,
-        Purpose::Axis | Purpose::Direction => Some(selection::AXIS_PICKS),
+        Purpose::Axis | Purpose::AxisOrFace => Some(selection::AXIS_PICKS),
+        Purpose::Direction => Some(selection::DIRECTION_PICKS),
+        Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
     };
@@ -6960,10 +6988,59 @@ fn fields_of_one_purpose_take_the_same_picks() {
     let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
     show_angle_pivot(&mut angle, true);
     fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
-    let mut points: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == Purpose::Point).map(|(field, _)| field.as_str()).collect();
-    points.sort_unstable();
+    fields.push(("solid.split_body, keep one side: planes".to_string(), split_trim::plane_input(true)));
+    let of = |purpose| {
+        let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
+        of.sort_unstable();
+        of
+    };
     assert_eq!(
-        points,
+        of(Purpose::Direction),
+        [
+            "construct.plane.square_to_line: Line",
+            "frame.rotate_member: ui.rotate_member.parallel_to",
+            "scan.align: Direction",
+            "sketch.pattern.rectangular: Direction",
+            "sketch.pattern.rectangular: Direction 2",
+            "solid.pattern.rectangular: Direction",
+            "solid.pattern.rectangular: Direction 2",
+            "solid.split_face: Direction",
+            "solid.sweep: Direction",
+            "surface.ruled: Direction",
+            "surface.sweep: Direction",
+        ],
+        "the fields for a direction"
+    );
+    assert_eq!(
+        of(Purpose::Plane),
+        [
+            "annotation.plane.add: ui.model_gdt.plane_on",
+            "construct.axis.two_planes: First plane",
+            "construct.axis.two_planes: Second plane",
+            "construct.plane.at_angle, axis direction only: Plane",
+            "construct.plane.at_angle: Plane",
+            "construct.plane.midplane: First plane",
+            "construct.plane.midplane: Second plane",
+            "construct.plane.offset: Plane",
+            "construct.plane.perpendicular: Plane",
+            "construct.plane.tangent: Reference plane",
+            "construct.point.edge_plane: Plane",
+            "construct.point.three_planes: First plane",
+            "construct.point.three_planes: Second plane",
+            "construct.point.three_planes: Third plane",
+            "mesh.section_stack: Plane",
+            "scan.align: Primary plane",
+            "sketch.create: Plane",
+            "solid.draft: Neutral plane",
+            "solid.mirror: Mirror Plane",
+            "solid.parting_draft: Parting plane",
+            "solid.replace_face: Target",
+            "surface.tspline: Plane",
+        ],
+        "the fields for a plane"
+    );
+    assert_eq!(
+        of(Purpose::Point),
         [
             "construct.plane.at_angle, axis direction only: Pivot",
             "construct.plane.offset: Through point",
@@ -6986,9 +7063,15 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "the fields for a position and a direction"
     );
 
+    let named = |label: &str| label == "Axis" || label.starts_with("Direction") || label.to_lowercase().contains("plane");
     let differs = |input: &SelInput| match kinds(input.purpose) {
         Some(accept) => input.accept != accept,
-        None => input.label == "Axis" || [Purpose::Axis, Purpose::Point, Purpose::Frame].into_iter().any(|p| kinds(p) == Some(input.accept)),
+        None => {
+            named(input.label)
+                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::Frame]
+                    .into_iter()
+                    .any(|p| kinds(p) == Some(input.accept))
+        }
     };
     let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
     assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");

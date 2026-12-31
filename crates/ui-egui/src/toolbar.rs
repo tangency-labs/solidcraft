@@ -1421,7 +1421,7 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
             let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
-            crate::file_load::export_command(app, &path, "file.export_step", params, true);
+            crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
 }
@@ -3727,7 +3727,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         || (matches!(chord.as_str(), "Shift+V" | "Alt+V" | "Alt+Shift+V")
                             && crate::keymap::effective(app, "ui.toggle_visibility").as_deref() == Some("V")
                             && crate::keymap::commands_for(app, &chord).is_empty());
-                let tag = if key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
+                let tag = if !app.embedded && key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
                     Some("F2")
                 } else if visibility {
                     Some("V")
@@ -3883,6 +3883,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner
         && !inline_editor
         && !chat_owner
+        && !app.embedded
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open
@@ -3971,7 +3972,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    let clipboard_resets = if shown {
+    let clipboard_resets = if shown && !app.embedded {
         crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
@@ -3994,6 +3995,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
+        // The view-only embed: Escape as everywhere, any other key only for looking.
+        if app.embedded && k != Key::Escape {
+            app.last_escape = None;
+            // The Browser, drawn later in the frame, has the keyboard and takes this key.
+            if shown && !crate::browser::takes_key(app, ctx, k) && viewer_key(app, ctx, k, repeat, mods) {
+                ran.push(index);
+            }
+            continue;
+        }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
@@ -4348,6 +4358,26 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
+}
+
+/// A key in the view-only embed: the camera's own keys, else a command that only changes what is
+/// shown or selected ([`crate::keymap::command_for`] offers no other there). True when the key ran
+/// a command, so the character it typed goes nowhere.
+fn viewer_key(app: &mut SolveApp, ctx: &egui::Context, k: egui::Key, repeat: bool, mods: egui::Modifiers) -> bool {
+    if crate::keymap::drag_zoom_key(app, k, mods)
+        || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
+        || crate::navigation::view_key(app, ctx, k, mods, repeat)
+    {
+        return false;
+    }
+    if k == egui::Key::F6 && !mods.command {
+        app.animate_view("fit");
+        return false;
+    }
+    let key = crate::keymap::key_name(k, mods);
+    let runs = crate::keymap::command_for(app, &key).is_some();
+    crate::keymap::press(app, &key, repeat);
+    runs
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
@@ -6488,6 +6518,97 @@ mod header_report_tests {
         h.settle();
         assert_eq!(std::fs::read(&file).unwrap(), written, "the bytes main wrote on the window");
         assert_eq!(told(&h), ours);
+    }
+
+    /// A part turning on a grounded one, with no effort or velocity given for its joint: a robot
+    /// whose URDF has something to warn about. The exports go to the folder returned.
+    fn jointed_pair(h: &mut crate::scenario::Harness) -> std::path::PathBuf {
+        for (name, x) in [("H", 0), ("A", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let (a, b) = (json!({"occurrence": "H:1", "face": [5, 5, 10]}), json!({"occurrence": "A:1", "face": [25, 5, 0]}));
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": b, "name": "Hinge"})).unwrap();
+        let out = h.dir.join("robots");
+        std::fs::create_dir_all(&out).unwrap();
+        out
+    }
+
+    /// The Export button of Export SDF Model (`sdf`) or of Export URDF with Options, the file
+    /// chosen being `file`, until the export is held on the file worker. Sending lets it go on.
+    fn held_robot_export(h: &mut crate::scenario::Harness, file: &std::path::Path, sdf: bool) -> std::sync::mpsc::Sender<()> {
+        answers(h, &[file]);
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        h.app.file_load.worker_gate = Some((started_tx, release_rx));
+        h.app.messages.clear();
+        if sdf {
+            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport::default()).unwrap();
+        } else {
+            crate::dialogs_urdf::run(&mut h.app, &crate::dialogs_urdf::UrdfExport::default()).unwrap();
+        }
+        held_export(h, &started);
+        release
+    }
+
+    /// Export URDF with Options and Export SDF Model are written on the file worker as File ›
+    /// Export is (#39406): the window goes on drawing meanwhile, and the file, the status line,
+    /// Messages and the log line are those of the same command run on the window.
+    #[test]
+    fn urdf_with_options_and_sdf_are_written_off_the_window_as_the_window_wrote_them() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        let folder = out.join("Robot");
+        for (chosen, written, sdf) in [("arm.urdf", out.join("arm.urdf"), false), ("Robot.sdf", folder.join("model.sdf"), true)] {
+            let file = out.join(chosen);
+            let release = held_robot_export(&mut h, &file, sdf);
+            h.frames(3);
+            assert!(h.app.file_load.busy() && !written.exists(), "{chosen}: the window draws while the file is still to be written");
+            release.send(()).unwrap();
+            h.settle();
+            let bytes = std::fs::read(&written).unwrap();
+            let ours = told(&h);
+            let (line, error) = ours.0.clone().expect("a status line");
+            if sdf {
+                // The folder made, not the name typed.
+                assert!(line.contains(&*folder.to_string_lossy()) && !line.contains(chosen) && !error, "{line}");
+            } else {
+                assert!(line.starts_with("Exported ") && error, "a warning: {line}");
+                assert!(h.app.session.log.iter().any(|l| l.starts_with("URDF: joint effort")), "each warning in the output");
+            }
+
+            h.app.messages.clear();
+            let path = file.to_string_lossy().into_owned();
+            if sdf {
+                let params = crate::dialogs_sdf::params(&crate::dialogs_sdf::SdfExport::default(), &path);
+                let result = h.app.run("file.export", params).unwrap();
+                exported(&mut h.app, &folder.to_string_lossy(), &result, false);
+            } else {
+                let params = crate::dialogs_urdf::params(&crate::dialogs_urdf::UrdfExport::default(), &path).unwrap();
+                let result = h.app.run("file.export", params).unwrap();
+                crate::dialogs_urdf::report(&mut h.app, &path, &result);
+            }
+            h.settle();
+            assert_eq!(std::fs::read(&written).unwrap(), bytes, "{chosen}: the bytes written on the window");
+            assert_eq!(told(&h), ours, "{chosen}");
+        }
+    }
+
+    /// Cancel stops both as it stops File › Export: nothing is written and nothing says it was.
+    #[test]
+    fn cancelling_urdf_with_options_or_sdf_writes_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        let out = jointed_pair(&mut h);
+        for (chosen, sdf) in [("arm.urdf", false), ("Robot", true)] {
+            let release = held_robot_export(&mut h, &out.join(chosen), sdf);
+            h.app.file_load.cancel();
+            release.send(()).unwrap();
+            h.settle();
+            assert!(h.app.file_load.idle());
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{chosen}: nothing written");
+            assert!(!h.app.messages.iter().any(|m| m.text.starts_with("Exported ")), "{chosen}");
+        }
     }
 
     /// A second export asked for while the first is written waits its turn and is written after it;

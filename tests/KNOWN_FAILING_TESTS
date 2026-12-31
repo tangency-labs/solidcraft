@@ -18,7 +18,6 @@ solidcraft-engine::integration::sheet_3d_first::check_7_the_masters_are_faces_an
 solidcraft-engine::integration::sheet_3d_first::check_8_every_part_builds_with_the_flat_failing the solid is folded from the flat, so it fails with it (#6748; step 59)
 solidcraft-engine::tests::fillet_fit_taper_closes_to_a_point fillet status 1001 on the taper fit (radius 16 closing to 0), as on C++
 solidcraft-io::native_cad::tests::a_freecad_parts_colours_come_in_without_step the cadmpeg reader drops a FreeCAD file's colours, all 18 faces of a part and its two instances, and says nothing (#42580)
-solidcraft-io::native_cad::tests::a_rebuilt_history_with_the_holes_elsewhere_is_refused the rebuilt history is compared by volume, extent and centroid alone, so holes at (0, -12) and (0, 12) pass for ones at (-12, 0) and (12, 0) (#4553)
 solidcraft-kernel-solidcore::blend::corner_tests::a_round_ending_in_an_earlier_round_matches_both_together fillet status 1001 on the round that ends in the earlier one, as on C++
 solidcraft-kernel-solidcore::corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box at set backs 11 to 15 the G2 corner patch bulges past the box, by 3.4e-6 (set back 13) to 1.28e-3 (set back 12), as on C++
 solidcraft-kernel-solidcore::corner_g2::tests::the_box_corner_g2_patch_is_a_closed_solid_curvature_continuous_to_its_neighbours the fitted G2 corner patch bulges 6.9e-6 past the box (top at z 20.0000069), as on C++
