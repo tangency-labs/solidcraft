@@ -9202,10 +9202,9 @@ mod tests {
             for (edge, loose) in [first, apart].into_iter().zip(loose) {
                 offset.edge_mut(edge).unwrap().tolerance = if loose { 0.2 } else { 1e-6 };
             }
-            let uses = crate::topology::edge::edgeuses(&original, first, None, None).unwrap();
-            let [one, other] = uses[..] else {
-                panic!("an edge of a cube has two uses");
-            };
+            // the edge's use on one of its faces and on the other
+            let one = crate::topology::edge::edgeuses(&original, first, None, None).unwrap()[0];
+            let other = eu::radial(&original, one).unwrap().unwrap();
             let mut fixture = NotificationFixture::new(&original);
             for (id, _) in offset.edges().iter() {
                 fixture
