@@ -1808,6 +1808,9 @@ fn build_scene(
             for (a, b) in markings.segments(body, &mesh) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot, sides: None });
             }
+            if s.analysis.is_none() {
+                sc.grooves.extend(markings.grooves(body, &mesh).into_iter().map(|groove| (groove, motion_slot)));
+            }
         }
         // Drawn solid, the body hides the edges behind it, which the pictures leave out.
         let solid = body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH && (selected || all_faces_opaque != Some(false));

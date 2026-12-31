@@ -137,6 +137,10 @@ pub struct SceneLine {
 pub struct Scene {
     pub meshes: Vec<SceneMesh>,
     pub lines: Vec<SceneLine>,
+    /// The walls of cosmetic threads, shaded as grooves: triangles on the meshes, each corner
+    /// `[x, y, z, s, t]` with `s` a whole number at a groove's root, and their motion slot. The CPU
+    /// rasterizer ignores them.
+    pub grooves: Vec<([[f32; 5]; 3], u32)>,
     /// The ground grid: drawn under everything (the model hides it; it never hides the model).
     pub grid: Vec<SceneLine>,
     /// Background gradient top → bottom.

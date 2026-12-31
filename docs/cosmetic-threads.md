@@ -26,6 +26,15 @@ use the existing edge color and depth-tested line renderer, and are clipped by s
 Selection and hover still use the original faces and their normal highlight passes. No
 geometry, volume, physical material, design format, or mesh-export data changes.
 
+**The wall is shaded as grooves under the strokes** (#15912), so a thread reads as one on a part
+of any colour. A picture of one groove, 64 x 1 pixels, repeats once a stroke distance on the
+wall's own triangles: dark on the flank that faces down, light on the one that faces up. It is
+drawn as a weld bead's texture is, so the face shader knows nothing of threads. The light is part
+of the picture: it doesn't follow the camera, and the outline of the wall stays straight. The
+picture is made in `solidcraft-viewport-gpu` (`view/thread_texture.rs`), its triangles by
+`cad_geom::helix_hatch::cover_mesh`. The colours of an analysis get no grooves, and the CPU
+rasterizer draws only the strokes.
+
 The shaded desktop/web viewport and its GPU/CPU model snapshots (`ui.render`)
 draw the markings with the same generator. Ordinary headless engine scene helpers leave markings
 off; callers can explicitly request them through `scene_with_thread_markings`, as
@@ -73,6 +82,9 @@ recognise it.
 
 Only the 3D view fades the strokes. A `ui.render` picture draws them in full at every size.
 
+The grooves fade in both, by their distance on the screen: in full from 4 pixels, gone at 1. Black
+and white even out on one grey only, so a far groove would otherwise tint its part.
+
 A face must remain an analytic cylinder, coaxial with the stored thread and of its radius. Removed/replaced or unsupported surfaces are not marked. The viewport
 caches the scene across ordinary camera moves. This is not a thread inspection or dimension
 tool. There is no separate major-diameter entry circle. Physically modeled threads continue
@@ -84,4 +96,5 @@ with their own walls. It adds no saved feature field. Where round the wall a str
 change after arbitrary rotations because its seed direction uses world axes; the hand does not.
 
 The marking is an original Rust construction using SolidCraft's existing line and material
-conventions. It introduces no artwork, texture assets or dependencies.
+conventions. The picture of a groove is computed, so it introduces no artwork, texture assets or
+dependencies.

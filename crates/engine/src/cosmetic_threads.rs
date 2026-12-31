@@ -70,7 +70,7 @@ impl<'a> Markings<'a> {
     }
 
     /// `body`'s threaded walls, for the picture of a groove that repeats from stroke to stroke.
-    fn grooves(&self, body: &ModelBody, mesh: &Mesh) -> Vec<Groove> {
+    pub fn grooves(&self, body: &ModelBody, mesh: &Mesh) -> Vec<Groove> {
         let Some(threads) = self.by_body.get(body.name.as_str()).filter(|_| !body.body.is_mesh()) else { return Vec::new() };
         let (mut hatches, ups): (Vec<HelixHatch>, Vec<f64>) = threads.iter().flat_map(|t| hatches(t, self.every).map(|hatch| (hatch, up(t)))).unzip();
         let out = cover_mesh(mesh, &mut hatches, |face| face_wall(body, face));
@@ -371,6 +371,25 @@ mod tests {
         assert!(st.threads.is_empty());
         assert_ne!(st.bodies[0].mesh().triangles.len(), before);
         assert!(segments(&st.bodies[0], &st.bodies[0].mesh(), &st.threads).is_empty());
+    }
+
+    /// A picture of the view has the grooves when it has the strokes, and none over the colours of
+    /// an analysis.
+    #[test]
+    fn a_picture_has_the_grooves_with_the_strokes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":10}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,5],"designation":"M6"}));
+        let grooves = |s: &Session, threads: bool| {
+            let palette = crate::view::Palette::DEFAULT;
+            let cam = solidcraft_viewport::Camera::default();
+            let scene = crate::view::scene_with_thread_markings(s, &cam, &[], crate::view::world_curve_parts, &palette, Default::default(), threads);
+            scene.unwrap().grooves.len()
+        };
+        assert!(grooves(&s, true) > 20, "{}", grooves(&s, true));
+        assert_eq!(grooves(&s, false), 0);
+        s.analysis = Some(crate::SurfaceAnalysis::Curvature { radius: 5.0 });
+        assert_eq!(grooves(&s, true), 0);
     }
 
     #[test]

@@ -981,6 +981,10 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
     }
+    if !scene.grooves.is_empty() {
+        let (region, moved_by) = scene.grooves.iter().map(|(corners, slot)| (*corners, slot_of(*slot))).unzip();
+        sc.images.push(crate::view::thread_texture::grooves(region, moved_by));
+    }
     sc
 }
 
@@ -1919,5 +1923,15 @@ mod tests {
         assert_ne!(a_first, b_frame);
         let a_after_b = seq_a.render(&cam, &[]).unwrap();
         assert_eq!(a_first, a_after_b);
+    }
+
+    /// A scene's grooves are one picture, laid over their triangles, each with its motion slot.
+    #[test]
+    fn the_grooves_of_a_scene_are_one_picture() {
+        let corners = [[0.0, 0.0, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 0.0, 0.5], [0.0, 0.0, 1.0, 1.0, 0.5]];
+        let images = scene_geometry(&Scene { grooves: vec![(corners, 0), (corners, 2)], ..Default::default() }).images;
+        let [image] = &images[..] else { panic!("{} pictures", images.len()) };
+        assert_eq!((image.region.as_deref(), &image.moved_by[..]), (Some(&vec![corners; 2]), &[0, 2][..]));
+        assert!(scene_geometry(&Scene::default()).images.is_empty());
     }
 }
