@@ -12999,6 +12999,59 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
 }
 
+/// Deleting a sketch behind a rollback marker whose extrude feeds a post-marker pattern leaves
+/// the post-marker feature absent from `StepState::failing`; `timeline.delete` reports it in
+/// `reply.failing`, so `run_script` surfaces it in the step delta and stops with `invalid_step`
+/// (#36073).
+#[test]
+fn run_script_surfaces_post_marker_failure_from_delete_reply() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "sketch.create({ plane: 'XY', name: 'SeedSketch' });\n\
+        sketch.rectangle.two_point({ p0: [0, 0], p1: [10, 10] });\n\
+        sketch.finish({});\n\
+        solid.extrude({ distance: 5, operation: 'new', name: 'SeedExt', body_name: 'Seed' });\n\
+        solid.pattern.rectangular({ bodies: ['Seed'], dir1: [1, 0, 0], count1: 2, spacing1: 40, name: 'Pat' });\n\
+        timeline.rollback({ position: 2 });\n\
+        timeline.delete({ feature: 'SeedSketch' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": source}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 7, "{r}");
+    assert_eq!(r["failed_step"]["command"], "timeline.delete", "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    assert_eq!(r["failed_step"]["delta"]["valid"], false, "{r}");
+    assert!(
+        r["failed_step"]["delta"]["problems"].as_array().is_some_and(|p| p.iter().any(|e| e.as_str().is_some_and(|s| s.starts_with("Pat fails: ")))),
+        "{r}"
+    );
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("Pat fails: ")), "{r}");
+}
+
+/// `batch` reports newly failing features with `name` (not `feature`): the step delta reads
+/// `name` before falling back to `"a feature"`, so each broken feature appears once in `problems`.
+#[test]
+fn batch_delta_lists_newly_failing_feature_once() {
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({
+            "commands": [
+                {"command": "parameters.add", "params": {"name": "W", "expression": "20 mm"}},
+                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "body_name": "Base"}},
+                {"command": "solid.shell", "params": {"body": "Base", "faces": [[10, 10, 20]], "thickness": 3, "name": "Hollow"}},
+            ]
+        }),
+    );
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let problems = broken["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
+    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
+}
+
 /// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps
 /// that step. The block is held 5 mm off the plate by two distances, `G` and `10 mm - G`: at 8 mm
 /// they ask for 8 and 2, 6 mm apart.
