@@ -61,7 +61,11 @@ impl Document {
             (0..after.curves.len()).filter(|&i| after.curves.get(i).is_some_and(|c| before.curve_index(&c.id).is_none())).collect();
         let mut measured: BTreeMap<String, Value> = self.driven_params().into_iter().filter_map(|d| Some((d.name, d.value?))).collect();
         measured.extend(live.into_iter().flatten().map(|(name, value)| (name.clone(), *value)));
+        // The cut sketch is open, with the timeline rolled back to it. The lofts come after it and read
+        // the dimensions of the sketches in between too.
+        let marker = self.marker.take();
         let vals = self.param_values_with(Some(&measured)).0;
+        self.marker = marker;
         let moved = |point: &LoftConnectorPoint| -> Option<LoftConnectorPoint> {
             let given = place_of(&point.at, &vals).ok()?;
             let p = on_curve(&sketch_curve_pieces(before, before.curve_index(&point.curve)?), given)?;
