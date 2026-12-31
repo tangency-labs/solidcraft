@@ -120,8 +120,9 @@ pub fn leaning_map(plane: &Plane, direction: Vec3, measure: LeanMeasure) -> Opti
 /// 4x4, as [`leaning_map`] makes it): how far it rises along the normal, and how long it is.
 #[must_use]
 pub fn leaned_unit_height(map: &[[f64; 4]; 4], normal: Vec3) -> (f64, f64) {
-    let row = |i: usize| map[0][i] * normal.x + map[1][i] * normal.y + map[2][i] * normal.z;
-    let step = Vec3::new(row(0), row(1), row(2));
+    let [x, y, z, _] = *map;
+    let axis = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+    let step = axis(x) * normal.x + axis(y) * normal.y + axis(z) * normal.z;
     (step.dot(normal), step.len())
 }
 
