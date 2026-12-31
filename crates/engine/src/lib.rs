@@ -1385,14 +1385,23 @@ pub(crate) struct SketchEntry {
 }
 
 /// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
-/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]).
-pub struct Ahead(Session, Option<u64>);
+/// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]), and
+/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]).
+pub struct Ahead(Session, Option<u64>, bool);
 
 impl Ahead {
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
     /// cache drops meanwhile: hand it to [`solidcraft_doc::Model::keep`] for that run.
     pub fn kept(&self) -> Arc<solidcraft_doc::KeptResults> {
         self.0.model.kept().unwrap_or_default()
+    }
+
+    /// With `on`, a run of moves of sketch points is evaluated once, for a session that runs them
+    /// so ([`batch_params::evaluate_together`]). Without it each move is evaluated, as a session
+    /// that runs them one by one will need every design between them (#39688).
+    pub fn with_moves_together(mut self, on: bool) -> Ahead {
+        self.2 = on;
+        self
     }
 
     /// Run `commands` (their results stay in the shared evaluation cache, and in [`Ahead::kept`]),
@@ -1443,10 +1452,10 @@ impl Ahead {
         step: &std::sync::atomic::AtomicUsize,
         display: bool,
     ) -> Result<(Arc<Document>, Evaluated, Vec<Value>)> {
-        let Ahead(mut copy, rollback) = self;
+        let Ahead(mut copy, rollback, moves_together) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
-            let replies = match copy.run_in_place(commands, Some(step)) {
+            let replies = match copy.run_in_place(commands, Some(step), moves_together) {
                 Ok(replies) => replies,
                 Err(e) => {
                     // A batch goes back to its checkpoint when a step fails: the copy too, so the
@@ -5117,7 +5126,9 @@ impl Session {
     /// evaluates once: the last edit of the run, sent with this off, evaluates the design and
     /// fails if any edit of the run left its feature failing. An edit whose picks read the model
     /// (or of a feature that reads it throughout) evaluates the edits before it first, and so
-    /// does any other command. Off by default.
+    /// does any other command. A run of `sketch.move_point` and `sketch.move_points` steps is left
+    /// to its last step the same way; a move fails for no feature, as one sent alone does. Off by
+    /// default.
     pub fn set_defer_edit_refreshes(&mut self, on: bool) {
         self.defer_edit_refresh = on;
     }
@@ -5132,6 +5143,13 @@ impl Session {
         if !self.deferred_edits.contains(&id) {
             self.deferred_edits.push(id);
         }
+        self.deferred_dirty = true;
+    }
+
+    /// A move of sketch points changed the design and left it to be evaluated later. A move keeps
+    /// the design whatever fails after it, so it leaves no feature to check
+    /// ([`Session::take_deferred_edit_error`]).
+    pub(crate) fn defer_sketch_move(&mut self) {
         self.deferred_dirty = true;
     }
 
@@ -7303,8 +7321,14 @@ impl Session {
         self.check_command(spec, params)?;
         // Before anything is evaluated or written.
         cmd::export_guard::refuse(self, spec.id, params)?;
-        // Only edits run on a design deferred edits left unevaluated.
-        if spec.id != "timeline.edit" {
+        // Only edits run on a design deferred edits left unevaluated, and only on one left by
+        // their own kind: moves of sketch points leave no feature in `deferred_edits`.
+        let continues_run = match spec.id {
+            "timeline.edit" => !self.deferred_dirty || !self.deferred_edits.is_empty(),
+            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty(),
+            _ => false,
+        };
+        if !continues_run {
             if self.deferred_dirty {
                 self.flush_deferred_edits();
                 self.settle_pattern_names();
@@ -10070,7 +10094,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy, None)
+        Ahead(copy, None, false)
     }
 
     /// Give this copy the checkpoints of `of` that `commands` restore or inspect, and the number of
@@ -10098,7 +10122,7 @@ impl Session {
     /// `control::batch_steps` does: first its own checkpoint when it goes back to it on a failing
     /// step (`rollback`), then `taken` more (its `edit.checkpoint` steps before `commands`). The
     /// copy takes the same, so each `edit.checkpoint` among `commands` gets the id it gets here,
-    /// unless a deferred run of `timeline.edit` steps comes before it, and a restore of it later in
+    /// unless a deferred run of edits comes before it, and a restore of it later in
     /// the batch is evaluated ahead too. With `rollback`, the copy goes
     /// back to that checkpoint when a command fails ([`Ahead::evaluate_counting`]), so the
     /// batch's own restore finds the design it goes back to evaluated.
@@ -10116,13 +10140,20 @@ impl Session {
     }
 
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
-        let replies = self.run_in_place(commands, step)?;
+        // A preview shows only the design the commands end with.
+        let replies = self.run_in_place(commands, step, true)?;
         Ok((self, replies))
     }
 
     /// Run `commands` on this session in turn (a run of edits evaluates once, as a window's batch
-    /// runs it): their replies, or the error of the first that fails, which ends them.
-    fn run_in_place(&mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<Vec<Value>> {
+    /// runs it; one of moves of sketch points only with `moves_together`): their replies, or the
+    /// error of the first that fails, which ends them.
+    fn run_in_place(
+        &mut self,
+        commands: &[(String, Value)],
+        step: Option<&std::sync::atomic::AtomicUsize>,
+        moves_together: bool,
+    ) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
             return Err(EngineError::Other("nothing to preview".into()));
@@ -10133,8 +10164,12 @@ impl Session {
                 step.store(i + 1, std::sync::atomic::Ordering::Relaxed);
             }
             // A run of edits evaluates once, as a window's batch runs it.
-            let edit = |c: Option<&(String, Value)>| c.and_then(|(c, _)| find_command(c)).is_some_and(|spec| spec.id == "timeline.edit");
-            self.set_defer_edit_refreshes(edit(commands.get(i)) && edit(commands.get(i + 1)));
+            let this = (id.as_str(), params);
+            let defers = commands.get(i + 1).is_some_and(|(next, next_params)| {
+                let next = (next.as_str(), next_params);
+                batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
+            });
+            self.set_defer_edit_refreshes(defers);
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
             let r = r?;
