@@ -2302,7 +2302,7 @@ fn a_slot_under_a_wall_that_stops_on_the_plate_is_a_loop_of_its_own() {
     assert!(warning.contains("runs on under a wall that starts at its edge"), "{warning}");
     let state = s.model.state();
     let mid = state.body("Mid").unwrap();
-    let mut loops: Vec<usize> = mid.body.record().faces.iter().map(|f| f.loops.len()).collect();
+    let mut loops: Vec<usize> = mid.body.try_record().unwrap().faces.iter().map(|f| f.loops.len()).collect();
     loops.sort_unstable();
     assert_eq!(loops, [1, 2]);
 }

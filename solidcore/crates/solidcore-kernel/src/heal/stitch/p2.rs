@@ -2750,7 +2750,7 @@ mod tests {
     }
 
     fn vertex_at(b: &Brep, x: f64, y: f64) -> VertexId {
-        let at = crate::math::Point3::new(x, y, 0.0);
+        let at = Point3::new(x, y, 0.0);
         bp1::vertices(b, None)
             .unwrap()
             .into_iter()
