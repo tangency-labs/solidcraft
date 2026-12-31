@@ -80,8 +80,8 @@ pub struct FaceOffset {
 /// normal out of the material, or on a sheet the side Reverse Normal turns. Not the normal of the
 /// face's surface (`S_u x S_v`), which can run either way behind the same face.
 ///
-/// solidcore has one exception: on a face that closes on itself, a whole sphere or torus, it goes by
-/// the surface's normal. So where such a face looks against its surface (a ball-shaped hollow, a
+/// solidcore has one exception: on a face that closes on itself, without a rim (a whole sphere, torus
+/// or egg), it goes by the surface's normal. So where such a face looks against its surface (a ball-shaped hollow, a
 /// mirrored ball) its left is the front's right, and a side saved there means that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurveSide {
