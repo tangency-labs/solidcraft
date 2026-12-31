@@ -1,0 +1,34 @@
+{
+  "en": {
+    "web.link_ended_page": "This page closed before the design finished opening. The design may need more memory than this browser allows.",
+    "web.link_try_again": "Try again"
+  },
+  "ar": {
+    "web.link_ended_page": "أُغلقت هذه الصفحة قبل اكتمال فتح التصميم. قد يحتاج التصميم إلى ذاكرة أكبر مما يسمح به هذا المتصفح.",
+    "web.link_try_again": "إعادة المحاولة"
+  },
+  "de": {
+    "web.link_ended_page": "Diese Seite wurde geschlossen, bevor der Entwurf fertig geöffnet war. Er benötigt möglicherweise mehr Speicher, als dieser Browser erlaubt.",
+    "web.link_try_again": "Erneut versuchen"
+  },
+  "he": {
+    "web.link_ended_page": "הדף הזה נסגר לפני שהתכן סיים להיפתח. ייתכן שהתכן דורש יותר זיכרון ממה שהדפדפן הזה מאפשר.",
+    "web.link_try_again": "נסו שוב"
+  },
+  "ja": {
+    "web.link_ended_page": "デザインを開き終える前に、このページが閉じられました。デザインに必要なメモリが、このブラウザーの上限を超えている可能性があります。",
+    "web.link_try_again": "再試行"
+  },
+  "ko": {
+    "web.link_ended_page": "설계가 다 열리기 전에 이 페이지가 닫혔습니다. 설계에 이 브라우저가 허용하는 것보다 많은 메모리가 필요할 수 있습니다.",
+    "web.link_try_again": "다시 시도"
+  },
+  "vi": {
+    "web.link_ended_page": "Trang này đã đóng trước khi thiết kế mở xong. Thiết kế có thể cần nhiều bộ nhớ hơn mức trình duyệt này cho phép.",
+    "web.link_try_again": "Thử lại"
+  },
+  "zh": {
+    "web.link_ended_page": "此页面在设计打开完成之前已关闭。该设计需要的内存可能超过此浏览器允许的上限。",
+    "web.link_try_again": "重试"
+  }
+}

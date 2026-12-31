@@ -159,6 +159,9 @@ copy, including its history, constraints, and joints. Encode the URL with
 requests from the app's origin. Downloads, including redirected URLs, must use HTTPS
 or stay on the app's own origin, and fit within the File > Open design size limit.
 Failed downloads and invalid designs show an error and leave the empty design.
+If the browser ends the page while it opens the design, as a phone does when a design needs
+more memory than it allows, the reloaded page doesn't open it again by itself: it says so and
+offers **Try again**.
 
 For self-hosting, `?open=/dutchman/jobs/abc/part.sc` resolves against the
 page's origin, using its scheme and port, including plain HTTP on a LAN. A full URL
