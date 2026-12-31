@@ -10,7 +10,7 @@ use super::*;
 /// With `v = r - w`, the integrals of `h = r - sqrt(r² - v²)` and of `v h` from 0 to `v` are elementary.
 fn with_the_side_used_up(r: f64) -> f64 {
     let (side, long, rise) = (7.6722, 50.0, 6.139_228_045_145_23);
-    let slope = f64::hypot(long, rise);
+    let slope = cad_geom::det::hypot(long, rise);
     let (cos, sin) = (long / slope, rise / slope);
     let plate = 30.0 * (60.0 * (side + long) - 0.5 * long * rise);
     let root = |v: f64| (r * r - v * v).max(0.0).sqrt();
