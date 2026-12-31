@@ -108,8 +108,10 @@ angles.
 - **Layout:** number of vertical bolt rows `n_rows` (`1..=64`), pitch `p1`, end distance `e1`,
   web-leg gauge `g_web`, support-leg gauge `g_sup`, erection gap `gap` (default 10 mm).
 - **Bolt envelope:** hole diameter `d0`, web-bolt and support-bolt bounding radii inside the
-  cleat corner, web-bolt protrusion along `±y` past the inner web-leg face, support-bolt
-  protrusion along `+x` past the inner support-leg face, and optional socket outer radius.
+  cleat corner (`web_bolt_radius`, `sup_bolt_radius`), support-bolt bearing radius on the far
+  side of the support element (`sup_bolt_back_radius`, e.g. washer/nut), web-bolt protrusion
+  along `±y` past the inner web-leg face, support-bolt protrusion along `+x` past the inner
+  support-leg face, and optional socket outer radius.
 - **Detailing limits (`FabricationLimits`):** optional `min_end_distance`, `min_edge_distance`,
   `min_pitch`, `min_gauge`, `max_edge_distance` and `max_pitch`. All default to `None`.
 
@@ -152,6 +154,8 @@ Invalid or hostile parameters are refused before any layout runs, never panickin
 - `n_rows == 0` or `n_rows > 64`;
 - non-positive thickness, leg width, beam web depth, beam width, gauges, end distance, pitch
   (when `n_rows > 1`), bolt radii, or hole diameter `< 1.0` mm;
+- any bolt bearing radius (`web_bolt_radius`, `sup_bolt_radius`, `sup_bolt_back_radius`)
+  smaller than `d0 / 2`;
 - negative `gap`, `angle_root_radius`, `support_root_radius`, or bolt protrusions;
 - `angle_leg_web <= angle_thickness` or `angle_leg_sup <= angle_thickness`;
 - inconsistent optional limits (e.g. `min_edge_distance > max_edge_distance`);
@@ -176,9 +180,9 @@ Invalid or hostile parameters are refused before any layout runs, never panickin
 | `BoltClash3d` | Error | `x_clearance < 0` and `y_clearance < 0` and `z_clearance < 0` |
 | `HoleOffSupportFlange` | Error | `Flange`: `(support_width - w) / 2 < d0 / 2` |
 | `SupportFlangeEdgeTooSmall` | Error | `Flange`: `(support_width - w) / 2 < min_edge_distance` |
-| `SupportFlangeRoot` | Error | `Flange`: `t_w / 2 + g_sup < support_web_t / 2 + support_r1 + sup_bolt_radius` |
+| `SupportFlangeRoot` | Error | `Flange`: `t_w / 2 + g_sup < support_web_t / 2 + support_r1 + sup_bolt_back_radius` |
 | `SupportWebTooNarrow` | Error | `Web`: `max(beam_width / 2, lateral_reach) > support_straight_depth / 2` |
-| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + sup_bolt_radius > support_straight_depth / 2` |
+| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + sup_bolt_back_radius > support_straight_depth / 2` |
 | `EdgeTooLarge` | Warning | cleat end/edge or support flange edge `> max_edge_distance` |
 | `PitchTooLarge` | Warning | `pitch > max_pitch` (`n_rows > 1`) or `w > max_pitch` (`Both`) |
 | `WrenchClearanceTight` | Warning | socket radius tighter than `g_web` or `g_sup` (when no root or bolt clash) |
@@ -219,11 +223,13 @@ Stage 1 touches none of the Endplate (`end_plate*.rs`), Joint Plate (`plate_layo
 ## 8. Worked analytic reference case (WC-A)
 
 Beam: `IPE 300` (`t_w = 7.1`, `b = 150`, `d = 248.6`). Support: `HEB 300` flange (`t_f = 19`,
-`b = 300`, `t_w = 11`, `r1 = 27`). Cleats: pair of `RSA 90x90x10` (`leg = 90`, `t = 10`,
-`r1 = 11`). Bolts: M20 (`d0 = 22`, `web_bolt_radius = 18.5` from `ISO 7089` washer `d2 / 2`,
-`sup_bolt_radius = 30 / sqrt(3) ≈ 17.321`, `web_bolt_protrusion = 27.9`,
-`sup_bolt_protrusion = 12.5`, `socket_radius = 21.0`). Layout: `n_rows = 3`, `pitch = 60`,
-`e1 = 35`, `g_web = 55`, `g_sup = 55`, `gap = 10`.
+`b = 300`, `t_w = 11`, `r1 = 27`, web straight depth `d = 208`). Cleats: pair of `RSA 90x90x10`
+(`leg = 90`, `t = 10`, `r1 = 11`). Bolts: M20 (`d0 = 22`, `web_bolt_radius = 18.5` from
+`ISO 7089` washer `d2 / 2`, `sup_bolt_radius = 30 / sqrt(3) ≈ 17.321` for the hex head inside
+the cleat corner, `sup_bolt_back_radius = 18.5` for the `ISO 7089` washer and nut on the far
+side of the support, `web_bolt_protrusion = 27.9`, `sup_bolt_protrusion = 12.5`,
+`socket_radius = 21.0`). Layout: `n_rows = 3`, `pitch = 60`, `e1 = 35`, `g_web = 55`,
+`g_sup = 55`, `gap = 10`.
 
 | Quantity | Value (mm) |
 |---|---|
@@ -234,6 +240,8 @@ Beam: `IPE 300` (`t_w = 7.1`, `b = 150`, `d = 248.6`). Support: `HEB 300` flange
 | Pair bounding box in `F` | `x in [0, 90]`, `y in [-93.55, +93.55]`, `z in [-95, +95]` |
 | Beam web end distance | `55 - 10 = 45.0` |
 | Support flange edge distance | `(300 - 117.1) / 2 = 91.45` |
+| Support flange root-fillet threshold (`HEB 300` flange) | `2 * (5.5 + 27 + 18.5) = 102.0` (`w = 117.1 >= 102.0`, clear) |
+| Support web bolt-fit limit (`HEB 300` web) | `208 - 2 * 18.5 = 171.0` (`w = 117.1 <= 171.0`, clear) |
 | Root-fillet clearances (web / support) | `+15.5` / `+16.679` |
 | 3D bolt clash clearances (`x` / `y` / `z`) | `+14.0` / `-0.221` / `-35.821` (no clash) |
 | Wrench clearances (web / support) | `+11.5` / `+13.0` (clear) |

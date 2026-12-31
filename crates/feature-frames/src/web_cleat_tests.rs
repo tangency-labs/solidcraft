@@ -47,6 +47,7 @@ fn wc_a_input() -> WebCleatInput {
         hole_diameter: 22.0,
         web_bolt_radius: M20_NUT_R,
         sup_bolt_radius: M20_HEAD_R,
+        sup_bolt_back_radius: M20_NUT_R,
         web_bolt_protrusion: M20_NUT_Y,
         sup_bolt_protrusion: M20_HEAD_X,
         socket_radius: Some(M20_SOCKET_R),
@@ -91,8 +92,6 @@ fn wc_b_support_web_connection_fits_inside_heb_300_web() {
     let mut input = wc_a_input();
     input.support_kind = SupportKind::Web;
     input.support_thickness = 11.0;
-    // Use nut/washer radius on support side to verify the conservative back-of-web clearance too.
-    input.sup_bolt_radius = M20_NUT_R;
     let p = plan(&input).unwrap();
     assert!(p.is_clear(), "{:?}", p.findings);
     assert!((p.support_grip - 21.0).abs() < 1e-12);
@@ -116,15 +115,15 @@ fn wc_c_single_cleat_updates_grip_holes_extents_and_skips_two_line_gauge() {
     assert!((p.extents.overall_width - 90.0).abs() < 1e-12);
     assert!((p.extents.lateral_reach - 93.55).abs() < 1e-12);
 
-    // Negative single cleat on flange checks root fillet using single-side bolt offset.
+    // Negative single cleat on flange checks root fillet using single-side bolt offset and back radius.
     let mut tight_root = wc_a_input();
     tight_root.sides = CleatSides::Negative;
-    tight_root.g_sup = 40.0; // bolt_offset = 43.55 < 5.5 + 27 + 17.3205 = 49.8205
+    tight_root.g_sup = 40.0; // bolt_offset = 43.55 < 5.5 + 27 + 18.5 = 51.0
     let p_root = plan(&tight_root).unwrap();
     let f = p_root.findings.iter().find(|f| f.code == CleatCheckCode::SupportFlangeRoot).unwrap();
     assert_eq!(f.severity, Severity::Error);
     assert!((f.measured - 43.55).abs() < 1e-12);
-    assert!((f.required - (5.5 + 27.0 + M20_HEAD_R)).abs() < 1e-12);
+    assert!((f.required - 51.0).abs() < 1e-12);
 }
 
 #[test]
@@ -177,7 +176,7 @@ fn r4_advisory_and_support_fit_checks() {
     assert_eq!(codes(&p_sock), vec![CleatCheckCode::WrenchClearanceTight]);
     assert!((p_sock.findings[0].required - 43.5).abs() < 1e-12);
 
-    // Support flange root fillet interference (two cleats, HEB 300 flange, small g_sup = 40 -> w = 87.1 < 99.64).
+    // Support flange root fillet interference (two cleats, HEB 300 flange, g_sup = 40 -> w = 87.1 < 102.0).
     let mut col_root = wc_a_input();
     col_root.g_sup = 40.0;
     let p_root = plan(&col_root).unwrap();
@@ -185,17 +184,31 @@ fn r4_advisory_and_support_fit_checks() {
     assert!(cs_root.contains(&CleatCheckCode::SupportFlangeRoot), "{cs_root:?}");
     let f = p_root.findings.iter().find(|f| f.code == CleatCheckCode::SupportFlangeRoot).unwrap();
     assert!((f.measured - 87.1).abs() < 1e-12);
-    assert!((f.required - 2.0 * (5.5 + 27.0 + M20_HEAD_R)).abs() < 1e-12);
+    assert!((f.required - 102.0).abs() < 1e-12);
 
     // Support web too narrow + bolt does not fit inside support web straight depth.
     let mut narrow = wc_a_input();
     narrow.support_kind = SupportKind::Web;
     narrow.support_thickness = 9.0;
-    narrow.support_straight_depth = 150.0; // overall_width 187.1 > 150, w 117.1 > 150 - 2*17.32 = 115.36
+    narrow.support_straight_depth = 150.0; // overall_width 187.1 > 150, w 117.1 > 150 - 2*18.5 = 113.0
     let p_narrow = plan(&narrow).unwrap();
     let cs_narrow = codes(&p_narrow);
     assert!(cs_narrow.contains(&CleatCheckCode::SupportWebTooNarrow), "{cs_narrow:?}");
     assert!(cs_narrow.contains(&CleatCheckCode::SupportWebBoltFit), "{cs_narrow:?}");
+    let f_bolt = p_narrow.findings.iter().find(|f| f.code == CleatCheckCode::SupportWebBoltFit).unwrap();
+    assert!((f_bolt.required - 113.0).abs() < 1e-12);
+
+    // Single cleat on support web where beam half-width dominates over cleat lateral reach.
+    let mut wide_beam = wc_a_input();
+    wide_beam.sides = CleatSides::Positive;
+    wide_beam.support_kind = SupportKind::Web;
+    wide_beam.support_thickness = 11.0;
+    wide_beam.beam_width = 220.0; // half-width 110 > 104, while lateral_reach = 93.55 <= 104
+    let p_wide = plan(&wide_beam).unwrap();
+    let f_wide = p_wide.findings.iter().find(|f| f.code == CleatCheckCode::SupportWebTooNarrow).unwrap();
+    assert!((f_wide.measured - 110.0).abs() < 1e-12);
+    assert!((f_wide.required - 104.0).abs() < 1e-12);
+    assert!(f_wide.message.contains("Beam and single-cleat half-width from centerline"), "{}", f_wide.message);
 
     // Support height shorter than cleat length (Warning).
     let mut short = wc_a_input();
@@ -229,6 +242,65 @@ fn r4_advisory_and_support_fit_checks() {
 }
 
 #[test]
+fn support_back_radius_catches_flange_root_and_web_bolt_interference() {
+    // On HEB 300 flange (tw=11, r1=27) with M20 washer d2/2 = 18.5 on the far side, w_root = 102.0 mm.
+    // Both g_sup = 46.3 (w = 99.7) and g_sup = 47.0 (w = 101.1) must report SupportFlangeRoot.
+    for (g_sup, want_w) in [(46.3, 99.7), (47.0, 101.1)] {
+        let mut input = wc_a_input();
+        input.g_sup = g_sup;
+        let p = plan(&input).unwrap();
+        assert_eq!(codes(&p), vec![CleatCheckCode::SupportFlangeRoot], "g_sup={g_sup}");
+        assert!((p.findings[0].measured - want_w).abs() < 1e-12);
+        assert!((p.findings[0].required - 102.0).abs() < 1e-12);
+    }
+
+    // Just outside the threshold (g_sup = 47.5 -> w = 102.1 >= 102.0) clears cleanly.
+    let mut clear_flange = wc_a_input();
+    clear_flange.g_sup = 47.5;
+    assert!(plan(&clear_flange).unwrap().is_clear());
+
+    // On HEB 300 web (d = 208.0), w_max = 208 - 2*18.5 = 171.0 mm.
+    // At g_sup = 82.5 (w = 172.1 > 171.0) with leg_sup = 100 (overall_width = 207.1 <= 208), SupportWebBoltFit fires.
+    let mut web_clash = wc_a_input();
+    web_clash.support_kind = SupportKind::Web;
+    web_clash.support_thickness = 11.0;
+    web_clash.angle_leg_sup = 100.0;
+    web_clash.g_sup = 82.5;
+    web_clash.limits = FabricationLimits::default();
+    let p_web = plan(&web_clash).unwrap();
+    assert_eq!(codes(&p_web), vec![CleatCheckCode::SupportWebBoltFit]);
+    assert!((p_web.findings[0].measured - 172.1).abs() < 1e-12);
+    assert!((p_web.findings[0].required - 171.0).abs() < 1e-12);
+
+    // At g_sup = 81.9 (w = 170.9 <= 171.0), the washer fits inside the HEB 300 straight web depth.
+    web_clash.g_sup = 81.9;
+    assert!(plan(&web_clash).unwrap().is_clear());
+}
+
+#[test]
+fn wrench_clearance_reports_more_severe_leg_deficit() {
+    // Both legs tight: g_web = 43.0 (deficit -0.5 mm) vs g_sup = 39.0 (deficit -3.0 mm) -> support leg reported.
+    let mut sup_worse = wc_a_input();
+    sup_worse.g_web = 43.0;
+    sup_worse.g_sup = 39.0;
+    sup_worse.support_root_radius = 10.0;
+    let p_sup = plan(&sup_worse).unwrap();
+    assert_eq!(codes(&p_sup), vec![CleatCheckCode::WrenchClearanceTight]);
+    assert_eq!(p_sup.findings[0].severity, Severity::Warning);
+    assert!((p_sup.findings[0].measured - 39.0).abs() < 1e-12);
+    assert!((p_sup.findings[0].required - 42.0).abs() < 1e-12);
+
+    // Both legs tight with web leg worse: g_web = 41.0 (deficit -2.5 mm) vs g_sup = 41.5 (deficit -0.5 mm).
+    let mut web_worse = sup_worse;
+    web_worse.g_web = 41.0;
+    web_worse.g_sup = 41.5;
+    let p_web = plan(&web_worse).unwrap();
+    assert_eq!(codes(&p_web), vec![CleatCheckCode::WrenchClearanceTight]);
+    assert!((p_web.findings[0].measured - 41.0).abs() < 1e-12);
+    assert!((p_web.findings[0].required - 43.5).abs() < 1e-12);
+}
+
+#[test]
 fn r5_hostile_and_degenerate_inputs_return_refused_without_panicking() {
     let with = |f: &dyn Fn(&mut WebCleatInput)| {
         let mut x = wc_a_input();
@@ -254,6 +326,11 @@ fn r5_hostile_and_degenerate_inputs_return_refused_without_panicking() {
         with(&|x| x.angle_leg_sup = x.angle_thickness - 1.0),
         with(&|x| x.hole_diameter = 0.5),
         with(&|x| x.web_bolt_radius = 0.0),
+        with(&|x| x.web_bolt_radius = 10.0),
+        with(&|x| x.sup_bolt_radius = 10.5),
+        with(&|x| x.sup_bolt_back_radius = 0.0),
+        with(&|x| x.sup_bolt_back_radius = f64::NAN),
+        with(&|x| x.sup_bolt_back_radius = 10.9),
         with(&|x| x.sup_bolt_protrusion = -0.1),
         with(&|x| x.support_height = Some(0.0)),
         with(&|x| x.socket_radius = Some(f64::NAN)),

@@ -115,6 +115,9 @@ pub struct WebCleatInput {
     pub web_bolt_radius: f64,
     /// Bounding radius of the support bolt (head / washer / nut) inside the cleat corner.
     pub sup_bolt_radius: f64,
+    /// Bounding radius of the support bolt (washer / nut / head) on the far side of the support
+    /// element (used for support flange root-fillet and support web fit checks).
+    pub sup_bolt_back_radius: f64,
     /// Protrusion of the web bolt along `±y` past the inner face of the cleat's web leg.
     pub web_bolt_protrusion: f64,
     /// Protrusion of the support bolt along `+x` past the inner face of the cleat's support leg.
@@ -215,9 +218,9 @@ pub struct WebCleatPlan {
     pub support_grip: f64,
     /// Bounding extents of the cleat(s) in connection frame `F` (mm).
     pub extents: CleatExtents,
-    /// Bolt hole centres on the beam web and cleat web leg(s) in frame `F`.
+    /// Bolt hole centers on the beam web and cleat web leg(s) in frame `F`.
     pub web_holes: Vec<WebHole>,
-    /// Bolt hole centres on the support leg(s) and support face in frame `F`.
+    /// Bolt hole centers on the support leg(s) and support face in frame `F`.
     pub support_holes: Vec<SupportHole>,
     /// Signed clearance from the web bolt envelope to the cleat's inner root fillet `r1` (mm).
     pub root_clearance_web: f64,
@@ -296,12 +299,17 @@ fn validate_input(input: &WebCleatInput) -> Result<()> {
         input.g_sup,
         input.web_bolt_radius,
         input.sup_bolt_radius,
+        input.sup_bolt_back_radius,
     ];
     if !positive.iter().all(|&v| positive_in_range(v)) {
         return Err(invalid("a required dimension is not positive, finite, or within 100000 mm"));
     }
     if !(input.hole_diameter.is_finite() && input.hole_diameter >= MIN_HOLE_DIAMETER && input.hole_diameter <= MAX_DIMENSION) {
         return Err(invalid("hole diameter must be between 1 mm and 100000 mm"));
+    }
+    let hole_r = 0.5 * input.hole_diameter;
+    if [input.web_bolt_radius, input.sup_bolt_radius, input.sup_bolt_back_radius].iter().any(|&r| r < hole_r - TOL) {
+        return Err(invalid("bolt bearing radii must be at least half the hole diameter"));
     }
     if input.n_rows > 1 {
         if !positive_in_range(input.pitch) {
@@ -717,7 +725,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
         && wc.tight
     {
         let (measured, required) = if wc.web_clearance < -TOL && wc.sup_clearance < -TOL {
-            if wc.required_web_gauge >= wc.required_sup_gauge { (input.g_web, wc.required_web_gauge) } else { (input.g_sup, wc.required_sup_gauge) }
+            if wc.web_clearance <= wc.sup_clearance { (input.g_web, wc.required_web_gauge) } else { (input.g_sup, wc.required_sup_gauge) }
         } else if wc.web_clearance < -TOL {
             (input.g_web, wc.required_web_gauge)
         } else {
@@ -779,7 +787,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                 );
             }
 
-            let need_half = 0.5 * input.support_web_thickness + input.support_root_radius + input.sup_bolt_radius;
+            let need_half = 0.5 * input.support_web_thickness + input.support_root_radius + input.sup_bolt_back_radius;
             if bolt_offset < need_half - TOL {
                 if input.sides == CleatSides::Both {
                     let need_gauge = 2.0 * need_half;
@@ -837,7 +845,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                         half_envelope,
                         half_depth,
                         format!(
-                            "Single-cleat lateral reach from centerline ({} mm) exceeds half the support web straight depth ({} mm).",
+                            "Beam and single-cleat half-width from centerline ({} mm) exceeds half the support web straight depth ({} mm).",
                             fmt_mm(half_envelope),
                             fmt_mm(half_depth)
                         ),
@@ -845,10 +853,10 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                 }
             }
 
-            let max_bolt_offset = half_depth - input.sup_bolt_radius;
+            let max_bolt_offset = half_depth - input.sup_bolt_back_radius;
             if bolt_offset > max_bolt_offset + TOL {
                 if input.sides == CleatSides::Both {
-                    let max_gauge = input.support_straight_depth - 2.0 * input.sup_bolt_radius;
+                    let max_gauge = input.support_straight_depth - 2.0 * input.sup_bolt_back_radius;
                     push_finding(
                         &mut findings,
                         CleatCheckCode::SupportWebBoltFit,
