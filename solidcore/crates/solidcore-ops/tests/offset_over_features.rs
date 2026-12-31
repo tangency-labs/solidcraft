@@ -756,8 +756,8 @@ const HOLE: [f64; 3] = [12.380_524, 11.720_824, 2.205_354];
 /// through the block, by -2.725763), or was refused.
 #[test]
 fn a_top_moved_past_a_hole_or_a_pin_that_cuts_its_edge_is_the_block_made_there() {
-    let through = || bore(HOLE, -1.0);
     type Case = (&'static str, Vec<(BooleanOp, Body)>);
+    let through = || bore(HOLE, -1.0);
     let cases: [Case; 5] = [
         ("a hole", vec![through()]),
         ("a blind hole", vec![bore(HOLE, 6.0)]),
