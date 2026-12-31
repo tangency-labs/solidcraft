@@ -347,6 +347,50 @@ fn rotate_handle_updates_the_angle_without_moving_the_camera() {
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
 }
 
+/// #15113: close up, the pivot can lie far outside the view. The arrows show in the view then, drag
+/// the body as they do at the pivot, and go back to the pivot once it shows.
+#[test]
+fn move_handles_stay_in_the_view_when_the_pivot_is_outside_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 20})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.app.start("solid.move");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+    h.frames(5);
+    let shown = |h: &crate::scenario::Harness| {
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let d = h.app.dialog.as_ref().unwrap();
+        (triad(&h.app, d).unwrap(), handles(&h.app, d, &proj).unwrap(), proj)
+    };
+    let (pivot, drawn, _) = shown(&h);
+    assert_eq!(pivot.center, drawn.center, "the pivot shows, so the handles are on it");
+    assert!(drawn.rotate);
+    for fov in [0.0, 0.8] {
+        // A corner of the box from 6 mm away.
+        h.app.cam.target = Vec3::new(100.0, 0.0, 20.0);
+        h.app.cam.distance = 6.0;
+        h.app.cam.fov = fov;
+        h.frames(5);
+        let camera = h.app.cam;
+        let (pivot, drawn, proj) = shown(&h);
+        assert!(proj.to_screen(pivot.center).is_none_or(|p| !proj.rect.contains(p)), "the pivot is out of the view");
+        let free = h.app.viewport.layout.as_ref().unwrap().drawable;
+        let region = gizmo::handles_region(&proj, &drawn).unwrap();
+        assert!(free.expand(gizmo::HIT_TOLERANCE + 1.0).contains_rect(region), "{region:?} in {free:?}");
+        assert!(!drawn.rotate, "a ring would turn about a point that can't be seen");
+        let start = h.at(&json!({"handle": "move_x"})).unwrap();
+        let before = drawn.center;
+        let far = proj.to_screen(before + Vec3::X * 0.5).unwrap() - proj.to_screen(before).unwrap();
+        let end = [start[0] + f64::from(far.x), start[1] + f64::from(far.y)];
+        h.step(&json!({"drag": [start, end], "steps": 12})).unwrap();
+        let p = params(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let moved = (triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().center - pivot.center).x;
+        assert!((moved - 0.5).abs() < 0.11, "{moved} {p}");
+        assert_eq!(h.app.cam, camera, "the handle owns the drag");
+        assert!(!h.app.dialog.as_ref().unwrap().extra.contains_key("drag0_handles"));
+    }
+}
+
 /// Rotate about a picked body edge keeps the edge (#17974): the command gets it as `about`, the
 /// Move saves it, and a move dragged before the turn takes the turn with the edge.
 #[test]
