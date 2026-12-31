@@ -1041,6 +1041,7 @@ pub use topo::seam_face_pairs;
 pub use topo::seam_flags;
 pub use topo::whole_edge;
 pub use touching_edges::edges_of_touching_solids;
+pub use touching_edges::edges_shared_by_touching_solids;
 #[doc(hidden)]
 pub use tspline::TensorSurface;
 pub use tspline::fitted_nurbs_region_sheet;

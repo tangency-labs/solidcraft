@@ -327,24 +327,23 @@ fn edge_of_touching_solids(b: &ModelBody, faces: &Names, wanted: &str, near: Vec
         let named = |f: u32| crate::history_names::matches(faces, f as usize, x).is_some_and(exactly);
         (0..topology.edge_count()).filter(|i| topology.edge_face_pair(*i).is_some_and(|pair| pair.into_iter().any(named))).collect()
     };
-    let mut shared: Vec<usize> = Vec::new();
-    for (x, y) in face_splits(wanted) {
-        let of_y = edges_at(y);
-        for i in edges_at(x) {
-            // (the two cut faces of one Split Body answer to each other's names, so both edges can come up)
-            if !shared.contains(&i) && of_y.iter().any(|j| lie_on_each_other(b, i, *j)) && !shared.iter().any(|j| lie_on_each_other(b, i, *j)) {
-                shared.push(i);
-            }
-        }
-    }
-    let lies_on = |i: usize| LookupEdges::of(b).near(i, near).unwrap_or(false);
-    match shared.as_slice() {
-        [] => None,
-        [i] => Some((*i, lies_on(*i))).filter(|(_, on)| *on || !numbered),
-        _ => {
-            let mut at = shared.iter().copied().filter(|i| lies_on(*i));
-            at.next().filter(|_| at.next().is_none()).map(|i| (i, true))
-        }
+    // (the two cut faces of one Split Body answer to each other's names, so both edges can come up: the
+    // place counts once). A stop says no, and the rebuild that asked ends with it.
+    let shared = |sides: &[(Vec<usize>, Vec<usize>)]| solidcraft_kernel::edges_shared_by_touching_solids(&b.body, sides, 2).ok();
+    let sides: Vec<_> = face_splits(wanted).into_iter().map(|(x, y)| (edges_at(x), edges_at(y))).collect();
+    // The edges the pick lies on come first: a rim can have thousands, and there the pick tells.
+    let lookup = LookupEdges::of(b);
+    let mut on: std::collections::BTreeSet<usize> = sides.iter().flat_map(|(edges, _)| edges.iter().copied()).collect();
+    on.retain(|i| lookup.near(*i, near).unwrap_or(false));
+    let at_pick: Vec<_> = sides.iter().map(|(edges, others)| (edges.iter().copied().filter(|i| on.contains(i)).collect(), others.clone())).collect();
+    match shared(&at_pick)?.as_slice() {
+        [] if numbered => None,
+        [] => match shared(&sides)?.as_slice() {
+            [i] => Some((*i, false)),
+            _ => None,
+        },
+        [i] => Some((*i, true)),
+        _ => None,
     }
 }
 

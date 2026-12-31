@@ -3225,6 +3225,15 @@ pub fn edges_of_touching_solids(_body: &Body, _edges: &[usize]) -> Result<bool> 
     refused("the edges of touching solids")
 }
 
+/// Per pair of lists of edges: those of the first that an edge of the second lies on, each the edge
+/// of another solid of the body, `at_most` so many.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn edges_shared_by_touching_solids(_body: &Body, _lists: &[(Vec<usize>, Vec<usize>)], _at_most: usize) -> Result<Vec<usize>> {
+    refused("the edges touching solids share")
+}
+
 /// A point on each half of `plane` either side of the axis through `origin` along `axis`: where
 /// a revolve To the plane can end.
 ///

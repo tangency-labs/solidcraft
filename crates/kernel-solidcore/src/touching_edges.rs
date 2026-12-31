@@ -41,21 +41,36 @@ fn ends(body: &Body, e: usize) -> Option<[Vec3; 2]> {
 }
 
 /// The edges of `body` that run along its edge `e` from end to end, `e` itself not among them,
-/// `passed_over` telling which no blend takes (a seam or a smooth join).
-fn runs_along(body: &Body, e: usize, passed_over: &[bool]) -> Vec<usize> {
+/// `passed_over` telling which no blend takes (a seam or a smooth join) and `ends` the ends of each
+/// edge.
+///
+/// # Errors
+/// A stop.
+fn runs_along(body: &Body, e: usize, passed_over: &[bool], ends: &[Option<[Vec3; 2]>]) -> Result<Vec<usize>> {
+    unless_asked_to_stop()?;
     let tolerance = on_each_other(body);
-    let Some([p, q]) = ends(body, e) else { return Vec::new() };
+    let at = |e: usize| ends.get(e).copied().flatten();
+    let Some([p, q]) = at(e) else { return Ok(Vec::new()) };
     let closed = p.dist(q) <= tolerance;
     let may = |other: usize| {
-        ends(body, other).is_some_and(|[a, b]| {
+        at(other).is_some_and(|[a, b]| {
             let meets = |a: Vec3, b: Vec3| a.dist(p) <= tolerance && b.dist(q) <= tolerance;
             // (a closed edge may start anywhere along itself)
             if closed { a.dist(b) <= tolerance } else { meets(a, b) || meets(b, a) }
         })
     };
-    (0..body.edge_count())
+    Ok((0..ends.len())
         .filter(|&other| other != e && !passed_over.get(other).copied().unwrap_or(false) && may(other) && same_run(body, e, other))
-        .collect()
+        .collect())
+}
+
+/// # Errors
+/// A stop, where the caller asked for one.
+fn unless_asked_to_stop() -> Result<()> {
+    if crate::watch::stopped() {
+        return Err(KernelError::Stopped("edges of touching solids cancelled".into()));
+    }
+    Ok(())
 }
 
 /// `body`'s solids, and per solid which edge of `body` each of its edges is. `None` where that is
@@ -95,6 +110,83 @@ pub fn edges_of_touching_solids(body: &Body, edges: &[usize]) -> Result<bool> {
     Ok(counts.iter().all(|&n| n < 2) && counts.iter().sum::<usize>() == edges.len())
 }
 
+/// Per pair of lists of edges of `body`: those of the first that an edge of the second lies on, each
+/// the edge of another solid of the body ([`edges_of_touching_solids`]). Of edges that lie on each
+/// other the first alone is given, and the search ends when it has `at_most`. The solids are told apart once for all of them, and two edges
+/// whose boxes are out of each other's reach are not measured: a rim can have thousands of edges.
+///
+/// # Errors
+/// A stop.
+pub fn edges_shared_by_touching_solids(body: &Body, lists: &[(Vec<usize>, Vec<usize>)], at_most: usize) -> Result<Vec<usize>> {
+    if body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
+        return Ok(Vec::new());
+    }
+    let record = body.record();
+    let boxes: Vec<_> = record.edges.iter().map(crate::intersection::edge_box).collect();
+    // twice the reach: room for rounding
+    let reach = 2.0 * on_each_other(body);
+    let apart = |a: usize, b: usize| {
+        let of = |e: usize| boxes.get(e).copied().flatten();
+        of(a).zip(of(b)).is_some_and(|(a, b)| crate::body::shell_groups::boxes_separate(a, b, reach))
+    };
+    // per edge the solids it is an edge of
+    let mut solids: Option<Vec<Vec<usize>>> = None;
+    let mut lies_on_one_of = |a: usize, among: &[usize]| -> Result<bool> {
+        for &b in among.iter().filter(|&&b| a != b && !apart(a, b)) {
+            unless_asked_to_stop()?;
+            if !same_run(body, a, b) {
+                continue;
+            }
+            let solids = match &mut solids {
+                Some(solids) => solids,
+                none => none.insert(solids_of_edges(body)?),
+            };
+            let of = |e: usize| solids.get(e).map_or(&[][..], Vec::as_slice);
+            if matches!((of(a), of(b)), ([k], [l]) if k != l) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    let mut shared = Vec::new();
+    for (edges, others) in lists {
+        for &e in edges {
+            if shared.len() >= at_most {
+                return Ok(shared);
+            }
+            unless_asked_to_stop()?;
+            if !shared.contains(&e) && lies_on_one_of(e, others)? && !lies_on_one_of(e, &shared)? {
+                shared.push(e);
+            }
+        }
+    }
+    Ok(shared)
+}
+
+/// Per edge of `body` which of its solids it is an edge of; none where that is not told.
+///
+/// # Errors
+/// A stop.
+fn solids_of_edges(body: &Body) -> Result<Vec<Vec<usize>>> {
+    #[cfg(test)]
+    TAKEN_APART.with(|n| n.set(n.get() + 1));
+    let mut of = vec![Vec::new(); body.edge_count()];
+    for (k, (_, own)) in solids_with_edges(body)?.into_iter().flatten().enumerate() {
+        for e in own.into_iter().flatten() {
+            if let Some(of) = of.get_mut(e) {
+                of.push(k);
+            }
+        }
+    }
+    Ok(of)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often [`solids_of_edges`] took a body apart on this thread.
+    static TAKEN_APART: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The blend of the edges `picked` of `body`, where one of them has the edge of a touching solid
 /// lying on it: `on_one` blends one solid, given the picks it has an edge at (their places in
 /// `picked`) and a point on each of those edges, and says which of them a larger blend removed whole.
@@ -112,7 +204,8 @@ pub(crate) fn blended_on_each_solid(
     if body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
         return Ok(None);
     }
-    let with: Vec<Vec<usize>> = picked.iter().map(|&e| [vec![e], runs_along(body, e, passed_over)].concat()).collect();
+    let ends: Vec<Option<[Vec3; 2]>> = (0..body.edge_count()).map(|e| ends(body, e)).collect();
+    let with: Vec<Vec<usize>> = picked.iter().map(|&e| Ok([vec![e], runs_along(body, e, passed_over, &ends)?].concat())).collect::<Result<_>>()?;
     if with.iter().all(|edges| edges.len() < 2) {
         return Ok(None);
     }
@@ -122,7 +215,7 @@ pub(crate) fn blended_on_each_solid(
     if with.iter().all(|edges| of_solids(edges) < 2) {
         return Ok(None);
     }
-    let on = picked_on(&solids, &with);
+    let on = picked_on(&solids, &with)?;
     let mut blended = std::collections::BTreeSet::new();
     // the first solid the blend is too large for, and its picks
     let mut too_large: Option<(String, Vec<usize>)> = None;
@@ -180,7 +273,10 @@ pub(crate) fn blended_on_each_solid(
 /// edge runs on smoothly, over other picks, to one that is a single solid's edge is on that solid
 /// alone: a round along a box's front edge doesn't take the foot of a smaller box standing flush on
 /// it. Any other pick is on every solid that has an edge there.
-fn picked_on(solids: &[(Body, Vec<Option<usize>>)], with: &[Vec<usize>]) -> Vec<Vec<usize>> {
+///
+/// # Errors
+/// A stop.
+fn picked_on(solids: &[(Body, Vec<Option<usize>>)], with: &[Vec<usize>]) -> Result<Vec<Vec<usize>>> {
     let mut on: Vec<Vec<usize>> = vec![Vec::new(); with.len()];
     let mut alone: Vec<Vec<usize>> = vec![Vec::new(); with.len()];
     for (k, (solid, own)) in solids.iter().enumerate() {
@@ -198,6 +294,7 @@ fn picked_on(solids: &[(Body, Vec<Option<usize>>)], with: &[Vec<usize>]) -> Vec<
             .collect();
         let mut from: Vec<usize> = reached.iter().enumerate().filter(|(_, r)| **r).map(|(n, _)| n).collect();
         while let Some(n) = from.pop() {
+            unless_asked_to_stop()?;
             let Some(&(_, e)) = at.get(n) else { continue };
             for (m, &(_, other)) in at.iter().enumerate() {
                 if let Some(seen) = reached.get_mut(m).filter(|seen| !**seen)
@@ -216,7 +313,7 @@ fn picked_on(solids: &[(Body, Vec<Option<usize>>)], with: &[Vec<usize>]) -> Vec<
             }
         }
     }
-    on.into_iter().zip(alone).map(|(on, alone)| if alone.is_empty() { on } else { alone }).collect()
+    Ok(on.into_iter().zip(alone).map(|(on, alone)| if alone.is_empty() { on } else { alone }).collect())
 }
 
 /// Whether edges `a` and `b` of `solid` meet at an end of both and run on into each other there
@@ -246,4 +343,73 @@ fn by_themselves() -> KernelError {
         "solids of the body touch along the edge, and the body can't take the blend on each of them: {}",
         solids_first("blend each")
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    use super::*;
+
+    /// Twelve-sided pillars standing on each other, sewn from their faces.
+    fn pillars() -> Body {
+        let corner = |k: usize| {
+            let a = std::f64::consts::TAU * k as f64 / 12.0;
+            Vec2::new(10.0 * a.cos(), 10.0 * a.sin())
+        };
+        let outer = Loop2 { segs: (0..12).map(|k| Seg2::Line { a: corner(k), b: corner(k + 1) }).collect() };
+        let regions = [Region2 { outer, holes: vec![] }];
+        let faces: Vec<Body> = [(0.0, 5.0), (5.0, 12.0)]
+            .into_iter()
+            .flat_map(|(from, to)| crate::extrude(&Plane::XY, &regions, from, to).unwrap())
+            .flat_map(|solid| crate::unstitch(&solid, &[]).unwrap().0)
+            .collect();
+        let sewn = crate::surfaces::stitch_at_requested_tolerance(&faces.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        assert_eq!((sewn.material_region_count(), sewn.edge_count()), (2, 72));
+        sewn
+    }
+
+    /// The edges touching solids share, asked for in one go, are those asked for pair by pair
+    /// ([`edges_of_touching_solids`]), in the same order; and the body is taken apart once, not once
+    /// for each edge of the rim.
+    #[test]
+    fn shared_edges_asked_in_one_go_are_those_asked_pair_by_pair() {
+        let body = pillars();
+        let all: Vec<usize> = (0..body.edge_count()).collect();
+        let (even, odd): (Vec<usize>, Vec<usize>) = all.iter().partition(|e| **e % 2 == 0);
+        let lists = [(all.clone(), all.clone()), (even.clone(), odd.clone()), (odd, even), (vec![0, 999], all)];
+        let on = |a: usize, b: usize| edges_of_touching_solids(&body, &[a, b]).unwrap();
+        for (n, lists) in [&lists[..1], &lists[1..2], &lists[1..3], &lists[3..], &[]].into_iter().enumerate() {
+            let mut want: Vec<usize> = Vec::new();
+            for (edges, others) in lists {
+                for &e in edges {
+                    if !want.contains(&e) && others.iter().any(|&o| on(e, o)) && !want.iter().any(|&o| on(e, o)) {
+                        want.push(e);
+                    }
+                }
+            }
+            let before = TAKEN_APART.with(std::cell::Cell::get);
+            assert_eq!(edges_shared_by_touching_solids(&body, lists, usize::MAX).unwrap(), want, "{n}");
+            assert!(TAKEN_APART.with(std::cell::Cell::get) - before <= 1, "{n}");
+            let first: Vec<usize> = want.iter().copied().take(2).collect();
+            assert_eq!(edges_shared_by_touching_solids(&body, lists, 2).unwrap(), first, "{n}, two at most");
+            if n == 0 {
+                assert_eq!(want.len(), 12, "one for each side of the rim");
+            }
+        }
+    }
+
+    /// Asked to stop, both searches along a rim end with the stop.
+    #[test]
+    fn a_search_along_a_rim_can_be_stopped() {
+        let body = pillars();
+        let all: Vec<usize> = (0..body.edge_count()).collect();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let lists = [(all.clone(), all)];
+        let (shared, along) = stop.within(|| (edges_shared_by_touching_solids(&body, &lists, usize::MAX), runs_along(&body, 0, &[], &[])));
+        assert!(matches!(shared, Err(KernelError::Stopped(_))), "{shared:?}");
+        assert!(matches!(along, Err(KernelError::Stopped(_))), "{along:?}");
+    }
 }
