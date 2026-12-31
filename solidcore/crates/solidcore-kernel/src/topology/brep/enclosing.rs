@@ -7,7 +7,7 @@
 //! SMLib takes the first shell of every region but the infinite one as the shell that encloses
 //! the region, the others lying inside it (`SmBrep::AssertValid` test 12). Data may list a
 //! region's shells in any order, so the one that encloses all the others is put first, decided
-//! by `SmShell::IsInnerShellOf` ([`is_inner_shell_of`]). Candidates are the closed face-use
+//! by `SmShell::IsInnerShellOf` ([`crate::topology::shell::is_inner_shell_of`]). Candidates are the closed face-use
 //! shells whose bounding box can be computed, largest box first (a stable sort: equal boxes keep
 //! the data's order). Only `SM_TRUE` counts as inside: `SM_FALSE` and `SM_UNSURE` rule the
 //! candidate out, as the C API's `== TRUE`, and a region where no candidate is shown to enclose
@@ -18,7 +18,7 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::query::face::p1::calculate_shell_bounding_box;
 use crate::topology::brep::p1::regions;
-use crate::topology::shell::{is_inner_shell_of, SM_TRUE};
+use crate::topology::shell::{is_inner_shell_of_kept, NestingRays, SM_TRUE};
 use crate::topology::{Brep, ShellId};
 
 const OP: &str = "topology::brep::enclosing::put_enclosing_shells_first";
@@ -43,7 +43,7 @@ pub fn containment_tests() -> usize {
 /// # Errors
 ///
 /// `InvalidInput` past [`MAX_CONTAINMENT_TESTS`]; an unported bounding box; those of the
-/// topology walk and of [`is_inner_shell_of`].
+/// topology walk and of [`crate::topology::shell::is_inner_shell_of`].
 pub fn put_enclosing_shells_first(k: &mut Kernel, b: &mut Brep) -> Result<()> {
     put_enclosing_shells_first_with_bbox(k, b, |k, b, shell| {
         calculate_shell_bounding_box(k, b, shell, false)
@@ -57,6 +57,8 @@ fn put_enclosing_shells_first_with_bbox(
 ) -> Result<()> {
     let infinite = b.infinite_region();
     let mut tests = 0usize;
+    // the body's search trees, one for all its shells
+    let mut rays = None;
     for r in regions(b, None)? {
         if Some(r) == infinite {
             continue;
@@ -102,7 +104,8 @@ fn put_enclosing_shells_first_with_bbox(
                         "too many shells to order (SmShell::IsInnerShellOf)",
                     ));
                 }
-                if is_inner_shell_of(k, b, s, Some(candidate))? != SM_TRUE {
+                let rays = rays.get_or_insert_with(|| NestingRays::new(b));
+                if is_inner_shell_of_kept(k, b, s, Some(candidate), rays)? != SM_TRUE {
                     encloses = false;
                     break;
                 }

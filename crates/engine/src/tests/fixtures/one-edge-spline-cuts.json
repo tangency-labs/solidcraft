@@ -1,0 +1,465 @@
+[
+ [
+  {
+   "command": "parameters.add",
+   "params": {
+    "name": "T",
+    "expression": "3.329 mm"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "YZ",
+    "name": "Q"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -20.829,
+      0
+     ],
+     [
+      20.829,
+      0
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.extrude",
+   "params": {
+    "sketch": "Q",
+    "curves": [
+     "l1"
+    ],
+    "distance": 76.172,
+    "body_name": "B"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "K"
+   }
+  },
+  {
+   "command": "sketch.spline.fit_point",
+   "params": {
+    "points": [
+     [
+      61.1786,
+      0.0
+     ],
+     [
+      55.907,
+      3.5291
+     ],
+     [
+      41.2717,
+      6.119
+     ],
+     [
+      28.4,
+      5.9906
+     ],
+     [
+      20.8868,
+      2.1164
+     ],
+     [
+      19.9626,
+      -2.3155
+     ],
+     [
+      27.1277,
+      -4.716
+     ],
+     [
+      41.4945,
+      -5.8796
+     ],
+     [
+      55.7923,
+      -4.5163
+     ]
+    ],
+    "periodic": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.trim",
+   "params": {
+    "body": "B",
+    "curves": {
+     "sketch": "K"
+    },
+    "keep": [
+     38.086,
+     0,
+     0
+    ],
+    "name": "Cut"
+   }
+  },
+  {
+   "command": "surface.thicken",
+   "params": {
+    "bodies": [
+     "B"
+    ],
+    "thickness": "T",
+    "body_name": "P"
+   }
+  },
+  {
+   "command": "solid.chamfer",
+   "params": {
+    "edges": [
+     [
+      58.91878134790238,
+      2.229882450333728,
+      0.0
+     ],
+     [
+      48.698978248769556,
+      5.419508984190465,
+      0.0
+     ],
+     [
+      34.829360420818794,
+      6.404839822913451,
+      0.0
+     ],
+     [
+      24.197704068029804,
+      4.862090971116433,
+      0.0
+     ],
+     [
+      19.96111826850786,
+      -0.015426720078052097,
+      0.0
+     ],
+     [
+      23.190718823587485,
+      -4.305099695713196,
+      0.0
+     ],
+     [
+      34.3165028294951,
+      -5.231348899917363,
+      0.0
+     ],
+     [
+      48.75202491173871,
+      -6.200778168555087,
+      0.0
+     ],
+     [
+      59.035534485777475,
+      -2.7957279691793895,
+      0.0
+     ]
+    ],
+    "distance": 0.4,
+    "body": "P",
+    "name": "Lt"
+   }
+  }
+ ],
+ [
+  {
+   "command": "parameters.add",
+   "params": {
+    "name": "T",
+    "expression": "2.015 mm"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "YZ",
+    "name": "Q"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -26.073,
+      0
+     ],
+     [
+      26.073,
+      0
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.extrude",
+   "params": {
+    "sketch": "Q",
+    "curves": [
+     "l1"
+    ],
+    "distance": 79.302,
+    "body_name": "B"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "K"
+   }
+  },
+  {
+   "command": "sketch.spline.fit_point",
+   "params": {
+    "points": [
+     [
+      62.8293,
+      0.0
+     ],
+     [
+      56.3857,
+      4.0239
+     ],
+     [
+      39.651,
+      6.9765
+     ],
+     [
+      24.8232,
+      4.4109
+     ],
+     [
+      17.3562,
+      0.0
+     ],
+     [
+      22.9656,
+      -4.0658
+     ],
+     [
+      39.651,
+      -6.0533
+     ],
+     [
+      55.4487,
+      -4.327
+     ]
+    ],
+    "periodic": true
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.trim",
+   "params": {
+    "body": "B",
+    "curves": {
+     "sketch": "K"
+    },
+    "keep": [
+     39.651,
+     -24.76935,
+     0
+    ],
+    "name": "Cut"
+   }
+  },
+  {
+   "command": "surface.thicken",
+   "params": {
+    "bodies": [
+     "B"
+    ],
+    "thickness": "T",
+    "body_name": "P"
+   }
+  },
+  {
+   "command": "solid.chamfer",
+   "params": {
+    "edges": [
+     [
+      47.62376201273716,
+      -5.813664959623832,
+      0.0
+     ],
+     [
+      31.181560725751527,
+      -6.010139562390562,
+      0.0
+     ],
+     [
+      19.752620892907807,
+      -2.507712925768291,
+      0.0
+     ],
+     [
+      20.565531589733354,
+      2.868453520374217,
+      0.0
+     ],
+     [
+      32.14216686770392,
+      6.253986312454456,
+      0.0
+     ],
+     [
+      48.15887045350126,
+      6.3086550902294585,
+      0.0
+     ],
+     [
+      60.00322496274279,
+      2.5189422560978154,
+      0.0
+     ],
+     [
+      59.63460024734202,
+      -2.8110736518880843,
+      0.0
+     ]
+    ],
+    "distance": 0.4,
+    "body": "P",
+    "name": "Lt"
+   }
+  }
+ ],
+ [
+  {
+   "command": "parameters.add",
+   "params": {
+    "name": "T",
+    "expression": "2.374 mm"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "YZ",
+    "name": "Q"
+   }
+  },
+  {
+   "command": "sketch.line",
+   "params": {
+    "points": [
+     [
+      -23.891,
+      0
+     ],
+     [
+      23.891,
+      0
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.extrude",
+   "params": {
+    "sketch": "Q",
+    "curves": [
+     "l1"
+    ],
+    "distance": 62.097,
+    "body_name": "B"
+   }
+  },
+  {
+   "command": "sketch.create",
+   "params": {
+    "plane": "XY",
+    "name": "K"
+   }
+  },
+  {
+   "command": "sketch.spline.fit_point",
+   "params": {
+    "points": [
+     [
+      -6.2097,
+      -2.33
+     ],
+     [
+      18.6291,
+      0.32
+     ],
+     [
+      43.4679,
+      -1.395
+     ],
+     [
+      68.3067,
+      0.705
+     ]
+    ]
+   }
+  },
+  {
+   "command": "sketch.finish",
+   "params": {}
+  },
+  {
+   "command": "surface.trim",
+   "params": {
+    "body": "B",
+    "curves": {
+     "sketch": "K"
+    },
+    "keep": [
+     31.0485,
+     -22.69645,
+     0
+    ],
+    "name": "Cut"
+   }
+  },
+  {
+   "command": "surface.extend",
+   "params": {
+    "edges": [
+     [
+      9.283038142987436,
+      -0.13416448502304118,
+      0.0
+     ]
+    ],
+    "distance": 1.5,
+    "body": "B",
+    "name": "Lt"
+   }
+  }
+ ]
+]

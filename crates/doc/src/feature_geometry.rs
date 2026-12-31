@@ -51,12 +51,6 @@ impl FeatureKind {
     /// The points that pick faces (shell, draft, offset and replace faces, a hole's placement and
     /// `to`, an extrude's `to` and `from`…), in the order of the feature's persistent face names.
     pub fn face_points_mut(&mut self) -> Vec<&mut Vec3> {
-        // Decide first, then borrow: a borrow returned from one match arm would stay live in the
-        // fall-through arm too (E0505).
-        if matches!(self, FeatureKind::SplitFace { face_bodies, tool: Some(_), .. } if !face_bodies.is_empty()) {
-            let FeatureKind::SplitFace { faces, tool: Some(tool), .. } = self else { return Vec::new() };
-            return faces.iter_mut().map(|face| &mut face.0).chain(std::iter::once(&mut tool.point.0)).collect();
-        }
         let mut v = Vec::new();
         self.walk_geometry_mut(&mut |g| {
             if let Geo::Pick(p) | Geo::Pinned(p) = g {
@@ -64,6 +58,17 @@ impl FeatureKind {
             }
         });
         v
+    }
+
+    /// The fields of the picks a feature that names no body finds its body by. A patch's `points` are
+    /// not: they only guide its surface.
+    pub const BODY_PICKS: [&'static str; 4] = ["faces", "face", "edges", "position"];
+
+    /// Whether `edited` names no body either and has the same picks to find it by: a saved feature
+    /// edited so stays on the body it was made on ([`crate::Feature::exact_box_pick`]).
+    pub fn finds_body_as(&self, edited: &FeatureKind) -> bool {
+        let (Ok(was), Ok(now)) = (serde_json::to_value(self), serde_json::to_value(edited)) else { return false };
+        now.get("body").is_none_or(serde_json::Value::is_null) && Self::BODY_PICKS.iter().all(|field| was.get(field) == now.get(field))
     }
 
     /// Read-only view of [`FeatureKind::face_points_mut`].
@@ -74,18 +79,15 @@ impl FeatureKind {
                 v.push(*p);
             }
         });
-        if let FeatureKind::SplitFace { face_bodies, tool: Some(tool), .. } = self
-            && !face_bodies.is_empty()
-        {
-            v.push(tool.point.0);
-        }
         v
     }
 
     /// The fields of this kind that hold face points (a feature's `faces`, a hole's `position`,
     /// an extrude's `extent.to`: a dotted path reaches into a nested field, so an edit of only
     /// `extent.distance` is not one): the fields whose names an edit that sends them stores fresh, even when the point sent is
-    /// the stored one (#16661). A field this lists but the kind has no point in is harmless.
+    /// the stored one (#16661). A field this lists but the kind has no point in is harmless. The faces a
+    /// sweep is square to are not one: they are sent whole with every change of its angle, and count as
+    /// picked again only where a point or their body is another ([`FeatureKind::same_sweep_faces`]).
     pub fn face_point_fields(&self) -> &'static [&'static str] {
         match self {
             FeatureKind::Fillet { .. }
@@ -99,8 +101,9 @@ impl FeatureKind {
             | FeatureKind::SurfaceMatch { .. }
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceRebuild { .. }
-            | FeatureKind::SurfaceMorph { .. }
+            | FeatureKind::SurfaceConvertToNurbs { .. }
             | FeatureKind::Pattern { .. } => &["faces"],
+            FeatureKind::SurfaceMorph { .. } => &["faces", "base_face", "control_face"],
             FeatureKind::PartingDraft { .. } => &["exclude"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
@@ -119,6 +122,16 @@ impl FeatureKind {
             FeatureKind::Extrude { .. } | FeatureKind::SurfaceExtrude { .. } => &["extent.to", "extent.from", "extent.to2"],
             FeatureKind::SurfaceExtend { .. } => &["up_to"],
             _ => &[],
+        }
+    }
+
+    /// Whether `edited` is square to the same picks of the same body as this sweep, whatever their
+    /// angle: its saved face names stay good, where the points can be out of date (an earlier
+    /// feature moved the faces). `true` for two features that are square to none.
+    pub fn same_sweep_faces(&self, edited: &FeatureKind) -> bool {
+        match (self.sweep_faces(), edited.sweep_faces()) {
+            (Some(was), Some(now)) => was.body == now.body && was.faces == now.faces,
+            (was, now) => was.is_none() && now.is_none(),
         }
     }
 
@@ -149,7 +162,9 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
+            | FeatureKind::SurfaceMatch { body, .. }
             | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::SurfaceConvertToNurbs { body, .. }
             | FeatureKind::EditFace { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
             FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => faces_body.as_deref(),
@@ -185,8 +200,9 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
-    /// named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface Chamfer, the faces a
+    /// sweep is square to, the tool face of Split Face, Surface Trim and Surface Extend, and the reference faces of
+    /// Morph. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
@@ -194,12 +210,26 @@ impl FeatureKind {
                 1 => Some(b.body.0.as_str()),
                 _ => None,
             },
-            FeatureKind::SplitFace { face_bodies, tool, .. } if !face_bodies.is_empty() => {
-                if slot == face_bodies.len() {
+            FeatureKind::SplitFace { faces, face_bodies, tool, .. } => {
+                if slot == faces.len() {
                     tool.as_ref().map(|tool| tool.body.as_ref())
                 } else {
                     face_bodies.get(slot).map(AsRef::as_ref)
                 }
+            }
+            FeatureKind::SurfaceTrim { tool: Some(face), .. } | FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Face(face)), .. }
+                if slot == 0 =>
+            {
+                Some(face.body.as_ref())
+            }
+            FeatureKind::Sweep { .. } | FeatureKind::SurfaceSweep { .. } => {
+                self.sweep_faces().filter(|on| slot < on.faces.len()).map(|on| on.body.as_ref())
+            }
+            // After the faces it morphs: the base face, then the target face, each only when picked.
+            FeatureKind::SurfaceMorph { faces, base, base_face, control, control_face, .. } => {
+                let base = base_face.is_some().then_some(base.0.as_str());
+                let control = control_face.is_some().then_some(control.0.as_str());
+                base.into_iter().chain(control).nth(slot.checked_sub(faces.len())?)
             }
             _ => self.thread_target_body(slot),
         }

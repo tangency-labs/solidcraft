@@ -19,10 +19,27 @@ impl Brep {
         r
     }
 
+    /// [`Brep::stitch`] for sheets a user sees each side of: where more than two end on one seam,
+    /// two that run on into each other across it are joined there if the stored order left them
+    /// facing opposite ways.
+    pub fn stitch_sheets(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
     /// Sew with `tolerance` as the pairing distance, without widening it by entity uncertainty.
     pub fn stitch_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// [`Brep::stitch_at_requested_tolerance`], joining sheets at a seam as [`Brep::stitch_sheets`]
+    /// does.
+    pub fn stitch_sheets_at_requested_tolerance(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_sheets_at_requested_tolerance(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        trace::call("stitch_sheets_at_requested_tolerance", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
         r
     }
 
@@ -31,6 +48,15 @@ impl Brep {
     pub fn stitch_uncovered(&self, tolerance: f64) -> Result<(Brep, bool)> {
         let r = core::merge::stitch_uncovered(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
         trace::call("stitch_uncovered", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance}));
+        r
+    }
+
+    /// [`Brep::stitch`] of the faces a file's import read: in a part with very long edges, the long
+    /// ones are sewn by the sampled distance of their trims, every other as [`Brep::stitch`] sews it.
+    pub fn stitch_imported(&self, tolerance: f64) -> Result<(Brep, bool)> {
+        let r = core::merge::stitch_imported(self.core(), tolerance).map(|(b, closed)| (Brep::made_core(b), closed));
+        // (`imported`, so that a replay sews it the same way)
+        trace::call("stitch", &[self], &r, |(b, _)| vec![b.id], || json!({"tolerance": tolerance, "imported": true}));
         r
     }
 

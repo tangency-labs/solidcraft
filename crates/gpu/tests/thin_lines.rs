@@ -49,6 +49,7 @@ fn missing(c: &Capturer, width: f64, supersample: u32) -> Vec<usize> {
                 width,
                 on_top: true,
                 motion_slot: 0,
+                sides: None,
             };
             let scene = Scene { lines: vec![line], radius: 30.0, background, supersample: Some(supersample), ..Default::default() };
             let (img, stats) = c.rgba_with_stats(&scene, &cam, 200, 200).unwrap();
