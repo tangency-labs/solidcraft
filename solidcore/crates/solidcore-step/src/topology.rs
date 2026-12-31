@@ -41,7 +41,7 @@
 //! a whole file is bounded (shared shells count each time a solid uses them).
 
 use crate::vec::Vec3Geom as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
 
@@ -56,7 +56,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve as BCurve, Curve2, Frame, Natural, Surface as BSurface, Vertex};
 
 use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
-use crate::p21::{Entity, Exchange, Param};
+use crate::p21::{Entity, Exchange, Param, Record};
 use crate::read::{R, Reader};
 use crate::units;
 use solidcore::math::{EFF_ZERO, det};
@@ -1119,6 +1119,78 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
 /// A surface model's shells the file calls closed and the others, in its order.
 fn model_shells(ex: &Exchange, shells: &[u64]) -> (Vec<u64>, Vec<u64>) {
     shells.iter().partition(|s| ex.get(**s).is_some_and(|e| matches!(e.name(), "CLOSED_SHELL" | "ORIENTED_CLOSED_SHELL")))
+}
+
+/// Give the faces of a damaged file that no shell lists any more a shell again: those that share
+/// edges in the file, as faces of one shell do, become one open shell. Without it every face of a
+/// part whose shell is lost would be a body of its own. Returns the new shells.
+pub fn gather_loose_faces(ex: &mut Exchange) -> Vec<u64> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while let Some(&up) = parent.get(i).filter(|up| **up != i) {
+            let above = parent.get(up).copied().unwrap_or(up);
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = above;
+            }
+            i = above;
+        }
+        i
+    }
+    let loose: Vec<u64> =
+        roots(ex).into_iter().filter(|id| ex.get(*id).is_some_and(|e| matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE" | "FACE"))).collect();
+    let mut parent: Vec<usize> = (0..loose.len()).collect();
+    let mut first_use: HashMap<u64, usize> = HashMap::new();
+    let list = |id: u64, at: usize| -> Vec<u64> {
+        let list = ex.get(id).and_then(|e| e.params().get(at)).and_then(Param::as_list).unwrap_or(&[]);
+        list.iter().filter_map(Param::as_ref_id).collect()
+    };
+    let one = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at)).and_then(Param::as_ref_id);
+    for (i, face) in loose.iter().enumerate() {
+        // Face, bound, loop, oriented edge, edge.
+        let loops = list(*face, 1).into_iter().filter_map(|bound| one(bound, 1));
+        for edge in loops.flat_map(|ring| list(ring, 1)).filter_map(|used| one(used, 3)) {
+            let other = *first_use.entry(edge).or_insert(i);
+            let (a, b) = (root(&mut parent, i), root(&mut parent, other));
+            if let Some(slot) = parent.get_mut(a.max(b)) {
+                *slot = a.min(b);
+            }
+        }
+    }
+    let mut shells: BTreeMap<usize, Vec<Param>> = BTreeMap::new();
+    for (i, face) in loose.iter().enumerate() {
+        shells.entry(root(&mut parent, i)).or_default().push(Param::Ref(*face));
+    }
+    let mut next = ex.entities.keys().copied().max().unwrap_or(0);
+    let mut out = Vec::new();
+    for faces in shells.into_values().filter(|faces| (2..=MAX_FACES).contains(&faces.len())) {
+        // The largest id is the caller's, for what no representation lists.
+        let Some(id) = next.checked_add(1).filter(|id| *id < u64::MAX) else { break };
+        next = id;
+        let records = vec![Record { name: "OPEN_SHELL".into(), params: vec![Param::Str(String::new()), Param::List(faces)] }];
+        ex.entities.insert(id, Entity { records });
+        out.push(id);
+    }
+    out
+}
+
+/// The faces solid or surface item `item` lists, whether or not the file has them: a reference
+/// to a missing face stands for it, and so does one to a missing shell, which has a face at least.
+/// An oriented face stands for the face it turns. For counting what a damaged file lost.
+pub fn listed_faces(ex: &Exchange, item: u64) -> Vec<u64> {
+    let Ok((shells, _)) = item_shells(ex, item) else {
+        return vec![item];
+    };
+    let mut out = Vec::new();
+    for shell in shells {
+        let Ok((faces, _)) = shell_faces(ex, shell) else {
+            out.push(shell);
+            continue;
+        };
+        out.extend(faces.into_iter().map(|face| match ex.get(face) {
+            Some(e) if e.name() == "ORIENTED_FACE" => e.params().get(2).and_then(Param::as_ref_id).unwrap_or(face),
+            _ => face,
+        }));
+    }
+    out
 }
 
 /// The items a solid item is read as, each one body: the item itself, but for a surface model

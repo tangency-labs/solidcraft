@@ -184,6 +184,44 @@ pub trait ImportCheckRun: Clone + Default {
     fn is_running(&self) -> bool;
 }
 
+/// A record of a damaged STEP file that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadableRecord {
+    /// The line of the file where reading it stopped, from 1.
+    pub line: usize,
+    /// Its number in the file (`#187`).
+    pub record: u64,
+    /// Why, in the reader's words.
+    pub reason: String,
+}
+
+/// What a damaged STEP file lost: a file that stops early, or has records nobody can read. Its
+/// whole records are imported, and nothing is made up for the rest (#39295).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Incomplete {
+    /// The line the file stops at, from 1, when its end is missing.
+    #[serde(default)]
+    pub ends_at_line: Option<usize>,
+    /// The first records that could not be read, 100 at most, the one the file stops in included.
+    #[serde(default)]
+    pub unreadable: Vec<UnreadableRecord>,
+    /// All of them, those not listed too.
+    #[serde(default)]
+    pub unreadable_total: usize,
+    /// Faces that came in, those of a part the file places more than once counted once.
+    #[serde(default)]
+    pub faces_read: usize,
+    /// Faces the file is known to have that did not come in. There can be more: what stood in the
+    /// missing part is not known.
+    #[serde(default)]
+    pub faces_missing_at_least: usize,
+}
+
+impl Incomplete {
+    /// The [`UnreadableRecord::reason`] of the record the file stops in.
+    pub const CUT_RECORD: &'static str = "the text ends inside the record";
+}
+
 /// What an import made of the file's parts, and its warnings by kind and part. `C` is the
 /// kernel's check of the parts ([`ImportCheckRun`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -202,6 +240,9 @@ pub struct ImportReport<C> {
     /// uses keep it and every further use has a copy of its own, so the model is one open body.
     #[serde(default)]
     pub split_edges: usize,
+    /// What a damaged file lost; `None` for a whole one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
     /// The kernel's check of the parts, which may still be running after the import: what it
     /// finds follows `issues` ([`Self::current`]). Not saved: a saved report holds what the
     /// checks found in `issues` ([`Self::settled`]).
@@ -240,6 +281,7 @@ impl<C: ImportCheckRun> ImportReport<C> {
             issues,
             single_root: self.single_root,
             split_edges: self.split_edges,
+            incomplete: self.incomplete.clone(),
             checks: C::default(),
         }
     }

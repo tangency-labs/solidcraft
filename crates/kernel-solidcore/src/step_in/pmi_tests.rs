@@ -2,6 +2,7 @@ use super::*;
 use crate::body::Body;
 use crate::{ExportBody, StepHeader, step_export_bodies_with_pmi};
 use solidcore_record::Vec3;
+use solidcore_step::p21;
 
 /// The box's record face on `axis` at its low or high end.
 fn box_face(body: &Body, axis: u8, high: bool) -> usize {

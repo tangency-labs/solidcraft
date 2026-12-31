@@ -364,9 +364,30 @@ impl Exchange {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Strict,
+    Recover,
+    AllowEarlyEnd,
+    /// Both, for an import. It takes every text `Strict` takes, with the same result.
+    WholeRecords,
+}
+
+impl Mode {
+    fn recovers(self) -> bool {
+        matches!(self, Mode::Recover | Mode::WholeRecords)
+    }
+    fn may_end_early(self) -> bool {
+        matches!(self, Mode::AllowEarlyEnd | Mode::WholeRecords)
+    }
+}
+
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
+    mode: Mode,
+    // Set only between a DATA assignment's '=' and its terminating ';'.
+    pending: Option<u64>,
     /// Parameters read so far, header and data.
     params: usize,
     /// The most parameters to read.
@@ -487,6 +508,41 @@ impl Lexer<'_> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
+    fn at_cut(&self) -> bool {
+        self.mode.may_end_early() && self.i == self.s.len()
+    }
+    /// Whether the text after `start`, where a string or comment without an end begins, has the
+    /// start of another DATA instance on a line of its own, or a section's end: its closing
+    /// delimiter is damaged then, and the text was not cut off in it.
+    fn runs_over_instances(&self, start: usize) -> bool {
+        self.mode == Mode::WholeRecords
+            && self
+                .s
+                .get(start..)
+                .unwrap_or(&[])
+                .split(|c| *c == b'\n')
+                .skip(1)
+                .any(|line| {
+                    let line = line.trim_ascii_start();
+                    line.starts_with(b"ENDSEC")
+                        || line.strip_prefix(b"#").is_some_and(|rest| {
+                            let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+                            digits > 0
+                                && rest
+                                    .get(digits..)
+                                    .is_some_and(|rest| rest.trim_ascii_start().starts_with(b"="))
+                        })
+                })
+    }
+    // Use this only where more text could supply the missing token. A bad token can
+    // also consume the last byte, so a syntax error at the end is not enough.
+    fn expected<T>(&self, msg: &str) -> Result<T, Error> {
+        if self.at_cut() {
+            Err(Error::MissingEnd)
+        } else {
+            self.fail(msg)
+        }
+    }
     /// Skip whitespace and comments.
     fn ws(&mut self) -> Result<(), Error> {
         loop {
@@ -496,8 +552,19 @@ impl Lexer<'_> {
                     let rest = self.s.get(self.i + 2..).unwrap_or(&[]);
                     match rest.windows(2).position(|w| w == b"*/") {
                         Some(p) => self.i += p + 4,
+                        None if self.mode.may_end_early()
+                            && !self.runs_over_instances(self.i + 2) =>
+                        {
+                            self.i = self.s.len();
+                            return Err(Error::MissingEnd);
+                        }
                         None => return self.fail("unterminated comment"),
                     }
+                }
+                // The first byte of a comment can be the last byte of a download.
+                Some(b'/') if self.mode.may_end_early() && self.i + 1 == self.s.len() => {
+                    self.i += 1;
+                    return Err(Error::MissingEnd);
                 }
                 _ => return Ok(()),
             }
@@ -516,7 +583,7 @@ impl Lexer<'_> {
         if self.eat(c)? {
             Ok(())
         } else {
-            self.fail(&format!("expected `{}`", c as char))
+            self.expected(&format!("expected `{}`", c as char))
         }
     }
     /// Skip an optional metadata section without interpreting its contents.
@@ -525,7 +592,7 @@ impl Lexer<'_> {
         loop {
             self.ws()?;
             let Some(c) = self.peek() else {
-                return self.fail("unterminated section");
+                return self.expected("unterminated section");
             };
             match c {
                 b'\'' | b'"' | b'<' => {
@@ -533,7 +600,7 @@ impl Lexer<'_> {
                     self.i += 1;
                     loop {
                         let Some(next) = self.peek() else {
-                            return self.fail("unterminated section");
+                            return self.expected("unterminated section");
                         };
                         self.i += 1;
                         if next == end {
@@ -580,7 +647,7 @@ impl Lexer<'_> {
             }
         }
         if self.i == st {
-            return self.fail("expected a keyword");
+            return self.expected("expected a keyword");
         }
         Ok(String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or(&[])).to_ascii_uppercase())
     }
@@ -594,6 +661,18 @@ impl Lexer<'_> {
             }
         }
         let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
+        // Even digits beyond i64 can still take a decimal point. Only a delimiter
+        // commits them to an integer. A sign alone can still take its first digit.
+        if self.at_cut() {
+            let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
+            let exponent = t.split_once(['E', 'e']);
+            if unsigned == "."
+                || unsigned.bytes().all(|c| c.is_ascii_digit())
+                || matches!(exponent, Some((m, "" | "+" | "-")) if m.parse::<f64>().is_ok())
+            {
+                return Err(Error::MissingEnd);
+            }
+        }
         // Part 21 numbers start with a digit after the sign; a lone `.` or `+.` (or `-.E3`)
         // would otherwise become 0.0 through the `1.` fix-up below.
         let mantissa = t.split(['E', 'e']).next().unwrap_or("");
@@ -630,10 +709,12 @@ impl Lexer<'_> {
     }
     fn string(&mut self) -> Result<String, Error> {
         // Opening quote consumed by the caller.
+        let start = self.i;
         let mut raw = Vec::new();
         loop {
             match self.peek() {
-                None => return self.fail("unterminated string"),
+                None if self.runs_over_instances(start) => return self.fail("unterminated string"),
+                None => return self.expected("unterminated string"),
                 Some(b'\'') if self.s.get(self.i + 1) == Some(&b'\'') => {
                     raw.push(b'\'');
                     self.i += 2;
@@ -694,7 +775,7 @@ impl Lexer<'_> {
         self.count_param()?;
         self.ws()?;
         let Some(c) = self.peek() else {
-            return self.fail("unexpected end of file");
+            return self.expected("unexpected end of file");
         };
         match c {
             b'$' => {
@@ -715,6 +796,18 @@ impl Lexer<'_> {
                 while self.peek().is_some_and(|c| c != b'"') {
                     self.i += 1;
                 }
+                if self.at_cut() {
+                    // A binary value starts with the unused bit count and continues
+                    // in hex. A terminator or another assignment cannot be part of it.
+                    let bits = self.s.get(st..).unwrap_or_default();
+                    if let Some((&unused, digits)) = bits.split_first()
+                        && (!(b'0'..=b'3').contains(&unused)
+                            || !digits.iter().all(u8::is_ascii_hexdigit))
+                    {
+                        return self.fail("invalid unterminated binary value");
+                    }
+                    return Err(Error::MissingEnd);
+                }
                 let v = String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or(&[])).to_string();
                 self.expect(b'"')?;
                 Ok(Param::Binary(v))
@@ -726,6 +819,9 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
                 let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
+                if t.is_empty() && self.at_cut() {
+                    return Err(Error::MissingEnd);
+                }
                 t.parse::<u64>()
                     .map(Param::Ref)
                     .or_else(|_| self.fail("bad entity reference"))
@@ -740,11 +836,17 @@ impl Lexer<'_> {
                 while self.peek().is_some_and(|c| c != b'.') {
                     self.i += 1;
                 }
-                let v = String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or(&[]))
-                    .trim()
-                    .to_ascii_uppercase();
+                let name = String::from_utf8_lossy(self.s.get(st..self.i).unwrap_or_default());
+                let name = name.trim();
+                // Blanks can precede the closing dot. A separator inside the name
+                // can mean the scan has already crossed into another record. A text that goes
+                // on is read as `Strict` reads it.
+                let checked = self.mode == Mode::AllowEarlyEnd || self.at_cut();
+                if checked && !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    return self.fail("invalid enumeration name");
+                }
                 self.expect(b'.')?;
-                Ok(Param::Enum(v))
+                Ok(Param::Enum(name.to_ascii_uppercase()))
             }
             b'(' => {
                 self.i += 1;
@@ -765,6 +867,10 @@ impl Lexer<'_> {
         if self.eat(b')')? {
             return Ok(v);
         }
+        // An empty list could still close, even at the depth or parameter limit.
+        if self.at_cut() {
+            return Err(Error::MissingEnd);
+        }
         loop {
             v.push(self.param(depth)?);
             if self.eat(b',')? {
@@ -778,11 +884,17 @@ impl Lexer<'_> {
         let records = if self.eat(b'(')? {
             let mut rs = Vec::new();
             while !self.eat(b')')? {
+                if !rs.is_empty() && self.at_cut() {
+                    return Err(Error::MissingEnd);
+                }
                 if rs.len() > MAX_COMPLEX_PARTS {
                     self.limit_hit = true;
                     return self.fail("complex entity with too many parts");
                 }
                 rs.push(self.record()?);
+            }
+            if rs.is_empty() && self.mode == Mode::AllowEarlyEnd {
+                return self.fail("empty complex entity");
             }
             rs
         } else {
@@ -876,7 +988,7 @@ impl Lexer<'_> {
             self.count_param()?;
             self.ws()?;
             if self.peek() != Some(b'(') {
-                return self.fail("expected fill styles list");
+                return self.expected("expected fill styles list");
             }
             let styles = self.param(1)?;
             self.expect(b')')?;
@@ -1095,8 +1207,76 @@ pub fn parse_recovering(
             memory,
             ..Limits::for_bytes(max_bytes)
         },
-        true,
+        Mode::Recover,
+        None,
     )
+    .map(|read| (read.exchange, read.recovery))
+}
+
+/// Where a STEP text stopped before its closing keyword and semicolon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyEnd {
+    /// One-based line at the end of the supplied text.
+    pub line: usize,
+    /// The unfinished DATA instance, if its full `#id=` was read.
+    pub record: Option<u64>,
+}
+
+/// Like [`parse_with_budget`], but also accept a text cut off after at least one
+/// complete DATA instance. The second result is `None` for a complete file.
+/// A partial instance contributes no records. References to it stay unresolved.
+/// Unlike [`parse_recovering`], this never skips a malformed DATA instance.
+/// The caller must check the report before using the exchange.
+pub fn parse_with_early_end(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    max_bytes: usize,
+    memory: usize,
+) -> Result<(Exchange, Option<EarlyEnd>), Error> {
+    read_exchange(
+        text,
+        watch,
+        Limits {
+            memory,
+            ..Limits::for_bytes(max_bytes)
+        },
+        Mode::AllowEarlyEnd,
+        None,
+    )
+    .map(|read| (read.exchange, read.ends_early))
+}
+
+/// What a damaged text lost ([`parse_whole_records`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Damage {
+    /// The instances left out for what stands in them.
+    pub recovery: Recovery,
+    /// Where the text stops, if it ends before its closing keyword.
+    pub ends_early: Option<EarlyEnd>,
+}
+
+/// Like [`parse_with_max_bytes`], but take the whole DATA instances of a damaged text in the
+/// same pass: past damaged ones as [`parse_recovering`] does, and up to where the text stops as
+/// [`parse_with_early_end`] does. The report is `None` for an undamaged text, whose exchange is
+/// the same as ever. The caller must say what is lost.
+///
+/// # Errors
+/// What [`parse_with_max_bytes`] says of a text that is refused all the same.
+pub fn parse_whole_records(
+    text: &str,
+    watch: Option<&dyn Progress>,
+    max_bytes: usize,
+) -> Result<(Exchange, Option<Damage>), Error> {
+    let limits = Limits::for_bytes(max_bytes);
+    let read = read_exchange(text, watch, limits, Mode::WholeRecords, None)?;
+    let damage = Damage {
+        recovery: read.recovery,
+        ends_early: read.ends_early,
+    };
+    Ok((
+        read.exchange,
+        (damage != Damage::default()).then_some(damage),
+    ))
 }
 
 /// Whether reading a STEP text of `len` bytes fits in `memory` bytes: [`Error::NeedsMemory`],
@@ -1123,16 +1303,7 @@ fn parse_limited(
     watch: Option<&dyn Progress>,
     limits: Limits,
 ) -> Result<Exchange, Error> {
-    read_exchange(text, watch, limits, false).map(|(exchange, _)| exchange)
-}
-
-fn read_exchange(
-    text: &str,
-    watch: Option<&dyn Progress>,
-    limits: Limits,
-    recover: bool,
-) -> Result<(Exchange, Recovery), Error> {
-    read_counted(text, watch, limits, recover, None)
+    read_exchange(text, watch, limits, Mode::Strict, None).map(|read| read.exchange)
 }
 
 /// As [`parse_with_max_bytes`], charging each DATA instance to a budget shared
@@ -1144,25 +1315,30 @@ pub fn parse_counted(
     max_bytes: usize,
     remaining: &mut usize,
 ) -> Result<Exchange, Error> {
-    read_counted(
+    read_exchange(
         text,
         watch,
         Limits::for_bytes(max_bytes),
-        false,
+        Mode::Strict,
         Some(remaining),
     )
-    .map(|(exchange, _)| exchange)
+    .map(|read| read.exchange)
 }
 
-fn read_counted(
+#[derive(Debug)]
+struct Parsed {
+    exchange: Exchange,
+    recovery: Recovery,
+    ends_early: Option<EarlyEnd>,
+}
+
+fn read_exchange(
     text: &str,
     watch: Option<&dyn Progress>,
     limits: Limits,
-    recover: bool,
-    mut remaining: Option<&mut usize>,
-) -> Result<(Exchange, Recovery), Error> {
-    let mut skipped = BTreeSet::new();
-    let mut unreadable = Vec::new();
+    mode: Mode,
+    remaining: Option<&mut usize>,
+) -> Result<Parsed, Error> {
     // Before the byte order mark is stripped, so a marked file still counts those bytes.
     let source_bytes = text.len();
     if source_bytes > limits.bytes {
@@ -1179,6 +1355,8 @@ fn read_counted(
     let mut lx = Lexer {
         s: text.as_bytes(),
         i: 0,
+        mode,
+        pending: None,
         params: 0,
         max_params: limits.params,
         records: 0,
@@ -1195,6 +1373,58 @@ fn read_counted(
         source_bytes,
         ..Exchange::default()
     };
+    let mut recovery = Recovery::default();
+    let read = read_sections(&mut lx, &mut ex, &mut recovery, watch, limits, remaining);
+    let few = within_loss_limit(&ex, &recovery);
+    match read {
+        Ok(()) if few => Ok(Parsed {
+            exchange: ex,
+            recovery,
+            ends_early: None,
+        }),
+        Err(Error::MissingEnd) if few && lx.at_cut() && !ex.entities.is_empty() => {
+            if watch.is_some_and(Progress::cancelled) {
+                return Err(Error::Cancelled);
+            }
+            Ok(Parsed {
+                exchange: ex,
+                recovery,
+                ends_early: Some(EarlyEnd {
+                    line: lx.line(),
+                    record: lx.pending,
+                }),
+            })
+        }
+        // What `Strict` says of the text: its first bad instance.
+        Ok(()) | Err(Error::MissingEnd) if !few && lx.mode == Mode::WholeRecords => {
+            match recovery.unreadable.into_iter().next() {
+                Some(Unreadable { line, reason, .. }) => Err(Error::Syntax {
+                    line,
+                    message: reason,
+                }),
+                None => Err(Error::MissingEnd),
+            }
+        }
+        Ok(()) => lx.fail("more than one percent of DATA instances are unreadable"),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether at most one percent of the DATA instances were left out.
+fn within_loss_limit(ex: &Exchange, recovery: &Recovery) -> bool {
+    let read = ex.entities.len() + ex.duplicates.len();
+    recovery.unreadable_total <= (read + recovery.unreadable_total) / 100
+}
+
+fn read_sections(
+    lx: &mut Lexer<'_>,
+    ex: &mut Exchange,
+    recovery: &mut Recovery,
+    watch: Option<&dyn Progress>,
+    limits: Limits,
+    mut remaining: Option<&mut usize>,
+) -> Result<(), Error> {
+    let mut skipped = BTreeSet::new();
     loop {
         lx.ws()?;
         if lx.peek().is_none() {
@@ -1315,7 +1545,18 @@ fn read_counted(
                             lx.expect(b';')?;
                             break;
                         }
+                        if lx.at_cut() && "ENDSEC".starts_with(&k) {
+                            return Err(Error::MissingEnd);
+                        }
                         return lx.fail(&format!("unexpected `{k}` in DATA"));
+                    }
+                    let instances = ex.entities.len() + ex.duplicates.len() + skipped.len();
+                    // A partial assignment must fit the entity budget too. The other
+                    // modes keep their original error order below.
+                    if lx.mode.may_end_early() && instances >= limits.entities {
+                        return Err(Error::TooManyEntities {
+                            limit: limits.entities,
+                        });
                     }
                     lx.i += 1;
                     let st = lx.i;
@@ -1327,10 +1568,11 @@ fn read_counted(
                         .and_then(|t| t.parse().ok())
                     {
                         Some(id) => id,
+                        None if lx.i == st && lx.at_cut() => return Err(Error::MissingEnd),
                         None => return lx.fail("bad entity id"),
                     };
                     lx.expect(b'=')?;
-                    let instances = ex.entities.len() + ex.duplicates.len() + skipped.len();
+                    lx.pending = Some(id);
                     if let Some(left) = remaining.as_deref_mut() {
                         *left = left
                             .checked_sub(1)
@@ -1341,7 +1583,9 @@ fn read_counted(
                     lx.limit_hit = false;
                     let records = match lx.instance() {
                         Ok(records) => Some(records),
-                        Err(Error::Syntax { line, message }) if recover && !lx.limit_hit => {
+                        Err(Error::Syntax { line, message })
+                            if lx.mode.recovers() && !lx.limit_hit =>
+                        {
                             if skipped.len() >= 1_000
                                 || ex.entities.contains_key(&id)
                                 || !skipped.insert(id)
@@ -1349,10 +1593,11 @@ fn read_counted(
                             {
                                 return Err(Error::Syntax { line, message });
                             }
-                            if unreadable.len() < 100 {
+                            recovery.unreadable_total = skipped.len();
+                            if recovery.unreadable.len() < 100 {
                                 // A malformed number can itself be megabytes long.
                                 let reason = message.chars().take(160).collect();
-                                unreadable.push(Unreadable {
+                                recovery.unreadable.push(Unreadable {
                                     line,
                                     record: id,
                                     reason,
@@ -1362,6 +1607,7 @@ fn read_counted(
                         }
                         Err(error) => return Err(error),
                     };
+                    lx.pending = None;
                     // A duplicate's records were read too, so it counts as an instance.
                     if instances.is_multiple_of(4096)
                         && let Some(w) = watch
@@ -1392,21 +1638,23 @@ fn read_counted(
             }
             "END-ISO-10303-21" => {
                 lx.expect(b';')?;
-                let unreadable_total = skipped.len();
-                let instances = ex.entities.len() + ex.duplicates.len() + unreadable_total;
-                if unreadable_total > instances / 100 {
-                    return lx.fail("more than one percent of DATA instances are unreadable");
-                }
-                return Ok((
-                    ex,
-                    Recovery {
-                        unreadable,
-                        unreadable_total,
-                    },
-                ));
+                return Ok(());
             }
             // Optional Part 21 edition 3 metadata is skipped, not resolved.
             "ANCHOR" | "REFERENCE" | "SIGNATURE" => lx.skip_section()?,
+            _ if lx.at_cut()
+                && [
+                    "DATA",
+                    "ANCHOR",
+                    "REFERENCE",
+                    "SIGNATURE",
+                    "END-ISO-10303-21",
+                ]
+                .iter()
+                .any(|word| word.starts_with(&kw)) =>
+            {
+                return Err(Error::MissingEnd);
+            }
             _ => return lx.fail(&format!("unexpected `{kw}`")),
         }
     }
@@ -1517,6 +1765,200 @@ ENDSEC;END-ISO-10303-21;",
 
     fn recovering(text: &str) -> Result<(Exchange, Recovery), Error> {
         parse_recovering(text, None, MAX_BYTES, usize::MAX)
+    }
+
+    fn allowing_early_end(text: &str) -> Result<(Exchange, Option<EarlyEnd>), Error> {
+        parse_with_early_end(text, None, MAX_BYTES, usize::MAX)
+    }
+
+    #[test]
+    fn every_cut_keeps_only_instances_through_their_semicolon() {
+        let first = "\u{feff}ISO-10303-21;\r\nHEADER;FILE_SCHEMA(('AP242'));ENDSEC;\n\
+                     DATA;\n#1=POINT_REFERENCE(#20);";
+        let gap = "\r\n/* ;\n#99=A(); */\n";
+        // Cut before the closing dot after a blank and before the decimal point
+        // of a real whose integer part alone is outside the i64 range.
+        let second = "#20=(A('it''s é;\n#98=A();',\"0AB\",.T.,.T .,9223372036854775808.0) \
+                      B((#1,-1.E+2),LENGTH(3.)));";
+        let text = format!("{first}{gap}{second}\nENDSEC;\nEND-ISO-10303-21;");
+        let strict = parse(&text).unwrap();
+        let (whole, report) = allowing_early_end(&text).unwrap();
+        assert_eq!(report, None);
+        assert_eq!(whole.entities, strict.entities);
+        assert_eq!(whole.schemas, strict.schemas);
+
+        let start = first.len() + gap.len();
+        let end = start + second.len();
+        for (at, _) in text.char_indices() {
+            let prefix = &text[..at];
+            let result = allowing_early_end(prefix);
+            assert!(parse(prefix).is_err(), "{at}");
+            assert!(recovering(prefix).is_err(), "{at}");
+            if at < first.len() {
+                assert!(result.is_err(), "{at}");
+                continue;
+            }
+            let (ex, report) = result.unwrap();
+            let pending = (start + "#20=".len()..end).contains(&at);
+            assert_eq!(
+                report,
+                Some(EarlyEnd {
+                    line: prefix.split('\n').count(),
+                    record: pending.then_some(20),
+                }),
+                "{at}"
+            );
+            assert_eq!(ex.source_bytes, at);
+            assert_eq!(ex.entities.len(), if at < end { 1 } else { 2 }, "{at}");
+            assert_eq!(ex.get(1).unwrap().params(), &[Param::Ref(20)]);
+            assert_eq!(ex.get(20), if at < end { None } else { strict.get(20) });
+        }
+    }
+
+    #[test]
+    fn a_bad_last_token_is_not_an_early_end() {
+        let first = "ISO-10303-21;DATA;\n#1=POINT_REFERENCE(#2);\n";
+        for tail in [
+            "ENDSEK",
+            "ENDSEC;END-ISO-10303-22",
+            "#2=()",
+            "#2=A(.T);\n#3=A();",
+            "#2=A(.T ; ",
+            "#2=A(.T , .",
+            "#2=A(.T X ",
+            "#2=A(\"0AB);\n#3=A();",
+            "#2=A(9223372036854775808);ENDSEC;END-ISO-10303-21;",
+            "#2=A(9223372036854775808 ",
+            "#2=A(9223372036854775808+",
+            "#2=A(1.E--2",
+            "#2=A(1E2E+",
+            "#2=A(1.E+ ",
+            "#2=A(#18446744073709551616",
+            "#18446744073709551616",
+            "#2=A(+) ;",
+        ] {
+            assert!(
+                matches!(
+                    allowing_early_end(&format!("{first}{tail}")),
+                    Err(Error::Syntax { .. })
+                ),
+                "{tail}"
+            );
+        }
+        let damaged = padded_data("#1=A(+);", 100);
+        assert!(recovering(&damaged).is_ok());
+        assert!(allowing_early_end(&damaged).is_err());
+        let missing = format!("{first}ENDSEC;");
+        assert_eq!(parse(&missing).unwrap_err(), Error::MissingEnd);
+        assert_eq!(recovering(&missing).unwrap_err(), Error::MissingEnd);
+    }
+
+    #[test]
+    fn an_early_end_cannot_hide_a_limit_or_cancellation() {
+        let text = "ISO-10303-21;DATA;\n#1=POINT_REFERENCE(#2);\n#2=POINT_REFERENCE(#1";
+        let refusal =
+            |limits| read_exchange(text, None, limits, Mode::AllowEarlyEnd, None).unwrap_err();
+        assert_eq!(
+            refusal(Limits {
+                entities: 1,
+                ..LIMITS
+            }),
+            Error::TooManyEntities { limit: 1 }
+        );
+        assert_eq!(
+            refusal(Limits {
+                records: 1,
+                ..LIMITS
+            }),
+            Error::TooManyRecords { limit: 1 }
+        );
+        assert_eq!(
+            refusal(Limits {
+                params: 1,
+                ..LIMITS
+            }),
+            Error::TooManyParams { limit: 1 }
+        );
+        assert!(matches!(
+            refusal(Limits {
+                memory: 1,
+                ..LIMITS
+            }),
+            Error::NeedsMemory { .. }
+        ));
+        assert!(matches!(
+            refusal(Limits {
+                bytes: text.len() - 1,
+                ..LIMITS
+            }),
+            Error::TooLarge { .. }
+        ));
+        let watch = DuplicateProgress {
+            reports: Cell::new(0),
+            cancel_after_first_report: true,
+        };
+        assert_eq!(
+            parse_with_early_end(text, Some(&watch), MAX_BYTES, usize::MAX).unwrap_err(),
+            Error::Cancelled
+        );
+        // The last list or complex instance could still close. One more parameter
+        // or part would exceed the limit, even if the input stops right there.
+        let start = "ISO-10303-21;DATA;#1=POINT_REFERENCE(#2);#2=";
+        let nested = format!(
+            "{start}A({}{}",
+            " ".repeat(4 * MAX_DEPTH),
+            "(".repeat(MAX_DEPTH)
+        );
+        let complex = format!(
+            "{start}({}",
+            "POINT_REFERENCE()".repeat(MAX_COMPLEX_PARTS + 1)
+        );
+        for (prefix, extra) in [(nested, "$"), (complex, "A")] {
+            assert!(allowing_early_end(&prefix).is_ok());
+            assert!(matches!(
+                allowing_early_end(&(prefix + extra)),
+                Err(Error::Syntax { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn whole_records_of_a_text_with_both_damages_are_read_in_one_pass() {
+        let whole = |text: &str| parse_whole_records(text, None, MAX_BYTES);
+        let good = padded_data("#1=();#777=A(.T F.);", 200);
+        let (ex, damage) = whole(&good).unwrap();
+        assert_eq!(damage, None);
+        assert_eq!(ex.entities, parse(&good).unwrap().entities);
+
+        let bad = padded_data("#1=A(1.E+);", 200);
+        let cut = &bad[..bad.find("\n#190=").unwrap() + 9];
+        let (ex, damage) = whole(cut).unwrap();
+        let damage = damage.unwrap();
+        assert_eq!(ex.entities.len(), 188);
+        assert_eq!(damage.recovery.unreadable_total, 1);
+        assert_eq!(damage.recovery.unreadable[0].record, 1);
+        assert_eq!(damage.ends_early.unwrap().record, Some(190));
+
+        // Too much damage, or damage whose end is not certain, is refused as `parse` refuses it.
+        let few = padded_data("#1=A(1.E+);", 99);
+        let few_cut = few.trim_end_matches("ENDSEC;END-ISO-10303-21;").to_owned();
+        let open = padded_data("#1=A('open);", 200);
+        let comment = padded_data("#1=A(/*open);", 200);
+        for text in [few, few_cut, open, comment] {
+            assert_eq!(whole(&text).unwrap_err(), parse(&text).unwrap_err());
+        }
+        for end in (0..good.len()).step_by(7) {
+            let cut = &good[..end];
+            let Ok((ex, damage)) = whole(cut) else {
+                continue;
+            };
+            assert!(
+                ex.entities
+                    .keys()
+                    .all(|id| good.contains(&format!("#{id}=")))
+            );
+            assert_eq!(damage.is_some(), parse(cut).is_err(), "{end}");
+        }
     }
 
     fn padded_data(first: &str, count: usize) -> String {
@@ -1680,7 +2122,7 @@ ENDSEC;END-ISO-10303-21;",
                 ..LIMITS
             },
         ] {
-            assert!(read_exchange(&text, None, limits, true).is_err());
+            assert!(read_exchange(&text, None, limits, Mode::Recover, None).is_err());
         }
         let watch = DuplicateProgress {
             reports: Cell::new(1),

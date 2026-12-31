@@ -17314,3 +17314,127 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
         }
     }
 }
+
+/// The plate of #39295: 40 × 24 × 10 mm with a ⌀6 mm bore, 9600 − 90π = 9317.257 mm³, 7 faces.
+fn bored_plate() -> String {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 24.0, 10.0)).unwrap();
+    let bore = cylinder(Vec3::new(20.0, 12.0, -1.0), Vec3::Z, 3.0, 12.0).unwrap();
+    step_export(&[&boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap()], "plate").unwrap()
+}
+
+/// The faces an import holds: their STEP numbers and areas.
+fn face_areas(imp: &StepImport) -> BTreeMap<u64, f64> {
+    let of = |b: &ImportedBody| -> Vec<(u64, f64)> {
+        b.face_origin.iter().enumerate().map(|(i, id)| (*id, b.body.face_area(i).unwrap().unwrap())).collect()
+    };
+    imp.bodies.iter().flat_map(of).collect()
+}
+
+/// #39295: only the closing lines are missing. Every face came in, so nothing needs repair.
+#[test]
+fn a_file_without_its_closing_lines_imports_whole_and_says_so() {
+    let text = bored_plate();
+    let whole = step_import(&text).unwrap();
+    assert_eq!(whole.report.incomplete, None);
+    let imp = step_import(text.split("ENDSEC;\nEND-ISO").next().unwrap()).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed);
+    let measured = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!((measured - (9600.0 - 90.0 * std::f64::consts::PI)).abs() < 1e-6, "{measured}");
+    let lost = imp.report.incomplete.clone().unwrap();
+    assert!(lost.ends_at_line.is_some() && lost.unreadable.is_empty(), "{lost:?}");
+    assert_eq!((lost.faces_read, lost.faces_missing_at_least), (7, 0));
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
+    assert!(imp.warnings[0].starts_with(INCOMPLETE), "{:?}", imp.warnings);
+}
+
+/// #39295: cut anywhere, the file gives only faces the whole file has, in one open part, or is
+/// refused with a reason.
+#[test]
+fn a_file_cut_off_anywhere_imports_only_faces_of_the_whole_file() {
+    let text = bored_plate();
+    let faces = face_areas(&step_import(&text).unwrap());
+    assert_eq!(faces.len(), 7);
+    let mut most = 0;
+    for percent in (5..100).step_by(5) {
+        let cut = &text[..text.len() * percent / 100];
+        let imp = match step_import(cut) {
+            Ok(imp) => imp,
+            Err(e) => {
+                assert!(!e.to_string().is_empty(), "{percent} %");
+                continue;
+            }
+        };
+        let lost = imp.report.incomplete.clone().unwrap();
+        assert!(lost.ends_at_line.is_some(), "{percent} %: {lost:?}");
+        let read = face_areas(&imp);
+        assert_eq!(read.len(), lost.faces_read, "{percent} %");
+        assert!(lost.faces_read + lost.faces_missing_at_least <= 7, "{percent} %: {lost:?}");
+        for (id, area) in &read {
+            assert!((area - faces[id]).abs() < 1e-9, "{percent} %: face #{id} has {area} mm²");
+        }
+        if lost.faces_read > 1 {
+            assert_eq!(imp.bodies.len(), 1, "{percent} %: faces that share edges are one part, {:?}", imp.warnings);
+        }
+        most = most.max(lost.faces_read);
+    }
+    assert!(most >= 5, "{most}");
+}
+
+/// #39295: a damaged coordinate takes the faces that use it, and no other.
+#[test]
+fn a_damaged_coordinate_takes_only_the_faces_that_use_it() {
+    let text = bored_plate();
+    let ex = p21::parse(&text).unwrap();
+    // The point of a corner, by its three coordinates: three faces meet there.
+    let corner = ex
+        .entities
+        .iter()
+        .filter(|(_, e)| e.name() == "VERTEX_POINT")
+        .filter_map(|(_, e)| e.params().get(1)?.as_ref_id())
+        .find(|id| {
+            let at: Vec<f64> = ex.get(*id).unwrap().params()[1].as_list().unwrap().iter().filter_map(p21::Param::as_f64).collect();
+            (at[0] - 40.0).abs() < 1e-9 && (at[1] - 24.0).abs() < 1e-9 && (at[2] - 10.0).abs() < 1e-9
+        })
+        .unwrap();
+    let start = format!("#{corner}=");
+    let bad: String = text
+        .lines()
+        .map(|l| if l.starts_with(&start) { format!("{start}CARTESIAN_POINT('',(4x0.,24.,10.));\n") } else { format!("{l}\n") })
+        .collect();
+    let imp = step_import(&bad).unwrap();
+    let lost = imp.report.incomplete.clone().unwrap();
+    assert_eq!((lost.ends_at_line, lost.unreadable_total, lost.unreadable[0].record), (None, 1, corner));
+    assert_eq!(bad.lines().nth(lost.unreadable[0].line - 1).map(|l| l.starts_with(&start)), Some(true));
+    assert_eq!((lost.faces_read, lost.faces_missing_at_least), (4, 3), "{:?}", imp.warnings);
+    let whole = face_areas(&step_import(&text).unwrap());
+    assert!(face_areas(&imp).iter().all(|(id, area)| (area - whole[id]).abs() < 1e-9));
+    assert!(imp.report.issues.iter().any(|i| i.kind == IssueKind::NeedsRepair && i.item == Some(imp.bodies[0].source_item)));
+}
+
+/// #39295: a lost length unit is said before everything else.
+#[test]
+fn a_damaged_length_unit_is_said_first() {
+    let text = bored_plate();
+    let unit = text.lines().find(|l| l.contains("LENGTH_UNIT()") && l.contains("SI_UNIT(")).unwrap();
+    let imp = step_import(&text.replace(unit, &unit.replace("SI_UNIT(", "SI_UNIT(?"))).unwrap();
+    assert_eq!(imp.report.issues[0].kind, IssueKind::UnitAssumed, "{:?}", imp.warnings);
+    assert!(imp.warnings[0].contains("length unit"), "{:?}", imp.warnings);
+    assert!(imp.warnings[1].starts_with(INCOMPLETE), "{:?}", imp.warnings);
+    assert_eq!(imp.report.incomplete.as_ref().unwrap().faces_read, 7);
+}
+
+/// #39295: a lost solid or shell leaves its faces: they come in as one part, marked for repair.
+#[test]
+fn faces_whose_solid_or_shell_is_lost_come_in_as_one_part() {
+    let text = bored_plate();
+    for lost_record in ["MANIFOLD_SOLID_BREP(", "CLOSED_SHELL("] {
+        let imp = step_import(&text.replacen(lost_record, &format!("{lost_record}?"), 1)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{lost_record}: {:?}", imp.warnings);
+        assert_eq!(face_areas(&imp).len(), 7, "{lost_record}");
+        // The part is named by a face of the file, not by a number the reader gave it.
+        let marked = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap();
+        let face = marked.detail.strip_prefix("face ").and_then(|rest| rest.split(' ').next()).unwrap();
+        assert!(text.contains(&format!("\n{face}=ADVANCED_FACE(")), "{lost_record}: {}", marked.detail);
+    }
+}

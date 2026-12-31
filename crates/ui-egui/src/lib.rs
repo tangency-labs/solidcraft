@@ -186,6 +186,7 @@ mod i18n_ui_tests;
 pub mod icon_svg;
 pub mod icons;
 pub mod import_options;
+mod incomplete_file;
 pub mod inference;
 pub mod input_sources;
 mod insert_design_options;
@@ -1138,6 +1139,8 @@ pub struct SolveApp {
     pub(crate) workshop: workshop::State,
     /// What an importer plugin could not carry over from the file it just opened.
     pub(crate) import_report: Option<import_report::Shown>,
+    /// What a damaged file could not give, said after it opened.
+    pub(crate) incomplete_file: Option<incomplete_file::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
@@ -1801,6 +1804,7 @@ impl SolveApp {
             plugin_updates: Default::default(),
             workshop: Default::default(),
             import_report: None,
+            incomplete_file: None,
             saving: None,
             batch_save_caller: None,
             batch_beside: None,
@@ -6073,6 +6077,7 @@ impl SolveApp {
         self.say_plugin_data();
         self.say_signature(&r);
         self.say_link_open_warning(&r);
+        incomplete_file::offer(self, &r);
         Ok(())
     }
 
@@ -6222,6 +6227,7 @@ impl SolveApp {
             self.set_status(summary, false);
         }
         toolbar::say_pmi_read(self, &r, said);
+        incomplete_file::offer(self, &r);
         Ok(())
     }
 
@@ -7635,6 +7641,7 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
+        incomplete_file::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());

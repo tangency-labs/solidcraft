@@ -38,6 +38,28 @@ Run `solidcraft-cli eval faces.json` to report the selected body's measurements.
 }
 ```
 
+## Damaged and cut-off files
+
+A STEP file that stops early (a broken download) or has unreadable records opens with what can be read. Every face that is whole in the file comes in with its exact geometry; a face that needs a missing record is left out, and nothing is made up for it. Faces whose solid or shell is lost come in as one open part per group of faces that share edges in the file. A part that misses faces has the browser's "needs repair" mark, and Repair Part can try to close it.
+
+The window says where the file ends or which lines were not read, and how many faces came in. If the length unit was lost, that comes first: sizes are then taken as millimetres, so check one dimension.
+
+`doc.open` and `file.insert_step` add an `incomplete` object to the reply, only for such a file:
+
+```json
+"incomplete": {
+  "ends_early": true,
+  "unreadable": [{"line": 212, "record": 187, "reason": "the text ends inside the record"}],
+  "unreadable_total": 1,
+  "faces_read": 5,
+  "faces_missing_at_least": 2
+}
+```
+
+`unreadable` lists the first 100 records. For a STEP XML assembly each has the part file's path in `source_file`. `faces_missing_at_least` counts the faces the file still names; what stood in a missing part of the file is not known. A script that needs whole files checks this one field.
+
+A file is refused, with the reason, when no face can be read, when more than 1 % of its records or more than 1,000 are unreadable, or when it is not certain where a damaged record ends (a missing quote or bracket in the middle of the file).
+
 ## Imports are components
 
 Every import (STEP, IGES, 3MF, STL, OBJ; inserted, dropped, opened as a new design, or run as `file.insert_step`, `file.insert_mesh` or `doc.open` from a script, the CLI or MCP) becomes a **new component named after the file** (`bracket.step` → component `bracket`), placed in the active component at the file's origin. The Import feature belongs to it, so the file's bodies never land loose next to your own. Opening a file as a design makes the component too, so the browser shows the file's name. The command's reply reports it: `component` (id), `component_name` and `occurrence`. With the top level (or any component above the part) active, an extrude, revolve or press-pull from a sketch on a part's face cuts or joins that part's body in its own component, wherever the part is placed, and every placement of the part shows the change. It is refused, with the reason, for a part linked to another design and for a face on a further placement of a part placed more than once (activate that placement to change it there).

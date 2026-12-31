@@ -22,7 +22,7 @@ pub use review::step_read_callout_text;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore_step::p21::{self, Entity, Exchange, Param};
+use solidcore_step::p21::{Entity, Exchange, Param};
 use solidcraft_kernel_api::step_export::PmiDatumIds;
 
 use super::ImportedBody;
@@ -40,7 +40,7 @@ pub use solidcraft_kernel_api::step_export::ReadPmi;
 /// when the text does not parse.
 pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let _span = solidcraft_profile::span("kernel", "step_read_pmi");
-    let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
+    let (ex, _) = super::p21::parse_whole_records(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
     let (by_id, ids, mut not_read) = read_ids(&ex);
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();

@@ -33,7 +33,8 @@ pub use pmi::{ReadPmi, step_read_callout_text, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
 /// solidcore names them too.
 pub use solidcraft_kernel_api::import::{
-    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
+    ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, Incomplete, IssueKind, LeftOut, PartShape, StepMetadata, StepNode,
+    UnreadableRecord,
 };
 pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
@@ -382,6 +383,8 @@ struct Reader {
     /// has read an angle so far) and the entities looked at for one.
     angle_notes: HashMap<u64, (Option<String>, HashSet<u64>)>,
     warnings: BTreeMap<String, Noted>,
+    /// What a damaged file lost, its faces counted once they are read ([`Self::count_faces`]).
+    incomplete: Option<Incomplete>,
     tasks: tasks::Index,
     /// Representation → its items and context.
     reps: HashMap<u64, (Vec<u64>, Option<u64>)>,
@@ -545,6 +548,7 @@ impl Reader {
             units: HashMap::new(),
             angle_notes: HashMap::new(),
             warnings: BTreeMap::new(),
+            incomplete: None,
             tasks: tasks::Index::default(),
             reps: HashMap::new(),
             rep_links: HashMap::new(),
@@ -637,6 +641,32 @@ impl Reader {
     /// comes again.
     fn note(&mut self, kind: IssueKind, item: Option<u64>, faces: usize, msg: impl Into<String>) {
         self.warnings.entry(msg.into()).or_insert(Noted { kind, item, faces, times: 0 }).times += 1;
+    }
+
+    /// The faces of a damaged file that came in, and those its shells list that did not. A part
+    /// that misses faces, or whose solid is lost, needs repair.
+    fn count_faces(&mut self) {
+        let Some(mut lost) = self.incomplete.take() else { return };
+        let came: HashSet<u64> = self.bodies.iter().flat_map(|b| b.face_origin.iter().copied()).collect();
+        let mut listed = HashSet::new();
+        let made: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
+        let mut broken = BTreeMap::new();
+        for (_, p) in self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains(i)) {
+            let faces = solidcore_step::topology::listed_faces(&self.ex, p.item);
+            let loose = self.ex.get(p.item).is_some_and(|e| !solidcore_step::topology::is_solid_item(e.name()) && !tessellated::is_item(e));
+            if made.contains(&p.item) && (loose || faces.iter().any(|f| !came.contains(f))) {
+                broken.entry(p.item).or_insert((p.batch, faces.first().copied().filter(|_| loose)));
+            }
+            listed.extend(faces);
+        }
+        for (item, (batch, face)) in broken {
+            // Faces whose shell is lost are in one of ours, which has no number in the file.
+            let label = face.map_or_else(|| self.failure_label(item, batch), |face| format!("face #{face} and the faces joined to it"));
+            self.note(IssueKind::NeedsRepair, Some(item), 0, format!("{label}: the file is not complete, so this part can miss faces"));
+        }
+        lost.faces_read = came.len();
+        lost.faces_missing_at_least = listed.difference(&came).count();
+        self.incomplete = Some(lost);
     }
 
     /// The part's own name in the file (empty: it has none).
@@ -1036,6 +1066,10 @@ impl Reader {
 
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
+        // A damaged file can have lost its unit: that comes before everything else it lost.
+        if self.incomplete.is_some() && ctx.is_none_or(|id| solidcore_step::units::length_unit_note(&self.ex, id).is_some()) {
+            self.note(IssueKind::UnitAssumed, None, 0, "the length unit could not be read, so sizes are taken as millimetres: check one dimension");
+        }
         // A context's length unit that the file leaves out or cannot be read is said once, when
         // the context is first read; its lengths still read as they always have.
         if let Some(id) = ctx
@@ -2044,7 +2078,15 @@ impl Reader {
                 detail: detail.clone(),
             })
             .collect();
-        ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
+        ImportReport {
+            parts,
+            solids,
+            issues,
+            single_root,
+            split_edges: self.split_edges,
+            incomplete: self.incomplete.clone(),
+            checks: ImportChecks::default(),
+        }
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
@@ -3142,13 +3184,20 @@ impl LiveReading {
         let _span = solidcraft_profile::span("import", "step.read_structure");
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
-        let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
-        let ex = match parsed {
-            Ok(ex) => Arc::new(Exchange { first_record_factors: !mode.read.complex_unit_factors, ..ex }),
+        let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse_whole_records(text));
+        let (ex, damage) = match parsed {
+            Ok((mut ex, damage)) => {
+                if damage.is_some() {
+                    solidcore_step::topology::gather_loose_faces(&mut ex);
+                }
+                (Arc::new(Exchange { first_record_factors: !mode.read.complex_unit_factors, ..ex }), damage)
+            }
             Err(_) if cancelled() => return Err(crate::watch::cancelled_error("STEP import")),
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
+        let damaged = damage.is_some();
+        rd.incomplete = damage.map(incomplete);
         // Read the original sets, before a single distance is chosen for geometry.
         let declared = solidcore_record::step::protocol::declared(&ex.schemas);
         let uncertainty = if matches!(declared.protocol, solidcore_record::step::protocol::Protocol::Ap242(Some(_))) {
@@ -3231,12 +3280,19 @@ impl LiveReading {
         // Topology outside every representation (bare geometry files, or ones whose topology no
         // representation lists): its unlisted solids, shells and faces, read in the file's one
         // representation context where it has exactly one.
-        if rd.plan.is_empty() {
-            let roots = solidcore_step::topology::roots(&ex);
+        // In a damaged file also what a lost solid or representation would have listed.
+        if rd.plan.is_empty() || damaged {
+            let mut roots = solidcore_step::topology::roots(&ex);
+            roots.retain(|item| !damaged || !rd.used_items.contains(item));
             if !roots.is_empty() {
                 let mut contexts = ex.entities.iter().filter(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT")).map(|(id, _)| *id);
                 let context = match (contexts.next(), contexts.next()) {
                     (Some(c), None) => Some(c),
+                    (Some(a), Some(b)) if damaged => {
+                        let units = |id| solidcore_step::units::context(&ex, id).units;
+                        let one = units(a);
+                        (units(b) == one && contexts.all(|c| units(c) == one)).then_some(a)
+                    }
                     _ => None,
                 };
                 rd.reps.insert(UNLISTED, (roots, context));
@@ -3389,9 +3445,20 @@ impl LiveReading {
         if let Some(note) = &note {
             rd.warn(note.clone());
         }
+        rd.count_faces();
+        if let Some(lost) = rd.incomplete.clone() {
+            rd.warn(incomplete_warning(&lost));
+        }
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
+        let mut warnings = warnings;
+        if rd.incomplete.is_some() {
+            // The sizes depend on the unit, so it is said first, then that the file is damaged.
+            let rank = |i: &ImportIssue| (i.kind != IssueKind::UnitAssumed, !i.detail.starts_with(INCOMPLETE));
+            report.issues.sort_by_key(rank);
+            warnings = report.issues.iter().map(|i| i.detail.clone()).collect();
+        }
         let jobs = std::mem::take(&mut rd.check_jobs);
         // A check the caller's token stopped stops the import, as a stopped read does.
         if self.single && rd.check_outcomes.iter().any(|o| matches!(o, checks::Outcome::Stopped)) {
@@ -3477,6 +3544,46 @@ impl LiveReading {
         }
         Ok(imp)
     }
+}
+
+/// How the warning of [`incomplete_warning`] begins.
+const INCOMPLETE: &str = "the file is not complete";
+
+/// What the parser found missing of a file, its faces not counted yet.
+fn incomplete(damage: solidcore_step::p21::Damage) -> Incomplete {
+    let solidcore_step::p21::Damage { recovery, ends_early } = damage;
+    let mut out = Incomplete {
+        ends_at_line: ends_early.map(|end| end.line),
+        unreadable: recovery.unreadable.into_iter().map(|u| UnreadableRecord { line: u.line, record: u.record, reason: u.reason }).collect(),
+        unreadable_total: recovery.unreadable_total,
+        ..Incomplete::default()
+    };
+    if let Some((line, record)) = ends_early.and_then(|end| end.record.map(|record| (end.line, record))) {
+        out.unreadable_total += 1;
+        // The record the file stops in is always listed: it is the one that says where.
+        out.unreadable.truncate(99);
+        out.unreadable.push(UnreadableRecord { line, record, reason: Incomplete::CUT_RECORD.into() });
+    }
+    out
+}
+
+/// The import warning that says what a damaged file lost, for a caller that shows only warnings.
+fn incomplete_warning(lost: &Incomplete) -> String {
+    let mut out = String::from(INCOMPLETE);
+    if let Some(line) = lost.ends_at_line {
+        out.push_str(&format!(": it ends early, at line {line}"));
+    }
+    if let Some(first) = lost.unreadable.first() {
+        out.push_str(&format!(
+            "; {} record(s) could not be read, the first at line {} (#{}: {})",
+            lost.unreadable_total, first.line, first.record, first.reason
+        ));
+    }
+    out.push_str(&format!("; {} face(s) read", lost.faces_read));
+    if lost.faces_missing_at_least > 0 {
+        out.push_str(&format!(", at least {} missing", lost.faces_missing_at_least));
+    }
+    out
 }
 
 /// Keep the path to the selected occurrence, its one remaining slot renumbered to 0.

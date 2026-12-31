@@ -473,6 +473,10 @@ pub struct StepInserted {
     /// Only for a STEP file that names alternatives.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub representations: Vec<StepRepresentation>,
+    /// A STEP file that is cut off or has unreadable records: what could not be read. Absent for a
+    /// whole file, so a script that needs whole files checks this one field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete: Option<Incomplete>,
     /// AP242 Edition 4 work instructions, as file-local records for inspection only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_tasks: Vec<StepTask>,
@@ -483,6 +487,55 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+}
+
+/// What a damaged STEP file lost. What could be read came in exactly as the file has it; nothing
+/// was made up for the rest.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct Incomplete {
+    /// The file stops before its closing line.
+    pub ends_early: bool,
+    /// The first records that could not be read, 100 at most.
+    pub unreadable: Vec<UnreadableRecord>,
+    /// All records that could not be read, those not listed too.
+    pub unreadable_total: usize,
+    /// Faces that came in, those of a part the file places more than once counted once.
+    pub faces_read: usize,
+    /// Faces the file is known to have that did not come in. There can be more.
+    pub faces_missing_at_least: usize,
+}
+
+/// A STEP record that could not be read.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct UnreadableRecord {
+    /// For STEP XML, the part file relative to the assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_file: Option<String>,
+    /// The line of the file where reading it stopped, from 1.
+    pub line: usize,
+    /// Its number in the file (187 for `#187`).
+    pub record: u64,
+    /// Why it could not be read.
+    pub reason: String,
+}
+
+impl Incomplete {
+    /// The reply of an import that lost `lost`, added to `so_far` (the other files of an assembly).
+    pub(crate) fn add(so_far: Option<Self>, lost: &solidcraft_kernel::api::import::Incomplete, source_file: Option<&str>) -> Self {
+        let mut out = so_far.unwrap_or_default();
+        out.ends_early |= lost.ends_at_line.is_some();
+        let room = 100usize.saturating_sub(out.unreadable.len());
+        out.unreadable.extend(lost.unreadable.iter().take(room).map(|u| UnreadableRecord {
+            source_file: source_file.map(str::to_owned),
+            line: u.line,
+            record: u.record,
+            reason: u.reason.clone(),
+        }));
+        out.unreadable_total += lost.unreadable_total;
+        out.faces_read += lost.faces_read;
+        out.faces_missing_at_least += lost.faces_missing_at_least;
+        out
+    }
 }
 
 /// A supplied task, relationship, condition or target. References never denote design objects.
