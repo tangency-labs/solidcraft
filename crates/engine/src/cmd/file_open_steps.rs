@@ -95,8 +95,9 @@ impl OpenSteps {
         let reused = kept.is_some() && saved.is_some();
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
-        // Or for the names it has the pieces of the design's joins under (#37253).
-        if !reused || doc.pieces_named_before || doc.rounds_named_before {
+        // Or for the names it has the pieces of the design's joins under (#37253), and for which steps
+        // it says enough of (#19163).
+        if !reused || doc.pieces_named_before || doc.rounds_named_before || !doc.unsure_picks.is_empty() {
             super::read_stale(&mut file.stale, &mut unread);
         }
         let names = if reused { file.stale.take() } else { None };
@@ -255,6 +256,8 @@ impl OpenSteps {
         if compare.is_none() && !rebuild {
             self.linked.extend(super::super::open_saved_model::stored_sketches_differing(&opened));
         }
+        let compared = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
+        self.linked.extend(super::super::open_saved_model::picks_to_check(&opened, compared));
         let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
         if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
