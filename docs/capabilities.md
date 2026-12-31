@@ -80,7 +80,8 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   (manifold solid B-reps, or trimmed and bounded surfaces sewn into solids) as a base feature
   that later features build on — open a `.step`/`.stp`/`.igs`/`.iges` file, or
   a STEP file packed as `.stpZ` or `.step.gz`, insert one into a
-  design, or drop it on the window ([docs/step-import.md](step-import.md)); FreeCAD
+  design, or drop it on the window ([docs/step-import.md](step-import.md)); a STEP XML `.stpx`
+  assembly (AP242 Edition 3) comes in with the STEP files it names beside it; FreeCAD
   `.FCStd`, Rhino `.3dm` and Creo `.prt`/`.asm` solids (a Creo assembly's parts read from the
   files beside it, in the desktop app and the CLI) import the same way through
   [cadmpeg](https://github.com/cadmpeg/cadmpeg) in the desktop app, the browser app and the CLI,
