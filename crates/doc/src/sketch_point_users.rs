@@ -230,7 +230,8 @@ mod tests {
         (
             "read by the walks over geometry (`stands_on`), as are the picks of every type that derives `Walk`",
             "PlaneRef GeoRef AxisDef PointDef ScaleAbout.Pick.at MemberPair.a MemberPair.b PatternEnd.target \
-             FeatureKind.Revolve.axis FeatureKind.SurfaceRevolve.axis FeatureKind.Coil.axis_ref",
+             FeatureKind.Revolve.axis FeatureKind.SurfaceRevolve.axis FeatureKind.Coil.axis_ref \
+             PlaneAttachment AttachmentDirection Revolve.axis",
         ),
         (
             "read by `feature_on`",
@@ -264,7 +265,7 @@ mod tests {
              FeatureKind.SheetContour.rule FeatureKind.SheetFlange.bend_relief_shape FeatureKind.SheetFlange.corner_relief_shape \
              FeatureKind.SheetFlange.height_from FeatureKind.SheetFlange.position FeatureKind.SheetFold.position \
              FeatureKind.SheetJog.measure FeatureKind.SheetJog.position FeatureKind.SheetPerforate.cut \
-             FeatureKind.SheetPerforate.pattern",
+             FeatureKind.SheetPerforate.pattern FeatureKind.Patch.spatial_loops",
         ),
     ];
 
