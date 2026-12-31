@@ -10,19 +10,21 @@ versions. Two preferences opt into holding the model:
   makes the cap and navigation bridge zoom toward the surface in the middle of the view and stop
   there. Drag-zoom holds the model point where the drag began. The wheel and pinch keep their
   separate **Zoom to the cursor** preference; neither setting changes the other.
-- Preferences › Input › 3D mouse › **Orbit** defaults to **Classic**. Choose **Traced**
-  (`space_mouse_model_pivot: true`) to turn around the model point in the middle of the view when
-  the turn begins. A faint ball marks that point until the cap is back at rest. Over empty space,
-  the pivot is the middle of the bodies in view. Device apps use the same preference, and keep
-  the point until rest as the cap does.
-- With **Classic** (the default), the cap turns around what **Orbit around** names, as a drag does:
-  the view's centre, the world origin, or the model point under the pointer when the turn begins
-  (#10452). The same faint ball marks a grabbed point; the view's centre is unmarked, as before.
+- The cap turns around what Preferences › Navigation › **Orbit around** names, as a drag does:
+  the view's centre (the default, unmarked as before), the world origin, the model point under the
+  pointer when the turn begins (#10452), or **Traced**: the model point in the middle of the view
+  when the turn begins, and over empty space the middle of the bodies in view. A faint ball marks
+  a point until the cap is back at rest. Device apps use the same choice, and keep the point until
+  rest as the cap does.
   The view's centre also has a depth, which pans and zooms in a parallel view don't change. When
   earlier turns left it far in front of the model or behind it, the next turn first brings it back to
   the model in view, which moves nothing on screen (#20257). That happens only as the cap leaves
   rest: during a turn the centre stays where it was, so a part swinging across the middle of the
   view goes on round instead of stopping there (#32316).
+- Turn on **Use a different Orbit around for the 3D mouse** (`space_mouse_orbit_differs`) to give
+  the 3D mouse its own choice (`space_mouse_orbit_around`, Traced until you pick another) while the
+  mouse keeps Navigation's. Preferences saved with the 3D mouse page's old **Traced** orbit open
+  with this on and set to Traced, so neither device changes how it turns.
 
 Preferences › Input › 3D mouse › **Motion model** says what the cap moves. **Object** (the
 default, as in earlier versions) moves the model the way you push, tilt or twist the cap. **Target
@@ -153,9 +155,10 @@ is. Only the window with focus moves, and not on the start page or while a file 
 
 Every device app goes through the same 3D mouse settings as a 3D mouse on USB: whatever a program
 sends, over this bridge or over OpenAxis (below), reaches the view as a 3D mouse's reading, so the
-Motion model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall
-speed, Keep the horizon level, Turn sketches with the 3D mouse and **Navigate with the 3D mouse**
-apply to it, and its standard views are the ones a 3D mouse key shows.
+Motion model, Orbit around (Navigation's, or the 3D mouse's own choice), each axis's
+assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with the 3D
+mouse and **Navigate with the 3D mouse** apply to it, and its standard views are the ones a 3D mouse
+key shows.
 
 The program is the server; SolidCraft connects and first sends one line,
 `{"t":"hello","app":"solidcraft","version":"<version>"}`. Then the program sends one JSON object per
@@ -201,8 +204,9 @@ setting and no longer applies to `zoom`; invert the `ty` axis instead.
 
 A device app can also send what a 3D mouse sends: the six axes of its cap, and its keys. These go
 through the same steps as a 3D mouse read over HID, so every 3D mouse preference applies: Motion
-model, Orbit (Classic or Traced), each axis's assignment, Invert and speed, the overall speed, Keep
-the horizon level, Turn sketches with the 3D mouse, calibration and the Buttons section.
+model, Orbit around (Navigation's, or the 3D mouse's own choice), each axis's assignment, Invert
+and speed, the overall speed, Keep the horizon level, Turn sketches with the 3D mouse, calibration
+and the Buttons section.
 
 | Message | Meaning |
 |---|---|
@@ -299,10 +303,11 @@ SolidCraft asks only for the six axis rates (`tx`, `ty`, `tz`, `rx`, `ry`, `rz`,
 second) and the ball's buttons, and moves the view with its own 3D mouse navigation. Each rate times
 the time since the last frame is the ball's turn, and the view turns as far as the ball: 1 radian
 per second is half of a 3D mouse's full deflection (see the share rule above). Every 3D mouse
-preference applies, as for a device app's `motion`: Motion model, Orbit (Classic or Traced), each
-axis's assignment, Invert and speed, the overall speed, Keep the horizon level, Turn sketches with
-the 3D mouse and the Buttons section. Preferences lists the ball as `openaxis <name>`, and its key
-jobs are saved under that name. Button 1 is the lowest bit of Rotatrix's button mask.
+preference applies, as for a device app's `motion`: Motion model, Orbit around
+(Navigation's, or the 3D mouse's own choice), each axis's assignment, Invert and speed, the overall
+speed, Keep the horizon level, Turn sketches with the 3D mouse and the Buttons section. Preferences
+lists the ball as `openaxis <name>`, and its key jobs are saved under that name. Button 1 is the
+lowest bit of Rotatrix's button mask.
 
 The window with focus tells Rotatrix's app so, and only that window moves. While the ball turns or a
 button changes, and for a second after, the ball is the 3D mouse that SolidCraft reads; a 3D mouse

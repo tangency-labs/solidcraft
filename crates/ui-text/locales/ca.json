@@ -51,6 +51,8 @@
   "nav.right_drag_orbits.label": "L'arrossegament dret orbita",
   "nav.roll_key.help": "Manteniu premuda aquesta tecla quan comenci un arrossegament d'òrbita i aquest arrossegament girarà la vista: el model gira al voltant de la línia de visió a través del punt d'òrbita, seguint el punter al voltant d'aquest punt com un dial. Moure's recte cap al punt o allunyat d'ell no fa res. Una tecla que l'assignació del ratolí ja necessiti per a l'òrbita no fa res, i no pot ser la mateixa tecla que Òrbita lliure en prémer.",
   "nav.roll_key.label": "Gira mentre manteniu",
+  "nav.space_mouse_orbit_differs.help": "Desactivat: el ratolí 3D gira al voltant del mateix punt que el ratolí. Activat: trieu a sota el punt propi del ratolí 3D.",
+  "nav.space_mouse_orbit_differs.label": "Utilitza un «Orbitar al voltant de» diferent per al ratolí 3D",
   "nav.touchpad.help": "Manteniu Majúscules i moveu el punter per desplaçar; manteniu Alt/Opció i moveu-lo per orbitar. No cal cap botó del ratolí. El desplaçament vertical fa zoom.",
   "nav.touchpad.label": "Panell tàctil",
   "nav.touchpad.scroll": "El panell tàctil fa servir el desplaçament vertical per al zoom. La configuració de desplaçament amb dos dits es conserva per a altres preajusts.",

@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Seret mouse ke samping memutar model mengelilingi sumbu vertikal dunia; seret ke atas dan bawah memiringkan model melewati puncak tanpa batas.",
   "nav.free_orbit_upright.label": "Putar mengelilingi sumbu vertikal",
   "nav.right_drag_orbits.label": "Seret kanan untuk orbit",
+  "nav.space_mouse_orbit_differs.help": "Mati: mouse 3D memutar tampilan di titik yang sama dengan mouse. Hidup: pilih titik khusus mouse 3D di bawah.",
+  "nav.space_mouse_orbit_differs.label": "Gunakan „Orbit di sekitar” yang berbeda untuk mouse 3D",
   "nav.touchpad.help": "Tahan Shift dan gerakkan penunjuk untuk pan; tahan Alt/Option dan gerakkan untuk orbit. Tidak perlu tombol mouse. Gulir vertikal untuk zoom.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad memakai gulir vertikal untuk zoom. Pengaturan pan dua jari Anda dipertahankan untuk preset lain.",

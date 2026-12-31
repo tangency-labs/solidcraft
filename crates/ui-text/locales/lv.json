@@ -40,6 +40,8 @@
   "nav.right_drag_orbits.label": "Labās pogas vilkšana orbitē",
   "nav.roll_key.help": "Turiet šo taustiņu, kad sākas orbitēšanas vilkšana, un šī vilkšana tā vietā sasver skatu: modelis griežas ap skata līniju caur orbitēšanas punktu, sekojot kursoram ap šo punktu kā ciparnīcai. Kustība taisni uz punktu vai prom no tā neko nedara. Taustiņam, kas peles kartējumā jau vajadzīgs orbitēšanai, nav nekādas ietekmes, un tas nevar būt tas pats taustiņš, kas Brīva orbitēšana, turot.",
   "nav.roll_key.label": "Sasvērt, turot",
+  "nav.space_mouse_orbit_differs.help": "Izslēgts: 3D pele griež skatu ap to pašu punktu kā pele. Ieslēgts: zemāk izvēlieties 3D peles punktu.",
+  "nav.space_mouse_orbit_differs.label": "Izmantot citu „Orbitēt ap” 3D pelei",
   "nav.touchpad.help": "Turiet Shift un kustiniet rādītāju, lai panoramētu; turiet Alt/Option un kustiniet to, lai orbitētu. Peles poga nav vajadzīga. Vertikālā ritināšana tuvina/tālina.",
   "nav.touchpad.label": "Skārienpaliktnis",
   "nav.touchpad.scroll": "Skārienpaliktnis tālummaiņai izmanto vertikālo ritināšanu. Jūsu divu pirkstu panoramēšanas iestatījums tiek saglabāts citām priekšiestatījumu shēmām.",

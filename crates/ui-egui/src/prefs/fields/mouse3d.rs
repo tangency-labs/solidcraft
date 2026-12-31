@@ -31,9 +31,9 @@ macro_rules! mouse3d_preferences {
             /// Whether a picture of the connected 3D mouse, moving as it does, sits in the 3D view's lower
             /// left corner. Off by default.
             space_mouse_in_view: bool = false, PAGE_MOUSE3D => check_id("ui.3d_mouse_show_in_view");
-            /// 3D mouse orbit: traced (on) turns the view around the model in the middle of the view when
-            /// the turn begins (else the middle of the bodies in view), marked by a faint ball; classic
-            /// (off, the default) turns it around the view's centre, as it did before.
+            /// The 3D mouse's Traced orbit as releases before Orbit around had a Traced choice saved it.
+            /// [`migrate`](crate::prefs::migrate) folds it into `space_mouse_orbit_around`, so the
+            /// choice survives the upgrade; this version only writes `false`.
             space_mouse_model_pivot: bool = false, PAGE_MOUSE3D;
             /// What the 3D mouse's cap moves: the model (object, the default, as before) or the camera
             /// looking at the point the view turns around (target camera), which reverses every axis.

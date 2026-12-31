@@ -20,7 +20,9 @@ its own page." Tag: In profile. Source today: Navigation page (`crates/ui-kit/sr
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Origin / View centre / Under the cursor | Three picture cards (196 x 133.5) | `Prefs.orbit_around` (`OrbitAround`: Origin, ViewCentre, Cursor); `Prefs.orbit_cursor` is the older boolean for the cursor choice | ViewCentre | none | `orbit-origin`, `orbit-centre`, `orbit-cursor` | |
+| Origin / View centre / Under the cursor / Traced | Four picture cards (196 x 133.5) | `Prefs.orbit_around` (`OrbitAround`: Origin, ViewCentre, Cursor, Traced); `Prefs.orbit_cursor` is the older boolean for the cursor choice | ViewCentre | none | `orbit-origin`, `orbit-centre`, `orbit-cursor`, `orbit-traced` | Traced is the model point in the middle of the view when the turn begins. The 3D mouse follows this choice too, unless the checkbox below is on. |
+| Use a different Orbit around for the 3D mouse | Checkbox | `Prefs.space_mouse_orbit_differs` | `false` | "Off: the 3D mouse turns about the same point as the mouse. On: choose the 3D mouse's own point below." | none | |
+| 3D mouse: Origin / View centre / Under the cursor / Traced | Four picture cards (196 x 133.5) | `Prefs.space_mouse_orbit_around` (`OrbitAround`); `Prefs.space_mouse_model_pivot` is the older boolean for the Traced choice | Traced | none | `orbit-origin`, `orbit-centre`, `orbit-cursor`, `orbit-traced` | Shown only while the checkbox above is on. |
 
 ## Orbit style
 

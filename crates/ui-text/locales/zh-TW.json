@@ -15,6 +15,8 @@
   "nav.orbit_cursor_wrap.label": "旋轉時游標循環",
   "nav.preset.catia": "CATIA (中鍵平移，雙鍵旋轉)",
   "nav.right_drag_orbits.label": "右鍵拖動旋轉",
+  "nav.space_mouse_orbit_differs.help": "關：3D 游標與滑鼠繞同一點旋轉。開：在下方為 3D 游標另選一點。",
+  "nav.space_mouse_orbit_differs.label": "為 3D 游標使用不同的環繞點",
   "nav.touchpad.help": "按住 Shift 並移動指針可平移；按住 Alt/Option 並移動可旋轉。無需按游標按鈕。垂直滾動可縮放。",
   "nav.touchpad.label": "觸控板",
   "nav.touchpad.scroll": "觸控板使用垂直滾動進行縮放。雙指平移設置將保留供其他預設使用。",

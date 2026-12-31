@@ -50,6 +50,8 @@
   "nav.right_drag_orbits.label": "Tažení pravým tlačítkem otáčí",
   "nav.roll_key.help": "Podržte tuto klávesu, když začíná tažení pro otáčení, a tažení pohled místo toho natáčí: model se otáčí kolem osy pohledu procházející bodem otáčení a sleduje ukazatel kolem tohoto bodu jako knoflík. Pohyb přímo k bodu nebo od něj nedělá nic. Klávesa, kterou mapování myši už potřebuje pro otáčení, nedělá nic, a nemůže to být stejná klávesa jako Volné otáčení při podržení.",
   "nav.roll_key.label": "Natáčet při podržení",
+  "nav.space_mouse_orbit_differs.help": "Vypnuto: 3D myš otáčí pohled kolem stejného bodu jako myš. Zapnuto: níže zvolte vlastní bod pro 3D myš.",
+  "nav.space_mouse_orbit_differs.label": "Použít pro 3D myš jiné „Otáčet kolem“",
   "nav.touchpad.help": "Podržením Shift a pohybem ukazatele posouváte; podržením Alt/Option a pohybem otáčíte. Tlačítko myši není potřeba. Svislé posouvání přibližuje.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad přibližuje svislým posouváním. Vaše nastavení posunu dvěma prsty zůstává pro ostatní předvolby.",

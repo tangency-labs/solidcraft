@@ -50,6 +50,8 @@
   "nav.right_drag_orbits.label": "Sağ sürükleme döndürür",
   "nav.roll_key.help": "Bir yörünge sürüklemesi başladığında bu tuşu basılı tutun; o sürükleme bunun yerine görünümü yuvarlar: model, yörünge noktasından geçen bakış çizgisi etrafında, işaretçiyi o nokta çevresinde bir kadran gibi izleyerek döner. Noktaya doğru veya ondan düz uzağa hareket hiçbir şey yapmaz. Fare eşlemesinin yörünge için zaten gerektirdiği bir tuş hiçbir şey yapmaz ve Basılı tutarken serbest yörünge ile aynı tuş olamaz.",
   "nav.roll_key.label": "Basılı tutarken yuvarla",
+  "nav.space_mouse_orbit_differs.help": "Kapalı: 3D fare görünümü fareyle aynı nokta etrafında döndürür. Açık: 3D farenin kendi noktasını aşağıdan seçin.",
+  "nav.space_mouse_orbit_differs.label": "3D fare için farklı bir “Etrafında döndür” kullan",
   "nav.touchpad.help": "Kaydırmak için Shift tuşunu basılı tutun ve imleci hareket ettirin; Alt/Option ile döndürün. Fare tuşu gerekmez. Dikey kaydırma yakınlaştırır.",
   "nav.touchpad.label": "Dokunmatik yüzey",
   "nav.touchpad.scroll": "Dokunmatik yüzey yakınlaştırmak için dikey kaydırmayı kullanır. İki parmakla kaydırma diğer ön ayarlar için kayıtlı kalır.",

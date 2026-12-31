@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Sidelengs musedrag dreier modellen rundt verdens vertikale akse; drag opp og ned vipper den over toppen uten begrensning.",
   "nav.free_orbit_upright.label": "Drei rundt den vertikale aksen",
   "nav.right_drag_orbits.label": "Høyredrag roterer",
+  "nav.space_mouse_orbit_differs.help": "Av: 3D-musen dreier rundt samme punkt som musen. På: velg 3D-musens eget punkt nedenfor.",
+  "nav.space_mouse_orbit_differs.label": "Bruk en annen «Roter visningen rundt» for 3D-musen",
   "nav.touchpad.help": "Hold Shift og flytt pekeren for å panorere. Hold Alt/Option og flytt pekeren for å rotere visningen. Du trenger ikke holde inne en museknapp. Vertikal rulling zoomer.",
   "nav.touchpad.label": "Styreplate",
   "nav.touchpad.scroll": "Styreplaten bruker vertikal rulling til zoom. Innstillingen for panorering med to fingre beholdes for andre forhåndsinnstillinger.",

@@ -1,0 +1,107 @@
+{
+  "en": {
+    "ui.3d_mouse_orbit_around_moved": "What the 3D mouse turns about is set by Orbit around in Preferences › Navigation."
+  },
+  "ar": {
+    "ui.3d_mouse_orbit_around_moved": "يُحدِّد «التدوير حول» في التفضيلات › التنقل ما تدور حوله الفأرة ثلاثية الأبعاد."
+  },
+  "bs": {
+    "ui.3d_mouse_orbit_around_moved": "Oko čega se 3D miš okreće bira se u „Orbitiraj oko“ pod Postavke › Navigacija."
+  },
+  "ca": {
+    "ui.3d_mouse_orbit_around_moved": "El punt al voltant del qual gira el ratolí 3D es tria a «Orbitar al voltant de», a Preferències › Navegació."
+  },
+  "cs": {
+    "ui.3d_mouse_orbit_around_moved": "Kolem čeho 3D myš otáčí, určuje „Otáčet kolem“ v Předvolby › Navigace."
+  },
+  "da": {
+    "ui.3d_mouse_orbit_around_moved": "Hvad 3D-musen drejer om, vælges under „Rotér omkring“ i Indstillinger › Navigation."
+  },
+  "de": {
+    "ui.3d_mouse_orbit_around_moved": "Worum sich die 3D-Maus dreht, legt „Umkreisen um“ unter Einstellungen › Navigation fest."
+  },
+  "es": {
+    "ui.3d_mouse_orbit_around_moved": "El punto alrededor del que gira el ratón 3D se elige en «Orbitar alrededor de», en Preferencias › Navegación."
+  },
+  "fi": {
+    "ui.3d_mouse_orbit_around_moved": "Sen, minkä ympäri 3D-hiiri kiertää, valitsee ”Kierrä kohteen ympäri” kohdassa Asetukset › Navigointi."
+  },
+  "fr": {
+    "ui.3d_mouse_orbit_around_moved": "Le point autour duquel tourne la souris 3D se règle dans « Orbite autour de », sous Préférences › Navigation."
+  },
+  "gl": {
+    "ui.3d_mouse_orbit_around_moved": "O punto arredor do que xira o rato 3D escóllese en «Orbitar arredor de», en Preferencias › Navegación."
+  },
+  "he": {
+    "ui.3d_mouse_orbit_around_moved": "סביב מה העכבר התלת־ממדי מסובב נקבע ב„סיבוב מבט סביב” בהעדפות › ניווט."
+  },
+  "hr": {
+    "ui.3d_mouse_orbit_around_moved": "Oko čega se 3D miš okreće bira se u „Orbitiraj oko” pod Postavke › Navigacija."
+  },
+  "hu": {
+    "ui.3d_mouse_orbit_around_moved": "Azt, hogy a 3D-egér mi körül forgat, a „Keringés e körül” adja meg a Beállítások › Navigáció oldalon."
+  },
+  "id": {
+    "ui.3d_mouse_orbit_around_moved": "Titik putar mouse 3D diatur oleh „Orbit di sekitar” di Preferensi › Navigasi."
+  },
+  "it": {
+    "ui.3d_mouse_orbit_around_moved": "Il punto attorno a cui ruota il mouse 3D si sceglie in «Orbita attorno a», in Preferenze › Navigazione."
+  },
+  "ja": {
+    "ui.3d_mouse_orbit_around_moved": "3Dマウスの回転中心は、環境設定 › ナビゲーションの「回転中心」で設定します。"
+  },
+  "ka": {
+    "ui.3d_mouse_orbit_around_moved": "რის გარშემო აბრუნებს 3D მაუსი, ირჩევა „ორბიტის ცენტრში“, პარამეტრები › ნავიგაცია."
+  },
+  "ko": {
+    "ui.3d_mouse_orbit_around_moved": "3D 마우스의 회전 중심은 환경설정 › 탐색의 궤도 회전 기준에서 정합니다."
+  },
+  "lo": {
+    "ui.3d_mouse_orbit_around_moved": "ຈຸດທີ່ເມົາສ໌ 3D ໝູນອ້ອມຮອບຕັ້ງຢູ່ໃນ ໝຸນອ້ອມຮອບ ໃນ ການຕັ້ງຄ່າ › ການນຳທາງ."
+  },
+  "lv": {
+    "ui.3d_mouse_orbit_around_moved": "Ap ko griežas 3D pele, nosaka „Orbitēt ap” sadaļā Iestatījumi › Navigācija."
+  },
+  "ms": {
+    "ui.3d_mouse_orbit_around_moved": "Titik pusingan tetikus 3D ditetapkan oleh „Orbit mengelilingi” dalam Keutamaan › Navigasi."
+  },
+  "nb": {
+    "ui.3d_mouse_orbit_around_moved": "Hva 3D-musen dreier rundt, velges i «Roter visningen rundt» under Innstillinger › Navigasjon."
+  },
+  "nl": {
+    "ui.3d_mouse_orbit_around_moved": "Waar de 3D-muis om draait, stel je in bij ‘Roteren rond’ onder Voorkeuren › Navigatie."
+  },
+  "pl": {
+    "ui.3d_mouse_orbit_around_moved": "Wokół czego obraca mysz 3D, ustala „Obracaj wokół” w Preferencje › Nawigacja."
+  },
+  "pt-BR": {
+    "ui.3d_mouse_orbit_around_moved": "O ponto em torno do qual o mouse 3D gira é definido em “Orbitar em torno de”, em Preferências › Navegação."
+  },
+  "ro": {
+    "ui.3d_mouse_orbit_around_moved": "Punctul în jurul căruia rotește mouse-ul 3D se alege la „Orbitare în jurul”, în Preferințe › Navigare."
+  },
+  "ru": {
+    "ui.3d_mouse_orbit_around_moved": "Вокруг чего вращает 3D-мышь, задаёт «Вращать вокруг» в Настройки › Навигация."
+  },
+  "sr": {
+    "ui.3d_mouse_orbit_around_moved": "Око чега се 3D миш окреће бира се у „Орбитирај око” под Подешавања › Навигација."
+  },
+  "sv": {
+    "ui.3d_mouse_orbit_around_moved": "Vad 3D-musen vrider runt väljs i ”Orbitera runt” under Inställningar › Navigering."
+  },
+  "tr": {
+    "ui.3d_mouse_orbit_around_moved": "3D farenin neyin etrafında döndüreceği Tercihler › Gezinme altındaki “Etrafında döndür” ile belirlenir."
+  },
+  "uk": {
+    "ui.3d_mouse_orbit_around_moved": "Навколо чого обертає 3D-миша, задає «Обертати навколо» в Параметри › Навігація."
+  },
+  "vi": {
+    "ui.3d_mouse_orbit_around_moved": "Điểm chuột 3D xoay quanh được đặt bằng Xoay quanh trong Tùy chọn › Điều hướng."
+  },
+  "zh": {
+    "ui.3d_mouse_orbit_around_moved": "3D 鼠标绕哪一点旋转，在 偏好设置 › 导航 的“环绕”中设置。"
+  },
+  "zh-TW": {
+    "ui.3d_mouse_orbit_around_moved": "3D 游標繞哪一點旋轉，在 偏好設定 › 導覽 的「環繞」中設定。"
+  }
+}

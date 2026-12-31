@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Povlačenje mišem lijevo-desno okreće model oko vertikalne ose svijeta; povlačenje gore-dolje ga naginje preko vrha bez ograničenja.",
   "nav.free_orbit_upright.label": "Okreći oko vertikalne ose",
   "nav.right_drag_orbits.label": "Povlačenje desnim dugmetom orbitira",
+  "nav.space_mouse_orbit_differs.help": "Isključeno: 3D miš okreće pogled oko iste tačke kao miš. Uključeno: ispod odaberite posebnu tačku za 3D miš.",
+  "nav.space_mouse_orbit_differs.label": "Koristi drugačije „Orbitiraj oko“ za 3D miš",
   "nav.touchpad.help": "Držite Shift i pomjerajte pokazivač za pomjeranje prikaza; držite Alt/Option i pomjerajte ga za orbitiranje. Dugme miša nije potrebno. Vertikalno skrolovanje zumira.",
   "nav.touchpad.label": "Dodirna ploča",
   "nav.touchpad.scroll": "Dodirna ploča koristi vertikalno skrolovanje za zumiranje. Vaša postavka pomjeranja s dva prsta zadržava se za druge postavke.",

@@ -91,6 +91,7 @@ token each literal maps to.
 | `orbit-origin` | 120x64 | Prefs2_Navigation | Orbit around card "Origin" |
 | `orbit-centre` | 120x64 | Prefs2_Navigation | Orbit around card "View centre" |
 | `orbit-cursor` | 120x64 | Prefs2_Navigation | Orbit around card "Under the cursor" |
+| `orbit-traced` | 120x64 | none (drawn from `orbit-centre`) | Orbit around card "Traced" |
 | `navigator-axes` | 120x64 | Prefs2_Navigation | View navigator card "Axes, signed" |
 | `sketch-guides` | 120x64 | Prefs2_Sketch | Sketch > Snapping and guides figure |
 | `sketch-exit-previous` | 120x64 | Prefs2_Sketch | "When a sketch ends" card "Return to the view before" (before / sketch / after trio) |

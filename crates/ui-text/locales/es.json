@@ -54,6 +54,8 @@
   "nav.right_drag_orbits.label": "Arrastre derecho orbita",
   "nav.roll_key.help": "Mantenga esta tecla pulsada al iniciar un arrastre de órbita para que ese arrastre rote la vista en lugar de orbitar: el modelo gira en torno a la línea de vista a través del punto de órbita, siguiendo el puntero alrededor de ese punto como un dial. Moverse directamente hacia o desde el punto no hace nada. Una tecla que el mapeo del ratón ya necesita para la órbita no hace nada, y no puede ser la misma tecla que Free orbit al mantener pulsada.",
   "nav.roll_key.label": "Girar al mantener pulsada",
+  "nav.space_mouse_orbit_differs.help": "Desactivado: el ratón 3D gira alrededor del mismo punto que el ratón. Activado: elige abajo el punto propio del ratón 3D.",
+  "nav.space_mouse_orbit_differs.label": "Usar un «Orbitar alrededor de» distinto para el ratón 3D",
   "nav.touchpad.help": "Mantén pulsado Mayús y mueve el puntero para encuadrar; mantén Alt/Opción y muévelo para orbitar. No hace falta pulsar ningún botón del ratón. El desplazamiento vertical hace zoom.",
   "nav.touchpad.label": "Panel táctil",
   "nav.touchpad.scroll": "El panel táctil usa el desplazamiento vertical para hacer zoom. La opción de desplazamiento con dos dedos se conserva para otros ajustes predefinidos.",

@@ -51,6 +51,8 @@
   "nav.right_drag_orbits.label": "Oikea veto kiertää",
   "nav.roll_key.help": "Pidä tätä näppäintä pohjassa kiertovedon alkaessa, niin veto pyörittää näkymää: malli kääntyy kiertopisteen kautta kulkevan näkölinjan ympäri seuraten osoitinta pisteen ympäri kuin valitsinta. Suoraan pistettä kohti tai siitä poispäin liikkuminen ei tee mitään. Näppäin, jota hiiren määritys jo tarvitsee kiertoon, ei tee mitään, eikä se voi olla sama näppäin kuin Vapaa kierto pidettäessä.",
   "nav.roll_key.label": "Pyöritä pidettäessä",
+  "nav.space_mouse_orbit_differs.help": "Pois: 3D-hiiri kiertää saman pisteen ympäri kuin hiiri. Päällä: valitse 3D-hiiren oma piste alta.",
+  "nav.space_mouse_orbit_differs.label": "Käytä 3D-hiirelle eri ”Kierrä kohteen ympäri” -valintaa",
   "nav.touchpad.help": "Panoroi pitämällä Shift painettuna ja liikuttamalla osoitinta; kierrä pitämällä Alt/Option painettuna ja liikuttamalla sitä. Hiiren painiketta ei tarvita. Pystyvieritys zoomaa.",
   "nav.touchpad.label": "Kosketuslevy",
   "nav.touchpad.scroll": "Kosketuslevy zoomaa pystyvierityksellä. Kahden sormen panorointiasetuksesi säilyy muita esiasetuksia varten.",

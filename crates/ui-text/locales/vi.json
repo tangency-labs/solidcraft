@@ -55,6 +55,8 @@
   "nav.right_drag_orbits.label": "Kéo chuột phải để xoay",
   "nav.roll_key.help": "Giữ phím này khi bắt đầu kéo xoay thì lần kéo đó sẽ lăn khung nhìn thay vào đó: mô hình quay quanh đường nhìn đi qua điểm xoay, đi theo con trỏ quanh điểm đó như một núm xoay. Di chuyển thẳng về phía điểm đó hoặc ra xa nó thì không có tác dụng. Phím mà ánh xạ chuột đã cần cho việc xoay thì không có tác dụng ở đây, và không thể trùng với phím của \"Xoay tự do khi giữ phím\".",
   "nav.roll_key.label": "Lăn khung nhìn khi giữ phím",
+  "nav.space_mouse_orbit_differs.help": "Tắt: chuột 3D xoay quanh cùng điểm với chuột. Bật: chọn điểm riêng cho chuột 3D bên dưới.",
+  "nav.space_mouse_orbit_differs.label": "Dùng điểm Xoay quanh riêng cho chuột 3D",
   "nav.touchpad.help": "Giữ Shift và di chuyển con trỏ để dời góc nhìn; giữ Alt/Option và di chuyển để xoay quanh tâm. Không cần nhấn nút chuột. Cuộn dọc để thu phóng.",
   "nav.touchpad.label": "Bàn di chuột (Touchpad)",
   "nav.touchpad.scroll": "Bàn rê cảm ứng dùng thao tác cuộn dọc để thu phóng. Cài đặt dời góc nhìn bằng hai ngón tay được giữ cho các cấu hình khác.",

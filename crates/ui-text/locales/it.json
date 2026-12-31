@@ -50,6 +50,8 @@
   "nav.right_drag_orbits.label": "Orbita con il trascinamento destro",
   "nav.roll_key.help": "Tieni premuto questo tasto quando inizia un trascinamento di orbita e quel trascinamento farà invece rollare la vista: il modello ruota attorno alla linea di vista che passa per il punto dell'orbita, seguendo il puntatore attorno a quel punto come una manopola. Muoversi dritto verso il punto o allontanandosi non fa nulla. Un tasto che la mappatura del mouse usa già per l'orbita non fa nulla, e non può essere lo stesso tasto di Orbita libera tenendo premuto.",
   "nav.roll_key.label": "Rollio tenendo premuto",
+  "nav.space_mouse_orbit_differs.help": "Disattivato: il mouse 3D ruota attorno allo stesso punto del mouse. Attivato: scegli qui sotto il punto proprio del mouse 3D.",
+  "nav.space_mouse_orbit_differs.label": "Usa un «Orbita attorno a» diverso per il mouse 3D",
   "nav.touchpad.help": "Tieni premuto Shift e muovi il puntatore per eseguire una panoramica; tieni premuto Alt/Option e muovilo per orbitare. Non serve premere pulsanti del mouse. Lo scorrimento verticale regola lo zoom.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Il touchpad usa lo scorrimento verticale per lo zoom. L'impostazione di panoramica a due dita viene conservata per le altre preimpostazioni.",

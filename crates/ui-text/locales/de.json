@@ -55,6 +55,8 @@
   "nav.right_drag_orbits.label": "Rechtes Ziehen dreht",
   "nav.roll_key.help": "Halten Sie diese Taste beim Beginn eines Drehens gedrückt, rollt dieses Ziehen die Ansicht stattdessen: Das Modell dreht sich um die Blicklinie durch den Drehpunkt und folgt dem Zeiger um diesen Punkt wie ein Drehknopf. Eine Bewegung direkt auf den Punkt zu oder von ihm weg bewirkt nichts. Eine Taste, die die Mausbelegung für das Drehen schon braucht, bewirkt hier nichts, und es kann nicht dieselbe Taste wie beim freien Drehen sein.",
   "nav.roll_key.label": "Bei gedrückter Taste um die Blickachse drehen",
+  "nav.space_mouse_orbit_differs.help": "Aus: Die 3D-Maus dreht um denselben Punkt wie die Maus. Ein: Unten einen eigenen Punkt für die 3D-Maus wählen.",
+  "nav.space_mouse_orbit_differs.label": "Für die 3D-Maus ein anderes „Umkreisen um“ verwenden",
   "nav.touchpad.help": "Umschalt gedrückt halten und den Zeiger zum Verschieben bewegen; mit Alt/Option drehen. Keine Maustaste nötig. Vertikales Scrollen zoomt.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad verwendet vertikales Scrollen zum Zoomen. Die Zwei-Finger-Verschiebung bleibt für andere Vorgaben gespeichert.",

@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Tragerea laterală cu mouse-ul rotește modelul în jurul axei verticale a lumii; tragerea în sus și în jos îl înclină peste vârf, fără limită.",
   "nav.free_orbit_upright.label": "Rotire în jurul axei verticale",
   "nav.right_drag_orbits.label": "Tragerea cu dreapta orbitează",
+  "nav.space_mouse_orbit_differs.help": "Dezactivat: mouse-ul 3D rotește în jurul aceluiași punct ca mouse-ul. Activat: alege mai jos punctul propriu al mouse-ului 3D.",
+  "nav.space_mouse_orbit_differs.label": "Folosește alt „Orbitare în jurul” pentru mouse-ul 3D",
   "nav.touchpad.help": "Țineți apăsat Shift și mișcați indicatorul pentru panoramare; țineți apăsat Alt/Option și mișcați-l pentru orbitare. Nu este nevoie de butonul mouse-ului. Derularea verticală mărește/micșorează.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad-ul folosește derularea verticală pentru zoom. Setarea de panoramare cu două degete este păstrată pentru alte presetări.",

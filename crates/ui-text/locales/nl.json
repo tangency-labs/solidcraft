@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Zijwaarts slepen met de muis draait het model om de verticale wereldas; omhoog en omlaag slepen kantelt zonder limiet over de bovenkant.",
   "nav.free_orbit_upright.label": "Om de verticale as draaien",
   "nav.right_drag_orbits.label": "Rechts slepen roteert",
+  "nav.space_mouse_orbit_differs.help": "Uit: de 3D-muis draait om hetzelfde punt als de muis. Aan: kies hieronder een eigen punt voor de 3D-muis.",
+  "nav.space_mouse_orbit_differs.label": "Een ander ‘Roteren rond’ gebruiken voor de 3D-muis",
   "nav.touchpad.help": "Houd Shift ingedrukt en beweeg de aanwijzer om te pannen; houd Alt/Option ingedrukt en beweeg om te roteren. Er is geen muisknop nodig. Verticaal scrollen zoomt.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "De touchpad gebruikt verticaal scrollen om te zoomen. Uw instelling voor pannen met twee vingers blijft behouden voor andere voorinstellingen.",

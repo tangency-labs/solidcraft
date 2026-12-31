@@ -39,6 +39,8 @@
   "nav.right_drag_orbits.label": "Træk med højre museknap roterer visningen",
   "nav.roll_key.help": "Hold denne tast nede, når et rotationstræk starter, for at rulle visningen i stedet. Modellen drejer om synslinjen gennem rotationspunktet og følger markøren omkring punktet som en drejeknap. Bevægelse direkte mod eller væk fra punktet har ingen virkning. En tast, som museopsætningen allerede kræver til rotation, har ingen virkning. Tasten kan ikke være den samme som ved Fri rotation, mens tasten holdes nede.",
   "nav.roll_key.label": "Rul, mens tasten holdes nede",
+  "nav.space_mouse_orbit_differs.help": "Fra: 3D-musen drejer om samme punkt som musen. Til: vælg 3D-musens eget punkt nedenfor.",
+  "nav.space_mouse_orbit_differs.label": "Brug en anden „Rotér omkring“ til 3D-musen",
   "nav.touchpad.help": "Hold Shift nede, og bevæg markøren for at panorere; hold Alt/Option nede, og bevæg den for at rotere visningen. Ingen museknap behøver at være trykket ned. Lodret rulning zoomer.",
   "nav.touchpad.label": "Pegefelt",
   "nav.touchpad.scroll": "Pegefelt bruger lodret rulning til zoom. Din indstilling for panorering med to fingre bevares for andre forudindstillinger.",

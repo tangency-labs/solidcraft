@@ -57,6 +57,8 @@
   "nav.right_drag_orbits.label": "Right drag orbits",
   "nav.roll_key.help": "Hold this key when an orbit drag starts and that drag rolls the view instead: the model turns about the line of sight through the orbit point, following the pointer around that point like a dial. Moving straight toward or away from the point does nothing. A key the mouse mapping already needs for the orbit does nothing, and it can't be the same key as Free orbit while holding.",
   "nav.roll_key.label": "Roll while holding",
+  "nav.space_mouse_orbit_differs.help": "Off: the 3D mouse turns about the same point as the mouse. On: choose the 3D mouse's own point below.",
+  "nav.space_mouse_orbit_differs.label": "Use a different Orbit around for the 3D mouse",
   "nav.touchpad.help": "Hold Shift and move the pointer to pan; hold Alt/Option and move it to orbit. No mouse button is needed. Vertical scroll zooms.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad uses vertical scroll to zoom. Your two-finger pan setting is kept for other presets.",

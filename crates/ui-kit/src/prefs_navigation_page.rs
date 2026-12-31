@@ -372,38 +372,33 @@ fn radial_menu(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut U
     }
 }
 
-fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &Tokens) {
-    crate::settings_section(ui, "orbit_pivot", text("ui.orbit_around"), |ui| {
-        let options = [
-            crate::PictureChoice { key: "Origin", label: text("ui.origin"), figure: crate::paint_orbit_origin },
-            crate::PictureChoice { key: "View center", label: text("ui.view_centre"), figure: crate::paint_orbit_centre },
-            crate::PictureChoice { key: "Under the cursor", label: text("prefs.under_cursor"), figure: crate::paint_orbit_cursor },
-        ];
-        let selected = match s.orbit_around {
-            OrbitAround::Origin => 0,
-            OrbitAround::ViewCentre => 1,
-            OrbitAround::Cursor => 2,
-        };
-        if let Some(index) = crate::settings_picture_choices_sized(
-            ui,
-            "orbit_around",
-            text("ui.orbit_around"),
-            &options,
-            selected,
-            true,
-            crate::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false },
-        ) {
-            s.orbit_around = match index {
-                0 => OrbitAround::Origin,
-                2 => OrbitAround::Cursor,
-                _ => OrbitAround::ViewCentre,
-            };
-        }
+/// The Orbit around pictures, `key` naming their targets (`prefs:<key>:<option>`).
+fn orbit_around_choices(around: &mut OrbitAround, ui: &mut Ui, t: &Tokens, key: &str, label: &str) {
+    const ORDER: [OrbitAround; 4] = [OrbitAround::Origin, OrbitAround::ViewCentre, OrbitAround::Cursor, OrbitAround::Traced];
+    let options = [
+        crate::PictureChoice { key: "Origin", label: text("ui.origin"), figure: crate::paint_orbit_origin },
+        crate::PictureChoice { key: "View center", label: text("ui.view_centre"), figure: crate::paint_orbit_centre },
+        crate::PictureChoice { key: "Under the cursor", label: text("prefs.under_cursor"), figure: crate::paint_orbit_cursor },
+        crate::PictureChoice { key: "Traced", label: text("ui.3d_mouse_orbit_traced"), figure: crate::paint_orbit_traced },
+    ];
+    let selected = ORDER.iter().position(|a| a == around).unwrap_or(1);
+    let size = crate::PictureChoiceSize { width: t.space_24 * 8.0 + t.space_4, aspect: 120.0 / 64.0, caption: false };
+    if let Some(chosen) = crate::settings_picture_choices_sized(ui, key, label, &options, selected, true, size).and_then(|i| ORDER.get(i)) {
+        *around = *chosen;
+    }
+    // `prefs:option:<label>` names the Orbit around picker, not the 3D mouse's copy below it.
+    if key == "orbit_around" {
         for option in &options {
             if let Some(rect) = registry::rect_of(&format!("prefs:orbit_around:{}", option.key)) {
                 registry::publish_target(&format!("prefs:option:{}", option.label), rect);
             }
         }
+    }
+}
+
+fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: &Tokens) {
+    crate::settings_section(ui, "orbit_pivot", text("ui.orbit_around"), |ui| {
+        orbit_around_choices(&mut s.orbit_around, ui, t, "orbit_around", text("ui.orbit_around"));
         check(
             ui,
             text("nav.orbit_around_selection.label"),
@@ -420,6 +415,16 @@ fn orbit(s: &mut NavigationSettings, host: &mut impl PrefsHost, ui: &mut Ui, t: 
                 Some("prefs:orbit_keep_selection_centre"),
             );
         });
+        check(
+            ui,
+            text("nav.space_mouse_orbit_differs.label"),
+            &mut s.space_mouse_orbit_differs,
+            Some(text("nav.space_mouse_orbit_differs.help")),
+            Some("prefs:space_mouse_orbit_differs"),
+        );
+        if s.space_mouse_orbit_differs {
+            orbit_around_choices(&mut s.space_mouse_orbit_around, ui, t, "space_mouse_orbit_around", text("ui.3d_mouse_section"));
+        }
     });
     crate::settings_section(ui, "orbit_style", text("prefs.navigation.orbit_style"), |ui| {
         let label = text("ui.orbit");

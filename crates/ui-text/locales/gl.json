@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Os arrastres laterais do rato fan xirar o modelo arredor do eixe vertical do mundo; os arrastres cara arriba e cara abaixo inclínano por riba sen límite.",
   "nav.free_orbit_upright.label": "Xirar arredor do eixe vertical",
   "nav.right_drag_orbits.label": "Arrastrar co botón dereito orbita",
+  "nav.space_mouse_orbit_differs.help": "Desactivado: o rato 3D xira arredor do mesmo punto ca o rato. Activado: escolle abaixo o punto propio do rato 3D.",
+  "nav.space_mouse_orbit_differs.label": "Usar un «Orbitar arredor de» distinto para o rato 3D",
   "nav.touchpad.help": "Mantén Maiús e move o punteiro para desprazar; mantén Alt/Opción e móveo para orbitar. Non fai falta ningún botón do rato. O desprazamento vertical fai zoom.",
   "nav.touchpad.label": "Panel táctil",
   "nav.touchpad.scroll": "O panel táctil usa o desprazamento vertical para facer zoom. A túa configuración de desprazamento con dous dedos mantense para os outros axustes predefinidos.",

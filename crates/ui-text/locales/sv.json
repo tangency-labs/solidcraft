@@ -51,6 +51,8 @@
   "nav.right_drag_orbits.label": "Högerdrag roterar vyn",
   "nav.roll_key.help": "Håll ned den här tangenten när en vyrotation med drag startar så rullar draget vyn i stället: modellen vrids runt siktlinjen genom rotationspunkten och följer pekaren runt punkten som ett vred. Rörelse rakt mot eller bort från punkten har ingen effekt. En tangent som musinställningen redan använder för rotationen har ingen effekt, och det kan inte vara samma tangent som för Fri rotation medan tangenten hålls ned.",
   "nav.roll_key.label": "Rulla medan tangenten hålls ned",
+  "nav.space_mouse_orbit_differs.help": "Av: 3D-musen vrider runt samma punkt som musen. På: välj 3D-musens egen punkt nedan.",
+  "nav.space_mouse_orbit_differs.label": "Använd en annan ”Orbitera runt” för 3D-musen",
   "nav.touchpad.help": "Håll ned Skift och flytta pekaren för att panorera; håll ned Alt/Option och flytta den för att rotera vyn. Ingen musknapp behövs. Vertikal rullning zoomar.",
   "nav.touchpad.label": "Pekplatta",
   "nav.touchpad.scroll": "Pekplattan använder vertikal rullning för att zooma. Din tvåfingerspanorering behålls för andra förinställningar.",

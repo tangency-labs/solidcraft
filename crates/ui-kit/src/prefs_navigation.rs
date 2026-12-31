@@ -600,6 +600,10 @@ pub enum OrbitAround {
     ViewCentre,
     /// The model point under the cursor when the drag began.
     Cursor,
+    /// The model point in the middle of the view when the turn began (over empty space, the
+    /// middle of the bodies in view). The same point for the mouse, the trackpad and the 3D mouse,
+    /// which has no pointer to aim with.
+    Traced,
 }
 
 /// The sole modifier that turns vertical scroll into wheel-style zoom.
@@ -740,6 +744,8 @@ pub const FIELDS: &[&str] = &[
     "maya_horizontal_zoom",
     "prefer_option_drag_rotation",
     "orbit_around",
+    "space_mouse_orbit_differs",
+    "space_mouse_orbit_around",
     "orbit_around_selection",
     "orbit_keep_selection_centre",
     "orbit_cursor",
@@ -833,9 +839,14 @@ pub struct NavigationSettings {
     /// Lets an Option/Alt-drag rotate a free component or ink stroke. The mouse binding still
     /// applies when no rotation can start.
     pub prefer_option_drag_rotation: bool,
-    /// What an orbit turns around: a drag's, and the 3D mouse's when its Orbit is Classic (the
-    /// 3D mouse's Traced orbit picks the model in the middle of the view instead, #10452).
+    /// What an orbit turns around: a drag's, a trackpad twist's, and the 3D mouse's unless it has
+    /// its own (`space_mouse_orbit_differs`).
     pub orbit_around: OrbitAround,
+    /// The 3D mouse turns about `space_mouse_orbit_around` instead of Orbit around. Off by
+    /// default: the 3D mouse follows Orbit around, as the mouse does.
+    pub space_mouse_orbit_differs: bool,
+    /// What the 3D mouse turns around while `space_mouse_orbit_differs` is on.
+    pub space_mouse_orbit_around: OrbitAround,
     /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn about the
     /// middle of the selection's box instead of the Orbit around point. Off by default: the
     /// selection does not move the orbit point, as before.
@@ -923,6 +934,8 @@ impl Default for NavigationSettings {
             maya_horizontal_zoom: true,
             prefer_option_drag_rotation: false,
             orbit_around: OrbitAround::default(),
+            space_mouse_orbit_differs: false,
+            space_mouse_orbit_around: OrbitAround::Traced,
             orbit_around_selection: false,
             orbit_keep_selection_centre: false,
             orbit_cursor: false,

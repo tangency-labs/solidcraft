@@ -54,6 +54,8 @@
   "nav.right_drag_orbits.label": "Przeciąganie prawym obraca widok",
   "nav.roll_key.help": "Przytrzymaj ten klawisz na początku obracania przeciąganiem, a to przeciągnięcie przechyla widok: model obraca się wokół linii wzroku przez punkt obrotu, podążając za wskaźnikiem wokół tego punktu jak pokrętło. Ruch prosto do punktu lub od niego nic nie robi. Klawisz, którego przypisanie myszy już wymaga do obracania, nic nie robi; nie może to też być ten sam klawisz co w Swobodne obracanie z przytrzymanym.",
   "nav.roll_key.label": "Przechylanie z przytrzymanym",
+  "nav.space_mouse_orbit_differs.help": "Wyłączone: mysz 3D obraca widok wokół tego samego punktu co mysz. Włączone: wybierz poniżej własny punkt myszy 3D.",
+  "nav.space_mouse_orbit_differs.label": "Użyj innego „Obracaj wokół” dla myszy 3D",
   "nav.touchpad.help": "Przytrzymaj Shift i poruszaj wskaźnikiem, aby przesuwać; przytrzymaj Alt/Option i poruszaj nim, aby obracać widok. Przycisk myszy nie jest potrzebny. Przewijanie w pionie powiększa.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "Touchpad powiększa przewijaniem w pionie. Ustawienie przesuwania dwoma palcami jest zachowane dla innych ustawień wstępnych.",

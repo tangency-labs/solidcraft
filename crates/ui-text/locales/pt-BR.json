@@ -38,6 +38,8 @@
   "nav.right_drag_orbits.label": "Arrastar com o botão direito orbita",
   "nav.roll_key.help": "Segure esta tecla quando um arrasto de órbita começa e esse arrasto gira a visão em vez disso: o modelo gira em torno da linha de visão através do ponto de órbita, seguindo o ponteiro em torno desse ponto como um mostrador. Mover direto em direção ou afastando-se do ponto não faz nada. Uma tecla que o mapeamento do mouse já precisa para a órbita não faz nada, e não pode ser a mesma tecla que Órbita livre enquanto segura.",
   "nav.roll_key.label": "Girar enquanto segura",
+  "nav.space_mouse_orbit_differs.help": "Desativado: o mouse 3D gira em torno do mesmo ponto que o mouse. Ativado: escolha abaixo o ponto próprio do mouse 3D.",
+  "nav.space_mouse_orbit_differs.label": "Usar um “Orbitar em torno de” diferente para o mouse 3D",
   "nav.touchpad.help": "Segure Shift e mova o ponteiro para deslocar; segure Alt/Option e mova para orbitar. Não é preciso botão do mouse. A rolagem vertical aplica zoom.",
   "nav.touchpad.label": "Touchpad",
   "nav.touchpad.scroll": "O touchpad usa a rolagem vertical para zoom. Sua configuração de deslocamento com dois dedos é mantida para as outras predefinições.",

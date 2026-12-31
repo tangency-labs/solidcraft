@@ -28,6 +28,8 @@
   "nav.right_drag_orbits.label": "Orbite avec le bouton droit",
   "nav.roll_key.help": "Maintenez cette touche au début du glissement pour faire pivoter le modèle autour de l’axe de visée qui traverse le centre de rotation. Déplacez le pointeur autour de ce centre comme l’aiguille d’un cadran. Un mouvement vers le centre ou en sens inverse est sans effet. Choisissez une touche distincte de celle de l’orbite libre et des touches d’orbite du préréglage de la souris.",
   "nav.roll_key.label": "Touche de roulis",
+  "nav.space_mouse_orbit_differs.help": "Désactivé : la souris 3D fait tourner la vue autour du même point que la souris. Activé : choisissez ci-dessous le point propre à la souris 3D.",
+  "nav.space_mouse_orbit_differs.label": "Utiliser un autre « Orbite autour de » pour la souris 3D",
   "nav.touchpad.help": "Maintenir Maj et déplacer le pointeur pour faire un panoramique ; maintenir Alt/Option et le déplacer pour orbiter. Aucun bouton de souris n’est nécessaire. Le défilement vertical zoome.",
   "nav.touchpad.label": "Pavé tactile",
   "nav.touchpad.scroll": "Le pavé tactile zoome avec le défilement vertical. Votre réglage de panoramique à deux doigts est conservé pour les autres préréglages.",

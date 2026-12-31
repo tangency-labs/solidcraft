@@ -4,6 +4,8 @@
   "nav.free_orbit_upright.help": "Az oldalirányú egérhúzás a modellt a világ függőleges tengelye körül forgatja; a fel-le húzás korlátlanul átbillenti a tetején át.",
   "nav.free_orbit_upright.label": "Forgás a függőleges tengely körül",
   "nav.right_drag_orbits.label": "Jobb gombos húzás: keringés",
+  "nav.space_mouse_orbit_differs.help": "Ki: a 3D-egér ugyanazon pont körül forgat, mint az egér. Be: alább válassza ki a 3D-egér saját pontját.",
+  "nav.space_mouse_orbit_differs.label": "Más „Keringés e körül” beállítás a 3D-egérhez",
   "nav.touchpad.help": "Tartsa lenyomva a Shiftet, és mozgassa a mutatót a pásztázáshoz; tartsa lenyomva az Alt/Option billentyűt, és mozgassa a keringéshez. Egérgomb nem szükséges. A függőleges görgetés nagyít.",
   "nav.touchpad.label": "Érintőpad",
   "nav.touchpad.scroll": "Az érintőpad a függőleges görgetést használja nagyításra. A kétujjas pásztázás beállítása megmarad a többi előbeállításnál.",
