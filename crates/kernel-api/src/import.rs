@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use solidcore_record::step::holes::StatedHole;
 
 /// One product occurrence in the file's assembly tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -202,6 +203,9 @@ pub struct ImportReport<C> {
     /// uses keep it and every further use has a copy of its own, so the model is one open body.
     #[serde(default)]
     pub split_edges: usize,
+    /// The holes the file describes, as it states them.
+    #[serde(default, skip_serializing_if = "ImportHoles::is_empty")]
+    pub holes: ImportHoles,
     /// The kernel's check of the parts, which may still be running after the import: what it
     /// finds follows `issues` ([`Self::current`]). Not saved: a saved report holds what the
     /// checks found in `issues` ([`Self::settled`]).
@@ -231,6 +235,11 @@ impl<C: ImportCheckRun> ImportReport<C> {
         self.checks.is_running()
     }
 
+    /// The report says something without its checks: worth keeping once they have ended.
+    pub fn says_something(&self) -> bool {
+        !self.issues.is_empty() || !self.holes.is_empty()
+    }
+
     fn with_checks(&self, found: &[ImportIssue]) -> ImportReport<C> {
         let mut issues = self.issues.clone();
         issues.extend(found.iter().cloned());
@@ -240,9 +249,39 @@ impl<C: ImportCheckRun> ImportReport<C> {
             issues,
             single_root: self.single_root,
             split_edges: self.split_edges,
+            holes: self.holes.clone(),
             checks: C::default(),
         }
     }
+}
+
+/// The holes a file describes, as data it brought in: they make nothing in the design.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImportHoles {
+    /// The holes of each body that has any, in the order of the import's bodies.
+    pub bodies: Vec<BodyHoles>,
+    /// What of the file's hole records is not among them, one sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
+}
+
+impl ImportHoles {
+    /// The file describes no hole.
+    pub fn is_empty(&self) -> bool {
+        self.bodies.is_empty() && self.not_read.is_empty()
+    }
+}
+
+/// The holes a file describes for one body of its import.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BodyHoles {
+    /// The body's index in [`StepImport::bodies`].
+    pub index: usize,
+    /// Its [`ImportedBody::source_item`]: a part the file places several times has an entry for
+    /// each, with the holes where that one is.
+    pub item: u64,
+    /// The holes, by their id, placed as the body is.
+    pub holes: Vec<StatedHole>,
 }
 
 /// One record of a STEP work instruction. References are file-local entity numbers,

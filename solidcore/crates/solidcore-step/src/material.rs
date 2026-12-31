@@ -102,7 +102,7 @@ pub fn read(ex: &Exchange) -> Vec<Stated> {
 
 /// The product definition `#id` is, or whose shape it is: a `PRODUCT_DEFINITION` itself, or a
 /// `PRODUCT_DEFINITION_SHAPE` of one (not of an occurrence). `None` for anything else.
-fn part(ex: &Exchange, id: u64) -> Option<u64> {
+pub(crate) fn part(ex: &Exchange, id: u64) -> Option<u64> {
     let is_definition = |id: u64| ex.get(id).is_some_and(|d| d.has("PRODUCT_DEFINITION") || d.has("PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS"));
     if is_definition(id) {
         return Some(id);

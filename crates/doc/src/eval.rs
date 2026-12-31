@@ -7024,12 +7024,14 @@ struct ImportDigests {
     texts: Arc<FingerprintTexts>,
 }
 
-/// An import as last evaluated: the state after it, and what it was read from (the digest of its
-/// text and the body it selects, and of its records), so it only stands in for the same file.
+/// An import as last evaluated: the state after it, its report, and what it was read from (the
+/// digest of its text and the body it selects, and of its records), so it only stands in for the
+/// same file.
 #[derive(Clone, Debug)]
 struct LastImport {
     of: ImportSource,
     state: Arc<ModelState>,
+    report: Option<Arc<kernel::ImportReport>>,
 }
 
 /// The body occurrence an import selects, and how it reads its text: the same text read another
@@ -7044,6 +7046,13 @@ impl LastImport {
     /// The bodies import `feature` had, in the file's order (without those it skips).
     fn bodies(&self, feature: u64) -> impl Iterator<Item = &ModelBody> {
         self.state.bodies.iter().filter(move |b| b.feature == feature)
+    }
+
+    /// The report of the import where it keeps these bodies: the holes its file describes on
+    /// them. What was wrong with the file as read then is not said of it now.
+    fn kept_report(&self) -> Option<Arc<kernel::ImportReport>> {
+        let report = self.report.as_ref().filter(|report| !report.holes.is_empty())?;
+        Some(Arc::new(kernel::ImportReport { issues: Vec::new(), checks: Default::default(), ..(**report).clone() }))
     }
 }
 
@@ -13855,6 +13864,7 @@ impl Model {
                 issues: Vec::new(),
                 single_root: true,
                 split_edges: 0,
+                holes: Default::default(),
                 checks: checks.clone(),
             });
             r.import_report = Some(std::sync::Arc::new(kernel::ImportReport { checks, ..report }));
@@ -13889,7 +13899,7 @@ impl Model {
                 held.release(r.id);
                 r.stale = true;
                 let as_read = kernel::ImportReport { checks: Default::default(), ..(**report).clone() };
-                r.import_report = (!as_read.issues.is_empty()).then(|| Arc::new(as_read));
+                r.import_report = as_read.says_something().then(|| Arc::new(as_read));
                 continue;
             }
             // The evaluation that brings healed parts in takes the read the model holds, whose
@@ -13905,7 +13915,7 @@ impl Model {
             // view of the report shows them, and the import is read again.
             if heals.is_some() && !known && !heal {
                 let as_read = kernel::ImportReport { checks: Default::default(), ..(**report).clone() };
-                r.import_report = (!as_read.issues.is_empty()).then(|| Arc::new(as_read));
+                r.import_report = as_read.says_something().then(|| Arc::new(as_read));
                 stale_from = Some(stale_from.map_or(i, |s| s.min(i)));
                 continue;
             }
@@ -13920,9 +13930,11 @@ impl Model {
             if fresh {
                 told.push((r.id, run.clone()));
             }
-            let settled = report.current().into_owned();
+            // The run has said all it will, whether or not it found something: what is kept of
+            // the report has none left to settle.
+            let settled = kernel::ImportReport { checks: Default::default(), ..report.current().into_owned() };
             r.warning = import_warning(&settled.issues.iter().map(|i| i.detail.as_str()).collect::<Vec<_>>());
-            r.import_report = (!settled.issues.is_empty()).then(|| Arc::new(settled));
+            r.import_report = settled.says_something().then(|| Arc::new(settled));
             if fresh {
                 found.push(r.id);
             }
@@ -14558,7 +14570,9 @@ impl Model {
         self.results
             .iter()
             .filter(|r| r.stands())
-            .filter_map(|r| Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone() })))
+            .filter_map(|r| {
+                Some((r.id, LastImport { of: self.import_digests.source(r.id)?, state: r.state.clone(), report: r.import_report.clone() }))
+            })
             .collect()
     }
 
@@ -47062,6 +47076,7 @@ fn eval_feature_kind(
                     Err(e) => match last.as_ref().and_then(|last| keep_import(last, f, &e, st)) {
                         Some(said) => {
                             *warning = Some(said);
+                            *import_report = last.as_ref().and_then(LastImport::kept_report);
                             return Ok(());
                         }
                         None => return Err(e),
@@ -47182,7 +47197,7 @@ fn eval_feature_kind(
                 // SMLib's check of the parts may still be running: the report holds it, and what it
                 // finds joins the warning when it ends ([`Model::settle_import_checks`]).
                 *warning = import_warning(&read_warnings);
-                if warning.is_some() || !read_report.issues.is_empty() || !read_report.checks.is_empty() {
+                if warning.is_some() || read_report.says_something() || !read_report.checks.is_empty() {
                     *import_report = Some(Arc::new(read_report.clone()));
                 }
             }

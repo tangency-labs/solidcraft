@@ -664,6 +664,7 @@ impl Build<'_> {
             step_tasks,
             step_import: None,
             pmi: None,
+            file_holes: None,
         };
         serde_json::to_value(reply).map_err(|e| EngineError::Other(format!("{path}: {e}")))
     }

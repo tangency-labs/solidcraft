@@ -483,6 +483,11 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+    /// The holes the file describes, as it states them, each body's once, in the file's
+    /// coordinates (`inspect.holes` gives them where the bodies are in the design). Only when it
+    /// describes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_holes: Option<super::holes::FileHoles>,
 }
 
 /// A supplied task, relationship, condition or target. References never denote design objects.

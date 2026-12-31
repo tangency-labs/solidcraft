@@ -90,6 +90,14 @@ pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
     }
 }
 
+/// The radians in plane angle unit `#id`, when its size can be read; `None` as in [`length_mm`].
+pub fn angle_rad(ex: &Exchange, id: u64) -> Option<f64> {
+    match factor(ex, id, 0, true)? {
+        (UnitKind::Angle, rad) => Some(rad),
+        _ => None,
+    }
+}
+
 /// The value and unit of the conversion factor `m` of a `CONVERSION_BASED_UNIT`: the parameters of
 /// its measure record (the record named `...MEASURE_WITH_UNIT` that holds both), whichever record a
 /// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
@@ -101,8 +109,8 @@ fn measure_params(m: &Entity, first: bool) -> &[Param] {
 }
 
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
-/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
-/// for a conversion to a unit of another kind.
+/// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle) or
+/// whose prefix is none STEP defines, and for a conversion to a unit of another kind.
 fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
         return None;
@@ -126,7 +134,12 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
         if strict && of != kind {
             return None;
         }
-        return Some((kind, si_prefix(si.first()) * base));
+        // Nor has one with a prefix STEP does not define; geometry reads it as having none.
+        let prefix = si.first().filter(|p| !matches!(p, Param::Null | Param::Derived));
+        if strict && prefix.is_some_and(|p| !is_si_prefix(p)) {
+            return None;
+        }
+        return Some((kind, si_prefix(prefix) * base));
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         // The factor's value and unit are its measure record's, for geometry and for a density
