@@ -2004,16 +2004,18 @@ fn twisted_tip(to_pole: bool) -> brep::Brep {
 }
 
 /// A piece of z = xy / 20 over 0 <= x <= 10 from the straight line y = 0 up, on a spline whose u
-/// lines bow by `bow`: y = 2v + 4 bow (u - u^2). Its side on y = 0 is straight in space, a line or
-/// a spline, and a parabola in (u, v).
-fn ruled_beside_a_line(bow: f64, spline: bool) -> brep::Brep {
-    let third = 4.0 * bow / 3.0;
+/// lines bend: y = 2v + g(u), g the cubic with the Bezier coefficients 0, `g1`, `g2`, 0. Its side on
+/// y = 0 is straight in space, a line or a spline, and v = -g(u) / 2 in (u, v).
+fn ruled_beside_a_line([g1, g2]: [f64; 2], spline: bool) -> brep::Brep {
+    // g and u g, both of degree 4.
+    let bent = [0.0, 0.75 * g1, 0.5 * (g1 + g2), 0.75 * g2, 0.0];
+    let along = [0.0, 0.0, 0.5 * g1, 0.75 * g2, 0.0];
     let column = |k: usize, v: f64| {
-        let u = k as f64 / 3.0;
-        let (bowed, along) = ([0.0, third, third, 0.0][k], [0.0, 0.0, third, 0.0][k]);
-        [10.0 * u, 2.0 * v + bowed, 0.5 * (2.0 * v * u + along)]
+        let u = k as f64 / 4.0;
+        [10.0 * u, 2.0 * v + bent[k], 0.5 * (2.0 * v * u + along[k])]
     };
-    let points: Vec<Vec<[f64; 3]>> = (0..4).map(|k| vec![column(k, -1.0), column(k, 1.0)]).collect();
+    let quartic = || [vec![0.0; 5], vec![1.0; 5]].concat();
+    let points: Vec<Vec<[f64; 3]>> = (0..5).map(|k| vec![column(k, -1.0), column(k, 1.0)]).collect();
     let cubic = || vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let straight = |a: [f64; 2], b: [f64; 2]| brep::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] };
     let corners = [[0.0; 3], [10.0, 0.0, 0.0], [10.0, 2.0, 1.0], [0.0, 2.0, 0.0]];
@@ -2023,8 +2025,8 @@ fn ruled_beside_a_line(bow: f64, spline: bool) -> brep::Brep {
     } else {
         side(0, 1)
     };
-    let bent = brep::Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, -bow], [1.0, 0.0]] };
-    let high = Curve::Spline { knots: cubic(), points: (0..4).map(|k| column(k, 1.0)).collect() };
+    let bent = brep::Curve2::Spline { knots: cubic(), points: vec![[0.0, 0.0], [1.0 / 3.0, -0.5 * g1], [2.0 / 3.0, -0.5 * g2], [1.0, 0.0]] };
+    let high = Curve::Spline { knots: quartic(), points: (0..5).map(|k| column(k, 1.0)).collect() };
     let sides = [
         (low, bent, [0, 1], true),
         (side(1, 2), straight([1.0, 0.0], [1.0, 1.0]), [1, 2], true),
@@ -2050,7 +2052,7 @@ fn ruled_beside_a_line(bow: f64, spline: bool) -> brep::Brep {
         regions: vec![brep::Region { shells: vec![0], void: false }],
         shells: vec![Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
         faces: vec![brep::Face {
-            surface: brep::Surface::Spline { u_knots: cubic(), v_knots: vec![-1.0, -1.0, 1.0, 1.0], points },
+            surface: brep::Surface::Spline { u_knots: quartic(), v_knots: vec![-1.0, -1.0, 1.0, 1.0], points },
             nurbs: None,
             domain: [[0.0, 1.0], [-1.0, 1.0]],
             loops: vec![Loop::Edges { edges: lp }],
@@ -2062,29 +2064,39 @@ fn ruled_beside_a_line(bow: f64, spline: bool) -> brep::Brep {
 
 /// A face ends at its straight edge though the edge bends in the face's (u, v), as a chamfer's
 /// face does where a second chamfer runs it on: joined there by whole straight steps, the face
-/// was drawn past the edge. A step over du leaves the edge by |bow| du^2 at its middle: at most 5
-/// microns, or the chord where that is finer. An edge that is straight there too is not divided
-/// for it.
+/// was drawn past the edge. No step leaves the edge by more than 5 microns, or the chord where that
+/// is finer, also where the edge bends both ways there: the step across the middle of the S meets
+/// it at its own middle. An edge that is straight there too is not divided for it.
 #[test]
 fn a_face_ends_at_a_straight_edge_that_bends_in_its_parameters() {
     use solidcore_record::Vec3 as P;
     for spline in [false, true] {
-        for bow in [0.0, 0.3, -0.02, -0.1, -0.3, -0.9] {
-            let b = ruled_beside_a_line(bow, spline);
+        let bows = [0.0, 0.3, -0.02, -0.1, -0.3, -0.9].map(|bow| ([4.0 * bow / 3.0; 2], 60));
+        for ([g1, g2], most) in bows.into_iter().chain([([4.0, -4.0], 200), ([-4.0, 4.0], 200)]) {
+            let b = ruled_beside_a_line([g1, g2], spline);
+            let g = |u: f64| 3.0 * u * (1.0 - u) * (g1 * (1.0 - u) + g2 * u);
             b.validate().unwrap();
             for tol in [0.1, 0.02, 0.001] {
-                let what = format!("bow {bow}, spline {spline}, chord {tol}");
+                let what = format!("bends {g1} {g2}, spline {spline}, chord {tol}");
                 let (p, stats) = plan(&b, &crate::MeshTolerance::chord(tol), 10.3).unwrap();
                 assert!(stats.unmeshed.is_empty() && stats.lenient.is_empty(), "{what}: {stats:?}");
                 let (m, refused) = p.evaluate();
                 assert!(refused.is_empty(), "{what}: {refused:?}");
-                let limit = 1.01 * f64::min(tol, 0.005);
+                // Between the places a step is looked at, a cubic leaves it by up to 2.7 % more.
+                let limit = 1.03 * f64::min(tol, 0.005);
                 let past = m.positions.iter().map(|q| -q.y).fold(0.0, f64::max);
                 assert!(past <= limit, "{what}: drawn {past} mm past the edge");
                 let xs: Vec<f64> = p.edges[0].iter().map(|q| q.x).collect();
-                let step = xs.windows(2).map(|w| (w[1] - w[0]).abs() / 10.0).fold(0.0, f64::max);
-                assert!(bow.abs() * step * step <= limit, "{what}: a step of {step} leaves the edge by {} mm", bow.abs() * step * step);
-                assert!(xs.len() <= 60, "{what}: {} nodes", xs.len());
+                let leaves = xs.windows(2).flat_map(|w| {
+                    let [a, b] = [w[0] / 10.0, w[1] / 10.0];
+                    (1..40).map(move |k| {
+                        let t = f64::from(k) / 40.0;
+                        (g(a + (b - a) * t) - g(a) - (g(b) - g(a)) * t).abs()
+                    })
+                });
+                let leaves = leaves.fold(0.0, f64::max);
+                assert!(leaves <= limit, "{what}: a step leaves the edge by {leaves} mm");
+                assert!(xs.len() <= most, "{what}: {} nodes", xs.len());
                 // The surface itself, whatever its parameters: no point of a triangle leaves it by
                 // more than the chord, and few triangles do.
                 let off = |q: P| (q.z - q.x * q.y / 20.0).abs() / (1.0 + (q.x * q.x + q.y * q.y) / 400.0).sqrt();
@@ -2105,7 +2117,7 @@ fn a_face_ends_at_a_straight_edge_that_bends_in_its_parameters() {
 /// second chamfer runs the first one's face on, and its top edge, straight in space, bends there in
 /// (u, v). The display ends the face at that edge, at the block's top (it stood 0.036 mm above it),
 /// and divides it by how far its triangles leave the surface, not by how the parameters slip along
-/// it: 34 triangles, where that took 11 000 at a chord of 0.05 mm and stopped at the most points a
+/// it: under 100 triangles, where that took 11 000 at a chord of 0.05 mm and stopped at the most points a
 /// face may take at 0.005 mm.
 #[test]
 fn a_chamfer_face_run_on_to_a_second_chamfer_ends_at_its_edge_with_few_triangles() {

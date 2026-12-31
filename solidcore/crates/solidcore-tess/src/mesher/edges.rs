@@ -104,17 +104,21 @@ impl Charts {
     }
 
     /// Whether a face's straight (u, v) step between the edge's points at `ts` leaves the edge by
-    /// more than `limit` at its middle, measured square to `chord`, the points' step in space. It is
-    /// measured from the edge's place on that face, so a pcurve that lies off the edge by the
-    /// edge's tolerance does not count: no division would mend that.
+    /// more than `limit` at its middle or its quarters (an S-shaped pcurve meets the step at its
+    /// middle), measured square to `pb - pa`, the points' step in space. It is measured from the
+    /// edge's place on that face, so a pcurve that lies off the edge by the edge's tolerance does
+    /// not count: no division would mend that.
     fn leave(&self, [a, b]: [f64; 2], [pa, pb]: [Vec3; 2], limit: f64) -> bool {
         let Some(along) = (pb - pa).normalized() else { return false };
         self.0.iter().any(|(surface, params, pcurve)| {
             let q = |t: f64| pcurve.eval(t).map(|q| params.to_eval(q));
-            let (Some(qa), Some(qb), Some(qm)) = (q(a), q(b), q(0.5 * (a + b))) else { return false };
+            let (Some(qa), Some(qb)) = (q(a), q(b)) else { return false };
             let on = |[u, v]: [f64; 2]| Vec3::from(surface.eval(u, v).0);
-            let off = on([0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1])]) - on(qm);
-            off.cross(along).len() > limit
+            [0.5, 0.25, 0.75].into_iter().any(|t| {
+                let Some(edge) = q(a + (b - a) * t) else { return false };
+                let step = [qa[0] + (qb[0] - qa[0]) * t, qa[1] + (qb[1] - qa[1]) * t];
+                (on(step) - on(edge)).cross(along).len() > limit
+            })
         })
     }
 }
