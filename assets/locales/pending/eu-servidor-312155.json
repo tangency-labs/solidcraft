@@ -15,7 +15,7 @@
     "forms.merge_edge.merge_edge": "Elkartu ertza",
     "forms.merge_edge.not_chosen": "Aukeratu gabe",
     "forms.merge_edge.other_half": "Bere beste erdia",
-    "forms.merge_edge.other_required": "Ertz-ibilbide honek zerbaitekin elkartu behar du: ertz irekia duen beste forma independente batekin, ertz irekien bigarren ibilbide batekin edo bere beste erdiarekin. Bere erdiak elkartzen dira soilik ibilbideak ertz kopuru bikoitia duenean hiru aurpegi edo gehiago dituen puntu baten inguruan, hala nola koska baten muturrean. Irekiera parekatua duen forma batek irekiera horretan soilik elkartzen da, ertz kopuru bera duen irekiera osoarekin.",
+    "forms.merge_edge.other_required": "Ertz-ibilbide honek zerbaitekin elkartu behar du: ertz irekia duen beste forma independente batekin, ertz irekien bigarren ibilbide batekin edo bere beste erdiarekin. Bere erdiak elkartzen dira soilik ibilbideak ertz kopuru bikoitia duenean hiru aurpegi edo gehiago dituen puntu baten inguruan, hala nola koska baten muturrean. Irekiera parekatua duen forma bat irekiera horretan soilik elkartzen da, ertz kopuru bera duen irekiera osoarekin.",
     "forms.merge_edge.result": "Elkartutako puntuak: {count}. Itxitako hutsunerik handiena: {gap} mm.",
     "forms.merge_edge.result_copies": "Simetriak elkarketa errepikatu du: {count} elkarketa guztira.",
     "forms.merge_edge.result_flipped": "Bigarren piezak beste aldera begiratzen zuen eta buelta eman zaio.",
