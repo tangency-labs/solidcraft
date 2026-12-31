@@ -334,20 +334,12 @@ impl Hanging {
         let Some(end) = ends.iter().find(|end| end.is_at(self.on.at)) else {
             return Ok(false);
         };
-        let points: Vec<[f64; 3]> = end
-            .just_under(part, self.reach)
-            .iter()
-            .map(|p| [p.x, p.y, p.z])
-            .collect();
-        if points.is_empty() {
-            return Ok(false);
-        }
-        for class in made.classify_points(&points)? {
-            if class? != PointClass::Inside {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        end.stands_on(part, |points| {
+            made.classify_points(points)?
+                .into_iter()
+                .map(|class| Ok(class? == PointClass::Inside))
+                .collect()
+        })
     }
 
     /// The boss alone, no further than `reach` out from its wall, with its end there. `None` where

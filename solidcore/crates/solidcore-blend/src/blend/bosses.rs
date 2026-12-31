@@ -21,9 +21,14 @@ use crate::topology::{edge, Brep, EdgeId, FaceId};
 /// The part of a boss's volume under its wall that may be missing: a boolean's own rounding.
 const MISSING: f64 = 1e-6;
 
-/// The thickest a gap under a boss's end may be, in parts of the round's size, to be left as the round
-/// made it where the booleans can't fill it.
-const THIN: f64 = 1e-3;
+/// How a boss's end is cut into cells to measure a gap under it, from its edge (0) in to its middle
+/// (1): a gap can be a sliver at the edge.
+const INWARD: [f64; 8] = [0.0, 0.002, 0.008, 0.024, 0.08, 0.24, 0.5, 1.0];
+
+/// Places along a side of a boss's end, as many cells as lie between them.
+fn along() -> impl Iterator<Item = f64> {
+    (0..=32_u8).map(|i| f64::from(i) / 32.0)
+}
 
 /// How far from square to a wall's normal the sides beside a boss's end may look (the cosine) for
 /// the boss to be carried on straight: rounding only. One that leans or tapers ever so little goes
@@ -215,17 +220,18 @@ fn outline_of(k: &Kernel, b: &Brep, f: FaceId, frame: &Frame, near: f64) -> Resu
     }
 }
 
-/// Points along the edges of the face `f`.
-fn rim_of(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Point3>> {
+/// Points along each edge of the face `f`.
+fn rim_of(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Vec<Point3>>> {
     let mut rim = Vec::new();
     for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
         let Some(curve) = edge::evaluation_curve(b, e)? else {
             continue;
         };
         let span = edge::interval(b, e)?;
-        for t in [0.0, 0.25, 0.5, 0.75] {
-            rim.push(curve.evaluate_point(k, span.evaluate(t))?);
-        }
+        let side: Result<Vec<Point3>> = along()
+            .map(|t| curve.evaluate_point(k, span.evaluate(t)))
+            .collect();
+        rim.push(side?);
     }
     Ok(rim)
 }
@@ -242,8 +248,8 @@ pub struct WallEnd {
     pub frame: Frame,
     /// Its outline in the frame; none where that can't be read.
     pub outline: Vec<Region2>,
-    /// Points along its edges, where its outline can't be read.
-    rim: Vec<Point3>,
+    /// Points along each of its edges, where its outline can't be read.
+    rim: Vec<Vec<Point3>>,
     /// Whether every side beside it runs straight along the normal.
     pub straight: bool,
     /// How far off the wall's plane it may lie.
@@ -271,55 +277,102 @@ impl WallEnd {
         self.holds(at) || (self.outline.is_empty() && (at - self.on.at).length() <= self.near)
     }
 
-    /// Points a little under the end, to tell by whether a gap there is too small to count: where they
-    /// all lie in the body's material, any gap above them is thinner than a [`THIN`] part of the
-    /// round's `size`, and holds no more of the boss's `part` under the wall than may be missing
-    /// ([`is_missing`]). They lie by each corner and each side of the outline, where a gap is thickest,
-    /// and under the middle. A strip too narrow for its outline to be read has them by its edges.
-    #[must_use]
-    pub fn just_under(&self, part: f64, size: f64) -> Vec<Point3> {
-        let local = |p: Point3| profile::to_local(&self.frame, p);
-        let middle = local(self.on.at);
-        let mut corners: Vec<Point2> = Vec::new();
-        let mut area = 0.0;
-        for region in &self.outline {
-            let Ok(own) = region.signed_area() else {
-                return Vec::new();
-            };
-            area += own.value.abs();
-            let sides = &region.outer.segs;
-            corners.extend(
-                sides
-                    .iter()
-                    .flat_map(|side| [side.start(), side.point_at(0.5)]),
-            );
+    /// Whether the body has its material right under the end, all but a gap that holds no more of the
+    /// boss's `part` under the wall than may be missing ([`is_missing`]). `inside` tells of points
+    /// whether they lie in the body's material, farther from its faces than its zone tolerance.
+    ///
+    /// The gap is measured in the [`Cell`]s of the end: looked at deeper and deeper under each one until
+    /// there is material.
+    ///
+    /// # Errors
+    /// Those of `inside`.
+    pub fn stands_on<E>(
+        &self,
+        part: f64,
+        mut inside: impl FnMut(&[[f64; 3]]) -> std::result::Result<Vec<bool>, E>,
+    ) -> std::result::Result<bool, E> {
+        let mut open = self.cells();
+        let whole: f64 = open.iter().map(|c| c.area).sum();
+        // (as deep under every cell, this gap would hold a fifth of what may be missing)
+        let mut gap = (self.near * 0.05).min(part * MISSING * 0.2 / whole);
+        if !(whole > 0.0 && gap > 0.0 && gap.is_finite()) {
+            return Ok(false);
         }
-        if self.outline.is_empty() {
-            // (no less than its area: that of the box round it)
-            corners.extend(self.rim.iter().map(|&p| local(p)));
-            let (mut low, mut high) = (middle, middle);
-            for p in &corners {
-                low = Point2::new(low.x.min(p.x), low.y.min(p.y));
-                high = Point2::new(high.x.max(p.x), high.y.max(p.y));
+        let (mut above, mut missing) = (0.0, 0.0);
+        loop {
+            // material `gap` under the end is told from its face only the tolerance farther down
+            let down = self.on.out * (self.near + gap);
+            let points: Vec<[f64; 3]> = open
+                .iter()
+                .map(|c| c.at - down)
+                .map(|p| [p.x, p.y, p.z])
+                .collect();
+            let mut found = inside(&points)?.into_iter();
+            open.retain(|c| {
+                let material = found.next() == Some(true);
+                if material {
+                    missing += c.area * 0.5 * (above + gap);
+                }
+                !material
+            });
+            let least: f64 = open.iter().map(|c| c.area * gap).sum();
+            if is_missing(missing + least, part) {
+                return Ok(false);
             }
-            area = (high.x - low.x) * (high.y - low.y);
+            if open.is_empty() {
+                return Ok(true);
+            }
+            (above, gap) = (gap, gap * 1.5);
         }
-        // (half of it: beside the points a gap can be a little thicker)
-        let depth = 0.5 * (part * MISSING / area).min(size * THIN);
-        if !(depth > 0.0 && depth.is_finite()) {
-            return Vec::new();
-        }
-        let mut points: Vec<Point3> = corners
-            .into_iter()
-            .map(|p| middle + (p - middle) * 0.95)
-            .map(|p| profile::to_world(&self.frame, p, 0.0))
-            .filter(|&p| self.outline.is_empty() || self.holds(p))
-            .collect();
-        if !points.is_empty() {
-            points.push(self.on.at);
-        }
-        points.iter().map(|&p| p - self.on.out * depth).collect()
     }
+
+    /// The end in cells, thinnest by its edges, where a gap that a round leaves is a sliver.
+    fn cells(&self) -> Vec<Cell> {
+        let middle = profile::to_local(&self.frame, self.on.at);
+        let sides: Vec<Vec<Point2>> = if self.outline.is_empty() {
+            self.rim
+                .iter()
+                .map(|side| {
+                    side.iter()
+                        .map(|&p| profile::to_local(&self.frame, p))
+                        .collect()
+                })
+                .collect()
+        } else {
+            let loops = self.outline.iter().flat_map(Region2::loops);
+            loops
+                .flat_map(|l| &l.segs)
+                .map(|side| along().map(|t| side.point_at(t)).collect())
+                .collect()
+        };
+        let mut cells = Vec::new();
+        for side in sides {
+            for ends in side.windows(2) {
+                let &[a, b] = ends else { continue };
+                let (u, v) = (a - middle, b - middle);
+                let area = 0.5 * (u.x * v.y - u.y * v.x).abs();
+                let on_rim = middle + (u + v) * 0.5;
+                for band in INWARD.windows(2) {
+                    let &[from, to] = band else { continue };
+                    let p = on_rim + (middle - on_rim) * (0.5 * (from + to));
+                    let p3 = profile::to_world(&self.frame, p, 0.0);
+                    let area = area * (to - from) * (2.0 - from - to);
+                    // (the way in to the middle can lead out of an end that is no convex shape)
+                    if area > 0.0 && (self.outline.is_empty() || self.holds(p3)) {
+                        cells.push(Cell { at: p3, area });
+                    }
+                }
+            }
+        }
+        cells
+    }
+}
+
+/// A small piece of a [`WallEnd`]: a point in it, and its area.
+#[derive(Debug, Clone, Copy)]
+struct Cell {
+    at: Point3,
+    area: f64,
 }
 
 /// Which way a face looks for [`flats_on_walls`].

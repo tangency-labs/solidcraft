@@ -3400,6 +3400,38 @@ fn a_round_that_leaves_no_gap_under_a_post_is_not_refused_for_one() {
     }
 }
 
+/// A pin 1.19 mm past the edge of a round on a cut ball, turned so that it stands out between the
+/// corners and the middles of its own outline: the gap under it is a sliver up to 0.046 mm high and
+/// holds 0.14 mm^3, more than a round may leave. It is refused, or filled: never left there.
+#[test]
+fn a_gap_under_a_turned_pin_is_never_left() {
+    let z = -20.58274409734585;
+    let ball = json!({"center": [0, 0, 0], "radius": 122.50777878774589, "operation": "new", "body_name": "P"});
+    let cap = json!({"corner": [-250, -250, z], "length": 500, "width": 500, "height": 400, "operation": "cut", "targets": ["P"]});
+    let round = json!({"body": "P", "edges": [[111.50107282442237, -46.38984013696657, z]], "radius": 15.4657638});
+    let pin = |sunk: f64| {
+        let base = [-71.7587887, 29.8551274, z - sunk];
+        json!({"base": base, "radius": 24.2577803, "height": 45.940417 + sunk, "operation": "join", "targets": ["P"]})
+    };
+    let cut_ball = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", ball.clone());
+        run(&mut s, "solid.box", cap.clone());
+        s
+    };
+    let mut s = cut_ball();
+    run(&mut s, "solid.cylinder", pin(0.0));
+    if let Err(e) = s.execute("solid.fillet", &round) {
+        assert!(e.to_string().contains("would take away the wall under the boss"), "{e}");
+        return;
+    }
+    let mut first = cut_ball();
+    run(&mut first, "solid.fillet", round);
+    run(&mut first, "solid.cylinder", pin(30.0));
+    let (got, want) = (volume(&mut s), volume(&mut first));
+    assert!((got - want).abs() < 1e-2, "{got}, not {want}");
+}
+
 /// `fillet-boss-on-low-step-0.73.0.sc` was saved by SolidCraft 0.73.0 (#40639): the part of
 /// [`boss_on_a_low_step`] with its top edge alone rounded, the boss loose beside the round. Opened
 /// now, P is said to have come out differently and is kept as saved, in two pieces; Undo shows the
