@@ -8,7 +8,33 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, LengthExpr, NumberExpr, PlaneCommon, Point3, feature_common, present};
+
+/// Which in-plane axis to align with a direction.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentAxis {
+    X,
+    Y,
+}
+
+/// Place the local frame on its support after any offset and flip or reversal.
+#[derive(Clone, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AttachmentParams {
+    /// Project this point onto the support for the local origin.
+    pub origin: Option<GeoRefParam>,
+    /// Project a line or axis onto the support for the direction. Excludes toward.
+    pub along: Option<GeoRefParam>,
+    /// Aim from the local origin toward this point projected onto the support. Excludes along.
+    pub toward: Option<GeoRefParam>,
+    /// Which axis follows along or toward. Defaults to x.
+    pub axis: Option<AttachmentAxis>,
+    /// Translate along local X, Y and Z before rotating.
+    pub offset: Option<[LengthExpr; 3]>,
+    /// Rotate about successive local X, Y and Z axes at the translated origin, in that order.
+    pub rotation: Option<[AngleExpr; 3]>,
+}
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -22,7 +48,7 @@ pub struct AxisThroughCylinderParams {
     pub common: AxisCommon,
 }
 
-/// Add a construction axis square to a face, through a point.
+/// Add a construction axis square to a face, through a point or the middle of the face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct AxisNormalToFaceParams {
@@ -31,8 +57,10 @@ pub struct AxisNormalToFaceParams {
     /// The point the axis goes through, square to the face where the face is nearest it: a
     /// vertex, a construction point, a sketch point, a fixed point, or the centre of a circular
     /// edge, a sketch circle or arc, or a spherical or toroidal face. Not on the axis of a round
-    /// face.
-    pub point: GeoRefParam,
+    /// face. Left out, the axis goes through the middle of the face, which has to be a flat face
+    /// of a body, and follows it as the face changes.
+    #[serde(default)]
+    pub point: Option<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: AxisCommon,
 }

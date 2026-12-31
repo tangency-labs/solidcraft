@@ -109,7 +109,7 @@ fn face(doc: &mut Document, body: &str, look: Look) {
 }
 
 fn material() -> GlbMaterial {
-    GlbMaterial { name: "test".into(), color: [128; 3], metallic: 0.0, roughness: 0.5, ior: 1.5, alpha: 1.0, glass: None }
+    GlbMaterial { name: "test".into(), color: [128; 3], metallic: 0.0, roughness: 0.5, ior: 1.5, alpha: 1.0, glass: None, emissive: None }
 }
 
 fn triangle() -> GlbBody {
@@ -623,6 +623,41 @@ fn hostile_ior_is_not_written_as_extension() {
         assert!(doc["materials"][0].get("extensions").is_none(), "ior={ior}");
         assert!(doc.get("extensionsUsed").is_none(), "ior={ior}");
     }
+}
+
+/// A look's glow is the emissive factor: the linear colour, dimmed by a strength below 1. A strength
+/// above 1 keeps the full colour and goes in KHR_materials_emissive_strength. A face can glow alone.
+#[test]
+fn a_glow_is_written_as_the_emissive_factor_and_its_strength() {
+    let glowing = |strength: f64| {
+        let mut look = Look::custom([128, 0, 0], 1.0);
+        look.emissive = solidcraft_doc::emissive::Emissive::new([255, 128, 0], strength).unwrap();
+        look
+    };
+    for (strength, dimmed) in [(0.5, 0.5), (1.0, 1.0), (4.0, 1.0)] {
+        let (mut doc, model) = model(1);
+        doc.appearances.bodies.insert(model.state().bodies[0].name.clone(), glowing(strength));
+        let (doc, _) = parse(&export(&doc, &model));
+        let m = &doc["materials"][0];
+        // sRGB 128 is 0.2158605 in linear light
+        for (at, linear) in [1.0, 0.2158605, 0.0].into_iter().enumerate() {
+            near(m["emissiveFactor"][at].as_f64().unwrap(), linear * dimmed);
+        }
+        if strength > 1.0 {
+            assert_eq!(m["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"], 4.0);
+            assert_eq!(doc["extensionsUsed"], json!(["KHR_materials_emissive_strength"]));
+        } else {
+            assert!(m.get("extensions").is_none() && doc.get("extensionsUsed").is_none(), "{strength}: {m}");
+        }
+    }
+    let (mut doc, model) = model(1);
+    let body = model.state().bodies[0].name.clone();
+    doc.appearances.bodies.insert(body.clone(), Look::custom([128, 0, 0], 1.0));
+    face(&mut doc, &body, glowing(1.0));
+    let (doc, _) = parse(&export(&doc, &model));
+    let materials = doc["materials"].as_array().unwrap();
+    assert_eq!(materials.iter().filter(|m| m.get("emissiveFactor").is_some()).count(), 1, "{materials:?}");
+    assert_eq!(materials.len(), 2, "{materials:?}");
 }
 
 /// NaN metallic and roughness values are sanitized to finite zero factors.
@@ -1158,4 +1193,85 @@ fn parallel_glb_export_matches_serial_byte_for_byte() {
         let (gltf, _) = parse(&parallel);
         assert_eq!(gltf["meshes"].as_array().unwrap().len(), if hierarchy { 6 } else { 9 });
     }
+}
+
+/// Each primitive's `_FACE_ID` values and corner indices.
+fn face_ids(gltf: &Value, bin: &[u8]) -> Vec<(Vec<f32>, Vec<usize>)> {
+    let primitives = gltf["meshes"].as_array().unwrap().iter().flat_map(|m| m["primitives"].as_array().unwrap());
+    primitives
+        .map(|p| {
+            let a = &gltf["accessors"][p["attributes"]["_FACE_ID"].as_u64().unwrap() as usize];
+            assert_eq!((&a["componentType"], &a["type"]), (&json!(FLOAT), &json!("SCALAR")));
+            let values = accessor_bytes(gltf, bin, a, 4).as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect();
+            (values, indices(gltf, bin, p))
+        })
+        .collect()
+}
+
+/// #30354: asked for, every vertex says which face it is on, by the numbers the body's own faces
+/// have, also where a face has a material of its own; otherwise the file is as it was.
+#[test]
+fn every_vertex_says_its_face_only_when_asked() {
+    let (mut doc, model) = model(1);
+    let state = model.state();
+    let body = state.bodies[0].name.clone();
+    let red = Look::imported([255, 0, 0], 1.0, Some("Red"));
+    face(&mut doc, &body, red);
+    let plain = export(&doc, &model);
+    let (gltf, _) = parse(&plain);
+    assert!(gltf["meshes"][0]["primitives"].as_array().unwrap().iter().all(|p| p["attributes"].get("_FACE_ID").is_none()));
+
+    let opts = GlbOptions { face_ids: true, ..GlbOptions::new(MeshQuality::Standard, true) };
+    let (gltf, bin) = parse(&export_glb(&doc, &state, &state, &[], "GLB box", &opts).unwrap());
+    let points = vectors(&gltf, &bin, &gltf["meshes"][0]["primitives"][0]["attributes"]["POSITION"]);
+    let primitives = face_ids(&gltf, &bin);
+    assert_eq!(primitives.len(), 2, "the red top and the rest");
+    let numbered = state.bodies[0].body.faces(0.01).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    for (ids, corners) in primitives {
+        assert_eq!(ids.len(), points.len());
+        for t in corners.as_chunks::<3>().0 {
+            let id = ids[t[0]];
+            assert!(t.iter().all(|c| ids[*c] == id), "a triangle lies on one face");
+            seen.insert(id as usize);
+            // The triangle lies on the box's face of that number.
+            let face = &numbered[id as usize];
+            let (lo, hi) = bounds(t.map(|c| points[c]));
+            let flat = (0..3).filter(|k| hi[*k] - lo[*k] < 1e-6).collect::<Vec<_>>();
+            assert_eq!(flat.len(), 1);
+            let at = [face.centroid.x, face.centroid.y, face.centroid.z][flat[0]];
+            assert!((lo[flat[0]] - at).abs() < 1e-6, "face {id}: {lo:?} against {:?}", face.centroid);
+        }
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+}
+
+/// A mesh whose faces share points, as an imported one may: each shared point is written once for
+/// each face, with its normal, and the triangles keep their corners. A triangle whose face is not
+/// known, or has a number a float does not hold, is refused.
+#[test]
+fn a_point_two_faces_share_is_written_for_each() {
+    let write = |body: GlbBody| write_glb("shared", &[], &[body], &[material()], true);
+    let quad = |tri_face: Vec<u32>| {
+        let mut body = triangle();
+        body.mesh.positions.push(Vec3::new(1.0, 1.0, 0.0));
+        body.mesh.normals = vec![Vec3::Z, Vec3::X, Vec3::Y, Vec3::Z];
+        body.mesh.triangles = vec![[0, 1, 2], [2, 1, 3], [3, 1, 2]];
+        body.mesh.tri_face = tri_face;
+        body
+    };
+    let corners = |mesh: &Mesh| mesh.triangles.iter().flatten().map(|v| (mesh.positions[*v as usize], mesh.normals[*v as usize])).collect::<Vec<_>>();
+    for (tri_face, count) in [(vec![4, 4, 4], 4), (vec![4, 9, 9], 6), (vec![4, 9, 5], 9)] {
+        let expected = corners(&quad(tri_face.clone()).mesh);
+        let (gltf, bin) = parse(&write(quad(tri_face.clone())).unwrap());
+        let attributes = &gltf["meshes"][0]["primitives"][0]["attributes"];
+        let (points, normals) = (vectors(&gltf, &bin, &attributes["POSITION"]), vectors(&gltf, &bin, &attributes["NORMAL"]));
+        let (ids, index) = face_ids(&gltf, &bin).remove(0);
+        assert_eq!((points.len(), normals.len(), ids.len()), (count, count, count), "{tri_face:?}");
+        assert_eq!(index.iter().map(|i| (points[*i], normals[*i])).collect::<Vec<_>>(), expected, "{tri_face:?}");
+        assert_eq!(index.iter().map(|i| ids[*i] as u32).collect::<Vec<_>>(), tri_face.iter().flat_map(|f| [*f; 3]).collect::<Vec<_>>());
+    }
+    assert_invalid(write(quad(vec![0, 1])), &["triangle 2", "face_ids"]);
+    assert_invalid(write(quad(vec![0, 1, 1 << 24])), &["triangle 2", "face_ids"]);
+    assert!(write(quad(vec![0, 1, (1 << 24) - 1])).is_ok());
 }
