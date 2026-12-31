@@ -738,6 +738,11 @@ impl Wizard {
         }
     }
 
+    /// Whether the current step doesn't count a push yet ([`PAUSE_SECONDS`]), so the window can say so.
+    pub fn pausing(&self) -> bool {
+        matches!(self.stage, Stage::Step(_)) && self.pause > 0.0
+    }
+
     /// How far through the current stage, 0..=1: the time at rest, or held out.
     pub fn progress(&self) -> f64 {
         match self.stage {
@@ -1277,11 +1282,15 @@ mod tests {
         hold(&mut wizard, PRO[0], 0.5);
         hold(&mut wizard, STILL[0], 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
+        assert!(wizard.pausing());
         hold(&mut wizard, PRO[0], 0.5);
         hold(&mut wizard, STILL[0], 0.1);
         assert_eq!(wizard.stage(), Stage::Step(1));
         assert_eq!(wizard.progress(), 0.0);
         assert!(!wizard.recording.has_step(1));
+        assert!(wizard.pausing(), "a push during the pause doesn't end it");
+        hold(&mut wizard, STILL[0], PAUSE_SECONDS);
+        assert!(!wizard.pausing());
     }
 
     #[test]

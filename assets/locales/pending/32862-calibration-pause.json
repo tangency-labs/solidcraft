@@ -1,0 +1,29 @@
+{
+  "en": {
+    "ui.3d_mouse_pause": "{step} · Wait a moment…"
+  },
+  "ar": {
+    "ui.3d_mouse_pause": "{step} · انتظر لحظة…"
+  },
+  "de": {
+    "ui.3d_mouse_pause": "{step} · Einen Moment warten…"
+  },
+  "fr": {
+    "ui.3d_mouse_pause": "{step} · Attendez un instant…"
+  },
+  "he": {
+    "ui.3d_mouse_pause": "{step} · יש להמתין רגע…"
+  },
+  "ja": {
+    "ui.3d_mouse_pause": "{step} · 少しお待ちください…"
+  },
+  "ko": {
+    "ui.3d_mouse_pause": "{step} · 잠시 기다리세요…"
+  },
+  "vi": {
+    "ui.3d_mouse_pause": "{step} · Chờ một chút…"
+  },
+  "zh": {
+    "ui.3d_mouse_pause": "{step} · 请稍候…"
+  }
+}

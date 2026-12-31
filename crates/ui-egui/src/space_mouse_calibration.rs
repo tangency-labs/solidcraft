@@ -160,6 +160,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some((_, wizard)) = &app.space_mouse.calibrating else { return };
     let (stage, kind, progress, result) = (wizard.stage(), wizard.kind(), wizard.progress(), wizard.result());
     let (can_skip, mismatch, (step_number, steps)) = (wizard.can_skip(), wizard.mismatch(), wizard.counter());
+    let pausing = wizard.pausing();
     let mut dead_zone = wizard.dead_zone_share();
     let raw: [i16; 6] = app.space_mouse.raw.into();
     let prompts = match kind {
@@ -224,7 +225,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         });
                     } else {
                         crate::ui_kit::progress(ui, "space_mouse_calibration", progress as f32);
-                        crate::ui_kit::text(ui, &counter, crate::ui_kit::Text::Note("space_mouse_counter"));
+                        // One line with the counter, so the window keeps its size when the pause ends.
+                        if pausing {
+                            let waiting = tr!(app, "ui.3d_mouse_pause", step = &counter);
+                            crate::ui_kit::text(ui, &waiting, crate::ui_kit::Text::Note("space_mouse_pause"));
+                        } else {
+                            crate::ui_kit::text(ui, &counter, crate::ui_kit::Text::Note("space_mouse_counter"));
+                        }
                         // Each step shows the motion it asks for; once calibrated, the device's picture follows it.
                         let step = match stage {
                             Stage::Step(index) => solidcraft_space_mouse::STEPS.get(index).copied(),
