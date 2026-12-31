@@ -69,7 +69,7 @@ fn pole_triangle(source: &NurbsSurface, corners: [usize; 3]) -> Result<crate::Bo
         let (knots, controls) = source.parameter_line(parameters[a], parameters[b]).map_err(failed)?;
         let (curve, interval) = spline_curve(&controls, knots)?;
         parts.edges.push(b::Edge { nurbs: None, curve, interval, vertices: [a as u32, b as u32], tolerance: parts.tolerance, uses: Vec::new() });
-        uses.push(b::OrientedEdge { edge: i as u32, forward: true, pcurve: uv_line(uv[0], uv[1], interval) });
+        uses.push(b::OrientedEdge { edge: i as u32, forward: true, pcurve: uv_line(uv[0], uv[1], interval).into() });
     }
     parts.faces.push((
         b::Face { nurbs: None, surface: spline_surface(&surface), domain: surface.domain(), loops: vec![b::Loop::Edges { edges: uses }] },
@@ -114,8 +114,10 @@ pub(super) fn fit(
                 tol: tolerance * 0.2,
                 angle_tol: super::PATCH_ANGLE_TOL_DEG.to_radians(),
                 crown: 0.0,
+                crease_free: false,
                 corner_turn: 1.0_f64.to_radians(),
                 points: guides,
+                least_degree: 1,
             };
             let fill = iso_fill(edges, &mut across, &spec).map_err(failed)?;
             let fitted = fill.patches.iter().map(|patch| prepared(&patch.surface)).collect::<Result<Vec<_>>>()?;

@@ -178,6 +178,18 @@ fn extend_sheet_inner(
     })
 }
 
+/// The edge of `sheet`, in its own order, that [`extend_sheet_measured`] picks at `point` within
+/// `tol`; `None` where it is near none.
+pub(crate) fn extend_pick(sheet: &Body, point: [f64; 3], tol: f64) -> Result<Option<usize>> {
+    const CALL: &str = "smlib_extend_pick";
+    if !point.iter().all(|x| x.is_finite()) || !tol.is_finite() || !(tol > 0.0) {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let candidates = candidates(CALL, sheet, &order, extend_error)?;
+    nearest_edge(CALL, sheet, &order, &candidates, point, tol, extend_error)
+}
+
 /// How a call words a failure of solidcore-ops.
 type Worded = fn(&'static str, solidcore_ops::Error, Option<String>) -> Error;
 
