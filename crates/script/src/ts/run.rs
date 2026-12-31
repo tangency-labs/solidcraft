@@ -175,7 +175,7 @@ impl TsRuntime {
                 let mut o = EvalOptions::default();
                 o.filename = Some(file.into());
                 o.strict = false;
-                ctx.eval_with_options::<rquickjs::Value, _>(code, o).catch(&ctx).map_err(|e| self.failure(&ctx, &state, e, file))
+                ctx.eval_with_options::<rquickjs::Value, _>(code, o).catch(&ctx).map_err(|e| self.failure(&ctx, &state, e, file, code))
             };
             eval(BOOTSTRAP_FILE, &bootstrap(&self.names, self.maths.is_some()))?;
             for (file, code) in &self.preludes {
@@ -212,6 +212,11 @@ impl TsRuntime {
                 }),
             }
         });
+        if result.is_err()
+            && let Some(kept) = &run.failed_output
+        {
+            *lock(kept) = lock(&state.output).clone();
+        }
         let value = result?;
         let output = lock(&state.output).clone();
         Ok(Outcome { value, output })
@@ -261,9 +266,9 @@ impl TsRuntime {
         Ok(())
     }
 
-    /// The typed error for a failed evaluation of `file`.
-    fn failure<'js>(&self, ctx: &Ctx<'js>, state: &State, e: CaughtError<'js>, file: &str) -> ScriptError {
-        let error = self.classify(ctx, e, file);
+    /// The typed error for a failed evaluation of `file`, whose text is `code`.
+    fn failure<'js>(&self, ctx: &Ctx<'js>, state: &State, e: CaughtError<'js>, file: &str, code: &str) -> ScriptError {
+        let error = self.classify(ctx, e, file, code);
         // Reading the error can run script code (a getter, `toJSON`): a limit or refusal there wins.
         match lock(&state.fatal).take() {
             Some(f) => f.into_error(),
@@ -271,7 +276,8 @@ impl TsRuntime {
         }
     }
 
-    fn classify<'js>(&self, ctx: &Ctx<'js>, e: CaughtError<'js>, file: &str) -> ScriptError {
+    fn classify<'js>(&self, ctx: &Ctx<'js>, e: CaughtError<'js>, file: &str, code: &str) -> ScriptError {
+        let out_of_memory = || ScriptError::Limit { limit: Limit::Memory, value: self.limits.memory_bytes as u64, call: None };
         match e {
             CaughtError::Exception(ex) => {
                 let o = ex.as_object();
@@ -282,7 +288,7 @@ impl TsRuntime {
                 // The engine's own errors, by its exact words: a script's `throw new Error("out of
                 // memory")` is not one.
                 if name == "InternalError" && message == "out of memory" {
-                    return ScriptError::Limit { limit: Limit::Memory, value: self.limits.memory_bytes as u64, call: None };
+                    return out_of_memory();
                 }
                 if matches!(name.as_str(), "RangeError" | "InternalError")
                     && (message == "Maximum call stack size exceeded" || message.starts_with("stack overflow"))
@@ -311,6 +317,8 @@ impl TsRuntime {
                 }
                 ScriptError::Runtime { line, column, message: format!("{name}: {message}{elsewhere}") }
             }
+            // With no room left even for its "out of memory" error the engine throws null instead.
+            CaughtError::Value(v) if v.is_null() && !can_throw_null(code) => out_of_memory(),
             CaughtError::Value(v) => {
                 let text = ctx
                     .json_stringify(v.clone())
@@ -326,11 +334,7 @@ impl TsRuntime {
             }
             CaughtError::Error(e) => {
                 let m = e.to_string();
-                if matches!(e, rquickjs::Error::Allocation) || m == "out of memory" {
-                    ScriptError::Limit { limit: Limit::Memory, value: self.limits.memory_bytes as u64, call: None }
-                } else {
-                    ScriptError::Internal { message: m }
-                }
+                if matches!(e, rquickjs::Error::Allocation) || m == "out of memory" { out_of_memory() } else { ScriptError::Internal { message: m } }
             }
         }
     }
@@ -386,6 +390,19 @@ fn host_call(
     }
 }
 
+/// Whether the script `js` can throw null itself: it has a `throw` of something other than a new
+/// object. It has no code from strings (see [`bootstrap`]), so its text tells. The word in a string or
+/// a comment counts too.
+fn can_throw_null(js: &str) -> bool {
+    let mut words = js.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).filter(|w| !w.is_empty());
+    while let Some(word) = words.next() {
+        if word == "throw" && words.next() != Some("new") {
+            return true;
+        }
+    }
+    false
+}
+
 /// The first frame of a QuickJS stack in `file`: `(line, column)`.
 fn position(stack: &str, file: &str) -> Option<(usize, usize)> {
     let tag = format!("{file}:");
@@ -416,10 +433,23 @@ fn bootstrap(names: &[String], maths: bool) -> String {
 'use strict';
 var g = globalThis, host = g.__sc_host, print = g.__sc_print;
 delete g.__sc_host; delete g.__sc_print;
+// The intrinsics `call` needs, taken before a profile function can replace a global of the same name.
+var finite = Number.isFinite, kindOf = Object.prototype.toString, toNumber = Number;
 var at = /[ (]{script}:(\d+):(\d+)/;
 function call(name, args) {{
   var m = at.exec(new Error().stack || ''), line = m ? +m[1] : 0, column = m ? +m[2] : 0;
-  var r = JSON.parse(host(name, JSON.stringify(args), line, column));
+  // JSON has no NaN or Infinity: written as they are they became null, which a command reads as a
+  // parameter left out, so a miscalculated depth was a default one and nothing said so.
+  var what = name === 'cmd' && typeof args[0] === 'string' ? args[0] : name;
+  var text = JSON.stringify(args, function (k, v) {{
+    // JSON unboxes a `new Number(x)` after this function has seen it, as the number x.
+    if (v !== null && typeof v === 'object' && kindOf.call(v) === '[object Number]') v = toNumber(v);
+    if (typeof v === 'number' && !finite(v)) {{
+      throw new RangeError(what + ': ' + (Array.isArray(this) ? 'item ' + k : '`' + k + '`') + ' is ' + v + ', not a number a command can take');
+    }}
+    return v;
+  }});
+  var r = JSON.parse(host(name, text, line, column));
   if (r.fatal) {{ for (;;) {{}} }}
   if ('ok' in r) return r.ok;
   var e;

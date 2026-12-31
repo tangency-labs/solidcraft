@@ -1,1 +1,0 @@
-offset: Move and Offset Faces reblend a round or chamfer beside a cylinder's seam without losing the rest of the body (#36165)
