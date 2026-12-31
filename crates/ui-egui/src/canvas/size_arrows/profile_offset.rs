@@ -17,9 +17,15 @@ use crate::viewport::Proj;
 
 const KEY: &str = "profile_offset";
 
+/// How much better another wall has to stand to be chosen over an earlier one. Opposite sides
+/// of a rectangle score the same in a parallel view, and rounding would pick one or the other
+/// anew on every zoom step.
+const BETTER: f64 = 1.01;
+
 /// Choose one accessible wall for the whole selection. A shared edge between two
 /// picked regions disappears on extrusion, so never put the grip on that edge.
-fn choose(app: &SolveApp, proj: &Proj, d: &Dialog, scale: f32, mm: f64) -> Option<SizeWall> {
+/// `kept`: the wall just pulled, which keeps the arrow while its value is typed.
+fn choose(app: &SolveApp, proj: &Proj, d: &Dialog, scale: f32, mm: f64, kept: Option<SizeWall>) -> Option<SizeWall> {
     let picks = &d.inputs.first()?.items;
     let Sel::Profile { sketch, index } = picks.first()? else { return None };
     let plane = profile_plane(app, *sketch)?;
@@ -54,8 +60,11 @@ fn choose(app: &SolveApp, proj: &Proj, d: &Dialog, scale: f32, mm: f64) -> Optio
         {
             continue;
         }
+        if kept == Some(wall) {
+            return kept;
+        }
         let score = length * f64::from(span);
-        if best.is_none_or(|(was, _)| score > was) {
+        if best.is_none_or(|(was, _)| score > was * BETTER) {
             best = Some((score, wall));
         }
     }
@@ -94,7 +103,7 @@ pub(in crate::canvas) fn show(
     let mut active = old;
     if let Some(mm) = mm.filter(|v| v.is_finite())
         && (text.is_empty() || crate::dialog_pulled_parameter::may_pull(doc, text))
-        && let Some(wall) = old.filter(|p| p.held).map(|p| p.wall).or_else(|| choose(app, proj, d, scale, mm))
+        && let Some(wall) = old.filter(|p| p.held).map(|p| p.wall).or_else(|| choose(app, proj, d, scale, mm, old.map(|p| p.wall)))
         && let Some(tail) = proj.to_screen(wall.at(mm))
     {
         let before = profile_offset.clone();
@@ -104,9 +113,10 @@ pub(in crate::canvas) fn show(
         if matches!(&d.kind, Kind::Extrude { profile_offset, .. } if *profile_offset != before) {
             crate::dialog_pulled_parameter::pulled(doc, d, &before);
         }
+        // A pull can change the offset before the new tip fails to project. Esc must still undo it.
+        let held = pulling(&ctx, d, id);
         if let Some((from, tip)) = drawn {
             grip = Some(arrow_grab(from, tip, scale));
-            let held = pulling(&ctx, d, id);
             if held || old.is_some() {
                 active = Some(Pull { wall, tip, held });
             }

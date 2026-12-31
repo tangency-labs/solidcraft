@@ -2091,6 +2091,87 @@ fn profile_offset_collapse_is_refused_like_the_same_typed_value() {
     assert_eq!(refuse(&mut h), error);
 }
 
+/// The arrow's way from the middle of the 10 mm square, as the nearest of the four sides.
+fn offset_side(h: &mut Harness) -> [f64; 2] {
+    let tip = h.at(&json!({"handle":"size:profile_offset"})).unwrap();
+    let centre = h.at(&json!({"world":[5,5,0]})).unwrap();
+    let [dx, dy] = [tip[0] - centre[0], tip[1] - centre[1]];
+    if dx.abs() > dy.abs() { [dx.signum(), 0.0] } else { [0.0, dy.signum()] }
+}
+
+/// The four sides of a square are equally good places for the arrow. Rounding must not send it
+/// from one to another while the view zooms, nor take the value box away from a typed number.
+#[test]
+fn profile_offset_arrow_keeps_its_side_while_zooming_and_typing() {
+    let mut h = make(json!({}));
+    offset_view(&mut h);
+    open(&mut h);
+    let first = offset_side(&mut h);
+    for step in 0..24 {
+        // Outward on the whole: the arrow never leaves the view.
+        let delta = if step % 2 == 0 { 15 } else { -25 };
+        h.call("ui.scroll", json!({"x":500,"y":400,"delta":delta}));
+        h.settle();
+        assert_eq!(offset_side(&mut h), first, "zoom step {step}");
+    }
+    pull_offset(&mut h, 1.0);
+    let pulled = offset_side(&mut h);
+    h.step(&json!({"text":"1."})).unwrap();
+    for digit in ["2", "3", "7", "5", "1", "6"] {
+        h.step(&json!({"text":digit})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(offset_side(&mut h), pulled, "typed {}", offset_text(&h));
+    }
+    assert_eq!(offset_text(&h), "1.237516");
+}
+
+/// Over the horizon of a perspective view a pull ends behind the camera, where the arrow has no
+/// tip to draw. Esc still takes back just the pull, and the window stays open.
+#[test]
+fn profile_offset_escape_reverts_a_pull_that_ends_behind_the_camera() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[-1,-6],"p1":[1,6]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.call("ui.prefs", json!({"look_at_anim":false}));
+    h.call("ui.set", json!({"perspective":true}));
+    let sketch = h.app.session.doc.find_feature("Base").unwrap().id;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    // From the front, low over the sketch: the arrow on the long near side points at the viewer.
+    h.call("ui.camera", json!({"target":[0,0,0],"distance":14,"yaw":-std::f64::consts::FRAC_PI_2,"pitch":0.2}));
+    h.settle();
+    let tip = h.at(&json!({"handle":"size:profile_offset"})).unwrap();
+    let horizon = h.at(&json!({"world":[-1e7,0,0]})).unwrap();
+    let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
+    let button =
+        |at, pressed| egui::Event::PointerButton { pos: pos(at), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let over = [tip[0], horizon[1] - 60.0];
+    h.frame_with(vec![egui::Event::PointerMoved(pos(tip))]);
+    h.frame_with(vec![button(tip, true)]);
+    h.frame_with(vec![egui::Event::PointerMoved(pos(over))]);
+    h.frame();
+    let mm = h.app.session.doc.eval(offset_text(&h), solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!(mm > 14.0, "the camera is 14 mm away: {mm}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frame_with(vec![button(over, false)]);
+    h.settle();
+    assert!(h.app.dialog.is_some(), "Esc closed the window");
+    assert_eq!(offset_text(&h), "");
+}
+
+/// A pull that snaps to zero from below is zero, not "-0.00 mm".
+#[test]
+fn profile_offset_pulled_just_below_zero_reads_plain_zero() {
+    let mut h = make(json!({"profile_offset":"1 mm"}));
+    offset_view(&mut h);
+    open(&mut h);
+    let (from, to) = offset_drag(&mut h, -1.01);
+    h.step(&json!({"drag":[from,to],"steps":12})).unwrap();
+    h.settle();
+    assert_eq!(offset_text(&h), "0.00 mm");
+}
+
 /// Profile Offset (#36512) is typed in the Extrude window, moves every wall of the part by it, and
 /// is there again when the part is edited: kept by an OK that changes nothing else, and as drawn
 /// again once cleared. A thin wall shows no such field and is sent none, whatever was typed.

@@ -3981,7 +3981,8 @@ fn drag_arrow_to(
         let mut v = match &stopped {
             Some(stop) => stop.distance,
             None if free => v,
-            None => (v / step).round() * step,
+            // Rounded to zero from below it is -0.0, which the field would show as "-0.00 mm".
+            None => (v / step).round() * step + 0.0,
         };
         let least = if free { 1e-3 } else { step };
         let mut held = false;
