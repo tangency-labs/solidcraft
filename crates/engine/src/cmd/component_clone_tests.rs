@@ -3883,6 +3883,21 @@ fn a_copied_rib_leaves_a_later_body_of_the_same_component_alone() {
     near(volume(&mut s, new), FENCED + 5.0);
 }
 
+/// A body put into the original with the history rolled back to before the copy, right where the copied
+/// wall grows, doesn't change the copy (#45002).
+#[test]
+fn a_body_added_to_the_original_before_the_copy_leaves_the_copy_alone() {
+    let (mut s, part) = fenced_rib();
+    let at = s.doc.features.len();
+    let new = paste(&mut s, part, [0, 0, 0], "in place");
+    run(&mut s, "timeline.roll_to", json!({"position":at}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    run(&mut s, "solid.box", json!({"corner":[0,52,-5],"length":40,"width":1,"height":10,"operation":"new","body_name":"Block"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    near(volume(&mut s, part), FENCED + 400.0);
+    near(volume(&mut s, new), FENCED);
+}
+
 /// The fence stays what the rib ends at when it moves to another component, and when it is cut in
 /// two (#45002).
 #[test]
