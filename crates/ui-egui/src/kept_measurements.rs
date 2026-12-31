@@ -629,8 +629,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     let measured = current(app);
     // Every drawing first: no line runs over a label.
     let mut labels = Vec::new();
-    for kept in app.session.doc.measurements.iter().take(MAX_MEASUREMENTS).filter(|m| m.show_callout) {
-        let row = measured.and_then(|m| m.rows.as_ref().ok()?.get(&kept.id));
+    let shown = app.session.doc.measurements.get(..MAX_MEASUREMENTS).unwrap_or(&app.session.doc.measurements);
+    // A repeated id has no reading of its own, as in the lists.
+    for Record { kept, unique, .. } in records(shown, measured).into_iter().filter(|r| r.kept.show_callout) {
+        let row = measured.and_then(|m| m.rows.as_ref().ok()?.get(&kept.id)).filter(|_| unique);
         let sign = match reading_of(&kept.value) {
             Some(Reading::Diameter) => DIAMETER_SIGN,
             Some(Reading::Radius) => "R",
@@ -645,7 +647,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         let wrap = crate::viewport::NOTE_WRAP_WIDTH.min((bounds.width() - 12.0).max(1.0));
         let galley = painter.layout(text, egui::FontId::proportional(t.font_small), t.text, wrap);
         let size = galley.size() + vec2(12.0, 8.0);
-        let drawing = measured.and_then(|m| m.drawings.get(&kept.id)?.as_ref());
+        let drawing = measured.and_then(|m| m.drawings.get(&kept.id)?.as_ref()).filter(|_| unique);
         let place = drawing.and_then(|drawing| measure_drawing::paint(painter, proj, drawing, size)).filter(|place| content.contains(place.at));
         labels.push((kept, row, galley, size, place));
     }

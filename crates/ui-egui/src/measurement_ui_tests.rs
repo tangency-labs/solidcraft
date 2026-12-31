@@ -2097,6 +2097,12 @@ fn browser_kept_measurements_refuse_ambiguous_ids() {
     press(&mut h, &format!("row:measurement:{id}"));
     assert!(h.app.tree.picked_measurement.is_none());
     assert!(h.app.highlighted().is_empty());
+    // Shown in the view, neither takes the other's number or drawing.
+    for kept in &mut h.app.session.doc_mut().measurements {
+        kept.show_callout = true;
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Pin gap · Not measured", "Pin diameter · ⌀9.800 mm"], &["0.100 mm", "0.300 mm", "Pin gap · 0.300 mm"]);
 }
 
 #[test]
