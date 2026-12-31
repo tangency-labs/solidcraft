@@ -57,7 +57,6 @@ pub mod intersect;
 pub mod mass;
 pub mod nurbs;
 pub mod offset;
-pub mod open_direction;
 pub mod primitive;
 pub mod prism;
 pub mod profile;
@@ -65,7 +64,7 @@ pub mod query;
 pub mod surface;
 pub mod sweep;
 
-pub use beside::{count_apart, work_out_beside, works_alone, Beside};
+pub use beside::{among_workers, count_apart, work_out_beside, works_alone, Beside};
 pub use error::EntityRef;
 pub use error::Result;
 pub use error::SolidError;

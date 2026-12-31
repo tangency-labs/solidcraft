@@ -83,6 +83,13 @@ impl Brep {
         core::face_flat_corners(self.core(), face)
     }
 
+    /// Whether a UV trim has a span that reads as one point by its face's surface at the middle
+    /// of the trim. [`Brep::check`] also asks that the span is one point on the surface itself,
+    /// so it can pass a trim this names.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        core::has_trim_pole_at_middle(self.core())
+    }
+
     /// [`Brep::check`] of a body nobody else reads, which it takes: the token over this thread's
     /// work ([`crate::stop`]) stops it ([`crate::Error::Cancelled`]). A check left part way may
     /// leave the body's caches half-built, so it runs only on a body it consumes.

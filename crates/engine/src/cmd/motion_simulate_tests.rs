@@ -123,7 +123,7 @@ fn ball_reporting_refuses_degrees_that_would_overflow() {
     // Inject that internal branch directly; public joint commands already bound their values.
     map.initial_values.insert(joint, vec![f64::MAX / 4.0, 0.0, 0.0]);
     let mut near = std::collections::BTreeMap::new();
-    let error = super::sample(&map, first, first, &mut near).unwrap_err().to_string();
+    let error = super::sample(&map, first, first, &[], &mut near).unwrap_err().to_string();
     assert!(error.contains("invalid values") && error.contains(&joint.to_string()), "{error}");
     assert!(near.is_empty(), "a rejected sample must not update the Ball branch");
 }
@@ -280,6 +280,34 @@ fn a_free_block_falls_freely() {
     // Gravity can be given, here along +X at 1000 mm/s².
     let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "output_interval": 0.5, "gravity": [1000, 0, 0]}));
     assert!((num(&r["samples"][2]["groups"][0]["origin"][0]) - 500.0).abs() < 1e-6, "{}", r["samples"][2]);
+}
+
+#[test]
+fn closure_between_output_samples_is_checked_for_both_motion_commands() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a":"Left hinge","b":"Right hinge","ra":20,"rb":10}));
+    // The shafts agree at both reported instants, but the follower makes a
+    // quarter turn and comes back while the driver is held still.
+    let mut sim = json!({"duration":1.0, "output_interval":1.0, "step":0.01, "gravity":[0,0,0], "drives":[
+        {"joint":"Left hinge","profile":{"type":"constant","value":0}},
+        {"joint":"Right hinge","profile":{"type":"table","points":[[0,0],[0.5,90],[1,0]]}}
+    ]});
+    let loads = |params: &Value| json!({"occurrence":"Left", "simulation":params});
+    for (cmd, params) in [("motion.simulate", sim.clone()), ("motion.load_case", loads(&sim))] {
+        let error = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(error.contains("came apart") && error.contains("Right hinge") && error.contains("require_closure: false"), "{cmd}: {error}");
+    }
+    sim["require_closure"] = json!(false);
+    let diagnostic = run(&mut s, "motion.simulate", sim.clone());
+    assert_eq!(diagnostic["samples"].as_array().unwrap().len(), 2);
+    assert!(diagnostic["max_constraint_error"].as_f64().unwrap() < 1e-6);
+    assert!(diagnostic["warnings"].to_string().contains("came apart"));
+    let part = run(&mut s, "motion.load_case", loads(&sim));
+    assert_eq!(part["balance"]["complete"], false);
+    assert!(part["warnings"].to_string().contains("came apart"));
 }
 
 #[test]
@@ -627,6 +655,22 @@ fn a_table_drive_holds_its_points() {
 }
 
 #[test]
+fn a_driven_angle_counts_from_the_first_key_even_if_it_starts_on_another_turn() {
+    let mut s = Session::default();
+    arm(&mut s);
+    let params = json!({"duration":1.0, "output_interval":0.1, "step":0.001, "gravity":[0,0,0],
+        "drives":[{"joint":"Arm hinge","profile":{"type":"table","points":[[0,450],[1,810]]}}]});
+    let run = run(&mut s, "motion.simulate", params);
+    let samples = run["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 11);
+    for sample in samples {
+        let t = num(&sample["time"]);
+        assert!((joint_value(sample, 0) - (450.0 + 360.0 * t)).abs() < 1e-6, "{sample}");
+        assert!((num(&sample["drives"][0]["velocity"]) - 360.0).abs() < 1e-6, "{sample}");
+    }
+}
+
+#[test]
 fn a_motion_study_drives_the_joint() {
     let mut s = Session::default();
     arm(&mut s);
@@ -645,6 +689,68 @@ fn a_motion_study_drives_the_joint() {
     let slow = run(&mut s, "motion.simulate", with(base, json!({"drives": [{"study": "Swing", "duration": 2.0}]})));
     let last = slow["samples"].as_array().unwrap().last().unwrap().clone();
     assert!((joint_value(&last, 0) - 22.5).abs() < 1e-6, "{last}");
+}
+
+#[test]
+fn a_study_drive_follows_the_easing_of_each_segment() {
+    let mut s = Session::default();
+    arm(&mut s);
+    // 0 to 40 degrees easing in and out, on to 60 easing in, back to 40 easing out.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 30, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 40], [20, 60], [30, 40]], "easings": ["ease_in_out", "ease_in", "ease_out"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 3.0, "output_interval": 0.25, "study": "Swing"}));
+    for smp in r["samples"].as_array().unwrap() {
+        let t = num(&smp["time"]);
+        let want = if t <= 1.0 {
+            40.0 * t * t * (3.0 - 2.0 * t)
+        } else if t <= 2.0 {
+            40.0 + 20.0 * (t - 1.0) * (t - 1.0)
+        } else {
+            60.0 - 20.0 * (1.0 - (3.0 - t) * (3.0 - t))
+        };
+        assert!((joint_value(smp, 0) - want).abs() < 1e-6, "t={t}: {} != {want}", joint_value(smp, 0));
+    }
+    // The drive's speed at the middle of the first segment is 1.5 times the straight line's.
+    let mid = &r["samples"][2];
+    assert!((num(&mid["drives"][0]["velocity"]) - 60.0).abs() < 1e-6, "{mid}");
+}
+
+#[test]
+fn a_study_segment_no_drive_can_follow_is_refused_by_name() {
+    let mut s = Session::default();
+    arm(&mut s);
+    for (segment, said) in [(json!({"curves": ["30 deg * t * t"]}), "formula"), (json!({"easings": ["step"]}), "instant jump")] {
+        let mut key = json!({"joint": "Arm hinge", "points": [[0, 0], [10, 30]]});
+        key.as_object_mut().unwrap().extend(segment.as_object().unwrap().clone());
+        run(&mut s, "motion.study", json!({"name": said, "steps": 10, "keys": [key]}));
+        let e = s.execute("motion.simulate", &json!({"duration": 1.0, "study": said})).unwrap_err().to_string();
+        assert!(e.contains("Arm hinge") && e.contains("from step 0 to 10") && e.contains(said), "{e}");
+    }
+    // A step segment that holds its value is no jump.
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Hold", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 0]], "easings": ["step"]}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Hold"}));
+    assert!(joint_value(r["samples"].as_array().unwrap().last().unwrap(), 0).abs() < 1e-9, "{r}");
+}
+
+#[test]
+fn a_study_drive_says_that_it_leaves_out_parameter_keys() {
+    let mut s = Session::default();
+    arm(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "10 mm"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Swing", "steps": 10, "keys": [{"joint": "Arm hinge", "points": [[0, 0], [10, 30]]}], "params": [{"step": 5, "name": "reach", "value": "20 mm"}]}),
+    );
+    let r = run(&mut s, "motion.simulate", json!({"duration": 1.0, "study": "Swing"}));
+    assert!(r["warnings"].to_string().contains("parameter keys are not applied"), "{}", r["warnings"]);
 }
 
 #[test]

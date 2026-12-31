@@ -1,6 +1,5 @@
 #![expect(clippy::mem_forget)]
 
-#[cfg(feature = "color_fonts")]
 use alloc::sync::Arc;
 
 use ahash::HashMap;
@@ -71,7 +70,17 @@ struct DependentFontData<'a> {
     charmap: skrifa::charmap::Charmap<'a>,
     outline_glyphs: skrifa::outline::OutlineGlyphCollection<'a>,
     metrics: skrifa::metrics::Metrics,
-    hinting_instance: Option<skrifa::outline::HintingInstance>,
+
+    /// `None` if hinting is off, or if the font cannot be hinted.
+    hinting: Option<Hinting>,
+}
+
+/// The hinter of a font, together with the engine it was built with.
+struct Hinting {
+    instance: skrifa::outline::HintingInstance,
+
+    /// Reused each time we reconfigure `instance`. See [`hinting_engine`].
+    engine: skrifa::outline::Engine,
 }
 
 self_cell! {
@@ -122,17 +131,21 @@ impl FontCell {
         self.with_dependent_mut(|_, font_data| {
             let outline = font_data.outline_glyphs.get(glyph_id)?;
 
-            if let Some(hinting_instance) = &mut font_data.hinting_instance {
+            if let Some(Hinting { instance, engine }) = &mut font_data.hinting {
                 let size = skrifa::instance::Size::new(metrics.scale);
-                if hinting_instance.size() != size
-                    || hinting_instance.location().coords() != location.coords()
-                    || hinting_instance.target() != hinting_target
+                if instance.size() != size
+                    || !same_location(instance.location(), location)
+                    || instance.target() != hinting_target
                 {
-                    hinting_instance
-                        .reconfigure(&font_data.outline_glyphs, size, location, hinting_target)
+                    let options = skrifa::outline::HintingOptions {
+                        engine: engine.clone(),
+                        target: hinting_target,
+                    };
+                    instance
+                        .reconfigure(&font_data.outline_glyphs, size, location, options)
                         .ok()?;
                 }
-                let draw_settings = skrifa::outline::DrawSettings::hinted(hinting_instance, false);
+                let draw_settings = skrifa::outline::DrawSettings::hinted(instance, false);
                 outline.draw(draw_settings, &mut pen).ok()?;
             } else {
                 let draw_settings = skrifa::outline::DrawSettings::unhinted(
@@ -152,12 +165,13 @@ impl FontCell {
             return None;
         }
 
-        let mut ctx = vello_cpu::RenderContext::new(width, height);
+        let mut ctx = vello_cpu::RenderContext::new_with(width, height, render_settings());
         ctx.set_transform(kurbo::Affine::translate((-bounds.x0, -bounds.y0)));
         ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
         ctx.fill_path(&path);
         let mut dest = vello_cpu::Pixmap::new(width, height);
         let mut resources = vello_cpu::Resources::new();
+        ctx.flush();
         ctx.render(&mut dest, &mut resources);
 
         let pixels = dest
@@ -175,6 +189,9 @@ impl FontCell {
     }
 
     /// Does this glyph have a color bitmap (`sbix`, `CBDT`) or a `COLR` paint graph?
+    ///
+    /// Monochrome/grayscale bitmaps (e.g. `EBDT` strikes in MS Gothic) are not color glyphs:
+    /// they must be tinted with the text color, so they go through the outline path.
     #[cfg(feature = "color_fonts")]
     fn has_color_glyph(&self, glyph_id: GlyphId, size: skrifa::instance::Size) -> bool {
         let font_data = self.borrow_dependent();
@@ -184,7 +201,7 @@ impl FontCell {
                     .skrifa
                     .bitmap_strikes()
                     .glyph_for_size(size, glyph_id)
-                    .is_some())
+                    .is_some_and(|glyph| is_color_bitmap(&glyph.data)))
     }
 
     /// Rasterize a bitmap (`sbix`, `CBDT`) or `COLR` glyph, e.g. a color emoji.
@@ -225,7 +242,8 @@ impl FontCell {
         );
         let coords: Vec<i16> = location.coords().iter().map(|c| c.to_bits()).collect();
 
-        let mut ctx = vello_cpu::RenderContext::new(canvas_size, canvas_size);
+        let mut ctx =
+            vello_cpu::RenderContext::new_with(canvas_size, canvas_size, render_settings());
         let mut resources = vello_cpu::Resources::new();
         ctx.set_paint(color::OpaqueColor::<color::Srgb>::WHITE);
         ctx.glyph_run(&mut resources, &font)
@@ -236,8 +254,10 @@ impl FontCell {
                 id: glyph_id.to_u32(),
                 x: origin_x as f32,
                 y: origin_y as f32,
-            }));
+            }))
+            .ok()?;
         let mut pixmap = vello_cpu::Pixmap::new(canvas_size, canvas_size);
+        ctx.flush();
         ctx.render(&mut pixmap, &mut resources);
 
         let canvas_size = canvas_size as usize;
@@ -286,6 +306,58 @@ impl FontCell {
     }
 }
 
+impl Hinting {
+    /// Returns `None` if hinting is off, or if the font cannot be hinted.
+    fn new(
+        hinting_enabled: bool,
+        outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
+    ) -> Option<Self> {
+        if !hinting_enabled {
+            return None;
+        }
+        let engine = hinting_engine(outlines);
+
+        // The size is `unscaled()`, so the first glyph we draw always reconfigures
+        // this with the real size and target.
+        let instance = skrifa::outline::HintingInstance::new(
+            outlines,
+            skrifa::instance::Size::unscaled(),
+            skrifa::instance::LocationRef::default(),
+            engine.clone(),
+        )
+        .ok()?;
+        Some(Self { instance, engine })
+    }
+}
+
+/// Pick the hinting engine for a font, like [`skrifa::outline::Engine::AutoFallback`] does.
+///
+/// For the auto-hinter, this also computes the font's glyph styles.
+/// Without them, skrifa computes them again on every `reconfigure`,
+/// and that scans the whole font. We reconfigure every time the text size changes,
+/// so a screen that mixes text sizes would pay this over and over.
+fn hinting_engine(
+    outlines: &skrifa::outline::OutlineGlyphCollection<'_>,
+) -> skrifa::outline::Engine {
+    if outlines.prefer_interpreter() {
+        skrifa::outline::Engine::Interpreter
+    } else {
+        skrifa::outline::Engine::Auto(Some(skrifa::outline::GlyphStyles::new(outlines)))
+    }
+}
+
+/// Do `a` and `b` describe the same point in variation space?
+///
+/// [`skrifa::outline::HintingInstance::location`] returns the default location as no
+/// coordinates at all, while `axes().location(..)` gives one zero per axis, so `[]` and `[0, 0]`
+/// must compare equal.
+fn same_location(
+    a: skrifa::instance::LocationRef<'_>,
+    b: skrifa::instance::LocationRef<'_>,
+) -> bool {
+    a.coords() == b.coords() || (a.is_default() && b.is_default())
+}
+
 /// Collects a `skrifa` glyph outline into a `kurbo` path, flipping Y to point down.
 struct VelloPen<'a> {
     path: &'a mut kurbo::BezPath,
@@ -329,9 +401,8 @@ pub struct FontFace {
     tweak: FontTweak,
     subpixel_binning: bool,
 
-    /// Cached `harfrust` shaper data (parsed GSUB/GPOS tables).
-    /// `ShaperData` is `Copy` — lives outside the `self_cell`.
-    shaper_data: harfrust::ShaperData,
+    /// The font as seen by `harfrust`, which caches its parsed GSUB/GPOS tables.
+    shaper_font: harfrust::Font,
 
     /// Location-independent: `char → GlyphId | Invisible`.
     ///
@@ -354,6 +425,10 @@ impl FontFace {
         index: u32,
         tweak: FontTweak,
     ) -> Result<Self, Box<dyn core::error::Error>> {
+        let shaper_font =
+            harfrust::Font::new(harfrust::font::Blob::from(Arc::clone(&font_data)), index)
+                .ok_or_else(|| format!("harfrust failed to parse font {name:?}"))?;
+
         let font = FontCell::try_new(font_data, |font_data| {
             let skrifa_font =
                 skrifa::FontRef::from_index(AsRef::<[u8]>::as_ref(font_data.as_ref()), index)?;
@@ -371,19 +446,7 @@ impl FontFace {
             );
 
             let hinting_enabled = tweak.hinting.unwrap_or(options.font_hinting);
-            let hinting_instance = hinting_enabled
-                .then(|| {
-                    // It doesn't really matter what we put here for options. Since the size is `unscaled()`, we will
-                    // always reconfigure this hinting instance with the real options when rendering for the first time.
-                    skrifa::outline::HintingInstance::new(
-                        &glyphs,
-                        skrifa::instance::Size::unscaled(),
-                        skrifa::instance::LocationRef::default(),
-                        skrifa::outline::Target::default(),
-                    )
-                    .ok()
-                })
-                .flatten();
+            let hinting = Hinting::new(hinting_enabled, &glyphs);
 
             #[cfg(feature = "color_fonts")]
             let has_color_glyphs = {
@@ -403,11 +466,9 @@ impl FontFace {
                 charmap,
                 outline_glyphs: glyphs,
                 metrics,
-                hinting_instance,
+                hinting,
             })
         })?;
-
-        let shaper_data = harfrust::ShaperData::new(&font.borrow_dependent().skrifa);
 
         let subpixel_binning = tweak.subpixel_binning.unwrap_or(options.subpixel_binning);
 
@@ -416,7 +477,7 @@ impl FontFace {
             font,
             tweak,
             subpixel_binning,
-            shaper_data,
+            shaper_font,
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
         })
@@ -435,17 +496,7 @@ impl FontFace {
         *subpixel_binning = tweak.subpixel_binning.unwrap_or(options.subpixel_binning);
         let hinting_enabled = tweak.hinting.unwrap_or(options.font_hinting);
         font.with_dependent_mut(|_, font_data| {
-            font_data.hinting_instance = hinting_enabled
-                .then(|| {
-                    skrifa::outline::HintingInstance::new(
-                        &font_data.outline_glyphs,
-                        skrifa::instance::Size::unscaled(),
-                        skrifa::instance::LocationRef::default(),
-                        skrifa::outline::Target::default(),
-                    )
-                    .ok()
-                })
-                .flatten();
+            font_data.hinting = Hinting::new(hinting_enabled, &font_data.outline_glyphs);
         });
     }
 
@@ -627,16 +678,12 @@ impl FontFace {
         }
     }
 
-    pub(crate) fn skrifa_font_ref(&self) -> &skrifa::FontRef<'_> {
-        &self.font.borrow_dependent().skrifa
-    }
-
     pub(crate) fn tweak(&self) -> &FontTweak {
         &self.tweak
     }
 
-    pub(crate) fn shaper_data(&self) -> &harfrust::ShaperData {
-        &self.shaper_data
+    pub(crate) fn shaper_font(&self) -> &harfrust::Font {
+        &self.shaper_font
     }
 
     /// Whether to render this face at up to four sub-pixel offsets.
@@ -684,4 +731,145 @@ pub(crate) struct ShapedGlyph {
 
     /// CJK glyphs skip subpixel positioning to save atlas space.
     pub is_cjk: bool,
+}
+
+/// Rasterize glyphs on the calling thread.
+///
+/// If another crate enables the `multithreading` feature of `vello_cpu`,
+/// [`vello_cpu::RenderContext::new`] creates a new thread pool for every glyph,
+/// which is very slow.
+fn render_settings() -> vello_cpu::RenderSettings {
+    vello_cpu::RenderSettings {
+        num_threads: 0,
+        ..Default::default()
+    }
+}
+
+/// Is this embedded bitmap a color image?
+///
+/// Only PNG and BGRA data carry color. A [`skrifa::bitmap::BitmapData::Mask`] is a 1-8 bit
+/// alpha mask (`EBDT`, or low bit depth `CBDT`) that has to be tinted with the text color.
+#[cfg(feature = "color_fonts")]
+fn is_color_bitmap(data: &skrifa::bitmap::BitmapData<'_>) -> bool {
+    !matches!(data, skrifa::bitmap::BitmapData::Mask(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use skrifa::instance::{LocationRef, NormalizedCoord};
+
+    use super::same_location;
+
+    #[test]
+    fn default_location_with_and_without_coordinates_is_the_same() {
+        let zero = [NormalizedCoord::ZERO, NormalizedCoord::ZERO];
+        let bold = [NormalizedCoord::from_f32(0.5), NormalizedCoord::ZERO];
+        assert!(same_location(
+            LocationRef::new(&[]),
+            LocationRef::new(&zero)
+        ));
+        assert!(same_location(
+            LocationRef::new(&bold),
+            LocationRef::new(&bold)
+        ));
+        assert!(!same_location(
+            LocationRef::new(&[]),
+            LocationRef::new(&bold)
+        ));
+    }
+
+    /// A tiny TrueType font whose only glyph, `A`, has a square outline plus a
+    /// 1-bit `EBDT` bitmap strike at 8 ppem (like the small-size strikes in MS Gothic).
+    /// Built with fontTools (`FontBuilder` + an `EBLC`/`EBDT` fragment, bitmap format 1).
+    #[cfg(feature = "color_fonts")]
+    const EBDT_MASK_FONT: &[u8] = &[
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x80, 0x00, 0x03, 0x00, 0x40, 0x45, 0x42, 0x44,
+        0x54, 0x91, 0x8b, 0x04, 0x09, 0x00, 0x00, 0x02, 0xa0, 0x00, 0x00, 0x00, 0x11, 0x45, 0x42,
+        0x4c, 0x43, 0x18, 0x0b, 0x11, 0x6f, 0x00, 0x00, 0x02, 0xb4, 0x00, 0x00, 0x00, 0x50, 0x4f,
+        0x53, 0x2f, 0x32, 0x41, 0x38, 0x41, 0xdd, 0x00, 0x00, 0x01, 0x48, 0x00, 0x00, 0x00, 0x60,
+        0x63, 0x6d, 0x61, 0x70, 0x00, 0x0c, 0x00, 0x94, 0x00, 0x00, 0x01, 0xb0, 0x00, 0x00, 0x00,
+        0x34, 0x67, 0x6c, 0x79, 0x66, 0x5b, 0xd1, 0x56, 0xce, 0x00, 0x00, 0x01, 0xec, 0x00, 0x00,
+        0x00, 0x1a, 0x68, 0x65, 0x61, 0x64, 0x30, 0x4a, 0x03, 0xce, 0x00, 0x00, 0x00, 0xcc, 0x00,
+        0x00, 0x00, 0x36, 0x68, 0x68, 0x65, 0x61, 0x05, 0xde, 0x02, 0x5b, 0x00, 0x00, 0x01, 0x04,
+        0x00, 0x00, 0x00, 0x24, 0x68, 0x6d, 0x74, 0x78, 0x04, 0xb0, 0x00, 0x64, 0x00, 0x00, 0x01,
+        0xa8, 0x00, 0x00, 0x00, 0x08, 0x6c, 0x6f, 0x63, 0x61, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00,
+        0x01, 0xe4, 0x00, 0x00, 0x00, 0x06, 0x6d, 0x61, 0x78, 0x70, 0x00, 0x04, 0x00, 0x06, 0x00,
+        0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x20, 0x6e, 0x61, 0x6d, 0x65, 0xdb, 0x55, 0x75, 0x45,
+        0x00, 0x00, 0x02, 0x08, 0x00, 0x00, 0x00, 0x6f, 0x70, 0x6f, 0x73, 0x74, 0x00, 0x28, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x78, 0x00, 0x00, 0x00, 0x26, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x60, 0xed, 0xaf, 0xee, 0x5f, 0x0f, 0x3c, 0xf5, 0x00, 0x03, 0x03, 0xe8, 0x00,
+        0x00, 0x00, 0x00, 0xe7, 0x3b, 0xe0, 0x19, 0x00, 0x00, 0x00, 0x00, 0xe7, 0x3b, 0xe0, 0x19,
+        0x00, 0x64, 0x00, 0x00, 0x02, 0x58, 0x02, 0xbc, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x20, 0xff, 0x38, 0x00, 0x00,
+        0x02, 0xbc, 0x00, 0x64, 0x00, 0x64, 0x02, 0x58, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x02, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+        0x02, 0x58, 0x01, 0x90, 0x00, 0x05, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x3f, 0x3f, 0x3f,
+        0x00, 0x00, 0x00, 0x41, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x20, 0x00, 0x00, 0x01, 0xf4, 0x00, 0x00, 0x02, 0xbc, 0x00, 0x64, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x14, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00,
+        0x00, 0x14, 0x00, 0x04, 0x00, 0x20, 0x00, 0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x01, 0x00,
+        0x00, 0x00, 0x41, 0xff, 0xff, 0x00, 0x00, 0x00, 0x41, 0xff, 0xff, 0xff, 0xc0, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x01, 0x00,
+        0x64, 0x00, 0x00, 0x02, 0x58, 0x02, 0xbc, 0x00, 0x03, 0x00, 0x00, 0x33, 0x11, 0x21, 0x11,
+        0x64, 0x01, 0xf4, 0x02, 0xbc, 0xfd, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x36, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x07, 0x00, 0x0c, 0x00, 0x03, 0x00, 0x01, 0x04,
+        0x09, 0x00, 0x01, 0x00, 0x18, 0x00, 0x13, 0x00, 0x03, 0x00, 0x01, 0x04, 0x09, 0x00, 0x02,
+        0x00, 0x0e, 0x00, 0x2b, 0x45, 0x62, 0x64, 0x74, 0x4d, 0x61, 0x73, 0x6b, 0x54, 0x65, 0x73,
+        0x74, 0x52, 0x65, 0x67, 0x75, 0x6c, 0x61, 0x72, 0x00, 0x45, 0x00, 0x62, 0x00, 0x64, 0x00,
+        0x74, 0x00, 0x4d, 0x00, 0x61, 0x00, 0x73, 0x00, 0x6b, 0x00, 0x54, 0x00, 0x65, 0x00, 0x73,
+        0x00, 0x74, 0x00, 0x52, 0x00, 0x65, 0x00, 0x67, 0x00, 0x75, 0x00, 0x6c, 0x00, 0x61, 0x00,
+        0x72, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x02, 0x00,
+        0x00, 0x08, 0x08, 0x01, 0x07, 0x08, 0xff, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0xff, 0x00,
+        0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x38, 0x00,
+        0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, 0xff, 0x08, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0xff, 0x08, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x08, 0x08, 0x01, 0x01, 0x00, 0x01,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d,
+    ];
+
+    /// Regression test for <https://github.com/emilk/egui/issues/9011>:
+    /// a monochrome `EBDT` bitmap must be tinted with the text color like an outline glyph.
+    #[cfg(feature = "color_fonts")]
+    #[test]
+    fn monochrome_bitmap_glyphs_are_not_color_glyphs() {
+        use alloc::sync::Arc;
+
+        use ecolor::Color32;
+
+        use crate::text::{FontData, FontDefinitions, FontFamily, FontId, Fonts, TextOptions};
+
+        let mut definitions = FontDefinitions::empty();
+        definitions.font_data.insert(
+            "ebdt-mask".to_owned(),
+            Arc::new(FontData::from_static(EBDT_MASK_FONT)),
+        );
+        definitions
+            .families
+            .insert(FontFamily::Proportional, vec!["ebdt-mask".to_owned()]);
+
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        for size in [8.0, 14.0] {
+            let galley = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+                "A".to_owned(),
+                FontId::proportional(size),
+                Color32::BLACK,
+            );
+            let glyph = galley.rows[0].row.glyphs[0];
+            assert!(!glyph.uv_rect.is_nothing(), "glyph should be rendered");
+            assert!(
+                !glyph.is_color,
+                "a 1-bit EBDT bitmap must be tinted with the text color (size {size})"
+            );
+        }
+    }
 }

@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.weld.beads_rebuilding": "Rebuilding welds…"
+  },
+  "de": {
+    "ui.weld.beads_rebuilding": "Schweißnähte werden neu erstellt…"
+  },
+  "ar": {
+    "ui.weld.beads_rebuilding": "جارٍ إعادة بناء اللحامات…"
+  },
+  "he": {
+    "ui.weld.beads_rebuilding": "בונה מחדש את הריתוכים…"
+  },
+  "ja": {
+    "ui.weld.beads_rebuilding": "溶接を再構築しています…"
+  },
+  "vi": {
+    "ui.weld.beads_rebuilding": "Đang dựng lại các mối hàn…"
+  },
+  "zh": {
+    "ui.weld.beads_rebuilding": "正在重建焊缝…"
+  }
+}

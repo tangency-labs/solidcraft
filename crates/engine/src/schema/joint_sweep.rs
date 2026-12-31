@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::check::whole;
-use super::motion::{JointRef, PartPlace, PartRef, Stop, require};
+use super::motion::{Against, ExcludeRef, JointRef, PartPlace, PartRef, Stop, require};
 
 /// The largest `refine` the handler takes, in mm (`positive(p, "refine", 1e3, …)`).
 const MAX_REFINE_MM: f64 = 1e3;
@@ -62,16 +62,16 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub occurrences: Option<Vec<PartRef>>,
-    /// The parts that stay: each of `occurrences` is checked only against these.
+    /// Check the selected occurrences against these parts, or "*" for the rest of the design.
     #[serde(default)]
-    pub against: Option<Vec<PartRef>>,
+    pub against: Option<Against>,
     /// Check the pairs of the design's contact sets instead (not with `occurrences`).
     #[serde(default)]
     pub contact_sets: Option<bool>,
-    /// Pairs left out, such as a pin in its hole: `[a, b]`, each an occurrence's id or name; a
-    /// pair of bodies is left out when one is under `a` and the other under `b`. Default: none.
+    /// Pairs left out: `[a, b]`, each an occurrence id or name (all bodies under it)
+    /// or a placed body name. Occurrence names take precedence. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<[ExcludeRef; 2]>>,
     /// Seconds the sweep may take (above 0, at most 86400): past them it stops and returns what
     /// it found, `stopped_by` `budget`, and its work is then not capped. Default: no time budget;
     /// the work caps (4096 samples, 64 bisection steps, 500 million triangle tests) stop it the
@@ -246,9 +246,10 @@ pub struct SweepResult {
     /// The values tested, `from` excluded, before the bisection.
     pub samples: Vec<SweepSample>,
     pub refine_mm: f64,
-    /// `mesh`: distances between the parts' tessellations.
+    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
     pub gap_method: &'static str,
-    /// How far those can be off: 0 when every face is flat.
+    /// Largest gap error allowance in millimetres, including the tessellation
+    /// tolerances of each pair measured on contact triangles.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts were checked.
     pub pairs: usize,
@@ -261,6 +262,11 @@ pub struct SweepResult {
     /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
     /// cannot take them further into each other.
     pub turning_in_place: Vec<[String; 2]>,
+    /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):
+    /// not checked, so they never stop the sweep. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// The time budget asked for, in seconds, or `null`.
     pub budget_s: Option<f64>,
     /// Whether a budget ran out before the sweep was done.

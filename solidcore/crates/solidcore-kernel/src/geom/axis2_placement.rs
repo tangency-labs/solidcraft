@@ -121,6 +121,15 @@ impl Axis2Placement {
         *self = Self::IDENTITY;
     }
 
+    /// Whether the stored axes are unit and square to each other within the rounding a record's
+    /// analytic frame may have (each length error and the dot product at most eight machine
+    /// epsilons). Not upstream: [`set_canonical`](Self::set_canonical) keeps axes much further
+    /// off than that, which [`from_parameters`](crate::curve::from_parameters) then refuses.
+    #[must_use]
+    pub fn is_orthonormal(&self) -> bool {
+        axes_are_orthonormal(self.x_axis, self.y_axis)
+    }
+
     /// Orient constructor: the placement with origin `origin` and axes from
     /// [`set_canonical`](Self::set_canonical) (whose status is ignored, as upstream).
     #[must_use]
@@ -548,6 +557,20 @@ mod tests {
         assert!(p.is_identity(EFF_ZERO));
         assert_eq!(Axis2Placement::default(), Axis2Placement::IDENTITY);
         assert_eq!(p.z_axis(), Vec3::Z);
+    }
+
+    #[test]
+    fn axes_kept_by_set_canonical_need_not_be_orthonormal() {
+        let mut p = Axis2Placement::IDENTITY;
+        assert!(p.is_orthonormal());
+        for off in [Vec3::new(1e-13, 1.0, 0.0), Vec3::new(0.0, 1.0 + 4e-15, 0.0)] {
+            p.set_canonical(Vec3::ZERO, Vec3::X, off).unwrap();
+            assert_eq!(p.y_axis(), off);
+            assert!(!p.is_orthonormal());
+            p.set_step_canonical(Vec3::ZERO, p.z_axis(), p.x_axis())
+                .unwrap();
+            assert!(p.is_orthonormal());
+        }
     }
 
     #[test]

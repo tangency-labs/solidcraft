@@ -1,1 +1,0 @@
-blend: a fillet resized by removing and rebuilding it, whose removal's corner curve lies off a cone or cylinder support within the rails' budget by more than half that budget, now goes ahead where it was refused (curve_off_bound's cone bound about the distance, not twice it)

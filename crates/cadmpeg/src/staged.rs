@@ -16,22 +16,19 @@ use cadmpeg_ir::codec::DecodeResult;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 
-use crate::records;
-
-/// `bytes` (a file called `name`, extension `ext`) decoded with the codec cadmpeg detects from the
-/// bytes, else the one the extension names, if it is one of `codecs` (cadmpeg codec ids), under
-/// decode caps scaled with the size limit `max_bytes`. Returns the codec id and the whole model.
-fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) -> Result<(String, DecodeResult), String> {
-    crate::decode::decode(name, ext, bytes, codecs, max_bytes).map_err(|e| e.to_string())
-}
+use crate::{ExchangeError, decode::decode, records};
 
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by
 /// cadmpeg's STEP writer, with the losses and warnings cadmpeg reported. The body members FreeCAD
 /// shows only through its body are written invisible (cadmpeg's reader hides them), and the swept surfaces cadmpeg's FreeCAD
 /// reader keeps in their source form are restated as the sweeps the writer writes exactly.
-pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(String, Vec<String>), String> {
+pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(String, Vec<String>), ExchangeError> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
+    restate(name, bytes, max_bytes, &format, decoded).map_err(ExchangeError::Unreadable)
+}
+
+fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: DecodeResult) -> Result<(String, Vec<String>), String> {
     let (mut ir, report, fidelity) = decoded.into_parts();
     crate::decode::hide_binders(&mut ir);
     crate::decode::fold_freecad_bodies(&mut ir);
@@ -41,7 +38,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
     }
     let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
-    crate::decode::validated(name, &format, &mut ir, bytes, max_bytes, &mut warnings)?;
+    crate::decode::validated(name, format, &mut ir, bytes, max_bytes, &mut warnings)?;
 
     // Write it as STEP AP214.
     let plan = cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
@@ -106,12 +103,16 @@ fn restate_swept_surfaces(ir: &mut CadIr) {
 /// A STEP file (`name`) read by cadmpeg's STEP decoder into records written by `system`, as the
 /// files [`crate::import`] reads are, its colours kept, with what cadmpeg could not bring over.
 /// The caller normalises the header and names the program from it.
-pub fn step_records(name: &str, bytes: &[u8], system: &str, max_bytes: u64) -> Result<(solidcraft_kernel::ImportRecords, Vec<String>), String> {
+pub fn step_records(
+    name: &str,
+    bytes: &[u8],
+    system: &str,
+    max_bytes: u64,
+) -> Result<(solidcraft_kernel::ImportRecords, Vec<String>), ExchangeError> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (codec, decoded) = decode(name, &ext, bytes, &["step"], max_bytes)?;
     let (ir, report, _) = decoded.into_parts();
-    let (records, warnings, _) =
-        records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false).map_err(|e| e.to_string())?;
+    let (records, warnings, _) = records::records_of(name, &codec, ir, &report, bytes, max_bytes, &|_| system.to_string(), true, false, None)?;
     Ok((records, warnings))
 }
 

@@ -1,1 +1,0 @@
-offset: Surface Extend with Tangent continues the surface flat, straight along its tangent across the edge, instead of a mirrored run-off that curls back the way a curved surface came; where no flat run-off can be built it follows the surface and says so (#31971)

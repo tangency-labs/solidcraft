@@ -83,6 +83,20 @@ pub(crate) fn begin(app: &mut SolveApp) {
     }
 }
 
+/// How long the current frame has been running, or `None` outside a frame.
+pub(crate) fn elapsed(app: &SolveApp) -> Option<std::time::Duration> {
+    let began = app.frame_watch.began?;
+    let ms = (crate::now_ms() - began).max(0.0);
+    Some(std::time::Duration::from_secs_f64(ms / 1000.0))
+}
+
+#[cfg(test)]
+pub(crate) fn set_elapsed_for_tests(app: &mut SolveApp, elapsed: std::time::Duration) {
+    let now = crate::now_ms();
+    app.frame_watch.began = Some(now - elapsed.as_secs_f64() * 1000.0);
+    app.frame_watch.last = now;
+}
+
 /// A named step of this frame's work ended: a slow frame is logged with them.
 pub(crate) fn step(app: &mut SolveApp, name: &'static str) {
     let now = crate::now_ms();

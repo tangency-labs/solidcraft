@@ -182,10 +182,13 @@ impl LogicalSelection {
                     Pick::Edge => matches!(element, Element::Edge(_)),
                     Pick::Face => matches!(element, Element::Face(_) | Element::Surface),
                 };
-                filter
-                    && self.allowed.contains(element)
-                    && (!matches!(element, Element::Face(_) | Element::Surface) || self.valid_faces.contains(element))
+                filter && self.admits(*element)
             })
+    }
+    /// Whether a click could select `element`, whatever the filter: a face only with its own
+    /// native face in the fit.
+    pub(super) fn admits(&self, element: Element) -> bool {
+        self.allowed.contains(&element) && (!matches!(element, Element::Face(_) | Element::Surface) || self.valid_faces.contains(&element))
     }
 }
 
@@ -200,6 +203,7 @@ pub(super) fn validate_display_mesh(mesh: &Mesh) -> Result<(), String> {
         || mesh.edge_faces.len() > MAX_DISPLAY_POINTS
         || mesh.seams.len() > MAX_DISPLAY_POINTS
         || mesh.smooth_edges.len() > MAX_DISPLAY_POINTS
+        || mesh.tangent_edges.len() > MAX_DISPLAY_POINTS
         || mesh.sharp_edges.len() > MAX_DISPLAY_POINTS
     {
         return Err("Form display geometry budget exceeded".into());
@@ -603,7 +607,7 @@ pub(super) fn restore_fixed_profile_handles(app: &mut SolveApp) {
             mesh.normals = normals;
         }
         surface.index = solidcraft_engine::geom::MeshIndex::new(mesh);
-        app.forms_prototype.uploaded = 0;
+        app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
     }
 }
 pub(super) fn occlusion(app: &SolveApp) -> Option<(&Mesh, &solidcraft_engine::geom::MeshIndex)> {
@@ -700,7 +704,7 @@ fn accept(app: &mut SolveApp, tolerance: f64, mut source: solidcraft_engine::doc
         }
     }
     restore_fixed_profile_handles(app);
-    app.forms_prototype.uploaded = 0;
+    app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
 }
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -767,7 +771,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         live.accepted_identity = identity.clone();
         live.requested = Some(requested);
         live.placement_reuses = live.placement_reuses.saturating_add(1);
-        app.forms_prototype.uploaded = 0;
+        app.forms_prototype.scene_serial = app.forms_prototype.scene_serial.wrapping_add(1);
     }
     if live.requested != Some(requested) {
         live.error = None;
@@ -965,6 +969,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let mut app = SolveApp::new(Default::default(), Default::default());
             app.session.forms_prototype = Some(Box::new(solidcraft_engine::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
@@ -1559,6 +1564,7 @@ mod tests {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             };
             let computed = compute_with_body(definition.clone(), 0.05).unwrap();
             let SelectionGuides::Subdivision(curves) = &computed.exact.guides else { panic!("{kind}: {:?}", computed.exact.guides) };
@@ -1641,6 +1647,7 @@ mod tests {
             matching: None,
             symmetry: None,
             frozen: Default::default(),
+            result: None,
         };
         let computed = compute_with_body(definition.clone(), 0.05).unwrap();
         assert_eq!(*computed.exact.definition, definition);
@@ -2259,6 +2266,7 @@ mod tests {
             symmetry: None,
             hierarchy: None,
             frozen: Default::default(),
+            result: None,
         };
         let Computed { mesh, report, .. } = compute_with_body(definition, 0.05).unwrap();
         assert_eq!(report.patches, 6);

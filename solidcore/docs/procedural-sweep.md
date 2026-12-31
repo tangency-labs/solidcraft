@@ -167,10 +167,13 @@ There are two nets:
 - **Fitted** (`PathMotion::create`): the net `sweep_scale` skinned. Its parameter across the sweep
   is the skin's chord length: piece k's sections at the end of the pieces before it + their
   averaged normalised chord lengths (`find_nodes`, `chord_parameters`, replaying the skin's
-  `interp_params`). A piece along which the profile's first or last control point stays within
-  `MODEL_TOL` (a horn bend, where the profile's end sits on the arc's centre) has no chord
-  length to rescale G1 derivatives by, so `sweep_scale` skins it at the path's parameters with
-  C1 derivatives instead, and `SweepTrace::path_parameters` says so; its nodes are its path
+  `interp_params`), with the derivatives at its two ends rescaled (G1) so that those of the
+  profile's first and last control points run their whole chord length. Two kinds of piece are
+  skinned at the path's parameters with C1 derivatives instead: one along which the profile's
+  first or last control point stays within `MODEL_TOL` (a horn bend, where the profile's end sits
+  on the arc's centre), which has no chord length to rescale by, and one whose net the rescaled
+  derivatives would fold (`rescaled_rates_fold`: the profile's end nearly stands still on the
+  inside of a bend at the path's end). `SweepTrace::path_parameters` says so; its nodes are its path
   parameters, shifted to follow the piece before. A net whose domain does not end where the
   pieces do has no definition rather than a loose one.
 

@@ -51,7 +51,7 @@ struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
     doc_ptr: usize,
-    doc_stamp: [u64; 6],
+    doc_stamp: [u64; 7],
     marker: Option<usize>,
     next_component_color_index: u64,
     appearances: solidcraft_doc::appearance::Appearances,
@@ -657,6 +657,16 @@ pub(crate) fn prepare(s: &Session, params: &Value, command: &str, cancel: &solid
     prepare_with_metadata(s, params, command, cancel, None)
 }
 pub(crate) fn prepare_with_metadata(
+    s: &Session,
+    params: &Value,
+    command: &str,
+    cancel: &solidcraft_render::job::CancelToken,
+    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+) -> Result<Prepared> {
+    // A stale saved binding is refused with the body's name; this adds the setup it is saved in.
+    prepare_setup(s, params, command, cancel, retained).map_err(|e| super::with_setup_name(e, params.get("setup").and_then(Value::as_str)))
+}
+fn prepare_setup(
     s: &Session,
     params: &Value,
     command: &str,

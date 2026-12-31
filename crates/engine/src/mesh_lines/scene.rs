@@ -107,7 +107,7 @@ impl Shared {
     /// The heap it holds: its mesh's buffers, its tree and its edges' triangles.
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        super::meshes::buffer_bytes(&self.mesh)
+        super::meshes::kept_buffer_bytes(&self.mesh)
             + self.tree.nodes.capacity() * size_of::<Node>()
             + self.tree.ids.capacity() * size_of::<usize>()
             + self.edges.capacity() * size_of::<Edge>()
@@ -437,6 +437,16 @@ impl<'a> Budget<'a> {
     }
 }
 
+// Reservations are shared by body chunks and sketch runs. Only completed tests count.
+// A chunk can end with up to 4095 tests still reserved, even on the early return paths.
+impl Drop for Budget<'_> {
+    fn drop(&mut self) {
+        if self.local != 0 {
+            self.global.fetch_add(self.local, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Query<'a, 'b> {
     shared: &'a [Arc<Shared>],
     scene: &'a Scene,
@@ -581,7 +591,7 @@ pub(crate) fn drawing(scene: &Scene, sketch: &[Part], view: &View) -> Result<Dra
     let start = Instant::now();
     let index = index(scene, sketch)?;
     let indexed_ms = start.elapsed().as_secs_f64() * 1000.;
-    let mut drawing = drawing_from(scene, &index, sketch, view, true)?;
+    let (mut drawing, _) = drawing_from(scene, &index, sketch, view, true, false)?;
     drawing.projection_ms += indexed_ms;
     Ok(drawing)
 }
@@ -627,16 +637,55 @@ pub(crate) fn index_kept(scene: &Scene, sketch: &[Part], kept: &mut KeptIndex) -
     if count.is_none_or(|n| n > MAX_VIEW_NODES) {
         return Err(Refused::ViewNodes(VIEW_NODES_MIB));
     }
-    let bytes = scene.meshes.iter().map(|m| super::meshes::buffer_bytes(m)).fold(0usize, usize::saturating_add);
+    let bytes = scene.meshes.iter().map(|m| super::meshes::kept_buffer_bytes(m)).fold(0usize, usize::saturating_add);
     kept.kept = if bytes <= KEPT_INDEX_BYTES { shared.iter().map(|s| (eps.to_bits(), s.clone())).collect() } else { Vec::new() };
     Ok(Index { eps, shared })
 }
 
+/// A sheet can reuse the stretches before the merge when it switches hidden lines.
+/// A hidden stretch can change where the merge splits a visible one and which owners
+/// it counts as covered. Filter before merging, in the original order, on every switch.
+pub(crate) struct Intervals {
+    lines: Vec<Line>,
+    segments: usize,
+    eps: f64,
+}
+
+impl Intervals {
+    pub(crate) fn bytes(&self) -> usize {
+        self.lines.capacity().saturating_mul(size_of::<Line>())
+    }
+
+    pub(crate) fn replay(&self, hidden: bool) -> Result<Drawing, Refused> {
+        let start = Instant::now();
+        let progress = Stage::new("dxf_occlusion", self.segments);
+        progress.check()?;
+        let lines = merge_lines(self.lines.iter().filter(|line| hidden || !line.hidden).cloned(), self.eps);
+        progress.advance(self.segments)?;
+        Ok(Drawing {
+            lines,
+            work: 0,
+            segments: self.segments,
+            projection_ms: 0.,
+            occlusion_ms: start.elapsed().as_secs_f64() * 1000.,
+            sketch: Vec::new(),
+            eps: self.eps,
+        })
+    }
+}
+
 /// [`drawing`] with the scene's `index`, made for it and the same `sketch` runs ([`index`]). Without
 /// `hidden`, the scene's lines come without their hidden pieces: none is made, so none counts
-/// against [`MAX_LINES`]. The visible ones are the same, as a visible stretch is drawn over a hidden
-/// one.
-pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: &View, hidden: bool) -> Result<Drawing, Refused> {
+/// against [`MAX_LINES`]. Only a successful projection including hidden lines can supply both modes.
+/// A sheet can keep it when there is just the model, with no sketch or separate reference merge.
+pub(crate) fn drawing_from(
+    scene: &Scene,
+    index: &Index,
+    sketch: &[Part],
+    view: &View,
+    hidden: bool,
+    retain: bool,
+) -> Result<(Drawing, Option<Intervals>), Refused> {
     let start = Instant::now();
     let (eps, shared) = (index.eps, index.shared.as_slice());
     let count = AtomicUsize::new(0);
@@ -724,7 +773,12 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     // Apart, so a reference line on one stretch with a model line never takes the model's place.
     let (reference, model): (Vec<Line>, Vec<Line>) =
         results.into_iter().flat_map(|(lines, _)| lines).partition(|line| line.owner.is_some_and(|o| is_reference(scene, o)));
-    let mut lines = merge_lines(model, eps);
+    let (mut lines, intervals) = if retain && hidden && sketch.is_empty() && !scene.placements.iter().any(|p| p.reference) {
+        let lines = merge_lines(model.iter().cloned(), eps);
+        (lines, Some(Intervals { lines: model, segments: segment_count, eps }))
+    } else {
+        (merge_lines(model, eps), None)
+    };
     lines.extend(merge_lines(reference, eps));
     progress.check()?;
     // Shown sketch curves: finished sketches are split where bodies cover them, like body
@@ -807,7 +861,7 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
     let work = results.iter().fold(work, |n: usize, (_, spent)| n.saturating_add(*spent));
     let sketch = results.into_iter().flat_map(|(paths, _)| paths).collect();
     progress.check()?;
-    Ok(Drawing {
+    let drawing = Drawing {
         lines,
         work,
         segments: count.load(Ordering::Relaxed),
@@ -815,7 +869,8 @@ pub(crate) fn drawing_from(scene: &Scene, index: &Index, sketch: &[Part], view: 
         occlusion_ms: start.elapsed().as_secs_f64() * 1000.,
         sketch,
         eps,
-    })
+    };
+    Ok((drawing, intervals))
 }
 
 #[cfg(test)]
@@ -823,6 +878,54 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcraft_viewport::Camera;
+    /// A rear edge behind the middle of a front edge changes only the covered flag.
+    /// Dropping hidden strokes from a finished drawing would leave the wrong flag.
+    #[test]
+    fn mesh_intervals_merge_only_owners_in_the_requested_mode() {
+        let edge = |id| Some(Owner { placement: 0, origin: Origin::Edge(id) });
+        let line = |id, a, b, hidden| Line {
+            a: cad_values::Vec2::new(a, 0.),
+            b: cad_values::Vec2::new(b, 0.),
+            owner: edge(id),
+            depth: if hidden { 0. } else { 1. },
+            hidden,
+            covered: false,
+        };
+        let intervals = Intervals { lines: vec![line(0, 3., 7., true), line(1, 0., 10., false)], segments: 2, eps: 1e-8 };
+        for hidden in [true, false, true] {
+            let drawing = intervals.replay(hidden).unwrap();
+            assert_eq!(drawing.lines.len(), 1);
+            let stroke = &drawing.lines[0];
+            assert_eq!((stroke.a.x, stroke.b.x, stroke.owner, stroke.hidden, stroke.covered), (0., 10., edge(1), false, hidden));
+        }
+    }
+
+    #[test]
+    fn occlusion_reservations_only_charge_work_actually_done() {
+        let global = AtomicUsize::new(4099);
+        let progress = Stage::new("dxf_occlusion", 2);
+        {
+            let mut first = Budget::new(&global, &progress);
+            first.spend().unwrap();
+            // A second worker can reserve just the last three tokens.
+            {
+                let mut second = Budget::new(&global, &progress);
+                second.spend().unwrap();
+                second.spend().unwrap();
+                assert_eq!(global.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(global.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(global.load(Ordering::Relaxed), 4096);
+
+        // One short sketch per reservation used to exhaust the entire pool on the first run.
+        for _ in 0..4096 {
+            Budget::new(&global, &progress).spend().unwrap();
+        }
+        assert!(matches!(Budget::new(&global, &progress).spend(), Err(Refused::Work)));
+        assert_eq!(global.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn coverage_handles_disjoint_spans_and_early_complete_coverage() {
         let mut c = Coverage::default();
@@ -937,7 +1040,7 @@ mod tests {
                 assert_eq!(canonical(actual.lines), expected, "yaw={yaw}, pitch={pitch}, fov={fov}");
                 // Without hidden pieces: the same visible ones, and nothing else.
                 let index = index(&scene, &[]).unwrap();
-                let visible = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false).unwrap();
+                let (visible, _) = drawing_from(&scene, &index, &[], &View::from_camera(&cam), false, false).unwrap();
                 let mut expected = expected;
                 assert!(expected.iter().any(|(.., hidden)| *hidden), "yaw={yaw}, pitch={pitch}, fov={fov}: the boxes hide each other");
                 expected.retain(|(.., hidden)| !hidden);
@@ -977,7 +1080,7 @@ mod tests {
         let again = scene(box_mesh(), 5.);
         let taken = index_kept(&again, &[], &mut kept).unwrap();
         assert!(Arc::ptr_eq(&made.shared[0], &taken.shared[0]));
-        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true).unwrap().lines);
+        let lines = |scene: &Scene, index: &Index| canonical(drawing_from(scene, index, &[], &view, true, false).unwrap().0.lines);
         assert_eq!(lines(&again, &taken), lines(&again, &index(&again, &[]).unwrap()));
         let mut moved = box_mesh();
         moved.positions[6].z += 0.5;

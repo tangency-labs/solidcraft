@@ -712,6 +712,13 @@ pub(crate) mod surface_ruled {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod surface_tspline {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::surface_tspline::*;
+    #[path = "surface_tspline_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod sweep_clearance {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::sweep_clearance::*;
@@ -744,6 +751,13 @@ pub(crate) mod tolerance_stack {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::tolerance_stack::*;
     #[path = "tolerance_stack_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod undercuts {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::undercuts::*;
+    #[path = "undercuts_tests.rs"]
     mod tests;
 }
 #[path = "."]

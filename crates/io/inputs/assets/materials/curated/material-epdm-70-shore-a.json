@@ -1,0 +1,101 @@
+{
+  "id": "material-epdm-70-shore-a",
+  "look": "appearance-rubber-black",
+  "card": {
+    "schema_version": 2,
+    "designation": "EPDM 70 Shore A",
+    "family": "polymer",
+    "description": "Freudenberg compound 70 EPDM EP703904.\nRubber's stiffness depends on the strain; it is not one number. The card holds no stiffness.\nFreudenberg sheet, columns \"Nominal Range\" and \"Typical Value\"; the Nominal Range column is basis nominal (a nominal range is no guarantee). The values come from a few tests on laboratory-made standard test pieces (2 mm sheets). The two density columns print the same number; the card keeps the typical one.",
+    "designations": [
+      "70 EPDM EP703904"
+    ],
+    "sources": [
+      {
+        "id": "NEW-16",
+        "title": "Freudenberg, material data sheet \"70 EPDM EP703904\", Version 02, 19.03.2025",
+        "kind": "public_reference",
+        "license": "Facts cited from Freudenberg's public page; the page is not copied or redistributed.",
+        "reference": "https://products.fst.com/medialibrary/materialdatasheets/70 EPDM EP703904_en.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1150
+        },
+        "source_id": "NEW-16",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; ISO 2781 A; the \"Nominal Range\" column prints 1.15 ±0.02",
+          "method": "ISO 2781 A"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 70
+        },
+        "source_id": "NEW-16",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"70 ±5 (Nominal Range column)\"; ASTM D 2240, Shore A",
+          "method": "ASTM D 2240"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_a",
+          "value": 72
+        },
+        "source_id": "NEW-16",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; ASTM D 2240",
+          "method": "ASTM D 2240"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 17000000
+        },
+        "source_id": "NEW-16",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; ISO 37",
+          "method": "ISO 37"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 2.1
+        },
+        "source_id": "NEW-16",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Typical Value\" column; ISO 37",
+          "method": "ISO 37"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}

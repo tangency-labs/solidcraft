@@ -22,20 +22,27 @@ pub struct PartsLibraryParams {
 }
 
 /// Insert a standard part as a new component: seated in holes with a rigid joint each (`at`),
-/// placed at a point (`point`), or at the origin. One undo step.
+/// placed at a point (`point`) or at many (`placements`), or at the origin. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
-    /// countersunk_socket_screw, pan_head_screw, hex_bolt, hex_nut, washer, set_screw, dowel_pin, bearing, hex_bolt_gost,
-    /// socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost, hex_nut_thin_gost, washer_gost,
-    /// washer_large_gost, dowel_pin_gost, hex_cap_screw_inch, hex_nut_inch, washer_sae, washer_uss or
-    /// washer_narrow (ISO 7092 / DIN 433; also taken as iso_7092, din_433 or narrow_washer).
+    /// countersunk_socket_screw, pan_head_screw, hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
+    /// as iso_4035), coupling_nut (DIN 6334; also taken as din_6334),
+    /// hex_nut_flange (ISO 4161; also taken as iso_4161 or flange_nut),
+    /// washer, set_screw, dowel_pin, parallel_pin_unhardened (ISO 2338; also taken as iso_2338),
+    /// bearing, hex_bolt_gost, socket_head_cap_screw_gost, set_screw_gost, hex_nut_gost,
+    /// hex_nut_thin_gost, washer_gost, washer_large_gost, dowel_pin_gost, hex_cap_screw_inch,
+    /// hex_nut_inch, washer_sae, washer_uss, washer_narrow (ISO 7092 / DIN 433; also taken as
+    /// iso_7092, din_433 or narrow_washer), washer_large (ISO 7093-1 / DIN 9021; also taken as
+    /// iso_7093, din_9021 or fender_washer), washer_extra_large (ISO 7094; also taken as iso_7094),
+    /// wood_screw or tee_nut.
     #[serde(deserialize_with = "family")]
     pub family: String,
-    /// The size, as `parts.library` lists it: `M6`, `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
-    /// inch screw or nut, `1/2` for an inch washer. Left out with `at` or `picks`: the size the
-    /// first picked hole was made for.
+    /// The size, as `parts.library` lists it: `M6`, `M10x1` with one of the size's `fine_pitches`
+    /// (hex_bolt, hex_nut, socket_head_cap_screw), `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
+    /// inch screw or nut, `1/2` for an inch washer, `4` for a wood screw. Left out with `at` or
+    /// `picks`: the size the first picked hole was made for.
     #[serde(default, deserialize_with = "size")]
     #[schemars(schema_with = "size_schema")]
     pub size: Option<String>,
@@ -56,13 +63,29 @@ pub struct PartsInsertParams {
     /// With `point`: the direction the part's +Z turns to (default +Z), a non-zero `[x, y, z]`.
     #[serde(default)]
     pub direction: Option<Direction3>,
+    /// Many free poses at once: one component, placed once per item (at most 1000), with no
+    /// joints, in the parent component's frame. Each item is `{point, direction?, x_axis?}` or
+    /// `{matrix}`. Not with `at`, `picks`, `point` or `direction`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 1000))]
+    pub placements: Option<Vec<PartPlacement>>,
+    /// The component the new part goes inside, by id or name (default: the active component).
+    /// Its placements (`point`, `placements`) are in this component's frame.
+    #[serde(default, deserialize_with = "parent")]
+    #[schemars(schema_with = "parent_schema")]
+    pub parent: Option<String>,
     /// The component's name (default: the part's, such as `Socket Head Cap Screw M6x20`).
     #[serde(default)]
     pub name: Option<String>,
     /// Turn the part over from the way it is placed: with `at`, head into the material and shank
-    /// out of the face; with `point`, its +Z against `direction` (default false).
+    /// out of the face; with `point`, its +Z against `direction`; with `placements`, each turned
+    /// over about its own X axis, its +X kept (default false).
     #[serde(default)]
     pub flip: Option<bool>,
+    /// With `at` or `picks`: how far each part is moved out of its face along the hole, in mm, negative into the hole.
+    /// It is its joint's offset, so an expression makes the part follow the parameters it names.
+    #[serde(default)]
+    pub offset: Option<super::joints::JointValue>,
     /// Physical material for the generated solid (default: "Steel").
     #[serde(default)]
     pub material: Option<String>,
@@ -115,6 +138,45 @@ pub struct PartsInsertParams {
     /// thread pitches of protrusion (default false).
     #[serde(default)]
     pub through_bolt: Option<bool>,
+}
+
+/// One free pose of `parts.insert`'s `placements`: `point` with `direction?` and `x_axis?`, or a
+/// `matrix`, in the parent component's frame.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PartPlacement {
+    /// Where the part's seating plane's centre (its origin) goes.
+    #[serde(default)]
+    pub point: Option<Point3>,
+    /// The way the part's +Z points, from the shank's tip toward the head (default `[0, 0, 1]`);
+    /// non-zero.
+    #[serde(default)]
+    pub direction: Option<Direction3>,
+    /// The way the part's +X points, which sets its turn about `direction` (only its part across
+    /// `direction` counts; not parallel to it). Default: the shortest turn from +Z to
+    /// `direction`, as `point` places a single part.
+    #[serde(default)]
+    pub x_axis: Option<Direction3>,
+    /// Instead of `point`, `direction` and `x_axis`: the whole pose as a rigid row-major 3x4 or
+    /// 4x4 matrix, as `occurrence.move`'s `to_matrix` takes it.
+    #[serde(default)]
+    pub matrix: Option<super::component::MatrixParam>,
+}
+
+fn parent<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Number(n) => Ok(Some(n.to_string())),
+        Value::String(s) => Ok(Some(s)),
+        _ => Err(D::Error::custom("`parent` must be a component's id or name")),
+    }
+}
+
+fn parent_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "The component the new part goes inside, by id or name (default: the active component).",
+        "type": ["number", "string", "null"]
+    })
 }
 
 fn hardness_class_schema(_: &mut SchemaGenerator) -> Schema {
@@ -224,6 +286,9 @@ pub struct BoreOrigin {
     pub path: Vec<u64>,
     pub circle: String,
     pub end: String,
+    /// The flat end is reached over widening internal cones from the cylindrical wall.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub past_chamfer: bool,
 }
 
 /// Change an inserted standard part's size or length, rebuilding it in place; its joints keep it
@@ -266,7 +331,7 @@ fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
 
 fn size_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The size, as parts.library lists it (M6, 608 for a bearing, 1/2-13 UNC for an inch screw). Left out with `at` or `picks`: the size the first picked hole was made for.",
+        "description": "The size, as parts.library lists it (M6, M10x1 with one of its fine_pitches, 608 for a bearing, 1/2-13 UNC for an inch screw). Left out with `at` or `picks`: the size the first picked hole was made for.",
         "type": ["string", "null"]
     })
 }
@@ -287,7 +352,7 @@ fn length<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
 
 fn length_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "For screws, bolts, set screws and pins: the length in mm, inch parts too (default: a standard length near 2.5 diameters).",
+        "description": "For screws, bolts, set screws, pins and wood screws: the length in mm, inch parts too (default: a standard length near 2.5 diameters); for a tee nut, its overall height, one of its size's (default: the lowest).",
         "type": ["number", "null"],
         "exclusiveMinimum": 0,
         "maximum": 2000
@@ -381,8 +446,9 @@ pub struct PartFamily {
     pub standard: String,
     /// `metric` or `inch`.
     pub system: String,
-    /// Each size with its dimensions in mm (which depend on the family), and `default_length`
-    /// where the part has a length.
+    /// Each size with its dimensions in mm (which depend on the family), `default_length`
+    /// where the part has a length, and `fine_pitches` (mm) where its standard also has the size
+    /// with a fine pitch: `M10x1` is such a size.
     #[schemars(schema_with = "sizes_schema")]
     pub sizes: Vec<Value>,
     /// The standard lengths (mm), for the families that have one; else `null`.
@@ -418,7 +484,8 @@ pub struct InsertedPart {
     /// With `at`: the first hole's joint.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joint: Option<u64>,
-    /// With `at`: an occurrence per hole, in pick order.
+    /// With `at` or `picks`: an occurrence per hole, in pick order; with `placements`: one per
+    /// placement, in order.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrences: Option<Vec<u64>>,
     /// With `at`: a joint per hole, in pick order.

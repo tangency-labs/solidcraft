@@ -1,0 +1,28 @@
+{
+  "es": {
+    "FINISH FORM": "TERMINAR FORM",
+    "SYMMETRY": "SIMETRÍA",
+    "cmd.drawing_revision": "Añadir revisión del dibujo",
+    "cmd.drawing_revision_table": "Tabla de revisiones",
+    "forms.prototype.finish_first": "Termina o cancela antes el Form",
+    "graphics.device_replaced_fallback": "SolidCraft usa ahora renderizado por software.",
+    "help.drawing.revision": "Añade al dibujo una fila de revisión con la fecha de hoy y, en Dibujado, el nombre que diste la última vez. Úsalo cada vez que cambies el dibujo y lo vuelvas a emitir.",
+    "help.drawing.revision_table": "Coloca en esta hoja la tabla de revisiones del dibujo. Úsalo para mostrar el historial de revisiones del dibujo.",
+    "help.form.prototype.close": "Sale del modo Form sin conservar el Form. El diseño queda como estaba antes de abrirlo.",
+    "help.form.prototype.commit": "Sale del modo Form y ajusta la jaula como CAD: una jaula cerrada se convierte en sólido y una abierta en superficie. Edita después la operación Form para cambiar su forma.",
+    "help.form.prototype.insert_edge": "Añade un bucle de aristas a través de la jaula donde hagas clic. Úsalo para añadir detalle donde la forma necesite más control.",
+    "help.form.prototype.insert_points": "Añade puntos en las aristas de la jaula donde hagas clic. Úsalo para colocar nuevos puntos de control con exactitud.",
+    "help.form.prototype.make_symmetric": "Refleja un lado de la jaula sobre el otro respecto a un plano. Úsalo para hacer simétrica una forma tras editar una mitad.",
+    "help.form.prototype.unweld": "Divide la jaula por las aristas que elijas y deja límites abiertos. Úsalo para separar una pieza o abrir un agujero.",
+    "help.form.prototype.weld": "Une las aristas de borde que elijas para que dos partes abiertas de la jaula pasen a ser una. Úsalo para cerrar un hueco entre piezas Form.",
+    "parameters.drag_name": "Arrastra para reordenar · Doble clic para renombrar",
+    "revision.checked": "Comprobado",
+    "revision.date": "Fecha",
+    "revision.description": "Descripción",
+    "revision.drawn": "Dibujado",
+    "ui.construct_reverse_direction": "Invertir dirección",
+    "ui.construct_reverse_normal": "Invertir normal",
+    "ui.drawing_first.builtin_template_summary": "Disposición de vistas estándar · {paper} · {projection} · Unidades del modelo",
+    "ui.drawing_first.file_template_summary": "Disposición de vistas estándar · {name} · {projection}"
+  }
+}

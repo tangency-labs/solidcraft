@@ -904,7 +904,6 @@ impl SurfaceFailure {
             | Self::NodeHasNoSurface
             | Self::NodeNotSurfaceNode
             | Self::OffsetNestedTooDeep
-            | Self::OperationNotTaken
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
@@ -932,7 +931,9 @@ impl SurfaceFailure {
             | Self::GeneratorNotPlanar
             | Self::IsoCurveKindNotLiftable
             | Self::NoBSplineForm
+            | Self::NoPolarConverter
             | Self::NotACylinder
+            | Self::OperationNotTaken
             | Self::NurbNotAnalytic { .. }
             | Self::PlainVolume
             | Self::PolarConversionImpossible
@@ -976,7 +977,6 @@ impl SurfaceFailure {
             | Self::NoControlPoints
             | Self::NoNonsingularStepoff
             | Self::NoParameterDirection
-            | Self::NoPolarConverter
             | Self::NoTangentTowardDirection
             | Self::NoVolumeInverse
             | Self::NothingLifted
@@ -1033,6 +1033,8 @@ impl SurfaceFailure {
 }
 
 impl core::fmt::Display for SurfaceFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::AltCachesFull => {
@@ -1395,6 +1397,8 @@ impl core::fmt::Display for SurfaceFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a surface routine that fails with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -1403,6 +1407,8 @@ impl crate::SolidError {
     /// is still missing after `made`, the result of the call that was to make it: its
     /// error, when it failed, is the cause.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn surface_nurb_not_made(
         operation: &'static str,
         status: i32,
@@ -1990,7 +1996,7 @@ mod tests {
             (
                 SurfaceFailure::OperationNotTaken,
                 SM_ERR,
-                ErrorKind::InvalidInput,
+                ErrorKind::Unsupported,
             ),
             (
                 SurfaceFailure::LineCrossingSingular,
@@ -2056,7 +2062,7 @@ mod tests {
             (
                 SurfaceFailure::NoPolarConverter,
                 SM_ERR_NULL_POINTER,
-                ErrorKind::Failed,
+                ErrorKind::Unsupported,
             ),
             (SurfaceFailure::NotACylinder, SM_ERR, ErrorKind::Unsupported),
             (

@@ -271,16 +271,16 @@ fn paint_resolved_in(p: &Painter, r: Rect, resolved: Resolved, look: Look, finis
         let Some(pm) = pm else { return };
         let mut image = egui::ColorImage::from_rgba_premultiplied([px as usize, px as usize], pm.data());
         if matches!(finish, Finish::Accent | Finish::AccentGrey | Finish::Neutral) {
-            for pixel in &mut image.pixels {
+            for pixel in image.pixels_mut() {
                 *pixel = split(*pixel, finish);
             }
         }
         if let Finish::Ink(ink) = finish {
-            for pixel in &mut image.pixels {
+            for pixel in image.pixels_mut() {
                 *pixel = ink.gamma_multiply(f32::from(pixel.a()) / 255.0);
             }
         } else if finish == Finish::Greyscale {
-            for pixel in &mut image.pixels {
+            for pixel in image.pixels_mut() {
                 let [r, g, b, a] = pixel.to_array();
                 let y = ((r as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8) as u8;
                 *pixel = Color32::from_rgba_premultiplied(y, y, y, a);

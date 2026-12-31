@@ -1,0 +1,329 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b11": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b2": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b4": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b6": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b9": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b1"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 10.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                45.0,
+                -40.0,
+                -10.0
+              ],
+              "start": [
+                -45.0,
+                -40.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                45.0,
+                40.0,
+                -10.0
+              ],
+              "start": [
+                45.0,
+                -40.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -45.0,
+                40.0,
+                -10.0
+              ],
+              "start": [
+                45.0,
+                40.0,
+                -10.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                -45.0,
+                -40.0,
+                -10.0
+              ],
+              "start": [
+                -45.0,
+                40.0,
+                -10.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 20.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "arc": {
+              "axis": [
+                0.0,
+                0.0,
+                1.0
+              ],
+              "center": [
+                0.0,
+                0.0,
+                0.0
+              ],
+              "end": 6.896285307179586,
+              "radius": 10.0,
+              "reference": [
+                1.0,
+                0.0,
+                0.0
+              ],
+              "start": 0.6131
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b2",
+        "b4"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b5"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [],
+      "op": "extrude",
+      "outputs": [
+        "b8"
+      ],
+      "params": {
+        "cap": true,
+        "corner": "curvature",
+        "direction": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "distance": 12.0,
+        "draft": 0.0,
+        "profile": [
+          {
+            "line": {
+              "end": [
+                35.0,
+                -5.5,
+                0.0
+              ],
+              "start": [
+                0.0,
+                -5.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                35.0,
+                5.5,
+                0.0
+              ],
+              "start": [
+                35.0,
+                -5.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                5.5,
+                0.0
+              ],
+              "start": [
+                35.0,
+                5.5,
+                0.0
+              ]
+            }
+          },
+          {
+            "line": {
+              "end": [
+                0.0,
+                -5.5,
+                0.0
+              ],
+              "start": [
+                0.0,
+                5.5,
+                0.0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "inputs": [
+        "b6",
+        "b9"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b10"
+      ],
+      "params": {
+        "op": "union"
+      }
+    },
+    {
+      "inputs": [
+        "b11"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b13"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b13"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b16"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 19
+            },
+            {
+              "at": [],
+              "index": 8
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          1.5,
+          1.5
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "36165-round-a-rib-s-root-beside-a-boss-seam",
+  "expected": {
+    "body_count": 1,
+    "method": "Plate 72000 + boss 2000 pi + the rib outside the boss, 24 int_0^5.5 (35 - sqrt(100 - y^2)) dy. The upright round's ball centre is at y = 7, x = c = sqrt(11.5^2 - 7^2); it adds, over the rib's height 12, the area between the boss, the rib and its circle. The foot's round adds (1 - pi/4) 1.5^2 (35 - c) along the rib, and between the boss and x = c the integral over y of its height times the gap to the boss or the upright round. All are one-dimensional integrals, taken numerically to 1e-9.",
+    "shells": 1,
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#36165"
+    ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "valid": true,
+    "volume_mm3": 81667.06216110084,
+    "what": "a rib running into a round boss on a plate, its upright edge at the boss and its foot on the plate rounded 1.5 mm, the boss's seam just outside that upright edge: the boss above the rib must stay"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "36165-round-a-rib-s-root-beside-a-boss-seam.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b16"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#36165"
+  ],
+  "traced_ops": [
+    "extrude",
+    "extrude",
+    "boolean_tagged",
+    "extrude",
+    "boolean_tagged",
+    "tagged",
+    "blend_dropping"
+  ],
+  "ungraded": [],
+  "what": "a rib running into a round boss on a plate, its upright edge at the boss and its foot on the plate rounded 1.5 mm, the boss's seam just outside that upright edge: the boss above the rib must stay",
+  "why_not": []
+}

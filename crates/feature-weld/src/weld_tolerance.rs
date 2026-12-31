@@ -42,7 +42,7 @@ impl Family {
 
 /// ISO 5817 / ISO 10042 / ISO 13919-1 quality level; C when the weld names none, as BS EN
 /// 1090-2:2008+A1:2011 does: no execution class given is EXC2 (4.1.2), whose level is C (7.6).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Level {
     B,
     #[default]
@@ -175,6 +175,13 @@ const CONCAVITY_10042: &str = "ISO 10042:2018 Table 1 row 1.13 (5213)";
 const ISO_13920: &str = "ISO 13920:1996 4.2 Table 2, class B";
 const ISO_13919: &str = "ISO 13919-1:2019 Table 1 row 3.2 (508)";
 
+/// The widest root opening a groove weld bridges between plates `t` thick (the thinner): the most
+/// AWS D1.1:2025 7.21.4.2 lets be corrected by welding, twice the thinner plate and at most 20 mm.
+/// Past it a groove weld is refused, naming the gap (W30).
+pub fn butt_gap_past(t: f64) -> f64 {
+    (2.0 * t).min(20.0)
+}
+
 fn band(silent: f64, outside: Option<f64>, source: &'static str, proposed: bool) -> Band {
     Band { silent, outside, refused_past: None, source, proposed, user: false }
 }
@@ -227,6 +234,11 @@ fn fillet_gap_iso(aluminium: bool, level: Level, t: f64, a: f64) -> f64 {
     }
 }
 
+/// The throat a fillet of these legs is judged by in a row written for a: the nominal throat thickness is the height
+/// of the largest isosceles triangle in the section (ISO 2553:2019 3.16), the shorter leg's.
+pub fn throat_of_legs([z1, z2]: [f64; 2]) -> f64 {
+    z1.min(z2) / std::f64::consts::SQRT_2
+}
 /// ISO 5817 row 1.10 (excessive convexity of a fillet, 503) at `level`, for a face `b` wide;
 /// ISO 10042 row 1.12 for `aluminium`: 1.5 mm in place of 1 mm, level D 0.3 b.
 fn convexity_iso(aluminium: bool, level: Level, b: f64) -> f64 {
@@ -289,7 +301,7 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
     let aluminium = family == Family::IsoAluminium;
     let iso = |iso_5817: &'static str, iso_10042: &'static str| if aluminium { iso_10042 } else { iso_5817 };
     Some(match (joint, deviation) {
-        // a root gap (Alexander, 29 Nov): silent within the document's own limit, built with both
+        // a root gap (AlexanderMech, 29 Nov): silent within the document's own limit, built with both
         // legs grown by the whole gap and a notice past it, refused past the standard's last limit
         // (ISO 5817 / ISO 10042 level D; AWS's 5 mm), naming how far to close the gap
         (J::Fillet, D::Gap) => match family {
@@ -328,15 +340,18 @@ pub fn tolerance(family: Family, joint: Joint, deviation: Deviation, sizes: Size
         (J::Fillet | J::Butt | J::Edge, D::Toe) => accuracy(),
         (J::Butt, D::Gap) => {
             // the opening is part of the groove and filled as modelled: no notice up to the most
-            // that AWS lets be corrected by welding before joining, outside past it
-            let past = (2.0 * t).min(20.0);
-            band(
-                past,
-                Some(past),
-                "proposed: filled as modelled; outside past AWS D1.1:2025 7.21.4.2's correction limit (2000: 5.22.4.3), also for \
-                 ISO documents",
-                true,
-            )
+            // that AWS lets be corrected by welding before joining, outside and refused past it
+            let past = butt_gap_past(t);
+            Band {
+                refused_past: Some(past),
+                ..band(
+                    past,
+                    Some(past),
+                    "proposed: filled as modelled; outside past AWS D1.1:2025 7.21.4.2's correction limit (2000: 5.22.4.3), also for \
+                     ISO documents",
+                    true,
+                )
+            }
         }
         (J::Butt | J::Edge | J::Plug, D::Tilt) => angle(l),
         (J::Butt, D::Drift) => {

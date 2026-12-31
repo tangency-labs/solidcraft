@@ -49,6 +49,8 @@
       <string>Example Corp</string>
       <key>SettingsProfile</key>
       <string>/Library/Application Support/Example Corp/solidcraft-profile.json</string>
+      <key>UpdateMaxVersion</key>
+      <string>0.56.0</string>
       <key>UpdateFeedUrl</key>
       <string>https://updates.example.org/solidcraft/latest.json</string>
     </dict>

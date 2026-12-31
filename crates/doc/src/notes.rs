@@ -7,7 +7,9 @@
 //! listed under the plane, hidden with it and removed with it. It stays a screen-facing callout.
 
 use cad_values::Vec3;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::ids::ObjectId;
 
 /// Longest text a note may hold (characters).
 pub const MAX_NOTE_CHARS: usize = 4000;
@@ -16,7 +18,8 @@ pub const MAX_NOTE_CHARS: usize = 4000;
 /// its projection. The callout always faces the screen because it is drawn in screen space.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Note {
-    pub id: u64,
+    #[serde(deserialize_with = "read_numbered_note_id")]
+    pub id: ObjectId,
     /// The point the note is anchored to (design coordinates, mm).
     pub anchor: Vec3,
     /// The note's text (may span lines).
@@ -30,10 +33,70 @@ pub struct Note {
     /// The annotation plane it lies on, one of its component's, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// The colour its callout is filled with; without one it has the panel's.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_color")]
+    pub color: Option<NoteColor>,
+}
+
+/// The colours a note can have, to tell important, open and done ones apart at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteColor {
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl NoteColor {
+    /// Every colour, in the order they are offered.
+    pub const ALL: [NoteColor; 6] = [NoteColor::Red, NoteColor::Orange, NoteColor::Yellow, NoteColor::Green, NoteColor::Blue, NoteColor::Purple];
+
+    /// Its name in the commands and in a design file.
+    pub fn name(self) -> &'static str {
+        match self {
+            NoteColor::Red => "red",
+            NoteColor::Orange => "orange",
+            NoteColor::Yellow => "yellow",
+            NoteColor::Green => "green",
+            NoteColor::Blue => "blue",
+            NoteColor::Purple => "purple",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<NoteColor> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// The full hue (sRGB); the callout's fill is mixed from it and the theme's panel.
+    pub fn hue(self) -> [u8; 3] {
+        match self {
+            NoteColor::Red => [214, 69, 65],
+            NoteColor::Orange => [230, 135, 40],
+            NoteColor::Yellow => [235, 205, 50],
+            NoteColor::Green => [70, 165, 85],
+            NoteColor::Blue => [65, 130, 220],
+            NoteColor::Purple => [150, 95, 205],
+        }
+    }
+}
+
+/// A colour this version doesn't know, whatever its form, leaves the note without one rather than refusing the design.
+fn read_color<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<NoteColor>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?.as_str().and_then(NoteColor::from_name))
 }
 
 fn is_root(component: &u64) -> bool {
     *component == 0
+}
+
+// A note's or bend note's id loads only as a whole number, as before notes held an ObjectId: no
+// version writes a text id yet. This refusal stays until the stage that gives notes random ids
+// (#1017).
+pub(crate) fn read_numbered_note_id<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
+    u64::deserialize(d).map(ObjectId::numbered)
 }
 
 impl Note {
@@ -48,7 +111,15 @@ mod tests {
     use super::*;
 
     fn note(id: u64) -> Note {
-        Note { id, anchor: Vec3::new(1.0, 2.0, 3.0), text: format!("Check clearance here.\nLine {id}"), hidden: false, component: 0, plane: None }
+        Note {
+            id: ObjectId::numbered(id),
+            anchor: Vec3::new(1.0, 2.0, 3.0),
+            text: format!("Check clearance here.\nLine {id}"),
+            hidden: false,
+            component: 0,
+            plane: None,
+            color: None,
+        }
     }
 
     #[test]
@@ -56,12 +127,13 @@ mod tests {
         let mut doc = crate::Document::new("Noted");
         doc.notes.push(note(1));
         doc.notes.push(Note {
-            id: 2,
+            id: ObjectId::numbered(2),
             anchor: Vec3::new(-4.0, 0.0, 6.5),
             text: "Adjust after the test print".into(),
             hidden: true,
             component: 3,
             plane: Some(7),
+            color: Some(NoteColor::Green),
         });
         let json = serde_json::to_string(&doc).unwrap();
         let back: crate::Document = serde_json::from_str(&json).unwrap();
@@ -69,6 +141,22 @@ mod tests {
         assert_eq!(back.notes.len(), 2);
         assert!(back.notes[1].hidden);
         assert_eq!((back.notes[1].component, back.notes[1].plane), (3, Some(7)));
+        assert_eq!((back.notes[0].color, back.notes[1].color), (None, Some(NoteColor::Green)));
+    }
+
+    #[test]
+    fn a_note_color_this_version_does_not_know_opens_as_none() {
+        for color in NoteColor::ALL {
+            let saved = serde_json::to_value(Note { color: Some(color), ..note(1) }).unwrap();
+            assert_eq!(saved["color"], color.name());
+            assert_eq!(serde_json::from_value::<Note>(saved).unwrap().color, Some(color));
+        }
+        let mut saved = serde_json::to_value(note(1)).unwrap();
+        assert!(saved.get("color").is_none(), "a note without a color saves as before");
+        for unknown in [serde_json::json!("teal"), serde_json::json!([1, 2, 3]), serde_json::Value::Null] {
+            saved["color"] = unknown;
+            assert_eq!(serde_json::from_value::<Note>(saved.clone()).unwrap(), note(1));
+        }
     }
 
     #[test]

@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1400" height="760" viewBox="0 0 1400 760">
+  <title>mesh-reduce-edge-uses</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <rect id="background" x="0" y="0" width="1400" height="760" fill="#ffffff"/>
+    <text transform="matrix(1 0 0 1 50 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">Before (main): the sliver is the only partner of three edge uses</tspan></text>
+    <text transform="matrix(1 0 0 1 750 40)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="20" font-weight="bold" fill="#000000"><tspan x="0" y="0">After (this fix): (b, a, d) is cut at m</tspan></text>
+    <polygon points="70,382 340,382 70,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="610,382 610,112 340,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="340,382 296,247 70,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="296,247 340,112 70,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="340,112 340,382 610,382" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="340,382 340,112 296,247" fill="#dce9f5" stroke="#999999" stroke-width="1.5" stroke-linejoin="round"/>
+    <line x1="310.76" y1="327.77" x2="295.41" y2="280.68" fill="none" stroke="#000000" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="291.38,268.32 300.64,278.97 290.18,282.38" fill="#000000" stroke="#000000" stroke-linejoin="round"/>
+    <line x1="295.42" y1="213.29" x2="315.21" y2="152.56" fill="none" stroke="#000000" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="319.24,140.2 320.44,154.26 309.98,150.85" fill="#000000" stroke="#000000" stroke-linejoin="round"/>
+    <line x1="351" y1="175.75" x2="351" y2="320.81" fill="none" stroke="#000000" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="351,333.81 345.5,320.81 356.5,320.81" fill="#000000" stroke="#000000" stroke-linejoin="round"/>
+    <line x1="332" y1="311.33" x2="332" y2="195.67" fill="none" stroke="#999999" stroke-width="2.5" stroke-miterlimit="10" stroke-dasharray="7 5"/>
+    <polygon points="332,182.67 337.5,195.67 326.5,195.67" fill="#999999" stroke="#999999" stroke-linejoin="round"/>
+    <line x1="328.69" y1="172.52" x2="311.75" y2="224.48" fill="none" stroke="#999999" stroke-width="2.5" stroke-miterlimit="10" stroke-dasharray="7 5"/>
+    <polygon points="307.72,236.84 306.52,222.78 316.98,226.19" fill="#999999" stroke="#999999" stroke-linejoin="round"/>
+    <line x1="307.72" y1="257.16" x2="324.66" y2="309.12" fill="none" stroke="#999999" stroke-width="2.5" stroke-miterlimit="10" stroke-dasharray="7 5"/>
+    <polygon points="328.69,321.48 319.43,310.83 329.89,307.42" fill="#999999" stroke="#999999" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 483 287)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(b, a, d)</tspan></text>
+    <line x1="410" y1="172" x2="326" y2="239" fill="none" stroke="#999999" stroke-width="1.2" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 414 162)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">sliver (a, b, m), zero area,</tspan></text>
+    <text transform="matrix(1 0 0 1 414 181)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">drawn widened</tspan></text>
+    <line x1="223.2" y1="315.4" x2="275.2" y2="279.4" fill="none" stroke="#999999" stroke-width="1.2" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 215.2 331.4)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(a, m, c)</tspan></text>
+    <text transform="matrix(1 0 0 1 205.8 147.1)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(m, b, c)</tspan></text>
+    <circle cx="340" cy="382" r="4.5" fill="#000000"/>
+    <circle cx="340" cy="112" r="4.5" fill="#000000"/>
+    <circle cx="70" cy="112" r="4.5" fill="#000000"/>
+    <circle cx="610" cy="382" r="4.5" fill="#000000"/>
+    <circle cx="296" cy="247" r="4.5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 340 404)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">a (10, 10)</tspan></text>
+    <text transform="matrix(1 0 0 1 340 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">b (10, 0)</tspan></text>
+    <text transform="matrix(1 0 0 1 70 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">c (0, 0)</tspan></text>
+    <text transform="matrix(1 0 0 1 610 404)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">d (20, 10)</tspan></text>
+    <text transform="matrix(1 0 0 1 284 245)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="end"><tspan x="0" y="0">m (10, 5)</tspan></text>
+    <polygon points="770,382 1040,382 770,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="1310,382 1310,112 1040,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="1040,382 1040,247 770,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="1040,247 1040,112 770,112" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="1040,382 1310,382 1040,247" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <polygon points="1310,382 1040,112 1040,247" fill="#f0f0f0" stroke="#555555" stroke-width="1.5" stroke-linejoin="round"/>
+    <line x1="1310" y1="382" x2="1040" y2="247" fill="none" stroke="#1f6fb2" stroke-width="3" stroke-miterlimit="10"/>
+    <line x1="1229.42" y1="354.01" x2="1096.61" y2="287.6" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1084.98,281.79 1099.07,282.69 1094.15,292.52" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <line x1="1051" y1="281.79" x2="1051" y2="341.01" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1051,354.01 1045.5,341.01 1056.5,341.01" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <line x1="1051" y1="154.82" x2="1051" y2="210.94" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1051,223.94 1045.5,210.94 1056.5,210.94" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <line x1="1083.53" y1="256.46" x2="1210.14" y2="319.77" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1221.76,325.58 1207.68,324.69 1212.6,314.85" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <line x1="1029" y1="339.18" x2="1029" y2="283.06" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1029,270.06 1034.5,283.06 1023.5,283.06" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <line x1="1029" y1="212.21" x2="1029" y2="152.99" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="1029,139.99 1034.5,152.99 1023.5,152.99" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 1067 371.2)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">(a, d, m)</tspan></text>
+    <text transform="matrix(1 0 0 1 1207.4 206.5)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(d, b, m)</tspan></text>
+    <line x1="1195.2" y1="385.6" x2="1245.2" y2="349.6" fill="none" stroke="#999999" stroke-width="1.2" stroke-miterlimit="10"/>
+    <text transform="matrix(1 0 0 1 1190.2 400.6)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">new edge d–m</tspan></text>
+    <text transform="matrix(1 0 0 1 979.25 284.8)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(a, m, c)</tspan></text>
+    <text transform="matrix(1 0 0 1 905.8 147.1)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">(m, b, c)</tspan></text>
+    <circle cx="1040" cy="382" r="4.5" fill="#000000"/>
+    <circle cx="1040" cy="112" r="4.5" fill="#000000"/>
+    <circle cx="770" cy="112" r="4.5" fill="#000000"/>
+    <circle cx="1310" cy="382" r="4.5" fill="#000000"/>
+    <circle cx="1040" cy="247" r="4.5" fill="#000000"/>
+    <text transform="matrix(1 0 0 1 1040 404)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">a (10, 10)</tspan></text>
+    <text transform="matrix(1 0 0 1 1040 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">b (10, 0)</tspan></text>
+    <text transform="matrix(1 0 0 1 770 96)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">c (0, 0)</tspan></text>
+    <text transform="matrix(1 0 0 1 1310 404)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000" text-anchor="middle"><tspan x="0" y="0">d (20, 10)</tspan></text>
+    <text transform="matrix(1 0 0 1 1050 233)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" fill="#000000"><tspan x="0" y="0">m (10, 5)</tspan></text>
+    <text transform="matrix(1 0 0 1 50 440)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Edge uses along a–b, each needing one oppositely wound partner:</tspan></text>
+    <text transform="matrix(1 0 0 1 50 465)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   a→m in (a, m, c)   pairs   m→a in the sliver</tspan></text>
+    <text transform="matrix(1 0 0 1 50 490)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   m→b in (m, b, c)   pairs   b→m in the sliver</tspan></text>
+    <text transform="matrix(1 0 0 1 50 515)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   b→a in (b, a, d)    pairs   a→b in the sliver</tspan></text>
+    <text transform="matrix(1 0 0 1 50 540)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">main drops every zero-area triangle first, so these three uses</tspan></text>
+    <text transform="matrix(1 0 0 1 50 565)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">are left with no partner (marked), and the mesh is refused:</tspan></text>
+    <text transform="matrix(1 0 0 1 50 590)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">“removing zero-area triangles would expose a boundary edge</tspan></text>
+    <text transform="matrix(1 0 0 1 50 615)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">at input index 193 (zero-based), vertices [1, 11, 98]”</tspan></text>
+    <text transform="matrix(1 0 0 1 750 440)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(b, a, d) becomes (a, d, m) and (d, b, m); the sliver is gone:</tspan></text>
+    <text transform="matrix(1 0 0 1 750 465)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   a→m in (a, m, c)   pairs   m→a in (a, d, m)</tspan></text>
+    <text transform="matrix(1 0 0 1 750 490)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   m→b in (m, b, c)   pairs   b→m in (d, b, m)</tspan></text>
+    <text transform="matrix(1 0 0 1 750 515)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">   d→m in (a, d, m)   pairs   m→d in (d, b, m)</tspan></text>
+    <text transform="matrix(1 0 0 1 750 540)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">m lies on a–b, so the two pieces cover exactly the area of</tspan></text>
+    <text transform="matrix(1 0 0 1 750 565)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">(b, a, d): still 194 triangles, closed, volume 64000 mm³.</tspan></text>
+    <text transform="matrix(1 0 0 1 750 590)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Reduction then runs on this mesh as on any other.</tspan></text>
+    <line x1="50" y1="670" x2="87" y2="670" fill="none" stroke="#1f6fb2" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="100,670 87,675.5 87,664.5" fill="#1f6fb2" stroke="#1f6fb2" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 110 676)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">edge use, in its triangle&apos;s winding</tspan></text>
+    <line x1="400" y1="670" x2="437" y2="670" fill="none" stroke="#000000" stroke-width="2.5" stroke-miterlimit="10"/>
+    <polygon points="450,670 437,675.5 437,664.5" fill="#000000" stroke="#000000" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 460 676)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">use left without a partner</tspan></text>
+    <line x1="680" y1="670" x2="717" y2="670" fill="none" stroke="#999999" stroke-width="2.5" stroke-miterlimit="10" stroke-dasharray="7 5"/>
+    <polygon points="730,670 717,675.5 717,664.5" fill="#999999" stroke="#999999" stroke-linejoin="round"/>
+    <text transform="matrix(1 0 0 1 740 676)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">use of the dropped sliver</tspan></text>
+    <text transform="matrix(1 0 0 1 960 676)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">Bottom face z = 0 of the issue&apos;s 40 mm cube (mm), seen from</tspan></text>
+    <text transform="matrix(1 0 0 1 960 696)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="12" fill="#000000"><tspan x="0" y="0">outside: every triangle runs counter-clockwise here.</tspan></text>
+    <text transform="matrix(1 0 0 1 700 735)" x="0" y="0" xml:space="preserve" font-family="Helvetica, sans-serif" font-size="14" font-weight="bold" fill="#000000" text-anchor="middle"><tspan x="0" y="0">The zero-area sliver (a, b, m) pairs three edge uses; dropping it opens the mesh, cutting (b, a, d) at m re-pairs them all.</tspan></text>
+  </g>
+</svg>
