@@ -16,7 +16,7 @@
     "sketch_text.missing_characters": "Esta fuente no tiene {characters}",
     "sketch_text.missing_characters_fonts": "Esta fuente no tiene {characters}. Disponible en: {fonts}",
     "sketch_text.missing_characters_no_font": "Esta fuente no tiene {characters}. No se encontró ninguna fuente instalada que los tenga; elige un archivo de fuente",
-    "ui.capture_position.handles_on": "Tiradores activados",
+    "ui.capture_position.handles_on": "Tiradores en",
     "ui.model_gdt.cylindricity_on_plane": "Esta cara es plana. La cilindricidad controla una superficie cilíndrica.",
     "ui.model_gdt.flatness_on_cylinder": "Esta cara es cilíndrica. La planitud controla una superficie plana.",
     "ui.model_gdt.roundness_on_plane": "Esta cara es plana. La redondez controla una sección transversal circular."
