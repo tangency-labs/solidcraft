@@ -675,10 +675,18 @@ enum CalloutDrag {
     Cancelled,
 }
 
+/// The callout the button went down on last. egui names it as dragged only once it has moved.
+#[derive(Clone, Copy, Default)]
+struct PressedCallout(Option<egui::Id>);
+
 /// Keep the pointer captured until release. A repeated Escape belongs to the
 /// same drag, and release in the very frame of Escape must not save a move.
 pub(crate) fn cancel_drag(ctx: &egui::Context) -> bool {
-    let Some(id) = ctx.dragged_id().or_else(|| ctx.drag_stopped_id()) else { return false };
+    let pressed = || {
+        let PressedCallout(id) = ctx.data(|d| d.get_temp(egui::Id::NULL))?;
+        id.filter(|id| ctx.read_response(*id).is_some_and(|r| r.is_pointer_button_down_on()))
+    };
+    let Some(id) = ctx.dragged_id().or_else(|| ctx.drag_stopped_id()).or_else(pressed) else { return false };
     ctx.data_mut(|d| {
         if d.get_temp::<CalloutDrag>(id).is_none() {
             return false;
@@ -699,7 +707,10 @@ fn place_label(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Op
     }
     // Global shortcuts run before this panel, even on the first frame of a drag.
     if r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
-        ui.data_mut(|d| d.insert_temp(id, CalloutDrag::Pressed));
+        ui.data_mut(|d| {
+            d.insert_temp(id, CalloutDrag::Pressed);
+            d.insert_temp(egui::Id::NULL, PressedCallout(Some(id)));
+        });
     }
     let drag = if r.drag_stopped() || r.clicked() {
         ui.data_mut(|d| d.remove_temp::<CalloutDrag>(id))

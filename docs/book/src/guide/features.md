@@ -131,7 +131,9 @@ can't be measured any more says why and shows no number.
 
 Properties has the same button next to the mass, the volume, the surface area, the centers and the
 moments of inertia. A kept value can be used in an expression of a later step: `Mass_1 / 2`, or
-`Balance.x` for one coordinate of a center kept as `Balance`.
+`Balance.x` for one coordinate of a center kept as `Balance`. Components are placed after every step,
+so a component with others placed in it gives expressions its mass, volume and surface area only. Its
+centers and moments of inertia are kept and listed, and the row says why they can't be used.
 
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
