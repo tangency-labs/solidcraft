@@ -1670,7 +1670,16 @@ fn moved_with_fillets(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
-            let found = exec.collect(k, b, &[picked], tol)?;
+            let found = match exec.collect(k, b, &[picked], tol) {
+                Ok(found) => found,
+                Err(e) if !e.is_cancelled() && angle != 0.0 => {
+                    if let Some(refused) = faces_move_refused(&exec) {
+                        return Ok(Err(refused));
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             if found.is_empty() {
                 return Ok(Ok(false));
             }
@@ -1693,7 +1702,14 @@ fn moved_with_fillets(
                     return Ok(Ok(false));
                 }
             }
-            exec.move_onto(k, b, &[picked], vec![surface.copy(k)?])?;
+            if let Err(e) = exec.move_onto(k, b, &[picked], vec![surface.copy(k)?]) {
+                if !e.is_cancelled() && angle != 0.0 {
+                    if let Some(refused) = faces_move_refused(&exec) {
+                        return Ok(Err(refused));
+                    }
+                }
+                return Err(e);
+            }
             let moved = std::mem::take(b);
             let made = match contract {
                 Contract::Proved => replace_keeping(k, b, moved, expect, kept)?,
