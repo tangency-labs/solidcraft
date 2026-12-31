@@ -10,9 +10,9 @@
     "weld_presets.save": "Save new",
     "weld_presets.scope": "Saved in your profile for all projects.",
     "weld_presets.select": "Select a preset",
-    "weld_presets.star": "☆ Pin to top",
+    "weld_presets.star": "Pin to top",
     "weld_presets.title": "Personal presets",
-    "weld_presets.unstar": "★ Unpin",
+    "weld_presets.unstar": "Unpin",
     "weld_presets.unsupported": "This preset has settings that this version cannot use."
   },
   "ar": {
@@ -26,9 +26,9 @@
     "weld_presets.save": "حفظ كجديد",
     "weld_presets.scope": "محفوظ في ملفك الشخصي لكل المشاريع.",
     "weld_presets.select": "اختر إعدادًا مسبقًا",
-    "weld_presets.star": "☆ تثبيت في الأعلى",
+    "weld_presets.star": "تثبيت في الأعلى",
     "weld_presets.title": "الإعدادات المسبقة الشخصية",
-    "weld_presets.unstar": "★ إلغاء التثبيت",
+    "weld_presets.unstar": "إلغاء التثبيت",
     "weld_presets.unsupported": "يحتوي هذا الإعداد المسبق على إعدادات لا يستطيع هذا الإصدار استخدامها."
   },
   "he": {
@@ -42,9 +42,9 @@
     "weld_presets.save": "שמירה כחדשה",
     "weld_presets.scope": "נשמר בפרופיל שלך לכל הפרויקטים.",
     "weld_presets.select": "בחירת הגדרה מוכנה",
-    "weld_presets.star": "☆ הצמדה לראש הרשימה",
+    "weld_presets.star": "הצמדה לראש הרשימה",
     "weld_presets.title": "הגדרות מוכנות אישיות",
-    "weld_presets.unstar": "★ ביטול ההצמדה",
+    "weld_presets.unstar": "ביטול ההצמדה",
     "weld_presets.unsupported": "בהגדרה המוכנה הזו יש הגדרות שהגרסה הזו אינה יכולה להשתמש בהן."
   },
   "ja": {
@@ -58,9 +58,9 @@
     "weld_presets.save": "新規保存",
     "weld_presets.scope": "すべてのプロジェクトで使えるようにプロファイルに保存します。",
     "weld_presets.select": "プリセットを選択",
-    "weld_presets.star": "☆ 先頭に固定",
+    "weld_presets.star": "先頭に固定",
     "weld_presets.title": "個人用プリセット",
-    "weld_presets.unstar": "★ 固定を解除",
+    "weld_presets.unstar": "固定を解除",
     "weld_presets.unsupported": "このプリセットには、このバージョンで使用できない設定が含まれています。"
   },
   "vi": {
@@ -74,9 +74,9 @@
     "weld_presets.save": "Lưu mới",
     "weld_presets.scope": "Được lưu trong hồ sơ cá nhân của bạn cho tất cả dự án.",
     "weld_presets.select": "Chọn một mẫu thiết lập sẵn",
-    "weld_presets.star": "☆ Ghim lên đầu",
+    "weld_presets.star": "Ghim lên đầu",
     "weld_presets.title": "Mẫu thiết lập sẵn cá nhân",
-    "weld_presets.unstar": "★ Bỏ ghim",
+    "weld_presets.unstar": "Bỏ ghim",
     "weld_presets.unsupported": "Mẫu thiết lập sẵn này có các thiết lập mà phiên bản này không dùng được."
   },
   "zh": {
@@ -90,9 +90,9 @@
     "weld_presets.save": "另存为新预设",
     "weld_presets.scope": "保存在您的配置中，适用于所有项目。",
     "weld_presets.select": "选择预设",
-    "weld_presets.star": "☆ 置顶",
+    "weld_presets.star": "置顶",
     "weld_presets.title": "个人预设",
-    "weld_presets.unstar": "★ 取消置顶",
+    "weld_presets.unstar": "取消置顶",
     "weld_presets.unsupported": "此预设包含当前版本无法使用的设置。"
   },
   "de": {
@@ -106,9 +106,9 @@
     "weld_presets.save": "Als neue Vorlage speichern",
     "weld_presets.scope": "In Ihrem Profil gespeichert und für alle Projekte verfügbar.",
     "weld_presets.select": "Vorlage auswählen",
-    "weld_presets.star": "☆ Oben anheften",
+    "weld_presets.star": "Oben anheften",
     "weld_presets.title": "Persönliche Vorlagen",
-    "weld_presets.unstar": "★ Lösen",
+    "weld_presets.unstar": "Lösen",
     "weld_presets.unsupported": "Diese Vorlage enthält Einstellungen, die diese Version nicht verwenden kann."
   },
   "ko": {
@@ -122,9 +122,9 @@
     "weld_presets.save": "새로 저장",
     "weld_presets.scope": "모든 프로젝트에서 쓸 수 있도록 사용자 프로필에 저장됩니다.",
     "weld_presets.select": "프리셋 선택",
-    "weld_presets.star": "☆ 맨 위에 고정",
+    "weld_presets.star": "맨 위에 고정",
     "weld_presets.title": "개인 프리셋",
-    "weld_presets.unstar": "★ 고정 해제",
+    "weld_presets.unstar": "고정 해제",
     "weld_presets.unsupported": "이 프리셋에는 이 버전에서 사용할 수 없는 설정이 있습니다."
   }
 }

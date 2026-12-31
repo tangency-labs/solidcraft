@@ -7067,6 +7067,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "solid.sweep: Direction",
             "surface.ruled: Direction",
             "surface.sweep: Direction",
+            "weld.part.library: ui.weld_part.direction",
+            "weld.part.place: ui.weld_part.direction",
         ],
         "the fields for a direction"
     );

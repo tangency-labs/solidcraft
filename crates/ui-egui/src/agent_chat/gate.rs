@@ -1469,6 +1469,7 @@ mod tests {
             "tab.window.set_options",
             "ui.appBarCustomize",
             "ui.assistant",
+            "ui.dialog_apply",
             "ui.dialog_ok",
             "ui.palette",
             "ui.toggle_visibility",

@@ -19,7 +19,7 @@ use crate::SolveApp;
 use crate::dialogs::Kind;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::length_input;
-use crate::selection::{AXES, EDGES, FACES, POINTS, SelInput};
+use crate::selection::{EDGES, FACES, POINTS, SelInput};
 use crate::tool_form::{Accessory, Content, Field, Report};
 
 const PLACE: &str = "weld.part.place";
@@ -433,7 +433,7 @@ fn fresh(app: &SolveApp, lib: Arc<Vec<PartKind>>) -> WeldPart {
 }
 
 fn direction_input() -> SelInput {
-    SelInput::new(DIRECTION, EDGES | AXES, false).tip("ui.weld_part.direction_tip").follows_control()
+    SelInput::direction(DIRECTION).tip("ui.weld_part.direction_tip").follows_control()
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {

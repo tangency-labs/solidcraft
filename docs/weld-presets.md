@@ -11,7 +11,7 @@ around of a ring, both sides of an X groove. A changed preset shows `* ` before 
 settings over it, and putting the settings back takes the mark away. **Rename** and **Delete** act on the
 chosen preset only; welds already made never change.
 
-**☆ Pin to top** stars the chosen preset: starred presets are listed first. **★ Unpin** takes the star off.
+**Pin to top** stars the chosen preset: starred presets are listed first. **Unpin** takes the star off.
 
 A preset keeps what **Weld Like This** takes of a weld: type, sizes, face, groove, sides, ends, intermittent
 lengths, passes, process, quality, WPS, filler, testing note, tail text, symbol look and bead colour. It
