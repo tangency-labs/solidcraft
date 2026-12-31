@@ -1,1 +1,0 @@
-blend: the pieces a round or chamfer fills are joined and cut with the same boolean, which now takes a body whose solids touch at faces a few solids at a time where the result was refused, left open or short of material (#39345)

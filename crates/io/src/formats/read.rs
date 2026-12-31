@@ -45,7 +45,7 @@ pub struct ReadOptions {
     pub reader: StepReader,
     /// Only this body occurrence of a STEP file.
     pub body_index: Option<usize>,
-    /// How STEP text is read: a file read again keeps the reading its import was made with.
+    /// How a STEP file's text is read: as a new import, or as one an older design holds.
     pub step_mode: solidcraft_kernel::StepReadMode,
     /// Millimetres in one of the file's units, for a file that does not say its own.
     pub mm_per_unit: f64,

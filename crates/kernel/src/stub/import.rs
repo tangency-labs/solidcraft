@@ -8,10 +8,10 @@
 
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind};
-use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportCheckWait, ImportIssue, IssueKind, StepNode};
+use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords, StepReadMode};
 
-use crate::{Body, KernelError, Result, StepImport, StepReadMode};
+use crate::{Body, KernelError, Result, StepImport};
 
 use super::NO_KERNEL;
 
@@ -246,12 +246,27 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
     unread("STEP import")
 }
 
-/// [`step_import_selection_shared`] read as `mode` says: refused.
+/// [`step_import_selection_shared`] reading the text as `mode` says: refused.
 ///
 /// # Errors
 /// Always: no kernel.
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<Arc<StepImport>> {
     let _ = (text, body_index, mode);
+    unread("STEP import")
+}
+
+/// The STEP text a design keeps, read as the design (`saved`: its product tree) was made from it:
+/// refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_of_design(
+    text: &str,
+    workers: Option<usize>,
+    body_index: Option<usize>,
+    mode: StepReadMode,
+    saved: &[StepNode],
+) -> Result<Arc<StepImport>> {
     unread("STEP import")
 }
 
@@ -392,6 +407,14 @@ pub fn step_check_memory(len: usize) -> std::result::Result<(), solidcraft_kerne
     Ok(())
 }
 
+/// Check an emitted AP242 exchange for duplicate uncertainty names.
+///
+/// # Errors
+/// The stub has no STEP reader.
+pub fn step_check_uncertainty(text: &str, expected: crate::Ap242Edition) -> Result<()> {
+    unread("STEP uncertainty check")
+}
+
 /// Keep this process's converted imports in `store`: the stub converts none, so none are kept or
 /// found.
 pub fn set_import_store(store: Option<Arc<dyn solidcraft_kernel_api::import::ImportStore>>) {}
@@ -408,6 +431,11 @@ pub fn wait_for_kept_imports() {}
 
 /// [`wait_for_kept_imports`] for a program about to end: nothing to wait for in the stub build.
 pub fn finish_kept_imports() {}
+
+/// Text of drawn annotations. The stub build reads no STEP.
+pub fn step_read_callout_text(text: &str) -> Result<Vec<solidcraft_kernel_api::step_export::CalloutEvidence>> {
+    Err(KernelError::Failed(format!("STEP PMI: {NO_KERNEL}")))
+}
 
 /// The semantic PMI of `text`, the STEP file `bodies` were imported from.
 ///
