@@ -405,7 +405,11 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
         let named = |why: String| KernelError::Invalid(format!("{}: {why}", entry.name));
-        let own_form = write_own_form(entry.body).map_err(|e| named(e.to_string()))?;
+        let own_form = write_own_form(entry.body).map_err(|e| match e {
+            // The person's own Cancel is no fault of the body.
+            KernelError::Stopped(_) => e,
+            e => named(e.to_string()),
+        })?;
         if own_form.is_none() {
             entry.body.require_brep("linked design body")?;
         }

@@ -2969,6 +2969,25 @@ fn execute_checks_its_expect_like_batch() {
     assert!(rel(volume(&mut s), 23000.0) < 1e-9);
 }
 
+/// Two holes moved apart about a plate's middle keep its volume, area, box, face count and centre
+/// of mass: the report's inertia is all that shows the change.
+#[test]
+fn batch_report_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let widen = json!({"command": "parameters.change", "params": {"name": "s", "expression": "26 mm"}});
+    let r = tool(&mut s, "batch", json!({"report": true, "commands": [widen]}));
+    let report = &r["report"];
+    assert_eq!(report["changed"], true, "{report}");
+    let changed = &report["bodies"]["changed"][0];
+    assert!(changed.get("volume_mm3").is_none() && changed.get("center_of_mass").is_none(), "{report}");
+    let iyy = |k: &str| changed["inertia_g_mm2"][k][1][1].as_f64().unwrap();
+    assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
+}
+
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
@@ -4709,8 +4728,9 @@ fn bridged_screenshot_fit_fits_once_after_the_view() {
 
 /// #39798: a server without `--allow-path` follows the app's open design, whose folder only the
 /// app knows. A picture the app wrote there comes back instead of a refusal, while the folder does
-/// not become one of the server's own. A file that is not a picture is never handed over, and a
-/// server with `--allow-path` still refuses.
+/// not become one of the server's own. The Assistant's server, started with the Assistant's working
+/// folder, does the same, and still reads no script elsewhere. A file that is not a picture is never
+/// handed over, and a server with another `--allow-path` still refuses.
 #[test]
 fn a_bridged_screenshot_beside_the_open_design_comes_back() {
     use solidcraft_engine::io::vfs;
@@ -4748,11 +4768,18 @@ fn a_bridged_screenshot_beside_the_open_design_comes_back() {
         })
     };
     let follows = || crate::agent_scope_with(None, []);
-    for source in ["window", "model"] {
-        let reply = shoot(&mut remote, follows(), &shot, source);
+    let work = solidcraft_engine::recovery::assistant_dir();
+    std::fs::create_dir_all(&work).unwrap();
+    let assistants = || crate::agent_scope_with(None, [work.clone()]);
+    for (source, scope) in [("window", follows()), ("model", follows()), ("window", assistants()), ("model", assistants())] {
+        let reply = shoot(&mut remote, scope, &shot, source);
         assert_ne!(reply["isError"], true, "{source}: {reply}");
         assert!(reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{source}: {reply}");
     }
+    let script = other.join("steps.json").to_string_lossy().to_string();
+    std::fs::write(&script, r#"{"commands": [{"command": "file.new"}]}"#).unwrap();
+    let reply = vfs::scoped(Some(assistants()), || crate::tools::call_tool(&mut remote, "batch", &json!({"path": script})));
+    assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
     let reply = shoot(&mut remote, follows(), &text, "model");
     assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
     // In the server's own folder the app's other formats still come back.
@@ -6916,7 +6943,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
     }
     assert!(properties["path"]["description"].as_str().unwrap().contains(".kicad_pcb"), "{properties}");
     let text = open["description"].as_str().unwrap();
-    assert!(text.contains("KiCad") && text.contains("`execute` with `doc.open`") && text.contains("--allow-path"), "{text}");
+    assert!(text.contains("KiCad") && text.contains("`execute` with `doc.open`") && text.contains("limited to some folders"), "{text}");
     // A board opens with the options, as `execute` with `doc.open` opens it.
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-kicad-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
