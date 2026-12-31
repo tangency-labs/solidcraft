@@ -1714,21 +1714,21 @@ fn edge_geom(
     })
 }
 
-/// Edge `e` of `body` (its index in the body's edge order) as its exact curve from the body's
-/// record; none for a mesh body or an intersection curve the record holds no curve for.
+/// Edge `e` of `body` (its index in the body's edge order) as its exact curve, asked of the kernel
+/// that holds the body; none for a mesh body or an intersection curve, which has no curve of its own.
 fn edge_curves(body: Option<&crate::ModelBody>, e: usize) -> Vec<WireCurve> {
+    use solidcraft_kernel::api::{EdgeExact, record::brep::Curve};
     let Some(body) = body.filter(|b| !b.body.is_mesh()) else { return Vec::new() };
-    let Ok(record) = crate::kernel::brep_record(&body.body) else { return Vec::new() };
-    let Some(edge) = record.edges.get(e) else { return Vec::new() };
-    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::SurfaceIntersection { .. }) {
+    let Some(EdgeExact { curve, form, interval }) = body.body.edge_exact(e) else { return Vec::new() };
+    if matches!(curve, Curve::SurfaceIntersection { .. }) {
         return Vec::new();
     }
-    if matches!(edge.curve, solidcraft_kernel::api::record::brep::Curve::Circle { .. })
-        && let Some(interval) = solidcraft_kernel::curves::edge_curve_interval(edge)
+    if matches!(curve, Curve::Circle { .. })
+        && let Some(interval) = solidcraft_kernel::curves::curve_interval(&curve, form.as_ref(), interval)
     {
-        return vec![WireCurve { curve: edge.curve.clone(), interval }];
+        return vec![WireCurve { curve, interval }];
     }
-    vec![WireCurve { curve: edge.parameters().clone(), interval: edge.interval }]
+    vec![WireCurve { curve: form.unwrap_or(curve), interval }]
 }
 
 /// Where a body edge meets a sketch plane.
