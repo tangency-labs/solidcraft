@@ -19842,6 +19842,7 @@ fn shell_hollows_a_flush_boss_across_a_slot_and_over_the_blocks_edge() {
 /// The part of [`shell_hollows_a_boss_flush_on_the_top_over_a_pockets_edge`] upside down, on its
 /// side and at an angle to all three axes.
 #[test]
+#[allow(clippy::disallowed_methods)] // the part's placement, not ops geometry
 fn shell_hollows_a_flush_boss_whichever_way_the_part_is_turned() {
     let (s, c) = det::sin_cos(0.7_f64);
     let (u, w) = det::sin_cos(0.4_f64);
