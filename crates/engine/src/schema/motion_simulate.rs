@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::schema::joint_settings::JointSettingsReport;
 use crate::schema::motion_end_stops::{DamperParam, EndStopsParam, ImpactReport};
 use crate::schema::types::IdOrName;
 
@@ -377,6 +378,10 @@ pub struct SimulateResult {
     /// the first 1000 are listed, with a warning).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub impacts: Vec<ImpactReport>,
+    /// What the run made of each saved setting of the joints (`joint.dynamics`, `joint.limits`):
+    /// applied, only warned about, or left for an OpenUSD physics export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_settings: Option<JointSettingsReport>,
     /// The file the whole result was written to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
