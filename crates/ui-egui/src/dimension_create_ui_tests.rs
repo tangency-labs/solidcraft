@@ -6819,6 +6819,8 @@ fn default_two_point_dimension_still_pins_text_when_clicking_a_third_point_or_mi
     h.app.run("sketch.point", json!({"point": [0, 0]})).unwrap();
     h.app.run("sketch.point", json!({"point": [40, 0]})).unwrap();
     h.app.run("sketch.point", json!({"point": [20, 30]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [0, -10]})).unwrap();
+    h.app.run("sketch.point", json!({"point": [40, -10]})).unwrap();
     h.app.run("sketch.line", json!({"points": [[0, -25], [40, -25]], "connect": false})).unwrap();
     h.call("ui.view", json!({"view": "top"}));
     h.app.cam.distance = 200.0;
@@ -6853,10 +6855,11 @@ fn default_two_point_dimension_still_pins_text_when_clicking_a_third_point_or_mi
     );
 
     // Case 2: third click on a line midpoint also pins the distance text without error.
-    h.step(&json!({"click": {"world": [0, 0, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [0, -10, 0]}})).unwrap();
     h.frames(2);
-    h.step(&json!({"click": {"world": [40, 0, 0]}})).unwrap();
+    h.step(&json!({"click": {"world": [40, -10, 0]}})).unwrap();
     h.frames(2);
+    assert!(crate::dim_view::live() == Some(false), "second free point pair opens a live distance draft");
     h.step(&json!({"click": {"world": [20, -25, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing() && crate::dim_view::live().is_none(), "clicking a line midpoint pins the distance text");
@@ -6886,7 +6889,7 @@ fn preselected_three_points_create_an_angle_dimension() {
     h.step(&json!({"click": {"world": [18, 18, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing(), "placing opens the angle value editor");
-    h.step(&json!({"type": "60"})).unwrap();
+    h.step(&json!({"text": "60"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(3);
     let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
@@ -6936,7 +6939,7 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
     h.step(&json!({"click": {"world": [0, 30, 0]}})).unwrap();
     h.frames(2);
     assert!(crate::dim_view::editing(), "third click opens the live angle draft");
-    h.step(&json!({"type": "45"})).unwrap();
+    h.step(&json!({"text": "45"})).unwrap();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(3);
     let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
