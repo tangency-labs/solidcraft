@@ -795,6 +795,84 @@ fn revolute_hinge_turns_about_the_knuckle() {
     assert!(near(place(&s, "LeafB", p), Vec3::new(20.0, 29.0, 37.0)));
 }
 
+/// `reverse` turns a hinge the other way for the same value, with its limits along, and Edit Joint
+/// changes it on a joint that is there, in place too (#33564). Swapping the sides of two parts that
+/// meet face to face does not: their axes point at each other, so the turn looks the same.
+#[test]
+fn a_hinge_reversed_turns_the_other_way() {
+    let sides = [json!({"occurrence": "LeafA", "circle": [1, 37, 4]}), json!({"occurrence": "LeafB", "circle": [1, 37, 4]})];
+    let hinge = |p: Value| {
+        let mut s = Session::default();
+        leaf(&mut s, "LeafA");
+        leaf(&mut s, "LeafB");
+        let o = occ(&s, "LeafA");
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        let mut j = json!({"type": "revolute", "a": sides[0], "b": sides[1], "flip": true, "name": "Hinge"});
+        for (k, v) in p.as_object().unwrap() {
+            j[k] = v.clone();
+        }
+        run(&mut s, "joint.create", j);
+        s
+    };
+    let p = Vec3::new(20.0, 0.0, 0.0);
+    let mut ahead = hinge(json!({}));
+    let mut back = hinge(json!({"reverse": true, "limits": [[0, 60]]}));
+    assert!(near(place(&back, "LeafB", p), p), "at 0 it is where it was");
+    run(&mut ahead, "joint.drive", json!({"joint": "Hinge", "value": -40}));
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 40}));
+    let there = place(&ahead, "LeafB", p);
+    assert!(near(place(&back, "LeafB", p), there), "{:?} {there:?}", place(&back, "LeafB", p));
+    let l = run(&mut back, "joint.list", json!({}));
+    assert_eq!(l["joints"][0]["reverse"], true, "{l}");
+    assert!(l["joints"][0]["frame_a"]["z"][0].as_f64().unwrap() < -0.99, "side a's frame is as picked: {l}");
+    let l = run(&mut ahead, "joint.list", json!({}));
+    assert!(l["joints"][0].get("reverse").is_none(), "{l}");
+    // Past its limit it stops at 60 on its own side.
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    run(&mut ahead, "joint.drive", json!({"joint": "Hinge", "value": -60}));
+    assert!(near(place(&back, "LeafB", p), place(&ahead, "LeafB", p)));
+    // Saved and opened, it is the same joint.
+    let saved = serde_json::to_string(&*back.doc).unwrap();
+    let opened: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+    assert!(opened.assembly.joints[0].reverse, "{saved}");
+    assert!(!serde_json::to_string(&*ahead.doc).unwrap().contains("\"reverse\""), "nothing is saved without it");
+    // Edit Joint turns the one that is there round to the other side, or keeps the parts in place.
+    run(&mut ahead, "joint.edit", json!({"joint": "Hinge", "reverse": true}));
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "reverse": false}));
+    run(&mut back, "joint.drive", json!({"joint": "Hinge", "value": 60}));
+    assert!(near(place(&ahead, "LeafB", p), place(&hinge_at(&mut hinge(json!({})), 60), "LeafB", p)));
+    let before = world_of(&back, "LeafB");
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "reverse": true, "keep_in_place": true}));
+    assert!(same_world(&world_of(&back, "LeafB"), &before));
+    assert!(back.doc.assembly.joints[0].reverse && (back.doc.assembly.joints[0].values[0] - 60f64.to_radians()).abs() < 1e-9);
+    // An Insert constraint turns the same way: it keeps its value too, whether the edit says only
+    // `reverse` or sends the rest unchanged as the window does.
+    for rest in [json!({}), json!({"type": "revolute", "offset_x": 0, "offset_y": 0, "offset": 0, "flip": true})] {
+        let mut s = hinge(json!({}));
+        s.doc_mut().assembly.joints[0].constraint = Some(solidcraft_doc::joints::Constraint::Insert);
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let mut p = rest;
+        (p["joint"], p["reverse"]) = (json!("Hinge"), json!(true));
+        run(&mut s, "joint.edit", p.clone());
+        assert!((s.doc.assembly.joints[0].values[0] - 30f64.to_radians()).abs() < 1e-9, "{p}: {:?}", s.doc.assembly.joints[0].values);
+        assert!(
+            near(place(&s, "LeafB", Vec3::new(20.0, 0.0, 0.0)), place(&hinge_at(&mut hinge(json!({})), -30), "LeafB", Vec3::new(20.0, 0.0, 0.0))),
+            "{p}"
+        );
+    }
+    // Only a revolute joint takes it; another type drops it.
+    let e = back.execute("joint.edit", &json!({"joint": "Hinge", "type": "slider", "reverse": true})).unwrap_err().to_string();
+    assert!(e.contains("`reverse` takes a revolute joint"), "{e}");
+    run(&mut back, "joint.edit", json!({"joint": "Hinge", "type": "cylindrical"}));
+    assert!(!back.doc.assembly.joints[0].reverse);
+}
+
+/// The hinge of `s` driven to `value` degrees.
+fn hinge_at(s: &mut Session, value: i32) -> Session {
+    run(s, "joint.drive", json!({"joint": "Hinge", "value": value}));
+    s.scratch()
+}
+
 /// A joint value too large says so, rather than that it is not a number (#9625).
 #[test]
 fn a_joint_value_out_of_range_says_so() {
@@ -9115,6 +9193,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -9219,6 +9298,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let n = 100_000u64;
     let mut s = Session::default();
@@ -9613,6 +9693,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();
@@ -9676,6 +9757,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     };
     let mut s = Session::default();
     let doc = s.doc_mut();

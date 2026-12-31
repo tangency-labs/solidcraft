@@ -1188,6 +1188,46 @@ fn ctrl_click_body_eye_isolates_while_plain_click_toggles() {
     assert!(body_hidden(&h, "Two") && !body_hidden(&h, "One") && !body_hidden(&h, "Three"), "plain click toggles only Two");
 }
 
+/// Ctrl-clicking the eye of a sketch or a construction item hides the others of its folder and
+/// nothing else, in one undo step (#17864).
+#[test]
+fn ctrl_click_isolates_a_sketch_and_a_construction_item_in_their_folders() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    for name in ["Low", "Mid", "High"] {
+        h.app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":10,"name":format!("Plane {name}")})).unwrap();
+    }
+    h.app.tree.expanded.extend(["c0/sketches".to_string(), "c0/construction".to_string()]);
+    h.settle();
+    let shown = |h: &Harness| -> Vec<&str> {
+        let s = &h.app.session;
+        let sketch = |name: &str| solidcraft_engine::view::sketch_shown(s, s.doc.find_feature(name).unwrap().id);
+        let planes = ["Plane Low", "Plane Mid", "Plane High"].into_iter().filter(|name| s.construction_visible(name));
+        ["Low", "Mid", "High"].into_iter().filter(|name| sketch(name)).chain(planes).collect()
+    };
+    let all = shown(&h);
+    assert_eq!(all.len(), 6);
+    for (eye, left) in [("Mid", ["Mid", "Plane Low", "Plane Mid", "Plane High"]), ("Plane Mid", ["Low", "Mid", "High", "Plane Mid"])] {
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":format!("eye:{eye}")},"ctrl":true})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h), left);
+        assert!(!["One", "Two", "Three"].iter().any(|body| body_hidden(&h, body)), "the bodies stay");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h), all);
+        h.step(&json!({"click":{"handle":format!("eye:{eye}")}})).unwrap();
+        h.settle();
+        assert_eq!(shown(&h).len(), 5, "a plain click hides {eye} alone");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+    }
+}
+
 /// Ctrl-clicking a placement eye isolates that occurrence without hiding its own bodies.
 #[test]
 fn ctrl_click_placement_eye_isolates_the_selected_copy() {

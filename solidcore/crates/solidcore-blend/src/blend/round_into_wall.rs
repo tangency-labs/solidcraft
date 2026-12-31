@@ -130,15 +130,6 @@ pub const REACH: f64 = 3.0;
 /// on the picked edge's other face for an edge of 37 degrees or more (`cot(18.5 deg) = 3`).
 pub const ABOVE: f64 = 3.0;
 
-/// How deep under a face, in blend sizes, a blend of one of its edges goes at most: its contact
-/// line on the other face lies the size times the cotangent of half the edge's angle from the
-/// edge, so its depth is the size times one plus the cosine of that angle, below two.
-const BLEND_DEPTH: f64 = 2.0;
-
-/// The cosine of the angle to a foot's square past which an edge running into it counts as
-/// running along it: an edge within about 6 degrees of the foot.
-const ALONG_FOOT: f64 = 0.1;
-
 /// Samples along each piece of a loop for the distance to a picked edge (a filter only: a loop
 /// planned that the blend does not reach gives back nothing).
 const SAMPLES: u32 = 16;
@@ -1081,6 +1072,68 @@ fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> 
     Ok(true)
 }
 
+/// Not the fork's (SolidCraft #42122): how far from `a` along the unit vector `d` the line there
+/// meets the straight edge between `ends`, both in a plane with the unit normal `up`. `None`
+/// where it passes the edge by more than `tolerance`, or runs along it.
+fn meets_along(
+    a: Point3,
+    d: Vec3,
+    [start, end]: [Point3; 2],
+    up: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    let u = (end - start).unitize().ok()?;
+    let across = d.cross(u).dot(up);
+    if across.abs() < 1e-3 {
+        return None;
+    }
+    let along = (start - a).cross(u).dot(up) / across;
+    let t = (a + d * along - start).dot(u);
+    (t >= -tolerance && t <= (end - start).length() + tolerance).then_some(along)
+}
+
+/// Not the fork's (SolidCraft #42122): whether an earlier blend took the end `at` of the foot `g`
+/// off on its way to an edge of `picked`: from there curved faces alone follow each other along
+/// `f` to that edge. A foot whose trace ends elsewhere (at the top of a rib below the picked
+/// edge), or where a planar wall stands on (a chamfer there), never ran to it.
+fn trace_to_picked(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    g: EdgeId,
+    mut at: VertexId,
+    picked: &[EdgeId],
+) -> Result<bool> {
+    let on_face = face4::edges(b, f, None, false, None)?;
+    let mut from = g;
+    for _ in &on_face {
+        let mut next = None;
+        for &e in &on_face {
+            if e != from && !picked.contains(&e) {
+                if let Some([s, t]) = ends(b, e)?.filter(|vs| vs.contains(&at)) {
+                    next = Some((e, if s == at { t } else { s }));
+                }
+            }
+        }
+        let Some((e, far)) = next else {
+            return Ok(false);
+        };
+        let Some(blend) = edge::faces(b, e, None)?.into_iter().find(|&n| n != f) else {
+            return Ok(false);
+        };
+        if outward_plane(k, b, blend).is_ok() {
+            return Ok(false);
+        }
+        for &q in picked {
+            if ends(b, q)?.is_some_and(|vs| vs.contains(&far)) {
+                return Ok(true);
+            }
+        }
+        (from, at) = (e, far);
+    }
+    Ok(false)
+}
+
 /// Whether edge `q` is straight: every control point of its curve over its interval on the
 /// chord between its ends, to 1e-9 of the chord. The curve lies in the hull of its control
 /// points, so none between them is further off; an edge that waves about its chord and crosses
@@ -1197,24 +1250,16 @@ fn may_hold(k: &Kernel, b: &Brep, corners: &[Point3; 4], by: f64, e: EdgeId) -> 
     }))
 }
 
-/// A straight picked edge of a face that ends on the foot of a wall there.
-struct IntoFoot {
-    /// The faces the edge lies between.
-    sides: Vec<FaceId>,
-    /// Its end on the foot.
-    at: Point3,
-    /// The unit direction it runs on in past that end.
-    along: Vec3,
-}
-
-/// The straight edges of `picked` on face `f` that end on one of `feet`, at each such end.
-fn into_feet(
+/// Where each straight edge of `picked` on face `f` that ends on one of `feet`, carried on past
+/// that end, meets the faces beside the two it lies between: where it leaves the body once the
+/// walls on `feet` are taken away. The walls themselves are left out.
+fn run_out_points(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     f: FaceId,
     picked: &[EdgeId],
     feet: &[Foot],
-) -> Result<Vec<IntoFoot>> {
+) -> Result<Vec<Point3>> {
     let mut at_feet = Vec::new();
     for &(g, _) in feet {
         at_feet.extend(ends(b, g)?.into_iter().flatten());
@@ -1229,114 +1274,41 @@ fn into_feet(
             continue;
         };
         let (a, z) = (vertex::point(b, start)?, vertex::point(b, end)?);
-        let Ok(along) = (z - a).unitize() else {
-            continue;
-        };
-        for (v, at, along) in [(start, a, -along), (end, z, along)] {
-            if at_feet.contains(&v) {
-                found.push(IntoFoot {
-                    sides: sides.clone(),
-                    at,
-                    along,
-                });
+        for (v, at, along) in [(start, a, a - z), (end, z, z - a)] {
+            if !at_feet.contains(&v) {
+                continue;
             }
-        }
-    }
-    Ok(found)
-}
-
-/// Where each of the edges `into` ([`into_feet`]), carried on past its end on one of `feet`,
-/// meets the faces beside the two it lies between: where it leaves the body once the walls on
-/// `feet` are taken away. The walls themselves are left out.
-fn run_out_points(
-    k: &Kernel,
-    b: &mut Brep,
-    into: &[IntoFoot],
-    feet: &[Foot],
-) -> Result<Vec<Point3>> {
-    let mut found = Vec::new();
-    for IntoFoot { sides, at, along } in into {
-        let mut beside: Vec<FaceId> = Vec::new();
-        for &side in sides {
-            for e in face4::edges(b, side, None, false, None)? {
-                for n in edge::faces(b, e, None)? {
-                    if !beside.contains(&n)
-                        && !sides.contains(&n)
-                        && !feet.iter().any(|&(_, w)| w == n)
-                    {
-                        beside.push(n);
+            let mut beside: Vec<FaceId> = Vec::new();
+            for &side in &sides {
+                for e in face4::edges(b, side, None, false, None)? {
+                    for n in edge::faces(b, e, None)? {
+                        if !beside.contains(&n)
+                            && !sides.contains(&n)
+                            && !feet.iter().any(|&(_, w)| w == n)
+                        {
+                            beside.push(n);
+                        }
                     }
                 }
             }
-        }
-        for n in beside {
-            let hits = crate::query::face_line_hits(k, b, n, *at, *along)?;
-            found.extend(hits.iter().filter(|h| h.parameter > 0.0).map(|h| h.point));
+            for n in beside {
+                let hits = crate::query::face_line_hits(k, b, n, at, along)?;
+                found.extend(hits.iter().filter(|h| h.parameter > 0.0).map(|h| h.point));
+            }
         }
     }
     Ok(found)
-}
-
-/// A planar wall standing on a face, seen square to the face.
-struct WallPlan {
-    /// The ends of its foot.
-    foot: [Point3; 2],
-    /// The unit direction in the face, square to the foot, into the wall's material.
-    flat: Vec3,
-    /// How far the wall, carried on under the face, comes out in front of its foot per depth: the
-    /// cotangent of its slope where it slopes up from the face, else 0.
-    front: f64,
-}
-
-impl WallPlan {
-    /// The wall's outline from `width` behind its foot to where the wall, carried on under the
-    /// face, is as deep as a blend of `size`.
-    fn outline(&self, width: f64, size: f64) -> [WallPiece; 2] {
-        let [a, b] = self.foot;
-        [width, -self.front * BLEND_DEPTH * size].map(|by| WallPiece::Line {
-            a: a + self.flat * by,
-            b: b + self.flat * by,
-        })
-    }
-}
-
-/// The points where the edges `into` ([`into_feet`]), carried on past their ends on the walls'
-/// feet, cross the far side of the walls' outline grown by `size`, `width + size` behind the
-/// first of `walls` they come to, each moved back by `size`: grown like the outline, they leave
-/// its far side where it is and keep its other sides `size` clear of the edges. An edge that
-/// turns away from every wall, or runs along it closer than [`ALONG_FOOT`], has none.
-fn far_side_points(into: &[IntoFoot], walls: &[WallPlan], width: f64, size: f64) -> Vec<Point3> {
-    into.iter()
-        .filter_map(|e| {
-            walls
-                .iter()
-                .filter(|w| e.along.dot(w.flat) > ALONG_FOOT)
-                .map(|w| {
-                    let left = width + size - (e.at - w.foot[0]).dot(w.flat);
-                    (left / e.along.dot(w.flat), w.flat)
-                })
-                .filter(|&(t, _)| t > 0.0)
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(t, flat)| e.at + e.along * t - flat * size)
-        })
-        .collect()
 }
 
 /// The outline of a run of walls `run` with a leaning one, their own `outline` grown by `size`,
 /// carried on
 ///
-/// - as far as the walls reach seen square to the face ([`WallPlan::outline`]): `outline` goes
-///   along their normals, which for a wall that stands shallow on the face is hardly along it,
-///   and not in front of their feet;
-/// - along the picked edges that run into the walls, to `width` behind them
-///   ([`far_side_points`]): the outline is a rectangle, whose side could else leave a sliver of
-///   the part beside such an edge;
 /// - round the feet `smooth` of the earlier rounds that carry the walls on, and
 /// - to where the part ends along the picked edges that run into the walls
 ///   ([`run_out_points`]), where that is within the blend's reach: a strip of the part left
 ///   there would be too narrow for the blend.
 ///
-/// `None` where none of these carries it on, and where the wider outline could take in what the walls'
+/// `None` where neither carries it on, and where the wider outline could take in what the walls'
 /// own does not:
 ///
 /// - another picked edge within the blend's reach, no deeper under the face than the column
@@ -1353,8 +1325,6 @@ fn wide_outline(
     smooth: &[Foot],
     picked: &[EdgeId],
     outline: &[WallPiece],
-    walls: &[WallPlan],
-    width: f64,
     size: f64,
     at: Point3,
     up: Vec3,
@@ -1364,38 +1334,27 @@ fn wide_outline(
         arcs.extend(nurbs_of(k, b, g, false)?);
     }
     let feet: Vec<Foot> = run.iter().chain(smooth).copied().collect();
-    let into = into_feet(k, b, f, picked, &feet)?;
-    let whole: Vec<WallPiece> = walls.iter().flat_map(|w| w.outline(width, size)).collect();
-    let far: Vec<WallPiece> = far_side_points(&into, walls, width, size)
-        .into_iter()
-        .map(|p| WallPiece::Line { a: p, b: p })
-        .collect();
-    let mut left = run_out_points(k, b, &into, &feet)?;
+    let mut left = run_out_points(k, b, f, picked, &feet)?;
     let mut past: Vec<WallPiece> = Vec::new();
     let wide = loop {
         let groups = [
             (outline, size),
-            (whole.as_slice(), size),
             (arcs.as_slice(), BESIDE * size),
-            (far.as_slice(), size),
             (past.as_slice(), size),
         ];
         let Some(grown) = box_around(&groups, at, up) else {
             return Ok(None);
         };
-        let (near, rest): (Vec<Point3>, Vec<Point3>) = left
+        let (near, far): (Vec<Point3>, Vec<Point3>) = left
             .into_iter()
             .partition(|&p| within(&grown, p, REACH * size));
         if near.is_empty() {
             break grown;
         }
         past.extend(near.into_iter().map(|p| WallPiece::Line { a: p, b: p }));
-        left = rest;
+        left = far;
     };
-    let Some(own) = box_around(&[(outline, size)], at, up) else {
-        return Ok(None);
-    };
-    if wide.iter().all(|&c| within(&own, c, 1e-9 * size)) {
+    if arcs.is_empty() && past.is_empty() {
         return Ok(None);
     }
     let mut at_feet = Vec::new();
@@ -1428,6 +1387,9 @@ fn wide_outline(
             return Ok(None);
         }
     }
+    let Some(own) = box_around(&[(outline, size)], at, up) else {
+        return Ok(None);
+    };
     for g in face4::edges(b, f, None, false, None)? {
         if picked.contains(&g) || feet.iter().any(|&(e, _)| e == g) || !is_concave_edge(k, b, g)? {
             continue;
@@ -1462,6 +1424,13 @@ fn half_space_column(
     let width = 2.0 * (REACH + ABOVE) * size;
     // each foot: its ends, direction, the slope and the wall's material side
     let mut walls = Vec::new();
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
+    let mut straight = Vec::new();
+    for &q in picked {
+        if edge::faces(b, q, None)?.contains(&f) && picked_edges_straight(k, b, f, &[q])? {
+            straight.push([edge_point(k, b, q, 0.0)?, edge_point(k, b, q, 1.0)?]);
+        }
+    }
     for &(g, w) in run {
         let a = edge_point(k, b, g, 0.0)?;
         let z = edge_point(k, b, g, 1.0)?;
@@ -1497,6 +1466,29 @@ fn half_space_column(
         } else {
             return Ok(None);
         };
+        // (SolidCraft #42122) an earlier blend beside a straight picked edge takes the foot's end
+        // off, by that blend's size: within REACH the foot is carried on along its line to the
+        // picked edge, as it ran before
+        // (a cylinder's foot stays as it is)
+        let [cut_start, cut_end] = match ends(b, g)? {
+            Some([s, t]) if round.is_none() => [
+                trace_to_picked(k, b, f, g, s, picked)?,
+                trace_to_picked(k, b, f, g, t, picked)?,
+            ],
+            _ => [false; 2],
+        };
+        let (mut a, mut z) = (a, z);
+        for &ends in &straight {
+            let Some(along) = meets_along(a, d, ends, up, tolerance) else {
+                continue;
+            };
+            let past = along - (z - a).length();
+            if cut_start && along < 0.0 && -along <= REACH * size {
+                a += d * along;
+            } else if cut_end && past > 0.0 && past <= REACH * size {
+                z += d * past;
+            }
+        }
         // the slope: in the wall's plane, square to the foot, down through the face
         let Ok(mut s) = out.cross(d).unitize() else {
             return Ok(None);
@@ -1577,8 +1569,7 @@ fn half_space_column(
     let walls: Vec<_> = kept.iter().filter_map(|&i| walls.get(i).copied()).collect();
     let mut outline = Vec::new();
     let mut feet = Vec::new();
-    let mut plans = Vec::new();
-    for &(a, z, _, s, through, into, round, _) in &walls {
+    for &(a, z, _, _, _, into, round, _) in &walls {
         outline.push(WallPiece::Line { a, b: z });
         feet.push(WallPiece::Line { a, b: z });
         let mut beside = |v: Vec3| outline.push(WallPiece::Line { a: a + v, b: z + v });
@@ -1591,14 +1582,6 @@ fn half_space_column(
             }
         } else {
             beside(into * width);
-            let Ok(flat) = (into - up * into.dot(up)).unitize() else {
-                return Ok(None);
-            };
-            plans.push(WallPlan {
-                foot: [a, z],
-                flat,
-                front: (-s.dot(flat)).max(0.0) / through,
-            });
         }
     }
     let Some(&(at, ..)) = walls.first() else {
@@ -1629,23 +1612,13 @@ fn half_space_column(
     } else if let (Some(smooth), true) = (&smooth, walls.iter().all(|w| w.6.is_none())) {
         // (a run with a round wall keeps the walls' own outline)
         let smooth = smooth.concat();
-        // as far as the walls reach; where that could take in something else, only round the
-        // earlier rounds' feet and to the part's end, which reaches less far
-        let mut wide = None;
-        for walls in [plans.as_slice(), &[]] {
-            wide = match wide_outline(
-                k, b, f, run, &smooth, picked, &outline, walls, width, size, at, up,
-            ) {
-                Ok(wide) => wide,
-                Err(e) if e.is_cancelled() => return Err(e),
-                // a face or edge beside the walls that cannot be read there: the walls' own
-                // outline, which needs none of them
-                Err(_) => None,
-            };
-            if wide.is_some() {
-                break;
-            }
-        }
+        let wide = match wide_outline(k, b, f, run, &smooth, picked, &outline, size, at, up) {
+            Ok(wide) => wide,
+            Err(e) if e.is_cancelled() => return Err(e),
+            // a face or edge beside the walls that cannot be read there: the walls' own
+            // outline, which needs none of them
+            Err(_) => None,
+        };
         if let Some(wide) = wide {
             beside = Some(box_corners);
             box_corners = wide;
