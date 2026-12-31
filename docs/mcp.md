@@ -904,7 +904,9 @@ comparison by hand. The server reads the design before and after the command (`i
 An added body has `name`, `closed`, `volume_mm3`, `area_mm2`, `faces`, `edges` and `bbox`; a changed
 body has its `name` and only the figures that moved, each with its new value and its change
 (`volume_mm3` and `volume_change_mm3`, `area_mm2` and `area_change_mm2`, `faces` and `faces_change`,
-`edges` and `edges_change`, the new `center_of_mass` and `bbox`, `closed`). A body that could not be measured has its
+`edges` and `edges_change`, the new `center_of_mass` and `bbox`, `closed`). A headless session also lists a rebuilt body whose figures are all the same while
+its inertia tensor moved (by more than 1e-6 of its trace: holes moved apart evenly about its middle), as
+`inertia_changed: true`; bridged to the app, that edit still reads as unchanged. A body that could not be measured has its
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
