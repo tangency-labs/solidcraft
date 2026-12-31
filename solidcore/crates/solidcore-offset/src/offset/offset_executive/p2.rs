@@ -357,6 +357,7 @@ fn thread_round_trims_in_domain(
 
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
+use crate::offset::offset_faces::SharpInside;
 use crate::offset::offset_geometry_creation::{is_faces_apart, make_edges_on_analytics_exact};
 use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
@@ -485,6 +486,9 @@ pub struct ShellOutcome {
     pub result: Result<Brep>,
     /// Input still owned separately by the caller, including on early errors.
     pub retained_input: Option<Brep>,
+    /// The outer rounds whose inside corner the result has sharp for want of a round big enough
+    /// to build (not upstream, solidcraft#30027); none with an error.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 impl ShellOutcome {
@@ -1263,6 +1267,35 @@ fn spend_steps(left: &mut usize) -> bool {
     };
     *left = rest;
     true
+}
+
+/// The edge of `edgeuse` in the offset `offset` and its start vertex, where its two vertices
+/// are within ten of its tolerances, so that it can be squeezed out onto that one; `None` where
+/// they are not, or are one already.
+///
+/// # Errors
+///
+/// A defect where the edge lacks a vertex; those of the queries.
+fn squeezable_edge(offset: &Brep, edgeuse: EdgeuseId) -> Result<Option<(EdgeId, VertexId)>> {
+    let Some(edge) = eu::edge(offset, edgeuse)? else {
+        return Ok(None);
+    };
+    let start = present(
+        crate::topology::edge::start_vertex(offset, edge)?,
+        OP_EXTENDED,
+        EDGE_NO_VERTEX,
+    )?;
+    let end = present(
+        crate::topology::edge::end_vertex(offset, edge)?,
+        OP_EXTENDED,
+        EDGE_NO_VERTEX,
+    )?;
+    let apart = offset
+        .vertex(start)?
+        .point
+        .distance(offset.vertex(end)?.point);
+    let squeezed = start != end && apart <= 10.0 * offset.edge(edge)?.tolerance;
+    Ok(squeezed.then_some((edge, start)))
 }
 
 /// The edges of face `f` of `b`, each its curve over its interval (an edge without a curve
@@ -2178,6 +2211,7 @@ impl OffsetExecutive {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
         let mut input: Option<Brep> = None;
+        let mut sharp_inside = Vec::new();
         // (not upstream) the Boolean difference leaves `doing_boolean` set on its error
         // exits (SmMerge.cpp:2551, 3114, 4148); a refused shell hands the kernel back as
         // it came, as `with_doing_boolean` does, so a reused kernel carries no stale flag.
@@ -2237,8 +2271,9 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
+            let (mut shell, sharp) =
                 run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            sharp_inside = sharp;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2253,6 +2288,8 @@ impl OffsetExecutive {
                     shell_cutting_necks(kernel, source, options, faces, notifications)?
                 {
                     shell = again;
+                    // that cavity is made without taking a round off
+                    sharp_inside.clear();
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -2443,9 +2480,13 @@ impl OffsetExecutive {
             shell.refresh_cached_topology();
             Ok(shell)
         });
+        if result.is_err() {
+            sharp_inside.clear();
+        }
         ShellOutcome {
             result,
             retained_input: input,
+            sharp_inside,
         }
     }
 
@@ -3073,6 +3114,8 @@ impl OffsetExecutive {
                     return Err(collapses(kernel, original, face, distance, displacement));
                 }
             }
+
+            self.squeeze_closed_inset_edges(kernel, original, notifications)?;
 
             // Separate surviving walls before closing gaps or extracting solids.
             self.remove_empty_attachments(kernel, original, notifications)?;
@@ -3947,6 +3990,51 @@ impl OffsetExecutive {
         Ok(Some(first))
     }
 
+    /// Not upstream (tangency-labs/solidcore#3411): in an inset, squeezes out of both its
+    /// faces' offsets each edge whose two ends met in one point (`closed_edgeuses`, noted by
+    /// `trim_extended_edge`): a wall as thick as the round under an overhang brings the
+    /// hollow's ceiling to the round's lower line, and the upright edge between them has no
+    /// length left. The edges mated beside it end at that point, one corner of four faces.
+    /// Both faces stay, and meet only there, so the edge is no longer one the merge has to
+    /// cut them along. It is, and so refused if they do not close, where either face would keep
+    /// its edge (none or several offset edges, or ends too far apart to squeeze it): then both
+    /// do. (A local operation's are squeezed by the gap search.)
+    fn squeeze_closed_inset_edges(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        if self.operation() == OffsetOperation::LocalOperation {
+            return Ok(());
+        }
+        for (closed, _) in std::mem::take(&mut self.closed_edgeuses) {
+            kernel.check_cancelled(OP_EXTENDED)?;
+            let edge = input_edgeuse_edge(original, closed, OP_EXTENDED)?;
+            let mut uses = crate::topology::edge::edgeuses(original, edge, None, None)?;
+            uses.retain(|&edgeuse| self.offset_edgeuse(edgeuse).is_some());
+            let &[one, other] = uses.as_slice() else {
+                continue;
+            };
+            let offset = present(self.offset_brep(), OP_EXTENDED, NO_OFFSET)?;
+            let mut both = true;
+            for edgeuse in [one, other] {
+                both &= match self.offset_edgeuse(edgeuse) {
+                    Some(on) => squeezable_edge(offset, on)?.is_some(),
+                    None => false,
+                };
+            }
+            if !both {
+                continue;
+            }
+            for edgeuse in [one, other] {
+                self.squeeze_collapsed_end_edge(kernel, edgeuse, notifications)?;
+                self.unmated_edgeuses.remove(&edgeuse);
+            }
+        }
+        Ok(())
+    }
+
     /// Not upstream (WR-346): squeezes out the offset edge of original edge use
     /// `edgeuse` along a collapsed face's end, which the mating shrank to a corner; the
     /// pair leaves the edge use map. `false` (nothing done) when it has no single offset
@@ -4072,25 +4160,9 @@ impl OffsetExecutive {
         offset_edgeuse: EdgeuseId,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<bool> {
-        let Some(offset_edge) = eu::edge(offset, offset_edgeuse)? else {
+        let Some((offset_edge, v1)) = squeezable_edge(offset, offset_edgeuse)? else {
             return Ok(false);
         };
-        let v1 = present(
-            crate::topology::edge::start_vertex(offset, offset_edge)?,
-            OP_EXTENDED,
-            EDGE_NO_VERTEX,
-        )?;
-        let v2 = present(
-            crate::topology::edge::end_vertex(offset, offset_edge)?,
-            OP_EXTENDED,
-            EDGE_NO_VERTEX,
-        )?;
-        if v1 == v2
-            || offset.vertex(v1)?.point.distance(offset.vertex(v2)?.point)
-                > 10.0 * offset.edge(offset_edge)?.tolerance
-        {
-            return Ok(false);
-        }
         self.edgeuse_to_edgeuses
             .remove_pair(edgeuse, offset_edgeuse)?;
         let mut stores = NotificationStores {
@@ -5856,9 +5928,11 @@ pub fn api_shell_brep_full(
         notifications,
         OpenSplits::Joined,
     )
+    .map(|(shell, _)| shell)
 }
 
-/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says.
+/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says, and
+/// the shell's [`ShellOutcome::sharp_inside`].
 fn api_shell_brep_full_as(
     kernel: &mut Kernel,
     original: Option<BrepRef<'_, BrepId>>,
@@ -5867,7 +5941,7 @@ fn api_shell_brep_full_as(
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
     validate_shell_faces(original, faces)?;
@@ -5954,7 +6028,7 @@ fn api_shell_brep_full_as(
     // (not upstream, #2136 / #2372: a cancel a status-ignoring helper absorbed still
     // ends the shell as `Cancelled`, never `Ok`)
     kernel.check_cancelled(OP_API_SHELL)?;
-    Ok(result)
+    Ok((result, outcome.sharp_inside))
 }
 
 /// Full-offset API: guard native null with 1007, then call the static executive.
@@ -6339,9 +6413,9 @@ pub(crate) fn copy_local_sweep_attributes(
     attributes::write_back_attributes(target, &attributes::result_key, &store)
 }
 
-/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
-/// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report: a seam turn that
+/// failed moves no point of the body (`shell_seams`), and a caller that has inside corners to
+/// speak of ([`SimpleShell::sharp_inside`]) asks for the report.
 ///
 /// # Errors
 ///
@@ -6355,7 +6429,8 @@ pub fn shell_brep_simple(
     shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
 }
 
-/// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
+/// A shell of [`shell_brep_simple_reporting`]: the body, the seam turns that failed, and the
+/// inside corners left sharp.
 #[derive(Debug)]
 pub struct SimpleShell {
     /// The shell.
@@ -6363,6 +6438,9 @@ pub struct SimpleShell {
     /// The faces whose seam was not turned clear of their holes before the shell, or not
     /// turned back after it, each with its cause ([`SeamReport`]).
     pub seams: SeamReport,
+    /// The outer rounds whose inside corner this very body has sharp, for want of a round big
+    /// enough to build (solidcraft#30027): of the attempt that made it, not of a refused one.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 /// (not upstream) [`api_shell_brep_full`] with notification identities of its own,
@@ -6477,17 +6555,21 @@ fn shell_as_it_stands(
 ) -> Result<SimpleShell> {
     kernel.closed_ledges.leave_out(false);
     if options.offset.extend_convex_edges {
-        let mut seams = SeamReport::default();
+        let (mut seams, mut sharp_inside) = (SeamReport::default(), Vec::new());
         let mitred =
             with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
                 let made = shell_rounding_parted_edges(k, b, options, faces)?;
-                seams = made.seams;
+                (seams, sharp_inside) = (made.seams, made.sharp_inside);
                 Ok(made.shell)
             })?;
         if let Some(shell) = mitred {
             // (the faces of the result are numbered afresh)
             seams.not_restored.clear();
-            return Ok(SimpleShell { shell, seams });
+            return Ok(SimpleShell {
+                shell,
+                seams,
+                sharp_inside,
+            });
         }
     }
     kernel.closed_ledges.leave_out(false);
@@ -6662,6 +6744,8 @@ fn shell_trying_splits(
             return Ok(SimpleShell {
                 shell,
                 seams: SeamReport::default(),
+                // (one sheet thickened: it has no rounds to take off)
+                sharp_inside: Vec::new(),
             });
         }
     }
@@ -6878,7 +6962,7 @@ fn shell_of_cleared(
         merge_identities: Some(&attributes::SimpleIdentities),
     };
     let selections: Vec<Option<FaceKey>> = faces.iter().map(|&f| Some((source_id, f))).collect();
-    let mut shell = api_shell_brep_full_as(
+    let (mut shell, sharp_inside) = api_shell_brep_full_as(
         kernel,
         Some(BrepRef {
             brep: source,
@@ -6901,6 +6985,7 @@ fn shell_of_cleared(
             not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
+        sharp_inside,
     })
 }
 
@@ -7118,6 +7203,7 @@ fn shell_cutting_necks(
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
 /// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
 /// them come first, as each run is a whole offset.
+/// With it, the outer rounds whose inside corner it has sharp ([`SharpInside`]).
 ///
 /// # Errors
 ///
@@ -7129,7 +7215,7 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
     let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
         run_shell_offset_closing(
             kernel,
@@ -7145,7 +7231,7 @@ fn run_shell_offset(
     let closing = kernel.narrow_gaps.closing();
     if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
         let made = run(kernel, original, LoopGaps::PastTolerance)?;
-        if brep_is_manifold_solid(&made)? {
+        if brep_is_manifold_solid(&made.0)? {
             return Ok(made);
         }
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
@@ -7169,7 +7255,7 @@ fn run_shell_offset(
         return Err(refused);
     }
     match run(kernel, original, LoopGaps::PastTolerance) {
-        Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
+        Ok(made) if brep_is_manifold_solid(&made.0)? => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
     }
@@ -7184,7 +7270,8 @@ fn run_shell_offset_closing(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
     gaps: LoopGaps,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
+    let mut corners = Vec::new();
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
@@ -7203,21 +7290,21 @@ fn run_shell_offset_closing(
         if let Some(cavity) =
             super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
-            return Ok(cavity);
+            return Ok((cavity, corners));
         }
         // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
         // each other as they move
         if let Some(cavity) =
             super::covered_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
-            return Ok(cavity);
+            return Ok((cavity, corners));
         }
         // (not upstream, solidcraft#13704) a hollow that closes before it reaches an opening
         if splits == OpenSplits::Completed {
             if let Some(cavity) =
                 super::closed_short::cavity(kernel, &attributed, faces, options, notifications)?
             {
-                return Ok(cavity);
+                return Ok((cavity, corners));
             }
         }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
@@ -7245,6 +7332,7 @@ fn run_shell_offset_closing(
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
+        corners = sharpened.corners;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
         // point gives a wall that is too thin beside that point.
@@ -7261,10 +7349,16 @@ fn run_shell_offset_closing(
             if let Some(cavity) =
                 super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
             {
-                return super::isolated::adopt(cavity, notifications);
+                return Ok((super::isolated::adopt(cavity, notifications)?, corners));
             }
         }
-        (was_clipped || joined || trims.is_some() || sharpened || seams || triangles || again)
+        (was_clipped
+            || joined
+            || trims.is_some()
+            || sharpened.changed
+            || seams
+            || triangles
+            || again)
             .then_some((source, open, rim_triangles, trims))
     } else {
         None
@@ -7283,12 +7377,13 @@ fn run_shell_offset_closing(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
+        let shell = executive.do_solid_offset(
             kernel,
             Some(original),
             SolidOffsetOptions::default(),
             notifications,
-        );
+        )?;
+        return Ok((shell, corners));
     };
     let cavity =
         super::isolated::private_cavity(kernel, &mut source, options, &open, triangles, gaps)?;
@@ -7296,7 +7391,7 @@ fn run_shell_offset_closing(
         Some(trims) => trims.apply(kernel, cavity)?,
         None => cavity,
     };
-    super::isolated::adopt(cavity, notifications)
+    Ok((super::isolated::adopt(cavity, notifications)?, corners))
 }
 
 fn shell_difference(
@@ -9098,6 +9193,93 @@ mod tests {
         assert!(region.in_brep);
         assert_eq!(region.shells.as_slice(), &[shell]);
         assert_eq!(region.is_void(), 1);
+    }
+
+    /// An edge that closes in an inset is squeezed out of both its faces' offsets or of neither:
+    /// where one of the two offset edges is too long to squeeze, the other stays too, and the
+    /// edge stays unmated. The offset edges are two opposite edges of a unit cube, each as loose
+    /// as its case says: ten times its tolerance reaches past its length, or does not.
+    #[test]
+    fn an_edge_that_closes_leaves_both_faces_or_neither() {
+        for (loose, left) in [([true, true], 10), ([true, false], 12), ([false, true], 12)] {
+            let mut kernel = Kernel::default();
+            let cube = crate::primitive::api_primitives::create_box(
+                &mut kernel,
+                Vec3::ZERO,
+                1.0,
+                1.0,
+                1.0,
+            )
+            .unwrap();
+            let mut original = cube.clone_for_trial().unwrap();
+            original.set_key(original_key(EntityRef::Brep(BrepId::from_index(0))).key);
+            let mut offset = cube;
+            offset.set_key(result_key(EntityRef::Brep(BrepId::from_index(0))).key);
+            let edges = bp1::edges(&offset, None).unwrap();
+            let ends = |e: EdgeId| {
+                [
+                    crate::topology::edge::start_vertex(&offset, e)
+                        .unwrap()
+                        .unwrap(),
+                    crate::topology::edge::end_vertex(&offset, e)
+                        .unwrap()
+                        .unwrap(),
+                ]
+            };
+            let first = edges[0];
+            let apart = edges
+                .iter()
+                .copied()
+                .find(|&e| ends(e).iter().all(|v| !ends(first).contains(v)))
+                .unwrap();
+            let on = [first, apart]
+                .map(|e| crate::topology::edge::edgeuses(&offset, e, None, None).unwrap()[0]);
+            for (edge, loose) in [first, apart].into_iter().zip(loose) {
+                offset.edge_mut(edge).unwrap().tolerance = if loose { 0.2 } else { 1e-6 };
+            }
+            // the edge's use on one of its faces and on the other
+            let one = crate::topology::edge::edgeuses(&original, first, None, None).unwrap()[0];
+            let other = eu::radial(&original, one).unwrap().unwrap();
+            let mut fixture = NotificationFixture::new(&original);
+            for (id, _) in offset.edges().iter() {
+                fixture
+                    .records
+                    .insert(result_key(EntityRef::Edge(id)).key, Topology::new());
+            }
+            for (id, _) in offset.edgeuses().iter() {
+                fixture
+                    .records
+                    .insert(result_key(EntityRef::Edgeuse(id)).key, Topology::new());
+            }
+            for (id, _) in offset.vertices().iter() {
+                fixture
+                    .records
+                    .insert(result_key(EntityRef::Vertex(id)).key, Topology::new());
+            }
+            for (id, _) in offset.vertexuses().iter() {
+                fixture
+                    .records
+                    .insert(result_key(EntityRef::Vertexuse(id)).key, Topology::new());
+            }
+            let mut exec = executive();
+            for (of, on) in [one, other].into_iter().zip(on) {
+                exec.relate_edgeuses(of, on);
+                exec.unmated_edgeuses.insert(of);
+            }
+            exec.closed_edgeuses.insert(one, Vec3::ZERO);
+            exec.set_offset_brep(offset);
+
+            exec.squeeze_closed_inset_edges(&mut kernel, &original, &mut fixture.context())
+                .unwrap();
+
+            let offset = exec.offset_brep().unwrap();
+            assert_eq!(bp1::edges(offset, None).unwrap().len(), left, "{loose:?}");
+            let kept = left == 12;
+            for of in [one, other] {
+                assert_eq!(exec.offset_edgeuse(of).is_some(), kept, "{loose:?}");
+                assert_eq!(exec.unmated_edgeuses.contains(&of), kept, "{loose:?}");
+            }
+        }
     }
 
     #[test]

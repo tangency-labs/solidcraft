@@ -607,7 +607,7 @@ fn list(app: &mut SolveApp, host: &mut impl ToolBody, report: &mut Report) {
         let rows: Vec<ResultRow> = rows.iter().take(left).map(|row| shown_row(app, row, several)).collect();
         left -= rows.len();
         places.push(place);
-        groups.push(ResultGroup { key: group.key().into(), label: group.label().into(), severity: group.severity(), rows });
+        groups.push(ResultGroup { key: group.key().into(), label: group.label().into(), severity: group.severity(), rows, ..Default::default() });
     }
     let shown = MAX_ROWS - left;
     if shown < total {
@@ -673,7 +673,7 @@ fn small_number(app: &SolveApp, mm: f64) -> String {
 fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
     let Some(found) = &row.found else {
         let why = reason(&row.why);
-        return ResultRow { label: row.body.clone(), value: why.clone(), help: why };
+        return ResultRow { label: row.body.clone(), value: why.clone(), help: why, ..Default::default() };
     };
     let place = match (found.kind, found.face, found.edge) {
         (FindingKind::NarrowFace, Some(face), _) | (_, Some(face), None) => Some(tr!("check_body.face", number = &face.to_string())),
@@ -708,7 +708,7 @@ fn shown_row(app: &SolveApp, row: &Row, several: bool) -> ResultRow {
             (tr!("check_body.brief_loose", gap = &gap), tr!("check_body.found_loose", gap = &gap))
         }
     };
-    ResultRow { label, value, help }
+    ResultRow { label, value, help, ..Default::default() }
 }
 
 /// Every row as a table for a spreadsheet, tab separated, in millimetres whatever the design shows.

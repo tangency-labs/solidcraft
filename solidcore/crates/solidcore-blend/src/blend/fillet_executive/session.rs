@@ -732,6 +732,9 @@ struct SessionObjects<'target> {
     corners: Vec<FilletCorner>,
     generators: Vec<FilletSurfaceGenerator>,
     laws: Vec<FilletLaw>,
+    /// (not upstream) Held where an edge this session blends is a concave knife edge
+    /// ([`SessionObjects::blend_cusp`]).
+    cusps: Option<crate::topology::edgeuse::p2::CuspScope>,
     attributes: AttributeStore,
     /// (not upstream) The target's and the second base's own attribute stores as the
     /// session took them, put back by `Drop` if handing the session's back fails.
@@ -1925,7 +1928,7 @@ fn end_missing_its_closed_end_face(
 /// trimmed at its crease) the note is not used.
 ///
 /// # Errors
-/// Those of the judging.
+/// A cancellation, and an edge use of the Turn without an edge.
 fn note_turn_crossing_past_side_edge(
     k: &mut Kernel,
     target: &Brep,
@@ -1949,12 +1952,13 @@ fn note_turn_crossing_past_side_edge(
         solvers,
         executive: Some(executive),
     };
-    if crate::blend::blend_corner::end::turn_refusal_past_side_edge(
+    match crate::blend::blend_corner::end::turn_refusal_past_side_edge(
         k, target, pseudo, corner, &lookup,
-    )?
-    .is_none()
-    {
-        return Ok(());
+    ) {
+        Ok(Some(_)) => {}
+        Err(e) if e.is_cancelled() => return Err(e),
+        // a judging that fails leaves the note out: the blend stays as it came
+        Ok(None) | Err(_) => return Ok(()),
     }
     let pair = [
         crate::topology::edgeuse::p1::edge(target, first)?
@@ -2750,6 +2754,7 @@ impl<'target> FilletSession<'target> {
                 corners: Vec::new(),
                 generators: Vec::new(),
                 laws: Vec::new(),
+                cusps: None,
                 attributes,
                 attributes_before,
                 merge_attributes: None,
@@ -10954,6 +10959,18 @@ impl SolverLoadingAccess<FilletObject> for SessionObjects<'_> {
 }
 
 impl SessionObjects<'_> {
+    /// Not upstream: from the first solver of a concave knife edge on, this session reads knife
+    /// edges by how their faces curve ([`crate::blend::fillet_solver::p5::concave_cusp`]). A session
+    /// that blends none reads them as before, also where one ends at the end of an edge it blends.
+    fn blend_cusp(&mut self, k: &Kernel, edgeuse: EdgeuseId, tan_tol_rad: f64) -> Result<()> {
+        if self.cusps.is_none() {
+            if let Some(edge) = crate::topology::edgeuse::p1::edge(self.target, edgeuse)? {
+                let concave = crate::blend::fillet_solver::p5::concave_cusp;
+                self.cusps = concave(k, self.target, edge, tan_tol_rad)?;
+            }
+        }
+        Ok(())
+    }
     fn allocate_generator(&mut self, generator: FilletSurfaceGenerator) -> Result<FilletObject> {
         let id =
             u32::try_from(self.generators.len()).map_err(|_| invalid("too many generators"))?;
@@ -10974,6 +10991,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // Reserve the identity before construction writes a geometry pointing at it;
         // a later constructor failure must not let another solver reuse that id.
         self.solvers.push(None);
@@ -11011,6 +11029,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
         let solver = ConstantDistanceFs::from_edgeuse(
@@ -11060,6 +11079,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
         let mut solver = VariableRadiusFs::from_edgeuse(

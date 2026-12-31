@@ -45,6 +45,7 @@ use crate::{EngineError, Result, Session};
 
 #[path = "motion_load_case_export.rs"]
 mod export;
+pub(super) use export::field;
 #[path = "motion_load_case_math.rs"]
 mod math;
 #[cfg(test)]
@@ -118,7 +119,7 @@ fn finite_positive(field: &str, v: f64) -> Result<f64> {
 }
 
 /// The solver's settings, the duration and the gravity a run asks for (as `motion.simulate` reads them).
-fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
+pub(super) fn settings_of(sim: &SimulateParams) -> Result<(Settings, f64, Vec3)> {
     let duration = finite_positive("duration", sim.duration)?;
     if duration > MAX_DURATION {
         return Err(bad(CMD, format!("`simulation.duration` is at most {MAX_DURATION} s")));
