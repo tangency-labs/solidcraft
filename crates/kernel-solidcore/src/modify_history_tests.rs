@@ -1269,7 +1269,8 @@ fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
 /// #41831: a plate with a disc about its corner at the origin, drawn in one outline, its side x = 0
 /// moved in along the disc past the whole of the bevel at its other end. The disc stays whole, and of
 /// the plate what lies past x = d outside it: a quarter of the disc, less its strip up to x = d, is
-/// in both. 0.78.0 refused such moves where the side goes far round the disc.
+/// in both. 0.78.0 refused such moves where the side goes far round the disc. Drawn so, the side is
+/// still refused at 13.9; from a sketch it goes there too (the engine's test of the same plate).
 #[test]
 fn a_side_moves_along_a_disc_past_the_whole_of_the_bevel_beside_it() {
     let (r, wide, deep, bevel, high) = (14.0f64, 50.0, 44.0, 4.0, 10.0);
