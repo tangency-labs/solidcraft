@@ -25,8 +25,8 @@ use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, contact_tol_3d, size_estimate_to_zone_tol_3d,
-    zone_reach_3d, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT,
-    ZONE_TOL_3D,
+    xsect_tol_3d, zone_reach_3d, SmallTopoType, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO,
+    UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
@@ -424,7 +424,8 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 const OP_SMOOTH_CIRCLES: &str = "boolean::operand_tolerances::distinct_smooth_circles";
 
 /// A circle, or an arc of one, with one surface on both its sides, so that the body's boundary
-/// runs smoothly across it: a torus's own seam, or the circle a cylinder's wall was split at.
+/// runs smoothly across it: a torus's own seam, or the circle a cylinder's wall was split at. Or
+/// the end of a cylinder's wall, whatever lies past it.
 struct SmoothCircle {
     centre: Point3,
     axis: Point3,
@@ -435,6 +436,8 @@ struct SmoothCircle {
     /// The angle the edge covers from its start, a full turn where it is closed.
     span: f64,
     tolerance: f64,
+    /// Whether it is the end of a cylinder's wall, a corner of the body.
+    end: bool,
 }
 
 impl SmoothCircle {
@@ -496,8 +499,14 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
             },
             _ => false,
         };
+        let mut wall_end = false;
         if !smooth {
-            continue;
+            for f in faces {
+                wall_end = wall_end || cylinder_radius(body, f)?.is_some();
+            }
+            if !wall_end {
+                continue;
+            }
         }
         let at = |at: f64| -> Result<Vec3> {
             let point = curve.evaluate_point(k, data.interval.evaluate(at))?;
@@ -529,9 +538,19 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
             along: [first, second],
             span,
             tolerance: data.tolerance,
+            end: wall_end,
         });
     }
     Ok(found)
+}
+
+/// The radius of face `f` of `body`, where it lies on a cylinder.
+fn cylinder_radius(body: &Brep, f: FaceId) -> Result<Option<f64>> {
+    let surface = body.face(f)?.surface.as_ref().map(Surface::kind);
+    Ok(match surface {
+        Some(SurfaceKind::Cone(cone)) if cone.is_cylinder() => Some(cone.radius(0.0)),
+        _ => None,
+    })
 }
 
 /// A smooth circle of one operand is one distance all round from a coaxial wall of the other.
@@ -545,14 +564,40 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
 /// Where the two axes lie a hair apart the gap differs round the circle. The two are told apart
 /// by what it is about one axis, and the zone is lowered for the least of it.
 ///
-/// A circle between two different surfaces is a corner of its body, and is left alone here.
+/// A circle between two different surfaces is a corner of its body. Where a cylinder's wall ends
+/// at one, the wall comes to it at the circle's own radius, so beside another cylinder the gap is
+/// the two walls' all along: a pin's end was drawn on the wall of the hole it stands clear in, and
+/// the pin was refused or taken for part of the plate. Any other corner is left alone here, and so
+/// is that one beside a wall that comes nearer or falls away.
 fn distinct_smooth_circles(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
+    let sideways = xsect_tol_3d(k, SmallTopoType::NormalSize);
     for (body, other) in [(a, b), (b, a)] {
-        for circle in smooth_circles(k, body)? {
+        let circles = smooth_circles(k, body)?;
+        if circles.is_empty() {
+            continue;
+        }
+        let mut walls = Vec::new();
+        for f in other.faces().ids() {
+            walls.push((f, cylinder_radius(other, f)?));
+        }
+        for circle in circles {
             let place = (circle.centre, circle.axis, circle.radius);
-            for f in other.faces().ids() {
+            for &(f, cylinder) in &walls {
                 k.check_cancelled(OP_SMOOTH_CIRCLES)?;
+                if circle.end {
+                    // A cheap look first: a part can have many holes. It passes all that can pass
+                    // below, where the two axes' offset is taken off the gap: that is at most
+                    // `sideways`, or the wall is not taken for coaxial.
+                    let near = |radius: f64| -> Result<bool> {
+                        let tolerance = circle.tolerance + other.face(f)?.tolerance;
+                        let reach = zone_reach_3d(tolerance, circle.radius + radius);
+                        Ok((radius - circle.radius).abs() <= 2.0 * (reach + sideways))
+                    };
+                    if !cylinder.map_or(Ok(false), near)? {
+                        continue;
+                    }
+                }
                 let Some(gap) = coaxial_circle_gap(k, other, f, place)? else {
                     continue;
                 };
@@ -1758,6 +1803,44 @@ mod tests {
         }
         // a slab that ends inside the seam has none of the wall
         assert!(clearance([-3.0, 10.0], [6.0, 10.0]).is_infinite());
+    }
+
+    /// #34750: the ends of a pin of radius 5 are circles g from the wall of radius 5 + g it stands
+    /// in: two places for g past the coincidence tolerance (1e-5) and within the two zones' sum
+    /// (2e-5), and one, or too far to be confused, otherwise. A wall the pin stands clear past the
+    /// end of isn't beside it. Nor is a ball of radius 5 + g about an end: it falls away from the
+    /// pin's radius, and closes on it.
+    #[test]
+    fn a_pins_end_a_hair_from_a_coaxial_wall_is_another_place() {
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+
+        let clearance = |g: f64, low: f64| {
+            let mut k = Kernel::default();
+            let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+            let base = Point3::new(0.0, 0.0, low);
+            let wall = create_cylinder(&mut k, base, 5.0 + g, 14.0).unwrap();
+            let one = distinct_smooth_circles(&k, &pin, &wall).unwrap();
+            let other = distinct_smooth_circles(&k, &wall, &pin).unwrap();
+            assert!(one.to_bits() == other.to_bits(), "{one:e} {other:e}");
+            one
+        };
+        for g in [1.2e-5_f64, 1.9e-5, -1.2e-5, -1.9e-5] {
+            for low in [-2.0, -7.0, 0.0] {
+                let found = clearance(g, low);
+                assert!((found - g.abs()).abs() < 1e-12, "{g:e} {low}: {found:e}");
+            }
+        }
+        for g in [0.0, 5e-6, -5e-6, 3e-5, -3e-5] {
+            assert!(clearance(g, -2.0).is_infinite(), "{g:e}");
+        }
+        assert!(clearance(1.5e-5, 11.0).is_infinite());
+
+        let mut k = Kernel::default();
+        let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::ZERO, 5.0 + 1.5e-5).unwrap();
+        assert!(distinct_smooth_circles(&k, &pin, &ball)
+            .unwrap()
+            .is_infinite());
     }
 
     #[test]

@@ -1614,7 +1614,13 @@ pub(crate) fn checked_finish_options(
 
 /// Derived exact curves for an insertion marker, prepared on a worker. The
 /// original Match is recomputed before extracting its saved-basis curves.
+///
+/// Worked out on the design's own kernel, also on a thread of its own.
 pub fn insertion_curves(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
+    session.doc.runs_on.run(|| insertion_curves_on_its_kernel(session, tolerance, edges))
+}
+
+fn insertion_curves_on_its_kernel(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
     let form = session.forms_prototype.as_ref().ok_or_else(|| error("no Form is being edited"))?;
     let mut source = form.definition();
     if let Some(matching) = &source.matching {
