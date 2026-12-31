@@ -47,11 +47,7 @@ impl Review {
             position: proposal.position.map(|v| v.to_string()),
             diameter: proposal.diameter.to_string(),
             depth: proposal.depth.map_or_else(String::new, |v| v.to_string()),
-            document: DesignGuard {
-                document_id: session.document_id.clone(),
-                design_revision: session.design_revision(),
-                session_revision: session.revision,
-            },
+            document: super::design_guard(session),
         };
         if review.params().is_none() {
             return Err("position must contain three finite numbers and the diameter and optional depth must be positive".into());

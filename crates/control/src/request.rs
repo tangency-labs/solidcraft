@@ -11,11 +11,13 @@ use serde_json::{Value, json};
 pub type ControlResponse = Value;
 
 /// Design state and editing context a person saw when approving an edit.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct DesignGuard {
     pub document_id: String,
     pub design_revision: u64,
     pub session_revision: u64,
+    /// The Form being edited, which the design's revision leaves out (`Session::form_revision`).
+    pub form_revision: Option<(u64, u64)>,
 }
 
 pub struct ControlRequest {

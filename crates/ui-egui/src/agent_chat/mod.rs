@@ -464,6 +464,23 @@ struct Undoable {
     changed_meanwhile: bool,
     /// It asked to go back and was refused for that change.
     refused: bool,
+    /// The design that holds the checkpoint, as it was at the last look ([`find_home`]). The
+    /// message can work in another tab by now.
+    home: Option<Home>,
+    /// A request to go back was sent on to `home`: [`find_home`] sees how it ended.
+    sent_home: bool,
+    /// It started a design that opened in a tab of its own, which going back leaves open.
+    opened_beside: bool,
+}
+
+/// The design a call began in.
+#[derive(Clone, Debug)]
+struct Home {
+    /// A request sent on to it runs only on the design as it was then.
+    guard: solidcraft_control::DesignGuard,
+    seen: Seen,
+    /// It still holds the call's checkpoint.
+    held: bool,
 }
 
 /// What going back to a checkpoint would change: the design and the Form being edited.
@@ -491,9 +508,10 @@ impl Undoable {
     fn go_back(&mut self, session: &mut solidcraft_engine::Session, params: &mut Value, shared: bool) -> bool {
         if params["params"]["forget"] == true {
             let named = params.get("document").filter(|named| !named.is_null());
-            return shared || named.is_none_or(|named| *named == json!(session.document_id));
+            return shared || named.is_none_or(|named| *named == json!(session.document_id)) || self.home_named(params).is_some();
         }
-        self.changed_meanwhile |= self.is_in(session) && Seen::of(session) != self.seen;
+        self.changed_meanwhile |=
+            if self.is_in(session) { Seen::of(session) != self.seen } else { self.home_named(params).is_some_and(|home| home.seen != self.seen) };
         let expected = json!(self.seen.revision);
         if self.changed_meanwhile || params["params"].get("expected_revision").is_some_and(|own| *own != expected) {
             self.refused = self.changed_meanwhile;
@@ -501,6 +519,117 @@ impl Undoable {
         }
         params["params"]["expected_revision"] = expected;
         true
+    }
+
+    /// The design the call began in, when a request's `params` name it.
+    fn home_named(&self, params: &Value) -> Option<&Home> {
+        self.home.as_ref().filter(|home| home.held && params["document"] == home.guard.document_id.as_str())
+    }
+}
+
+/// Look where the design is that `chat`'s call began in, and how a request sent on to it ended.
+/// That one can run where this chat isn't known: each tab has its own.
+fn find_home(chat: &mut AgentChat, shown: &mut solidcraft_engine::Session, docs: &mut crate::documents::Documents) {
+    let Some(c) = chat.turn.as_mut().and_then(|turn| turn.call.as_mut()) else { return };
+    let mut open = std::iter::once(shown).chain(docs.background_mut().map(|slot| &mut slot.session));
+    let Some(session) = open.find(|session| c.is_in(session)) else {
+        c.home = None;
+        return;
+    };
+    let (now, held) = (Seen::of(session), session.checkpoints().any(|id| id == c.checkpoint));
+    c.home = Some(Home { guard: design_guard(session), seen: now, held });
+    if !c.sent_home {
+        return;
+    }
+    if held {
+        c.changed_meanwhile |= now != c.seen;
+    } else {
+        // With a change of anyone else's it can only have been forgotten.
+        let back = !c.changed_meanwhile && now != c.seen;
+        call_went_back(chat, now, back, |id| session.checkpoints().any(|held| held == id));
+    }
+}
+
+/// `session`'s design as it is now, for a request that may only run on that.
+fn design_guard(session: &mut solidcraft_engine::Session) -> solidcraft_control::DesignGuard {
+    solidcraft_control::DesignGuard {
+        document_id: session.document_id.clone(),
+        design_revision: session.design_revision(),
+        session_revision: session.revision,
+        form_revision: session.form_revision(),
+    }
+}
+
+/// The checkpoint the message's call goes back to is used up: gone back to (`back`), or forgotten.
+/// Forgotten after a refusal, the steps stay, which nothing would say later. The call has the one it
+/// took before it again, if its design still `holds` that. After Stop the chat says what was undone.
+fn call_went_back(chat: &mut AgentChat, now: Seen, back: bool, holds: impl Fn(u64) -> bool) {
+    let halted = chat.stopped || chat.steering;
+    let Some(turn) = chat.turn.as_mut() else { return };
+    let Some(c) = turn.call.as_mut() else { return };
+    let (steps, kept) = (c.steps, !back && c.refused);
+    let mut beside = false;
+    match c.outer.take().filter(|outer| holds(*outer)) {
+        Some(outer) => {
+            c.checkpoint = outer;
+            c.seen = now;
+            c.sent_home = false;
+            if let Some(home) = &mut c.home {
+                (home.seen, home.held) = (now, true);
+            }
+            if back || kept {
+                c.steps = 0;
+            }
+        }
+        None => {
+            beside = c.opened_beside;
+            turn.call = None;
+        }
+    }
+    if !halted {
+        return;
+    }
+    if steps > 0 && (back || kept) {
+        let text = if kept { tr!("ui.agent_chat_stopped_kept_changed").to_string() } else { undone_text(steps) };
+        chat.notice(text, false);
+    }
+    if beside {
+        chat.notice(tr!("ui.agent_chat_stopped_new_tab").to_string(), false);
+    }
+}
+
+/// A call's request to go back names no design, and the message may work in another tab since: the
+/// design to send it on to. Not when the design at hand (`session`) has a checkpoint of that
+/// number too: which one is meant is not known then.
+fn sent_home(chat: &mut AgentChat, session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<solidcraft_control::DesignGuard> {
+    let to = gate::goes_back(&req.method, &req.params)?;
+    let backend = chat.backend.as_ref()?;
+    let c = chat.turn.as_mut()?.call.as_mut().filter(|c| c.checkpoint == to && !c.is_in(session))?;
+    if backend.tool_call() != Some(c.call) && !backend.call_left_behind(c.call) {
+        return None;
+    }
+    let guard = if names_document(req) {
+        c.home_named(&req.params)?.guard.clone()
+    } else {
+        let home = c.home.as_ref().filter(|home| home.held && !session.checkpoints().any(|id| id == to))?;
+        home.guard.clone()
+    };
+    c.changed_meanwhile |= c.home.as_ref().is_some_and(|home| home.seen != c.seen);
+    c.sent_home = true;
+    Some(guard)
+}
+
+/// The Assistant's command opened a new design beside the one shown: the call it is part of leaves
+/// that tab open when it goes back.
+pub(crate) fn opened_beside(app: &mut SolveApp) {
+    let Some(active) = dispatching_turn(app) else { return };
+    let SolveApp { agent_chat, docs, .. } = app;
+    let chat =
+        std::iter::once(agent_chat).chain(docs.background_mut().map(|slot| &mut slot.agent_chat)).find(|chat| is_own_turn(chat, Some(&active)));
+    let Some(chat) = chat else { return };
+    let call = chat.backend.as_ref().and_then(|b| b.tool_call());
+    if let Some(c) = chat.turn.as_mut().and_then(|turn| turn.call.as_mut()).filter(|c| Some(c.call) == call) {
+        c.opened_beside = true;
     }
 }
 
@@ -556,7 +685,19 @@ pub(crate) fn checkpoint_taken(chat: &mut AgentChat, session: &mut solidcraft_en
         }
         return;
     }
-    let new = Undoable { call, checkpoint, outer: None, list, seen, steps: 0, changed_meanwhile: false, refused: false };
+    let new = Undoable {
+        call,
+        checkpoint,
+        outer: None,
+        list,
+        seen,
+        steps: 0,
+        changed_meanwhile: false,
+        refused: false,
+        home: None,
+        sent_home: false,
+        opened_beside: false,
+    };
     if let Some(earlier) = turn.call.replace(new) {
         chat.leave_behind(earlier);
     }
@@ -582,23 +723,8 @@ fn after_step(chat: &mut AgentChat, session: &mut solidcraft_engine::Session, be
     let Some(c) = turn.call.as_mut().filter(|c| c.is_in(session)) else { return };
     let now = Seen::of(session);
     if !session.checkpoints().any(|id| id == c.checkpoint) {
-        // Gone back to, not forgotten: the design changed with it. Forgotten after a refusal, the
-        // steps stay, which nothing would say later.
-        let (steps, back, kept) = (c.steps, c.seen != now, c.seen == now && c.refused);
-        match c.outer.take().filter(|outer| session.checkpoints().any(|id| id == *outer)) {
-            Some(outer) => {
-                c.checkpoint = outer;
-                c.seen = now;
-                if back || kept {
-                    c.steps = 0;
-                }
-            }
-            None => turn.call = None,
-        }
-        if (chat.stopped || chat.steering) && steps > 0 && (back || kept) {
-            let text = if kept { tr!("ui.agent_chat_stopped_kept_changed").to_string() } else { undone_text(steps) };
-            chat.notice(text, false);
-        }
+        let back = c.seen != now;
+        call_went_back(chat, now, back, |id| session.checkpoints().any(|held| held == id));
     } else if c.call == call && c.seen != now {
         c.steps += 1;
         c.seen = now;
@@ -4440,6 +4566,9 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
         let text = if c.changed_meanwhile { tr!("ui.agent_chat_stopped_kept_changed") } else { tr!("ui.agent_chat_stopped_kept") };
         chat.notice(text.to_string(), false);
     }
+    if turn.call.as_ref().is_some_and(|c| c.opened_beside && (chat.stopped || chat.steering)) {
+        chat.notice(tr!("ui.agent_chat_stopped_new_tab").to_string(), false);
+    }
     if steps > 0 {
         chat.push(change_item(session, &turn, steps));
     }
@@ -4620,7 +4749,10 @@ pub(crate) fn hole_review_commands(app: &mut SolveApp) -> Option<Vec<(String, Va
 }
 
 fn matches_review_document(session: &mut solidcraft_engine::Session, guard: &solidcraft_control::DesignGuard) -> bool {
-    guard.document_id == session.document_id && guard.session_revision == session.revision && guard.design_revision == session.design_revision()
+    guard.document_id == session.document_id
+        && guard.session_revision == session.revision
+        && guard.design_revision == session.design_revision()
+        && guard.form_revision == session.form_revision()
 }
 
 pub(crate) fn refuse_stale_review(session: &mut solidcraft_engine::Session, request: &ControlRequest) -> bool {
@@ -4750,6 +4882,7 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
+    find_home(&mut app.agent_chat, &mut app.session, &mut app.docs);
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
         let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
         let shown_unsaved = has_unsaved_changes(shown);
@@ -4822,6 +4955,10 @@ fn pump_tools_for(
             }
             // What runs after the gate is what the gate decided on: the registered command ids.
             gate::canonicalize(&req.method, &mut req.params);
+        }
+        if let Some(guard) = sent_home(chat, session, &req) {
+            req.params["document"] = json!(guard.document_id);
+            req.design_guard = Some(guard);
         }
         let undo_len = session.undo.len();
         // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan
@@ -5244,6 +5381,10 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         let Some(slot) = app.docs.slot_mut(idx) else { continue };
+        let mut chat = std::mem::take(&mut slot.agent_chat);
+        find_home(&mut chat, &mut app.session, &mut app.docs);
+        let Some(slot) = app.docs.slot_mut(idx) else { continue };
+        slot.agent_chat = chat;
         let slot_tab = slot.tab;
         let redirected = slot.agent_chat.target_tab().filter(|&t| t != slot_tab);
         if let Some(target) = redirected {
@@ -5370,6 +5511,8 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
     }
     take_loaded(app, ctx);
     sync_all_instructions(app);
+    // Before the message can end: what its call undid in another tab is told first.
+    find_home(&mut app.agent_chat, &mut app.session, &mut app.docs);
     let events = app.agent_chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
