@@ -1930,10 +1930,12 @@ impl Drawing {
     /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
     /// rename.
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        let by_name = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
         self.each_reference_mut(&mut |r| {
             if let Some(&new) = renames.get(r.body.as_str()) {
                 *r.body = new.to_string();
             }
+            crate::body_face_names::rename_bodies_in_each(r.names, &by_name);
         });
     }
 

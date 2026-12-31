@@ -10287,6 +10287,13 @@ impl Document {
             }
         }
         self.annotations.rename_bodies(&renames);
+        let by_name = pairs.iter().map(|&(old, new)| (old.to_string(), new.to_string())).collect();
+        self.rename_bodies_in_kept_face_names(&by_name);
+        for note in &mut self.bend_notes {
+            if let Some(&new) = renames.get(note.face.body.as_str()) {
+                note.face.body = new.to_string();
+            }
+        }
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {

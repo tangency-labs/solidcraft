@@ -3528,25 +3528,37 @@ fn view_list(s: &mut Session, _p: &Value) -> Result<Value> {
 const BODY_KEYS: [&str; 7] = ["body", "bodies", "member", "target", "target_bodies", "targets", "tools"];
 
 /// Replace body names matching `renames` where a string names a body (the value of one of
-/// [`BODY_KEYS`]); other strings equal to them (sketch text, plane and feature names,
-/// expressions) stay. True when something changed.
+/// [`BODY_KEYS`]), and in the face and edge names that hold one (`Leg:face:2`, #45671); other
+/// strings equal to them (sketch text, plane and feature names, expressions) stay. True when
+/// something changed.
 fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_body: bool, depth: usize) -> bool {
     if depth > 64 {
         return false;
     }
     match v {
-        Value::String(s) if names_body => {
-            if let Some(new) = renames.get(s.as_str()) {
-                *s = new.clone();
-                true
-            } else {
-                false
-            }
-        }
+        Value::String(s) => replace_body_name(s, renames, names_body),
         Value::Array(a) => a.iter_mut().fold(false, |acc, x| replace_body_names(x, renames, names_body, depth + 1) | acc),
-        Value::Object(o) => o.iter_mut().fold(false, |acc, (k, x)| replace_body_names(x, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc),
+        Value::Object(o) => o
+            .iter_mut()
+            .filter(|(k, _)| *k != TEXT_KEY)
+            .fold(false, |acc, (k, x)| replace_body_names(x, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc),
         _ => false,
     }
+}
+
+/// What a sketch writes: never a name, whatever it reads.
+const TEXT_KEY: &str = "text";
+
+/// Rename the body `s` is the name of (`names_body`), or those in the face or edge name it is.
+fn replace_body_name(s: &mut String, renames: &BTreeMap<String, String>, names_body: bool) -> bool {
+    if !names_body {
+        return solidcraft_doc::rename_bodies_in_face_name(s, renames);
+    }
+    let new = renames.get(s.as_str());
+    if let Some(new) = new {
+        s.clone_from(new);
+    }
+    new.is_some()
 }
 
 /// Like [`replace_body_names`], but compares against the pre-remap JSON `orig` and only updates
@@ -3557,18 +3569,11 @@ fn replace_unremapped_body_names(orig: &Value, curr: &mut Value, renames: &BTree
         return false;
     }
     match (orig, curr) {
-        (Value::String(o), Value::String(c)) if names_body && o == c => {
-            if let Some(new) = renames.get(c.as_str()) {
-                *c = new.clone();
-                true
-            } else {
-                false
-            }
-        }
+        (Value::String(o), Value::String(c)) if o == c => replace_body_name(c, renames, names_body),
         (Value::Array(oa), Value::Array(ca)) => {
             oa.iter().zip(ca.iter_mut()).fold(false, |acc, (ox, cx)| replace_unremapped_body_names(ox, cx, renames, names_body, depth + 1) | acc)
         }
-        (Value::Object(oo), Value::Object(co)) => co.iter_mut().fold(false, |acc, (k, cx)| {
+        (Value::Object(oo), Value::Object(co)) => co.iter_mut().filter(|(k, _)| *k != TEXT_KEY).fold(false, |acc, (k, cx)| {
             let Some(ox) = oo.get(k) else { return acc };
             replace_unremapped_body_names(ox, cx, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc
         }),
@@ -4300,6 +4305,8 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
             b.clone_from(target);
         }
     }
+    // Nor are the names of the faces and edges it was picked on, which can hold a body's (#45671).
+    f.rename_bodies_in_face_names(renames);
     let skip_json = matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. });
     let orig_json = if has_chain && !skip_json { serde_json::to_value(&f.kind).ok() } else { None };
     // Every typed body reference, those outside `BODY_KEYS` too: a sweep along a body's

@@ -16876,7 +16876,15 @@ impl Model {
         let named_elsewhere = self.results.iter().any(|r| r.state.body(new).is_some() || threaded(&r.state, new))
             || self.results.iter().take(at).any(|r| threaded(&r.state, old));
         let faces_named = doc.features.iter().skip(at + 1).any(|f| f.face_names.iter().any(|n| n.contains(old)));
-        ((untouched || (one_run && same_body())) && !named_elsewhere && !faces_named).then_some(at)
+        // Nor does another body have faces named by their numbers on this one, which take its new name
+        // only as that body is built again (#45671).
+        let stem = format!("{old}:face:");
+        let numbered = |b: &ModelBody| !b.body.is_mesh() && crate::naming::face_names(b).iter().any(|n| n.contains(&stem));
+        let numbers_inherited = || {
+            self.results.get(at).and_then(|r| r.state.body(old)).is_some_and(numbered)
+                && self.results.last().is_some_and(|r| r.state.bodies.iter().any(|b| b.name != old && numbered(b)))
+        };
+        ((untouched || (one_run && same_body())) && !named_elsewhere && !faces_named && !numbers_inherited()).then_some(at)
     }
 
     /// Name body `old` `new` in the results from `at` on, with the names worked out from its

@@ -3626,6 +3626,87 @@ fn a_joint_picked_by_number_past_400_features_finds_its_faces() {
     }
 }
 
+/// #45671: the faces of a body with 400 features of its own have their numbers on it for names, with
+/// the body's name in them (`Leg:face:2`). `Leg` moved up and down `moves` times, then picked on.
+fn a_leg_moved(moves: usize) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":12,"width":9,"height":6,"body_name":"Leg"}));
+    for i in 0..moves {
+        let kind = serde_json::from_value(serde_json::json!({
+            "type": "move", "bodies": ["Leg"], "translate": ["0", "0", if i % 2 == 0 { "1" } else { "-1" }]
+        }))
+        .unwrap();
+        s.doc_mut().add_feature(kind, Some(&format!("M{i}"))).unwrap();
+    }
+    s.refresh();
+    s
+}
+
+fn leg_volume(s: &Session, body: &str) -> f64 {
+    s.model.state().body(body).unwrap().volume().unwrap()
+}
+
+#[test]
+fn renaming_a_body_past_400_features_keeps_what_is_picked_on_it() {
+    let mut s = a_leg_moved(400);
+    run(&mut s, "solid.fillet", json!({"edges":[[0,4.5,6]],"radius":1.5,"body":"Leg","name":"Round"}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[12,4.5,3]}}));
+    run(&mut s, "sketch.circle.center", json!({"center":[4.5,3],"radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":2,"operation":"join","targets":["Leg"]}));
+    run(&mut s, "appearance.assign", json!({"faces":[[6,0,3]],"body":"Leg","color":"#ff0000"}));
+    let (before, volume) = (s.doc.to_json(), leg_volume(&s, "Leg"));
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    let round = |s: &Session| s.doc.features.iter().find(|f| f.name == "Round").unwrap().edge_names.clone();
+    assert!(round(&s)[0].starts_with("Leg:face:"), "the case is the one meant: {:?}", round(&s));
+
+    // `Leg` in another name is another body's.
+    run(&mut s, "solid.box", json!({"length":1,"width":1,"height":1,"corner":[50,0,0],"body_name":"Leg2"}));
+    for (old, new) in [("Leg", "Bank, 1"), ("Bank, 1", "Bank (2)"), ("Bank (2)", "A|B"), ("A|B", "Leg")] {
+        run(&mut s, "body.rename", json!({"body":old,"name":new}));
+        assert!(feature_errors(&s).is_empty(), "{new}: {:?}", feature_errors(&s));
+        near(leg_volume(&s, new), volume);
+        assert!(!s.doc.to_json().contains(&format!("{old}:face:")), "{new}: every name follows");
+        assert!(
+            s.doc.appearances.faces.iter().all(|f| f.body == new && f.name.as_deref().is_none_or(|n| !n.contains(":face:") || n.starts_with(new)))
+        );
+    }
+    // The command's form for a list of bodies.
+    run(&mut s, "body.rename", json!({"bodies":["Leg"],"name":"Post"}));
+    near(leg_volume(&s, "Post"), volume);
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    // Undone whole: the five renames and the box.
+    for _ in 0..6 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
+    near(leg_volume(&s, "Leg"), volume);
+    let names = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["features"].clone();
+    assert_eq!(names(&s.doc.to_json()), names(&before));
+}
+
+/// A joint on faces picked by their numbers follows the rename too (see the test above it).
+#[test]
+fn a_joint_picked_by_number_follows_its_bodys_new_name() {
+    let mut s = Session::default();
+    row_of_boxes(&mut s, 0, "B", 400);
+    for (name, x) in [("Lid", 0), ("Base", 100)] {
+        component(&mut s, name);
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,100,0],"body_name":format!("{name}B")}));
+        run(&mut s, "component.activate", json!({"component":0}));
+    }
+    run(&mut s, "joint.create", json!({"type":"rigid","a":{"occurrence":"Lid","face":[5,105,10]},"b":{"occurrence":"Base","face":[105,105,10]}}));
+    let mut saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let state = s.model.state();
+    let top = solidcraft_doc::naming::face_names(state.body("LidB").unwrap()).iter().position(|n| n.ends_with(":+z")).unwrap();
+    saved["assembly"]["joints"][0]["a"]["snap"]["face"] = serde_json::json!(format!("LidB:face:{top}"));
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    run(&mut old, "body.rename", json!({"body":"LidB","name":"Cover"}));
+    let solved = solidcraft_doc::joints::solve(&old.doc, &old.model.state());
+    assert!(solved.errors.is_empty() && solved.conflicts.is_empty(), "{:?}", solved.errors);
+    assert!(!old.doc.to_json().contains("LidB:face:"));
+}
+
 #[test]
 fn a_part_pasted_from_another_design_follows_the_parameters_its_move_was_typed_with() {
     let mut source = Session::default();

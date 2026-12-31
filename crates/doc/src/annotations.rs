@@ -470,29 +470,31 @@ impl Annotations {
         if renames.is_empty() {
             return;
         }
-        let follow = |body: &mut String| {
+        let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
+        let follow = |body: &mut String, name: &mut String| {
             if let Some(&new) = renames.get(body.as_str()) {
                 *body = new.to_string();
             }
+            crate::body_face_names::rename_bodies_in_each([name], &links);
         };
-        let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
         for plane in &mut self.planes {
             if let PlaneSource::Face { face, .. } = &mut plane.on {
-                follow(&mut face.body);
+                follow(&mut face.body, &mut face.name);
             }
             for frame in &mut plane.frames {
-                frame.checks.iter_mut().for_each(|check| follow(&mut check.face.body));
+                frame.checks.iter_mut().for_each(|check| follow(&mut check.face.body, &mut check.face.name));
             }
             let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
             for controls in frames.chain(plane.datums.iter_mut().map(|d| &mut d.controls)) {
                 match controls {
-                    ModelControls::Face { face, .. } => follow(&mut face.body),
-                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Face { face, .. } => follow(&mut face.body, &mut face.name),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body, &mut edge.name),
                     ModelControls::Dimension { .. } => {}
                 }
             }
             for link in &mut plane.sketch.links {
                 crate::clipboard::remap_link(&mut link.source, &BTreeMap::new(), &links, 0);
+                crate::body_face_names::rename_bodies_in_each(crate::body_face_names::link_names(link), &links);
             }
         }
     }
