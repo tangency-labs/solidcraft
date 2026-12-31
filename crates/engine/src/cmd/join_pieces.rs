@@ -110,7 +110,10 @@ impl Joining {
         let spawned = std::thread::Builder::new().name("join ahead".into()).spawn(move || {
             let stop = s.stop.clone();
             let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                stop.within(|| solidcraft_doc::progress::watch(watching, || s.preview_in_place(&joined, None).ok().map(|(after, _)| after)))
+                let runs_on = s.doc.runs_on.clone();
+                runs_on.run(|| {
+                    stop.within(|| solidcraft_doc::progress::watch(watching, || s.preview_in_place(&joined, None).ok().map(|(after, _)| after)))
+                })
             }))
             .ok()
             .flatten();

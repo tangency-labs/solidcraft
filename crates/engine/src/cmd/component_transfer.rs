@@ -1,5 +1,6 @@
 //! Atomic timeline ownership changes, preserving the selected world geometry.
 use super::*;
+use crate::cmd::measurements::{self, Stood};
 use crate::schema::component::{BodyComponent, FromBodiesResult, MoveBodiesResult};
 use solidcraft_doc::BodyName;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,7 +77,7 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
     Ok(out)
 }
 
-fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, cmd: &str) -> Result<u64> {
+fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, measured: &[Option<Stood>], cmd: &str) -> Result<u64> {
     let name = named.own.as_str();
     let state = s.model.state();
     let body = state.body(name).ok_or_else(|| bad(cmd, "body is missing"))?;
@@ -134,6 +135,19 @@ fn transfer(s: &mut Session, named: &Named, to: u64, frames: &UniqueFrames, cmd:
     if let Some(feature) = s.doc_mut().feature_mut(id) {
         feature.component = to;
     }
+    // What was measured of the body where it leaves from is where it arrives. Another placement of
+    // the component it leaves has the body no more.
+    measurements::follow(s, measured, |item, was| {
+        if was.body != name {
+            return;
+        }
+        if was.path != source.0 {
+            item.gone = true;
+            return;
+        }
+        item.component = to;
+        item.path = destination.0.clone();
+    });
     Ok(id)
 }
 
@@ -152,6 +166,7 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.from_bodies";
     let bodies = body_names(s, p, cmd, false)?;
     let mut scratch = s.scratch();
+    let measured = measurements::standing(&scratch);
     let parent = s.active_component;
     let mut made = Vec::new();
     let mut targets = Vec::new();
@@ -166,7 +181,7 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let found = super::body_history::Histories::of(s);
         scratch.active_component = s.active_component;
         for ((named, component), history) in bodies.iter().zip(&targets).zip(&mut histories) {
-            match found.move_along(&mut scratch, &named.own, *component) {
+            match found.move_along(&mut scratch, &named.own, *component, &mut notices) {
                 Ok(moved) => *history = moved,
                 Err(why) => notices.push(format!("{} moved without its history: {why}", named.own)),
             }
@@ -177,7 +192,7 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let frames = unique_frames(&scratch, cmd)?;
     let mut features = Vec::new();
     for ((named, component), history) in bodies.into_iter().zip(targets).zip(histories) {
-        let feature = if history.is_empty() { Some(transfer(&mut scratch, &named, component, &frames, cmd)?) } else { None };
+        let feature = if history.is_empty() { Some(transfer(&mut scratch, &named, component, &frames, &measured, cmd)?) } else { None };
         features.extend(feature);
         made.push(BodyComponent { component, body: named.own, feature, history });
     }
@@ -212,6 +227,7 @@ fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<
     let to = super::component(s, p, "component", cmd)?;
     let mut bodies = body_names(s, p, cmd, allow_boundary)?;
     let mut scratch = s.scratch();
+    let measured = measurements::standing(&scratch);
     let mut frames = unique_frames(&scratch, cmd)?;
     // The target is placed by `component_path`, else its only placement, else the active one: a
     // component placed more than once gets the bodies in every instance, placed by that one.
@@ -244,7 +260,7 @@ fn move_at_boundary(s: &mut Session, p: &Value, allow_boundary: bool) -> Result<
     }
     let mut features = Vec::new();
     for named in &bodies {
-        features.push(transfer(&mut scratch, named, to, &frames, cmd)?);
+        features.push(transfer(&mut scratch, named, to, &frames, &measured, cmd)?);
     }
     finish(s, &mut scratch, &features, cmd)?;
     let bodies: Vec<String> = bodies.into_iter().map(|named| named.own).collect();

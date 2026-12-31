@@ -117,6 +117,8 @@ impl Renderer {
             slot: slot(Some(model)),
             sketch_key: 2,
             sketch_slot: slot(None),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 3,
             hl_slot: slot(Some(highlight)),
             pv_key: 4,

@@ -12,8 +12,10 @@
 //! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
-//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), values that vary
-//! together ([`correlation`]) and what a count of failures proves ([`failure_limit`]).
+//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), means that move
+//! ([`process_drift`]), values that vary together ([`correlation`], [`shared_spread`]), what a count
+//! of failures proves ([`failure_limit`]) and the clearance a chain of toleranced lengths leaves
+//! ([`tolerance_stack`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -70,6 +72,7 @@ pub mod facet_side;
 pub mod facing;
 pub mod failure_limit;
 pub mod fair_chain;
+pub mod film_rays;
 pub mod flat_loop;
 pub mod forms;
 pub mod frame;
@@ -89,6 +92,7 @@ pub mod lean_geom;
 pub mod least;
 pub mod least_width;
 pub mod line_pair;
+pub mod linear_range;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
@@ -98,16 +102,19 @@ pub mod mass;
 pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod mitre_box;
 pub mod moved_end;
 pub mod moved_profile;
 pub mod narrow_bump;
 pub mod near_points;
+pub mod normal_frames;
 pub mod normal_tail;
 pub mod numbered;
 pub mod offset_ends;
 pub mod opposite_rounds;
 pub mod outline_side;
 pub mod panel_drill;
+pub mod paper_snap;
 pub mod parted;
 pub mod passing;
 pub mod path;
@@ -121,6 +128,7 @@ pub mod plane_geom;
 pub mod plate_layout;
 pub mod plate_samples;
 pub mod polyline;
+pub mod process_drift;
 pub mod process_spread;
 pub mod profile;
 pub mod random_shapes;
@@ -139,10 +147,14 @@ pub mod round_step;
 pub mod rounded_line;
 pub mod run;
 pub mod runs_along;
+pub mod scatter;
 pub mod section_axes;
+pub mod section_line;
 pub mod section_path;
 pub mod section_points;
 pub mod shadow_strips;
+pub mod shared_spread;
+pub mod sheet_corner;
 pub mod sheet_crossing;
 pub mod sheet_round;
 pub mod sheet_section;
@@ -151,11 +163,13 @@ pub mod sheet_walls;
 pub mod simple_region;
 pub mod simple_shape;
 pub mod simplify;
+pub mod size_walls;
 pub mod sketch;
 pub mod space_points;
 pub mod space_section;
 pub mod split_curve;
 pub mod spread;
+pub mod spread_sum;
 pub mod stepped_lines;
 pub mod stock_surf;
 pub mod strip;
@@ -163,9 +177,11 @@ pub mod surf;
 pub mod symmetry;
 pub mod tangent_draft;
 pub mod thickness_ramp;
+pub mod tolerance_stack;
 pub mod torus_view;
 pub mod touch;
 pub mod track;
+pub mod trial_counts;
 pub mod turned_wall;
 pub mod values;
 pub mod vec_geom;
@@ -179,6 +195,8 @@ mod plate_layout_tests;
 #[cfg(test)]
 mod space_section_tests;
 #[cfg(test)]
+mod test_rng;
+#[cfg(test)]
 mod unit_vec3_tests;
 
 /// The vector maths traits ([`vec_geom`]), for a glob import.
@@ -189,7 +207,7 @@ pub mod prelude {
     pub use crate::vec_geom::Vec3Geom as _;
 }
 
-pub use aabb2::Aabb2;
+pub use aabb2::{Aabb2, EdgeSnap, Snapped};
 pub use box2::Box2;
 pub use values::{Aabb3, UnitVec3};
 

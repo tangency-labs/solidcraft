@@ -452,6 +452,14 @@ pub(crate) fn section_entry(planes: &[SectionPlane], o: Vec3, d: Vec3) -> Option
     (lo > 0.0 && lo < hi).then_some((lo, i))
 }
 
+/// The part of the segment from `a` to `b` the section keeps.
+pub(crate) fn section_kept_part(planes: &[SectionPlane], a: Vec3, b: Vec3) -> Option<(Vec3, Vec3)> {
+    let end = |p: Vec3, q: Vec3| {
+        if section_keeps(planes, p) { Some(p) } else { section_entry(planes, p, q - p).filter(|(t, _)| *t < 1.0).map(|(t, _)| p + (q - p) * t) }
+    };
+    Some((end(a, b)?, end(b, a)?))
+}
+
 /// A cut cap under a pick: where, in which body, and the plane it is a cut face of.
 pub(crate) struct CapHit {
     pub t: f64,
@@ -531,7 +539,8 @@ fn cap_at(app: &SolveApp, proj: &crate::viewport::Proj, pos: Pos2, include_ghost
 }
 
 /// The body the ray `o + d·t` is inside of at `t_cap` (where it crosses the section plane): an
-/// odd number of mesh crossings before it. The walk re-raycasts each body past every crossing
+/// odd number of mesh crossings before it, from outside the body on: an eye in the part the section
+/// takes away has some of them behind it. The walk re-raycasts each body past every crossing
 /// it finds, bounded per body; past that bound the body itself says whether the place is in its
 /// material. The viewport's picker asks the same, so a cut cap hides what lies behind it there
 /// too.
@@ -569,17 +578,18 @@ pub(crate) fn body_cut_at(
         if !b.is_closed() {
             continue;
         }
+        let mut outside = 0.0f64;
         if let Some((_, bb)) = bounds.get(i) {
             let pad = bb.diagonal() * 1e-6 + 1e-9;
-            match crate::viewport::ray_box(o, d, bb, pad) {
-                None => continue,
-                Some(t0) if t0 > t_cap => continue,
-                _ => {}
+            match crate::viewport::ray_box_span(o, d, bb, pad) {
+                Some((t0, t1)) if t0 <= t_cap && t_cap <= t1 => outside = t0.min(0.0),
+                // The cut is not in this body's box: it may lie wholly behind the eye.
+                _ => continue,
             }
         }
         let (m, place) = b.mesh_in_place();
         let index = app.viewport.pick_index.of(&m);
-        let (mut t, mut crossings) = (0.0f64, 0usize);
+        let (mut t, mut crossings) = (outside, 0usize);
         while let Some((lo, ld)) = crate::viewport::local_ray(&place, o + d * t, d) {
             let Some((dt, _)) = crate::pick_index::raycast(index.as_deref(), &m, lo, ld) else { break };
             let tt = t + dt;
