@@ -830,9 +830,23 @@ fn the_same_abort_on_two_kernels_is_two_reports() {
         assert!(!run_child(&d, mode).1, "the child aborted");
         assert!(run_child(&d, "none").1);
     }
-    let reports: std::collections::BTreeMap<String, u64> =
-        list(&d).into_iter().map(|s| (read(&d, &s.id).unwrap()["kernel"]["route"].as_str().unwrap().to_owned(), s.count)).collect();
-    assert_eq!(reports, [("all probe".to_owned(), 2), ("all solidcore".to_owned(), 1)].into());
+    // The same again, in a program that asks the test kernel first for every design.
+    let journal = [
+        json!({"start": "2026-11-28T16:01:58Z", "version": "9.9.9", "kernel": {"route": "probe first, solidcore the rest"}}),
+        json!({"base": "new"}),
+        json!({"run": "diagnostics.crash_test", "params": {"mode": "abort"}}),
+    ];
+    fs::write(d.join("sessions/20261128-160158-4545-0.jsonl"), journal.map(|line| format!("{line}\n")).concat()).unwrap();
+    assert!(run_child(&d, "none").1);
+    let reports: std::collections::BTreeMap<String, (u64, Value)> = list(&d)
+        .into_iter()
+        .map(|s| {
+            let report = read(&d, &s.id).unwrap();
+            (report["kernel"]["route"].as_str().unwrap().to_owned(), (s.count, report["base_kernel"]["route"].clone()))
+        })
+        .collect();
+    let want = [("all probe", 2, json!("all solidcore")), ("all solidcore", 1, Value::Null), ("probe first, solidcore the rest", 1, Value::Null)];
+    assert_eq!(reports, want.map(|(route, count, base)| (route.to_owned(), (count, base))).into());
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -846,6 +860,9 @@ fn a_report_is_replayed_on_the_kernel_it_names() {
     solidcraft_kernel::held_kernel::with_for_designs(probe, || {
         replay_on_its_kernel(&mut s, &report("all solidcore")).unwrap();
         assert_eq!(s.doc.runs_on.name(), None, "it ran on the program's");
+        let opened = json!({"kernel": {"route": "all probe"}, "base_kernel": {"route": "all solidcore"}});
+        replay_on_its_kernel(&mut s, &opened).unwrap();
+        assert_eq!(s.doc.runs_on.name(), None, "a command put it on the test kernel, and does so again");
         replay_on_its_kernel(&mut s, &report("all probe")).unwrap();
         assert_eq!(s.doc.runs_on.name(), Some("probe"));
         let held = s.model.state().bodies.iter().all(|b| b.body.held_body().is_some_and(|body| body.backend().0 == "probe"));

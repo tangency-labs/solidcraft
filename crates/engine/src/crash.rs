@@ -1189,8 +1189,9 @@ fn only_kernel(kernel: &Value) -> Option<&str> {
     kernel.get("route")?.as_str()?.strip_prefix("all ")
 }
 
-/// Puts the design a report is replayed on, `s`, on the kernel it ran on when it crashed, for a design
-/// that ran on one of its own: built again there, unless opening it here did so.
+/// Puts the design a report is replayed on, `s`, on the kernel it ran on at the start of the replay, for
+/// a design that ran on one of its own: built again there, unless opening it here did so. A command that
+/// put the design on another kernel does so again.
 ///
 /// # Errors
 /// This build doesn't have that kernel: the replay would say nothing about the crash.
@@ -1198,7 +1199,8 @@ pub fn replay_on_its_kernel(s: &mut Session, report: &Value) -> std::result::Res
     use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
     let own = own_kernel(&s.doc);
     let here = own.clone().or_else(|| serde_json::to_value(solidcraft_kernel::kernel_route()).ok());
-    let Some(name) = report.get("kernel").and_then(only_kernel).filter(|name| here.as_ref().and_then(only_kernel) != Some(name)) else {
+    let then = report.get("base_kernel").or_else(|| report.get("kernel"));
+    let Some(name) = then.and_then(only_kernel).filter(|name| here.as_ref().and_then(only_kernel) != Some(name)) else {
         return Ok(());
     };
     let kernel = match for_designs().filter(|kernel| kernel.name() == name) {
@@ -1369,6 +1371,8 @@ struct JournalRead {
     ids: Option<u64>,
     /// The kernel of the design, when it had one of its own.
     kernel: Option<Value>,
+    /// The same at the base, where the replay starts.
+    base_kernel: Option<Value>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
     /// The command that was running, if one was.
@@ -1426,6 +1430,7 @@ impl JournalRead {
         self.in_flight = Some(work.running);
         self.computing = true;
         self.kernel = work.kernel;
+        self.base_kernel.clone_from(&self.kernel);
         self.replay.clear();
         self.ids = None;
         self.base = json!("unknown");
@@ -1443,6 +1448,7 @@ impl JournalRead {
                 }
                 self.base = prefix.base;
                 self.ids = prefix.ids;
+                self.base_kernel = prefix.base_kernel;
                 self.replay = prefix.replay;
             }
             _ => return,
@@ -1490,6 +1496,7 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.generation = v.get("generation").and_then(Value::as_u64);
             r.ids = v.get("ids").and_then(Value::as_u64);
             r.kernel = v.get("kernel").cloned();
+            r.base_kernel.clone_from(&r.kernel);
             r.replay.clear();
             r.recent.clear();
             running = None;
@@ -1758,8 +1765,9 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
     let class = if native.is_some() { "native exception" } else { "unclean exit" };
     // The same command that ends the app on two kernels is two faults. One on solidcore keeps the
     // signature it always had.
-    let class = match j.kernel.as_ref().and_then(only_kernel).filter(|name| *name != "solidcore") {
-        Some(name) => format!("{class} on {name}"),
+    let route = j.kernel.as_ref().or_else(|| j.header.get("kernel")).and_then(|kernel| kernel.get("route")).and_then(Value::as_str);
+    let class = match route.filter(|route| *route != "all solidcore") {
+        Some(route) => format!("{class} on {route}"),
         None => class.to_owned(),
     };
     let (message, sig) = match exit {
@@ -1884,6 +1892,12 @@ fn from_journal(j: JournalRead) -> Extra {
     // The kernel of the design it worked on, else the one the run that crashed had, not this run's.
     if let Some(kernel) = j.kernel.as_ref().or_else(|| j.header.get("kernel")) {
         fields.insert("kernel".into(), kernel.clone());
+    }
+    // A command since the base, such as opening a design, put it on another.
+    if j.base_kernel != j.kernel
+        && let Some(kernel) = j.base_kernel.as_ref().or_else(|| j.header.get("kernel"))
+    {
+        fields.insert("base_kernel".into(), kernel.clone());
     }
     Extra {
         // A copy may have opened a file the live design never knew about. Its exact command
