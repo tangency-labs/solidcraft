@@ -2635,14 +2635,20 @@ fn circles_apart(sk: &Sketch, found: &[Profile]) -> bool {
         CurveKind::Circle { c, r } => Some((sk.point(c)?, r)),
         _ => None,
     };
+    // A circle that is the whole outline of an area is all right: most are, as in a plate full of holes.
+    let alone: HashSet<&str> = found.iter().filter_map(|p| if let [id] = p.outer_curves.as_slice() { Some(id.as_str()) } else { None }).collect();
     let curves = searched_curves(sk);
-    if !curves.iter().any(|&ci| round(ci).is_some()) {
+    let unsure: Vec<(usize, Vec2, f64)> = curves
+        .iter()
+        .filter(|&&ci| sk.curves.get(ci).is_some_and(|c| !alone.contains(c.id.as_str())))
+        .filter_map(|&ci| round(ci).map(|(c, r)| (ci, c, r)))
+        .collect();
+    if unsure.is_empty() {
         return true;
     }
     let along = |s: &Seg2| [0.0, 0.25, 0.5, 0.75, 1.0].map(|t| s.point_at(t));
     let points: Vec<(usize, Vec<Vec2>)> = curves.iter().map(|&ci| (ci, sk.segs(ci).iter().flat_map(along).collect())).collect();
-    curves.iter().all(|&ci| {
-        let Some((c, r)) = round(ci) else { return true };
+    unsure.into_iter().all(|(ci, c, r)| {
         let crosses = |pts: &[Vec2]| {
             let side = |out: f64| pts.iter().any(|p| (p.dist(c) - r) * out > TOLD_APART);
             side(1.0) && side(-1.0)
@@ -2655,7 +2661,7 @@ fn circles_apart(sk: &Sketch, found: &[Profile]) -> bool {
         let rim = sk.segs(ci);
         rim.iter().flat_map(|s| [0.137, 0.459, 0.823].map(|t| s.point_at(t))).all(|q| {
             let q = c + (q - c) * 0.99;
-            found.iter().any(|p| within(p) && p.contains(q))
+            found.iter().any(|p| p.contains(q) && within(p))
         })
     })
 }
