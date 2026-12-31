@@ -107,37 +107,6 @@ impl<T> SharedList<T> {
     pub fn into_shared(self) -> std::vec::IntoIter<Arc<T>> {
         self.0.into_iter()
     }
-
-    /// Whether this list begins with `prefix`'s items: one the two share is not compared.
-    pub fn starts_with(&self, prefix: &Self) -> bool
-    where
-        T: PartialEq,
-    {
-        prefix.0.len() <= self.0.len() && self.0.iter().zip(&prefix.0).all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
-    }
-
-    /// Whether the item at `index` here is the one at `index` in `other`, shared or equal.
-    pub fn same_at(&self, other: &Self, index: usize) -> bool
-    where
-        T: PartialEq,
-    {
-        match (self.0.get(index), other.0.get(index)) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
-            (a, b) => a.is_none() && b.is_none(),
-        }
-    }
-
-    /// Make the item at `index` the one `other` holds there, shared, not copied; false where either
-    /// has none there.
-    pub fn share_at(&mut self, other: &Self, index: usize) -> bool {
-        match (self.0.get_mut(index), other.0.get(index)) {
-            (Some(slot), Some(item)) => {
-                *slot = item.clone();
-                true
-            }
-            _ => false,
-        }
-    }
 }
 
 impl<T: Clone> SharedList<T> {
@@ -166,12 +135,6 @@ impl<T: Clone> SharedList<T> {
     pub fn find_mut(&mut self, mut pred: impl FnMut(&T) -> bool) -> Option<&mut T> {
         let at = self.0.iter().position(|item| pred(item))?;
         self.0.get_mut(at).map(Arc::make_mut)
-    }
-
-    /// The item at `index`, copied first where it is shared, with the items before it.
-    pub(crate) fn with_earlier(&mut self, index: usize) -> Option<(&SharedSlice<T>, &mut T)> {
-        let (earlier, rest) = self.0.split_at_mut_checked(index)?;
-        Some((SharedSlice::ref_cast(earlier), Arc::make_mut(rest.first_mut()?)))
     }
 
     /// Each item `pred` holds for, copied first where it is shared; the others are only read.

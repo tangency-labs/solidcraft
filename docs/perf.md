@@ -1426,7 +1426,7 @@ builds of `main` (684b27326a) and of this change run alternately, medians of thr
 copied only the features it changed, and now the whole list once. Time of the whole script and the
 most memory the process held:
 
-| Script | Time, `main` | Time, now | Memory, `main` | Memory, now |
+| Script | Time, `main` | Time, 2026-12-23 | Memory, `main` | Memory, 2026-12-23 |
 |---|---:|---:|---:|---:|
 | `boxes_moves_800` | 8.5 s | 3.9 s | 1990 MB | 462 MB |
 | `components_800` | 3.0 s | 1.8 s | 786 MB | 235 MB |
