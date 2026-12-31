@@ -583,10 +583,12 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     let again = opened_in_a_window(&path("moved.sc"), std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
     assert_eq!((on(&again), not_the_probes(&again)), ((Some("probe"), false, false), vec![]), "saved there, it opens there");
 
-    // Changed while it is built: it is built again as it is now, after a pause, and Undo stays on that
-    // kernel.
+    // It waits until nothing was changed for a while. Changed while it is built, it is built again as
+    // it is now, after such a pause, and Undo stays on that kernel.
     let mut s = open();
     add(&mut s, 100.0);
+    let waits = s.tick_kernel_trial(Default::default(), std::time::Duration::from_secs(3600), std::sync::Arc::new(|| {}));
+    assert_eq!((waits, s.kernel_trial_progress().is_some()), (true, false), "the first build waits too");
     idle_frame(&mut s);
     add(&mut s, 200.0);
     s.settle_kernel_trial(true);

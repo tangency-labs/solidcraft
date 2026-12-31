@@ -24,13 +24,23 @@ fn place(kernel: &WorkKernel, opened: &Document) -> Option<(std::sync::Arc<dyn I
     Some((store, key))
 }
 
-/// Whether what `found` says of `opened` holds for `now`: nothing up to that step was changed.
+/// Whether what `found` says of `opened` holds for `now`: nothing up to that step was changed, nor
+/// anything else its build reads. A step added since brings parameters of its own, after the others.
 fn untouched(opened: &Document, now: &Document, found: &Finding) -> bool {
     let up_to = |doc: &Document| doc.features.iter().position(|f| f.id == found.feature);
     let Some(last) = up_to(now).filter(|last| up_to(opened) == Some(*last)) else { return false };
-    now.params == opened.params
+    let settings = |doc: &Document| (doc.marker, doc.certify_geometry);
+    now.params.starts_with(&opened.params)
+        && now.text_params.starts_with(&opened.text_params)
+        && now.units == opened.units
+        && settings(now) == settings(opened)
         && now.links == opened.links
         && now.configs == opened.configs
+        && now.sheet == opened.sheet
+        && now.plastic == opened.plastic
+        && now.occurrences == opened.occurrences
+        && now.assembly == opened.assembly
+        && now.body_offsets == opened.body_offsets
         && now.features.iter().zip(&opened.features).take(last + 1).all(|(a, b)| a == b)
 }
 

@@ -35,8 +35,6 @@ pub(crate) struct KernelTrial {
     /// The design as last looked at, and since when it is as it is.
     seen: Arc<Document>,
     since: web_time::Instant,
-    /// A change made a build void: the next one waits for a pause without changes.
-    void: bool,
     /// The build under way; `None` until the window is idle.
     build: Option<Build>,
 }
@@ -78,7 +76,7 @@ impl Drop for Build {
 impl KernelTrial {
     pub(super) fn on(kernel: WorkKernel, s: &Session) -> KernelTrial {
         let (opened, shapes) = (s.doc.clone(), Some(s.model.state()));
-        KernelTrial { kernel, seen: opened.clone(), opened, shapes, since: web_time::Instant::now(), void: false, build: None }
+        KernelTrial { kernel, seen: opened.clone(), opened, shapes, since: web_time::Instant::now(), build: None }
     }
 
     /// Whether the person altered a shape since the design was opened: a body more or less, or another
@@ -252,9 +250,7 @@ impl Session {
         if let Some(trial) = &mut self.kernel_trial
             && let Some(build) = &mut trial.build
         {
-            let void = !build.is_of(doc);
-            if void || (busy && build.runs()) {
-                trial.void |= void;
+            if !build.is_of(doc) || (busy && build.runs()) {
                 trial.build = None;
             }
         }
@@ -262,9 +258,9 @@ impl Session {
 
     /// For the window once it is idle, with nothing selected and no tool open: starts the build on the
     /// designs' own kernel, for drawing at `quality`, and takes it up once it has ended. `wake` is called
-    /// then. Nothing is built before a change alters a shape. A design edited since the build began is
-    /// built again as it is now, once it stayed so for `pause`: who works steadily doesn't start one
-    /// build after another. Returns whether the window is to call again without being woken.
+    /// then. Nothing is built before a change alters a shape, and then only once the design stayed as it
+    /// is for `pause`: who works steadily doesn't start one build after another. One edited since the
+    /// build began is built again as it is now, after such a pause. Returns whether the window is to call again without being woken.
     ///
     /// It waits for the rebuild of another version's saved model ([`Session::settle_recheck`]), and does
     /// nothing during a live edit or an open sketch.
@@ -275,7 +271,7 @@ impl Session {
         }
         let Some(mut trial) = self.kernel_trial.take() else { return false };
         let altered = trial.altered(&self.doc, &self.model.state());
-        let waits = trial.void && trial.since.elapsed() < pause;
+        let waits = trial.since.elapsed() < pause;
         if trial.build.is_none() && (!altered || waits) {
             self.kernel_trial = Some(trial);
             return altered;

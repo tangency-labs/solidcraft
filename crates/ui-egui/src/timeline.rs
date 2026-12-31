@@ -1330,9 +1330,9 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
 /// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
 const OPEN_REBUILD_IDLE: f32 = 1.5;
 
-/// How long a design must stay unchanged before it is built on the designs' own kernel again, where a
-/// change made the build before void: somebody who works steadily pays for one build, not for each pause.
-const KERNEL_TRIAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a design must stay unchanged before it is built on the designs' own kernel: somebody who
+/// works steadily pays for one build, not for each short stop. Tests don't wait.
+const KERNEL_TRIAL_PAUSE: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 
 /// The feature open for editing: in its window (Edit Feature), or the sketch being drawn on.
 pub(crate) fn editing_feature(app: &SolveApp) -> Option<u64> {
@@ -1360,8 +1360,9 @@ pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
 /// came out differently is said on the status line with the feature that made it.
 ///
 /// A design still to be built on the designs' own kernel ([`solidcraft_engine::Session::tick_kernel_trial`])
-/// is built the same way, after that rebuild and once a change altered its shape. Its faces and edges may be numbered otherwise there, so it
-/// is taken only while nothing is selected and no tool or dialog holds a pick.
+/// is built the same way, after that rebuild, once a change altered its shape and the design then
+/// stayed as it is for [`KERNEL_TRIAL_PAUSE`]. Its faces and edges may be numbered otherwise there,
+/// so it is taken only while nothing is selected and no tool or dialog holds a pick.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
     // written, for OPEN_REBUILD_IDLE since the last of them.
