@@ -114,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -193,11 +193,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .for_viewing()
         .icon("eye")
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
         .output(output_schema_for::<ShownHiddenBody>)
         .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
+        .for_viewing()
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -249,6 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the design and undone like any other change",
         ),
     CommandSpec::new("browser.isolate", "Isolate", crate::checked!("browser.isolate", isolate_selection))
+        .for_viewing()
         .icon("body")
         .key("Ctrl+I")
         .contract(&ISOLATE_CONTRACT)
@@ -259,18 +262,21 @@ pub static COMMANDS: &[CommandSpec] = &[
          an error. clear:true ends the Isolate in effect instead, as browser.unisolate (the viewport status pill's close)",
     ),
     CommandSpec::new("browser.unisolate", "Exit Isolation", crate::checked!("browser.unisolate", unisolate_all))
+        .for_viewing()
         .icon("unisolate")
         .key("Ctrl+Shift+I")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
     CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+B")
         .contract(&SWAP_CONTRACT)
@@ -290,6 +296,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) hides every body that shows, whatever is selected; run again, it shows exactly those bodies and leaves alone the ones that were hidden before or were made since. Showing one of them another way ends that: the next run hides all bodies again. Refused when no body shows and this command hid none. Folders, placements, sketches and an Isolate keep their state. What it hid is remembered while the design is open; the view is saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -297,6 +304,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise; axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_reference", "Show/Hide Reference Geometry", crate::checked!("browser.toggle_reference", toggle_reference))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -304,6 +312,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+E")
         .noundo()
@@ -317,6 +326,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
     CommandSpec::new("browser.expand_visible", "Expand All Visible", crate::checked!("browser.expand_visible", expand_visible))
+        .for_viewing()
         .icon("folder")
         .noundo()
         .contract(&FOLD_CONTRACT)
@@ -329,6 +339,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default, close",
     ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+C")
         .noundo()
@@ -3016,14 +3027,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -3096,7 +3107,9 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5081,11 +5094,8 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         s.doc = before;
         return false;
     }
-    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
     let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
-    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
-    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
-    s.forget_display_of(&shown);
+    show_as_new(s, copies.chain(taken.iter().cloned()).collect());
     s.follow_body_renames_batch(&before, &st, &renames);
     s.refresh();
     if !placed.is_empty() {
@@ -5095,6 +5105,35 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         }
     }
     true
+}
+
+/// Whether a step after feature `fid` names body `name`.
+pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
+    let Some(at) = s.doc.feature_index(fid) else { return false };
+    let renames = BTreeMap::from([(name.to_string(), String::new())]);
+    s.doc.features.iter().skip(at + 1).any(|f| {
+        f.participants.iter().any(|b| b.as_str() == name)
+            // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+            || f.kind.input_bodies().iter().any(|b| b == name)
+            || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
+    })
+}
+
+/// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
+pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let placed = s.doc.body_frames_with_source(&s.model.state());
+    s.doc_mut().forget_bodies(names);
+    let copies = placed.iter().filter(|(_, own, ..)| names.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(names.iter().cloned()).collect());
+}
+
+/// A body that takes the name of one that is gone is not hidden, locked, see-through or selected for it.
+fn show_as_new(s: &mut Session, shown: BTreeSet<String>) {
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
 }
 
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
