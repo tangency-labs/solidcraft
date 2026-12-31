@@ -168,6 +168,11 @@ fn submenu(id: &str, label: &str, children: Vec<Item>) -> Item {
 
 fn recent_items(app: &SolveApp, paths: &[String]) -> Vec<Item> {
     let mut items: Vec<Item> = paths.iter().map(|path| item(path, &FileAction::OpenRecent(path.clone()))).collect();
+    // The pinned designs, listed first, apart from the others.
+    let pinned = app.home.pinned_count();
+    if pinned > 0 && pinned < items.len() {
+        items.insert(pinned, Item::sep());
+    }
     items.push(Item::sep());
     items.push(item(solidcraft_ui_egui::tr!(app, "ui.clear_recent"), &FileAction::ClearRecent));
     items
@@ -232,6 +237,8 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
 pub struct NativeMenu {
     menu: native_menu::NativeMenu,
     recent_paths: Vec<String>,
+    /// How many designs are pinned, listed apart from the others.
+    recent_pinned: usize,
 }
 
 #[cfg(target_os = "macos")]
@@ -244,7 +251,7 @@ impl NativeMenu {
         // The menu bar's own items are on as set; AppKit asks the first responder about the Edit
         // menu's, so a save panel's name field and SolidCraft's window each grey what does nothing.
         winit::platform::macos::validate_edit_menus();
-        let native = Self { menu, recent_paths };
+        let native = Self { menu, recent_paths, recent_pinned: app.home.pinned_count() };
         native.update(app, ctx);
         Ok(native)
     }
@@ -294,7 +301,9 @@ impl NativeMenu {
     }
 
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
-        if !self.recent_paths.iter().eq(app.home.recent.iter().take(RECENT_COUNT)) {
+        let pinned = app.home.pinned_count();
+        if self.recent_pinned != pinned || !self.recent_paths.iter().eq(app.home.recent.iter().take(RECENT_COUNT)) {
+            self.recent_pinned = pinned;
             self.recent_paths = app.home.recent.iter().take(RECENT_COUNT).cloned().collect();
             if let Err(error) = self.menu.replace(RECENT, &recent_items(app, &self.recent_paths)) {
                 app.set_status(format!("Recent designs menu: {error}"), true);

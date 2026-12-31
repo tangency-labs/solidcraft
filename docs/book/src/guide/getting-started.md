@@ -21,6 +21,9 @@ SolidCraft opens on the start page; the house at the top left brings it back.
 **3** Import a STEP, IGES or mesh file as a new design · **4** Designs you opened recently ·
 **5** Samples to explore · **6** The File menu: save, export, preferences, shortcuts
 
+To keep a design you often open at the top of that list, right-click it and choose **Pin to Top**, or click
+the pin at the end of its row in **File → Open Recent**. **Clear Recent** leaves pinned designs in the list.
+
 A sample opens as an ordinary design you can change; a click on its tile is enough.
 
 <video src="../media/getting-started/sample.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Clicking the Sample Plate tile on the start page: the sample opens, and the view turns to look round it"></video>

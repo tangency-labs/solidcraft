@@ -14,6 +14,8 @@ use crate::ui_kit::{PreviewImage, PreviewShadow, PreviewTextures};
 
 /// Recent designs kept.
 pub const MAX_RECENT: usize = 12;
+/// Pinned designs kept, on top of [`MAX_RECENT`].
+pub const MAX_PINNED: usize = 20;
 const THUMB: [usize; 2] = solidcraft_engine::io::THUMBNAIL_SIZE;
 
 /// A design whose placed world holds more bodies than this gets no picture on Home (its card
@@ -54,8 +56,12 @@ type Made = (String, Option<PreviewImage>, Option<Session>);
 pub struct HomeState {
     section: Section,
     pub open: bool,
-    /// Recent design paths, newest first (kept in the preferences).
+    /// Recent design paths (kept in the preferences): the pinned ones first, in the order they were
+    /// pinned, then the others, newest first.
     pub recent: Vec<String>,
+    /// The designs in `recent` that the user pinned (#35520): they stay on top, whatever else is
+    /// opened, and Clear Recent keeps them.
+    pub pinned: std::collections::BTreeSet<String>,
     pub opened_at: std::collections::BTreeMap<String, u64>,
     /// Designs the user removed from the list. Kept in the preferences so a host that rebuilds
     /// the recent list from its stored designs (the web build, see `sync_recents`) does not add
@@ -172,18 +178,88 @@ impl HomeState {
         }
     }
 
-    /// Put a design at the top of the recent list.
+    /// How many designs at the top of `recent` are pinned.
+    pub fn pinned_count(&self) -> usize {
+        self.recent.iter().take_while(|p| self.pinned.contains(*p)).count()
+    }
+
+    /// Bring `recent` into its order, pinned designs first, and cut both parts to their sizes. For
+    /// whoever changes the list: a design no longer in it is no longer pinned.
+    pub fn arrange_recent(&mut self) {
+        let (pinned, mut others): (Vec<String>, Vec<String>) = std::mem::take(&mut self.recent).into_iter().partition(|p| self.pinned.contains(p));
+        self.recent = pinned;
+        self.recent.truncate(MAX_PINNED);
+        others.truncate(MAX_RECENT);
+        self.pinned = self.recent.iter().cloned().collect();
+        self.recent.extend(others);
+    }
+
+    /// Lists saved before pins can hold the same time for designs opened within one second: give
+    /// each a time after the one opened before it, which an unpinned design goes back by. Times
+    /// more than an hour out of order are from a clock that was wrong and stay.
+    pub fn part_opening_times(&mut self) {
+        let mut before: Option<u64> = None;
+        for path in self.recent.iter().skip(self.pinned_count()).rev() {
+            let Some(time) = self.opened_at.get_mut(path) else { continue };
+            if let Some(before) = before
+                && *time <= before
+                && before - *time < 60 * 60
+            {
+                *time = before.saturating_add(1);
+            }
+            before = Some(*time);
+        }
+    }
+
+    /// Pin a design of the list, under the ones pinned before it, or let it go back to its place
+    /// among the others by when it was opened. Nothing happens past [`MAX_PINNED`].
+    pub fn set_pinned(&mut self, path: &str, pin: bool) {
+        let Some(at) = self.recent.iter().position(|p| p == path) else { return };
+        let count = self.pinned_count();
+        if (at < count) == pin || (pin && count >= MAX_PINNED) {
+            return;
+        }
+        let design = self.recent.remove(at);
+        if pin {
+            self.recent.insert(count, design.clone());
+            self.pinned.insert(design);
+        } else {
+            let opened = |p: &String| self.opened_at.get(p).copied().unwrap_or(0);
+            let others = self.recent.iter().skip(count.saturating_sub(1));
+            let newer = others.take_while(|p| opened(p) > opened(&design)).count();
+            self.pinned.remove(&design);
+            self.recent.insert(count.saturating_sub(1) + newer, design);
+            self.arrange_recent();
+        }
+    }
+
+    /// Put a design at the top of the recent list, or leave it in its place among the pinned ones.
     pub fn add_recent(&mut self, path: &str) {
         // Opened or saved just now, so reachable: the Mac App Store build keeps a bookmark to
         // reopen it after a relaunch (#26091). A no-op in every other build.
         solidcraft_bookmarks::remember(std::path::Path::new(path));
         // The same file spelt another way (`D:/a.sc` and `D:\a.sc` on Windows) is one entry (#27583).
         // Text only: the list is kept on the window thread, and a recent design may be on a slow share.
-        self.recent.retain(|p| !same_path_text(p, path));
-        self.recent.insert(0, path.to_string());
-        self.recent.truncate(MAX_RECENT);
-        self.opened_at.insert(path.to_string(), web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        if let Some(at) = self.recent.iter().take(self.pinned_count()).position(|p| same_path_text(p, path)) {
+            if let Some(known) = self.recent.get_mut(at) {
+                self.pinned.remove(known);
+                self.pinned.insert(path.to_string());
+                *known = path.to_string();
+            }
+        } else {
+            self.recent.retain(|p| !same_path_text(p, path));
+            self.recent.insert(0, path.to_string());
+            self.arrange_recent();
+        }
+        self.opened_at.remove(path);
         self.opened_at.retain(|p, _| self.recent.contains(p));
+        // Designs opened within one second still have times in their order, which an unpinned one
+        // goes back by: a time just ahead of the clock is one of theirs. One further ahead is from
+        // a clock that was wrong.
+        let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let ahead = now..now.saturating_add(60 * 60);
+        let now = self.opened_at.values().filter(|taken| ahead.contains(taken)).max().map_or(now, |last| last.saturating_add(1));
+        self.opened_at.insert(path.to_string(), now);
         self.thumbs.remove(path);
         // A save can change what it says and whether it is there: ask again.
         self.signed.remove(path);
@@ -217,6 +293,7 @@ impl HomeState {
     pub fn forget(&mut self, path: &str) {
         solidcraft_bookmarks::forget(std::path::Path::new(path));
         self.recent.retain(|p| !same_path_text(p, path));
+        self.pinned.retain(|p| !same_path_text(p, path));
         self.opened_at.retain(|p, _| !same_path_text(p, path));
         self.thumbs.remove(path);
         self.signed.remove(path);
@@ -1442,6 +1519,8 @@ enum FileAction {
     /// The recent design at this index in `HomeState::recent`.
     OpenRecent(usize),
     ForgetRecent(usize),
+    /// Pin (true) or unpin the recent design at this index.
+    PinRecent(usize, bool),
     ShowInFolder(usize),
     Sample(usize),
 }
@@ -1724,11 +1803,16 @@ fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_pag
     } else {
         friendly_path(path).into()
     };
-    let mut menu = vec![(crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index))];
+    let pinned = index < app.home.pinned_count();
+    let mut menu = vec![(pin_item(app, "pin", pinned), FileAction::PinRecent(index, !pinned))];
+    menu.push((crate::ui_kit::Item::action("forget", app.tr_label("Remove from list"), "delete"), FileAction::ForgetRecent(index)));
     if !cfg!(target_arch = "wasm32") {
         menu.push((crate::ui_kit::Item::action("folder", app.tr_label("Show in folder"), "folder"), FileAction::ShowInFolder(index)));
     }
     let mut kind = recent_kind(app, path);
+    if pinned {
+        kind = format!("{kind} · {}", tr!(app, "home.pinned"));
+    }
     let mut security = None;
     if let Some(Some(summary)) = app.home.signed.get(path) {
         kind = format!("{kind} · {}", tr!(app, "home.signed"));
@@ -1755,6 +1839,13 @@ fn recent_entry<'a>(app: &'a SolveApp, index: usize, path: &'a str) -> start_pag
         chosen: FileAction::OpenRecent(index),
         menu,
     }
+}
+
+/// The menu item `id` that pins a recent design, or unpins one that is `pinned`; off once
+/// [`MAX_PINNED`] are.
+pub(crate) fn pin_item(app: &SolveApp, id: &str, pinned: bool) -> crate::ui_kit::Item {
+    let label = if pinned { tr!(app, "home.unpin") } else { tr!(app, "home.pin") };
+    crate::ui_kit::Item::action(id, label, "status_pin").on_if(pinned || app.home.pinned_count() < MAX_PINNED)
 }
 
 fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewArt> {
@@ -1987,6 +2078,11 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::ForgetRecent(index) => {
             if let Some(path) = app.home.recent.get(index).cloned() {
                 app.home.forget(&path);
+            }
+        }
+        FileAction::PinRecent(index, pin) => {
+            if let Some(path) = app.home.recent.get(index).cloned() {
+                app.home.set_pinned(&path, pin);
             }
         }
         FileAction::ShowInFolder(index) => {
@@ -3588,6 +3684,82 @@ mod tests {
         assert_eq!(h.recent.len(), MAX_RECENT);
         assert_eq!(h.recent.first().map(String::as_str), Some("/d/5.solidcraft"));
         assert_eq!(h.recent.iter().filter(|p| p.as_str() == "/d/5.solidcraft").count(), 1);
+    }
+
+    /// #35520: pinned designs stay on top in the order they were pinned, outside the list's size;
+    /// opening one leaves it there, and an unpinned one goes back to its place by time.
+    #[test]
+    fn pinned_designs_stay_on_top_of_the_recent_list_and_outside_its_size() {
+        let mut h = HomeState::default();
+        for (time, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            h.add_recent(&format!("/d/{name}.sc"));
+            h.opened_at.insert(format!("/d/{name}.sc"), time as u64);
+        }
+        h.set_pinned("/d/b.sc", true);
+        h.set_pinned("/d/a.sc", true);
+        h.set_pinned("/d/a.sc", true);
+        h.set_pinned("/d/none.sc", true);
+        assert_eq!(h.recent, ["/d/b.sc", "/d/a.sc", "/d/d.sc", "/d/c.sc"]);
+        h.add_recent("/d/./a.sc");
+        h.add_recent("/d/c.sc");
+        assert_eq!(h.recent, ["/d/b.sc", "/d/./a.sc", "/d/c.sc", "/d/d.sc"], "a pinned design keeps its place");
+        assert_eq!(h.pinned_count(), 2);
+
+        h.opened_at.insert("/d/c.sc".into(), 5);
+        h.set_pinned("/d/b.sc", false);
+        assert_eq!(h.recent, ["/d/./a.sc", "/d/c.sc", "/d/d.sc", "/d/b.sc"], "between those opened before and after it");
+
+        for i in 0..40 {
+            h.add_recent(&format!("/e/{i}.sc"));
+        }
+        for pin in [true, false] {
+            h.set_pinned("/e/35.sc", pin);
+        }
+        assert_eq!(h.recent[1..6], ["/e/39.sc", "/e/38.sc", "/e/37.sc", "/e/36.sc", "/e/35.sc"], "opened within one second, back in place");
+        assert_eq!((h.recent.len(), h.recent[0].as_str(), h.recent[1].as_str()), (1 + MAX_RECENT, "/d/./a.sc", "/e/39.sc"));
+        for path in h.recent.clone() {
+            h.set_pinned(&path, true);
+        }
+        for i in 0..40 {
+            h.add_recent(&format!("/f/{i}.sc"));
+            h.set_pinned(&format!("/f/{i}.sc"), true);
+        }
+        assert_eq!((h.pinned_count(), h.pinned.len()), (MAX_PINNED, MAX_PINNED), "no more than the most");
+        assert_eq!(h.recent.len(), MAX_PINNED + MAX_RECENT);
+        h.forget("/d/a.sc");
+        assert_eq!((h.pinned_count(), h.pinned.len()), (MAX_PINNED - 1, MAX_PINNED - 1), "removed from the list, not pinned");
+    }
+
+    /// #35520: pins are saved with the recent designs. Damaged preferences pin nothing that isn't
+    /// listed, and preferences from before pins open as they were.
+    #[test]
+    fn pinned_designs_are_saved_with_the_recent_ones() {
+        let new = || crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut app = new();
+        for i in 0..20 {
+            app.home.add_recent(&format!("/d/{i}.sc"));
+            app.home.set_pinned(&format!("/d/{i}.sc"), i < 3);
+        }
+        let mut other = new();
+        other.load_prefs(&app.prefs());
+        assert_eq!(other.home.recent, app.home.recent);
+        assert_eq!((other.home.recent.len(), other.home.pinned_count()), (3 + MAX_RECENT, 3));
+
+        other.load_prefs(&serde_json::json!({ "recent": ["/d/a.sc", "/d/b.sc"], "recent_pinned": ["/d/b.sc", "/d/gone.sc", 5] }).to_string());
+        assert_eq!((other.home.recent.clone(), other.home.pinned.len()), (vec!["/d/b.sc".to_string(), "/d/a.sc".to_string()], 1));
+        other.load_prefs(&serde_json::json!({ "recent": ["/d/a.sc", "/d/b.sc"] }).to_string());
+        assert_eq!((other.home.recent.len(), other.home.pinned_count()), (2, 0));
+
+        // Saved before pins, with designs opened within one second.
+        let names = ["/d/a.sc", "/d/b.sc", "/d/c.sc", "/d/d.sc", "/d/e.sc"];
+        let times = serde_json::json!({ "/d/a.sc": 50000, "/d/b.sc": 50000, "/d/c.sc": 50000, "/d/d.sc": 100, "/d/e.sc": 90000 });
+        other.load_prefs(&serde_json::json!({ "recent": names, "recent_opened_at": times }).to_string());
+        assert_eq!(names.map(|name| other.home.opened_at[name]), [50002, 50001, 50000, 100, 90000]);
+        for name in ["/d/a.sc", "/d/b.sc", "/d/c.sc"] {
+            other.home.set_pinned(name, true);
+            other.home.set_pinned(name, false);
+            assert_eq!(other.home.recent[..3], names[..3], "{name} is back in its place");
+        }
     }
 
     /// Preferences that list a design twice (an older version, or two pages writing them) show it
