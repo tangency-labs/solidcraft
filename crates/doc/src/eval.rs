@@ -16097,6 +16097,10 @@ fn solve_step_joints_with(
     stood: &mut Option<BTreeMap<u64, Mat>>,
 ) -> bool {
     if !d.assembly.joints.iter().any(|j| !j.suppressed) {
+        // No joint to put a part back: every move so far is kept.
+        if let Some(stood) = stood {
+            *stood = crate::joints::worlds_by_id(d);
+        }
         return true;
     }
     #[cfg(test)]
@@ -16636,7 +16640,6 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
-            self.start_late_joints(f.id);
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -16657,6 +16660,13 @@ impl CaptureStepper {
             if self.has_active_joints {
                 self.joints_dirty = true;
             }
+            // The joints this marker starts place the parts from where its moves leave them, and
+            // what is welded to them goes along: only a joint there before can put a move back.
+            if self.stood.is_some() && self.late.iter().any(|(marker, ..)| *marker == f.id) {
+                self.flush(state);
+                self.joints_dirty = true;
+            }
+            self.start_late_joints(f.id);
         } else if self.has_active_joints {
             match self.joint_inputs_change(before, state) {
                 JointInputChange::None => {}

@@ -758,6 +758,43 @@ fn a_captured_move_the_joints_put_back_leaves_a_welded_part_where_it_was() {
     }
 }
 
+/// A joint made after a captured move holds from its own marker on, or from that move's when nothing is between
+/// the two: up to there no joint puts the moved part back, and a part welded to it keeps to where the move left
+/// it when the joint, changed since, takes both to another place.
+#[test]
+fn a_joint_from_a_later_marker_takes_a_welded_part_from_where_the_captured_move_left_it() {
+    for (kind, between) in [("slider", true), ("slider", false), ("revolute", true), ("revolute", false)] {
+        let mut s = a_part_welded_to_a_jointed_one("revolute", None, None);
+        run(&mut s, "joint.delete", json!({"joint": "Joint"}));
+        let (bar, rib) = (occurrence_id(&s, "Bar:1"), occurrence_id(&s, "Rib:1"));
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": bar, "translate": ["0 mm", "0 mm", "20 mm"]}]}));
+        if between {
+            created(&mut s, "Other");
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0], "body_name": "Other"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        let side = |part: &str, z: i32| json!({"occurrence": part, "point": [0, 0, z], "z": [0, 0, 1], "x": [1, 0, 0]});
+        let joint =
+            json!({"type": kind, "name": "Late", "a": side("Base:1", 0), "b": side("Bar:1", 20), "flip": true, "offset": 15, "capture": true});
+        let made = run(&mut s, "joint.create", joint);
+        assert!(made["marker"].is_u64(), "{made}");
+        let markers = s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. })).count();
+        assert_eq!(markers, if between { 2 } else { 1 });
+        run(&mut s, "joint.edit", json!({"joint": "Late", "offset": 10}));
+
+        // Both parts start the timeline where they were drawn: the bar goes to 20, the joint's marker takes the
+        // bar to 15 and the rib to -5, and the joint now takes them 5 further.
+        let mut doc = (*s.doc).clone();
+        for o in doc.occurrences.iter_mut().filter(|o| [bar, rib].contains(&o.id)) {
+            o.base_transform = Some(solidcraft_doc::IDENTITY);
+        }
+        let mut model = solidcraft_doc::Model::default();
+        model.evaluate(&doc);
+        let z = |id: u64| model.resolved_occurrences()[&id][3][2];
+        assert!((z(bar) - 10.0).abs() < 1e-6 && (z(rib) + 10.0).abs() < 1e-6, "{kind}, a part between {between}: bar {}, rib {}", z(bar), z(rib));
+    }
+}
+
 /// A part whose move follows a parameter, which its joint puts back at each value.
 #[test]
 fn a_move_by_a_parameter_the_joints_put_back_leaves_a_welded_part_where_it_was() {
