@@ -154,7 +154,7 @@ fn never_asked(doc: &Document) -> BTreeSet<u64> {
 /// by kernel face order, which [`settle`] has not looked at yet.
 pub(crate) fn unsettled(doc: &Document) -> bool {
     doc.pieces_named_before && doc.features.iter().any(|f| !f.suppressed && nameless(f))
-        || doc.unstitch_named_before && has_open_unstitch(doc)
+        || doc.has_active_unsettled_unstitch()
         || super::round_names::unsettled(doc)
 }
 
@@ -168,14 +168,12 @@ fn feature_active(doc: &Document, at: usize, f: &Feature) -> bool {
     !f.suppressed && doc.marker.is_none_or(|m| at < m)
 }
 
-/// Whether `doc` has an active Unstitch without explicit face picks.
-fn has_open_unstitch(doc: &Document) -> bool {
-    doc.features.iter().enumerate().any(|(at, f)| feature_active(doc, at, f) && is_open_unstitch(f))
-}
-
-/// Whether `doc` has a suppressed or post-marker Unstitch without explicit face picks.
-pub(super) fn has_deferred_unstitch(doc: &Document) -> bool {
-    doc.features.iter().enumerate().any(|(at, f)| !feature_active(doc, at, f) && is_open_unstitch(f))
+/// Remove every settled (active) or deleted Unstitch ID from `doc.unstitch_names_unsettled`,
+/// keeping only IDs of open Unstitches that are currently suppressed or behind the history marker.
+pub(super) fn clear_active_unsettled_unstitches(doc: &mut Document) {
+    let deferred: BTreeSet<u64> =
+        doc.features.iter().enumerate().filter(|(at, f)| !feature_active(doc, *at, f) && is_open_unstitch(f)).map(|(_, f)| f.id).collect();
+    doc.unstitch_names_unsettled.retain(|id| deferred.contains(id));
 }
 
 /// Whether `f` is a join that may split a body into pieces and stores no name for them.
@@ -250,22 +248,26 @@ pub(crate) fn brought_back(s: &mut Session, was: &Document) -> Vec<String> {
         let of = |body: &str| splits.iter().filter(|(_, split)| whole(split) == body).collect::<Vec<_>>();
         notes.extend(bodies.iter().filter_map(|body| to_check(s, &of(body), "An older version of SolidCraft")));
     }
-    if s.doc.unstitch_named_before {
+    if !s.doc.unstitch_names_unsettled.is_empty() {
         let returned: Vec<u64> = s
             .doc
             .features
             .iter()
             .enumerate()
-            .filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f) && was_off(f.id))
+            .filter(|(at, f)| {
+                feature_active(&s.doc, *at, f) && is_open_unstitch(f) && was_off(f.id) && s.doc.unstitch_names_unsettled.contains(&f.id)
+            })
             .map(|(_, f)| f.id)
             .collect();
-        for id in returned {
+        for &id in &returned {
             if let Some(note) = unstitch_to_check(s, id, "An older version of SolidCraft") {
                 notes.push(note);
             }
         }
-        if !has_deferred_unstitch(&s.doc) {
-            s.doc_mut().unstitch_named_before = false;
+        if !returned.is_empty() {
+            let doc = s.doc_mut();
+            doc.unstitch_names_unsettled.retain(|id| !returned.contains(id));
+            clear_active_unsettled_unstitches(doc);
         }
     }
     notes
@@ -570,16 +572,24 @@ fn same_name_set(a: &[String], b: &[String]) -> bool {
 }
 
 /// Settle the piece names of Unstitch features saved before deterministic Unstitch piece ordering
-/// (#42831): compare freshly evaluated pieces against the saved model and store the saved names in
-/// the feature's `body_names` (and `name_kept_by` for an edge-unstitch whose kept shell moved), so
-/// later steps stay on the pieces they were made on through open and future edits.
+/// (#42831): compare each still-unsettled active Unstitch's freshly evaluated pieces against the
+/// saved model and store the saved names in the feature's `body_names` (and `name_kept_by` for an
+/// edge-unstitch whose kept shell moved), so later steps stay on the pieces they were made on
+/// through open and future edits. Each Unstitch is settled once and removed from
+/// `unstitch_names_unsettled`; suppressed or post-marker ones remain listed until brought back.
 fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
-    if !s.doc.unstitch_named_before {
+    if !s.doc.has_active_unsettled_unstitch() {
         return Vec::new();
     }
     let clean = !s.document_differs();
-    let unstitch_ids: Vec<(usize, u64)> =
-        s.doc.features.iter().enumerate().filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f)).map(|(at, f)| (at, f.id)).collect();
+    let unstitch_ids: Vec<(usize, u64)> = s
+        .doc
+        .features
+        .iter()
+        .enumerate()
+        .filter(|(at, f)| feature_active(&s.doc, *at, f) && is_open_unstitch(f) && s.doc.unstitch_names_unsettled.contains(&f.id))
+        .map(|(at, f)| (at, f.id))
+        .collect();
     let mut notes = Vec::new();
     if !unstitch_ids.is_empty() {
         let states = saved.and_then(|m| m.states_after().ok()).unwrap_or_default();
@@ -589,7 +599,7 @@ fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
             if !fresh && state_after(s, id).is_some_and(|after| !after.has_face_history()) {
                 // Results taken from a saved model don't say what their faces came from, and what
                 // was made from them may have its pieces in the old order. If cancelled, keep the
-                // marker so a later open settles the names.
+                // pending IDs so a later open settles the names.
                 if !evaluate_afresh(s) {
                     return Vec::new();
                 }
@@ -625,11 +635,9 @@ fn settle_unstitch(s: &mut Session, saved: Option<&SavedModel>) -> Vec<String> {
             }
         }
     }
-    // Keep the flag while any Unstitch is suppressed or past the history marker so `brought_back`
-    // warns if it is unsuppressed or rolled forward later.
-    if !has_deferred_unstitch(&s.doc) {
-        s.doc_mut().unstitch_named_before = false;
-    }
+    // Drop the active Unstitches just settled while keeping any suppressed or post-marker ones so
+    // `brought_back` warns only when those are unsuppressed or rolled forward later.
+    clear_active_unsettled_unstitches(s.doc_mut());
     s.pin_body_names();
     if clean {
         s.saved = s.doc.clone();

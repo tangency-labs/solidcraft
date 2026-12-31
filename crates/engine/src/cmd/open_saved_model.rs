@@ -3741,26 +3741,26 @@ impl Session {
     /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
     /// and redo steps too, so what to check is said once.
     fn pieces_named(&mut self) {
-        let clear_unstitch = |doc: &Document| !super::piece_names::has_deferred_unstitch(doc);
-        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| {
-            step.doc.pieces_named_before || step.doc.rounds_named_before || (step.doc.unstitch_named_before && clear_unstitch(&step.doc))
-        }) {
-            let clear_u = clear_unstitch(&step.doc);
+        let active_unstitch = |doc: &Document| doc.has_active_unsettled_unstitch();
+        for step in self
+            .undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .filter(|step| step.doc.pieces_named_before || step.doc.rounds_named_before || active_unstitch(&step.doc))
+        {
             let doc = Arc::make_mut(&mut step.doc);
             (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
-            if clear_u {
-                doc.unstitch_named_before = false;
-            }
+            super::piece_names::clear_active_unsettled_unstitches(doc);
         }
-        let clear_u = clear_unstitch(&self.doc);
-        if !self.doc.pieces_named_before && !self.doc.rounds_named_before && !(self.doc.unstitch_named_before && clear_u) {
+        let clear_u = active_unstitch(&self.doc);
+        if !self.doc.pieces_named_before && !self.doc.rounds_named_before && !clear_u {
             return;
         }
         let saved = Arc::ptr_eq(&self.saved, &self.doc);
         let doc = self.doc_mut();
         (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
         if clear_u {
-            doc.unstitch_named_before = false;
+            super::piece_names::clear_active_unsettled_unstitches(doc);
         }
         if saved {
             self.saved = self.doc.clone();
@@ -4067,7 +4067,7 @@ impl Session {
         ids_fresh: bool,
     ) -> Vec<Arc<Document>> {
         let align = |doc: &Arc<Document>| {
-            let clear_u = doc.unstitch_named_before && !super::piece_names::has_deferred_unstitch(doc);
+            let clear_u = doc.has_active_unsettled_unstitch();
             let needs_clear = clear_named && (doc.pieces_named_before || doc.rounds_named_before || clear_u);
             if realigned.is_none() && !needs_clear {
                 return doc.clone();
@@ -4079,7 +4079,7 @@ impl Session {
             if needs_clear {
                 (copy.pieces_named_before, copy.rounds_named_before) = (false, false);
                 if clear_u {
-                    copy.unstitch_named_before = false;
+                    super::piece_names::clear_active_unsettled_unstitches(&mut copy);
                 }
             }
             Arc::new(copy)

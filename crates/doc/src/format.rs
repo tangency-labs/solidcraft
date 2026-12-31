@@ -1215,7 +1215,7 @@ const ROUNDS_NAMED: &str = "round-face-names-settled";
 /// The change since which a join made in a design stores which piece keeps the body's name.
 const PIECES_STORED: &str = "join-largest-piece-keeps-name";
 /// The change since which Unstitch orders its pieces by each piece itself rather than kernel face
-/// order: see [`Document::unstitch_named_before`].
+/// order: see [`Document::unstitch_names_unsettled`].
 const UNSTITCH_NAMED: &str = "unstitch-piece-order";
 
 /// Say in `d`, read from a file of format `version`, what an older build may have left open about the
@@ -1228,13 +1228,16 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// Mark `d` when read from a format before [`UNSTITCH_NAMED`] and holding an Unstitch without
-/// explicit face picks, so opening settles its pieces against the saved model (#42831).
+/// Record in `d`, when read from a format before [`UNSTITCH_NAMED`], the IDs of all Unstitch
+/// features without explicit face picks, so opening settles each active one once against the
+/// saved model and keeps suppressed or post-marker ones pending until brought back (#42831).
 fn mark_unstitch_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
-    if DESIGN.predates_change(version, applied, UNSTITCH_NAMED)
-        && d.features.iter().any(|f| matches!(&f.kind, crate::FeatureKind::Unstitch { faces, .. } if faces.is_empty()))
-    {
-        d.unstitch_named_before = true;
+    if DESIGN.predates_change(version, applied, UNSTITCH_NAMED) {
+        for f in &d.features {
+            if matches!(&f.kind, crate::FeatureKind::Unstitch { faces, .. } if faces.is_empty()) && !d.unstitch_names_unsettled.contains(&f.id) {
+                d.unstitch_names_unsettled.push(f.id);
+            }
+        }
     }
 }
 

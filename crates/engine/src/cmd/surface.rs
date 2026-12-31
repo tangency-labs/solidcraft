@@ -9524,11 +9524,11 @@ mod tests {
         unstitch_entry["body_names"] = json!(["Body1", "Body2"]);
 
         let legacy_doc = solidcraft_doc::format::read(&legacy_json.to_string()).unwrap();
-        assert!(legacy_doc.unstitch_named_before, "format 105 Unstitch must mark unstitch_named_before");
+        assert_eq!(legacy_doc.unstitch_names_unsettled, vec![unstitch_id], "format 105 Unstitch must record its ID");
         let mut opened = Session::opened(legacy_doc, None);
         let said = crate::cmd::piece_names::settle(&mut opened, Some(&saved_model));
         assert!(said.is_empty(), "expected clean settlement without warnings: {said:?}");
-        assert!(!opened.doc.unstitch_named_before);
+        assert!(opened.doc.unstitch_names_unsettled.is_empty());
         assert!(!opened.is_dirty() && opened.undo.is_empty());
 
         // `Body1`, `Body2`, and `T` must match the saved model cleanly (T stays on face A: 200 mm³).
@@ -9581,8 +9581,9 @@ mod tests {
         assert!((trans_areas[0].2 - trans_areas[1].2).abs() < 1e-6, "translation swapped Body3: {trans_areas:?}");
 
         // Older design whose Unstitch is suppressed or behind the history marker on open: settling
-        // preserves `unstitch_named_before`, and bringing the Unstitch back (unsuppressing or
-        // rolling the marker forward) emits a check warning for the dependent Thicken and clears it.
+        // keeps that ID in `unstitch_names_unsettled`, and bringing the Unstitch back
+        // (unsuppressing or rolling the marker forward) emits a check warning for the dependent
+        // Thicken and clears its ID.
         for rolled_back in [false, true] {
             let mut deferred_json = legacy_json.clone();
             let unstitch_at = deferred_json["features"].as_array().unwrap().iter().position(|f| f["type"] == "unstitch").unwrap();
@@ -9595,7 +9596,11 @@ mod tests {
             let mut deferred_s = Session::opened(deferred_doc, None);
             let said = crate::cmd::piece_names::settle(&mut deferred_s, None);
             assert!(said.is_empty(), "rolled_back={rolled_back}: deferred Unstitch should not warn on open: {said:?}");
-            assert!(deferred_s.doc.unstitch_named_before, "rolled_back={rolled_back}: deferred Unstitch must keep unstitch_named_before");
+            assert_eq!(
+                deferred_s.doc.unstitch_names_unsettled,
+                vec![unstitch_id],
+                "rolled_back={rolled_back}: deferred Unstitch must keep its pending ID"
+            );
             let reply = if rolled_back {
                 deferred_s.execute("timeline.rollback", &json!({"position": "end"})).unwrap()
             } else {
@@ -9608,8 +9613,74 @@ mod tests {
                 warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
                 "rolled_back={rolled_back}: bringing back deferred Unstitch must warn about dependent Thicken: {reply}"
             );
-            assert!(!deferred_s.doc.unstitch_named_before, "rolled_back={rolled_back}: flag clears once no deferred Unstitch remains");
+            assert!(deferred_s.doc.unstitch_names_unsettled.is_empty(), "rolled_back={rolled_back}: ID clears once brought back");
         }
+
+        // Older design with TWO Unstitches — one active (with Thicken `T1`) and one suppressed
+        // (with Thicken `T2`): opening settles the active one once and keeps only the suppressed ID;
+        // saving and reopening emits no warning and adopts the saved model with no second rebuild;
+        // toggling the already-settled first Unstitch emits no warning; unsuppressing the second
+        // warns only for it and clears its ID.
+        let mut two = Session::default();
+        run(&mut two, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l3"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 20], [35, 20]], "ids": ["l4"]}));
+        run(&mut two, "sketch.finish", json!({}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B1"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A1", "B1"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A1"}));
+        let u1_id = two.doc.features.last().unwrap().id;
+        let u1_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 2, "body_name": "T1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "A2"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l4"], "distance": 10, "body_name": "B2"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A2", "B2"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A2"}));
+        let u2_id = two.doc.features.last().unwrap().id;
+        let u2_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body4"], "thickness": 2, "body_name": "T2"}));
+        run(&mut two, "timeline.suppress", json!({"feature": u2_name, "suppressed": true}));
+
+        let saved_two = two.model.saved(&two.doc).unwrap();
+        let mut old_two_json: serde_json::Value = serde_json::from_str(&two.doc.to_json()).unwrap();
+        old_two_json["format"] = json!("solidcraft/105");
+        old_two_json.as_object_mut().unwrap().remove("format_pending");
+        let old_two_doc = solidcraft_doc::format::read(&old_two_json.to_string()).unwrap();
+        assert_eq!(old_two_doc.unstitch_names_unsettled, vec![u1_id, u2_id]);
+
+        let mut s_two = Session::opened(old_two_doc, None);
+        let said1 = crate::cmd::piece_names::settle(&mut s_two, Some(&saved_two));
+        assert!(said1.is_empty(), "first open must settle U1 cleanly: {said1:?}");
+        assert_eq!(s_two.doc.unstitch_names_unsettled, vec![u2_id], "only suppressed U2 remains unsettled");
+        assert!(!crate::cmd::piece_names::unsettled(&s_two.doc), "no active Unstitch remains unsettled");
+
+        let dir = tempfile::tempdir().unwrap();
+        let resaved_path = dir.path().join("two-unstitches-saved.sc");
+        let save_reply = run(&mut s_two, "file.save_as", json!({"path": resaved_path}));
+        assert!(!save_reply.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "save must not warn: {save_reply}");
+
+        let mut s_reopen = Session::default();
+        let open2 = run(&mut s_reopen, "doc.open", json!({"path": resaved_path}));
+        assert!(!open2.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "second open must not warn: {open2}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+        assert!(!s_reopen.doc.has_names_to_settle(), "reopened design has no active names to settle");
+        assert!(!s_reopen.model.state().has_face_history(), "reopened design adopts saved model without a second rebuild");
+
+        // Toggling already-settled U1 emits no warning.
+        let _ = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": true}));
+        let toggle_u1 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": false}));
+        assert!(!toggle_u1.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "already-settled U1 must not warn: {toggle_u1}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+
+        // Unsuppressing deferred U2 warns only for U2's dependent Thicken and clears U2's ID.
+        let unsup_u2 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u2_name, "suppressed": false}));
+        assert!(unsup_u2["warnings"].to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "unsuppressing U2 must warn: {unsup_u2}");
+        assert!(unsup_u2["warnings"].to_string().contains(&u2_name), "warning should name U2: {unsup_u2}");
+        assert!(!unsup_u2["warnings"].to_string().contains(&u1_name), "warning must not name settled U1: {unsup_u2}");
+        assert!(s_reopen.doc.unstitch_names_unsettled.is_empty());
     }
 
     #[cfg(feature = "solidcore")]
