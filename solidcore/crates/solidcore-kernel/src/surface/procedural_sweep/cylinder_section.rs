@@ -773,6 +773,7 @@ fn exact_section_rail_error(
             origin: Ivl::from(source.distance),
             rate: Ivl::from(0.0),
         },
+        slide: None,
         radial,
         cancel: k.cancel_token().cloned(),
     };

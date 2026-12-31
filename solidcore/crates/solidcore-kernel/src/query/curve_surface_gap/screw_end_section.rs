@@ -11,8 +11,11 @@
 use crate::blend::fillet_section::form::{hermite_knots, hermite_points_sided};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
-use crate::error::{ignored, Result};
+use crate::error::{ignored, Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
@@ -309,10 +312,28 @@ impl Meeting<'_> {
             }
         }
         stations.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // (a knot has its multiplicity's copies, and two knot lines can cross on the curve)
+        // A knot has its multiplicity's copies, two knot lines can cross on the curve, and a thread
+        // moved once before can have a knot line a hair from the end it is given now. A span that
+        // short is a point to the body's check, so the span beside it runs over the knot line, and
+        // its lift is enclosed as any other's.
         let near = 1e-9 * (end.0 - start.0);
-        stations.dedup_by(|b, a| b.0 - a.0 <= near);
-        if let Some(last) = stations.last_mut() {
+        let mut kept: Vec<((f64, f64), Vec3)> = Vec::new();
+        for (p, q) in stations {
+            let at = self.uv(p, q);
+            let x = self.net.evaluate_point(Point2::new(at.x, at.y))?;
+            let apart = kept.last().is_none_or(|&((from, _), beside)| {
+                p - from > near && x.distance(beside) > ZONE_TOL_3D
+            });
+            if apart {
+                kept.push(((p, q), x));
+            } else if p >= end.0 && kept.len() > 1 {
+                // (the end itself stays, and the knot line before it goes)
+                kept.pop();
+                kept.push(((p, q), x));
+            }
+        }
+        let mut stations: Vec<(f64, f64)> = kept.into_iter().map(|(at, _)| at).collect();
+        if let Some(last) = stations.last_mut().filter(|last| last.0 > start.0) {
             *last = end;
         }
         Ok((stations.len() > 1).then_some(stations))
@@ -659,13 +680,75 @@ impl Surface {
     }
 }
 
+/// Whether a stretch of `curve` without one of the `trims` lies on `onto`, inside `end_domain`.
+///
+/// The drop starts a piece only where the curve is within the drop's own tolerance of the
+/// surface. A piece that starts between two stations, at the seam, starts where a coarse curve
+/// is farthest off, and is left out without an error. A stretch past the end's bounds has no
+/// piece either, and is not missed.
+///
+/// # Errors
+///
+/// Those of the evaluations and the point solve.
+fn misses_a_stretch(
+    k: &Kernel,
+    onto: &Surface,
+    end_domain: &Extent2d,
+    curve: &Curve,
+    trims: &[Curve],
+    tolerance: f64,
+) -> Result<bool> {
+    let whole = curve.natural_interval();
+    let mut kept: Vec<(f64, f64)> = trims
+        .iter()
+        .map(|t| (t.natural_interval().min(), t.natural_interval().max()))
+        .collect();
+    kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+    kept.push((whole.max(), whole.max()));
+    let (across, along) = (end_domain.u_interval(), end_domain.v_interval());
+    let inside = |over: &Extent1d, x: f64| {
+        let edge = 1e-9 * over.length();
+        over.min() + edge < x && x < over.max() - edge
+    };
+    let mut from = whole.min();
+    for (start, end) in kept {
+        if start - from > 1e-9 * whole.length() {
+            for part in [0.125, 0.5, 0.875] {
+                let point = curve.evaluate_point(k, from + part * (start - from))?;
+                let feet = onto.global_point_solve_point_test_off::<NoObject>(
+                    k,
+                    Some(NoObject),
+                    end_domain,
+                    SolverOperation::Normalize,
+                    point,
+                    tolerance,
+                    Some(tolerance),
+                    SolutionRequested::All,
+                )?;
+                for foot in feet.as_slice() {
+                    let uv = Point2::new(foot.start.param(0)?, foot.start.param(1)?);
+                    if inside(&across, uv.x)
+                        && inside(&along, uv.y)
+                        && onto.evaluate_point(k, uv)?.distance(point) <= tolerance
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        from = from.max(end);
+    }
+    Ok(false)
+}
+
 /// The `curve` with its `trim` on the net `chart`, `wall_gap` from it, cut where it crosses the
 /// end's seam or bounds: each piece with its trims on both, the end's dropped on `onto` and
 /// certified on `extension`.
 ///
 /// # Errors
 ///
-/// A trim farther than `tolerance` from its piece, and those of the drop.
+/// A trim farther than `tolerance` from its piece, a stretch of the curve on the end that has no
+/// piece, and those of the drop.
 fn end_pieces(
     k: &Kernel,
     chart: &Surface,
@@ -685,6 +768,12 @@ fn end_pieces(
         true,
         None,
     )?;
+    if misses_a_stretch(k, onto, end_domain, curve, &dropped.uv_curves, tolerance)? {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a stretch of the curve on the end was not dropped",
+        });
+    }
     let mut section = SurfaceIntersection::default();
     for end_trim in dropped.uv_curves {
         k.check_cancelled(OP)?;

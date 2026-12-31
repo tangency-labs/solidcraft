@@ -10,6 +10,7 @@ pub(in crate::offset) use round_end::cap_contact;
 pub(super) mod rounded_seam;
 pub(super) mod thread_core;
 mod thread_extent;
+pub(super) mod thread_off;
 
 pub(super) use chamfer_slide::ChamferSlides;
 use chamfer_slide::Slide;
@@ -91,7 +92,8 @@ pub(super) fn prepare_offset(
     slides: &mut ChamferSlides,
 ) -> Result<Option<Vec<(FaceId, Surface)>>> {
     // Inspect the rest of the body only after finding a selected screw family.
-    let Some(motion) = family::edited_motion(body, selected)? else {
+    let slack = body.tolerance() * 1e-3;
+    let Some(motion) = family::edited_motion_along(body, selected, slack)? else {
         return Ok(None);
     };
     let all = crate::topology::brep::p1::faces(body, None)?;
@@ -123,10 +125,8 @@ pub(super) fn prepare_offset(
             }
             continue;
         }
-        if !family::same_motion(
-            surface.kept_sweep().and_then(ProceduralSweep::screw),
-            Some(motion),
-        ) {
+        let screw = surface.kept_sweep().and_then(ProceduralSweep::screw);
+        if family::coaxial(screw, Some(motion), slack)?.is_none() {
             if moves {
                 return Ok(None);
             }
@@ -147,11 +147,7 @@ pub(super) fn prepare_offset(
     let Some((_, common, _)) = sources.iter().find(|(id, _, _)| selected.contains(id)) else {
         return Ok(None);
     };
-    if sources.len() < 2
-        || sources
-            .iter()
-            .any(|(_, definition, _)| !family::same_motion(definition.screw(), common.screw()))
-    {
+    if sources.len() < 2 {
         return Ok(None);
     }
     let Some(axis) = common.screw().map(ScrewMotion::axis) else {
@@ -444,21 +440,21 @@ impl CylinderWindow {
 }
 
 /// The periodic band of two screw `walls` between the moving lands `radii`: each wall is its
-/// source line with its normal distance before and after the move. `away` is the radial
-/// reference direction and the enclosure of its unit vector. The winding is the integer turn
-/// that puts the second wall above the first at the inner land.
+/// source line with its normal distance before and after the move, and how far it moves along
+/// the axis. `away` is the radial reference direction and the enclosure of its unit vector. The
+/// winding is the integer turn that puts the second wall above the first at the inner land.
 ///
 /// # Errors
 /// A singular section, or an inner land the walls are not proved to meet once.
 fn section_band(
     k: &Kernel,
     motion: &ScrewMotion,
-    walls: [([Vec3; 2], f64, f64); 2],
+    walls: [([Vec3; 2], [f64; 2], Option<Affine>); 2],
     radii: [Affine; 2],
     (radial, away): (Vec3, Box3),
 ) -> Result<Band> {
     let origin = motion.origin();
-    let flanks = walls.map(|([a, b], d0, d1)| -> Result<Flank> {
+    let flanks = walls.map(|([a, b], [d0, d1], slide)| -> Result<Flank> {
         Ok(Flank {
             section: ScrewOffsetSection::new(a, b, motion, d1)?,
             radius: Affine {
@@ -472,6 +468,7 @@ fn section_band(
                 origin: Ivl::from(d0),
                 rate: Ivl::from(d1) - Ivl::from(d0),
             },
+            slide,
             radial,
             cancel: k.cancel_token().cloned(),
         })
@@ -525,6 +522,33 @@ pub fn thread_extension_reach(
     Ok(reach.filter(|_| slides.is_empty()))
 }
 
+/// What the corners on the thread's ends slide past where `face` alone moves onto `surface`: nothing
+/// also where [`thread_extension_reach`] is not proved.
+///
+/// # Errors
+/// Those of [`thread_extension_reach`].
+pub(super) fn slides_onto(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    surface: &Surface,
+) -> Result<ChamferSlides> {
+    let faces = crate::topology::brep::p1::faces(body, None)?;
+    let mut surfaces = Vec::new();
+    for &other in &faces {
+        let own = body.face(other)?.surface.as_ref();
+        let Some(new) = (if other == face { Some(surface) } else { own }) else {
+            return Ok(ChamferSlides::default());
+        };
+        let mut new = new.clone();
+        let _ = new.set_owner(None);
+        surfaces.push(new);
+    }
+    let mut slides = ChamferSlides::default();
+    let reach = reach_noting_slides(k, body, &faces, &surfaces, &[face], &mut slides)?;
+    Ok(reach.map(|_| slides).unwrap_or_default())
+}
+
 /// [`thread_extension_reach`] whatever the corners on the chamfers slide past, noted in `slides`.
 fn reach_noting_slides(
     k: &Kernel,
@@ -537,10 +561,11 @@ fn reach_noting_slides(
     if faces.len() != replacements.len() {
         return Err(bad("thread replacement count does not match its face list"));
     }
-    let Some(edited) = family::edited_motion(body, moved)? else {
+    let slack = body.tolerance() * 1e-3;
+    let Some(edited) = family::edited_motion_along(body, moved, slack)? else {
         return Ok(None);
     };
-    let Some(families) = family::collect(k, body, faces, replacements, edited)? else {
+    let Some(families) = family::collect(k, body, faces, replacements, edited, slack)? else {
         return Ok(None);
     };
     let [family_a, family_b] = families.as_slice() else {
@@ -554,9 +579,6 @@ fn reach_noting_slides(
     let Some(motion) = first.1.screw() else {
         return Ok(None);
     };
-    if !family::same_motion(second.1.screw(), Some(motion)) {
-        return Ok(None);
-    }
     let origin = motion.origin();
     let axis = motion.axis();
     let axial = unit_screw_axis(axis)?;
@@ -624,12 +646,11 @@ fn reach_noting_slides(
     let mut cap_ids = Vec::new();
     let mut outside_faces = Vec::new();
     for (&id, new) in faces.iter().zip(replacements) {
-        if family::same_motion(
-            new.kept_sweep().and_then(ProceduralSweep::screw),
-            Some(edited),
-        ) || round
-            .as_ref()
-            .is_some_and(|(_, members, _)| members.contains(&id))
+        let screw = new.kept_sweep().and_then(ProceduralSweep::screw);
+        if family::coaxial(screw, Some(edited), slack)?.is_some()
+            || round
+                .as_ref()
+                .is_some_and(|(_, members, _)| members.contains(&id))
         {
             continue;
         }
@@ -791,6 +812,25 @@ fn reach_noting_slides(
             outside.push((id, land.radius));
         }
     }
+    // Where rounding left the flanks' own axes `across` this one's, each point of a flank is
+    // within twice that of where it is taken to be, square to the axis: as if the lands were
+    // that much wider or narrower, and the point turned by that much of their radius. (Twice
+    // for this motion's own distance from the one they were all compared with.)
+    let across = families
+        .iter()
+        .fold(0.0, |most, f| f.shift.across.max(most));
+    let across = if across > 0.0 {
+        (Ivl::from(4.0) * Ivl::from(across)).hi
+    } else {
+        0.0
+    };
+    if across > 0.0 {
+        let off = Ivl::new(-across, across);
+        for land in &mut lands {
+            land.radius.origin = land.radius.origin + off;
+            land.radius.rate = land.radius.rate + off;
+        }
+    }
     let (groups, mut labels) = group_lands(lands);
     let [inner, outer] = groups.as_slice() else {
         return Ok(None);
@@ -831,7 +871,22 @@ fn reach_noting_slides(
             outside_faces.push(id);
         }
     }
-    let walls = [first, second].map(|wall| (wall.2 .0, wall.2 .2, wall.3 .2));
+    let turned = if across > 0.0 {
+        let rise = Ivl::from(motion.pitch().abs()) / Ivl::checked(TAU, TAU);
+        (rise * Ivl::from(across) / Ivl::from(lower.at(family).lo)).hi
+    } else {
+        0.0
+    };
+    let slide = |shift: family::Shift| {
+        (across > 0.0 || shift.along != Ivl::from(0.0)).then(|| Affine {
+            origin: Ivl::new(-turned, turned),
+            rate: shift.along + Ivl::new(-turned, turned),
+        })
+    };
+    let walls = [(first, family_a), (second, family_b)].map(|(wall, family)| {
+        let distances = [wall.2 .2, wall.3 .2];
+        (wall.2 .0, distances, slide(family.shift))
+    });
     let band = section_band(k, motion, walls, radii, (radial, transverse[0]))?;
     let pad = band.displacement();
     let radius_max = outside
@@ -1239,7 +1294,13 @@ fn reach_noting_slides(
         for rate in band
             .flanks
             .iter()
-            .map(|flank| flank.distance.rate)
+            .flat_map(|flank| {
+                [
+                    Some(flank.distance.rate),
+                    flank.slide.map(|slide| slide.rate),
+                ]
+            })
+            .flatten()
             .chain(radii.into_iter().map(|radius| radius.rate))
         {
             magnitude = Ivl::new(magnitude.lo.max(rate.mig()), magnitude.hi.max(rate.mag()));
@@ -1266,6 +1327,9 @@ fn reach_noting_slides(
         .zip(roots)
     {
         displacement = displacement.max(flank.distance.rate.mag());
+        if let Some(slide) = flank.slide {
+            displacement = displacement.max(slide.rate.mag());
+        }
         let ([pa, pb], [w0, w1], _) = wall.2;
         let support = wall.1.profile().natural_interval();
         let old = (Ivl::new(support.min(), support.max()) - Ivl::from(w0))
@@ -1281,7 +1345,10 @@ fn reach_noting_slides(
         );
         let source = required.hull(old);
         let point = flank.section.point_enclosure(source)?;
-        let height = dot(subtract(point, boxed(origin.to_array())), axial);
+        let mut height = dot(subtract(point, boxed(origin.to_array())), axial);
+        if let Some(slide) = flank.slide {
+            height = height + slide.at(Ivl::from(1.0));
+        }
         let angles = (caps - height) / rise;
         let [start, end] = family.turns;
         let extra = (Ivl::from(start) - Ivl::from(angles.lo))

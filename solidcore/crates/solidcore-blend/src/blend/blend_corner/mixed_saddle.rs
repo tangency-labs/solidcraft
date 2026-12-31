@@ -13,10 +13,10 @@
 //!    replaces the sharp vertex on `A` with the circular arc edge of radius `R`, tangent to both
 //!    edges of the pair; building the remaining edges together with that arc edge in pass 2
 //!    produces the exact ring torus of major radius `R - r` and minor radius `r` when `R > r`,
-//!    or the exact rational biquadratic [`crate::blend::blend_corner::tight_corner`] patch when
+//!    or the exact [`crate::blend::blend_corner::tight_corner`] patch when
 //!    `R < r` (across acute, right, and obtuse wedge angles alike). An equal-radius triple
 //!    stays on the single-pass `Ball` unless it closes the other end of one convex upright
-//!    between complete rims (`opposite_ball`) or overflows a short edge. Three distinct
+//!    between complete rims (`opposite_balls`) or overflows a short edge. Three distinct
 //!    radii stay on `Setback`. With `R > r`, `odd` need not be square to `A` (the upright edge
 //!    between two drafted walls of a pocket, tangency-labs/solidcraft#30937): its cylinder
 //!    meets `A` in an arc of an ellipse tangent to both edges of the pair, and pass 2 rolls
@@ -246,7 +246,7 @@ fn clamp_unit(x: f64) -> f64 {
 /// normals agree, so a smaller ball rolling along the intersection closes up there.
 /// This builds the corner without needing a setback beyond the rail crossing, which
 /// a neighbouring mitre can cut off. The tight corner between planes uses its
-/// biquadratic patch instead: its flanks must be cylinders.
+/// own patch instead: its flanks must be cylinders.
 ///
 /// The single pass builds these selections with a setback corner wherever the
 /// setback has room, so the caller asks this plan only after the single pass and
@@ -627,51 +627,94 @@ impl PickedCorner {
     }
 }
 
-/// On the other cap the cylinder's offset by its own radius collapses to its axis.
-/// Both neighbouring rounds close the arc at the same ball. Take this pair of ends
-/// only for one upright and two whole, disjoint, constant-radius rims with every
-/// wall square to its cap, including the walls away from the upright.
-fn opposite_ball(
+/// The other ends of the uprights of `tori`, where their radius is the rim's: on that cap the
+/// cylinder's offset by its own radius collapses to its axis, and both neighbouring rounds close
+/// the arc at the same ball. Take these pairs of ends only for uprights and whole constant-radius
+/// rims, every picked edge one of them, with every wall square to its cap, including the walls
+/// away from the uprights. A rim is the outline of its cap that the uprights stand on: a hole in
+/// the cap has an outline of its own. Every one of `balls` is such an end, or none is taken.
+fn opposite_balls(
     k: &Kernel,
     b: &Brep,
     picked: &[EdgeId],
     sizes: &[f64],
-    torus: &SaddleCorner,
-    v: VertexId,
-    ball: &PickedCorner,
-) -> Result<Option<SaddleCorner>> {
-    let Some(slot) = ball.picks.iter().position(|&(i, _)| i == torus.odd_pick) else {
-        return Ok(None);
-    };
-    let [radius, ..] = ball.radii;
-    if !torus.convex_torus || v == torus.vertex || ball.radii != [radius; 3] {
-        return Ok(None);
-    }
-    let Some(end) = ball.saddle(k, b, v, slot, false)? else {
-        return Ok(None);
-    };
-    let Some(&upright) = picked.get(torus.odd_pick) else {
-        return Ok(None);
-    };
-    let axis = leaving(k, b, upright, v, OP)?;
+    tori: &[SaddleCorner],
+    balls: &[(VertexId, PickedCorner)],
+) -> Result<Option<Vec<SaddleCorner>>> {
     let mut remaining: std::collections::BTreeMap<_, _> =
         picked.iter().copied().zip(sizes.iter().copied()).collect();
-    if remaining.len() != picked.len() || remaining.remove(&upright) != Some(radius) {
+    let all_convex = tori.iter().all(|t| t.convex_torus);
+    if balls.is_empty() || !all_convex || remaining.len() != picked.len() {
         return Ok(None);
     }
-    for corner in [torus, &end] {
+    let mut ends = Vec::new();
+    for (v, ball) in balls {
+        k.check_cancelled(OP)?;
+        let [radius, ..] = ball.radii;
+        // the one upright of this corner that has a torus at its other end
+        let mut slots = (0..3).filter(|&slot| {
+            ball.picks
+                .get(slot)
+                .is_some_and(|&(pick, _)| tori.iter().any(|t| t.odd_pick == pick && t.vertex != *v))
+        });
+        let (Some(slot), None) = (slots.next(), slots.next()) else {
+            return Ok(None);
+        };
+        if ball.radii != [radius; 3] {
+            return Ok(None);
+        }
+        let Some(end) = ball.saddle(k, b, *v, slot, false)? else {
+            return Ok(None);
+        };
+        ends.push(end);
+    }
+    let corners = || tori.iter().chain(&ends);
+    for corner in corners() {
+        if let (Some(&upright), Some(&radius)) =
+            (picked.get(corner.odd_pick), sizes.get(corner.odd_pick))
+        {
+            // both ends of an upright name it
+            if remaining.remove(&upright).is_some_and(|r| r != radius) {
+                return Ok(None);
+            }
+        }
+    }
+    let mut rims = Vec::new();
+    for corner in corners() {
+        k.check_cancelled(OP)?;
         let cap = corner.shared_face;
+        let (Some(&upright), Some(&beside)) = (
+            picked.get(corner.odd_pick),
+            corner.pair_picks.first().and_then(|&p| picked.get(p)),
+        ) else {
+            return Ok(None);
+        };
         let Some(SurfaceKind::Plane(plane)) = face2::surface(b, cap)?.map(Surface::kind) else {
             return Ok(None);
         };
         // Both cuts must be circles, not the ellipses of a leaning wall. Use the
         // square-plane test of the rim's section mitres, as in `curved_rim_plan`.
+        let axis = leaving(k, b, upright, corner.vertex, OP)?;
         let normal = plane.is_planar().1;
-        let square = axis.cross(normal).length() <= super::section_mitre::AGREE * normal.length();
-        if !square || face2::loops(b, cap, false, None)?.len() != 1 {
+        if axis.cross(normal).length() > super::section_mitre::AGREE * normal.length() {
             return Ok(None);
         }
-        for e in crate::topology::face::p4::edges(b, cap, None, false, None)? {
+        let mut outline = None;
+        for l in face2::loops(b, cap, false, None)? {
+            let edges = crate::topology::face::p4::edges(b, cap, None, true, Some(&[l]))?;
+            if edges.contains(&beside) {
+                outline = Some((l, edges));
+                break;
+            }
+        }
+        let Some((l, edges)) = outline else {
+            return Ok(None);
+        };
+        if rims.contains(&(cap, l)) {
+            continue;
+        }
+        rims.push((cap, l));
+        for e in edges {
             k.check_cancelled(OP)?;
             if remaining.remove(&e) != Some(corner.pair_radius) || !is_straight_manifold(b, e)? {
                 return Ok(None);
@@ -692,7 +735,7 @@ fn opposite_ball(
             }
         }
     }
-    Ok(remaining.is_empty().then_some(end))
+    Ok(remaining.is_empty().then_some(ends))
 }
 
 /// Plan two passes for a constant-radius round selection containing qualifying valence-3
@@ -758,10 +801,8 @@ pub fn mixed_saddle_plan(
         }
     }
 
-    if let ([torus], [(v, ball)]) = (candidates.as_slice(), balls.as_slice()) {
-        if let Some(end) = opposite_ball(k, b, picked, sizes, torus, *v, ball)? {
-            candidates.push(end);
-        }
+    if let Some(ends) = opposite_balls(k, b, picked, sizes, &candidates, &balls)? {
+        candidates.extend(ends);
     }
 
     if candidates.is_empty() {
@@ -1698,8 +1739,14 @@ mod tests {
             let mut nonuniform = picks.clone();
             nonuniform[remote].1 = 1.0;
             assert!(matches!(plan(&nonuniform), MixedSaddlePlan::NotApplicable));
+            // A second upright of the same radius has the same two ends: both go first (#43664).
             picks.push(uprights[1]);
-            assert!(matches!(plan(&picks), MixedSaddlePlan::NotApplicable));
+            let MixedSaddlePlan::Passes(passes) = plan(&picks) else {
+                panic!("both uprights should go first");
+            };
+            assert_eq!(passes.first_picks(), [8, 9]);
+            assert_eq!(passes.second.len(), 8);
+            assert_eq!(passes.corners.len(), 4);
         }
     }
 

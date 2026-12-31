@@ -161,8 +161,9 @@ fn prepare_run(
         None,
         options.aging.active(),
         request.environment.as_deref().map(|source| hdr_environment::pack(source, cancel)).transpose()?,
+        cancel,
     )
-    .map_err(device_error)?;
+    .map_err(core_setup_error)?;
     Ok((run, studio, sun, rgb, glass))
 }
 

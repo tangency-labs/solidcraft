@@ -27,7 +27,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::offset_executive::p2::{as_written, face_trims, put_trims_back};
 use super::offset_executive::reach::extended_by_margin;
-use super::screw_reach::{thread_extension_reach, ThreadReach};
+use super::screw_reach::{slides_onto, thread_extension_reach, ThreadReach};
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
@@ -321,7 +321,7 @@ struct Thread<'a> {
     rounds: BTreeMap<FaceId, Round>,
     /// The flat ends and the planes the chamfers end in, which stay.
     flats: BTreeMap<FaceId, Surface>,
-    /// The flat ends stored short of the thread's disk, continued over it.
+    /// Those of the flat ends whose plane was stored short of the thread's disk, continued over it.
     grown: BTreeSet<FaceId>,
     /// The meridian of every face that is no flank.
     lines: BTreeMap<FaceId, Meridian>,
@@ -423,28 +423,25 @@ impl<'a> Thread<'a> {
                 if moved.contains(&face) {
                     return Ok(None);
                 }
-                // One stored short of the thread's disk, as a plain rod's end is, is continued.
-                let mut flat = surface.clone();
                 if reach.caps.iter().any(|&(cap, _)| cap == face) {
-                    // (the same plane over a larger domain, so its parameters stay)
-                    let (margin, scale) = (reach.margin(face), plane.uv_scale());
-                    let (over, du, dv) = (
-                        plane.step_uv_domain(),
-                        margin / scale.x.abs(),
-                        margin / scale.y.abs(),
-                    );
-                    let mut larger = plane.copy();
-                    larger.update_analytical_domain(&Extent2d::from_bounds(
-                        over.u_min() - du,
-                        over.v_min() - dv,
-                        over.u_max() + du,
-                        over.v_max() + dv,
-                    ));
-                    larger.base_with_nurb()?;
-                    flat = Surface::from(larger);
+                    // (a plane goes on as a plane, its parameters kept)
+                    let mut plane = plane.clone();
+                    let (over, scale) = (plane.step_uv_domain(), plane.uv_scale());
+                    let (du, dv) = (reach.margin(face) / scale.x, reach.margin(face) / scale.y);
+                    let (low, high) = (over.min(), over.max());
+                    plane.adjust_step_uv_domain(&Extent2d::from_bounds(
+                        low.x - du,
+                        low.y - dv,
+                        high.x + du,
+                        high.y + dv,
+                    ))?;
+                    let mut whole = Surface::from(plane);
+                    let _ = whole.set_owner(None);
+                    flats.insert(face, whole);
                     grown.insert(face);
+                    continue;
                 }
-                flats.insert(face, flat);
+                flats.insert(face, surface.clone());
             } else {
                 let Some(round) = Round::new(k, &frame, surface, reach.margin(face))? else {
                     return Ok(None);
@@ -607,6 +604,12 @@ impl<'a> Thread<'a> {
         }))
     }
 
+    /// The farthest a new edge may lie from a face beside it: an edge's tolerance is at least twice
+    /// that ([`set_uv_trim_curve`]), and none may grow ([`apply`]).
+    fn most_gap(&self) -> f64 {
+        self.tolerance / 2.0
+    }
+
     /// The one curve in which the chain's flank and end meet between the lands, and whether the
     /// flank's profile runs inwards. Its ends are the corners.
     fn end_curve(&self, k: &Kernel, chain: &Chain) -> Result<Option<(bool, SurfaceIntersection)>> {
@@ -633,8 +636,7 @@ impl<'a> Thread<'a> {
             source,
             net,
             &net.natural_uv_domain_with_nurb(k)?,
-            // (its trims raise the edge to twice their distance: `set_uv_trim_curve`)
-            [lift, 0.5 * self.tolerance],
+            [lift, self.most_gap()],
             true,
         )?;
         Ok(section.map(|section| (from > to, section)))
@@ -840,15 +842,23 @@ impl<'a> Thread<'a> {
         if !(ran * (to - from) > 0.0 && (to - from).abs() * radius > self.apart) {
             return Ok(None);
         }
-        flank.surface.offset_screw_cylinder_section(
-            k,
-            &flank.domain(flank.p, [from, to]),
-            &round.surface,
-            &round.net,
-            &round.net.natural_uv_domain_with_nurb(k)?,
-            self.tolerance / 4.0,
-            true,
-        )
+        // (a net's own distance from its definition counts, and grows with the thread and with each
+        // move: one that leaves no room under a quarter of the tolerance is held to the most there is)
+        for most in [self.tolerance / 4.0, self.most_gap()] {
+            let section = flank.surface.offset_screw_cylinder_section(
+                k,
+                &flank.domain(flank.p, [from, to]),
+                &round.surface,
+                &round.net,
+                &round.net.natural_uv_domain_with_nurb(k)?,
+                most,
+                true,
+            )?;
+            if section.is_some() {
+                return Ok(section);
+            }
+        }
+        Ok(None)
     }
 
     /// Gives an edge between a flank and a land its helix.
@@ -1069,9 +1079,8 @@ impl<'a> Thread<'a> {
         Ok(self.placed.len() == self.edges.len())
     }
 
-    fn plan(self) -> Plan {
+    fn plan(mut self) -> Plan {
         let faces = self.edges.into_values().flatten().collect();
-        let (flats, grown) = (self.flats, self.grown);
         let surfaces = self
             .flanks
             .into_iter()
@@ -1081,7 +1090,11 @@ impl<'a> Thread<'a> {
                     .into_iter()
                     .map(|(face, round)| (face, round.surface)),
             )
-            .chain(flats.into_iter().filter(|(face, _)| grown.contains(face)))
+            .chain(
+                self.grown
+                    .into_iter()
+                    .filter_map(|face| Some((face, self.flats.remove(&face)?))),
+            )
             .collect();
         Plan {
             surfaces,
@@ -1346,6 +1359,36 @@ pub(super) fn offset(
         |done| matches!(done, Ok(true)),
     );
     Ok(ignored(done)?.unwrap_or(false))
+}
+
+/// Carries the thread flank `face` of `b`, which an earlier offset moved, onto its own `surface`
+/// moved along the axis, in place as [`offset`]. `false`, and the body as it came in, for any
+/// other face or move: the caller then moves it the general way.
+///
+/// Where a corner on an end slides past the end of the piece it bounds, the pieces are joined and the
+/// seams turned first, as Offset Face does it. The general way refuses such a move.
+///
+/// # Errors
+/// Those of [`offset`].
+pub(super) fn carry(k: &mut Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
+    if surface
+        .kept_sweep()
+        .is_none_or(|definition| definition.normal_offset_source().is_none())
+    {
+        return Ok(false);
+    }
+    let moved = [(face, surface.clone())];
+    if offset(k, b, &moved, &[face])? {
+        return Ok(true);
+    }
+    let Some(slides) = ignored(slides_onto(k, b, face, surface))?.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let joined = b.with_rollback(
+        |b| Ok(slides.rechart(k, b)? && offset(k, b, &moved, &[face])?),
+        |done| matches!(done, Ok(true)),
+    );
+    Ok(ignored(joined)?.unwrap_or(false))
 }
 
 #[cfg(test)]

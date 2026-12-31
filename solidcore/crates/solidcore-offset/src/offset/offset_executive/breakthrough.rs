@@ -11,17 +11,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
 use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::attribute::{ids, Attribute, Behavior};
 use crate::geom::extent3d::Extent3d;
+use crate::geom::tol::within_contact_tol;
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::query::api_queries::{face_bounding_box, face_classify_uv};
+use crate::query::api_queries::{
+    edge_bounding_box, edge_plane_crossings, face_bounding_box, face_classify_uv, PlaneCrossing,
+};
+use crate::surface::implicit::{self, Implicit};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -168,7 +173,7 @@ fn detect_breakthrough(
                 tol,
                 &CROSSING_AT,
             )?;
-            if crossing == Some(true) {
+            if crossing == Some(true) && !grazes(kernel, built, (m, &s1), (u, &s2_owned), tol)? {
                 return Ok(true);
             }
         }
@@ -200,6 +205,16 @@ fn certified_thread(
             .and_then(crate::surface::procedural_sweep::ProceduralSweep::screw)
             .and_then(crate::surface::procedural_sweep::ScrewMotion::invariant_motion))
     };
+    // (the same wherever along the axis the origin stands, as `screw_reach` takes them)
+    let slack = original.tolerance() * 1e-3;
+    let same = |a: &crate::surface::procedural_sweep::ScrewMotion,
+                b: &crate::surface::procedural_sweep::ScrewMotion|
+     -> Result<bool> {
+        Ok(
+            crate::surface::procedural_sweep::section_order::coaxial_drift(a, b)?
+                .is_some_and(|drift| drift <= slack),
+        )
+    };
     // the certificate is of the one motion of the moved flanks
     let mut edited = None;
     let mut lands = BTreeSet::new();
@@ -207,7 +222,7 @@ fn certified_thread(
         let Some(screw) = motion(face)? else {
             continue;
         };
-        if edited.get_or_insert_with(|| screw.clone()) != &screw {
+        if !same(edited.get_or_insert_with(|| screw.clone()), &screw)? {
             return Ok(thread);
         }
         for &f in beside {
@@ -226,7 +241,11 @@ fn certified_thread(
     for (&face, sources) in orig_of {
         let mut of_thread = !sources.is_empty();
         for &f in sources {
-            of_thread &= lands.contains(&f) || motion(f)?.as_ref() == Some(&edited);
+            of_thread &= lands.contains(&f)
+                || match motion(f)? {
+                    Some(screw) => same(&edited, &screw)?,
+                    None => false,
+                };
         }
         if of_thread {
             thread.insert(face);
@@ -278,6 +297,27 @@ fn plane_unit_normal(p: &crate::surface::plane::Plane) -> Option<(Point3, Vec3)>
     let n = pos.x_axis().cross(pos.y_axis());
     let len = n.length();
     (len.is_finite() && len > 1.0e-12).then_some((pos.origin(), n / len))
+}
+
+/// The plane `surface` is, as a point and its unit normal: a plane's own, or the one a B-spline
+/// net is proved to lie on ([`implicit::plane_of_net`]). A moved plane face is such a net once the
+/// local operation has extended it ([`Surface::extended_sides_keeping_parameters`]).
+/// `None` for any other surface, a net fitted to a definition among them: the definition is the
+/// surface, and it can be curved where the net is flat.
+///
+/// # Errors
+/// Cancellation and unported dependencies.
+fn plane_through(surface: &Surface) -> Result<Option<(Point3, Vec3)>> {
+    Ok(match surface.kind() {
+        SurfaceKind::Plane(p) => plane_unit_normal(p),
+        SurfaceKind::BSpline(net) if !surface.net_is_fitted() => {
+            match ignored(implicit::plane_of_net(net))?.flatten() {
+                Some(Implicit::Plane { origin, normal }) => Some((origin, normal)),
+                _ => None,
+            }
+        }
+        _ => None,
+    })
 }
 
 /// Conservative O(1) test for whether `surface` can come within `tol` of any point in `bx`.
@@ -481,12 +521,14 @@ fn faces_cross_transversally_inside(
 ) -> Result<Option<bool>> {
     let dom1 = built.face(m)?.uv_domain;
     let dom2 = built.face(u)?.uv_domain;
-    // Fast exact analytic plane-plane intersection clipped to `bm ∩ bu`, avoiding SSI entirely.
-    if let (SurfaceKind::Plane(p1), SurfaceKind::Plane(p2)) = (s1.kind(), s2.kind()) {
-        if let Some(crossed) = plane_plane_cross_inside(
-            kernel, built, m, s1, p1, &dom1, bm, u, s2, p2, &dom2, bu, tol, at,
-        )? {
-            return Ok(Some(crossed));
+    // Two flat faces meet along one line, cut where it meets their edges, avoiding SSI entirely.
+    if let Some(p1) = plane_through(s1)? {
+        if let Some(p2) = plane_through(s2)? {
+            if let Some(crossed) = plane_plane_cross_inside(
+                kernel, built, m, s1, p1, &dom1, bm, u, s2, p2, &dom2, bu, tol,
+            )? {
+                return Ok(Some(crossed));
+            }
         }
     }
     let angle_tol = 20.0 * PI / 180.0;
@@ -557,26 +599,78 @@ fn faces_cross_transversally_inside(
     Ok(Some(false))
 }
 
+/// Whether two flat faces that cross only touch: one of them reaches past the other's plane, on one
+/// side, no farther than two points the merge takes for one can lie apart. An intersection point
+/// stands for every point within the intersection tolerance, twice `tol`
+/// ([`crate::geom::tol::xsect_tol3d`]), so two of them can be one up to `4 tol` apart. No wall
+/// opens there: some of the faces' corners would be joined and some not, and the regions left
+/// could not be told apart. `false` where a face is not flat.
+///
+/// # Errors
+/// Those of the edge queries.
+fn grazes(
+    kernel: &Kernel,
+    built: &Brep,
+    (m, s1): (FaceId, &Surface),
+    (u, s2): (FaceId, &Surface),
+    tol: f64,
+) -> Result<bool> {
+    let (Some(p1), Some(p2)) = (plane_through(s1)?, plane_through(s2)?) else {
+        return Ok(false);
+    };
+    for (face, (origin, normal)) in [(m, p2), (u, p1)] {
+        let (mut below, mut above, mut size) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for e in face_edges(built, face)? {
+            kernel.check_cancelled(OP_DETECT)?;
+            // a straight edge's ends, or the box of any other
+            let straight =
+                edge::curve(built, e)?.is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)));
+            let (start, end) = edge::start_end_vertices(built, e)?;
+            let points = if let (true, Some(a), Some(b)) = (straight, start, end) {
+                vec![built.vertex(a)?.point, built.vertex(b)?.point]
+            } else {
+                let bounds = edge_bounding_box(kernel, built, e, true)?;
+                box_corners(bounds.min(), bounds.max()).to_vec()
+            };
+            for p in points {
+                let height = (p - origin).dot(normal);
+                below = below.max(-height);
+                above = above.max(height);
+                size = size.max(p.x.abs()).max(p.y.abs()).max(p.z.abs());
+            }
+        }
+        if within_contact_tol(below.min(above), 4.0 * tol, size) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether flat faces `m`, on the plane `(o1, n1)`, and `u`, on `(o2, n2)`, cross at an angle
+/// inside both. The planes meet along one line. Each face's edges cut it where they meet the
+/// other plane, so a piece between two cuts lies wholly inside a face or wholly outside it, and
+/// its middle tells which (solidcraft#13701: points at fixed fractions of the line can all lie on
+/// ribs standing on the face). `None` where the planes are too near parallel to have a line, or an
+/// edge could not be met with the other plane.
+///
+/// # Errors
+/// Cancellation, unported dependencies and those of the face queries.
 #[allow(clippy::too_many_arguments)]
 fn plane_plane_cross_inside(
     kernel: &Kernel,
     built: &mut Brep,
     m: FaceId,
     s1: &Surface,
-    p1: &crate::surface::plane::Plane,
+    (o1, n1): (Point3, Vec3),
     dom1: &crate::geom::extent2d::Extent2d,
     bm: &Extent3d,
     u: FaceId,
     s2: &Surface,
-    p2: &crate::surface::plane::Plane,
+    (o2, n2): (Point3, Vec3),
     dom2: &crate::geom::extent2d::Extent2d,
     bu: &Extent3d,
     tol: f64,
-    at: &[f64],
 ) -> Result<Option<bool>> {
-    let (Some((o1, n1)), Some((o2, n2))) = (plane_unit_normal(p1), plane_unit_normal(p2)) else {
-        return Ok(None);
-    };
     let dir_raw = n1.cross(n2);
     let dir_len = dir_raw.length();
     if dir_len <= 1.0e-3 {
@@ -628,8 +722,36 @@ fn plane_plane_cross_inside(
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_hi - t_lo <= 2.0 * tol {
         return Ok(Some(false));
     }
-    for &frac in at {
-        let p3 = p0 + dir * (t_lo + (t_hi - t_lo) * frac);
+    let mut cuts = vec![t_lo, t_hi];
+    for (face, on, normal) in [(m, o2, n2), (u, o1, n1)] {
+        for e in face_edges(built, face)? {
+            kernel.check_cancelled(OP_DETECT)?;
+            let crossings = match edge_plane_crossings(kernel, built, e, on, normal) {
+                Ok(crossings) => crossings,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            for crossing in crossings {
+                let ends = match crossing {
+                    PlaneCrossing::Point(at) => [Some(at), None],
+                    PlaneCrossing::Along { start, end } => [Some(start), Some(end)],
+                };
+                cuts.extend(
+                    ends.into_iter()
+                        .flatten()
+                        .map(|at| (at.point - p0).dot(dir))
+                        .filter(|t| t_lo < *t && *t < t_hi),
+                );
+            }
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    for (&from, &to) in cuts.iter().zip(cuts.iter().skip(1)) {
+        kernel.check_cancelled(OP_DETECT)?;
+        if to - from <= 2.0 * tol {
+            continue;
+        }
+        let p3 = p0 + dir * (from + (to - from) * 0.5);
         let Some(uv1) = curve_uv(kernel, None, s1, dom1, 0.0, p3)? else {
             continue;
         };
