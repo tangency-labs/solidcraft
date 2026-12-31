@@ -2570,6 +2570,7 @@ fn a_chamfer_changed_to_more_than_its_line_has_room_for_is_refused() {
     // The command, the parameter, a value with room and the area it leaves, and values without.
     let cases = [
         ("sketch.chamfer.equal_distance", &one, "chamfer_distance", "9", 200.0 - 40.5, vec!["10", "12"]),
+        ("sketch.chamfer.equal_distance", &one, "chamfer_distance", "9.9995", 200.0 - 9.9995 * 9.9995 / 2.0, vec!["12"]),
         ("sketch.chamfer.equal_distance", &one, "d2", "4", 80.0 - 4.5, vec!["3", "2"]),
         ("sketch.chamfer.two_distance", &two, "chamfer_second_distance", "9", 200.0 - 13.5, vec!["12"]),
         ("sketch.chamfer.distance_angle", &angled, "chamfer_distance", "5", 200.0 - 12.5 * 3f64.sqrt(), vec!["8"]),

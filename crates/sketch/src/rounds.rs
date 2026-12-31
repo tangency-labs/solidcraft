@@ -29,9 +29,8 @@ pub struct TightRound {
     pub largest: f64,
 }
 
-/// The length (mm) that a line beside a chamfer must have before an edit, and the one it must keep
-/// after it, for the edit to be what used it up.
-const LINE_LEFT: f64 = 1e-3;
+/// The length (mm) under which a line beside a chamfer counts as used up: well over the rounding of
+/// a solve. One limit for before and after an edit, so that several small edits can't get past it.
 const LINE_USED_UP: f64 = 1e-5;
 
 /// A line beside a chamfer that is too short for it.
@@ -63,12 +62,12 @@ impl Sketch {
         let left = |sk: &Sketch, side: &ChamferSide| {
             let place = |p: usize| sk.points.get(p).filter(|q| self.points.get(p).is_some_and(|was| was.id == q.id)).map(|q| q.pos);
             let (corner, cut, far) = (place(side.corner)?, place(side.cut)?, place(side.far)?);
-            Some(cad_geom::sketch::along(far - cut, cad_geom::sketch::line_direction(corner, cut)?))
+            cad_geom::sketch::room_past_cut(corner, cut, far)
         };
         let tight = self
             .chamfer_sides()
             .into_iter()
-            .find(|side| left(self, side).is_some_and(|was| was > LINE_LEFT) && left(after, side).is_some_and(|now| now < LINE_USED_UP))?;
+            .find(|side| left(self, side).is_some_and(|was| was >= LINE_USED_UP) && left(after, side).is_some_and(|now| now < LINE_USED_UP))?;
         Some(UsedUpLine { chamfer: self.curves.get(tight.chamfer)?.id.clone(), line: self.curves.get(tight.line)?.id.clone() })
     }
 

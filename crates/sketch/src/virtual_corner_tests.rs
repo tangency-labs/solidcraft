@@ -200,6 +200,10 @@ fn a_chamfer_longer_than_the_line_beside_it_has_no_room() {
     // The same where the side gets shorter than its chamfer.
     assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&length, 4.)])), None);
     assert_eq!(sk.chamfer_without_room(&with_values(&sk, &[(&length, 2.)])), side);
+    // A first edit that leaves next to nothing of the side does not open the way for a second one.
+    let tight = with_values(&sk, &[(&first, 9.9995), (&second, 9.9995)]);
+    assert_eq!(sk.chamfer_without_room(&tight), None);
+    assert_eq!(tight.chamfer_without_room(&with_values(&tight, &[(&first, 12.), (&second, 12.)])), side);
     // A sketch that was stored crossed can still be edited, and brought back.
     assert_eq!(crossed.chamfer_without_room(&with_values(&crossed, &[(&first, 11.), (&second, 11.)])), None);
     assert_eq!(crossed.chamfer_without_room(&with_values(&crossed, &[(&first, 3.), (&second, 3.)])), None);
