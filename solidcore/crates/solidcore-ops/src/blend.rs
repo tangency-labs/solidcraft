@@ -1702,6 +1702,20 @@ struct LeftWithout {
     /// The asked edges blended together in the pass that left those out, where they are two or
     /// more: each one's place in `input`'s list, its size.
     together: Vec<(usize, f64)>,
+    /// The middle of one of `edges` that no blend beside it runs past
+    /// ([`rounds_end_within`](solidcore::blend::run_out::rounds_end_within)): a part without its
+    /// round is wrong, not one where a larger round took the edge along, and is refused.
+    must_have: Option<Vec3>,
+}
+
+/// A blend that is a refusal without the edges of its [`LeftWithout`]: what was made, on a copy.
+struct Unfinished {
+    /// The body as blended without them.
+    body: Brep,
+    /// That blend.
+    made: Blended,
+    /// The refusal where they cannot be added.
+    refusal: Error,
 }
 
 /// What the sessions of a blend noted of the polygon faces its blends take whole
@@ -12538,11 +12552,29 @@ fn blend_session(
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
+        // (not upstream, solidcraft#45899) what is no result without another edge's blend is kept
+        // aside and the body put back, until that blend is added
+        let mut unfinished = None;
+        let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
-            blend_session_on(
+            let made = blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
-            )
+            )?;
+            let must_have = match &*trim.left_without.borrow() {
+                Some(left) if setbacks.is_empty() && corners == Corners::Filled => left.must_have,
+                _ => None,
+            };
+            let (Ok(made), Some(at)) = (&made, must_have) else {
+                return Ok(made);
+            };
+            let refusal = left_without_its_round(at);
+            unfinished = Some(Unfinished {
+                body: brep_copy(k, b)?,
+                made: made.clone(),
+                refusal: refusal.clone(),
+            });
+            Ok(Err(refusal))
         });
         if trim.auto_turn_asked.get() {
             auto_turn_asked.set(true);
@@ -12555,6 +12587,32 @@ fn blend_session(
         all.at |= noted.at;
         all.near |= noted.near;
         limit.set(all);
+        if let Some(Unfinished {
+            body: blended,
+            made,
+            refusal,
+        }) = unfinished
+        {
+            let Some(left) = trim.left_without.take() else {
+                return Err(refusal);
+            };
+            let (_, seen) = body.copy_counted()?;
+            let blended = Body::new(blended);
+            let added: Vec<usize> = left.edges.iter().map(|&(place, ..)| place).collect();
+            let made = or_without_them(&blended, kind, options, made, left)?;
+            if added
+                .iter()
+                .any(|&place| made.dropped.get(place) == Some(&true))
+            {
+                return Err(refusal);
+            }
+            crate::session::note_back(before.0);
+            crate::session::failure_back(before.1);
+            if !body.take_from_unchanged(&blended, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            return Ok(made);
+        }
         let made = ran??;
         // (not upstream, #33887) an asked edge a larger blend took off whole, its own blend
         // missing: both built. Where that fails, the blend without it stands, and says so
@@ -12655,6 +12713,18 @@ fn blend_session(
         let made = whole_blend(sides, crossing);
         (made, kept.get())
     })
+}
+
+/// The refusal of a round that leaves the edge whose middle is `at` without its own.
+fn left_without_its_round(at: Vec3) -> Error {
+    Error::BlendFailed {
+        class: solidcore::error::ErrorKind::Failed,
+        status: solidcore::error::SM_ERR,
+        phrase: format!(
+            "the edge at ({:.3}, {:.3}, {:.3}) would be left without its round, because the round of the edge it meets reaches its far end",
+            at.x, at.y, at.z
+        ),
+    }
 }
 
 /// `made`, the blend on `body` that an overflowing blend took the edges of `left` out of, with
@@ -13609,6 +13679,28 @@ fn blend_on_body_inner(
                                 kept.push((at, size));
                             }
                         }
+                        let mut must_have = None;
+                        if kind == Blend::Round {
+                            for &(_, at, size) in &left {
+                                let among =
+                                    || std::iter::once((at, size)).chain(kept.iter().copied());
+                                let ids: Option<Vec<EdgeId>> =
+                                    among().map(|(at, _)| order.get(at).copied()).collect();
+                                let sizes: Vec<f64> = among().map(|(_, size)| size).collect();
+                                let Some(ids) = ids else { continue };
+                                let ends_within = solidcore::blend::run_out::rounds_end_within;
+                                if or_nothing(ends_within(k, &mut input, &ids, &sizes))?
+                                    == Some(true)
+                                {
+                                    must_have = match ids.first() {
+                                        Some(&e) => edge_end_points(&input, e)?
+                                            .map(|[p, q]| p + (q - p) * 0.5),
+                                        None => None,
+                                    };
+                                    break;
+                                }
+                            }
+                        }
                         // one blend alone runs through no other
                         if kept.len() < 2 {
                             kept.clear();
@@ -13617,6 +13709,7 @@ fn blend_on_body_inner(
                             input,
                             edges: left,
                             together: kept,
+                            must_have,
                         }));
                     }
                 }

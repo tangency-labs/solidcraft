@@ -1646,6 +1646,45 @@ pub fn leaves_sharp(
     Ok(None)
 }
 
+/// Whether every one of `rounds` that meets the edge `lost` at one of its ends stops on a face they
+/// share at `lost`'s far end, or before it, and one does. The first of `edges` is `lost`, the others are
+/// the rounds' with their radii `each`. `false` where one runs on past the far end and so takes `lost`
+/// along whole, and where one of the edges is no straight convex one between flat faces.
+///
+/// # Errors
+/// The kernel's errors from the wedges and the bounding box.
+pub fn rounds_end_within(k: &Kernel, b: &mut Brep, edges: &[EdgeId], each: &[f64]) -> Result<bool> {
+    let Some((wedges, tolerance)) = convex_bands(k, b, edges, RunOutKind::Round, each)? else {
+        return Ok(false);
+    };
+    let Some(((0, a, _), rounds)) = wedges.split_first() else {
+        return Ok(false);
+    };
+    if wedges.len() != edges.len() {
+        return Ok(false);
+    }
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let length = (a.end - a.start).length();
+    let mut met = false;
+    for (_, c, reach) in rounds {
+        let shared = c
+            .faces
+            .iter()
+            .zip(c.into)
+            .find(|(f, _)| a.faces.contains(f));
+        // the contact line lies `reach` square to `c`: this far along `a`
+        let across = shared.map_or(0.0, |(_, into)| a.along.dot(into).abs());
+        if across <= ONE_PRISM_ANGLE || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+            continue;
+        }
+        if *reach > (length + zone) * across {
+            return Ok(false);
+        }
+        met = true;
+    }
+    Ok(met)
+}
+
 /// Whether the round of radius `rc` of the convex edge `c`, its contact lines `tc` from the edge,
 /// takes off all that the round (`ra`, `ta`) of the edge `a` beside it on a strip would. That is so
 /// where nothing of `a`'s arc is in `c`'s ball: neither its contact line on the face beyond the
@@ -7799,6 +7838,48 @@ mod tests {
         ] {
             let left = leaves_sharp(&k, &mut b, &picks, &sizes, &dropped)?;
             assert_eq!(left, sharp, "dropped {dropped:?}");
+        }
+        Ok(())
+    }
+
+    /// Two or three top edges of a 20 x 30 x 25 block, asked of the one along its 20. A round beside
+    /// it stops within it where its radius is 20 or a hair less, and runs past it at 21; of one at each
+    /// end both have to stop.
+    #[test]
+    fn rounds_that_stop_within_an_edge_are_told_from_one_that_runs_past_it() -> Result<()> {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::default(), 20.0, 30.0, 25.0)?;
+        let mut picks = Vec::new();
+        for middle in [[10.0, 0.0], [0.0, 15.0], [20.0, 15.0], [10.0, 30.0]] {
+            for e in b.edges().ids().collect::<Vec<_>>() {
+                let (Some(s), Some(t)) = (edge::start_vertex(&b, e)?, edge::end_vertex(&b, e)?)
+                else {
+                    continue;
+                };
+                let (s, t) = (vertex::point(&b, s)?, vertex::point(&b, t)?);
+                let off = (s.x + t.x - 2.0 * middle[0]).abs() + (s.y + t.y - 2.0 * middle[1]).abs();
+                if off + (s.z + t.z - 50.0).abs() < 1e-9 {
+                    picks.push(e);
+                }
+            }
+        }
+        let &[asked, left, right, across] = picks.as_slice() else {
+            panic!("{picks:?}");
+        };
+        for (rounds, sizes, within) in [
+            (vec![left], vec![20.0], true),
+            (vec![left], vec![20.0 - 5e-5], true),
+            (vec![left], vec![12.0], true),
+            (vec![left], vec![21.0], false),
+            (vec![left, right], vec![18.0, 18.0], true),
+            (vec![left, right], vec![18.0, 21.0], false),
+            (vec![across], vec![12.0], false),
+        ] {
+            let edges: Vec<EdgeId> = std::iter::once(asked).chain(rounds).collect();
+            let each: Vec<f64> = std::iter::once(3.0).chain(sizes).collect();
+            let got = rounds_end_within(&k, &mut b, &edges, &each)?;
+            assert_eq!(got, within, "{each:?}");
         }
         Ok(())
     }

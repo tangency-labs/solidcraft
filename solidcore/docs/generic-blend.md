@@ -922,6 +922,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   The executives come after these and can still build one of a strip's two rounds and drop the
   other pick, as with a boss on the strip or a pocket under the ball's contact. That is refused
   where the dropped edge's round would take more or one ball fits both (`leaves_sharp`).
+  At a corner, a dropped edge whose own round would still take something gets it afterwards
+  (`taken_whole::with_taken_edges`). Where that fails and no round beside the edge runs past it
+  (`rounds_end_within`), the blend is refused.
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
