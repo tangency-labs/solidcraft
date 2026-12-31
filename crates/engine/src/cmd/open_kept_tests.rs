@@ -1651,6 +1651,36 @@ fn a_copy_made_while_a_piece_beside_a_kept_body_is_out_leaves_it_its_name() {
     crate::wait_for_kept_designs();
 }
 
+/// The pin `B` is hidden in the kept `A`. A body made while the pin's feature is suppressed is there
+/// when it is back, also under the pin's name, and the pin stays hidden (#44254).
+#[test]
+fn a_body_made_while_a_hidden_one_is_out_is_shown_and_the_hidden_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc")).unwrap();
+    for name in [None, Some("B")] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let suppress = |s: &mut Session, suppressed: bool| {
+            s.execute("timeline.suppress", &json!({"feature": "Cylinder2", "suppressed": suppressed})).unwrap();
+        };
+        suppress(&mut s, true);
+        let mut cube = json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new"});
+        if let Some(name) = name {
+            cube["body_name"] = json!(name);
+        }
+        s.execute("solid.box", &cube).unwrap();
+        for round in 0..2 {
+            suppress(&mut s, false);
+            let now = volumes(&s);
+            let has = |volume: f64| now.iter().filter(|(_, v)| (v - volume).abs() < 1e-2).count() == 1;
+            assert!(now.len() == 2 && (volume(&s, "A") - 8302.475).abs() < 1e-2 && has(1000.0), "{name:?}, round {round}: {now:?}");
+            suppress(&mut s, true);
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A design saved and opened again with the cut, or the body it cuts, suppressed: the piece beside
 /// the kept body comes back with it, and one that lies in the kept body stays hidden.
 #[test]
