@@ -51,7 +51,12 @@ keep the history of the body they go on and name their own faces by the part the
 (`F4:post:top`, `F5:rest:side:0`, `F6:arm:top`), so those take attachments too. A side an extrude grew to
 overlap a flush body before joining it (its neighbours lengthened past the sketch's corners) is
 still named by the sketch line it runs along, so a wall a Join merged from two extrudes' walls
-attaches by the first one's name and answers to the other's. A side drawn on several sketch
+attaches by the first one's name and answers to the other's. A
+sketch 0.30.1 saved on an extrude's end that its kernel had left apart from a flush neighbour
+keeps that end alone, closed by the line the two were drawn against, and warns when no such line
+closes it (#14525). That holds for a design opened straight from 0.30.1's format: one saved again
+in a format from 49 to 91 carries no `old_kernel_frame` mark, and its sketch takes the whole
+face without a warning. A side drawn on several sketch
 curves at once (two squares drawn edge to edge leave two coincident lines along the shared edge;
 several adjacent profiles extruded together leave one wall along collinear lines) is named by
 every curve it lies on, the first in the sketch's order its name and the others aliases: the set

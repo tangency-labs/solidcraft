@@ -460,6 +460,15 @@ fn table(s: &Session, cmd: &str) -> Result<ConfigTable> {
 
 fn column(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "config.column";
+    // The column of an input that is gone (#43992) goes with the rules that name it. The rows are not checked
+    // then: with another such column none of them could be activated yet.
+    if bool_(p, "delete") == Some(true)
+        && let Some(name) = str_(p, "param").filter(|name| !s.doc.has_parameter(name))
+        && s.doc.configs.columns.contains(&Column::Param(name.to_string()))
+    {
+        s.doc_mut().remove_configuration_inputs(&[name.to_string()]);
+        return show(s, p);
+    }
     let c = column_of(s, p, cmd)?;
     if bool_(p, "delete").unwrap_or(false) {
         let t = &mut s.doc_mut().configs;
@@ -680,6 +689,14 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                         if cfg.config == old_name {
                             cfg.config = new_name.clone();
                         }
+                    }
+                }
+                // A saved clash check names the row each finding was made in.
+                let review = &mut s.doc_mut().assembly.clash_review;
+                let found = review.findings.iter_mut().map(|f| &mut f.configuration);
+                for saved in review.check.iter_mut().map(|c| &mut c.configuration).chain(found) {
+                    if saved.as_deref() == Some(old_name.as_str()) {
+                        *saved = Some(new_name.clone());
                     }
                 }
             }
@@ -1630,6 +1647,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         });
         s.refresh();
         let group = run(&mut s, "timeline.group", json!({"name":"Conflict","joints":[conflict]}))["group"].clone();
@@ -1770,6 +1788,30 @@ mod tests {
         run(&mut s, "parameters.change", json!({"name": "extra", "expression": "6 mm"}));
         let res = run(&mut s, "config.update_from_design", json!({}));
         assert_eq!(res["not_captured"], json!(["param:extra"]), "{res}");
+    }
+
+    /// A saved clash check names the row it was made in, so a rename takes the check with it: a
+    /// clash fixed afterwards is still reported fixed.
+    #[test]
+    fn renaming_a_row_keeps_its_saved_clash_findings() {
+        let mut s = Session::default();
+        for (name, x) in [("Plate", 0), ("Clash", 5)] {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"body_name": name, "length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new_body"}),
+            );
+        }
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+        run(&mut s, "config.configure", json!({"params": ["w"]}));
+        run(&mut s, "assembly.clash_review.save_check", json!({"clearance": 0.5}));
+        run(&mut s, "config.row", json!({"name": "Default", "rename": "Base"}));
+        let saved = &s.doc.assembly.clash_review;
+        assert_eq!(saved.check.as_ref().and_then(|c| c.configuration.as_deref()), Some("Base"));
+        assert!(saved.findings.iter().all(|f| f.configuration.as_deref() == Some("Base")), "{saved:?}");
+        run(&mut s, "solid.move", json!({"bodies": ["Clash"], "translate": [40, 0, 0]}));
+        let r = run(&mut s, "inspect.clearance", json!({"clearance": 0.5, "review": true}));
+        assert_eq!(r["review"]["counts"]["fixed"], 1, "{r}");
     }
 
     #[test]
@@ -3040,6 +3082,102 @@ mod tests {
         assert_eq!(reopened.configs.rules, s.doc.configs.rules);
     }
 
+    /// A 20 x 20 block, 10 mm to one side and 4 mm to the other, a table of both distances with the row `Long`,
+    /// a rule that reads the second distance and one that doesn't.
+    fn two_sided_table() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "distance2": 4, "operation": "new", "name": "Block"}));
+        run(&mut s, "config.configure", json!({"params": ["d1", "d2"]}));
+        run(&mut s, "config.row", json!({"name": "Long", "values": {"param:d1": "30", "param:d2": "9"}}));
+        for (id, name, parameter) in [("a", "Second", "d2"), ("b", "First", "d1")] {
+            let range = json!({"type": "parameter_range", "parameter": parameter, "minimum": "1 mm", "maximum": "90 mm"});
+            run(&mut s, "config.rule", json!({"rule": {"id": id, "name": name, "condition": {"type": "always"}, "effect": range}}));
+        }
+        s
+    }
+
+    fn one_sided(s: &mut Session, command: &str) -> Value {
+        let params = match command {
+            "timeline.edit" => json!({"feature": "Block", "set": {"extent.distance2": null}}),
+            _ => json!({"feature": "Block", "command": "solid.extrude", "params": {"sketch": "S", "distance": 10, "operation": "new"}}),
+        };
+        run(s, command, params)
+    }
+
+    fn block_volume(s: &Session) -> f64 {
+        s.model.state().bodies[0].measure().unwrap().volume
+    }
+
+    /// #43992: an edit that takes a configured input away takes its column and the rules that read it, as deleting
+    /// the feature does, and says so. The rows still set what is left, and Undo brings it all back.
+    #[test]
+    fn an_edit_that_takes_an_input_away_takes_its_column() {
+        for command in ["timeline.redefine", "timeline.edit"] {
+            let mut s = two_sided_table();
+            let before = s.doc.clone();
+            let note = one_sided(&mut s, command)["note"].as_str().unwrap_or_default().to_string();
+            assert!(note.contains("no longer has the column `param:d2`, the rule `Second` (Undo"), "{command}: {note}");
+            assert!(!note.contains("still reads"), "{command}: {note}");
+            let short = run(&mut s, "config.table", json!({"reply": "short"}));
+            assert_eq!(short["columns"], json!(["param:d1"]), "{command}");
+            assert_eq!(s.doc.configs.rules.iter().map(|rule| rule.name.as_str()).collect::<Vec<_>>(), ["First"], "{command}");
+            let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+            for s in [&mut s, &mut reopened] {
+                for (row, length) in [("Long", 30.0), ("Default", 10.0)] {
+                    run(s, "config.activate", json!({"row": row}));
+                    assert!((block_volume(s) - 400.0 * length).abs() < 1e-6, "{command}, {row}: {}", block_volume(s));
+                }
+            }
+            for _ in 0..3 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(s.doc, before, "{command}: undone");
+            run(&mut s, "config.activate", json!({"row": "Long"}));
+            assert!((block_volume(&s) - 400.0 * 39.0).abs() < 1e-6, "{command}: {}", block_volume(&s));
+        }
+        // An edit that keeps both distances leaves the table alone and says nothing of it.
+        let mut s = two_sided_table();
+        let table = s.doc.configs.clone();
+        let params = json!({"sketch": "S", "distance": 12, "distance2": 5, "operation": "new"});
+        let reply = run(&mut s, "timeline.redefine", json!({"feature": "Block", "command": "solid.extrude", "params": params}));
+        assert!(reply.get("note").is_none(), "{reply}");
+        assert_eq!(s.doc.configs, table);
+    }
+
+    /// #43992: a cell of another column that reads the input that is gone stays as it was typed, and the reply names it.
+    #[test]
+    fn an_edit_names_the_cells_that_still_read_an_input_it_took_away() {
+        let mut s = two_sided_table();
+        run(&mut s, "config.row", json!({"name": "Twice", "values": {"param:d1": "d2 * 2", "param:d2": "9"}}));
+        let note = one_sided(&mut s, "timeline.redefine")["note"].as_str().unwrap_or_default().to_string();
+        assert!(note.ends_with("its row can't be activated: `param:d1` of `Twice`"), "{note}");
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        run(&mut s, "config.row", json!({"name": "Twice", "values": {"param:d1": "18"}}));
+        run(&mut s, "config.activate", json!({"row": "Twice"}));
+        assert!((block_volume(&s) - 400.0 * 18.0).abs() < 1e-6, "{}", block_volume(&s));
+    }
+
+    /// #43992: a table that an older version left with the column of an input that is gone says which column stops
+    /// its rows, and the column can be deleted.
+    #[test]
+    fn a_column_an_older_edit_left_behind_is_named_and_can_be_deleted() {
+        let mut s = two_sided_table();
+        let table = s.doc.configs.clone();
+        one_sided(&mut s, "timeline.redefine");
+        s.doc_mut().configs = table;
+        for row in ["Long", "Default"] {
+            let error = s.execute("config.activate", &json!({"row": row})).unwrap_err().to_string();
+            assert!(error.contains("the column `param:d2` sets `d2`, which the design has no more: delete that column"), "{error}");
+        }
+        run(&mut s, "config.column", json!({"param": "d2", "delete": true}));
+        run(&mut s, "config.activate", json!({"row": "Long"}));
+        assert!((block_volume(&s) - 400.0 * 30.0).abs() < 1e-6, "{}", block_volume(&s));
+        assert!(s.execute("config.column", &json!({"param": "d2"})).is_err(), "it can't be added again");
+    }
+
     /// #31847: a rule edit builds only the rows it changes. A rule that drives the rows with the
     /// switch off builds those; an edit of it that changes nothing a row sets builds none; a row it
     /// changes that cannot build is still refused, by name.
@@ -4230,6 +4368,7 @@ mod tests {
             constraint: None,
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         };
 
         let mut s = Session::default();
