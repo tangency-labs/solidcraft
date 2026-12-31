@@ -1,8 +1,8 @@
 //! Point clouds and the cells between their points: dots, segments drawn as beads (or lines when
-//! they have no size), and triangles. Every element is uploaded once, as one record of a single
-//! layout whatever its kind; how they are coloured and which are shown is a [`CloudStyle`] of a
-//! few numbers the shaders read, so a new colour range or filter range draws again at once
-//! without uploading anything.
+//! they have no size), and triangles. Every element is uploaded once: a dot as a small record
+//! ([`Dot`]), as a scan has millions, a segment or a triangle as a [`Cell`]. How they are coloured
+//! and which are shown is a [`CloudStyle`] of a few numbers the shaders read, so a new colour
+//! range or filter range draws again at once without uploading anything.
 
 use std::sync::Arc;
 
@@ -16,9 +16,12 @@ pub struct GpuCloud {
     pub id: u128,
     /// Changes when the records change (they are uploaded again).
     pub version: u64,
-    /// [`CELL_SIZE`] bytes per element, written by [`cloud_cell`]: the points drawn as dots,
-    /// the segments and the triangles.
+    /// The points drawn as dots, written by [`cloud_dot`]: [`DOT_SIZE`] bytes each, or
+    /// [`FILTERED_DOT_SIZE`] with their filtered values.
     pub dots: Arc<Vec<u8>>,
+    /// Whether the dots have their filtered values.
+    pub filtered_dots: bool,
+    /// The segments and the triangles, [`CELL_SIZE`] bytes each, written by [`cloud_cell`].
     pub segments: Arc<Vec<u8>>,
     pub triangles: Arc<Vec<u8>>,
     pub style: CloudStyle,
@@ -54,7 +57,7 @@ pub enum CloudFilter {
 /// Where an element's colour comes from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorMode {
-    /// Its own colour ([`Cell::rgb`]).
+    /// Its own colour ([`Dot::rgb`], [`Cell::rgb`]).
     #[default]
     Own,
     /// The ramp over [`CloudStyle::range`] at its value.
@@ -63,7 +66,45 @@ pub enum ColorMode {
     Palette,
 }
 
-/// One element: its corners (a point repeats its own, a segment its second), the coloured value
+/// A point drawn as a dot: where it is, its coloured and its filtered values, its own colour, and
+/// which of those values it has (as in [`Cell::has`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Dot {
+    pub at: [f32; 3],
+    pub value: f32,
+    pub filtered: [f32; FILTERS],
+    pub rgb: [u8; 3],
+    pub has: u8,
+}
+
+/// Bytes per [`Dot`] of a cloud without filters.
+pub const DOT_SIZE: usize = 20;
+/// Bytes per [`Dot`] with its filtered values.
+pub const FILTERED_DOT_SIZE: usize = DOT_SIZE + 4 * FILTERS;
+
+/// Append a dot's record, with its filtered values when the cloud is `filtered`.
+pub fn cloud_dot(out: &mut Vec<u8>, d: &Dot, filtered: bool) {
+    for v in d.at.iter().chain([&d.value]) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&d.rgb);
+    out.push(d.has);
+    for v in d.filtered.iter().filter(|_| filtered) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn dot_layout() -> wgpu::VertexBufferLayout<'static> {
+    const A: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 3 => Float32, 7 => Unorm8x4];
+    wgpu::VertexBufferLayout { array_stride: DOT_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
+}
+
+fn filtered_dot_layout() -> wgpu::VertexBufferLayout<'static> {
+    const A: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 3 => Float32, 7 => Unorm8x4, 4 => Float32x4];
+    wgpu::VertexBufferLayout { array_stride: FILTERED_DOT_SIZE as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &A }
+}
+
+/// A segment or a triangle: its corners (a segment repeats its second), the coloured value
 /// and the four filtered values at each corner, a bead's width and height (zero: a line), its own
 /// colour, and which of the four filters and the value it has (bits 0 to 3, and 4, of `has`). A
 /// segment also has the points before and after it on its bead (its own ends where it has none),
@@ -152,6 +193,8 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
     pipes: [wgpu::RenderPipeline; 3],
+    /// Draws dots that have their filtered values, instead of the first of `pipes`.
+    filtered_dots: wgpu::RenderPipeline,
 }
 
 impl CloudPipes {
@@ -176,11 +219,11 @@ impl CloudPipes {
             bind_group_layouts: &[Some(viewport), Some(&layout)],
             immediate_size: 0,
         });
-        let pipe = |vs: &str, cull: Option<wgpu::Face>| {
+        let pipe = |vs: &str, records: wgpu::VertexBufferLayout<'static>, cull: Option<wgpu::Face>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(vs),
                 layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(cell_layout())], compilation_options: Default::default() },
+                vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers: &[Some(records)], compilation_options: Default::default() },
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: cull, ..Default::default() },
                 depth_stencil: depth.clone(),
                 multisample: wgpu::MultisampleState { count: target.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
@@ -194,13 +237,22 @@ impl CloudPipes {
                 cache: None,
             })
         };
-        CloudPipes { pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)], layout }
+        CloudPipes {
+            pipes: [
+                pipe("vs_cloud_dot", dot_layout(), None),
+                pipe("vs_cloud_segment", cell_layout(), Some(wgpu::Face::Back)),
+                pipe("vs_cloud_triangle", cell_layout(), None),
+            ],
+            filtered_dots: pipe("vs_cloud_dot_filtered", filtered_dot_layout(), None),
+            layout,
+        }
     }
 }
 
 /// A cloud on the GPU: its records by kind and its style's uniform.
 struct Uploaded {
     version: u64,
+    filtered_dots: bool,
     kinds: [Option<Batch>; 3],
     style: wgpu::Buffer,
     bind: wgpu::BindGroup,
@@ -241,8 +293,10 @@ impl CloudDraws {
                     layout: &pipes.layout,
                     entries: &[wgpu::BindGroupEntry { binding: 3, resource: style.as_entire_binding() }],
                 });
-                let kinds = [&c.dots, &c.segments, &c.triangles].map(|bytes| upload(device, "sc_cloud", bytes, CELL_SIZE));
-                self.clouds.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
+                let dot_size = if c.filtered_dots { FILTERED_DOT_SIZE } else { DOT_SIZE };
+                let kinds = [(&c.dots, dot_size), (&c.segments, CELL_SIZE), (&c.triangles, CELL_SIZE)]
+                    .map(|(bytes, size)| upload(device, "sc_cloud", bytes, size));
+                self.clouds.insert(c.id, Uploaded { version: c.version, filtered_dots: c.filtered_dots, kinds, style, bind });
             }
             if let Some(u) = self.clouds.get(&c.id) {
                 queue.write_buffer(&u.style, 0, &style_bytes(&c.style));
@@ -259,7 +313,7 @@ impl CloudDraws {
                 if kind == 1 && bead.is_none() {
                     continue;
                 }
-                pass.set_pipeline(pipe);
+                pass.set_pipeline(if kind == 0 && u.filtered_dots { &pipes.filtered_dots } else { pipe });
                 for (buffer, count) in &batch.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     if let (1, Some(bead)) = (kind, bead) {
@@ -292,7 +346,15 @@ mod tests {
 
     fn hashed(id: u128) -> u64 {
         let empty = Arc::new(Vec::new());
-        let cloud = GpuCloud { id, version: 1, dots: empty.clone(), segments: empty.clone(), triangles: empty, style: CloudStyle::default() };
+        let cloud = GpuCloud {
+            id,
+            version: 1,
+            dots: empty.clone(),
+            filtered_dots: false,
+            segments: empty.clone(),
+            triangles: empty,
+            style: CloudStyle::default(),
+        };
         let mut h = std::collections::hash_map::DefaultHasher::new();
         hash_clouds(&[cloud], &mut h);
         h.finish()

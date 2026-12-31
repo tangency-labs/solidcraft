@@ -48,6 +48,7 @@ fn cloud_of(points: &[[f32; 3]], visible: bool) -> PointCloud {
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        spacing: None,
     }
 }
 

@@ -149,6 +149,7 @@ fn schemas_and_the_key_check_agree() {
             "reuse_import",
             "silkscreen",
             "solder_mask",
+            "spacing",
             "split_folder",
             "split_to_files",
             "stackup",
