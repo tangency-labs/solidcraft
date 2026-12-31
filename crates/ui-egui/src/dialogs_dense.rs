@@ -3092,6 +3092,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let hint = if scope != 0 || !app.session.section_scopes.is_empty() { tr!("section.add_scope_hint") } else { tr!("section.add_hint") };
                 render(host, [Field::hint("section_add", hint)]);
             }
+            if *add && edit.is_none() && !boxed {
+                render(host, [section::apply_hint()]);
+            }
             saved_section_rows(app, d, host);
             if super::section_box::by_plane(&d.kind) {
                 enter |= section::pivot_rows(app, d, host);
