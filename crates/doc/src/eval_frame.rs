@@ -3500,7 +3500,7 @@ fn pair_lines(
         return Err(DocError::Invalid(format!("at most {MAX_MEMBERS} members in one feature")));
     }
     let cst = super::construction_state(doc, st, f.component)?;
-    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component, found: Default::default() };
     pairs
         .iter()
         .map(|p| {

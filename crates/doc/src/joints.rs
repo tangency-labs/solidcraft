@@ -2235,11 +2235,11 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
                 own
             });
             let on_own = |own: &&ModelState| {
-                let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp };
+                let ctx = crate::construct::Ctx { doc, vals: params.values(), st: own, depth: 0, component: comp, found: Default::default() };
                 crate::construct::line(&ctx, geo).is_ok()
             };
             let st = own.as_ref().filter(on_own).unwrap_or(st);
-            let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
+            let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp, found: Default::default() };
             let (origin, dir) = crate::construct::line(&ctx, geo)?;
             let offset = match geo {
                 crate::construct::GeoRef::Edge { at, name } => name

@@ -2779,13 +2779,12 @@ fn the_first_edit_of_an_older_design_is_only_that_edit() {
     }
     s.refresh();
     let opened = s.doc.clone();
-    let name = s.doc.feature(pins[0]).unwrap().name.clone();
     let evaluations = s.evaluations();
     // Refused, and the name it has: the design is the very one from before.
     assert!(s.execute("timeline.rename", &json!({"feature": "Nothing", "name": "First"})).is_err());
     assert!(std::sync::Arc::ptr_eq(&s.doc, &opened), "refused");
     assert!(s.model.is_current(&s.doc));
-    run(&mut s, "timeline.rename", json!({"feature": name, "name": "First"}));
+    run(&mut s, "timeline.rename", json!({"feature": pins[0], "name": "First"}));
     assert_eq!(s.evaluations(), evaluations, "a name builds nothing");
     assert_eq!(*picked_corner(&mut s, pins[2]).1, None);
     assert!(s.model.is_current(&s.doc));

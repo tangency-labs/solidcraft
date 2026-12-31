@@ -1260,7 +1260,7 @@ pub(super) fn trim(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     // In a block: the state they are found in borrows the model, which the members are then built into.
     let tools = {
         let cst = if refs { Some(crate::eval::construction_state(doc, st, f.component)?) } else { None };
-        let ctx = cst.as_ref().map(|cst| crate::construct::Ctx { doc, vals, st: cst, depth: 0, component: f.component });
+        let ctx = cst.as_ref().map(|cst| crate::construct::Ctx { doc, vals, st: cst, depth: 0, component: f.component, found: Default::default() });
         to.iter()
             .map(|t| match t {
                 TrimTarget::Member { member, side } => Ok(Tool::Member { at: find(doc, vals, f, st, &mut layouts, member)?, side: *side }),

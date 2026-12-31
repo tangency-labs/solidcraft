@@ -2316,7 +2316,7 @@ fn sheet_from(
     let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
     // The face names follow `face_points`: To, then From.
     let name = f.face_names.get(usize::from(extent.named_picks()[0])).map(String::as_str);
-    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+    let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component, found: Default::default() };
     let from = from_object(&ctx, name, extent, &ss.plane, profiles_middle(&ss.plane, &regions), &regions)?;
     if from.slanted.is_some() {
         return Err(DocError::Invalid(

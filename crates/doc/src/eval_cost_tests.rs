@@ -17893,6 +17893,38 @@ fn a_hole_is_not_drilled_again_for_an_edit_of_a_body_off_its_axis() {
     }
 }
 
+/// A point on a corner searches the bodies for it once, whether the design is older (`Nearest`) or
+/// not: its place, its warnings and its source bodies share what was found (#42922). An older design
+/// with hundreds of such points took twice as long to compute.
+#[test]
+fn a_point_on_a_corner_searches_for_it_once() {
+    use crate::construct::{CORNER_SEARCHES, GeoRef, GoneCorner, PointDef};
+    let at = Vec3::splat(20.0);
+    let mut doc = Document::new("corner");
+    block(&mut doc, "Block", Vec3::ZERO, [20.0; 3]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let body = &state.body("Block").unwrap().body;
+    let names = crate::naming::edge_names(state.body("Block").unwrap());
+    let meets = |i: usize| {
+        let ends = body.topology().edge_vertices(i).into_iter().flatten();
+        ends.filter_map(|v| body.vertex_point(v as usize)).any(|p| p.dist(at) < 1e-9)
+    };
+    let edges: Vec<String> = names.iter().enumerate().filter(|(i, _)| meets(*i)).map(|(_, name)| name.clone()).collect();
+    assert_eq!(edges.len(), 3, "{names:?}");
+    let point = doc.add_feature(FeatureKind::ConstructionPoint { def: PointDef::At { point: GeoRef::Origin } }, None).unwrap();
+    for gone in [None, Some(GoneCorner::Nearest), Some(GoneCorner::Here)] {
+        let corner = GeoRef::Vertex { at, edges: Some(edges.clone()), gone };
+        doc.feature_mut(point).unwrap().kind = FeatureKind::ConstructionPoint { def: PointDef::At { point: corner } };
+        let before = CORNER_SEARCHES.with(Cell::get);
+        model.evaluate(&doc);
+        assert_eq!(CORNER_SEARCHES.with(Cell::get) - before, 1, "{gone:?}");
+        let result = model.result(point).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{gone:?}: {:?} {:?}", result.error, result.warning);
+    }
+}
+
 /// A hole placed at a position in a design of several components reads the bodies about its axis,
 /// whichever component they are of, as in a design of one: the holes of one part stand when an
 /// unused construction point of another part goes, or another part's body away from their axes
@@ -22358,7 +22390,7 @@ pub(in crate::eval) mod construction_state {
             let (cst, placed) = placed_in(|| construction_state_before(&doc, &st, 0));
             before += placed;
             let cst = cst.unwrap();
-            let ctx = crate::construct::Ctx { doc: &doc, vals: &vals, st: &cst, depth: 0, component: 0 };
+            let ctx = crate::construct::Ctx { doc: &doc, vals: &vals, st: &cst, depth: 0, component: 0, found: Default::default() };
             let (geom, bodies) = match &doc.feature(*id).unwrap().kind {
                 FeatureKind::ConstructionPoint { def } => (
                     crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def).unwrap()),

@@ -12642,7 +12642,7 @@ impl Document {
                     let pivot = match pivot {
                         Some(g) => {
                             let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
-                            crate::construct::point(&crate::construct::Ctx { doc: self, vals, st, depth, component }, g)?
+                            crate::construct::point(&crate::construct::Ctx { doc: self, vals, st, depth, component, found: Default::default() }, g)?
                         }
                         None => b.origin,
                     };
@@ -12709,7 +12709,7 @@ impl Document {
             | PlaneRef::Sketch { .. }
             | PlaneRef::ThroughPoint { .. } => {
                 let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
-                crate::construct::resolve_geo_plane(&crate::construct::Ctx { doc: self, vals, st, depth, component }, p)
+                crate::construct::resolve_geo_plane(&crate::construct::Ctx { doc: self, vals, st, depth, component, found: Default::default() }, p)
             }
         }
     }
@@ -12744,7 +12744,7 @@ impl Document {
     ) -> Result<Plane> {
         if attachment.refs().next().is_some() {
             let st = st.ok_or_else(|| DocError::Invalid("this attachment needs the evaluated model".into()))?;
-            attachment.align(&crate::construct::Ctx { doc: self, vals, st, depth, component }, &mut support)?;
+            attachment.align(&crate::construct::Ctx { doc: self, vals, st, depth, component, found: Default::default() }, &mut support)?;
         }
         attachment.place(vals, support)
     }

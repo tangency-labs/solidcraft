@@ -24741,7 +24741,10 @@ pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mo
         (Some(r @ crate::ObjectRef(crate::construct::GeoRef::SketchPoint { .. })), _) => {
             let (frame, offset) = hole_start_frame(doc, st, f);
             let framed = &*state_in_frame(doc, st, frame)?;
-            let at = crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: framed, depth: 0, component: frame }, r)?;
+            let at = crate::construct::object_at(
+                &crate::construct::Ctx { doc, vals, st: framed, depth: 0, component: frame, found: Default::default() },
+                r,
+            )?;
             // A start picked on a body with an offset of its own is in that body's frame, past
             // its component's: the point is taken out of the offset too.
             match offset.and_then(|m| crate::mat_inverse(&m)) {
@@ -24749,7 +24752,10 @@ pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mo
                 None => Some(at),
             }
         }
-        (Some(r), _) => Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?),
+        (Some(r), _) => Some(crate::construct::object_at(
+            &crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component, found: Default::default() },
+            r,
+        )?),
         (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
         (None, None) => None,
     })
@@ -26899,7 +26905,7 @@ fn revolve_to_at(
         let framed = crate::state_in_face_anchor_frame(doc, st, anchor, component)?;
         return Ok(crate::construct::ObjectAt::Plane(doc.resolve_attached_plane(vals, plane, component, st, &framed)?));
     }
-    crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: tst, depth: 0, component }, r)
+    crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: tst, depth: 0, component, found: Default::default() }, r)
 }
 
 /// Whether a revolve about `(origin, axis)` To `target` ends where the plane meets it turning
@@ -27945,7 +27951,7 @@ fn feature_tools_with_constructor(
             let centre = profiles_middle(&ss.plane, &regions);
             // To / From Object on a construction plane or point is found where it is now (#8527):
             // its point stands for the level through it, and a slanted plane for the end itself.
-            let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component };
+            let ctx = crate::construct::Ctx { doc, vals, st: &tst, depth: 0, component: f.component, found: Default::default() };
             let to_at = extent.to_ref.as_ref().map(|r| reference_end(&ctx, r, &ss.plane, centre, &regions)).transpose()?;
             let FromObject { level: from, face: from_face, slanted: slanted_from } =
                 from_object(&ctx, from_name, extent, &ss.plane, centre, &regions)?;
@@ -33936,7 +33942,13 @@ fn source_pattern_transforms(
             };
             let reference_row = |end: &crate::PatternEnd, direction, count| {
                 let (seed, state) = reference_data.as_ref().ok_or_else(|| DocError::Invalid("the pattern needs a seed".into()))?;
-                pattern_reference_row(&crate::construct::Ctx { doc, vals, st: state, depth: 0, component }, end, *seed, direction, count)
+                pattern_reference_row(
+                    &crate::construct::Ctx { doc, vals, st: state, depth: 0, component, found: Default::default() },
+                    end,
+                    *seed,
+                    direction,
+                    count,
+                )
             };
             let row1 = match reference1 {
                 Some(end) => reference_row(end, d1, count(count1)?)?,
@@ -45181,7 +45193,7 @@ fn eval_feature_kind(
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
                         append_warning(warning, note);
                     }
-                    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                    let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component, found: Default::default() };
                     if let Some(note) = crate::construct::plane_redrawn_corner_note(&ctx, &framed) {
                         append_warning(warning, note);
                     }
@@ -45194,7 +45206,7 @@ fn eval_feature_kind(
             if crate::construct::plane_has_gone_corners(plane) {
                 let framed = construction_planes_in_frame(doc, st, f.component, plane)?;
                 let cst = construction_state(doc, st, f.component)?;
-                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component, found: Default::default() };
                 if let Some(note) = crate::construct::plane_gone_corner_note(&ctx, &framed) {
                     append_warning(warning, note);
                 }
@@ -45212,7 +45224,7 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component, found: Default::default() };
             let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
@@ -45233,7 +45245,7 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionPoint { def } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component, found: Default::default() };
             let p = crate::construct::resolve_point(&ctx, def)?;
             if let Some(note) = crate::construct::redrawn_corner_note(&ctx, &def.refs()) {
                 append_warning(warning, note);
@@ -46700,9 +46712,10 @@ fn eval_feature_kind(
             let o = match about {
                 None => origin.0,
                 Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,
-                Some(ScaleAbout::Pick { at }) => {
-                    crate::construct::scale_point(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, at)?
-                }
+                Some(ScaleAbout::Pick { at }) => crate::construct::scale_point(
+                    &crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component, found: Default::default() },
+                    at,
+                )?,
             };
             if !o.is_finite() {
                 return Err(DocError::Invalid("the point to scale about is not finite".into()));
