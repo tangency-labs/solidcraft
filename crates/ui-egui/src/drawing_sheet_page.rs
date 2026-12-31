@@ -1609,6 +1609,8 @@ pub(crate) struct Marks {
     ink_before: std::sync::Mutex<Vec<KeptInk>>,
     /// The GPU's last picture of the whole sheet, for a zoom ([`WholePicture`]).
     whole: std::sync::Mutex<Option<WholePicture>>,
+    /// The key a sheet with pictures last had no ink kept for, and when ([`Marks::hurried`]).
+    ink_asked: std::sync::Mutex<Option<InkAsked>>,
     /// What a sheet drag moves, kept the same way ([`Marks::paint_dragged`]): the frames after the
     /// first move the same meshes as far as the drag has gone (#30731).
     dragged: std::sync::Mutex<Option<KeptInk>>,
@@ -1775,8 +1777,19 @@ struct KeptInk {
 }
 
 /// How long the scale stays as it is before a sheet shown as a stretched picture is drawn sharp again, in
-/// seconds (#37713).
+/// seconds (#37713). A sheet with pictures, which has no picture of its ink to stretch, strokes its marks
+/// that long before it keeps them again ([`Marks::hurried`]).
 const ZOOM_REST: f64 = 0.08;
+
+/// The key a sheet with pictures last had no ink kept for, and when it was first asked for
+/// ([`Marks::hurried`]).
+struct InkAsked {
+    key: InkKey,
+    since: f64,
+    /// Whether it came less than [`ZOOM_REST`] after the key before it, the same ink at another scale or
+    /// place within a pixel.
+    hurried: bool,
+}
 
 /// The scales a picture is stretched to, as parts of its own: past them it would show as blocks, or lose thin
 /// lines, and the sheet's ink is drawn again.
@@ -2033,6 +2046,8 @@ impl Marks {
             }
             _ => (None, None),
         };
+        // A zoom that goes on across a change of fineness is still the same zoom.
+        let asked = previous.as_ref().and_then(|marks| marks.ink_asked.lock().ok().and_then(|mut asked| asked.take()));
         let previous = previous.filter(|marks| marks.tolerance == tolerance && marks.detail == detail && marks.error.is_none());
         // Which groups draw what they drew before, and the sheet's ink kept for them then.
         let same = previous.as_ref().map(|marks| unchanged(marks, scene)).unwrap_or_default();
@@ -2049,6 +2064,7 @@ impl Marks {
             error: None,
             ink: std::sync::Mutex::new(pictures.0),
             whole: std::sync::Mutex::new(pictures.1),
+            ink_asked: std::sync::Mutex::new(asked),
             ink_before: Default::default(),
             dragged: Default::default(),
             dragged_more: Default::default(),
@@ -2136,7 +2152,46 @@ impl Marks {
                 *kept = before.iter().rev().find_map(|ink| self.ink_over(ink, &key, |_| true));
             }
         }
+        if self.hurried(kept.as_ref(), &key, painter) {
+            drop(kept);
+            self.paint_some_except(painter, at, visible, colours, ppp, pictures, &[], None, false, except);
+            return;
+        }
         self.paint_kept(&mut kept, painter, at, visible, colours, ppp, pictures, None, except, false, KeptAs::Meshes, gpu);
+    }
+
+    /// Whether a sheet with pictures strokes its marks this frame, as [`Marks::paint_some`] does, rather
+    /// than make ink to keep for `key` (#38674). Ink made to be kept is tessellated here, its line ends as
+    /// polygons ([`tessellated`]), and its meshes are then copied by the window's own tessellator: more work
+    /// than stroking the marks once. A zoom, or a pan by parts of a pixel, asks for another key each frame,
+    /// so each of its frames would pay that for ink the next frame throws away. The first key after a rest
+    /// makes its ink at once; a key that follows another within [`ZOOM_REST`], for the same ink at another
+    /// scale or place within a pixel, waits until it has stayed that long. A sheet without pictures shows
+    /// its picture stretched or moved meanwhile ([`Marks::paint_stretched`]).
+    fn hurried(&self, kept: Option<&KeptInk>, key: &InkKey, painter: &egui::Painter) -> bool {
+        if kept.is_some_and(|ink| ink.key == *key) {
+            return false;
+        }
+        let Ok(mut asked) = self.ink_asked.lock() else { return false };
+        if !self.pictured(None) {
+            *asked = None;
+            return false;
+        }
+        let now = painter.ctx().input(|i| i.time);
+        let (since, hurried) = match asked.as_ref() {
+            Some(last) if last.key == *key => (last.since, last.hurried),
+            Some(last) => (now, last.key.zoomed_from(key) && now - last.since < ZOOM_REST),
+            None => (now, false),
+        };
+        // A clock set back starts the wait anew: it is never longer than the rest.
+        let since = since.min(now);
+        *asked = Some(InkAsked { key: key.clone(), since, hurried });
+        let wait = ZOOM_REST - (now - since);
+        let waits = hurried && wait > 0.0;
+        if waits {
+            painter.ctx().request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        waits
     }
 
     /// While the sheet zooms, paints the GPU's last picture of its ink stretched to the scale `at` has now,

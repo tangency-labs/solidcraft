@@ -11096,12 +11096,126 @@ fn a_sheet_with_a_picture_keeps_its_lines_between_frames() {
     assert_ne!(textured(&redrawn)[0].0.texture_id, was[0].0.texture_id, "the new pixels show");
     assert!(same_meshes(&kept(), &made), "and no line is made again");
 
-    // Another theme's colour, then another zoom: every line is made again.
+    // Another theme's colour, then another zoom: every line is drawn again (the zoom, a frame after the
+    // colour, strokes them: `a_zoom_over_a_shaded_view_makes_its_lines_once_it_rests`).
     let red = around_the_picture(&paint(&at, Color32::RED, &pictures)).concat();
     assert!(!red.is_empty() && !shares(&red, &made), "another colour makes the lines again");
     assert!(red.iter().flat_map(|mesh| &mesh.vertices).any(|v| v.color == Color32::RED), "in that colour");
     let zoomed = around_the_picture(&paint(&OnScreen { scale: 20.0, ..at }, Color32::RED, &pictures)).concat();
     assert!(!zoomed.is_empty() && !shares(&zoomed, &red), "a zoom makes the lines again");
+}
+
+/// A zoom over a sheet with a shaded view makes the sheet's lines to keep at most once a step, and not
+/// at all while one step follows another frame after frame: those frames stroke the marks once, as a
+/// sheet did before it kept them, and the lines are made to keep once the zoom has rested (#38674). At
+/// rest nothing is made. Before, each step of a wheel made ink to keep that the next step threw away,
+/// about twice the work of stroking the marks.
+#[test]
+fn a_zoom_over_a_shaded_view_makes_its_lines_once_it_rests() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let marks = Marks::of(&views_around_a_picture(6.0, true), 1, 0.01);
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = |scale: f64| OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale };
+    let input = |time: f64| egui::RawInput { time: Some(time), ..Default::default() };
+    let paint = |time: f64, scale: f64| {
+        frame_on(&ctx, input(time), |ui| marks.paint(ui.painter(), &at(scale), visible, [Color32::BLACK; 5], 1.0, &pictures)).shapes
+    };
+    let stroked = |time: f64, scale: f64| {
+        let out = frame_on(&ctx, input(time), |ui| {
+            marks.paint_some(ui.painter(), &at(scale), visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+        });
+        drawn_vertices(&ctx, out.shapes)
+    };
+    let kept = || {
+        let ink = marks.ink.lock().unwrap();
+        let shapes = ink.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+        shapes.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None }).collect::<Vec<_>>()
+    };
+    let shares = |a: &[Arc<egui::Mesh>], b: &[Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| Arc::ptr_eq(a, b)));
+
+    paint(0.0, 10.0);
+    let made = kept();
+    assert!(!made.is_empty(), "the first frame keeps the lines");
+    paint(1.0, 10.0);
+    assert!(same_meshes(&kept(), &made), "a frame at rest makes none");
+
+    // One step after a rest: its lines are made once, and kept.
+    paint(2.0, 10.5);
+    let stepped = kept();
+    assert!(!stepped.is_empty() && !shares(&stepped, &made), "one step makes the lines once");
+    paint(2.01, 10.5);
+    assert!(same_meshes(&kept(), &stepped), "and the frame after it makes none");
+
+    // Steps a frame apart: each strokes the marks, and none makes lines to keep.
+    for (time, scale) in [(2.02, 11.0), (2.036, 11.5), (2.052, 12.0)] {
+        let shown = paint(time, scale);
+        assert!(kept().is_empty(), "at {scale}: no lines are made to keep while the zoom goes on");
+        assert_eq!(drawn_vertices(&ctx, shown), stroked(time, scale), "at {scale}: what stroking every mark paints");
+    }
+    // The pointer moves before the zoom has rested: still stroked.
+    let shown = paint(2.1, 12.0);
+    assert!(kept().is_empty(), "the zoom has not rested yet");
+    assert_eq!(drawn_vertices(&ctx, shown), stroked(2.1, 12.0));
+
+    // Rested: the lines are made once, and are what stroking paints.
+    let shown = paint(2.2, 12.0);
+    let rested = kept();
+    assert!(!rested.is_empty(), "the rested sheet keeps its lines");
+    assert_eq!(drawn_vertices(&ctx, shown), stroked(2.2, 12.0), "what stroking every mark paints");
+    paint(2.3, 12.0);
+    assert!(same_meshes(&kept(), &rested), "and makes none again at rest");
+}
+
+/// Kept and stroked, a sheet with a shaded view paints the same shapes in the same order, whatever its
+/// marks are (#38674): lines with open ends and a sharp corner, a dashed line, a line longer than one run
+/// reaches and a fill, in the views under the picture and over it. No mark is left out of the kept ink.
+#[test]
+fn a_sheet_with_a_picture_keeps_every_kind_of_mark() {
+    let line = |a: Vec2, b: Vec2, pattern: Option<Dashes>| Item::Stroke { path: vec![Seg2::Line { a, b }], closed: false, width_mm: 0.35, pattern };
+    let drawn = |at: Vec2| {
+        let corner = at + Vec2::new(6.0, 4.0);
+        let bent = vec![Seg2::Line { a: at + Vec2::new(0.0, 4.0), b: corner }, Seg2::Line { a: corner, b: at + Vec2::new(6.0, 9.0) }];
+        vec![
+            line(at, at + Vec2::new(80.0, 0.0), None),
+            line(at + Vec2::new(0.0, 2.0), at + Vec2::new(40.0, 2.0), Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 })),
+            Item::Stroke { path: bent, closed: false, width_mm: 0.5, pattern: None },
+            Item::Fill { region: Region2 { outer: square(at + Vec2::new(8.0, 4.0), 3.0), holes: Vec::new() } },
+        ]
+    };
+    let rect = Aabb2 { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
+    let picture = Item::Picture(solidcraft_engine::geom::paper::Picture { source: 7, rect, opacity: 1.0, clip: None });
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: drawn(Vec2::new(1.0, 1.0)) },
+        Group { object: 2, kind: ObjectKind::View, items: vec![picture] },
+        Group { object: 3, kind: ObjectKind::View, items: drawn(Vec2::new(2.0, 12.0)) },
+    ];
+    let scene = Arc::new(Scene { size_mm: Vec2::new(100.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() });
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    pictures.sync(&ctx, &[hand_picture(7, 10, 10, true, None)], 2048);
+    let marks = Marks::of(&scene, 1, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let stroked = frame_on(&ctx, egui::RawInput::default(), |ui| {
+        marks.paint_some(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+    });
+    let stroked = drawn_vertices(&ctx, stroked.shapes);
+    assert!(!stroked.is_empty());
+    // The frame that makes the kept ink, and the one after it that only shows it.
+    for frame in ["made", "kept"] {
+        let shown =
+            frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures)).shapes;
+        let [under, over] = around_the_picture(&shown);
+        assert!(!under.is_empty() && !over.is_empty(), "{frame}: lines under the picture and over it");
+        let shown = drawn_vertices(&ctx, shown);
+        assert_eq!(shown.len(), stroked.len(), "{frame}: as many vertices as stroking every mark paints");
+        assert!(shown == stroked, "{frame}: the same shapes, in the same order");
+    }
+    let runs = marks.ink.lock().unwrap().as_ref().map_or(0, |ink| ink.runs.len());
+    assert!(runs >= 4, "the long lines are runs of their own, on each side of the picture: {runs}");
 }
 
 /// Ink kept over a change of the sheet follows a picture that comes, stays or goes (#38674): a view that
