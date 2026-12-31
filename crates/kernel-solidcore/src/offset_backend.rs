@@ -988,6 +988,20 @@ fn went_past(e: &SmError) -> bool {
     matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
 }
 
+/// [`refused`] for a move of a thread's flank, or another wall a screw sweeps. Its new support closing
+/// an edge is a refusal of the move itself: none of the certified runs measured built one (#45460).
+/// Other faces' moves keep the kernel's own error.
+pub(crate) fn screw_wall_refused(op: &str, e: SmError) -> KernelError {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    crate::failure::translated(e, |e| match e {
+        SmError::Refused(Ops::OffsetRefused { why: why @ Why::EdgeVanishes { .. }, .. })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { why: why @ Why::EdgeVanishes { .. }, .. }, .. } => {
+            KernelError::Invalid(format!("{op}: {why}; a smaller move may work"))
+        }
+        e => refused(op, None, e),
+    })
+}
+
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
 /// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
 /// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order. The body holds the axes of the rounds the move extended
@@ -1164,7 +1178,8 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
                 let moved = record::after(moved, &healed, &record::counts(&[b]));
                 return Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
             }
-            let past = past.ok_or_else(|| refused(NAME, None, e))?;
+            let screw_wall = matches!(b.record().faces.get(chosen).map(|f| &f.surface), Some(Surface::Sweep { .. }));
+            let past = past.ok_or_else(|| if screw_wall { screw_wall_refused(NAME, e) } else { refused(NAME, None, e) })?;
             return Ok(past.with_split_lines(b.splits.clone()).inherit_regularization_protection(b));
         }
     };

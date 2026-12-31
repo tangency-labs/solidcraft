@@ -7065,6 +7065,37 @@ fn a_tapped_holes_crest_grows_beside_its_flanks_in_few_reach_pieces() {
     assert!((22..65_536).contains(&sections), "{sections} sections");
 }
 
+/// solidcraft#45460: the flank of a modelled thread, moved in by 0.05 and then by a tenth of the
+/// pitch along the axis, is refused as the walls beside it have no certified reach. The reach was
+/// asked for twice, for the body as it came and with its cones' seams turned clear, and not once
+/// more with nets read as tori, on which it does not depend.
+#[test]
+fn a_thread_flank_refused_for_want_of_a_reach_is_not_tried_with_nets_read_as_tori() {
+    use solidcore::kernel::WorkCounters;
+    use solidcore_record::brep::Surface;
+    all_fixes();
+    let rod = threaded(4.0, 1.25, 4.375, 0.0);
+    let flank = |b: &Body| {
+        let faces = b.to_record().unwrap().0.faces;
+        let sweep = |f: &solidcore_record::brep::Face| matches!(f.surface, Surface::Sweep { .. });
+        faces.iter().position(sweep).unwrap()
+    };
+    offset_faces(&rod, &order(&rod), &[flank(&rod)], -0.05).unwrap();
+    let (o, face) = (order(&rod), flank(&rod));
+    let (refused, reaches) = session::counted(WorkCounters::thread_reaches, || {
+        let up = [0.0, 0.0, 1.0];
+        transform_face(&rod, &o, face, [0.0, 0.0, 0.125], [0.0; 3], up, 0.0)
+    });
+    assert_eq!(
+        refused,
+        Err(Error::OffsetRefused {
+            face: Some(face),
+            why: crate::OffsetRefusal::ReachUncertified,
+        })
+    );
+    assert_eq!(reaches, 2);
+}
+
 /// The whole cylinder wall through `at` of `b` moved `d` along its outward normal (#27064): a
 /// sound, closed solid of `expected` volume (within the wall's tolerance band) with the faces,
 /// edges and vertices it had, and the rings the move committed (`WorkCounters::cylinder_rings`,

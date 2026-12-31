@@ -2081,6 +2081,7 @@ pub struct WorkCounters {
     trim_pole_cut_plans: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
     reach_net_sections: Cell<u64>,
+    thread_reaches: Cell<u64>,
     cap_enclosure_collapsed: Cell<u64>,
     cap_enclosure_proved_crossing: Cell<u64>,
     cap_enclosure_undecided: Cell<u64>,
@@ -2998,6 +2999,14 @@ impl WorkCounters {
         self.reach_net_sections.get()
     }
 
+    /// How often a local operation asked how far the walls beside a moved thread flank reach
+    /// (`offset::screw_reach::thread_extension_reach`), once for each way it tried to build, so a
+    /// test can check that a move refused for that is not tried in vain (#45460). Not the fork's.
+    #[must_use]
+    pub fn thread_reaches(&self) -> u64 {
+        self.thread_reaches.get()
+    }
+
     /// Crossing curves collapsed to a touch by the proved `#2412` cap enclosure
     /// (`topology::face::cap_enclosure`).
     #[must_use]
@@ -3133,6 +3142,7 @@ impl WorkCounters {
         self.trim_pole_cut_plans.set(0);
         self.inner_shell_ray_solves.set(0);
         self.reach_net_sections.set(0);
+        self.thread_reaches.set(0);
         self.cap_enclosure_collapsed.set(0);
         self.cap_enclosure_proved_crossing.set(0);
         self.cap_enclosure_undecided.set(0);
@@ -3624,6 +3634,12 @@ impl WorkCounters {
             .set(self.reach_net_sections.get().saturating_add(1));
     }
 
+    /// Counts one question for the reach of the walls beside a moved thread flank.
+    pub fn add_thread_reach(&self) {
+        self.thread_reaches
+            .set(self.thread_reaches.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -3763,6 +3779,7 @@ impl WorkCounters {
             trim_pole_cut_plans,
             inner_shell_ray_solves,
             reach_net_sections,
+            thread_reaches,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,
@@ -3879,6 +3896,7 @@ impl WorkCounters {
             trim_pole_cut_plans,
             inner_shell_ray_solves,
             reach_net_sections,
+            thread_reaches,
             cap_enclosure_collapsed,
             cap_enclosure_proved_crossing,
             cap_enclosure_undecided,

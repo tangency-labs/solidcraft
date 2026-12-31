@@ -4023,6 +4023,46 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
+/// With "Certify geometry" off, a flank that can't be moved along the axis is refused after one run:
+/// no certified run measured built one (#45460). A flat side that can't be moved is still run again
+/// certified, so it counts one build more.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_refused_flank_move_is_not_run_again_certified() {
+    let builds_refusing = |s: &mut Session, p: Value| {
+        let built = |s: &Session| s.model.cache.lock().map(|c| c.built).unwrap_or(0);
+        let before = built(s);
+        let refused = s.execute("solid.transform_face", &p).expect_err("refused").to_string();
+        (built(s) - before, refused)
+    };
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 4.375, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [4, 0, 2.1875], "designation": "M8", "modeled": true}));
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": ["F2:face:12"], "distance": "-0.1"}));
+        let (flank, refused) = builds_refusing(&mut s, json!({"body": "Rod", "face": "F2:face:12", "translate": [0, 0, 0.125]}));
+        assert!(refused.contains("can't be moved by this amount"), "{refused}");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 16, "width": 16, "height": 2.5, "corner": [-8, -8, 0], "body_name": "Nut"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 3.32342, "height": 4.5, "base": [0, 0, -1], "axis": [0, 0, 1], "operation": "cut", "targets": ["Nut"]}),
+        );
+        run(&mut s, "solid.thread", json!({"face": [3.32342, 0, 1.25], "designation": "M8", "modeled": true}));
+        let (nut, refused) = builds_refusing(&mut s, json!({"body": "Nut", "face": "F3:face:11", "translate": [0, 0, 0.125]}));
+        assert!(refused.contains("closes to nothing") && refused.contains("a smaller move may work"), "{refused}");
+
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Block"}));
+        let (side, refused) = builds_refusing(&mut s, json!({"body": "Block", "face": [10, 0, 5], "translate": [-21, 0, 0]}));
+        assert!(refused.contains("an edge closes to nothing"), "{refused}");
+        assert_eq!((flank + 1, nut + 1), (side, side), "the side's refusal is run again certified, the flanks' aren't");
+    });
+}
+
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_thread_and_its_rounded_top_offset_and_reopen_as_one_solid() {

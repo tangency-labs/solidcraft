@@ -13472,7 +13472,9 @@ fn ms_since(start: web_time::Instant) -> f64 {
 ///   to reselect, a projection whose source is gone, a feature that was deleted);
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
-///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
+///   large for the faces around it ([`kernel::KernelError::TooLarge`]).
+///   A Move Face of a thread's flank that closes an edge or finds no reach for the walls beside it
+///   is such a refusal too: none of the 149 certified runs measured on threads built one (#45460);
 /// - a wall thicker than a face of the input curves ([`kernel::KernelError::WallFolds`]): the
 ///   fold is proved on the input face's own net (`certify_regular` over its parameter box),
 ///   before any wall is built and whatever the rigor, so a certified run proves the same fold

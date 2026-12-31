@@ -495,6 +495,7 @@ pub fn thread_extension_reach(
     replacements: &[Surface],
     moved: &[FaceId],
 ) -> Result<Option<ThreadReach>> {
+    k.work_counters.add_thread_reach();
     if faces.len() != replacements.len() {
         return Err(bad("thread replacement count does not match its face list"));
     }

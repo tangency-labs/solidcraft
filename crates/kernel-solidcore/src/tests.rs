@@ -7095,6 +7095,17 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(why)).to_string();
         assert!(!shell.contains("by this amount"), "{shell}");
     }
+    // A thread's flank whose move closes an edge is a refusal of the move itself; another face's
+    // keeps the kernel's own error, which a certified run may still answer (#45460).
+    let closes = || OffsetRefusal::EdgeVanishes { closes: None };
+    for e in [refusal(closes()), diagnostic(closes())] {
+        let error = crate::offset_backend::screw_wall_refused("transform face", e);
+        assert!(matches!(&error, KernelError::Invalid(words) if words.ends_with("a smaller move may work")), "{error}");
+    }
+    let error = crate::offset_backend::refused("transform face", None, refusal(closes()));
+    assert!(matches!(error, KernelError::Wrapper { .. }), "{error}");
+    let split = crate::offset_backend::screw_wall_refused("transform face", SmError::NoRoom);
+    assert_eq!(split.to_string(), crate::offset_backend::refused("transform face", None, SmError::NoRoom).to_string());
     // Only local face moves receive the new guidance; shell and draft retain their wording.
     let shell = crate::offset_backend::refused("shell", Some(2.0), refusal(OffsetRefusal::FacesApart));
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");

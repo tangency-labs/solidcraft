@@ -1926,15 +1926,18 @@ pub(crate) fn local_operation_for_thread(
     // before, and its result or refusal is the one given.
     let blunt_end = Cell::new(false);
     let closed_a_recess = Cell::new(false);
+    let thread_unreached = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
         moves,
         closed_a_recess: &closed_a_recess,
+        thread_unreached: &thread_unreached,
     };
     let before = surfaces.clone();
     let last = surfaces.clone();
     let first = match attempted(k, b, faces, surfaces, notifications, how) {
         Err(e) if blunt_end.get() && !e.is_cancelled() => {
+            thread_unreached.set(false);
             let how = How {
                 attempt: Attempt::AsGiven,
                 ..how
@@ -1953,6 +1956,8 @@ pub(crate) fn local_operation_for_thread(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(e) => e,
     };
+    // What the attempts below come to does not change why this one was refused.
+    let thread_unreached = thread_unreached.get();
     let seam_opened = matches!(
         refused.failure().map(|f| &f.reason),
         Some(crate::error::Reason::Offset(
@@ -1982,7 +1987,10 @@ pub(crate) fn local_operation_for_thread(
     // (#38709) such a net's reach is certified on a long part turn, but to where the moved face
     // meets the wall across the axis: extended that far, the other faces cut the wall there too.
     // So the wall is read as its torus after any other refusal as well.
+    // (#45460) The reach of the walls beside a moved thread flank is worked out before any wall is
+    // read as a torus, so a move refused for want of it is not tried that way.
     let otherwise: &[Attempt<'_>] = match refused.failure().map(|f| &f.reason) {
+        _ if thread_unreached => &[],
         _ if reach_uncertified(&refused) => &[Attempt::NetsReadAsTori],
         Some(crate::error::Reason::Offset(OffsetFailure::Unsound { .. })) => {
             &[Attempt::ArcsRunStraight, Attempt::ToriBesideMoved]
@@ -2052,6 +2060,8 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
+    /// Set by an attempt that a moved thread flank was refused in for want of a certified reach.
+    thread_unreached: &'a Cell<bool>,
 }
 
 /// What one run of a local operation came to.
@@ -2441,7 +2451,7 @@ fn local_operation_on(
     // the sphere bounding the box: `local_extension_reach`). The edges whose faces and
     // vertices' faces all keep their surfaces are kept as they are, not intersected again
     // (`OffsetExecutive::keeps_edge`).
-    if all_faces.iter().zip(&new_list).any(|(face, surface)| {
+    if let Some((&face, _)) = all_faces.iter().zip(&new_list).find(|(face, surface)| {
         moved.contains(face)
             && surface
                 .kept_sweep()
@@ -2451,10 +2461,8 @@ fn local_operation_on(
             k, b, &all_faces, &new_list, &moved,
         )?
         .ok_or_else(|| {
-            SolidError::invalid_input(
-                OP,
-                "the screw offset's adjacent supports do not have a certified reach",
-            )
+            how.thread_unreached.set(true);
+            Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error()
         })?;
         executive.set_thread_reach(reach, how.moves.rounded_seam_joined);
     }
