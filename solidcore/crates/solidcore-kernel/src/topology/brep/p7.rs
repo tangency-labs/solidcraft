@@ -4170,12 +4170,11 @@ mod tests {
             edge_record.set_all_flags(0x40);
             let mut face_record = Topology::default();
             face_record.set_user_index1(912);
-            let mut records =
-                crate::topology::topology::NotifyRecords::from(std::collections::BTreeMap::from([
-                    (surviving_ref.key, edge_record),
-                    (deleted_ref.key, edge_record),
-                    (face_ref.key, face_record),
-                ]));
+            let mut records = crate::topology::topology::NotifyRecords::from(BTreeMap::from([
+                (surviving_ref.key, edge_record),
+                (deleted_ref.key, edge_record),
+                (face_ref.key, face_record),
+            ]));
             let before = records.clone();
             let mut attributes = AttributeStore::default();
             let label = attributes

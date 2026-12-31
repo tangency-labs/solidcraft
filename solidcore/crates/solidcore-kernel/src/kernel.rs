@@ -1450,6 +1450,7 @@ type LayerMemo = Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>;
 /// Clearing must never change results, only speed.
 #[derive(Debug)]
 #[non_exhaustive]
+#[allow(clippy::struct_excessive_bools)] // independent switches, not exclusive states
 pub struct Caches {
     /// Not upstream (#2568): the results of `SmBSplineCurve::AssertValid`'s global
     /// property analyses by the exact content of their inputs, so a curve checked again

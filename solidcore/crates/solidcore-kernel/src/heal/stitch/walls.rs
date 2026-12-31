@@ -422,10 +422,10 @@ fn across_material(ways: &[Vec<Leaf>], twins: &BTreeSet<[usize; 2]>) -> Vec<[usi
         [x, y] if twins.contains(&[x.face.min(y.face), x.face.max(y.face)]) => {
             let first = if x.face < y.face { x } else { y };
             let second = x.face.max(y.face);
-            Some(if first.ahead != ahead {
-                first.face
-            } else {
+            Some(if first.ahead == ahead {
                 second
+            } else {
+                first.face
             })
         }
         _ => None,
