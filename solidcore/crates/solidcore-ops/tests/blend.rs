@@ -9244,6 +9244,278 @@ fn a_tangent_chain_is_one_chamfer_held_at_every_station() {
     }
 }
 
+/// #20162: a cylinder or a cone of half-angle `half`, its axis leaning `lean` from z towards x
+/// through the origin and its radius 5 there, cut off flat at z = 0: the part below. Its rim's
+/// ends on x, and the wedge at each, by hand. In the plane y = 0 the wall is two straight lines:
+/// with a = (sin lean, cos lean) along the axis and p = (cos lean, -sin lean) square to it (x and
+/// z), the points s a +- (5 + s tan half) p. They reach z = 0 at
+/// s = +-5 sin lean / (cos lean -+ tan half sin lean), and the wedge there is the angle between
+/// the way back to the other end and the way down the wall.
+fn slanted_rim(half: f64, lean: f64) -> (Body, [(f64, f64); 2]) {
+    use solidcore_ops::BooleanOp;
+    let (sin_half, cos_half) = det::sin_cos(half.to_radians());
+    let t = sin_half / cos_half;
+    let (sin, cos) = det::sin_cos(lean.to_radians());
+    let radius = |s: f64| 5.0 + s * t;
+    let ends = [1.0, -1.0].map(|side: f64| {
+        let s = side * 5.0 * sin / (cos - side * t * sin);
+        let x = s * sin + side * radius(s) * cos;
+        // down the wall: -a -+ tan half p
+        let (down_x, down_z) = (-sin - side * t * cos, -cos + side * t * sin);
+        (x, det::atan2(-down_z, -side * down_x))
+    });
+    let line = |start, end| Curve::Line { start, end };
+    // the meridian from s = -8 to 8, out along y: the seam stays clear of the rim's ends on x
+    let at = |s: f64, out: f64| [s * sin, out, s * cos];
+    let meridian = [
+        line(at(-8.0, 0.0), at(-8.0, radius(-8.0))),
+        line(at(-8.0, radius(-8.0)), at(8.0, radius(8.0))),
+        line(at(8.0, radius(8.0)), at(8.0, 0.0)),
+        line(at(8.0, 0.0), at(-8.0, 0.0)),
+    ];
+    let whole = solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [sin, 0.0, cos], 2.0 * PI, true)
+        .unwrap();
+    let above = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+    let cut = solidcore_ops::boolean::boolean(whole, above, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    (cut, ends)
+}
+
+/// Chamfers `rim` by `d` and `angle` degrees, the distance along the top (z = 0) or along the
+/// wall, and gives the least and most x of what is left of the top.
+fn top_after_an_angle_chamfer(
+    b: &Body,
+    rim: &[usize],
+    d: f64,
+    angle: f64,
+    on_top: bool,
+) -> [f64; 2] {
+    let along: Vec<_> = rim
+        .iter()
+        .map(|&e| {
+            let [p, q] = edge_faces_along(b, e, [0.0, 0.0, 1.0]).unwrap();
+            let (top, wall) = if p.1 > q.1 { (p, q) } else { (q, p) };
+            assert!(rel(top.1, 1.0) < 1e-12);
+            if on_top {
+                top.0
+            } else {
+                wall.0
+            }
+        })
+        .collect();
+    let second = ChamferSecond::Angle(angle.to_radians());
+    chamfer_sides(b, rim, &along, d, second).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report:?}");
+    let (k, made) = kernel_copy(b);
+    let top = made
+        .face_list()
+        .iter()
+        .find_map(|&f| {
+            let bx = face_bounding_box(&k, &made, f, true).ok()?;
+            (bx.min().z.abs() < 1e-9 && bx.max().z.abs() < 1e-9).then_some(bx)
+        })
+        .unwrap();
+    [top.max().x, top.min().x]
+}
+
+/// #20162: a distance and an angle hold all round a slanted rim, a cylinder's as well as a
+/// cone's, measured from either face, and along the half of the rim a cut across it leaves. They
+/// were measured once, at the rim's sharpest place, and came out wrong everywhere else.
+///
+/// At the rim's two ends on x ([`slanted_rim`]) the plane square to the rim is y = 0, where the
+/// wall's section is a straight line, so the size is exact there. At a wedge w the triangle of a
+/// distance d and an angle a has its third angle 180 - w - a, so along the other face it is
+/// d sin a / sin(w + a) (the law of sines): the top is cut back by d where the distance is along
+/// it, and by that where it is along the wall.
+#[test]
+fn a_distance_and_angle_chamfer_holds_all_round_a_slanted_rim() {
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = 0.5;
+    for (half, lean, angle) in [
+        (0.0, 10.0, 45.0),
+        (0.0, 25.0, 30.0),
+        (11.0, 10.0, 45.0),
+        (-11.0, 20.0, 30.0),
+        // the angle is under the wall's lean at the sharper end
+        (11.0, 25.0, 20.0),
+    ] {
+        for on_top in [true, false] {
+            let back = |wedge: f64| {
+                let a = f64::to_radians(angle);
+                if on_top {
+                    d
+                } else {
+                    d * det::sin(a) / det::sin(wedge + a)
+                }
+            };
+            let what = format!("half {half}, lean {lean}, angle {angle}, on top {on_top}");
+            let (b, [right, left]) = slanted_rim(half, lean);
+            let want = [right.0 - back(right.1), left.0 + back(left.1)];
+            let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+            let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            let got = top_after_an_angle_chamfer(&b, &rim, d, angle, on_top);
+            for (got, want) in got.into_iter().zip(want) {
+                assert!((got - want).abs() < 1e-4, "{what}: {got}, not {want}");
+            }
+
+            // what is left of the rim past x = 1, an open edge
+            let (b, _) = slanted_rim(half, lean);
+            let aside = make_box([-39.0, -40.0, -40.0], [40.0, 80.0, 80.0]).unwrap();
+            let b = solidcore_ops::boolean::boolean(b, aside, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+            let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            let [got, _] = top_after_an_angle_chamfer(&b, &rim, d, angle, on_top);
+            assert!(
+                (got - want[0]).abs() < 1e-4,
+                "{what}, half the rim: {got}, not {}",
+                want[0]
+            );
+        }
+    }
+}
+
+/// #20162: where the size asked does not fit all round a slanted rim, the chamfer measured at its
+/// sharpest place is built as before, and noted as narrower than asked. The wall of
+/// [`slanted_rim`] opens to 90 + 33 - 13 = 110 degrees at one end: with the angle 63 that leaves
+/// the triangle 7 degrees, and the setback d sin 63 / sin 7 = 7.3 d.
+#[test]
+fn a_slanted_rim_s_angle_chamfer_that_does_not_fit_is_noted_as_narrow() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let (b, [right, _]) = slanted_rim(13.0, 33.0);
+    let _ = take_narrow_rim_chamfer();
+    let picked = nearest_edge(&b, [right.0, 0.0, 0.0]);
+    let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+        .unwrap()
+        .members;
+    top_after_an_angle_chamfer(&b, &rim, 1.0, 63.0, true);
+    let Some([width, asked]) = take_narrow_rim_chamfer() else {
+        panic!("nothing noted");
+    };
+    assert!(0.0 <= width && width < asked, "{width} of {asked}");
+}
+
+/// #20162: a chamfer by an angle that a later step refuses once it is held all round is found so
+/// without the proof of its band, which passes and took a minute: the band is sampled first. A
+/// cone of half-angle 6.439 degrees and radius 4.172 at the middle of its height 8.344, cut by a
+/// flat 2.634 from its axis, chamfered 0.108 at 45 degrees along the flat's edge. It ends with
+/// the chamfer of one offset, as on `main`, for less than five times that one's work: 2.8 times,
+/// and 12.4 times where the band was proved first.
+#[test]
+fn a_held_chamfer_that_is_refused_is_sampled_first() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
+    use solidcore_ops::{fuel, BooleanOp};
+
+    all_fixes();
+    let (d, half_height) = (0.108, 4.172);
+    let t = det::sin(6.439_f64.to_radians()) / det::cos(6.439_f64.to_radians());
+    let radius = |z: f64| 4.172 + z * t;
+    let line = |start, end| Curve::Line { start, end };
+    let at = |z: f64, out: f64| [0.0, out, z];
+    let h = half_height;
+    let meridian = [
+        line(at(-h, 0.0), at(-h, radius(-h))),
+        line(at(-h, radius(-h)), at(h, radius(h))),
+        line(at(h, radius(h)), at(h, 0.0)),
+        line(at(h, 0.0), at(-h, 0.0)),
+    ];
+    let cone = solidcore_ops::sweep::revolve(&meridian, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .unwrap();
+    let flat = 2.6335273486143334;
+    let aside = make_box([flat, -40.0, -40.0], [80.0; 3]).unwrap();
+    let cut = solidcore_ops::boolean::boolean(cone, aside, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let edge = nearest_edge(&cut, [flat, det::sqrt(h * h - flat * flat), 0.0]);
+    let angle = ChamferSecond::Angle(45.0_f64.to_radians());
+    let made = || {
+        let b = cut.copy().unwrap();
+        // the distance along the cone: the flat's face looks towards x
+        chamfer_sides_facing(&b, &[edge], d, angle, [-1.0, 0.0, 0.0]).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        b.volume(1e-9).unwrap()
+    };
+    let (held, spent) = fuel::counting(made);
+    let (one_offset, once) = fuel::counting(|| with_open_chains_one_offset(made));
+    assert!(rel(held, one_offset) < 1e-12, "{held}, {one_offset}");
+    assert!(spent < 5 * once, "{spent} against {once}");
+}
+
+/// #20162: a slanted rim in two edges whose sharpest wedges differ, the wall of the cylinder of
+/// radius 5 in two faces, over 120 and 240 degrees of it. The wedge runs from 65 to 115 degrees
+/// round the rim, so an angle of 45 fits all round and one of 66 only as far as 114 degrees: past
+/// each edge's sharpest place, but not at its widest. The first holds at both ends of the rim on
+/// x, where the plane y = 0 cuts the wall in straight lines ([`slanted_rim`]). The second is
+/// built with the offsets of the sharpest place, as on `main`: right at that end, and noted as
+/// narrow for the rest.
+#[test]
+fn an_angle_on_a_slanted_rim_in_two_edges_is_held_or_built_from_its_sharpest_place() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let (sin, cos) = det::sin_cos(25.0_f64.to_radians());
+    let arc = |start: f64, end: f64| Curve::Arc {
+        center: [-8.0 * sin, 0.0, -8.0 * cos],
+        axis: [sin, 0.0, cos],
+        reference: [cos, 0.0, -sin],
+        radius: 5.0,
+        start: start.to_radians(),
+        end: end.to_radians(),
+    };
+    let sides = [arc(-60.0, 60.0), arc(60.0, 300.0)];
+    let end = 5.0 / cos;
+    let d = 0.5;
+    for (angle, fits) in [(45.0, true), (66.0, false)] {
+        let whole = extrude(
+            &sides,
+            [sin, 0.0, cos],
+            16.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let above = make_box([-40.0, -40.0, 0.0], [80.0, 80.0, 40.0]).unwrap();
+        let b = solidcore_ops::boolean::boolean(whole, above, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let _ = take_narrow_rim_chamfer();
+        let picked = nearest_edge(&b, [end, 0.0, 0.0]);
+        let rim = tangent_chain(&b, None, &[picked], &[], 0.17)
+            .unwrap()
+            .members;
+        assert_eq!(rim.len(), 2, "{angle}");
+        let [right, left] = top_after_an_angle_chamfer(&b, &rim, d, angle, true);
+        assert!((right - (end - d)).abs() < 1e-4, "{angle}: {right}");
+        if fits {
+            assert!((left - (d - end)).abs() < 1e-4, "{angle}: {left}");
+        } else {
+            assert!(left < d - end, "{angle}: {left}");
+        }
+        assert_eq!(take_narrow_rim_chamfer().is_some(), !fits, "{angle}");
+        // as a design keeps it and opens it again
+        let (record, _) = b.to_record().unwrap();
+        let (again, _) = Body::from_record(&record, true).unwrap();
+        assert!(
+            again.check(CheckLevel::All).unwrap().is_valid(),
+            "{angle}: read back"
+        );
+        let [kept, read] = [&b, &again].map(|b| b.volume(1e-9).unwrap());
+        assert!((kept - read).abs() < 1e-8 * kept, "{angle}: {kept}, {read}");
+    }
+}
+
 /// A stadium in the plane x = 0 of radius `radius` round the centres (0, 0, -30) and
 /// (0, 0, -10), its straights at y = +-radius, counterclockwise seen from +x.
 fn stadium_across_x(radius: f64) -> [Curve; 4] {
@@ -21355,6 +21627,96 @@ fn a_bored_balls_rim_chamfer_is_the_size_asked_where_its_offsets_change_sign() {
         // straight section's sizes missed by 3% for 1 and 2
         assert!(rel(v, volume) <= 1e-9, "{case}: volume {v}, not {volume}");
         assert!(rel(a, area) <= 1e-9, "{case}: area {a}, not {area}");
+    }
+}
+
+/// What a chamfer by the distance `d` and `angle` (radians) takes off the rim of a ball of radius
+/// 5 about the origin cut off flat at the height `h`, the part below: the distance along the ball
+/// (`on_ball`) or along the flat. In a half plane through the axis, (rho, z), the rim is
+/// E = (sqrt(25 - h^2), h), the foot on the ball Q and on the flat P.
+///
+/// From the ball: Q is the chord `d` from E, turned `2 b` about the centre, `sin b = d / 10`. The
+/// chord makes `b` with the ball's tangent at each end, so in the triangle E Q P the angle at Q is
+/// `angle - b` and the one at E is `w - b`, with the wedge `w = 90 degrees + asin(h / 5)`: the law
+/// of sines gives E P. From the flat: P is `d` in from E, and Q where the line from it, `angle`
+/// below the flat, meets the circle: `s` along it with `s^2 + 2 s (P . u) + |P|^2 = 25`.
+///
+/// Between the heights of Q and E the ring taken off lies inside the ball and outside the cone of
+/// P Q: `pi (25 z - z^3 / 3)` between the two, less the frustum.
+fn ball_segment_rim_angle_chamfer(h: f64, d: f64, angle: f64, on_ball: bool) -> f64 {
+    let rim = (25.0 - h * h).sqrt();
+    let up = det::asin(h / 5.0);
+    let (q, p_rho) = if on_ball {
+        let b = det::asin(d / 10.0);
+        let at_e = PI / 2.0 + up - b;
+        let across = d * det::sin(angle - b) / det::sin(at_e + angle - b);
+        let (sin, cos) = det::sin_cos(up - 2.0 * b);
+        ([5.0 * cos, 5.0 * sin], rim - across)
+    } else {
+        let p = rim - d;
+        let (sin, cos) = det::sin_cos(angle);
+        let along = p * cos - h * sin;
+        let s = (along * along - (p * p + h * h - 25.0)).sqrt() - along;
+        ([p + s * cos, h - s * sin], p)
+    };
+    let ball = |z: f64| 25.0 * z - z * z * z / 3.0;
+    let frustum = (h - q[1]) * (q[0] * q[0] + q[0] * p_rho + p_rho * p_rho) / 3.0;
+    PI * (ball(h) - ball(q[1]) - frustum)
+}
+
+/// #20162: a ball of radius 5 about the origin, cut off flat 2.5 from its centre by a wall that
+/// stands along the ball's axis, 53 degrees round from its seam. The rim is a circle, split into
+/// edges whose curves lie within 1e-5 of it, so the wedge of 120 degrees is read up to 1e-6 apart
+/// on them. The offsets of a distance and an angle magnify that as the angle nears the 60 degrees
+/// that fit, past the tolerance. The rim was then taken for one whose wedge varies, and the size
+/// held on the faces' tangent planes instead of on the ball: 0.5 at 45 degrees took off 28% too
+/// little from the flat and 4% too much from the ball. Every size takes off its closed form
+/// ([`ball_segment_rim_angle_chamfer`]), to what the edges' own tolerance leaves.
+#[test]
+fn an_angle_on_a_ball_s_rim_split_at_its_seams_is_measured_along_the_ball() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+    let h: f64 = 2.5;
+    let turn = turn_about(2, 53.0);
+    let (sin, cos) = det::sin_cos(53.0_f64.to_radians());
+    let rim = (25.0 - h * h).sqrt();
+    for (d, angle) in [(0.5, 45.0), (1.0, 45.0), (2.0, 30.0)] {
+        for on_ball in [true, false] {
+            let case = format!("{d} at {angle}, along the ball {on_ball}");
+            let ball = make_sphere([0.0; 3], 5.0).unwrap();
+            let beyond = make_box([h, -10.0, -10.0], [20.0; 3]).unwrap();
+            beyond.transform(&turn).unwrap();
+            let body = boolean(ball, beyond, BooleanOp::Subtract).unwrap().unwrap();
+            let before = body.volume(1e-12).unwrap();
+            let at = [
+                h * cos - 0.6 * rim * sin,
+                h * sin + 0.6 * rim * cos,
+                0.8 * rim,
+            ];
+            let picked = nearest_edge(&body, at);
+            let edges = tangent_chain(&body, None, &[picked], &[], 0.17)
+                .unwrap()
+                .members;
+            assert!(edges.len() > 1, "{case}: the rim is not split");
+            // the flat faces out along the cut, the ball less so
+            let side = if on_ball { -1.0 } else { 1.0 };
+            let radians = f64::to_radians(angle);
+            chamfer_sides_facing(
+                &body,
+                &edges,
+                d,
+                ChamferSecond::Angle(radians),
+                [side * cos, side * sin, 0.0],
+            )
+            .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            let taken = before - body.volume(1e-12).unwrap();
+            let want = ball_segment_rim_angle_chamfer(h, d, radians, on_ball);
+            assert!(rel(taken, want) <= 1e-5, "{case}: took {taken}, not {want}");
+        }
     }
 }
 
@@ -57782,6 +58144,240 @@ fn a_foot_round_beside_a_slot_ends_on_the_slots_near_side() {
                 );
             }
         }
+    }
+}
+
+/// Exact volume added by a concave chamfer (`a` up the wall, `c` along the floor, `len` long)
+/// over a cylindrical post of radius `r` and height `h` standing on the floor at distance `y0`
+/// from the wall (`y0 >= r`), by integrating `min(h, max(0, a * (1 - (y0 + u) / c)))` against
+/// the chord `2 sqrt(r^2 - u^2)` over `u in [-r, r]`.
+fn concave_chamfer_over_post_added(len: f64, a: f64, c: f64, y0: f64, r: f64, h: f64) -> f64 {
+    let f = |u: f64| {
+        let s = (r * r - u * u).max(0.0).sqrt();
+        0.5 * (u * s + r * r * det::asin((u / r).clamp(-1.0, 1.0)))
+    };
+    let g = |u: f64| {
+        let s = (r * r - u * u).max(0.0).sqrt();
+        -(s * s * s) / 3.0
+    };
+    let u_top = (c * (1.0 - h / a) - y0).clamp(-r, r);
+    let u_zero = (c - y0).clamp(-r, r);
+    let overlap = 2.0 * h * (f(u_top) - f(-r)) + 2.0 * a * (1.0 - y0 / c) * (f(u_zero) - f(u_top))
+        - 2.0 * (a / c) * (g(u_zero) - g(u_top));
+    0.5 * len * a * c - overlap
+}
+
+/// #43467: a concave chamfer filling an inside corner between a floor and a wall keeps the
+/// protruding part of a low post standing on that floor (or wall), whether equal, two-distance,
+/// or distance-and-angle, and whether only the post's far rim or its whole top pokes above the
+/// chamfer face. Before, the chamfer silently deleted the protruding cap.
+#[test]
+fn a_concave_chamfer_keeps_the_protruding_part_of_a_post() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{BooleanOp, PointClass};
+    all_fixes();
+
+    let join = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let corner_with_post = |len: f64, y0: f64, r: f64, h: f64| {
+        let half = 0.5 * len;
+        let floor = make_box([-half, -8.0, -8.0], [len, 32.0, 8.0]).unwrap();
+        let wall = make_box([-half, -8.0, -8.0], [len, 8.0, 24.0]).unwrap();
+        let post = make_cylinder([10.0, y0, 0.0], r, h).unwrap();
+        join(join(floor, wall), post)
+    };
+
+    // #43467 report: 40 long, chamfer 10 up the wall and 8 along the floor, post (10, 4) R=3 h=4
+    // (both two-distance and distance-angle)
+    for (label, second) in [
+        ("two-distance 10x8", ChamferSecond::Distance(8.0)),
+        (
+            "distance-angle 10x8",
+            ChamferSecond::Angle(det::atan2(8.0, 10.0)),
+        ),
+    ] {
+        let b = corner_with_post(40.0, 4.0, 3.0, 4.0);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let wall = solidcore_ops::pick::faces(&b, &[[0.0, 0.0, 8.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        chamfer_sides(&b, &[foot], &[wall], 10.0, second)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        let want = concave_chamfer_over_post_added(40.0, 10.0, 8.0, 4.0, 3.0, 4.0);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "{label}: added {added:.6}, want {want:.6}"
+        );
+        // point in the protruding cap above the chamfer plane (at y=6.5, chamfer z=1.875 < 3.5 < 4)
+        assert_eq!(
+            b.classify_point([10.0, 6.5, 3.5]).unwrap(),
+            PointClass::Inside,
+            "{label}: protruding cap must stay inside the solid"
+        );
+    }
+
+    // All 12 equal-chamfer cases from #43467 (3 fully enclosed + 9 protruding, including the two
+    // where the post's center itself rises above the chamfer plane)
+    let equal_cases = [
+        (50.0, 12.0, 5.0, 3.0, 4.0),
+        (50.0, 12.0, 4.0, 3.0, 5.0),
+        (40.0, 10.0, 5.0, 2.0, 3.0),
+        (50.0, 12.0, 6.0, 4.0, 3.0),
+        (40.0, 8.0, 4.0, 3.0, 3.0),
+        (50.0, 9.0, 4.0, 3.0, 4.0),
+        (60.0, 15.0, 8.0, 4.0, 5.0),
+        (60.0, 15.0, 6.0, 5.0, 6.0),
+        (40.0, 10.0, 3.5, 3.0, 6.0),
+        (60.0, 15.0, 5.0, 4.5, 8.0),
+        (40.0, 10.0, 6.0, 3.0, 5.0),
+        (50.0, 12.0, 8.0, 3.0, 6.0),
+    ];
+    for (len, d, y0, r, h) in equal_cases {
+        let case = format!("len={len} d={d} y0={y0} r={r} h={h}");
+        let b = corner_with_post(len, y0, r, h);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        let want = concave_chamfer_over_post_added(len, d, d, y0, r, h);
+        let added = volume(&b) - before;
+        assert!(
+            (added - want).abs() < 1e-4,
+            "{case}: added {added:.6}, want {want:.6}"
+        );
+    }
+
+    // Square post standing on the floor and poking out of a 10x10 chamfer: y in [4, 8], z in [0, 5],
+    // width 4 along x; overlap with z = 10 - y over y in [4, 8] is width * (1*5 + 0.5*(5+2)*3) = 62
+    {
+        let floor = make_box([-20.0, -8.0, -8.0], [40.0, 32.0, 8.0]).unwrap();
+        let wall = make_box([-20.0, -8.0, -8.0], [40.0, 8.0, 24.0]).unwrap();
+        let post = make_box([8.0, 4.0, 0.0], [4.0, 4.0, 5.0]).unwrap();
+        let b = join(join(floor, wall), post);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[foot], &[10.0], &[], Corners::Filled).unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "square post: {}", report.text);
+        let added = volume(&b) - before;
+        let want = 0.5 * 40.0 * 10.0 * 10.0 - 62.0;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "square post: added {added:.6}, want {want:.6}"
+        );
+    }
+
+    // Post standing on the wall (y = 0, extending along +y) and poking through a 10x8 chamfer
+    {
+        let floor = make_box([-20.0, -8.0, -8.0], [40.0, 32.0, 8.0]).unwrap();
+        let wall = make_box([-20.0, -8.0, -8.0], [40.0, 8.0, 24.0]).unwrap();
+        let post = make_box([8.0, 0.0, 4.0], [4.0, 5.0, 4.0]).unwrap();
+        let b = join(join(floor, wall), post);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let wall_face = solidcore_ops::pick::faces(&b, &[[0.0, 0.0, 12.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        chamfer_sides(
+            &b,
+            &[foot],
+            &[wall_face],
+            10.0,
+            ChamferSecond::Distance(8.0),
+        )
+        .unwrap();
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall post: {}", report.text);
+        // over z in [4, 8], chamfer reaches y = 8 * (1 - z / 10) from 4.8 down to 1.6 (< 5 everywhere):
+        // overlap = 4 * 0.5 * (4.8 + 1.6) * 4 = 51.2
+        let added = volume(&b) - before;
+        let want = 0.5 * 40.0 * 10.0 * 8.0 - 51.2;
+        assert!(
+            (added - want).abs() < 1e-5,
+            "wall post: added {added:.6}, want {want:.6}"
+        );
+    }
+
+    // Mixed concave + convex selection: never silently drops a protruding post inside the concave
+    // band (refuses with BandFeatureLost and leaves the body untouched), while a fully enclosed
+    // post in a mixed selection still builds cleanly.
+    {
+        let b = corner_with_post(50.0, 6.0, 4.0, 3.0);
+        let before = volume(&b);
+        let foot = edge_at(&b, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b, [0.0, 24.0, 0.0]);
+        match blend(
+            &b,
+            Blend::Chamfer,
+            &[foot, outer],
+            &[12.0, 2.0],
+            &[],
+            Corners::Filled,
+        ) {
+            Err(Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Boss,
+                ..
+            }) => {}
+            other => panic!("mixed equal chamfer with protruding post: {other:?}"),
+        }
+        assert_eq!(volume(&b).to_bits(), before.to_bits());
+
+        let b_sides = join(
+            corner_with_post(40.0, 4.0, 3.0, 4.0),
+            make_box([-10.0, 12.0, -24.0], [20.0, 12.0, 16.0]).unwrap(),
+        );
+        let before_sides = volume(&b_sides);
+        let foot = edge_at(&b_sides, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b_sides, [0.0, 24.0, -24.0]);
+        let wall = solidcore_ops::pick::faces(&b_sides, &[[0.0, 0.0, 8.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        let lower_front = solidcore_ops::pick::faces(&b_sides, &[[0.0, 24.0, -16.0]], 1e-6)
+            .unwrap()
+            .unwrap()[0];
+        match chamfer_sides(
+            &b_sides,
+            &[foot, outer],
+            &[wall, lower_front],
+            10.0,
+            ChamferSecond::Distance(8.0),
+        ) {
+            Err(Error::BandFeatureLost {
+                kind: blend::BandFeatureKind::Boss,
+                ..
+            }) => {}
+            other => panic!("mixed two-distance chamfer with protruding post: {other:?}"),
+        }
+        assert_eq!(volume(&b_sides).to_bits(), before_sides.to_bits());
+
+        // Fully enclosed post in a mixed selection loses nothing and succeeds cleanly.
+        let b_ok = corner_with_post(50.0, 5.0, 3.0, 4.0);
+        let before_ok = volume(&b_ok);
+        let foot = edge_at(&b_ok, [0.0, 0.0, 0.0]);
+        let outer = edge_at(&b_ok, [0.0, 24.0, 0.0]);
+        blend(
+            &b_ok,
+            Blend::Chamfer,
+            &[foot, outer],
+            &[12.0, 2.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let report = b_ok.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "mixed enclosed post: {}", report.text);
+        let want = concave_chamfer_over_post_added(50.0, 12.0, 12.0, 5.0, 3.0, 4.0)
+            - 0.5 * 50.0 * 2.0 * 2.0;
+        let added = volume(&b_ok) - before_ok;
+        assert!(
+            (added - want).abs() < 1e-4,
+            "mixed enclosed post: added {added:.6}, want {want:.6}"
+        );
     }
 }
 

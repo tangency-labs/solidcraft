@@ -4,7 +4,8 @@
 
 use super::vec::VecExt;
 use super::{Curve, CurveEval};
-use crate::math::{det, Vec3};
+use crate::geom::extent3d::Extent3d;
+use crate::math::{det, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::math::gamma;
 use std::f64::consts::{PI, TAU};
 fn p3(p: Vec3) -> [f64; 3] {
@@ -36,6 +37,78 @@ pub fn spline_circle_through(
     at: impl Fn(f64) -> Option<Vec3>,
 ) -> Option<(Vec3, Vec3, Vec3, f64)> {
     circle_through(&trimmed(knots, homogeneous, t0, t1)?, t0, t1, at)
+}
+
+/// Whether the centre of the circle an edge on this rational spline is read as
+/// ([`crate::query::circle_edge::edge_circle`]) may lie within `reach` of one of `picks`: `false`
+/// only when it does not, or when the spline is read as no circle. For leaving out a body before
+/// its kernel form is made; whether the spline is a circle is not decided.
+///
+/// [`Ellipse::is_nurb_curve_circle`](crate::curve::ellipse::Ellipse::is_nurb_curve_circle) takes a
+/// spline of degree 2 only, whatever part of it the edge is trimmed to, and centres it by its
+/// points at 0, 0.45 and 0.9 of its domain. Those are the points taken here. The two evaluations,
+/// and a placement between them, differ by rounding: `e`, of the size of the control points and
+/// the picks (a rigid move takes no point further out than both picks and the point together, one
+/// pick being the other moved). With `h` the height of the three points' triangle over its longest
+/// side, `e` moves the centre by a few `e R / h`, which is added to `reach`; where `h` is lost in
+/// `e` the centre may be anywhere. A radius over 1e6 times the length between the points is read
+/// as no circle, so a straight spline, whose radius is over that however `e` falls, is left out.
+///
+/// Conservative (`true`) for a weight that is not positive and numbers that are not finite.
+#[must_use]
+pub fn spline_circle_centre_may_reach(
+    knots: &[f64],
+    homogeneous: &[[f64; 4]],
+    picks: &[Vec3],
+    reach: f64,
+) -> bool {
+    match knots.len().checked_sub(homogeneous.len() + 1) {
+        Some(2) => {}
+        Some(_) => return false,
+        None => return true,
+    }
+    let mut size = 0.0f64;
+    for &[x, y, z, w] in homogeneous {
+        let far = Vec3 { x, y, z }.len() / w;
+        if !(w > 0.0 && far.is_finite()) {
+            return true;
+        }
+        size = size.max(far);
+    }
+    let (Some(&lo), Some(&hi)) = (knots.get(2), knots.get(homogeneous.len())) else {
+        return true;
+    };
+    let Ok(eval) = CurveEval::new(&Curve::RationalSpline {
+        knots: knots.to_vec(),
+        homogeneous: homogeneous.to_vec(),
+    }) else {
+        return true;
+    };
+    let at = |s: f64| eval.point(lo + (hi - lo) * s);
+    let (Some(a), Some(b), Some(c)) = (at(0.0), at(0.45), at(0.9)) else {
+        return true;
+    };
+    let e = gamma(32) * picks.iter().fold(size, |s, p| s + p.len());
+    let (ab, ac, bc) = (b - a, c - a, c - b);
+    let longest = ab.len().max(ac.len()).max(bc.len());
+    // The points are one: a degenerate curve, read as no circle.
+    if longest < EFF_ZERO {
+        return false;
+    }
+    let n = ab.cross(ac);
+    let h = n.len() / longest;
+    // R = |ab| |bc| |ca| / (2 |n|), and |n| = h longest: the least it is with `h` off by `e`s.
+    let least = ab.len() * bc.len() * ac.len() / (2.0 * longest * (h + 8.0 * e));
+    if least > 2.0 * (ab.len() + bc.len()) / EFF_ZERO_SQRT {
+        return false;
+    }
+    if !(h > 8.0 * e) {
+        return true;
+    }
+    let centre = a + (n.cross(ab) * ac.dot(ac) + ac.cross(n) * ab.dot(ab)) * (0.5 / n.dot(n));
+    let off = 32.0 * e * (a - centre).len() / h;
+    let there = Extent3d::from_bounds(centre.x, centre.y, centre.z, centre.x, centre.y, centre.z);
+    picks.iter().any(|&p| there.may_reach_point(p, reach + off))
 }
 
 /// The spline from `t0` to `t1`, as a curve with finite points and positive weights.
