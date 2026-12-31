@@ -320,3 +320,37 @@ fn cancel_keeps_what_else_was_changed_from_the_dialog() {
         assert_eq!(h.app.session.doc.params.len(), 1, "again={again}");
     }
 }
+
+#[test]
+fn cancel_keeps_a_parameter_added_while_the_sketch_was_open() {
+    // While Create Sketch asks for the plane, while drawing, and before Cancel Sketch, which
+    // takes it back as a step Undo returns to.
+    for when in ["plane pick", "finish", "sketch cancel"] {
+        let mut h = extrude_open();
+        click(&mut h, "dialog:new_sketch");
+        let add = |h: &mut Harness| {
+            h.app.run("parameters.add", json!({"name":"w","expression":"5 mm"})).unwrap();
+            h.frames(2);
+        };
+        if when == "plane pick" {
+            add(&mut h);
+        }
+        crate::viewport::dialog_pick(&mut h.app, &xy(), Sel::Plane { name: "XY".into(), feature: None });
+        h.frames(3);
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        if when != "plane pick" {
+            add(&mut h);
+        }
+        h.app.start(if when == "sketch cancel" { "sketch.cancel" } else { "sketch.finish" });
+        h.frames(3);
+        assert!(in_extrude(&h), "{when}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+        for _ in 0..2 {
+            if h.app.session.doc.params.is_empty() {
+                let _ = h.app.run("edit.undo", json!({}));
+            }
+        }
+        assert_eq!(h.app.session.doc.params.len(), 1, "{when}: the parameter is there, at once or by Undo");
+    }
+}
