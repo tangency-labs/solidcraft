@@ -186,13 +186,15 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
     // An inch size is named in several words (`1/2-13 UNC`), so the longest run of the query's
     // words that names one of the family's sizes is the size, and the words it used are done with.
     let words: Vec<String> = query.split_whitespace().map(folded).filter(|word| !word.is_empty()).collect();
+    let sizes: Vec<_> =
+        if words.is_empty() { Vec::new() } else { dialogs_parts::pitched_sizes(family).map(|(.., name)| (folded(&name), name)).collect() };
     let mut size = None;
     let mut used = vec![false; words.len()];
     let mut run = words.len();
     while run > 1 && size.is_none() {
         for start in 0..=words.len() - run {
             let joined = words[start..start + run].concat();
-            if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == joined) {
+            if let Some((_, name)) = sizes.iter().find(|(folded, _)| *folded == joined) {
                 size = Some(name.clone());
                 used[start..start + run].iter_mut().for_each(|word| *word = true);
                 break;
@@ -204,7 +206,7 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
         if used[index] {
             continue;
         }
-        if let Some((name, _)) = family.sizes.iter().find(|(name, _)| folded(name) == *word) {
+        if let Some((_, name)) = sizes.iter().find(|(folded, _)| folded == word) {
             size = Some(name.clone());
             continue;
         }
@@ -213,8 +215,9 @@ fn match_family(family: &Family, query: &str) -> Option<Option<String>> {
         if family.materials.iter().any(|material| folded(material) == *word) {
             continue;
         }
-        let text =
-            format!("{} {} {} {}", folded(&family.id), folded(&family.name), folded(&dialogs_parts::family_name(family)), folded(&family.standard));
+        let shown = dialogs_parts::family_name(family);
+        let fine = dialogs_parts::fine_standards(&family.id);
+        let text = [family.id.as_str(), &family.name, &shown, &family.standard, fine].map(folded).join(" ");
         if !text.contains(word.as_str()) {
             return None;
         }
@@ -517,6 +520,35 @@ mod tests {
         assert_eq!(size_range(&lib[1]), "1/2-13 UNC");
     }
 
+    /// #42212: a fine size is found as the parts list writes it, alone or with its series' standard, and the dialog
+    /// opens on its size and pitch. A pitch the family lacks is no match.
+    #[test]
+    fn the_search_names_a_fine_pitch() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let lib = dialogs_parts::library_read(&h.app);
+        let of = |id: &str| lib.iter().find(|f| f.id == id).unwrap();
+        for (family, query, size) in [
+            ("hex_bolt", "M10x1", Some("M10x1")),
+            ("hex_bolt", "m10x1.25 iso 8676", Some("M10x1.25")),
+            ("hex_bolt", "ISO 8765", None),
+            ("hex_bolt", "M10 iso4017", Some("M10")),
+            ("hex_nut", "iso8673 M8x1", Some("M8x1")),
+            ("socket_head_cap_screw", "ISO 12474 M20x1.5", Some("M20x1.5")),
+        ] {
+            assert_eq!(match_family(of(family), query), Some(size.map(str::to_string)), "{family}: {query}");
+        }
+        for (family, query) in [("socket_head_cap_screw", "M20x2"), ("hex_nut", "M10x0.75"), ("washer", "M10x1"), ("hex_nut", "ISO 12474")] {
+            assert_eq!(match_family(of(family), query), None, "{family}: {query}");
+        }
+        h.app.parts_pick = Some(Pick { family: "hex_bolt".into(), size: Some("M10x1".into()), grade: None });
+        h.app.start("parts.insert");
+        h.frames(2);
+        let crate::dialogs::Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+        let f = &k.lib.as_ref().unwrap()[k.family];
+        assert_eq!(dialogs_parts::pitched_size(f, k.size, k.pitch).as_deref(), Some("M10x1"));
+    }
+
     /// A search names the size to open on, and every word of it must be in the part it finds:
     /// "M2 ISO 4762" is the M2 socket head cap screw, and neither the nut nor the bearing.
     #[test]
@@ -592,5 +624,52 @@ mod tests {
         assert_eq!(match_family(pin, "unhardened pin"), Some(None));
         let pin_recipe = dialogs_parts::picture_recipe(pin).expect("parallel_pin_unhardened picture recipe");
         assert!(s.scratch().execute("parts.insert", &pin_recipe).is_ok());
+    }
+
+    /// The inch socket screws, set screws, small nuts and lock washers appear in the gallery with
+    /// their name, standard and sizes, are found by size and by standard, and have a picture.
+    #[test]
+    fn inch_socket_screws_and_their_nuts_and_washers_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, search) in [
+            ("socket_head_cap_screw_inch", "Socket head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF socket"),
+            ("button_head_cap_screw_inch", "Button head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 5/8-18 UNF", "#10-32 UNF button"),
+            ("countersunk_socket_screw_inch", "Countersunk socket screw, 82° (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF 82"),
+            ("set_screw_cup_inch", "Hex socket set screw, cup point (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF cup"),
+            ("machine_screw_nut_inch", "Machine screw nut, hex (inch)", "ASME B18.2.2", "#0-80 UNF – #10-32 UNF", "#10-32 UNF B18.2.2"),
+            ("lock_washer_inch", "Spring lock washer, regular (inch)", "ASME B18.21.1", "#2 – 1", "#10 lock washer"),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && !in_system(f, 1) && in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            let size = if id == "lock_washer_inch" { "#10" } else { "#10-32 UNF" };
+            assert_eq!(match_family(f, search), Some(Some(size.into())), "{id}: {search}");
+            assert!(f.materials.is_empty(), "{id}: the metric classes are not an inch part's");
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
+    }
+
+    /// The large and extra large washers and the coupling nut appear in the gallery with their name,
+    /// standard and sizes, are found by both standards' names, and have a picture.
+    #[test]
+    fn large_washers_and_coupling_nuts_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, searches) in [
+            ("washer_large", "Plain washer, large series", "ISO 7093-1", "M3 – M36", &["M6 iso7093-1", "M6 din9021", "M6 large washer"][..]),
+            ("washer_extra_large", "Plain washer, extra large series", "ISO 7094", "M5 – M36", &["M6 iso7094", "M6 extra large washer"][..]),
+            ("coupling_nut", "Coupling nut", "DIN 6334", "M6 – M36", &["M6 din6334", "M6 coupling nut"][..]),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && in_system(f, 1) && !in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            for search in searches {
+                assert_eq!(match_family(f, search), Some(Some("M6".into())), "{id}: {search}");
+            }
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
     }
 }
