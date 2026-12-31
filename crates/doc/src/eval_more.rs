@@ -1828,15 +1828,22 @@ fn rib_tool(
         Ok((wall, far, followed))
     };
     let run_side = |n: Vec2| -> Result<(Vec<(Vec2, f64)>, Vec<Vec2>)> {
-        let (wall, far, followed) = run_across(n, true)?;
-        if followed {
-            // In a wall so thin where the curve goes in (a lip, a peak) that the two ways into it, down
-            // from the curve and along it from the edge, meet, the outline would cross itself.
-            let mut lp = Loop2::polygon(&wall.iter().map(|(q, _)| *q).chain(far.iter().rev().copied()).collect::<Vec<_>>());
+        // Whether that outline crosses itself. A run of no length (a tip at a plate's corner, #22902)
+        // puts the far side on the curve there: a touch, not a crossing, so it is read a hair off it.
+        let crosses = |wall: &[(Vec2, f64)], far: &[Vec2]| {
+            let off_the_curve = |p: Vec2| if wall.iter().any(|(q, _)| q.dist(p) <= tol) { p + n * (0.1 * nudge) } else { p };
+            let mut lp = Loop2::polygon(&wall.iter().map(|(q, _)| *q).chain(far.iter().rev().map(|p| off_the_curve(*p))).collect::<Vec<_>>());
             lp.segs.retain(|s| s.start() != s.end());
-            if kernel::affine::loop_crosses_itself(&lp, 1e-9) != Some(false) {
-                let (wall, far, _) = run_across(n, false)?;
-                return Ok((wall, far));
+            kernel::affine::loop_crosses_itself(&lp, 1e-9) == Some(true)
+        };
+        let (wall, far, followed) = run_across(n, true)?;
+        // In a wall so thin where the curve goes in (a lip, a peak) that the two ways into it, down from
+        // the curve and along it from the edge, meet, the outline would cross itself: the edge stays
+        // straight there, unless that crosses too.
+        if followed && crosses(&wall, &far) {
+            let (plain, reached, _) = run_across(n, false)?;
+            if !crosses(&plain, &reached) {
+                return Ok((plain, reached));
             }
         }
         Ok((wall, far))
