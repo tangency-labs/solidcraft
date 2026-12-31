@@ -14,6 +14,7 @@ const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
 const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/sketch_only.FCStd");
 const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
+const STALE_HOLES_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/stale_holes.FCStd");
 const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
 
 #[cfg(feature = "solidcore")]
@@ -288,6 +289,28 @@ fn an_unrebuilt_freecad_history_brings_its_sketches_beside_the_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #44767: a FreeCAD history whose sketch was changed after the last recompute builds its two holes
+/// at (0, ±12) where the saved solid has them at (±12, 0), with the same volume, extent and
+/// centroid. The saved solid comes in, holes where FreeCAD shows them, and the reply says why.
+#[test]
+fn a_freecad_history_that_puts_holes_elsewhere_brings_the_saved_solid() {
+    use solidcraft_kernel::PointClass;
+    let (dir, path) = file("stale", "stale_holes.FCStd", STALE_HOLES_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["history"], "sketches", "{r}");
+    let said = r["warnings"].to_string();
+    assert!(said.contains("the feature history was not rebuilt") && said.contains("its faces lie elsewhere"), "{said}");
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    for (x, y, class) in
+        [(-12.0, 0.0, PointClass::Outside), (12.0, 0.0, PointClass::Outside), (0.0, -12.0, PointClass::Inside), (0.0, 12.0, PointClass::Inside)]
+    {
+        assert_eq!(bodies[0].body.classify_point(cad_values::Vec3::new(x, y, 5.0)).unwrap(), class, "at ({x}, {y})");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A FreeCAD file with a sketch and no solid (#26882) comes in as its sketch alone, through
 /// `file.insert_step` and `doc.open` and with either reader: a component named after the file
 /// holds the editable sketch (its 30 x 20 mm rectangle and 4 mm circle), with no bodies and a
@@ -352,22 +375,36 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         face_names: Vec::new(),
         plain_face_names: false,
         piece_face_names: false,
+        sheet_by_order: false,
         old_cap_names: Vec::new(),
         require_sheet_faces: false,
+        exact_box_pick: false,
         participants: Vec::new(),
         participant_features: Vec::new(),
         shell_piece_order: false,
         kernel_piece_order: false,
+        piece_axes: Vec::new(),
         least_face_piece_order: false,
+        guessed_side_names: false,
+        numbered_piece_order: false,
         name_kept_by: None,
         section_face_order: false,
+        section_whole_sides: false,
+        equal_piece_by_place: false,
         sheet_walls: Vec::new(),
+        continuous_pipe_seat: false,
         plate_face_history: false,
+        network_face_history: false,
+        geometry_face_names: false,
         closed_surface_models: false,
+        complex_unit_factors: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,
+        copy_places: Vec::new(),
+        inactive_pattern_pieces: None,
         made_component: None,
         link_faces: Default::default(),
+        link_face_numbers: Default::default(),
         link_threads: Vec::new(),
         touching: solidcraft_doc::Touching::Separate,
         keep_removed: false,
@@ -375,6 +412,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         requested_kept_names: Vec::new(),
         split_names: Vec::new(),
         profile_frame: None,
+        added_by_open: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
             sketch: solidcraft_doc::sketch::Sketch::new(),

@@ -165,8 +165,15 @@ SolidCraft compares the answer with its own version on your computer.
   verified against the `SHA256SUMS.txt` of the same answer. When the feed fails, that check fails
   (the log says so) and tries again at the next check; GitHub is never asked.
 
-Builds you compile yourself, the Flatpak and the browser app never check, and Preferences shows
-no check controls for them. The browser app updates itself: reload the page to get the latest
+Plugins that name a GitHub repository are checked on their own timer, at start and once a day: one
+request for each such plugin, 20 at most, asking GitHub for that repository's latest release
+(see [Plugins](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md)). The policy
+`UpdateCheckInterval` does not change it: with 168 the app's checks are weekly and the plugin
+checks stay daily. The switches above turn these checks off too. The browser app and the Mac App
+Store build skip them; builds you compile yourself and the Flatpak can still run them.
+
+For SolidCraft itself, builds you compile yourself, the Flatpak and the browser app never check,
+and Preferences shows no check controls for them. The browser app updates itself: reload the page to get the latest
 version. When the network is unavailable, or the update can't finish downloading in time, the
 saved version opens instead, and the download continues for the next reload.
 
