@@ -896,7 +896,7 @@ fn the_ground_shadow_follows_a_joint_preview() {
     }
     d.preview_enabled = true;
     h.app.dialog = Some(d);
-    h.settle();
+    h.frames_after_preview(3);
     assert!(h.app.preview.active, "a joint preview is shown");
     assert_eq!(middles(&h.app), [10.0], "B stands on A, and nothing is left where it was");
     let shown = shadow_ellipses(&h.app);
