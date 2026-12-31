@@ -1243,6 +1243,9 @@ pub struct Sketch {
     /// component stood at its own origin, or an older build saved the plane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane_placement: Option<[[f64; 4]; 4]>,
+    /// Of an annotation plane: the annotations on it that Arrange Annotations leaves where they are.
+    #[serde(default, skip_serializing_if = "PinnedPlaces::is_empty")]
+    pub pinned_places: PinnedPlaces,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1288,6 +1291,7 @@ impl Sketch {
             wires_joined,
             plane_translation: _, // Already included in the resolved frame.
             plane_placement: _,   // So is this.
+            pinned_places: _,     // Where texts may move, never what is solved.
             equations,
             counters: _,
             offset_leftovers: _,
@@ -1298,6 +1302,24 @@ impl Sketch {
         format!(
             "{points:?}{curves:?}{patterns:?}{groups:?}{links:?}{offsets:?}{freeform_offsets:?}{freeform_chain_offsets:?}{wires:?}{wire_constraints:?}{wires_joined:?}{equations:?}{frame:?}"
         )
+    }
+}
+
+/// The annotations of an annotation plane that were put where they are by hand and stay there when the others
+/// are arranged (#44981).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PinnedPlaces {
+    /// Frames and datum features, by id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub items: std::collections::BTreeSet<u64>,
+    /// Dimensions, by constraint id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub dimensions: std::collections::BTreeSet<String>,
+}
+
+impl PinnedPlaces {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.dimensions.is_empty()
     }
 }
 
@@ -1347,6 +1369,7 @@ impl Sketch {
             wires_joined: false,
             plane_translation: None,
             plane_placement: None,
+            pinned_places: PinnedPlaces::default(),
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),

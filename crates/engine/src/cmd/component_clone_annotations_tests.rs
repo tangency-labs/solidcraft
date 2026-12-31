@@ -80,6 +80,8 @@ fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
     run(&mut s, "note.add", json!({"anchor": [130, 20, 8], "text": "Deburr all edges", "component": part}));
     run(&mut s, "note.add", json!({"anchor": [130, 0, 4], "text": "On the front", "plane": front}));
     all_found(&mut s, 4);
+    let pins = planes(&s, part)[0].clone();
+    run(&mut s, "annotation.pin", json!({"items": [{"frame": pins.frames[1].id}, {"datum": pins.datums[0].id}]}));
     let before = s.doc.to_json();
     let original = planes(&s, part);
 
@@ -99,6 +101,7 @@ fn a_copy_has_its_own_annotations_and_notes_on_its_own_faces() {
     let letters: Vec<&str> = copy[0].datums.iter().map(|d| d.letters.as_str()).collect();
     assert_eq!(letters, ["A", "B"]);
     assert_eq!(copy[0].frames[1].datums, original[0].frames[1].datums);
+    assert_eq!(copy[0].sketch.pinned_places.items, [copy[0].frames[1].id, copy[0].datums[0].id].into());
     assert_eq!(s.doc.annotations.standards.get(&new), s.doc.annotations.standards.get(&part));
     for ((body, at), (old, was)) in picks(&copy[0]).into_iter().zip(picks(&original[0])) {
         assert_eq!((old.as_str(), body == old), ("P", false));

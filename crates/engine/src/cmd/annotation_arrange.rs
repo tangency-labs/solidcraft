@@ -35,13 +35,15 @@ use crate::drawing_scene::gdt::{TEXT_HEIGHT_MM, frame_items};
 use crate::params::bad;
 use crate::schema::annotation::{
     AdvisoryKind, AdvisoryResult, ArrangeItem, ArrangeParams, ArrangeResult, ArrangedResult, CheckedRecord, CoversWord, KindParam, OverlapResult,
-    ViewOverlaps,
+    PinParams, PinResult, ViewOverlaps,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 const ARRANGE: &str = "annotation.arrange";
+const PIN: &str = "annotation.pin";
 const CONTRACT: TypedContract<ArrangeParams> = TypedContract::new();
+const PIN_CONTRACT: TypedContract<PinParams> = TypedContract::new();
 
 /// Millimetres of an annotation's paper drawing in one point of the window, at the smallest size its text
 /// is drawn in (16 points).
@@ -100,11 +102,17 @@ const MAX_NAMED: usize = 3;
 /// How far apart the drawings of two views are laid, so that none meets the other's.
 const VIEW_SHIFT: f64 = 1e5;
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(ARRANGE, "Arrange Annotations", crate::checked!("annotation.arrange", arrange))
+pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new(ARRANGE, "Arrange Annotations", crate::checked!("annotation.arrange", arrange))
     .icon("drawing_space_annotations")
     .contract(&CONTRACT)
     .output(output_schema_for::<ArrangeResult>)
-    .params("plane: id | view: saved view name | items: [{frame: id} | {datum: id} | {plane: id, dimension: constraint id}], dry_run?: bool → {arranged: [{kind, id, plane, from: [x, y], to: [x, y]}], changed: count, overlaps: [{object: {kind, id}, text, plane, covers: box|leader_end|dimension_line, of: {kind, id}, of_text, of_plane}], other_views?: [{view, overlaps: count}], dry_run}: gives annotations places where none covers another. With plane: every annotation of the plane, for the plane seen square on with the part fitted to the window. With view: those of each plane the saved view shows, for that view, and where it can also for the other saved views that show them. With items: only those, around the others of their planes; items and view together: for that view. In this order: no box covers another box, a leader's end or a dimension line; boxes stand outside the part where there is room; leaders are short and don't cross; the size, frames and datum feature of one feature stand in one stack; rows and columns are evenly spaced. from and to are where a frame's lower-left corner, the middle of a datum feature's lower side or the middle of a dimension's value is, in mm on its plane. overlaps lists what still covers something because there is no room: nothing is hidden or made smaller. Only places change. A frame, datum or dimension whose face, edge or plane is lost stays where it is. The same design always gets the same places, so a second run changes nothing. dry_run answers without changing.")];
+    .params("plane: id | view: saved view name | items: [{frame: id} | {datum: id} | {plane: id, dimension: constraint id}], dry_run?: bool → {arranged: [{kind, id, plane, from: [x, y], to: [x, y]}], changed: count, overlaps: [{object: {kind, id}, text, plane, covers: box|leader_end|dimension_line, of: {kind, id}, of_text, of_plane}], other_views?: [{view, overlaps: count}], dry_run}: gives annotations places where none covers another. With plane: every annotation of the plane, for the plane seen square on with the part fitted to the window. With view: those of each plane the saved view shows, for that view, and where it can also for the other saved views that show them. With items: only those, around the others of their planes; items and view together: for that view. In this order: no box covers another box, a leader's end or a dimension line; boxes stand outside the part where there is room; leaders are short and don't cross; the size, frames and datum feature of one feature stand in one stack; rows and columns are evenly spaced. from and to are where a frame's lower-left corner, the middle of a datum feature's lower side or the middle of a dimension's value is, in mm on its plane. overlaps lists what still covers something because there is no room: nothing is hidden or made smaller. Only places change. A pinned one (annotation.pin) stays where it is, and so does one whose face, edge or plane is lost: the others go around it. The same design always gets the same places, so a second run changes nothing. dry_run answers without changing."),
+    CommandSpec::new(PIN, "Pin Annotation", crate::checked!("annotation.pin", pin))
+        .contract(&PIN_CONTRACT)
+        .output(output_schema_for::<PinResult>)
+        .params("items: [{frame: id} | {datum: id} | {plane: id, dimension: constraint id}], pinned?: bool (default true) → {pinned, changed: count}: a pinned annotation stays where it is when annotation.arrange moves the others; it can still be moved by hand. pinned: false lets it be arranged again. annotation.list says which are pinned."),
+];
 
 /// One annotation, with what it takes to draw it anywhere on its plane.
 struct Item {
@@ -126,6 +134,7 @@ struct Item {
     on: Element,
     /// Whether what it is about is found.
     found: bool,
+    pinned: bool,
     /// What it reads.
     text: String,
 }
@@ -275,6 +284,7 @@ fn boxed(s: &Session, sheet: &Sheet, kind: KindParam, size: Vec2, controls: &Mod
         end,
         on: element(s, sheet.plane, &sheet.now, controls),
         found: true,
+        pinned: false,
         text: String::new(),
     }
 }
@@ -305,6 +315,7 @@ fn look<'a>(s: &Session, sheets: Vec<Sheet<'a>>) -> Look<'a> {
                 end: None,
                 on: element(s, plane, now, &controls),
                 found: plane_found && !now.is_lost(&c.id),
+                pinned: plane.sketch.pinned_places.dimensions.contains(&c.id),
                 text,
             });
         }
@@ -322,6 +333,7 @@ fn look<'a>(s: &Session, sheets: Vec<Sheet<'a>>) -> Look<'a> {
             let mut item = boxed(s, sheet, kind, size, controls);
             (item.sheet, item.id, item.at, item.text) = (index, id, at.into(), text);
             item.found = plane_found && reference_status(s, plane, || now, controls) == Status::Ok;
+            item.pinned = plane.sketch.pinned_places.items.contains(&id);
             items.push(item);
         }
     }
@@ -834,7 +846,8 @@ fn arranged<'a>(
         None => look.square()?,
     };
     look.unplaced(&own);
-    let movable: Vec<bool> = look.items.iter().map(|item| item.found && look.sheet(item).is_some_and(|sheet| chosen(item, sheet.plane))).collect();
+    let free = |item: &Item| item.found && !item.pinned;
+    let movable: Vec<bool> = look.items.iter().map(|item| free(item) && look.sheet(item).is_some_and(|sheet| chosen(item, sheet.plane))).collect();
     let moves = |i: usize| movable.get(i).copied().unwrap_or_default();
     // A plane arranged for itself is seen square on, and says nothing of a view.
     let others = if view.is_some() { other_views(s, view, &look.sheets) } else { Vec::new() };
@@ -934,6 +947,44 @@ fn kept((doc, state, asked): &Asked) -> Option<(Annotations, ArrangeResult)> {
     (d.ptr_eq(doc) && m.ptr_eq(state) && a == asked).then(|| (annotations.clone(), reply.clone()))
 }
 
+/// The plane `item` is on.
+fn plane_with<'a>(annotations: &'a Annotations, item: &ArrangeItem, cmd: &str) -> Result<&'a AnnotationPlane> {
+    match item {
+        ArrangeItem::Frame { frame } => {
+            annotations.frame(*frame).map(|(plane, _)| plane).ok_or_else(|| bad(cmd, format!("no feature control frame {frame}")))
+        }
+        ArrangeItem::Datum { datum } => {
+            annotations.datum(*datum).map(|(plane, _)| plane).ok_or_else(|| bad(cmd, format!("no datum feature {datum}")))
+        }
+        ArrangeItem::Dimension { plane, dimension } => {
+            let on = annotations.plane(*plane).ok_or_else(|| bad(cmd, format!("no annotation plane {plane}")))?;
+            let has = on.sketch.constraints.iter().any(|c| c.id == *dimension && c.kind.is_dimension());
+            has.then_some(on).ok_or_else(|| bad(cmd, format!("no dimension `{dimension}` on annotation plane {plane}")))
+        }
+    }
+}
+
+fn pin(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: PinParams = crate::schema::read(PIN, p)?;
+    let mut probe = s.doc.annotations.clone();
+    let mut changed = 0;
+    for item in &request.items {
+        let id = plane_with(&probe, item, PIN)?.id;
+        let Some(plane) = probe.plane_mut(id) else { continue };
+        let pinned = &mut plane.sketch.pinned_places;
+        changed += usize::from(match (item, request.pinned) {
+            (ArrangeItem::Frame { frame: id } | ArrangeItem::Datum { datum: id }, true) => pinned.items.insert(*id),
+            (ArrangeItem::Frame { frame: id } | ArrangeItem::Datum { datum: id }, false) => pinned.items.remove(id),
+            (ArrangeItem::Dimension { dimension, .. }, true) => pinned.dimensions.insert(dimension.clone()),
+            (ArrangeItem::Dimension { dimension, .. }, false) => pinned.dimensions.remove(dimension),
+        });
+    }
+    if changed > 0 {
+        s.doc_mut().annotations = probe;
+    }
+    json(PinResult { pinned: request.pinned, changed })
+}
+
 fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ArrangeParams = crate::schema::read(ARRANGE, p)?;
     let annotations = &s.doc.annotations;
@@ -951,17 +1002,7 @@ fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(_), None) => runs.push(annotations.planes.iter().filter(|p| !p.hidden).collect()),
         (None, view, Some(items)) => {
             for item in items {
-                let plane = match item {
-                    ArrangeItem::Frame { frame } => {
-                        annotations.frame(*frame).ok_or_else(|| bad(ARRANGE, format!("no feature control frame {frame}")))?.0
-                    }
-                    ArrangeItem::Datum { datum } => annotations.datum(*datum).ok_or_else(|| bad(ARRANGE, format!("no datum feature {datum}")))?.0,
-                    ArrangeItem::Dimension { plane, dimension } => {
-                        let on = plane_of(*plane)?;
-                        let has = on.sketch.constraints.iter().any(|c| c.id == *dimension && c.kind.is_dimension());
-                        has.then_some(on).ok_or_else(|| bad(ARRANGE, format!("no dimension `{dimension}` on annotation plane {plane}")))?
-                    }
-                };
+                let plane = plane_with(annotations, item, ARRANGE)?;
                 if view.is_none() && !runs.iter().flatten().any(|p| p.id == plane.id) {
                     runs.push(vec![plane]);
                 }

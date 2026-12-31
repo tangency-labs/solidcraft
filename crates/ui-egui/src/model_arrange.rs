@@ -92,6 +92,23 @@ impl Arrange {
     }
 }
 
+/// Frame or datum feature `id` as the commands' `items` take it.
+pub(crate) fn item_of(app: &SolveApp, id: u64) -> Value {
+    if app.session.doc.annotations.datum(id).is_some() { json!({ "datum": id }) } else { json!({ "frame": id }) }
+}
+
+/// Whether `item`, as the commands take it, is pinned.
+pub(crate) fn is_pinned(app: &SolveApp, item: &Value) -> bool {
+    let annotations = &app.session.doc.annotations;
+    match (item["plane"].as_u64(), item["dimension"].as_str()) {
+        (Some(plane), Some(dimension)) => annotations.plane(plane).is_some_and(|p| p.sketch.pinned_places.dimensions.contains(dimension)),
+        _ => {
+            let id = item["frame"].as_u64().or_else(|| item["datum"].as_u64());
+            id.is_some_and(|id| annotations.planes.iter().any(|p| p.sketch.pinned_places.items.contains(&id)))
+        }
+    }
+}
+
 /// Whether `dialog` is this window.
 pub(crate) fn is(dialog: &Dialog) -> bool {
     matches!(&dialog.kind, DialogKind::ModelGdt(tool) if tool.arrange.is_some())

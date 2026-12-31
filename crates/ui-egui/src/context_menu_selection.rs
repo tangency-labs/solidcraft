@@ -47,12 +47,9 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
         }
         // On a plane, a saved view, or one frame, datum feature or plane dimension.
         "ui.arrangeAnnotations" => {
-            let annotation = id_of(p, "annotation");
-            let datum = annotation.is_some_and(|id| app.session.doc.annotations.datum(id).is_some());
-            let params = match (p.get("view"), annotation, p.get("dimension")) {
+            let params = match (p.get("view"), id_of(p, "annotation"), p.get("dimension")) {
                 (Some(view), ..) => json!({ "view": view }),
-                (_, Some(id), _) if datum => json!({ "items": [{ "datum": id }] }),
-                (_, Some(id), _) => json!({ "items": [{ "frame": id }] }),
+                (_, Some(id), _) => json!({ "items": [crate::model_arrange::item_of(app, id)] }),
                 (.., Some(dimension)) => json!({ "items": [{ "plane": p.get("plane"), "dimension": dimension }] }),
                 _ => json!({ "plane": p.get("plane") }),
             };

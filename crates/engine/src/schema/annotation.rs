@@ -408,6 +408,9 @@ pub struct ItemResult {
     /// value and tolerance (`Ø12 ±0.05`, in the design's length unit).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Pinned: `annotation.arrange` leaves it where it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
     /// The persistent names of the faces and edges it references, as `model.faces` gives them.
     pub references: Vec<ReferenceResult>,
     /// `ok`, `ambiguous`, `suppressed`, `failed` or `lost`: lost annotations are kept.
@@ -677,6 +680,28 @@ pub enum ArrangeItem {
     Frame { frame: u64 },
     Datum { datum: u64 },
     Dimension { plane: u64, dimension: String },
+}
+
+/// `annotation.pin`: annotations that `annotation.arrange` leaves where they are.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinParams {
+    pub items: Vec<ArrangeItem>,
+    /// False lets them be moved again (default true).
+    #[serde(default = "pinned_by_default")]
+    pub pinned: bool,
+}
+
+fn pinned_by_default() -> bool {
+    true
+}
+
+/// What `annotation.pin` answers.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct PinResult {
+    pub pinned: bool,
+    /// How many of them weren't so before.
+    pub changed: usize,
 }
 
 /// Where one annotation goes: a frame's lower-left corner, the middle of a datum feature's lower side, or the

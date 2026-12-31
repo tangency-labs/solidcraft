@@ -897,6 +897,13 @@ fn has_submenus(app: &SolveApp, target: &Target) -> bool {
     }
 }
 
+/// Pin in Place, ticked for an annotation Arrange Annotations leaves where it is: `item` as `annotation.pin`
+/// takes it.
+fn pin_item(app: &SolveApp, item: &serde_json::Value) -> Item {
+    let pinned = crate::model_arrange::is_pinned(app, item);
+    cmd(app, "annotation.pin", tr!("ui.arrange_pmi.pin")).with(json!({ "items": [item], "pinned": !pinned })).checked(pinned)
+}
+
 /// Every row a menu offers, in one list; [`shown`] puts some of them in submenus.
 pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
     let mut v = match target {
@@ -904,6 +911,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Annotation { id } => vec![
             act("ui.editAnnotation", tr!("ui.model_gdt.edit"), "edit").with(json!({ "annotation": id })),
             act("ui.arrangeAnnotations", tr!("ui.arrange_pmi.one"), "drawing_space_annotations").with(json!({ "annotation": id })),
+            pin_item(app, &crate::model_arrange::item_of(app, *id)),
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
@@ -916,6 +924,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::PlaneDimension { plane, id } => {
             vec![
                 act("ui.arrangeAnnotations", tr!("ui.arrange_pmi.one"), "drawing_space_annotations").with(json!({ "plane": plane, "dimension": id })),
+                pin_item(app, &json!({ "plane": plane, "dimension": id })),
                 Item::sep(),
                 act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id })),
             ]

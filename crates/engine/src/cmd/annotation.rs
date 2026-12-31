@@ -472,6 +472,7 @@ fn frame_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let plane = s.doc.annotations.frame(id).map(|(p, _)| p.id).ok_or_else(|| bad(FRAME_DELETE, format!("no feature control frame {id}")))?;
     if let Some(plane) = s.doc_mut().annotations.plane_mut(plane) {
         plane.frames.retain(|f| f.id != id);
+        plane.sketch.pinned_places.items.remove(&id);
     }
     json(ChangeResult { id, changed: vec!["removed".into()], needs_attention: Vec::new(), dry_run: false })
 }
@@ -574,6 +575,7 @@ fn frame_item<'n>(
                 .collect(),
         }),
         text: frame.frame(standard).text().ok(),
+        pinned: plane.sketch.pinned_places.items.contains(&frame.id),
         references: references(&frame.controls),
         status,
         attention,
@@ -664,6 +666,7 @@ fn datum_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let mut after = s.doc.annotations.clone();
     if let Some(p) = after.plane_mut(plane.id) {
         p.datums.retain(|d| d.id != id);
+        p.sketch.pinned_places.items.remove(&id);
     }
     let needs_attention = missing_after(&s.doc.annotations, &after, plane.component, &s.doc.units);
     s.doc_mut().annotations = after;
@@ -699,6 +702,7 @@ fn datum_item<'n>(
         record: json(datum)?,
         inspection: None,
         text: Some(datum.letters.clone()),
+        pinned: plane.sketch.pinned_places.items.contains(&datum.id),
         references: references(&datum.controls),
         status,
         attention,
@@ -850,6 +854,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                     record: json(c)?,
                     inspection: None,
                     text: measured.map(|v| dimension_text(c, v, scale)),
+                    pinned: plane.sketch.pinned_places.dimensions.contains(&c.id),
                     references: links.iter().filter_map(|l| link_reference(l)).collect(),
                     status: if gone { "lost".into() } else { plane_status.into() },
                     attention,

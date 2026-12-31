@@ -6313,6 +6313,47 @@ fn arranging_some_annotations_goes_around_the_rest() {
     assert_eq!(annotation_places(&s), after);
 }
 
+/// A pinned annotation stays where it is when the others are arranged, which go around it (#44981). A design saved
+/// and opened again knows what is pinned; what is unpinned moves again.
+#[test]
+fn a_pinned_annotation_stays_where_it_is_and_the_others_go_around_it() {
+    let (mut s, plane) = twelve_in_one_spot();
+    let on = s.doc.annotations.plane(plane).unwrap();
+    let size = on.sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (frame, datum) = (on.frames[1].id, on.datums[2].id);
+    // Clear of each other, one of them on the part.
+    run(&mut s, "annotation.frame.edit", json!({"frame": frame, "set": {"at": [50, 30]}}));
+    run(&mut s, "annotation.datum.edit", json!({"datum": datum, "set": {"at": [-40, 100]}}));
+    run(&mut s, "sketch.dimension_text", json!({"sketch": plane, "dimension": size, "at": [150, -30]}));
+    let pins = json!([{"frame": frame}, {"datum": datum}, {"plane": plane, "dimension": size}]);
+    assert_eq!(run(&mut s, "annotation.pin", json!({"items": pins})), json!({"pinned": true, "changed": 3}));
+    assert_eq!(run(&mut s, "annotation.pin", json!({"items": pins})), json!({"pinned": true, "changed": 0}));
+    let names = [format!("frame {frame}"), format!("datum {datum}"), format!("dimension {plane} {size}")];
+    let pinned = |s: &Session| -> Vec<(String, [f64; 2])> { annotation_places(s).into_iter().filter(|(n, _)| names.contains(n)).collect() };
+    let before = pinned(&s);
+
+    let listed = run(&mut s, "annotation.list", json!({"plane": plane}));
+    assert_eq!(listed["items"].as_array().unwrap().iter().filter(|i| i["pinned"] == true).count(), 3, "{listed}");
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.annotations, s.doc.annotations);
+
+    let arranged = run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    assert_eq!((arranged["arranged"].as_array().unwrap().len(), arranged["overlaps"].clone()), (9, json!([])), "{arranged}");
+    assert_eq!(pinned(&s), before);
+    assert_eq!(run(&mut s, "annotation.arrange", json!({"items": pins}))["changed"], json!(0), "not when it is named either");
+
+    run(&mut s, "annotation.pin", json!({"items": pins, "pinned": false}));
+    assert!(s.doc.annotations.plane(plane).unwrap().sketch.pinned_places.is_empty());
+    let arranged = run(&mut s, "annotation.arrange", json!({"plane": plane}));
+    assert_eq!((arranged["arranged"].as_array().unwrap().len(), arranged["overlaps"].clone()), (12, json!([])));
+    assert!(pinned(&s).iter().zip(&before).all(|(a, b)| a != b));
+
+    run(&mut s, "annotation.pin", json!({"items": [{"frame": frame}]}));
+    run(&mut s, "annotation.frame.delete", json!({"frame": frame}));
+    assert!(s.doc.annotations.plane(plane).unwrap().sketch.pinned_places.is_empty(), "a deleted one leaves no pin");
+    refused(&mut s, "annotation.pin", json!({"items": [{"frame": frame}]}));
+}
+
 /// A front and a side plane seen in one saved view: their annotations don't overlap there, and each stays on
 /// its plane. Where there is no room the reply says what still overlaps, and nothing is left out.
 #[test]

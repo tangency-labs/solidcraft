@@ -36,6 +36,7 @@ pub(super) fn items(s: &Session, component: Option<u64>) -> Result<Vec<ItemResul
                 record: json(&d.dimension)?,
                 inspection: None,
                 text: d.dimension.kind.value().map(|value| dimension_text(&d.dimension, value, scale)),
+                pinned: false,
                 references: faces
                     .into_iter()
                     .map(|f| ReferenceResult { kind: "face".into(), body: f.body.clone(), name: f.name.clone(), path: f.path.clone() })

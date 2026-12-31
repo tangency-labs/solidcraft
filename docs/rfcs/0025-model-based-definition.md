@@ -366,6 +366,8 @@ dimensions do:
 - **The same design gets the same places**, in the window and in a script, and wherever the annotations were before:
   nothing in it is random, and a second run changes nothing.
 - **No room:** the reply lists what still overlaps. Nothing is hidden or made smaller.
+- **Pinned** (`annotation.pin`): the annotation stays where it is, and the others go around it. The pin is saved
+  with the plane's sketch, not in the frame's or datum's record: it says nothing about a tolerance.
 - **A new frame or datum feature** without a place gets a free one beside its feature. In the window it is one that
   can be seen in the view as it is.
 - **After a change of the part** `annotation.check` lists what overlaps on a plane that is shown under `advisories`,
@@ -394,6 +396,7 @@ Everything is a command. Tools are thin. **Programmatic calls never open dialogs
 | `annotation.choices` | As `drawing.gdt.choices`: the options a pick allows, with the reason each one is refused |
 | `annotation.list { component?, plane?, kind? }` | The read API jubaumann23 and tholutz asked for. Each item comes with its kind, value, tolerance, modifiers, datum references, the persistent face and edge names (as `model.faces` gives them) and its status |
 | `annotation.arrange { plane or view or items, dry_run? }` | Gives annotations places where none covers another (§5.4). Lists each with its old and new place, and what still overlaps |
+| `annotation.pin { items, pinned? }` | Pinned annotations stay where they are when the others are arranged |
 | `annotation.move_to_model { drawing, frame or datum }` | S2: turns a #26104 drawing frame or datum into a model one |
 | `note.*` | **Existing.** Adds `component` and an optional linked anchor |
 | `weld.*` | **Existing.** Changing a weld changes its symbol. The placement command comes with AlexanderMech's weld-symbol PR (proposed name `weld.symbol.place { weld, plane?, offset?, along? }`) |
@@ -424,7 +427,7 @@ sketch dimension interaction.
   - A double-click edits in place: a value for a dimension, the panel for a frame or datum.
   - **Arrange Annotations**, in the menu of an annotation plane and a saved view (**Arrange This Annotation** on a
     frame, a datum feature or a dimension), shows the new places in the view, turned to the saved view when it is
-    arranged for one. OK takes them, one undo step.
+    arranged for one. OK takes them, one undo step. **Pin in Place** is in the menus of the annotations.
   - Dragging moves the text or the frame on its plane, through `sketch.dimension_text` or `annotation.*.edit` with
     `at`.
   - Delete deletes.
@@ -581,7 +584,8 @@ names what moved.
   - S1W `manual-weld-symbols.rs` and `bend-notes.rs`;
   - S1W `drawing-model-welds-bends.rs`: drawing-side `ModelWeld` and bend note references;
   - S2 `drawing-model-annotations.rs`: `from_model` on drawing frames, datums and `ModelDimension::Annotation`;
-  - S4 `imported-pmi.rs`.
+  - S4 `imported-pmi.rs`;
+  - `pinned-annotation-places.rs`: `pinned_places` on an annotation plane's sketch (§5.4).
 - **Older designs** have none of these and open exactly as before. There is no rewrite step: a missing `component`
   is 0, and a missing `tolerance` is none.
 - **The last release opening a newer design** warns about the newer format, opens what it can and keeps the rest

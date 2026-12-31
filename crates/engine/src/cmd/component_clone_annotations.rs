@@ -118,6 +118,13 @@ impl CopyMaps<'_> {
     }
 }
 
+/// The copy of a pinned frame or datum feature is pinned too.
+fn keep_pinned(of: &AnnotationPlane, copy: &mut AnnotationPlane, old: u64, new: u64) {
+    if of.sketch.pinned_places.items.contains(&old) {
+        copy.sketch.pinned_places.items.insert(new);
+    }
+}
+
 fn stays(what: &str) -> String {
     format!("{what} stays with the original: what it is on could not be copied")
 }
@@ -193,13 +200,21 @@ pub(super) fn copy(scratch: &mut Session, maps: &CopyMaps<'_>) -> Result<Vec<Str
         };
         for datum in &plane.datums {
             match maps.controls(&scratch.doc, &places, &datum.controls) {
-                Some(controls) => copy.datums.push(ModelDatum { id: scratch.doc_mut().allocate_id()?, controls, ..datum.clone() }),
+                Some(controls) => {
+                    let id = scratch.doc_mut().allocate_id()?;
+                    keep_pinned(plane, &mut copy, datum.id, id);
+                    copy.datums.push(ModelDatum { id, controls, ..datum.clone() });
+                }
                 None => left.push(stays(&datum_name(datum, &plane.name))),
             }
         }
         for frame in &plane.frames {
             match maps.controls(&scratch.doc, &places, &frame.controls) {
-                Some(controls) => copy.frames.push(ModelFrame { id: scratch.doc_mut().allocate_id()?, controls, ..frame.clone() }),
+                Some(controls) => {
+                    let id = scratch.doc_mut().allocate_id()?;
+                    keep_pinned(plane, &mut copy, frame.id, id);
+                    copy.frames.push(ModelFrame { id, controls, ..frame.clone() });
+                }
                 None => left.push(stays(&frame_name(frame, &plane.name))),
             }
         }
