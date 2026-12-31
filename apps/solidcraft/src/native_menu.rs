@@ -420,6 +420,7 @@ mod tests {
     #[test]
     fn shared_ids_mean_the_same_over_the_control_channel() {
         use solidcraft_ui_egui::scenario::Harness;
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         h.app.preferences.ai_features = true;
         h.app.agent_chat.open = false;

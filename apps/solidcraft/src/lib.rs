@@ -2950,6 +2950,7 @@ fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: con
 
 #[test]
 fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    solidcraft_engine_app::install();
     let h = solidcraft_ui_egui::scenario::Harness::new();
     let wake = control_server::Wake::default();
     let (tx, woken) = std::sync::mpsc::channel();
@@ -3567,6 +3568,7 @@ mod prefs_writer_tests {
     #[test]
     fn app_management_mcp_tools_reach_the_real_ui_without_dialogs() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3645,6 +3647,7 @@ mod prefs_writer_tests {
     #[test]
     fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -4248,6 +4251,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11"] {
             let mut h = Harness::new();
             let path = h.dir.join("graphics.json");
@@ -4287,6 +4291,7 @@ mod msaa_tests {
         use serde_json::json;
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         let path = h.dir.join("graphics.json");
         std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
@@ -4320,6 +4325,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11", "auto", " wayland ", " x11 "] {
             for stale in [None, Some("auto"), Some("wayland"), Some("x11")] {
                 let mut h = Harness::new();
