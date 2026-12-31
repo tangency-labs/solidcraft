@@ -1739,6 +1739,31 @@ fn a_point_kept_from_a_finished_sketch_is_not_taken_for_the_open_sketchs() {
 }
 
 #[test]
+fn a_selected_point_with_a_colon_in_its_id_places_box_sphere_torus_and_wedge() {
+    // The open sketch's own point is taken, though its id reads like a point of the first sketch,
+    // which has one of that name. A box and a wedge are 20 mm wide with their middle on the point.
+    use solidcraft_engine::Sel;
+    for (cmd, key, want) in [
+        ("solid.sphere", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.torus", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.box", "corner", json!([2.0, -3.0, 10.0])),
+        ("solid.wedge", "corner", json!([2.0, -3.0, 10.0])),
+    ] {
+        let mut h = design("mm");
+        let first = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point": [40, 40], "id": "centre"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 20})).unwrap();
+        let id = format!("{first}:centre");
+        h.app.run("sketch.point", json!({"point": [12, 7], "id": id})).unwrap();
+        h.app.session.selection = vec![Sel::SketchPoint { id }];
+        h.app.start(cmd);
+        h.frames(3);
+        assert_eq!(sent(&h)[key], want, "{cmd}");
+    }
+}
+
+#[test]
 fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
     // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
     // the selected sketch point is kept to place the started primitive.
