@@ -307,8 +307,7 @@ fn touches_along(line: &Edge, arc: &Edge, tol: f64) -> bool {
     if line.u == line.v || ![along.start(), along.mid(), along.end()].into_iter().all(beside) {
         return false;
     }
-    let (between, around) = (area_about_start(&[line.seg, along.reversed()]).abs(), chord(&line.seg) + along.length());
-    if 2.0 * between <= MERGE_TOL * around {
+    if (Loop2 { segs: vec![line.seg, along.reversed()] }).mean_width() <= MERGE_TOL {
         return true;
     }
     // How far the arc turns off the line at either end, towards the side it bows to.

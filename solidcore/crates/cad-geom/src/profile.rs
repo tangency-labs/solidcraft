@@ -1238,6 +1238,9 @@ pub trait Loop2Geom {
     fn inradius(&self, tol: f64) -> f64;
     /// Signed area: positive when counter-clockwise.
     fn signed_area(&self) -> f64;
+    /// How wide what the loop bounds is on average: twice its area over the length round it, which
+    /// for a long thin loop is the area over the length of one side. 0 for a loop of no length.
+    fn mean_width(&self) -> f64;
     /// The same loop run the other way round.
     fn reversed(&self) -> Loop2;
     /// Whether the loop runs counter-clockwise ([`Loop2::ccw`] keeps it as it is).
@@ -1272,6 +1275,13 @@ impl Loop2Geom for Loop2 {
             .iter()
             .map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term())
             .sum()
+    }
+    fn mean_width(&self) -> f64 {
+        let around: f64 = self.segs.iter().map(Seg2::length).sum();
+        if around == 0.0 {
+            return 0.0;
+        }
+        2.0 * self.signed_area().abs() / around
     }
     fn reversed(&self) -> Loop2 {
         Loop2 {
@@ -4338,6 +4348,32 @@ mod tests {
         assert!(r.contains(ip), "{ip:?}");
         assert!(sq.contains(Vec2::new(1.0, 1.0)) && !sq.contains(Vec2::new(5.0, 1.0)));
         assert!(sq.centroid().dist(Vec2::new(2.0, 1.5)) < 1e-9);
+    }
+
+    /// A rectangle 3 by 1 is 2·3/8 wide on average, either way round. A half disc of radius 2, a
+    /// line and an arc, has area 2π and 4 + 2π round it.
+    #[test]
+    fn mean_width_is_twice_the_area_over_the_length_round() {
+        let corners = [(5.0, 7.0), (8.0, 7.0), (8.0, 8.0), (5.0, 8.0)];
+        let rectangle = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)));
+        assert!((rectangle.mean_width() - 0.75).abs() < 1e-12);
+        assert!((rectangle.reversed().mean_width() - 0.75).abs() < 1e-12);
+        let half_disc = Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(3.0, 7.0),
+                    b: Vec2::new(7.0, 7.0),
+                },
+                Seg2::Arc {
+                    center: Vec2::new(5.0, 7.0),
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+            ],
+        };
+        assert!((half_disc.mean_width() - 4.0 * PI / (4.0 + 2.0 * PI)).abs() < 1e-12);
+        assert_eq!(Loop2 { segs: Vec::new() }.mean_width(), 0.0);
     }
 
     /// A profile far from the origin has the area and centre it has at the origin: they are
