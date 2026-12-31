@@ -39,6 +39,7 @@ use solidcore::offset::construction::extract_sheet::{
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::definition::plane_draft;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::filled_holes::fill_narrow_holes;
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
@@ -55,12 +56,14 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
 use solidcore::offset::offset_executive::written_net;
+use solidcore::offset::offset_faces::sheet_shape::{FreeEdges, SheetShape};
 use solidcore::offset::offset_faces::{
-    may_rest_on_edges, outward_move, rounds_left_on_edges as rounds_left_on_edges_of,
-    slide_out_with_fillets, OffsetFacesExecutive, OffsetFacesRefusal,
+    fillet_cut_free, may_rest_on_edges, outward_move,
+    rounds_left_on_edges as rounds_left_on_edges_of, slide_with_fillets, OffsetFacesExecutive,
+    OffsetFacesRefusal,
 };
 use solidcore::offset::offset_geometry_creation::faces_touch_at_edge_end;
-use solidcore::offset::thin_features::shell_brep_with_walls;
+use solidcore::offset::thin_features::shell_brep_noted;
 use solidcore::offset::wall_room::{
     face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
 };
@@ -658,21 +661,21 @@ fn shell_brep_full(
     distance: f64,
     open: &[FaceId],
 ) -> solidcore::Result<Brep> {
-    shell_brep_full_with_walls(k, b, distance, open).map(|s| s.made)
+    shell_brep_full_noted(k, b, distance, open).map(|s| s.made)
 }
 
-/// What [`shell_brep_full_with_walls`] makes.
+/// What [`shell_brep_full_noted`] makes.
 struct Shelled {
     made: Brep,
-    /// The walls it left thicker than asked.
-    walls: Vec<ThickWall>,
+    /// What it made otherwise than asked.
+    notes: ShellNotes,
     /// Whether booleans put it together shell by shell ([`shell_by_shell`]): it may then touch
     /// itself along an edge, as a boolean's result may ([`Expect::touching`]).
     by_shell: bool,
 }
 
-/// [`shell_brep_full`], with the walls it left thicker than asked ([`ThickWall`]).
-fn shell_brep_full_with_walls(
+/// [`shell_brep_full`], with what it made otherwise than asked ([`ShellNotes`]).
+fn shell_brep_full_noted(
     k: &mut Kernel,
     b: &Brep,
     distance: f64,
@@ -686,25 +689,56 @@ fn shell_brep_full_with_walls(
     // (solidcraft#32524) a solid with closed cavities, shell by shell: its cavities stay empty
     let apart = shell_by_shell(k, b, options, open)?;
     let by_shell = apart.is_some();
-    let (made, walls) = match apart {
+    let (made, notes) = match apart {
         Some(made) => made,
         // (a feature narrower than twice an inward wall stays solid: `thin_features`)
-        None => shell_brep_with_walls(k, b, options, open)?,
+        None => shell_brep_noted(k, b, options, open)?,
     };
-    let walls = walls.into_iter().map(|w| ThickWall {
+    let walls = notes.walls.into_iter().map(|w| ThickWall {
         at: [w.at.x, w.at.y, w.at.z],
         outside: [w.outside.x, w.outside.y, w.outside.z],
         thickness: w.thickness,
     });
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| SharpInside {
+        at: c.at.map(|at| [at.x, at.y, at.z]),
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = ShellNotes {
+        walls: walls.collect(),
+        sharp_inside: sharp_inside.collect(),
+    };
     Ok(Shelled {
         made,
-        walls: walls.collect(),
+        notes,
         by_shell,
     })
 }
 
+/// What a shell made otherwise than asked, for the caller to say beside the body
+/// ([`shell_noted`]): nothing for most shells.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShellNotes {
+    /// Each place where a feature the shell left solid leaves the wall thicker than asked.
+    pub walls: Vec<ThickWall>,
+    /// The outer rounds whose inside corner the shell left sharp.
+    pub sharp_inside: Vec<SharpInside>,
+}
+
+/// An outer round a hair larger than the wall, whose inside corner a shell left sharp: the round
+/// left inside is smaller than any the kernel builds ([`shell_noted`], solidcraft#30027).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SharpInside {
+    /// A point of the round, on a face of the body shelled; `None` where none was found.
+    pub at: Option<[f64; 3]>,
+    /// The radius left for the inside round: the outer round's less the wall.
+    pub radius: f64,
+    /// The least radius the kernel builds a round with on the body.
+    pub least: f64,
+}
+
 /// A wall a shell left thicker than asked, under a feature it kept solid because the feature's
-/// faces cannot be offset by the wall ([`shell_with_walls`], solidcraft#36479).
+/// faces cannot be offset by the wall ([`shell_noted`], solidcraft#36479).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThickWall {
     /// The point of the hollow's wall where the wall was measured.
@@ -874,7 +908,7 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    let by = |rules| shell_with_walls(body, order, open, thickness, contract, rules).map(|_| ());
+    let by = |rules| shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
     let (first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
@@ -924,24 +958,23 @@ pub enum ShellRules {
     ClosingHairs,
 }
 
-/// [`shell_with`] by one set of `rules`, with each place where a feature it left solid leaves the
-/// wall thicker than asked: none for most shells.
+/// [`shell_with`] by one set of `rules`, with what it made otherwise than asked ([`ShellNotes`]).
 ///
 /// # Errors
 /// Those of [`shell_with`]; [`Error::Unsupported`] by [`ShellRules::TouchingWalls`] for a body
 /// they shell as the usual rules do ([`Body::curved_wall_at_four_face_corner`]).
-pub fn shell_with_walls(
+pub fn shell_noted(
     body: &Body,
     order: &Order,
     open: &[usize],
     thickness: f64,
     contract: Contract,
     rules: ShellRules,
-) -> Result<Vec<ThickWall>> {
+) -> Result<ShellNotes> {
     if !distance_ok(thickness) {
         return Err(Error::Argument);
     }
-    let mut thick = Vec::new();
+    let mut notes = ShellNotes::default();
     let mut left = false;
     let touching = rules == ShellRules::TouchingWalls;
     let done = with_body_proof("SmApiShellBrepFull", body, |k, b, proof, kept| {
@@ -994,10 +1027,10 @@ pub fn shell_with_walls(
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
         let made = if touching {
-            k.with_touching_wall_rules(|k| shell_brep_full_with_walls(k, b, thickness, &open))
+            k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
         } else {
             let (made, hair_left) = k.with_closing_hairs(rules == ShellRules::ClosingHairs, |k| {
-                shell_brep_full_with_walls(k, b, thickness, &open)
+                shell_brep_full_noted(k, b, thickness, &open)
             });
             left = hair_left;
             made
@@ -1015,7 +1048,7 @@ pub fn shell_with_walls(
             }
             Ok(mut s) => {
                 short_ended_trims_healed(k, &mut s.made)?;
-                thick = s.walls;
+                notes = s.notes;
                 // (solidcraft#38713) a hollow that meets a pocket along an edge still does
                 let expect = if s.by_shell {
                     expect.touching()
@@ -1034,7 +1067,7 @@ pub fn shell_with_walls(
         LEFT_A_CLOSING_HAIR.with(|n| n.set(n.get().wrapping_add(1)));
     }
     done??;
-    Ok(thick)
+    Ok(notes)
 }
 
 /// Heals the trims of a shell's result that turn too sharply for the check in a last step shorter
@@ -1069,17 +1102,19 @@ fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
     Ok(false)
 }
 
-/// The faces of the solid `body` with record indices `faces` (through `order`, its record's
-/// [`Order`]) moved `distance` along their outward normals (negative: inward): each gets its
-/// surface's offset and the faces around it are extended or trimmed to meet it; the tangent
-/// blends on them follow.
+/// The faces of the solid or surface body `body` with record indices `faces` (through `order`, its
+/// record's [`Order`]) moved `distance` along their outward normals (negative: inward; a surface
+/// body's along their own normals): each gets its surface's offset and the faces around it are
+/// extended or trimmed to meet it; the tangent blends on them follow. A hole or pocket among the
+/// faces that they fill as they move out (a bore moved by its radius or more) is gone.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, no faces, an index past the
 /// faces, repeated or naming a face the body does not have, or a body that is not a valid solid
-/// facing out; [`Error::NoRoom`] for faces moved in so far that the kernel's room test shows
-/// no material behind them, or a blend that no longer fits; [`Error::Unsupported`] for a blend that cannot be put back as it was;
-/// [`Error::NotExact`] for one that needs a continuation that cannot be made exactly;
+/// facing out, nor a surface body with a free edge; [`Error::NoRoom`] for faces moved in so far that
+/// the kernel's room test shows no material behind them, or a blend that no longer fits;
+/// [`Error::Unsupported`] for a blend that cannot be put back as it was, or a surface body whose
+/// faces would not stay joined as they were; [`Error::NotExact`] for one that needs a continuation that cannot be made exactly;
 /// [`Error::BlendsNotFollowed`] for either of the last two where the kernel says why;
 /// [`Error::NoEffect`] for a move that moved nothing; the kernel's other refusals.
 pub fn offset_faces(body: &Body, order: &Order, faces: &[usize], distance: f64) -> Result<()> {
@@ -1095,6 +1130,11 @@ pub type RoundAxis = ([f64; 3], [f64; 3]);
 /// given (as [`shell_with`] and a boolean under Closed take theirs), and the result is given by
 /// the topology test alone ([`finish_closed`]), for a caller that checks the result itself
 /// (SolidCraft checks every feature's body once): no proof is made of either.
+///
+/// Under either, a surface body (a body with free edges) moves its faces along their own normals
+/// and stays the same faces joined in the same pieces round the same rims (`move_sheet_faces`).
+/// That reads its topology, as [`Contract::Closed`] does a solid's: whether a moved face now crosses
+/// another is for a caller that checks the result itself.
 ///
 /// Returns the axes, each a point on it and its direction, of the cylinders, cones, spheres and
 /// tori beside the faces that the move extended and that are on their own surface again in the
@@ -1121,9 +1161,24 @@ pub fn offset_faces_with(
         };
         // (the input's proof taken where the body holds one that stands; Closed: the topology)
         let expect = Expect::under(k, b, proof, contract)?;
-        // a solid facing out: a manifold body facing in has no inside to move faces into
+        // a solid facing out: a manifold body facing in has no inside to move faces into. A surface
+        // body has none either, and its faces move by the general move alone (#38616): the room
+        // test, the rings and the retries below all read or build a solid.
         if !expect.solid() {
-            return Ok(Err(Error::Argument));
+            let sheet = SheetShape::of(b)?;
+            if !sheet.is_open() {
+                return Ok(Err(Error::Argument));
+            }
+            let moved = match move_sheet_faces(k, b, order, &picked, distance, sheet)? {
+                Ok(rounds) => rounds,
+                Err(e) => return Ok(Err(e)),
+            };
+            rounds_kept.extend(moved);
+            let moved = std::mem::take(b);
+            return match contract {
+                Contract::Proved => replace_keeping(k, b, moved, expect, kept),
+                Contract::Closed => replace_closed(k, b, moved, expect),
+            };
         }
         // faces moved in: the body must reach deeper than the move behind them
         if distance < 0.0 {
@@ -1212,14 +1267,15 @@ pub fn offset_faces_with(
                 },
             };
             // (the general move leaves its B-rep unspecified where it fails: the retries below
-            // start from this copy of the body as it was)
-            let before = b.clone_standing_for_self()?;
+            // start from this copy of the body as it was, its rounds' definitions with it
+            // for the one that fills holes; the others read a copy without them, as they did)
+            let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                *b = before;
+                *b = before.clone_standing_for_self()?;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -1244,7 +1300,34 @@ pub fn offset_faces_with(
                         },
                         None => false,
                     };
-                if !rings && !past_holes {
+                // (not upstream) holes and pockets the moved faces grow into and fill: the body
+                // with them filled moves in its place (`filled_holes`)
+                let filled = if cancelled || rings || past_holes {
+                    None
+                } else {
+                    match fill_narrow_holes(k, &before, &picked, distance) {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                    }
+                };
+                let grown = match filled {
+                    Some((mut filled, left)) => {
+                        let mut again = OffsetFacesExecutive::new();
+                        match again.offset_faces(k, &mut filled, &left, distance) {
+                            Ok(()) => {
+                                *b = filled;
+                                exec = again;
+                                true
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                return Ok(Err(status(e, &in_order(order))))
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if !rings && !past_holes && !grown {
                     // (not upstream) an end of a uniform prism is built again from the prism's
                     // section, with no surfaces intersected: walls that meet at a few degrees
                     // cross too poorly for the general move's check
@@ -1263,11 +1346,7 @@ pub fn offset_faces_with(
                     };
                 }
             }
-            rounds_kept.extend(
-                exec.rounds_kept()
-                    .iter()
-                    .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z])),
-            );
+            rounds_kept.extend(round_axes(&exec));
         }
         let moved = std::mem::take(b);
         match contract {
@@ -1276,6 +1355,70 @@ pub fn offset_faces_with(
         }
     })??;
     Ok(rounds_kept)
+}
+
+/// The faces `picked` of the surface body `b`, whose shape is `sheet`, moved `distance` along their
+/// own normals (#38616) by the general move ([`OffsetFacesExecutive`]) a solid's faces take: a face
+/// beside a moved one is extended or trimmed on its own surface to meet it, and a round between the
+/// two that ends on other faces follows at its radius. Where a moved face has a free edge, the edge
+/// goes with the face; the free edges of the faces beside it run on along themselves to the moved
+/// face.
+///
+/// What it made is held to the shape the body had ([`SheetShape::kept_by`]) and its free edges to the
+/// way they ran ([`FreeEdges`]), which stands in for the test a solid's result gets. Returns the
+/// axes of the rounds the move extended, as [`offset_faces_with`].
+///
+/// # Errors
+/// [`Error::Unsupported`] for a body with three faces at an edge, or some faces of which close round
+/// a region, and for a result of another shape; [`Error::BlendsNotFollowed`] for a round on a moved
+/// face that ends at a free edge; the move's other refusals. The caller puts the body back.
+fn move_sheet_faces(
+    k: &mut Kernel,
+    b: &mut Brep,
+    order: &Order,
+    picked: &[FaceId],
+    distance: f64,
+    sheet: SheetShape,
+) -> solidcore::Result<Result<Vec<RoundAxis>>> {
+    if !sheet.is_plain() {
+        return Ok(Err(Error::Unsupported(SHEET_BRANCHES)));
+    }
+    let mut free = FreeEdges::marked(b)?;
+    let mut exec = OffsetFacesExecutive::new();
+    if let Err(e) = exec.offset_faces(k, b, picked, distance) {
+        return Ok(Err(
+            faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
+        ));
+    }
+    if !sheet.kept_by(&SheetShape::of(b)?) {
+        return Ok(Err(Error::Unsupported(SHEET_COMES_APART)));
+    }
+    if free.turned_in(k, b, distance.abs())? {
+        return Ok(Err(Error::Unsupported(SHEET_EDGE_TURNED)));
+    }
+    Ok(Ok(round_axes(&exec)))
+}
+
+/// Why [`move_sheet_faces`] refuses a surface body before the move.
+const SHEET_BRANCHES: &str = "a surface body where three or more faces meet at an edge, or some \
+                              of whose faces close round a space; split the body there first, \
+                              then move the face";
+
+/// Why [`move_sheet_faces`] refuses what the move made.
+const SHEET_COMES_APART: &str = "the faces beside the moved one no longer meet it all along the \
+                                 edges they share, up to the surface body's free edges, or one \
+                                 of them closes; try another distance";
+
+/// Why [`move_sheet_faces`] refuses a free edge that comes out as the rest of its closed curve.
+const SHEET_EDGE_TURNED: &str = "a free edge of the surface body comes out running the other way \
+                                 round its curve; try another distance";
+
+/// The axes of the rounds `exec`'s move extended ([`OffsetFacesExecutive::rounds_kept`]).
+fn round_axes(exec: &OffsetFacesExecutive) -> Vec<RoundAxis> {
+    exec.rounds_kept()
+        .iter()
+        .map(|(at, dir)| ([at.x, at.y, at.z], [dir.x, dir.y, dir.z]))
+        .collect()
 }
 
 /// Gives every face of `made` the attributes face `f` of `b` carries: `made` is built in `f`'s
@@ -1551,9 +1694,10 @@ fn transform_face_once(
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
                 Err(_) => {}
             }
-            // (solidcraft#38382) a slot or a notch through the fillet stops that: the flat and
-            // the pieces of fillet beside it then move as one, where nothing is in the way
-            match slid_out_with_fillets(k, b, picked, by, contract, expect, kept) {
+            // (solidcraft#38382, solidcraft#42585) a slot or a notch through the fillet stops
+            // that: the flat and the pieces of fillet beside it then move as one, out or in,
+            // where nothing is in the way
+            match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
                 Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
@@ -1590,7 +1734,8 @@ fn transform_face_once(
 /// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
 /// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
 /// as it came in, where the move does not take the face off its plane, no such fillet is beside
-/// the face, a move in has no such room, or the body made does not meet `expect` under `contract`;
+/// the face, a piece of one stands cut free of it ([`fillet_cut_free`]), a move in has no such
+/// room, or the body made does not meet `expect` under `contract`;
 /// the operation's error only where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
@@ -1615,7 +1760,14 @@ fn moved_with_fillets(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
             let tol = b.tolerance();
-            if exec.collect(k, b, &[picked], tol)?.is_empty() {
+            let found = exec.collect(k, b, &[picked], tol)?;
+            if found.is_empty() {
+                return Ok(Ok(false));
+            }
+            // (tangency-labs/solidcraft#43159 review) a piece of such a fillet that slots cut free
+            // of the flat is none of those found: the move would leave it where it was
+            let taken: Vec<FaceId> = found.iter().filter_map(|x| x.blend).collect();
+            if fillet_cut_free(k, b, picked, &taken)? {
                 return Ok(Ok(false));
             }
             if out < 0.0 {
@@ -1640,14 +1792,14 @@ fn moved_with_fillets(
     )
 }
 
-/// Moves the flat face `picked` of `b` out by `by` as one with the pieces of fillet in its inside
-/// corners ([`slide_out_with_fillets`]). `false`, with `b` as it came in, where that move does not
-/// apply or the body made does not meet `expect` under `contract`; the operation's error only
+/// Moves the flat face `picked` of `b` by `by`, out or in, as one with the pieces of fillet in its
+/// inside corners ([`slide_with_fillets`]). `false`, with `b` as it came in, where that move does
+/// not apply or the body made does not meet `expect` under `contract`; the operation's error only
 /// where the check of the body made was cancelled or ran out of fuel.
 ///
 /// # Errors
 /// The kernel's, from finding the fillets, the move or the proof; `b` is then as it came in.
-fn slid_out_with_fillets(
+fn slid_with_fillets(
     k: &mut Kernel,
     b: &mut Brep,
     picked: FaceId,
@@ -1658,7 +1810,7 @@ fn slid_out_with_fillets(
 ) -> solidcore::Result<Result<bool>> {
     b.with_rollback(
         |b| {
-            if !slide_out_with_fillets(k, b, picked, by)? {
+            if !slide_with_fillets(k, b, picked, by)? {
                 return Ok(Ok(false));
             }
             let moved = std::mem::take(b);

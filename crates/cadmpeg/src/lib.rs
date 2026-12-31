@@ -36,6 +36,7 @@ mod freecad_history;
 mod records;
 #[cfg(test)]
 mod tests;
+mod usd_joints;
 mod usd_meshes;
 mod usd_names;
 mod validation;
@@ -784,6 +785,8 @@ pub struct Exported {
     pub bytes: Vec<u8>,
     /// What the file could not carry.
     pub warnings: Vec<String>,
+    /// OpenUSD physics: the design's joints written, with what the file holds of each.
+    pub joints: Vec<WrittenJoint>,
 }
 
 /// `model` as a file of `format`, called `options.name`. OpenUSD, Rhino and IGES are written;
@@ -791,4 +794,94 @@ pub struct Exported {
 pub fn export(model: &ExportModel, format: Format, options: &ExportOptions) -> Result<Exported, ExchangeError> {
     solidcraft_kernel::guard("cadmpeg export", || Ok(export_write::write(model, export_write::Target::of(format), options)))
         .unwrap_or_else(|e| Err(ExchangeError::Internal(e.to_string())))
+}
+
+/// A number a joint value saves for a run or a simulator (`joint.dynamics`, `joint.limits`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum JointSetting {
+    /// N·m·s/rad or N·s/m.
+    Damping,
+    /// N·m or N.
+    Friction,
+    /// kg·m² or kg.
+    Armature,
+    /// N·m or N.
+    EffortLimit,
+    /// rad/s or m/s.
+    SpeedLimit,
+    /// N·m/rad or N/m.
+    DriveStiffness,
+    /// N·m·s/rad or N·s/m.
+    DriveDamping,
+    /// rad or m.
+    DriveTarget,
+    /// rad or mm.
+    LowerLimit,
+    /// rad or mm.
+    UpperLimit,
+}
+
+/// One value a file holds of a joint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileValue {
+    /// Which of the joint's values it is of, as the design counts them: a cylindrical joint's angle
+    /// is 0 and its slide 1.
+    pub index: usize,
+    pub setting: JointSetting,
+    /// The attribute of the joint's prim that holds it.
+    pub attribute: String,
+    /// In the design's unit ([`JointSetting`]), whatever unit the file has it in.
+    pub value: f64,
+}
+
+/// One side of a joint in a file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileSide {
+    /// The placed part's name; `None` for the world.
+    pub part: Option<String>,
+    /// The joint's frame on it, in the world, its z the joint's axis (mm).
+    pub frame: solidcraft_doc::Mat,
+}
+
+/// A joint as a file holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileJoint {
+    /// Its name: the design's in the model an export writes, the prim's in a file read.
+    pub name: String,
+    /// `None` for a motion the design's joints do not have.
+    pub kind: Option<solidcraft_doc::joints::JointKind>,
+    /// Side A (`physics:body0`) and side B (`physics:body1`). A positive value moves B against A.
+    pub sides: [Option<FileSide>; 2],
+    pub values: Vec<FileValue>,
+}
+
+/// A joint an export wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WrittenJoint {
+    /// The design's joint.
+    pub joint: u64,
+    /// The joint whose range its limits come from through a motion link, when it saves none.
+    pub limits_from: Option<u64>,
+    /// A motion link the file holds, as a mimic or a coupling joint, drives it.
+    pub linked: bool,
+    pub file: FileJoint,
+}
+
+/// What an OpenUSD physics export holds of `j`'s saved settings, without writing one: worked out
+/// by the functions the export builds the joint with.
+pub fn usd_joint_values(j: &solidcraft_doc::joints::Joint) -> Vec<FileValue> {
+    usd_joints::usd_joint_values(j)
+}
+
+/// The joints an OpenUSD file (`file` is its name) holds, in the file's order. Panics inside
+/// cadmpeg become errors.
+pub fn read_usd_joints(bytes: &[u8], file: &str, max_bytes: u64) -> Result<Vec<FileJoint>, ExchangeError> {
+    usd_joints::read_usd_joints(bytes, file, max_bytes)
+}
+
+/// The joint of `read` each of `written` became, `None` for one the file does not hold. Each prim is
+/// of one joint, of its kind: the one it is named for exactly before one it could be numbered for
+/// (`Arm_2` is joint `Arm_2`, else a second `Arm`), and one between the same parts first.
+pub fn match_joints(written: &[WrittenJoint], read: Vec<FileJoint>) -> Vec<Option<FileJoint>> {
+    usd_joints::match_joints(written, read)
 }

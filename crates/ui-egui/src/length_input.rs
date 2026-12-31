@@ -78,6 +78,37 @@ pub(crate) fn expression(doc: &Document, text: &str, kind: Kind) -> String {
     }
 }
 
+/// Whether `text` is a number, or a sum of numbers, with no unit and no parameter: its size is
+/// that of the design it is read in.
+fn takes_design_unit(doc: &Document, text: &str) -> bool {
+    solidcraft_engine::doc::expr::references(text).is_empty() && doc.eval(text, Kind::Unitless).is_ok()
+}
+
+/// A typed length as it is remembered for a later dialog, perhaps in another design: one with no
+/// unit gets the unit it was typed in. Anything else stays as typed.
+pub(crate) fn with_unit(doc: &Document, text: &str) -> String {
+    let text = text.trim();
+    if !takes_design_unit(doc, text) {
+        text.into()
+    } else if solidcraft_engine::doc::expr::is_bare_number(text) {
+        in_design_unit(doc, text)
+    } else {
+        eval(doc, text, Kind::Length).map_or_else(|_| text.into(), |mm| model(doc, mm))
+    }
+}
+
+/// `text`, typed in a design whose length unit was `typed_in`, as it reads in this one: a length
+/// with no unit keeps its size (a remembered `3` typed in millimetres is not 3 in).
+pub(crate) fn carried(doc: &Document, typed_in: &str, text: &mut String) {
+    if typed_in == unit(doc) || !takes_design_unit(doc, text) {
+        return;
+    }
+    let scale = unit_info(typed_in).map(|(_, scale)| scale).unwrap_or(1.0);
+    if let Ok(value) = doc.eval(text, Kind::Unitless) {
+        *text = model(doc, value * scale);
+    }
+}
+
 /// For a field whose command takes only a number, which keeps no expression to name: a typed
 /// `name = value` is refused with the way to name it, rather than defining nothing (#4071).
 pub(crate) fn no_definition(text: &str, label: &str) -> Result<(), String> {
@@ -254,8 +285,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
     use crate::dialogs_sheet::Sm;
     use crate::dialogs_surface::Surf;
     match kind {
-        D::Extrude { distance, distance2, to_offset, to_offset2, start, wall, wall2, .. } => {
-            vec![distance, distance2, to_offset, to_offset2, start, wall, wall2]
+        D::Extrude { distance, distance2, to_offset, to_offset2, start, profile_offset, wall, wall2, .. } => {
+            vec![distance, distance2, to_offset, to_offset2, start, profile_offset, wall, wall2]
         }
         D::Fillet { radius, distance2, setback, .. } => {
             // A setback not typed (or emptied) stands for the command's default and stays so.
@@ -356,7 +387,7 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),
         D::Surface(k) => match k {
-            Surf::Extrude { distance, to_offset, .. } => vec![distance, to_offset],
+            Surf::Extrude { distance, to_offset, start, .. } => vec![distance, to_offset, start],
             Surf::Offset { distance, tolerance, .. } => {
                 // The tolerance once one is typed: its box is folded away, empty for the default.
                 let mut values = vec![distance];
