@@ -1766,6 +1766,25 @@ fn a_three_edge_corner_with_distant_bisector_hole_builds_and_contact_hole_refuse
     assert_eq!(hf.counts().unwrap()[0], 16);
     let (vf, vr) = (hf.volume(1e-8).unwrap(), ff.volume(1e-8).unwrap());
     assert!((vf - vr).abs() <= 1e-8 * vr, "{vf} vs {vr}");
+    // By hand: the box less the rounds' sections `(1 - pi/4) R^2` over the 13 + 13 + 8 of the
+    // edges past the ball, the corner `(1 - pi/6) R^3` at the ball, and the holes, 4 deep from the
+    // top. The two of radius `a = 0.8` lie centred on a round's contact line: over half of each the
+    // top is `R - sqrt(R^2 - u^2)` lower at `u = a sin t` from that line, over the hole's width
+    // `2 a cos t` there. Under the third the top is flat.
+    let (r, a) = (2.0_f64, 0.8_f64);
+    let n = 1_000_u32;
+    let half_turn = std::f64::consts::FRAC_PI_2;
+    let missing: f64 = (0..n)
+        .map(|i| {
+            let (sin, cos) = ((f64::from(i) + 0.5) / f64::from(n) * half_turn).sin_cos();
+            (r - (r * r - (a * sin).powi(2)).sqrt()) * 2.0 * (a * cos).powi(2) * half_turn
+                / f64::from(n)
+        })
+        .sum();
+    let pi = std::f64::consts::PI;
+    let rounded = 2250.0 - (1.0 - pi / 4.0) * r * r * 34.0 - (1.0 - pi / 6.0) * r.powi(3);
+    let want = rounded - 2.0 * (pi * a * a * 4.0 - missing) - pi * 0.25 * 4.0;
+    assert!((vf - want).abs() <= 1e-7 * want, "{vf}, by hand {want}");
 
     let on_contact = [([2.0, 2.0, 6.0], 0.8, 10.0)];
     let blocked = cut_blind_holes(
