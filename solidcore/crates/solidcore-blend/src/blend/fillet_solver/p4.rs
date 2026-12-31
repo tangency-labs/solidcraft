@@ -2003,6 +2003,57 @@ fn c2_edge_end_section(
     let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
     let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
     let mut end_tsect = TsectPnt::new();
+    // Not upstream (tangency-labs/solidcraft#44976): a ball on two edges at once. The guess
+    // above is taken on the first rail's side alone (its face's parameters, read on its edge's
+    // pipe), so the section was found or not by which of the two edges came first: legs of
+    // 9.999 and 9.86 built, 9.86 and 9.999 had no trace point. Both pipes are seeded as the
+    // sections of the edge are (`ball_regular::seed_guesses`): each towards the centre of the
+    // ball before it rolled, one rule for both rails.
+    if !on_extended {
+        let bases = [st.base_surfaces[0].clone(), st.base_surfaces[1].clone()];
+        let centres = crate::blend::fillet_executive::session::ball_regular::unrolled_centres(
+            cx.k,
+            cx.target,
+            ops.solver(),
+            &bases,
+            on_edge,
+        )?;
+        if let Some(centres) = centres {
+            let mut guesses = [None; 2];
+            for ((guess, base), rolled) in guesses
+                .iter_mut()
+                .zip(&bases)
+                .zip(ops.solver().rolled_edges)
+            {
+                *guess = crate::blend::fillet_standard_solver::p2::edge_support_guess_towards(
+                    cx.k,
+                    base,
+                    rolled.map(|rolled| rolled.fan),
+                    on_edge,
+                    centres,
+                )?;
+            }
+            let [Some(g0), Some(g1)] = guesses else {
+                return Ok(None);
+            };
+            let found = ops.point_on_plane_solve(
+                cx.k,
+                Some(&mut *cx.target),
+                on_edge,
+                tangent,
+                &domain1,
+                &domain2,
+                g0,
+                g1,
+                &mut end_tsect,
+            )?;
+            if !found {
+                return Ok(None);
+            }
+            end_tsect.curve_parameter = -BIG_DOUBLE;
+            return Ok(Some(st.store.alloc(end_tsect)));
+        }
+    }
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
         cx.k,

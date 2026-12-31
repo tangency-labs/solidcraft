@@ -1203,7 +1203,7 @@ fn seed_guesses(
 ///
 /// # Errors
 /// Those of the topology queries and of the normals.
-fn unrolled_centres(
+pub(crate) fn unrolled_centres(
     k: &Kernel,
     target: &Brep,
     solver: &FilletSolver,
