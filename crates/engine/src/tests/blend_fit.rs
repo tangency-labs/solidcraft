@@ -114,6 +114,24 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #2695: a 32 by 22 pocket 16 deep, one long edge of its floor chamfered. A chamfer higher than
+/// the pocket is cut off at the part's top, up to 22 mm, where it meets the wall across. A larger one
+/// is refused naming those 22 mm, not the 16 mm of the largest one that ends on the wall.
+#[test]
+fn a_chamfer_too_large_for_a_pocket_names_the_one_that_reaches_across() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [4, 4, 4], "length": 32, "width": 22, "height": 17, "operation": "cut"}));
+    let chamfer = |d: f64| json!({"edges": [[20, 4, 4]], "distance": d});
+    let e = s.execute("solid.chamfer", &chamfer(35.0)).unwrap_err().to_string();
+    assert!(e.contains("the largest distance that fits is 22 mm"), "{e}");
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", chamfer(22.0));
+    // 32 times a triangle of 22 by 22 without its tip, 6 high, above the pocket: 32 (242 - 18)
+    let added = volume(&mut s) - before;
+    assert!((added - 7168.0).abs() < 1e-6, "{added}");
+}
+
 /// #25210: a periodic spline plate 1 mm thick shelled to a 0.24 mm wall, the upper rim of its
 /// sealed cavity chamfered 0.2 mm, with Certify geometry off. The fast run fails inside the blend
 /// (status 1001), and refusing that as too large (#12906) named 0.167 mm and ended the feature
@@ -3042,60 +3060,93 @@ fn a_round_refused_past_a_dipping_wall_saved_by_0_69_0_now_builds() {
 /// - `chamfer-across-a-slot-refused-0.69.0.sc`: 30 long, a slot 3 wide and 0.5 deep across it from
 ///   x = 20, past the edge's end.
 ///
-/// Cutting the chamfer's plane right through would leave the post floating, or take the edge past
-/// the slot too. The rebuild refuses both as the release did: nothing came out differently, and
-/// the block is as saved. The two earlier chamfers take 3.2 each, less the 0.8^3 / 3 they share.
+/// Cutting the chamfer's plane right through would leave the post floating: the rebuild refuses that
+/// one as the release did, nothing came out differently, and the block is as saved. The two earlier
+/// chamfers take 3.2 each, less the 0.8^3 / 3 they share.
 #[test]
-fn a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened() {
-    let corner = 6.4 - 0.512 / 3.0;
-    for (file, saved) in
-        [("chamfer-under-a-post-refused-0.69.0.sc", 2000.0 - corner + 0.45), ("chamfer-across-a-slot-refused-0.69.0.sc", 3000.0 - corner - 15.0)]
-    {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut s, "doc.open", json!({"path": path}));
-        let refused = |s: &Session| feature_error(s, "Front bevel").is_some_and(|e| e.contains("larger than the faces beside its edges"));
-        assert!(refused(&s), "{file}: 0.69.0 refused it: {:?}", feature_error(&s, "Front bevel"));
-        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: shown as saved: {}", volume(&mut s));
-        let said = s.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently"), "{file}: {said}");
-        run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
-        assert!(refused(&s), "{file}: still refused: {:?}", feature_error(&s, "Front bevel"));
-        assert!(rel(volume(&mut s), saved) < 1e-9, "{file}: the same at 1.9, built afresh: {}", volume(&mut s));
-    }
+fn a_chamfer_0_69_0_refused_under_a_post_stays_refused_when_opened() {
+    let (mut s, saved) = refused_bevel_opened("chamfer-under-a-post-refused-0.69.0.sc", 2000.45);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("shown as rebuilt"), "{said}");
+    run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
+    let e = feature_error(&s, "Front bevel");
+    assert!(e.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges")), "still refused: {e:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "the same at 1.9, built afresh: {}", volume(&mut s));
 }
 
-/// The two chamfers reported on tangency-labs/solidcraft#35074, on a 60 x 20 x 20 block whose
-/// earlier chamfers run into the picked edge's end, both refused by SolidCraft 0.69.0: of 5 under a
-/// pin of radius 0.8 on the band, which came loose from the block, and of 5 before a slot 2 deep
-/// from x = 40 to 48, past the edge's end, which also cut the edge beyond the slot (22410.58 mm³).
-/// Both are refused and leave the block as it was.
+/// The one before the slot is built now, up to the slot and not past it
+/// (tangency-labs/solidcore#3497). The rebuild says so and shows the chamfer built, Undo shows the
+/// block as 0.69.0 saved it, and Redo the chamfer again, at 2 and then at 1.9.
 #[test]
-fn a_chamfer_that_would_free_a_pin_or_cut_past_a_slot_is_refused() {
-    let pin = ("solid.cylinder", json!({"radius": 0.8, "height": 6, "base": [30, 18, 20], "axis": [0, 0, 1], "operation": "join"}));
-    let slot = ("solid.box", json!({"corner": [40, -1, 18], "length": 8, "width": 22, "height": 4, "operation": "cut"}));
-    for (what, (command, params), earlier, last) in [
-        ("pin", pin, vec![json!({"edges": [[0, 20, 10]], "distance": 3})], json!({"edges": [[40, 20, 20]], "distance": 5})),
-        (
-            "slot",
-            slot,
-            vec![json!({"edges": [[0, 20, 10]], "distance": 6}), json!({"edges": [[0, 8, 20]], "distance": 6})],
-            json!({"edges": [[25, 20, 20]], "distance": 5, "tangent_chain": false}),
-        ),
-    ] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20}));
-        run(&mut s, command, params);
-        for c in earlier {
-            run(&mut s, "solid.chamfer", c);
-        }
-        let before = volume(&mut s);
-        let made = s.execute("solid.chamfer", &last);
-        let after = volume(&mut s);
-        let e = made.expect_err(&format!("{what}: built, {before} to {after}")).to_string();
-        assert!(e.contains("larger than the faces beside its edges"), "{what}: {e}");
-        assert!(rel(after, before) < 1e-12, "{what}: {after} vs {before}");
-    }
+fn a_chamfer_0_69_0_refused_before_a_slot_now_builds_up_to_it() {
+    let (mut s, saved) = refused_bevel_opened("chamfer-across-a-slot-refused-0.69.0.sc", 2985.0);
+    let said = s.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Block");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "undone, as saved: {}", volume(&mut s));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(feature_error(&s, "Front bevel"), None);
+    let want = saved - taken_past_two_chamfers(2.0, 0.8, 20.0);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "bevel", "expression": "1.9 mm"}));
+    assert_eq!(feature_error(&s, "Front bevel"), None);
+    let want = saved - taken_past_two_chamfers(1.9, 0.8, 20.0);
+    assert!(rel(volume(&mut s), want) < 1e-9, "at 1.9: {} vs {want}", volume(&mut s));
+}
+
+/// One of the two blocks above, `bare` less its two earlier chamfers, opened and shown as 0.69.0
+/// saved it, its last chamfer refused; and its volume.
+fn refused_bevel_opened(file: &str, bare: f64) -> (Session, f64) {
+    let saved = bare - (6.4 - 0.512 / 3.0);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let e = feature_error(&s, "Front bevel");
+    assert!(e.as_deref().is_some_and(|e| e.contains("larger than the faces beside its edges")), "0.69.0 refused it: {e:?}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {}", volume(&mut s));
+    (s, saved)
+}
+
+/// What a chamfer of `d` takes off an edge `length` long that ends in two earlier chamfers of `e`,
+/// `d >= 2 e`. Clear of them its section is `d^2 / 2`. `t` into them they have taken `t` off both its
+/// legs, which leaves `(d - 2 t)^2 / 2`, integrated over `t` from 0 to `e`.
+fn taken_past_two_chamfers(d: f64, e: f64, length: f64) -> f64 {
+    let left = d - 2.0 * e;
+    d * d / 2.0 * (length - e) + (d * d * d - left * left * left) / 12.0
+}
+
+/// The first chamfer reported on tangency-labs/solidcraft#35074, on a 60 x 20 x 20 block whose
+/// earlier chamfer runs into the picked edge's end, refused by SolidCraft 0.69.0: of 5 under a pin
+/// of radius 0.8 on the band, which came loose from the block. It is refused and leaves the block
+/// as it was.
+#[test]
+fn a_chamfer_that_would_free_a_pin_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.8, "height": 6, "base": [30, 18, 20], "axis": [0, 0, 1], "operation": "join"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 3}));
+    let before = volume(&mut s);
+    let made = s.execute("solid.chamfer", &json!({"edges": [[40, 20, 20]], "distance": 5}));
+    let after = volume(&mut s);
+    let e = made.expect_err(&format!("built, {before} to {after}")).to_string();
+    assert!(e.contains("larger than the faces beside its edges"), "{e}");
+    assert!(rel(after, before) < 1e-12, "{after} vs {before}");
+}
+
+/// The second one: a chamfer of 5 before a slot 2 deep from x = 40 to 48, past the edge's end. It
+/// once cut the edge beyond the slot too (22410.58 mm³), and was then refused. It is built up to the
+/// slot (tangency-labs/solidcore#3497). The earlier chamfers of 6 leave nothing of its section from
+/// 2.5 into them, so it takes 12.5 x 34 and `(5 - 2 t)^2 / 2` over `t` from 0 to 2.5, 125 / 12.
+#[test]
+fn a_chamfer_before_a_slot_stops_at_the_slot() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 20}));
+    run(&mut s, "solid.box", json!({"corner": [40, -1, 18], "length": 8, "width": 22, "height": 4, "operation": "cut"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 6}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 8, 20]], "distance": 6}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges": [[25, 20, 20]], "distance": 5, "tangent_chain": false}));
+    let want = before - (12.5 * 34.0 + 125.0 / 12.0);
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
 }
 
 /// `fillet-pin-on-low-step-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36291): a step 10 x 10 and
@@ -3126,6 +3177,42 @@ fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() 
     let want = 4020.48 - 10.0 * (dropped(0.6) + 0.4 * 0.2) + 0.4 * (dropped(0.5) - dropped(0.1));
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// `fillet-boss-on-swallowed-strip-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36570): a 20 mm
+/// cube with one upright edge chamfered 1, a boss of radius 0.4 joined square to the chamfer's
+/// strip at its middle, and the strip's two sides and top end rounded 3. The round cut the boss
+/// loose, saved as a second solid.
+///
+/// The two long rounds take `2 * 3 tan(pi/8) = 2.49` of a strip `sqrt(2)` wide, so they would cross
+/// in a sharp crease along it, and one round in their place does not take the end edge's with it:
+/// refused, with the boss and without it (#40074). Without the boss the two long edges alone give
+/// one round, which leaves `8000 - 20 * 9 (1 - pi/4) = 7961.3717`; with the end edge 0.69.0 to 0.79.0
+/// left 7978.0393, though one more edge rounded can only take more off. Opened now, the design says
+/// that its fillet can't be rebuilt, and Body1 is kept as saved.
+#[test]
+fn a_boss_cut_loose_by_rounds_saved_by_0_69_0_is_said_and_kept() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-boss-on-swallowed-strip-0.69.0.sc");
+    let pieces = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Body1").map(|b| b.body.material_region_count());
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), Some(2), "shown as 0.69.0 saved it");
+    let saved = volume(&mut opened);
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Fillet1 can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
+    assert_eq!(pieces(&opened), Some(2), "kept as 0.69.0 saved it");
+    let kept = volume(&mut opened);
+    assert!((kept - saved).abs() < 1e-9, "{kept}, saved {saved}");
+
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]}));
+    run(&mut plain, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+    let before = volume(&mut plain);
+    let refused = plain.execute("solid.fillet", &json!({"edges": [[1, 20, 14], [0, 19, 14], [0.5, 19.5, 20]], "radius": 3}));
+    assert!(refused.is_err(), "rounds that cross in a crease must not be built");
+    let after = volume(&mut plain);
+    assert!((after - before).abs() < 1e-9, "{after}, not {before}");
 }
 
 /// `fillet-past-step-peg-0.70.0.sc` was saved by SolidCraft 0.70.0 (#36434): a step 10 x 10 and
@@ -3665,25 +3752,41 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
 
 /// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
 /// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
-/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
-/// narrowest, wherever the oval's vertices lie (#25530), and is not held along the edge as
-/// beside flat walls (#29740): the design rebuilds as it was saved.
+/// hole's oval mouth, the distance along the top. 0.69.0 measured the angle once, where the wall is narrowest (#25530), and cut
+/// 2.30 mm^3 there. The size is held all round the mouth now (#20162): the design opens as saved and
+/// is said to have come out differently, and Undo shows it rebuilt.
+///
+/// The volume cut is integrated from the part's shape, not read from a build. Round the hole, let
+/// `n` be the direction out from its axis and `m` that direction laid flat. The wall's tangent plane
+/// leans by `k = n_z / |(n_x, n_y)|` from upright, so a chamfer whose distance 0.5 and angle of 45
+/// degrees lie in the two faces' tangent planes has its foot on the wall at the depth
+/// `0.5 / (1 + k)`, and its other foot on the top 0.5 along `m` from where that plane meets the top.
+/// Straight lines join the feet: by the divergence theorem they, the top and the wall hold
+/// 6.332401 mm^3.
 #[cfg(feature = "solidcore")]
 #[test]
-fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_to_size() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&mut opened);
+    let saved = 29385.828448752774;
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "shown as 0.69.0 saved it");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("came out differently"), "{said}");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    let sharp = 40.0 * 40.0 * 20.0 - PI * 36.0 * 20.0 / (PI / 6.0).det_cos();
+    let want = sharp - 6.332_400_669;
+    assert!((rebuilt - want).abs() <= want * 1e-9, "{rebuilt} vs {want}");
     // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
     run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
     let point = [3.0, 6.0, 0.0];
     let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
     assert!(reply["warning"].is_null(), "{reply}");
     let fresh = volume(&mut opened);
-    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+    assert!((fresh - want).abs() <= want * 1e-9, "{fresh} vs {want}");
 }
 
 /// A radius 10 ball cut flat at z = 6, its rim (radius 8) chamfered 8 mm at 70 degrees: the chamfer
@@ -5186,4 +5289,132 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = volume(&mut opened);
     assert!((rebuilt - 4_366.191_552_673_5).abs() < 1e-4, "{rebuilt}");
+}
+
+/// #44030: exact CLI command sequence for an equal chamfer on one long edge of a leaning flat cut
+/// along a shaft (both Shaft 1 at 3.784 mm and Shaft 2 at 3.65 mm and 3.9 mm). Previously each
+/// overcut the shaft by 1,800–4,200 mm³ with no message; each now keeps the exact ruled-surface
+/// chamfer volume.
+#[test]
+fn chamfer_on_a_leaning_flat_keeps_the_shaft_volume() {
+    for (r, h, ang, y_off, pick, d, want) in [
+        (20.17, 42.35, 6.447_225_301_399_55, 15.043_181_165_184_16, [-11.141_026_162_760_822, -16.813_876_294_319_492, 15.6695], 3.784, 52_212.382_1),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.65,
+            51_004.346_9,
+        ),
+        (
+            20.0,
+            42.0,
+            6.5,
+            15.0,
+            [-(400.0_f64 - (-15.0 - 15.0 * 6.5_f64.to_radians().det_tan()).det_powi(2)).sqrt(), -15.0 - 15.0 * 6.5_f64.to_radians().det_tan(), 15.0],
+            3.9,
+            50_979.033_7,
+        ),
+    ] {
+        let mut s = Session::default();
+        let big = 10.0 * r;
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": r, "height": h, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [-big, -big, -big], "length": 2.0 * big, "width": big, "height": 2.0 * big, "body_name": "B"}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [1, 0, 0], "angle": ang}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "translate": [0, -y_off, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"}));
+        let reply = run(&mut s, "solid.chamfer", json!({"edges": [pick], "distance": d}));
+        assert!(reply["warning"].is_null(), "d={d}: {reply}");
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5 * want, "d={d}: got {got:.4}, want {want:.4}");
+        let state = s.model.state();
+        let body = &state.body("A").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "d={d}: {:?}", body.validity());
+    }
+}
+
+/// #42385: rounds as deep as the edge between them, through the commands: the issue's recess, three
+/// edges at its corner at its depth, and a plate's corner with a radius per edge, the top ones the
+/// plate's thickness. An offset of one of the new round faces is stored by that face's name and still
+/// finds it when it is edited.
+///
+/// With `q = 1 - pi/4`, the recess gains `q R^2` along its upright edge of 3, and each rim loses
+/// `q R^2` along the 27 the upright round leaves of its 30. The round between them turns a quarter
+/// about the upright round's axis and takes `R^3 (3/2 - pi/2 + 1/3)` per radian. The plate loses
+/// `q 3^2` along its upright edge of 2 and `q 2^2` along the 23 and 15 left of its top edges. Per radian the
+/// round between them takes the square from 1 to 3 out and 2 down, moment `2^2 * 2`, less the quarter
+/// disc about its inner lower corner, `pi * 1 + 8/3`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
+    let q = 1.0 - PI / 4.0;
+    let recess = 40.0 * 40.0 * 4.0 - 30.0 * 30.0 * 3.0 + 27.0 * q - 2.0 * 27.0 * 9.0 * q - PI / 2.0 * 27.0 * (1.5 - PI / 2.0 + 1.0 / 3.0);
+    let plate = 26.0 * 18.0 * 2.0 - 18.0 * q - (23.0 + 15.0) * 4.0 * q - PI / 2.0 * (8.0 - PI - 8.0 / 3.0);
+    let half = 0.5_f64.sqrt();
+    // the steps, the volume, a point on a rim's round, and that round's radius and length
+    let cases = [
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 4, "body_name": "Plate"})),
+                (
+                    "solid.box",
+                    json!({
+                        "corner": [10, 10, 1], "length": 30, "width": 30, "height": 3,
+                        "operation": "cut", "targets": ["Plate"], "name": "Recess",
+                    }),
+                ),
+                ("solid.fillet", json!({"body": "Plate", "edges": [[25, 10, 4], [10, 25, 4], [10, 10, 2.5]], "radius": 3, "name": "Rounds"})),
+            ],
+            recess,
+            [25.0, 7.0 + 3.0 * half, 1.0 + 3.0 * half],
+            (3.0, 27.0),
+        ),
+        (
+            vec![
+                ("solid.box", json!({"corner": [0, 0, 0], "length": 26, "width": 18, "height": 2, "body_name": "Plate"})),
+                (
+                    "solid.fillet",
+                    json!({
+                        "body": "Plate", "edges": [[26, 18, 1], [13, 18, 2], [26, 9, 2]],
+                        "radius": 3, "edge_radii": [3, 2, 2], "tangent_chain": false, "name": "Rounds",
+                    }),
+                ),
+            ],
+            plate,
+            [11.5, 16.0 + 2.0 * half, 2.0 * half],
+            (2.0, 23.0),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (steps, want, on, (radius, length)) in cases {
+        let mut s = Session::default();
+        for (id, p) in steps {
+            run(&mut s, id, p);
+        }
+        let got = volume(&mut s);
+        if rel(got, want) > 5e-6 {
+            wrong.push(format!("R{radius}: volume {got}, not {want}"));
+        }
+        run(&mut s, "surface.offset", json!({"body": "Plate", "faces": [on], "distance": 0.5, "body_name": "Off", "name": "Offset"}));
+        let rounds = s.doc.find_feature("Rounds").unwrap().id;
+        let offset = s.doc.find_feature("Offset").unwrap();
+        let (id, names) = (offset.id, offset.face_names.clone());
+        if names.len() != 1 || !names[0].starts_with(&format!("F{rounds}:blend(")) {
+            wrong.push(format!("R{radius}: the pick is stored as {names:?}"));
+        }
+        // a quarter of a cylinder's side, `out` further out than the round
+        for out in [0.75, 1.0] {
+            run(&mut s, "timeline.edit", json!({"feature": id, "set": {"distance": format!("{out} mm")}}));
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+            let sheet = s.world_state().unwrap().body("Off").map(|b| solidcraft_kernel::measure(&b.body).unwrap().area);
+            let side = PI / 2.0 * (radius + out) * length;
+            if !failed.is_empty() || sheet.is_none_or(|a| rel(a, side) > 1e-5) {
+                wrong.push(format!("R{radius}, offset {out}: area {sheet:?}, not {side}; {failed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
