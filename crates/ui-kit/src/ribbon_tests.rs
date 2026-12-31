@@ -398,6 +398,45 @@ fn a_group_that_does_not_fit_is_in_the_more_menu() {
     assert_eq!(rig.click(rig.at("t:more_row:b.off")), Vec::new(), "a disabled row runs nothing");
 }
 
+/// A group whose menu holds settings instead of commands has no button to show: it gets the one
+/// button of a collapsed group, which asks for its menu (#39155).
+#[test]
+fn a_group_without_buttons_or_commands_shows_one_that_opens_its_menu() {
+    let ctx = crate::test_support::context();
+    let row = Row {
+        groups: vec![group("A", vec![button("a.one", true)]), group("EMPTY", Vec::new())],
+        labels: true,
+        small_icons: false,
+        accent: solidcraft_theme::TabAccent::for_ramp(&Tokens::get(), solidcraft_theme::AccentRamp::Main),
+        exit: false,
+        reveal: None,
+        more_tip: "More",
+        handles: HANDLES,
+    };
+    let frame = |time: f64, events: Vec<egui::Event>| {
+        solidcraft_ui_registry::clear_handles();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 400.0))),
+            time: Some(time),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut shown = (Vec::new(), Vec::new());
+        let _output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            let out = show(ui, &row, Rect::from_min_size(pos2(0.0, 30.0), vec2(800.0, GROUP_HEIGHT + 1.0)), &mut |_| None);
+            shown = (out.actions, out.groups.iter().map(|g| g.collapsed).collect());
+        });
+        shown
+    };
+    assert_eq!(frame(0.0, Vec::new()).1, [false, true]);
+    let at = solidcraft_ui_registry::handle_at("t:collapsed:EMPTY").expect("the group shows a button");
+    let mut actions = frame(1.0, vec![egui::Event::PointerMoved(at)]).0;
+    actions.extend(frame(1.1, crate::test_support::pointer(at, true)).0);
+    actions.extend(frame(1.2, crate::test_support::pointer(at, false)).0);
+    assert_eq!(actions, [Action::Open { group: 1 }]);
+}
+
 const TAB_HANDLES: TabHandles<'static> = TabHandles { tab: "t:tab:", tab_rect: "t:tab_rect:", add: "t:add", action: "t:action:" };
 
 /// A tab row with three tabs (the last contextual, under an alias), the + button and two buttons

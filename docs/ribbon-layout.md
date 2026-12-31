@@ -41,7 +41,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 | MANAGE | RULES | **`sheet.manage_rules`**, **`plastic.manage_rules`**, **`plastic.assign_rule`** |
 | MANAGE | DESIGN | **`document.units`**, **`timeline.compute_all`**, `edit.checkpoint`, `edit.restore_checkpoint` |
 | VIEW | VIEWS | **`view.apply`**, **`view.save`**, `view.rename`, `view.delete`, `view.list`, `view.navigate` |
-| VIEW | SELECT | Selection-filter controls (existing UI, no command ids) |
+| VIEW | SELECT | One button that opens the selection-filter controls (existing UI, no command ids) |
 | SKETCH | CREATE | **`sketch.line`**, **`sketch.rectangle.two_point`**, **`sketch.circle.center`**, **`sketch.arc.three_point`**, `sketch.infinite`, `sketch.rectangle.three_point`, `sketch.rectangle.rounded`, `sketch.rectangle.center`, `sketch.circle.two_point`, `sketch.circle.three_point`, `sketch.arc.center_point`, `sketch.polygon.inscribed`, `sketch.polygon.circumscribed`, `sketch.polygon.edge`, `sketch.slot.center_to_center`, `sketch.slot.overall`, `sketch.point`, `sketch.line.midpoint`, `sketch.arc.tangent`, `sketch.circle.two_tangent`, `sketch.circle.three_tangent`, `sketch.slot.center_point`, `sketch.slot.arc_three_point`, `sketch.slot.arc_center`, `sketch.ellipse`, `sketch.spline.fit_point`, `sketch.spline.control_point`, `sketch.spline.control_point_5`, `sketch.conic`, `sketch.centerline`, `sketch.text`, `sketch.equation_curve` |
 | SKETCH | MODIFY | **`sketch.trim`**, **`sketch.offset`**, **`sketch.fillet`**, `sketch.copy`, `sketch.cut`, `sketch.paste`, `sketch.blend_curve`, `sketch.chamfer.equal_distance`, `sketch.chamfer.distance_angle`, `sketch.chamfer.two_distance`, `sketch.extend`, `sketch.break`, `sketch.scale`, `sketch.move` |
 | SKETCH | PATTERN | **`sketch.mirror`**, **`sketch.pattern.circular`**, **`sketch.pattern.rectangular`** |
@@ -123,7 +123,7 @@ Explicit command-id lists override the default placement mapping. Shared command
 ## Placement decisions and missing commands
 
 - Save As Mesh (`file.save_mesh`), previously MESH / MODIFY, is in INSERT / FILES. The existing File menu continues to offer it.
-- The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. This is a populated control group, although it has no command ids.
+- The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. It has no command ids, so it shows one button that opens the filter, as any section without buttons does.
 - MODEL’s Pattern button uses the existing `solid.pattern.rectangular` command; Circular and Path stay in its menu. No generic pattern command is registered.
 - 3D Sketch (`sketch.create3d`, #19426) starts a 3D sketch with no plane to choose and opens 3D Line in it. MODEL / SKETCH also lists the 3D line, arc, spline, control point spline and point commands, which need a 3D sketch open. Infinite Line (`sketch.infinite`) is in SKETCH / CREATE.
 - Extending a surface by a law (a strip leaving the edges at an angle, #22415) is the Law type of the existing Extend window (`surface.extend`, SURFACE / EDIT), not a command of its own; a law extension's History row shows its own icon, `surface_extend_law`.
