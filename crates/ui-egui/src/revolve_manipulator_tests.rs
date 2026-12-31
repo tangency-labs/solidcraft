@@ -560,7 +560,11 @@ fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let FeatureKind::Revolve { to: Some(at), .. } = h.app.session.doc.find_feature("Turn").unwrap().kind.clone() else { panic!("revolve") };
     match sent {
-        Some(want) => assert_eq!(commands[0].1["params"]["to"], want, "{to}: OK sends the face"),
+        // The face may be named more closely than `sent` says, never otherwise.
+        Some(want) => {
+            let sent = &commands[0].1["params"]["to"];
+            assert!(want.as_object().unwrap().iter().all(|(key, value)| sent.get(key) == Some(value)), "{to}: OK sends the face: {sent}");
+        }
         // Any other reference is sent as its point: the redefine puts the stored reference back.
         None => {
             let sent: Vec<f64> = serde_json::from_value(commands[0].1["params"]["to"].clone()).expect("a point");
@@ -578,7 +582,7 @@ fn edit_keeps_to_object(corner: Option<[i32; 3]>, to: Value, sent: Option<Value>
 /// Feature is opened and OK is pressed unchanged: it is not turned into "turn to that point".
 #[test]
 fn edit_feature_ok_keeps_a_revolves_face_to_object() {
-    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8]}), Some(json!({"face": [12.0, 2.0, 8.0]})));
+    edit_keeps_to_object(Some([-20, -20, 8]), json!({"face": [12, 2, 8]}), Some(json!({"face": [12.0, 2.0, 8.0], "body": "Stop"})));
 }
 
 /// A fixed plane from a face (its origin is not on the face), a script plane over a face and one

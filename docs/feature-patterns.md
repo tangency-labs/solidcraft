@@ -41,8 +41,8 @@ Directions can meet at any angle. A missing second direction
 produces a single row. A direction picked on an edge, a sketch line or an axis built
 in the design is saved with it, and the pattern follows it when the model changes; a
 direction of a design saved before this stays as it was. **Follow the model**, in the
-form while such a pick is there, keeps the direction as it is now instead. If the edge
-or line is gone, the pattern reports it.
+form while such a pick is there, is on by default. Turn it off to keep the direction as
+it is now. If the edge or line is gone, the pattern reports it.
 
 **To Object** uses a straight edge perpendicular to the pattern direction, a
 planar face, or a plane to set the last copy's position for features and bodies.

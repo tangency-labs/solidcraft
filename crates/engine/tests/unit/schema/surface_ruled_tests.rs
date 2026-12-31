@@ -20,6 +20,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "corners",
             "direction",
+            "direction_ref",
             "distance",
             "edges",
             "face",

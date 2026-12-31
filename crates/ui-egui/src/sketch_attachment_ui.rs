@@ -192,7 +192,7 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
             .map(|(plane, name, _)| Sel::Plane { name, feature: Some(plane) })
             .into_iter()
             .collect(),
-        PlaneRef::Face { anchor: Some(anchor), .. } => anchored_faces(app, anchor),
+        PlaneRef::Face { anchor: Some(anchor), .. } => anchored_faces(&app.session, anchor),
         _ => Vec::new(),
     }
 }
@@ -205,15 +205,15 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
 /// its sketch replaced ([`solidcraft_engine::doc::Document::anchored_face_indices`]'s note),
 /// which the sketch is placed on too, so it is lit. Empty when the sketch keeps only its saved
 /// plane: no face holds it then, and nothing is lit rather than a guess.
-fn anchored_faces(app: &SolveApp, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
-    let doc = app.session.placed_document();
+pub(crate) fn anchored_faces(s: &solidcraft_engine::Session, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
+    let doc = s.placed_document();
     let placement: std::collections::HashSet<String> = doc
-        .body_frames_with_source(&app.session.model.state())
+        .body_frames_with_source(&s.model.state())
         .into_iter()
         .filter(|(_, _, _, path, _)| *path == anchor.path)
         .map(|(world, _, _, _, _)| world)
         .collect();
-    let world = crate::open_meshing::session_world(&app.session);
+    let world = crate::open_meshing::session_world(s);
     let target = &anchor.target;
     let faces = |body: &solidcraft_engine::doc::ModelBody| doc.anchored_face_indices(&world, body, target).ok().map(|(indices, _)| indices);
     let ours: Vec<&solidcraft_engine::doc::ModelBody> = world.bodies.iter().filter(|body| placement.contains(&body.name)).collect();

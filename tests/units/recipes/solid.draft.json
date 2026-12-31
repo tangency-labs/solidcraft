@@ -147,7 +147,7 @@
         }
       }
     },
-    "field": ".neutral<Plane>.origin",
+    "field": ".neutral<PlaneOrFace><Plane>.origin",
     "read": {
       "bbox": "y",
       "stat": "max"
@@ -205,7 +205,7 @@
         }
       }
     },
-    "field": ".neutral<Plane>.origin<PointExpr3>.x",
+    "field": ".neutral<PlaneOrFace><Plane>.origin<PointExpr3>.x",
     "read": {
       "bbox": "y",
       "stat": "max"
@@ -263,7 +263,7 @@
         }
       }
     },
-    "field": ".neutral<Plane>.origin<PointExpr3>.y",
+    "field": ".neutral<PlaneOrFace><Plane>.origin<PointExpr3>.y",
     "read": {
       "bbox": "z",
       "stat": "max"
@@ -321,7 +321,7 @@
         }
       }
     },
-    "field": ".neutral<Plane>.origin<PointExpr3>.z",
+    "field": ".neutral<PlaneOrFace><Plane>.origin<PointExpr3>.z",
     "read": {
       "bbox": "x",
       "stat": "max"
@@ -379,7 +379,7 @@
         }
       }
     },
-    "field": ".neutral<Plane>.origin<PointExpr3>[]",
+    "field": ".neutral<PlaneOrFace><Plane>.origin<PointExpr3>[]",
     "read": {
       "bbox": "y",
       "stat": "max"

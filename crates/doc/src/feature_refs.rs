@@ -498,6 +498,14 @@ impl FeatureKind {
         if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } | FeatureKind::Coil { axis_ref: Some(axis), .. } = self {
             axis.remap_owner(ids);
         }
+        // Nor does it list the construction axis a direction follows.
+        for line in self.followed_directions_mut() {
+            if let crate::construct::GeoRef::Axis { feature } = line
+                && let Some(n) = ids.get(&feature.0)
+            {
+                *feature = FeatureId(*n);
+            }
+        }
     }
 
     /// Point references to bodies (by name) at their copies.

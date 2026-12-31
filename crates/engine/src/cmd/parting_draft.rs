@@ -79,7 +79,9 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let (plane, fixed_note) = super::features::draft_plane(s, p, cmd, "plane", str_(p, "body"))?;
     // The plane's normal as it is now names the two sides from here on.
     let (vals, _) = s.doc.param_values();
-    let normal = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?.normal();
+    let state = s.model.state();
+    let found = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&state))?;
+    let normal = super::features::on_drafted_body(s, &state, &plane, found, str_(p, "body")).normal();
     let body = match str_(p, "body") {
         Some(b) if s.model.state().body(b).is_none() => return Err(bad(cmd, format!("no body `{b}`"))),
         Some(b) => Some(BodyName(b.to_string())),
@@ -172,7 +174,8 @@ impl Session {
             Some(id) => self.model.state_before(id),
             None => self.model.state(),
         };
-        let Ok(plane) = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&st)) else { return false };
+        let Ok(found) = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&st)) else { return false };
+        let plane = super::features::on_drafted_body(self, &st, &plane, found, body);
         let b = match body {
             Some(name) => st.body(name),
             None => match st.bodies.as_slice() {

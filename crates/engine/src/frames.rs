@@ -1236,12 +1236,18 @@ impl Mapper<'_> {
     }
 
     /// A face picked as a draft's plane (#39321). It stays as it was picked where the drafted body
-    /// stands in the active component's frame. The draft of a body placed otherwise keeps its plane
-    /// in that body's frame, where no attachment is found: it gets the plane the face has now.
+    /// is the active component's, also one moved in it (`body_offsets`), or stands in its frame. The
+    /// draft of a body placed otherwise keeps its plane in that body's frame, where no attachment is
+    /// found: it gets the plane the face has now, marked [`UNFOLLOWED`] unless the pick is `fixed`.
     fn draft_face(&mut self, cmd: &str, v: &Value, body: Option<&str>) -> Option<Value> {
         let frame = self.limit_frame(body)?;
         let alike = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
-        if alike(&frame, &self.f.active) {
+        let (doc, state) = (&self.s.doc, self.s.model.state());
+        let ours = |own: &str| {
+            let body = state.body(own).filter(|b| doc.model_body_component(b) == self.s.active_component);
+            body.is_some_and(|b| alike(&frame, &doc.placed_body_frame(b, &self.f.active)))
+        };
+        if alike(&frame, &self.f.active) || self.f.bodies(self.s).iter().any(|(_, own, at)| alike(at, &frame) && ours(own)) {
             return None;
         }
         let plane = match crate::cmd::picked_face_plane(self.s, v, cmd) {
@@ -1252,11 +1258,14 @@ impl Mapper<'_> {
             }
         };
         let to_world = |d| pt(apply_vector(&self.f.active, d));
-        let shown = serde_json::json!({
+        let mut shown = serde_json::json!({
             "origin": pt(apply_point(&self.f.active, plane.origin)),
             "x_dir": to_world(plane.x),
             "y_dir": to_world(plane.y),
         });
+        if v.get("fixed").and_then(Value::as_bool) != Some(true) {
+            shown[UNFOLLOWED] = Value::Bool(true);
+        }
         Some(self.limit(&shown, body).unwrap_or(shown))
     }
 
@@ -1405,6 +1414,10 @@ impl Mapper<'_> {
         }
     }
 }
+
+/// On the plane this module puts in place of a face a draft cannot follow, never a parameter of
+/// its own: the command says in its reply that the plane stays where it is.
+pub(crate) const UNFOLLOWED: &str = "_unfollowed";
 
 thread_local! {
     /// Why the running command's coordinates cannot be mapped (the command is then refused).

@@ -13000,11 +13000,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 let face =
                     to.filter(|x| !square_to_axis(app, x, sels(d, 1).first())).and_then(|x| crate::sketch_attachment_ui::followed_face(app, x));
                 let kept = d.extra.get(REVOLVE_TO_FACE).filter(|k| k.get("shown") == Some(&p["to"])).and_then(|k| k.get("send"));
-                if let Some(kept) = kept.filter(|_| follow || face.is_none()) {
-                    p["to"] = kept.clone();
-                } else if let Some(face) = face.filter(|_| follow) {
+                match (face, kept) {
                     // A flat face picked: the revolve ends in its plane and follows it (#39321).
-                    p["to"] = face;
+                    (Some(face), _) if follow => p["to"] = face,
+                    // The face the revolve follows, let go: it ends in the plane the face has now. The
+                    // point alone would bring the face back (`timeline.redefine`).
+                    (Some(mut face), Some(_)) => {
+                        face["fixed"] = json!(true);
+                        p["to"] = face;
+                    }
+                    (None, Some(kept)) => p["to"] = kept.clone(),
+                    _ => {}
                 }
             }
             ("solid.revolve", p)
@@ -15188,7 +15194,7 @@ pub(crate) fn direction_ref(app: &SolveApp, sel: &Sel) -> Option<Value> {
 }
 
 /// Edit state, never a command parameter: the directions of the feature being edited that follow a
-/// line of the model, by place, each as `{dir, line}` in the world.
+/// line of the model, by place, each as `{dir, line, pick}` in the world.
 pub(crate) const FOLLOWED_DIRECTIONS: &str = "_followed_directions";
 
 /// A saved direction that follows `line`, as its dialog holds it.
@@ -15214,7 +15220,9 @@ pub(crate) fn followed_direction(
     let state = crate::open_meshing::session_world(s);
     let dir = solidcraft_engine::doc::construct::model_axis_in(Some(&s.doc), &state, &line, 0)
         .map_or(was, |(_, along)| solidcraft_engine::doc::followed_direction::towards(along, was));
-    FollowedDirection { dir, pick: line_pick(s, &line), saved: json!({"dir": pt(dir), "line": line}) }
+    let pick = line_pick(s, &line);
+    let saved = json!({"dir": pt(dir), "line": line, "pick": pick});
+    FollowedDirection { dir, pick, saved }
 }
 
 /// Keep `followed` in the dialog's `extra` as the direction at `place`.
@@ -15226,9 +15234,9 @@ pub(crate) fn keep_followed_direction(extra: &mut Map<String, Value>, place: usi
 }
 
 /// The direction a dialog's input gives, in the world, with the line of the model it follows: the pick
-/// `sel`, else `fixed`, the one Edit Feature kept. An edge that is picked again keeps the way the
-/// feature runs along it. No line when the tool keeps its picks in place ([`crate::follow_model`]).
-/// `None` when the pick gives no direction, or there is none.
+/// `sel`, else `fixed`, the one Edit Feature kept. The line it follows keeps the way the feature runs
+/// along it, also picked again; another line runs its own way. No line when the tool keeps its picks in
+/// place ([`crate::follow_model`]). `None` when the pick gives no direction, or there is none.
 pub(crate) fn input_direction(
     app: &SolveApp,
     sel: Option<&Sel>,
@@ -15243,7 +15251,8 @@ pub(crate) fn input_direction(
     };
     let drawn = picked_axis(app, sel)?.1;
     let line = direction_ref(app, sel);
-    let was = saved.and_then(|kept| kept.get("dir")).and_then(vec3_of).filter(|_| line.is_some());
+    let same = |kept: &Value| <Sel as serde::Deserialize>::deserialize(kept).is_ok_and(|kept| crate::selection::same_pick(false, &kept, sel));
+    let was = saved.filter(|kept| kept.get("pick").is_some_and(same)).and_then(|kept| kept.get("dir")).and_then(vec3_of);
     let against = was.is_some_and(|was| cad_geom::vector::parallel_sense(was.into(), drawn.into(), 1e-4, f64::MIN_POSITIVE) == (true, Some(true)));
     Some((if against { -drawn } else { drawn }, line.filter(|_| follow)))
 }
@@ -16491,15 +16500,26 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
     }
 }
 
-/// Refill the face a draft's plane follows with that face where it is now, found by its name: the
-/// point it was picked at can be off it once the model has changed.
-fn refill_followed_face(s: &Session, d: &mut Dialog, plane: &PlaneRef, input_index: usize) {
-    if let PlaneRef::Face { anchor: Some(anchor), name: Some(name), at, .. } = plane
-        && let Some(face) = named_refill_on_body(s, &anchor.target.body, name, *at)
+/// Refill the face that a feature of `component` follows with that face where it is now: the point it
+/// was picked at can be off it, or on another face, once the model has changed. Without a pick when the
+/// face is gone, so OK waits for another one.
+fn refill_followed_face(s: &Session, d: &mut Dialog, component: u64, plane: &PlaneRef, input_index: usize) {
+    if let PlaneRef::Face { anchor: Some(anchor), name, at, .. } = plane
         && let Some(input) = d.inputs.get_mut(input_index)
     {
-        input.items = vec![face];
+        input.items = followed_face_pick(s, component, anchor, name.as_deref(), *at).into_iter().collect();
     }
+}
+
+/// The face the attachment `anchor` holds, as a pick: at the point `at` it was picked at (in the frame
+/// of `component`) while that is on it, else at a point the name gives, else at its middle.
+fn followed_face_pick(s: &Session, component: u64, anchor: &solidcraft_engine::doc::FaceAnchor, name: Option<&str>, at: Vec3) -> Option<Sel> {
+    let held = crate::sketch_attachment_ui::anchored_faces(s, anchor);
+    let named = name.and_then(|name| named_refill_on_body(s, &anchor.target.body, name, at));
+    let Some(first @ Sel::Face { body, .. }) = held.first() else { return named };
+    let holds = |pick: &Sel| held.iter().any(|face| crate::selection::same_pick(false, face, pick));
+    let shown = solidcraft_engine::doc::apply_point(&feature_frame(s, component), at);
+    face_sel_on(s, Some(body), shown).filter(holds).or_else(|| named.filter(holds)).or_else(|| Some(first.clone()))
 }
 
 fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
@@ -16860,7 +16880,17 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             if let Some(point) = to {
                 set_to_object(&mut d.inputs, &mut d.active, true);
-                if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
+                // The flat face it follows shows as that face (#39321).
+                let face = match to_ref.as_ref().map(|r| &r.0) {
+                    Some(solidcraft_engine::doc::construct::GeoRef::Plane { plane: plane @ PlaneRef::Face { anchor: Some(_), .. } }) => Some(plane),
+                    _ => None,
+                };
+                if let (Some(plane), Some(at)) = (face, d.inputs.iter().position(|i| i.label == TO_OBJECT)) {
+                    refill_followed_face(s, &mut d, f.component, plane, at);
+                    if let Some(Sel::Face { point, .. }) = d.inputs.get(at).and_then(|i| i.items.first()) {
+                        d.extra.insert(REVOLVE_TO_FACE.into(), json!({"shown": pt(*point), "send": {"face": pt(*point)}}));
+                    }
+                } else if let Some(input) = d.inputs.iter_mut().find(|i| i.label == TO_OBJECT) {
                     // A plane or construction point To Object shows as itself (#8527).
                     let pick = to_ref.as_ref().and_then(|r| reference_pick(s, r));
                     let shown = solidcraft_engine::doc::apply_point(&frame, point.0);
@@ -17190,7 +17220,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // An explicit plane (one given by its origin and axes) is kept as it was until another
             // plane is picked; it need not lie on a face.
             refill_plane_input(s, &mut d, f.component, plane, 0, "plane");
-            refill_followed_face(s, &mut d, plane, 0);
+            refill_followed_face(s, &mut d, f.component, plane, 0);
             if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
                 inp.items = vec![Sel::Body { name: name.0.clone() }];
             }
@@ -17224,7 +17254,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             } else if let Some(inp) = d.inputs.get_mut(1) {
                 inp.items = plane_sel(s, neutral).into_iter().collect();
             }
-            refill_followed_face(s, &mut d, neutral, 1);
+            refill_followed_face(s, &mut d, f.component, neutral, 1);
             // The pull turns with the part, as the neutral plane does, and the command maps it
             // back from the world into the feature's component. One square to a face the draft
             // follows is where that face has turned it to.

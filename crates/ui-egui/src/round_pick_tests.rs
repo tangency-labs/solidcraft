@@ -800,3 +800,133 @@ fn follow_the_model_is_one_option_shown_with_a_pick_it_applies_to() {
     let saved = serde_json::to_value(&h.app.preferences).unwrap();
     assert!(!crate::prefs::lenient(&saved).picks_follow_model, "kept across restarts");
 }
+
+/// Open Edit Feature on `feature`, with the model rolled back to just before it.
+fn open_edit(h: &mut Harness, feature: &str) {
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": feature}})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_some(), "{feature}");
+}
+
+/// What OK would send for the open edit.
+fn edit_params(h: &Harness) -> Value {
+    let sent = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    sent.iter().find_map(|(_, p)| p.get("params")).cloned().unwrap()
+}
+
+fn volume_of(h: &Harness, body: &str) -> f64 {
+    let st = h.app.session.world_state().unwrap();
+    solidcraft_engine::kernel::measure(&st.body(body).unwrap().body).unwrap().volume
+}
+
+/// Which input of `h`'s open dialog holds the pick followed by a feature made with `command`.
+fn followed_input(h: &Harness, command: &str) -> usize {
+    let inputs = &h.app.dialog.as_ref().unwrap().inputs;
+    match command {
+        "solid.revolve" => inputs.iter().position(|i| i.label == crate::dialogs::TO_OBJECT).unwrap(),
+        "solid.draft" => 1,
+        _ => 0,
+    }
+}
+
+/// [`block`] with a bar beside it, and a feature `Made` that ends in or turns about the block's far
+/// end face: a revolve about Z, a draft or a parting draft.
+fn follows_the_end(command: &str) -> Harness {
+    let mut h = block();
+    // A box that touches the end face has a flat face of its own through the point picked.
+    for (name, length, width, corner) in [("Other", 5, 30, [40, 0, 0]), ("Bar", 110, 20, [0, 50, 0])] {
+        h.app.run("solid.box", json!({"length": length, "width": width, "height": 20, "corner": corner, "body_name": name, "name": name})).unwrap();
+    }
+    let Sel::Face { index, .. } = face_at(&h, Vec3::X, Vec3::new(40.0, 15.0, 10.0)) else { panic!("a face") };
+    let end = json!({"face": [40, 15, 10], "body": "Block", "index": index, "path": []});
+    let params = match command {
+        "solid.revolve" => json!({"sketch": "Profile", "axis": "Z", "to": end, "operation": "new", "body_name": "Ring", "name": "Made"}),
+        "solid.draft" => json!({"faces": [[20, 50, 10]], "body": "Bar", "angle": "5 deg", "neutral": end, "name": "Made"}),
+        _ => json!({"plane": end, "angle": "3 deg", "method": "shrink", "body": "Bar", "name": "Made"}),
+    };
+    h.app.run(command, params).unwrap();
+    h.frames(2);
+    h
+}
+
+/// #39321: when the face a feature follows is gone, Edit Feature shows no pick and waits for one, also
+/// with another flat face where the lost one was picked. OK never puts that face in its place.
+#[test]
+fn an_edit_never_replaces_a_lost_face_with_the_one_beside_it() {
+    for command in ["solid.revolve", "solid.draft", "solid.parting_draft"] {
+        let mut h = follows_the_end(command);
+        let kind = |h: &Harness| h.app.session.doc.find_feature("Made").unwrap().kind.clone();
+        let made = kind(&h);
+        open_edit(&mut h, "Made");
+        let at = followed_input(&h, command);
+        let shown = &h.app.dialog.as_ref().unwrap().inputs[at].items;
+        assert!(matches!(shown.as_slice(), [Sel::Face { body, .. }] if body == "Block"), "{command} shows the face it follows: {shown:?}");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(kind(&h), made, "{command}: an unchanged edit");
+
+        h.app.run("timeline.suppress", json!({"feature": "Base", "suppressed": true, "allow_errors": true})).unwrap();
+        open_edit(&mut h, "Made");
+        let at = followed_input(&h, command);
+        let shown = &h.app.dialog.as_ref().unwrap().inputs[at].items;
+        assert!(shown.is_empty(), "{command}: {shown:?}");
+        assert!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "{command}: OK waits for a pick");
+        crate::dialogs::cancel(&mut h.app);
+        assert_eq!(kind(&h), made, "{command}: the lost face stays what it follows");
+    }
+}
+
+/// #39321: Follow the model unticked in the edit of a Revolve To Object on a flat face lets go of the
+/// face: the revolve ends where it ended then. The option shows with a fixed axis too.
+#[test]
+fn follow_the_model_off_lets_go_of_the_face_a_revolve_ends_in() {
+    for keep in [true, false] {
+        let mut h = follows_the_end("solid.revolve");
+        let before = volume_of(&h, "Ring");
+        open_edit(&mut h, "Made");
+        assert!(h.widget("Follow the model").is_some());
+        if !keep {
+            h.step(&json!({"widget": "Follow the model"})).unwrap();
+            h.frames(2);
+        }
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert!((volume_of(&h, "Ring") - before).abs() < 1e-6 * before, "the edit alone moves nothing");
+        // The other box makes way for the longer block, whose end then stands at x = 45.
+        h.app.run("parameters.change", json!({"name": "len", "expression": "45 mm"})).unwrap();
+        let moved = (volume_of(&h, "Ring") - before).abs() > 1e-3 * before;
+        assert_eq!(moved, keep, "{before} became {}", volume_of(&h, "Ring"));
+        // Opened again, it still ends there.
+        let now = volume_of(&h, "Ring");
+        open_edit(&mut h, "Made");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert!((volume_of(&h, "Ring") - now).abs() < 1e-6 * now);
+    }
+}
+
+/// #39321: the way a pattern runs along the edge it follows is that edge's alone. Another edge picked
+/// in the edit runs as it does in a new pattern; the same edge picked again keeps its way.
+#[test]
+fn a_new_direction_does_not_take_the_way_of_the_one_before() {
+    let mut h = block();
+    let (kept, other) = (edge_at(&h, Vec3::new(40.0, 15.0, 20.0)), edge_at(&h, Vec3::new(0.0, 15.0, 20.0)));
+    let body = Sel::Body { name: "Block".into() };
+    let mut fresh = |pick: &Sel| {
+        let params = command_with(&mut h, "solid.pattern.rectangular", 1, pick, |d| d.inputs[0].items = vec![body.clone()]);
+        crate::dialogs::vec3_of(&params["dir1"]).unwrap()
+    };
+    let (own, new) = (fresh(&kept), fresh(&other));
+    // Saved against the way a new pattern along the other edge runs.
+    let was = -new;
+    let params = json!({
+        "bodies": ["Block"], "dir1": [was.x, was.y, was.z], "dir1_ref": {"edge": [40, 15, 20]}, "count1": 2, "spacing1": 50, "name": "Row",
+    });
+    h.app.run("solid.pattern.rectangular", params).unwrap();
+    open_edit(&mut h, "Row");
+    let sent = |h: &Harness| crate::dialogs::vec3_of(&edit_params(h)["dir1"]).unwrap();
+    assert!(sent(&h).dist(was) < 1e-9);
+    for (pick, want) in [(&other, new), (&kept, was)] {
+        crate::dialogs::clear_input(h.app.dialog.as_mut().unwrap(), 1);
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![pick.clone()];
+        assert!(sent(&h).dist(want) < 1e-9, "{pick:?}: {:?} against {want:?} (a new one: {own:?})", sent(&h));
+    }
+}

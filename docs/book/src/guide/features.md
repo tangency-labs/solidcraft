@@ -1006,8 +1006,8 @@ axis picked as a direction in Rectangular Pattern, Sweep, Surface Sweep, Ruled S
 Face. Make the block longer, and the feature moves with its end. If the edge, face or line is gone,
 the feature reports it and does not jump to another place.
 
-**Follow the model**, in the tool's form while such a pick is there, turns this off: the feature
-then keeps the place the pick has now. It is one option for all of these tools and stays as you set
+**Follow the model**, in the tool's form while such a pick is there, is on by default. Turn it off
+to keep the place the pick has now. It is one option for all of these tools and stays as you set
 it. A design saved before references were kept opens with its fixed axes, planes and directions and
 builds as before; pick the edge or face again in Edit Feature to follow it.
 

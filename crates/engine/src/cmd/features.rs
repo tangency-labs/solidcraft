@@ -10711,21 +10711,39 @@ pub(super) fn draft_plane(
     body: Option<&str>,
 ) -> Result<(solidcraft_doc::PlaneRef, Option<&'static str>)> {
     use solidcraft_doc::PlaneRef;
+    const ELSEWHERE: &str =
+        "the drafted body is in another component, so the plane stays where the picked face is now; activate that component to follow the face";
     let Some(face) = p.get(key).filter(|v| v.get("face").is_some() && explicit_plane(v, Vec3::ZERO).is_none()) else {
-        return Ok((plane_param_named(s, p.get(key), cmd, key)?, None));
+        let unfollowed = p.get(key).is_some_and(|v| v.get(crate::frames::UNFOLLOWED).is_some());
+        return Ok((plane_param_named(s, p.get(key), cmd, key)?, unfollowed.then_some(ELSEWHERE)));
     };
     let (plane, note) = super::sketch::face::capture_or_fixed(s, face, cmd)?;
     let state = s.model.state();
     let drafted = body.map_or_else(|| state.bodies.first(), |name| state.body(name));
     match plane {
-        PlaneRef::Face { plane, .. } if drafted.is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => Ok((
-            PlaneRef::Custom { plane },
-            Some(
-                "the drafted body is in another component, so the plane stays where the picked face is now; activate that component to follow the face",
-            ),
-        )),
+        PlaneRef::Face { plane, .. } if drafted.is_some_and(|b| s.doc.model_body_component(b) != s.active_component) => {
+            Ok((PlaneRef::Custom { plane }, Some(ELSEWHERE)))
+        }
         plane => Ok((plane, note)),
     }
+}
+
+/// `found`, where the plane `plane` of a draft of `body` is in `state` in the active component's
+/// frame, in the coordinates of that body. Only a plane that follows a face is in that frame: any
+/// other is the body's already ([`draft_plane`]).
+pub(super) fn on_drafted_body(
+    s: &Session,
+    state: &solidcraft_doc::ModelState,
+    plane: &solidcraft_doc::PlaneRef,
+    found: cad_values::Plane,
+    body: Option<&str>,
+) -> cad_values::Plane {
+    if super::sketch::face::anchor(plane).is_none() {
+        return found;
+    }
+    let drafted = body.map_or_else(|| state.bodies.first(), |name| state.body(name));
+    let offset = drafted.and_then(|b| s.doc.model_body_offset(b));
+    offset.and_then(solidcraft_doc::mat_inverse).and_then(|own| solidcraft_doc::map_plane(&own, &found)).unwrap_or(found)
 }
 
 /// The plane of the flat face `value` picks as it is now, in the active component's frame.
@@ -10778,10 +10796,13 @@ fn draft(s: &mut Session, p: &Value) -> Result<Value> {
         v => v.and_then(direction3),
     };
     let square = pl.normal();
-    let pull = given.unwrap_or(square);
+    let own = on_drafted_body(s, &s.model.state(), &neutral, pl, picked.body.as_deref());
     if tangent {
-        cad_geom::tangent_draft::direction(&pl, pull, radians).map_err(|why| bad(cmd, format!("invalid tangent draft `angle` or `pull`: {why}")))?;
+        cad_geom::tangent_draft::direction(&own, given.unwrap_or_else(|| own.normal()), radians)
+            .map_err(|why| bad(cmd, format!("invalid tangent draft `angle` or `pull`: {why}")))?;
     }
+    // One along the face is saved along the face's plane as saved, which it turns with.
+    let pull = given.map_or(square, |given| if own == pl { given } else { solidcraft_doc::draft_plane::turned(own.normal(), &pl, given) });
     let kind = FeatureKind::Draft {
         faces: faces.into_iter().map(FacePick).collect(),
         angle,

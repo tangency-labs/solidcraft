@@ -348,6 +348,15 @@ impl AnchorPaste<'_> {
         anchor.author_path = self.author_path.to_vec();
         Ok(())
     }
+
+    /// An attachment to a face the paste leaves behind, on a feature pasted into another component:
+    /// the face stays, seen from the placement the copy is in. `reframe` takes the original's frame
+    /// into it.
+    fn author(&self, anchor: &mut solidcraft_doc::FaceAnchor, reframe: &solidcraft_doc::Mat) -> Result<()> {
+        anchor.reframe_placement(reframe, &solidcraft_doc::IDENTITY)?;
+        anchor.author_path = self.author_path.to_vec();
+        Ok(())
+    }
 }
 
 /// The body names features after the rolled-back marker give their bodies. A copy pasted at the
@@ -750,10 +759,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         | FeatureKind::Draft { neutral: plane, .. }
         | FeatureKind::PartingDraft { plane, .. } = &mut kind
             && let Some(anchor) = super::sketch::face::anchor_mut(plane)
-            && bodies.contains_key(&anchor.target.body)
-            && sketches.contains_key(&anchor.target.origin_feature)
         {
-            anchors.apply(anchor, "plane", &mut notices)?;
+            if bodies.contains_key(&anchor.target.body) && sketches.contains_key(&anchor.target.origin_feature) {
+                anchors.apply(anchor, "plane", &mut notices)?;
+            } else if f.component != comp {
+                anchors.author(anchor, frame)?;
+            }
         }
         // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
         if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {

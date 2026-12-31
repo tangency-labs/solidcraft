@@ -1274,3 +1274,141 @@ fn picks_in_a_turned_component_are_followed_where_the_part_is() {
         assert!(rel(got, want) < 1e-6, "{degrees}: {got} against {want}");
     }
 }
+
+/// A 20 × 20 bar from x = 0 to 110 drafted by `angles` (degrees) away from a plane at x = `at`: beyond
+/// it, and before it. The integral of (20 − 2 d tan a)² over the distance d from the plane.
+fn parted_bar(at: f64, angles: [f64; 2]) -> f64 {
+    let half = |h: f64, degrees: f64| {
+        let t = degrees.to_radians().det_tan();
+        400.0 * h - 40.0 * t * h * h + 4.0 / 3.0 * t * t * h * h * h
+    };
+    half(110.0 - at, angles[0]) + half(at, angles[1])
+}
+
+/// The same bar with one side drafted 5° about a plane at x = `at`, as [`drafted_block`].
+fn drafted_bar(at: f64) -> f64 {
+    let wedge = |from: f64| from * from / 2.0 * 20.0 * 5f64.to_radians().det_tan();
+    110.0 * 400.0 + wedge(at) - wedge(110.0 - at)
+}
+
+/// A draft and a parting draft of the bar from (0, 50, 0) to (110, 70, 20), about the end face of
+/// [`growing_block`], with the volume each leaves for the block's length.
+fn bar_drafts() -> [(&'static str, &'static str, Value, fn(f64) -> f64); 2] {
+    [
+        ("solid.draft", "neutral", json!({"faces": [[20, 50, 10]], "body": "Bar", "angle": "5 deg", "name": "Lean"}), drafted_bar),
+        ("solid.parting_draft", "plane", json!({"angle": "3 deg", "angle2": "5 deg", "method": "shrink", "body": "Bar", "name": "Lean"}), |at| {
+            parted_bar(at, [3.0, 5.0])
+        }),
+    ]
+}
+
+fn with(mut p: Value, key: &str, value: Value) -> Value {
+    p[key] = value;
+    p
+}
+
+/// A body an older design keeps moved in its component (`body_offsets`), here by a half turn: its
+/// draft follows the face too, and a parting draft's two angles stay on their sides.
+#[test]
+fn a_draft_of_a_body_moved_in_its_component_follows_the_face() {
+    for (command, key, params, want) in bar_drafts() {
+        let mut s = growing_block();
+        run(&mut s, "solid.box", json!({"length": 110, "width": 20, "height": 20, "corner": [0, -70, 0], "body_name": "Bar"}));
+        let half_turn = solidcraft_doc::rigid(Vec3::new(110.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, PI);
+        s.doc_mut().body_offsets.insert("Bar".into(), half_turn);
+        s.refresh();
+        let made = run(&mut s, command, with(params, key, json!({"face": [40, 15, 10]})));
+        assert!(made["note"].is_null() && made["warning"].is_null(), "{command}: {made}");
+        assert!(rel(body_volume(&s, "Bar"), want(40.0)) < 1e-6, "{command}: {} against {}", body_volume(&s, "Bar"), want(40.0));
+        make_60_long(&mut s);
+        assert!(rel(body_volume(&s, "Bar"), want(60.0)) < 1e-6, "{command}: {} against {}", body_volume(&s, "Bar"), want(60.0));
+    }
+}
+
+/// The draft of a body in another component placed elsewhere keeps the plane the face has now, and
+/// says so; one asked for a fixed plane, by the face or in numbers, has nothing to say.
+#[test]
+fn a_draft_that_cannot_follow_the_face_says_so() {
+    let fixed = json!({"face": [40, 15, 10], "fixed": true});
+    let numbers = json!({"origin": [40, 0, 0], "normal": [1, 0, 0]});
+    for (command, key, params, want) in bar_drafts() {
+        for (plane, says) in [(json!({"face": [40, 15, 10]}), true), (fixed.clone(), false), (numbers.clone(), false)] {
+            let mut s = growing_block();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+            run(&mut s, "solid.box", json!({"length": 110, "width": 20, "height": 20, "corner": [0, 50, 0], "body_name": "Bar"}));
+            // Placed 5 up: elsewhere, and still beside the block.
+            let occurrence = s.doc.occurrence_of(part).unwrap().id;
+            run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 5]}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            s.param_check = solidcraft_engine::schema::ParamCheck::Strict;
+            let made = run(&mut s, command, with(params.clone(), key, plane.clone()));
+            let told = [&made["warning"], &made["note"]].iter().any(|v| v.to_string().contains("in another component"));
+            assert_eq!(told, says, "{command} {plane}: {made}");
+            make_60_long(&mut s);
+            assert!(rel(body_volume(&s, "Bar"), want(40.0)) < 1e-6, "{command} {plane}: {}", body_volume(&s, "Bar"));
+        }
+    }
+}
+
+/// Copied without the block into a part, or from a part into the root, a draft goes on following the
+/// block's face from where the copy is.
+#[test]
+fn a_draft_pasted_into_another_component_follows_the_face_left_behind() {
+    for (command, key, params, want) in bar_drafts() {
+        for (from_part, turned) in [(false, false), (false, true), (true, false)] {
+            let mut s = growing_block();
+            let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+            if turned {
+                let occurrence = s.doc.occurrence_of(part).unwrap().id;
+                run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}));
+            }
+            let place = |in_part: bool| if in_part { json!(part) } else { json!("root") };
+            run(&mut s, "component.activate", json!({"component": place(from_part)}));
+            run(&mut s, "solid.box", json!({"length": 110, "width": 20, "height": 20, "corner": [0, 50, 0], "body_name": "Bar", "name": "Rail"}));
+            run(&mut s, command, with(params.clone(), key, json!({"face": [40, 15, 10]})));
+            run(&mut s, "timeline.copy", json!({"features": ["Rail", "Lean"]}));
+            run(&mut s, "component.activate", json!({"component": place(!from_part)}));
+            run(&mut s, "timeline.paste", json!({}));
+            for x in [40.0, 60.0] {
+                run(&mut s, "parameters.change", json!({"name": "len", "expression": format!("{x} mm")}));
+                assert!(
+                    s.model.results.iter().all(|r| r.error.is_none()),
+                    "{command}, from part {from_part}, turned {turned}: {:?}",
+                    s.model.results
+                );
+                let st = s.world_state().unwrap();
+                let bars: Vec<f64> =
+                    st.bodies.iter().filter(|b| b.name.starts_with("Bar")).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+                assert_eq!(bars.len(), 2, "{command}");
+                assert!(
+                    bars.iter().all(|v| rel(*v, want(x)) < 1e-6),
+                    "{command}, from part {from_part}, turned {turned}: {bars:?} against {}",
+                    want(x)
+                );
+            }
+        }
+    }
+}
+
+/// A pattern copied with the axis its direction follows runs along the copy of that axis: turning the
+/// original changes the original alone.
+#[test]
+fn a_pattern_copied_with_its_axis_follows_the_copied_axis() {
+    let mut s = Session::default();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [10, 0, 0]}, "name": "Way"}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 0, 0], "body_name": "Cube", "name": "Made"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Cube"], "dir1": [1, 0, 0], "dir1_ref": {"axis": "Way"}, "count1": 2, "spacing1": 20, "name": "Row"}),
+    );
+    run(&mut s, "timeline.copy", json!({"features": ["Way", "Made", "Row"]}));
+    run(&mut s, "timeline.paste", json!({"translate": [0, 0, 50]}));
+    let copies = |s: &Session, z: f64| [Vec3::new(20.5, 0.5, z), Vec3::new(0.5, 20.5, z)].map(|at| cube_at(s, at));
+    assert_eq!([copies(&s, 0.5), copies(&s, 50.5)], [[1, 0], [1, 0]]);
+    let turned = json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 10, 0]}});
+    run(&mut s, "timeline.redefine", json!({"feature": "Way", "command": "construct.axis.two_points", "params": turned}));
+    let [original, copy] = [copies(&s, 0.5), copies(&s, 50.5)];
+    assert_eq!(copy, [1, 0], "the copy still runs along its own axis");
+    assert_eq!(original, [0, 1], "the original turns with its axis");
+}

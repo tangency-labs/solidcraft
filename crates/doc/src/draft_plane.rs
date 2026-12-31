@@ -38,9 +38,15 @@ pub fn resolve(
 /// turns with the face; any other, and one with a plane that follows no face, stays as given.
 pub fn pull(plane: &PlaneRef, now: &Plane, pull: Vec3) -> Vec3 {
     let PlaneRef::Face { plane: saved, anchor: Some(_), .. } = plane else { return pull };
+    turned(saved.normal(), now, pull)
+}
+
+/// `pull` turned with a plane whose normal was `was` and that is `now`: along its normal, or against
+/// it, when it was before; as given otherwise.
+pub fn turned(was: Vec3, now: &Plane, pull: Vec3) -> Vec3 {
     // Along the face's normal, or against it, but for the rounding of the frames both were mapped
     // through.
-    match cad_geom::vector::parallel_sense(pull.into(), saved.normal().into(), 1e-7, f64::MIN_POSITIVE) {
+    match cad_geom::vector::parallel_sense(pull.into(), was.into(), 1e-7, f64::MIN_POSITIVE) {
         (true, Some(against)) => now.normal() * if against { -1.0 } else { 1.0 },
         _ => pull,
     }
