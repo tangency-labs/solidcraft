@@ -1413,10 +1413,18 @@ fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest)
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return run_request(app, ctx, req);
     }
-    let before = app.session.design_revision();
+    let works_in = |app: &SolveApp| req.chat_turn.as_ref().and_then(|turn| crate::agent_chat::turn_target_tab(app, turn));
+    let (before, began_in) = (app.session.design_revision(), works_in(app));
     let mut out = run_request(app, ctx, req);
     if let Outcome::Done(reply) = &mut out {
-        say_revisions(reply, before, app.session.design_revision());
+        // An assistant's new design can open behind the one shown. Its next command runs there, and
+        // counts from that design's revision.
+        let moved_to = works_in(app).filter(|tab| Some(*tab) != began_in && *tab != app.docs.current_tab());
+        let after = match moved_to.and_then(|tab| app.docs.slot_for_tab_mut(tab)) {
+            Some(slot) => slot.session.design_revision(),
+            None => app.session.design_revision(),
+        };
+        say_revisions(reply, before, after);
     }
     out
 }

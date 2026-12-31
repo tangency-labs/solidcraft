@@ -598,25 +598,36 @@ fn call_went_back(chat: &mut AgentChat, now: Seen, back: bool, holds: impl Fn(u6
     }
 }
 
-/// A call's request to go back names no design, and the message may work in another tab since: the
-/// design to send it on to. Not when the design at hand (`session`) has a checkpoint of that
-/// number too: which one is meant is not known then.
-fn sent_home(chat: &mut AgentChat, session: &solidcraft_engine::Session, req: &ControlRequest) -> Option<solidcraft_control::DesignGuard> {
-    let to = gate::goes_back(&req.method, &req.params)?;
-    let backend = chat.backend.as_ref()?;
-    let c = chat.turn.as_mut()?.call.as_mut().filter(|c| c.checkpoint == to && !c.is_in(session))?;
+/// A call's request to go back names no design, and the message may work in another tab since:
+/// send `req` on to the design the call began in. Not when the design at hand (`session`) has a
+/// checkpoint of that number too: which one is meant is not known then.
+///
+/// # Errors
+/// Why it may not run: that design was changed by anyone else since the call's last step there.
+fn send_home(chat: &mut AgentChat, session: &solidcraft_engine::Session, req: &mut ControlRequest) -> Result<(), String> {
+    let Some(to) = gate::goes_back(&req.method, &req.params) else { return Ok(()) };
+    let Some(backend) = chat.backend.as_ref() else { return Ok(()) };
+    let call = chat.turn.as_mut().and_then(|turn| turn.call.as_mut());
+    let Some(c) = call.filter(|c| c.checkpoint == to && !c.is_in(session)) else { return Ok(()) };
     if backend.tool_call() != Some(c.call) && !backend.call_left_behind(c.call) {
-        return None;
+        return Ok(());
     }
-    let guard = if names_document(req) {
-        c.home_named(&req.params)?.guard.clone()
-    } else {
-        let home = c.home.as_ref().filter(|home| home.held && !session.checkpoints().any(|id| id == to))?;
-        home.guard.clone()
-    };
-    c.changed_meanwhile |= c.home.as_ref().is_some_and(|home| home.seen != c.seen);
+    let named = names_document(req);
+    let home = if named { c.home_named(&req.params) } else { c.home.as_ref().filter(|home| home.held && !session.checkpoints().any(|id| id == to)) };
+    let Some(Home { guard, seen, .. }) = home.cloned() else { return Ok(()) };
+    c.changed_meanwhile |= seen != c.seen;
+    if !named && req.params["params"]["forget"] != true {
+        if c.changed_meanwhile {
+            c.refused = true;
+            return Err(format!("{} the design was changed in the meantime (external edit detected)", solidcraft_control::NOT_RUN));
+        }
+        // The revision the call sends along is the one its last step left, in the other design.
+        req.params["params"]["expected_revision"] = json!(c.seen.revision);
+    }
     c.sent_home = true;
-    Some(guard)
+    req.params["document"] = json!(guard.document_id);
+    req.design_guard = Some(guard);
+    Ok(())
 }
 
 /// The Assistant's command opened a new design beside the one shown: the call it is part of leaves
@@ -4956,9 +4967,9 @@ fn pump_tools_for(
             // What runs after the gate is what the gate decided on: the registered command ids.
             gate::canonicalize(&req.method, &mut req.params);
         }
-        if let Some(guard) = sent_home(chat, session, &req) {
-            req.params["document"] = json!(guard.document_id);
-            req.design_guard = Some(guard);
+        if let Err(why) = send_home(chat, session, &mut req) {
+            refuse(req, why);
+            continue;
         }
         let undo_len = session.undo.len();
         // The agent's own mode (#19571): in plan mode nothing in the design changes; after a plan

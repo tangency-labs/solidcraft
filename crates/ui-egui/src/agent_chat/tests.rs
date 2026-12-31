@@ -988,6 +988,22 @@ fn answered_in_time(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Va
     }
 }
 
+/// A step of a script as `run_script` takes it (`OwnSteps`): it starts from the revision the step
+/// before it `left`, or the script would take it for someone else's change and never go back.
+fn own_step(app: &mut SolveApp, tx: &Sender<ControlRequest>, command: Value, left: &mut u64) {
+    let reply = answered_in_time(app, tx, command.clone());
+    assert_eq!(reply["ok"], true, "{command}: {reply}");
+    assert_eq!(reply["revisions"]["before"], json!(left), "{command}: {reply}");
+    *left = reply["revisions"]["after"].as_u64().unwrap();
+}
+
+/// [`restore`] with the revision the script's last step `left`, as `run_script` sends it.
+fn restore_from(checkpoint: &Value, left: u64) -> Value {
+    let mut back = restore(checkpoint);
+    back["params"]["expected_revision"] = json!(left);
+    back
+}
+
 /// The features of the open designs, in the order of their tabs.
 fn features_by_tab(app: &SolveApp) -> Vec<usize> {
     crate::documents::open_sessions(app).iter().map(|s| s.doc.features.len()).collect()
@@ -998,30 +1014,52 @@ fn features_by_tab(app: &SolveApp) -> Vec<usize> {
 /// looking, and the new one stays open: nothing in it is lost, and the chat counts only what went.
 #[test]
 fn a_stopped_script_goes_back_in_the_tab_it_began_in() {
-    for shared in [false, true] {
-        for follow in [false, true] {
-            for look_back in [false, true] {
-                let case = format!("shared {shared}, follow {follow}, look back {look_back}");
-                let (mut app, tx, _, taken) = app_in_a_script(2);
-                app.preferences.agent_shared_session = shared;
-                app.preferences.agent_follow_opened_tabs = follow;
-                let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
-                assert_eq!(new["ok"], true, "{case}: {new}");
-                assert_eq!(answered_in_time(&mut app, &tx, boxed(0.0))["ok"], true, "{case}");
-                assert_eq!(features_by_tab(&app), [2, 1], "{case}");
-                cancel(&mut app);
-                if look_back {
-                    crate::documents::switch(&mut app, 0);
-                }
-                let back = answered_in_time(&mut app, &tx, restore(&taken));
-                assert_eq!(back["ok"], true, "{case}: {back}");
-                assert_eq!(features_by_tab(&app), [0, 1], "{case}");
-                frame(&mut app);
-                crate::documents::switch(&mut app, usize::from(follow));
-                end_turn(&mut app);
-                assert_eq!(notices(&app), ["Stopped, 2 steps undone", "The new design stays open in its own tab."], "{case}");
-            }
+    let flags = [false, true];
+    for (shared, follow, look_back, says) in
+        flags.into_iter().flat_map(|a| flags.into_iter().flat_map(move |b| flags.into_iter().flat_map(move |c| flags.map(|d| (a, b, c, d)))))
+    {
+        let case = format!("shared {shared}, follow {follow}, look back {look_back}, says its revision {says}");
+        let (mut app, tx, _, taken) = app_in_a_script(2);
+        let mut left = app.session.design_revision();
+        app.preferences.agent_shared_session = shared;
+        app.preferences.agent_follow_opened_tabs = follow;
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
+        own_step(&mut app, &tx, boxed(0.0), &mut left);
+        assert_eq!(features_by_tab(&app), [2, 1], "{case}");
+        cancel(&mut app);
+        if look_back {
+            crate::documents::switch(&mut app, 0);
         }
+        let back = answered_in_time(&mut app, &tx, if says { restore_from(&taken, left) } else { restore(&taken) });
+        assert_eq!(back["ok"], true, "{case}: {back}");
+        assert_eq!(features_by_tab(&app), [0, 1], "{case}");
+        frame(&mut app);
+        crate::documents::switch(&mut app, usize::from(follow));
+        end_turn(&mut app);
+        assert_eq!(notices(&app), ["Stopped, 2 steps undone", "The new design stays open in its own tab."], "{case}");
+    }
+}
+
+/// A script that fails by itself in its new tab, without Stop, goes back in the design it began in
+/// too. With a change of the user's there the steps stay, also when it does not know its revision.
+#[test]
+fn a_script_that_fails_in_a_new_tab_goes_back_in_the_tab_it_began_in() {
+    for (changed, says) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("changed {changed}, says its revision {says}");
+        let (mut app, tx, _, taken) = app_in_a_script(1);
+        let mut left = app.session.design_revision();
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
+        own_step(&mut app, &tx, boxed(0.0), &mut left);
+        if changed {
+            app.docs.slot_mut(0).unwrap().session.execute("solid.box", &boxed(80.0)["params"]).unwrap();
+        }
+        let back = answered_in_time(&mut app, &tx, if says { restore_from(&taken, left) } else { restore(&taken) });
+        assert_eq!(back["ok"], !changed, "{case}: {back}");
+        if changed {
+            // What `run_script` tells its model by.
+            assert!(back["error"].as_str().is_some_and(|e| e.contains("external edit detected")), "{case}: {back}");
+        }
+        assert_eq!(features_by_tab(&app), [if changed { 2 } else { 0 }, 1], "{case}");
     }
 }
 
@@ -1031,13 +1069,13 @@ fn a_stopped_script_goes_back_in_the_tab_it_began_in() {
 fn a_stopped_script_leaves_a_design_the_user_changed_in_another_tab() {
     for (command, params) in [("solid.box", boxed(80.0)["params"].clone()), ("form.prototype.create", json!({"primitive": "box", "size": 4}))] {
         let (mut app, tx, _, taken) = app_in_a_script(1);
-        let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
-        assert_eq!(new["ok"], true, "{new}");
+        let mut left = app.session.design_revision();
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
         let first = &mut app.docs.slot_mut(0).unwrap().session;
         first.execute(command, &params).unwrap();
         let (design, form) = (first.doc.clone(), first.form_revision());
         cancel(&mut app);
-        let refused = answered_in_time(&mut app, &tx, restore(&taken));
+        let refused = answered_in_time(&mut app, &tx, restore_from(&taken, left));
         assert!(refused["error"].as_str().is_some_and(|e| e.starts_with(solidcraft_control::NOT_RUN)), "{command}: {refused}");
         let first = &app.docs.slot_mut(0).unwrap().session;
         assert!(Arc::ptr_eq(&first.doc, &design) && first.form_revision() == form, "{command}");
@@ -1058,15 +1096,15 @@ fn a_stopped_call_lets_go_of_what_it_holds_in_the_tab_it_began_in() {
     for (count, changed) in [(1, false), (2, false), (1, true), (2, true)] {
         let case = format!("holds {count}, changed {changed}");
         let (mut app, tx, taken) = app_in_a_call_that_holds(count);
-        let new = answered_in_time(&mut app, &tx, json!({"command": "file.new", "params": {}}));
-        assert_eq!(new["ok"], true, "{case}: {new}");
-        assert_eq!(answered_in_time(&mut app, &tx, boxed(0.0))["ok"], true, "{case}");
+        let mut left = app.session.design_revision();
+        own_step(&mut app, &tx, json!({"command": "file.new", "params": {}}), &mut left);
+        own_step(&mut app, &tx, boxed(0.0), &mut left);
         if changed {
             app.docs.slot_mut(0).unwrap().session.execute("solid.box", &boxed(80.0)["params"]).unwrap();
         }
         cancel(&mut app);
         let (own, around) = taken.split_last().unwrap();
-        let back = answered_in_time(&mut app, &tx, restore(own));
+        let back = answered_in_time(&mut app, &tx, restore_from(own, left));
         assert_eq!(back["ok"], !changed, "{case}: {back}");
         for id in taken.iter().rev().filter(|id| changed || around.contains(id)) {
             let mut forget = restore(id);
