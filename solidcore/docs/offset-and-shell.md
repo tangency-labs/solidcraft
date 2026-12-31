@@ -762,16 +762,19 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   too, or no edge had, or the body was no manifold solid, it is made of a copy of the part with that
   corner at the touch (`offset_executive/dip_corners.rs`): a corner of a flat side, a cylinder that
   dips through it by `g` within the tolerance, and a plane across both, that lies within
-  `sqrt(g (2 r - g))` of the touch, half the way from one crossing to the other. A short edge between
-  two such corners goes, and the edges at the corner run on along the line or the conic they were
-  pieces of; no surface moves. Where the post's seam ends at that corner, or between the two
-  crossings, it is turned to the post's far side first and stays there in the shell. No copy is made where any other edge ends at
-  the corner. The shell without ended edges is kept where no hollow is lost and the wall is nowhere
-  thinner than asked. The copy's is kept on the same terms, but where the post stands on an open
-  face its wall is asked only on the post's own side of that face (`post_wall_kept`): it is the
-  ordinary shell of the same part within the tolerance, and under a sloping open face that runs
-  nearer to the post beside its ring, as the flush post's does. A fault elsewhere on the
-  part stays refused (`a_large_post_barely_proud_under_an_open_sloping_top_shells`,
+  `sqrt(g (2 r - g))` of the touch, half the way from one crossing to the other. The short edges
+  between the two crossings go, also where a vertex between them parts them, and the edges at the
+  corner run on along the line or the conic they were pieces of; no surface moves. Where the
+  post's seam ends at that corner, or between the two crossings, it is turned to the post's far
+  side once the corner is at the touch, and stays there in the shell
+  (`the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner`). No copy is made where
+  any other edge ends at the corner. The shell without ended edges is kept where no hollow is lost
+  and the wall is nowhere thinner than asked. The copy's is kept on the same terms, but where the
+  post stands on an open face its wall is asked only on the post's own side of that face
+  (`post_wall_kept`): it is the ordinary shell of the same part within the tolerance, and under a
+  sloping open face that runs nearer to the post beside its ring, as the flush post's does. A
+  fault elsewhere on the part stays refused
+  (`a_large_post_barely_proud_under_an_open_sloping_top_shells`,
   `the_reported_sloping_block_with_a_barely_proud_post_shells`).
   Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
   offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.

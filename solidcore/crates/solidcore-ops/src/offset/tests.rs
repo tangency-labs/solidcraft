@@ -20544,7 +20544,8 @@ fn the_reported_sloping_block_shells_at_walls_of_many_sizes() {
 /// solidcraft#43318: the reported part with the post's own seam at the corner it shares with the
 /// side and the top: on the touch, which faces -x, and on either of the lines where the post
 /// crosses the side, `sqrt(g (2 r - g))` from it for a post `g` proud. A seam bounds nothing, so
-/// the volume is the same.
+/// the volume is the same. The two lines are taken on the part's mirror image as well, where the
+/// touch faces +x.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner() {
@@ -20561,6 +20562,9 @@ fn the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner() {
     for wall in [45.0863, 32.0, 20.0] {
         for seam in [PI, PI - half, PI + half] {
             wrong.extend(reported_block_wrong(wall, out, seam, false, &level));
+        }
+        for seam in [half, -half] {
+            wrong.extend(reported_block_wrong(wall, out, seam, true, &level));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

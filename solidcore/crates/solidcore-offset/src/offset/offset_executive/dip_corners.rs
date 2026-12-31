@@ -5,8 +5,8 @@
 //! lines `w = sqrt(r^2 - d^2)` to either side of the nearest line, the touch. Where it stands proud
 //! by `r - d` within the body's tolerance, all the plane between the two is within the tolerance of
 //! the cylinder, and the part is the one with the post flush. A boolean can still leave the corner
-//! with a third plane, such as an open top, at one of the two crossings, or leave both with a short
-//! edge from the one to the other. On a large part `w` is far more than the tolerance (0.011 for a
+//! with a third plane, such as an open top, at one of the two crossings, or leave both with short
+//! edges from the one to the other. On a large part `w` is far more than the tolerance (0.011 for a
 //! radius of 60 and 1e-6).
 //!
 //! An inward offset shrinks the cylinder's radius and so moves its two crossings towards the touch,
@@ -17,20 +17,25 @@
 //! corner at the touch has neither fault: the touch is the one point that stays put in every offset,
 //! and the flush post's corner is there.
 //!
-//! So [`at_touches`] makes a copy of the body with each such corner at its touch. The short edge goes,
-//! and the edges at the corner are drawn again: they are pieces of the line and the conic in which
-//! the third plane cuts the side and the cylinder, so they run on along the curve they were on and
-//! no surface moves. A corner is one only by the geometry above: nothing here is a width of its own.
+//! So [`at_touches`] makes a copy of the body with each such corner at its touch. The short edges
+//! go, and the edges at the corner are drawn again: they are pieces of the line and the conic in
+//! which the third plane cuts the side and the cylinder, so they run on along the curve they were on
+//! and no surface moves. A corner is one only by the geometry above: nothing here is a width of its own.
 //! It is for a shell refused in one of those two ways, and for no other.
 //!
-//! The post's own seam can end at such a corner, or between the two crossings. It is a line of the
-//! cylinder, and with one end moved it would be none. So it is turned to the far side of the post
-//! first ([`turn_seam_away`]), which moves no point of the body. It stays there: put back, it would
-//! meet the post's edge beside the corner and leave a piece of that edge as short as the one taken
-//! out. A body where any other edge ends at such a corner is left alone.
+//! The post's own seam can end at such a corner, or between the two crossings. A boolean needs a
+//! vertex where it ends, so what lies between the crossings can then be more than one short edge, on
+//! any two of the three faces: every one of them goes ([`short_edges`]). The seam is a line of the
+//! cylinder, and with one end moved it would be none. So once the corner is at the touch the seam is
+//! turned to the far side of the post ([`turn_seam_away`]), which moves no point of the body. It is
+//! turned after the corner has moved, not before: a turn joins the two edges that are left where the
+//! old seam ended, and there has to be the one corner by then, with the ends of three edges or more,
+//! and no vertex on its own beside it. The seam stays there: put back, it would meet the post's
+//! edge beside the corner and leave a piece of that edge as short as those taken out. A body where
+//! any other edge ends at such a corner is left alone.
 //!
-//! Bounds: no recursion; each vertex is looked at once before a seam is turned and once after, each
-//! pair of such corners once.
+//! Bounds: no recursion; each vertex is looked at once before a corner moves and once after a seam is
+//! turned, each pair of such corners once, and each vertex between two crossings once.
 
 use core::f64::consts::PI;
 
@@ -147,34 +152,12 @@ impl AtTouches {
 /// Those of listing `source`'s topology, of copying and editing it, of turning a post's seam, and
 /// of the trimming check of the faces at the moved corners.
 pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouches>> {
-    let mut corners = corners_of(k, source)?;
+    let corners = corners_of(k, source)?;
     if corners.is_empty() {
         return Ok(None);
     }
     let mut body = source.clone_standing_for_self_keeping_definitions()?;
-    let mut turned: Vec<FaceId> = Vec::new();
-    for corner in &corners {
-        let post = corner.faces[1];
-        if turned.contains(&post) || !seam_ends_beside(&body, corner)? {
-            continue;
-        }
-        if !turn_seam_away(k, &mut body, post, corner.touch)? {
-            return Ok(None);
-        }
-        turned.push(post);
-    }
-    if !turned.is_empty() {
-        // the turn takes the old seam's ends out where they only cut an edge in two
-        body.refresh_cached_topology();
-        corners = corners_of(k, &body)?;
-        for corner in &corners {
-            // it was turned from one such corner to another, on the far side of the post
-            if seam_ends_beside(&body, corner)? {
-                return Ok(None);
-            }
-        }
-    }
-    let Some(moves) = moves(&body, &corners)? else {
+    let Some(moves) = moves(k, &body, &corners)? else {
         return Ok(None);
     };
     if moves.is_empty() {
@@ -196,10 +179,38 @@ pub(super) fn at_touches(k: &mut Kernel, source: &Brep) -> Result<Option<AtTouch
             });
         }
     }
-    for (corner, short) in moves {
+    // the posts whose seam has to go, each with the touch it goes from
+    let mut turns: Vec<(FaceId, Point3)> = Vec::new();
+    for corner in &corners {
+        let post = corner.faces[1];
+        if !turns.iter().any(|&(f, _)| f == post) && seam_ends_beside(&body, corner)? {
+            turns.push((post, corner.touch));
+        }
+    }
+    for (corner, short) in &moves {
         k.check_cancelled(OP)?;
-        if !move_corner(k, &mut body, &corner, short)? {
+        if !move_corner(k, &mut body, corner, short)? {
             return Ok(None);
+        }
+    }
+    for &(post, touch) in &turns {
+        if !turn_seam_away(k, &mut body, post, touch)? {
+            return Ok(None);
+        }
+    }
+    if !turns.is_empty() {
+        // the turn takes the old seam's ends out where they only cut an edge in two
+        body.refresh_cached_topology();
+        for corner in corners_of(k, &body)? {
+            // it was turned from one such corner to another, on the far side of the post
+            if seam_ends_beside(&body, &corner)? {
+                return Ok(None);
+            }
+        }
+    }
+    for (corner, _) in &moves {
+        for f in corner.faces {
+            check(k, &mut body, f)?;
         }
     }
     Ok(Some(AtTouches { body, posts }))
@@ -218,27 +229,30 @@ fn corners_of(k: &Kernel, b: &Brep) -> Result<Vec<Corner>> {
 /// Whether a seam of `corner`'s post ends at the corner or elsewhere between the two crossings: an
 /// edge with the post's face on both sides, one of its ends as near to the same touch as a corner.
 fn seam_ends_beside(b: &Brep, corner: &Corner) -> Result<bool> {
-    let [side, post, _] = corner.faces;
-    let Some(flat) = b.face(side)?.surface.as_ref().and_then(plane_equation) else {
-        return Ok(false);
-    };
+    let post = corner.faces[1];
     for e in face4::edges(b, post, None, false, None)? {
         if edge::faces(b, e, None)?.as_slice() != [post] {
             continue;
         }
         let (from, to) = edge::start_end_vertices(b, e)?;
         for v in [from, to].into_iter().flatten() {
-            if v == corner.vertex {
-                return Ok(true);
-            }
-            let at = vertex::point(b, v)?;
-            let beside = touch_beside(at, flat, corner.post, corner.across, b.tolerance());
-            if beside.is_some_and(|touch| touch.distance(corner.touch) <= b.tolerance()) {
+            if v == corner.vertex || beside(b, corner, v)? {
                 return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+/// Whether the vertex `v` of `b` lies at `corner` or elsewhere between the two crossings there.
+fn beside(b: &Brep, corner: &Corner, v: VertexId) -> Result<bool> {
+    let side = corner.faces[0];
+    let Some(flat) = b.face(side)?.surface.as_ref().and_then(plane_equation) else {
+        return Ok(false);
+    };
+    let at = vertex::point(b, v)?;
+    let touch = touch_beside(at, flat, corner.post, corner.across, b.tolerance());
+    Ok(touch.is_some_and(|touch| touch.distance(corner.touch) <= b.tolerance()))
 }
 
 /// Whether `a` and `b` are one cylinder within `tolerance`.
@@ -332,59 +346,91 @@ fn touch_beside(
     Some(at - off / rate * line)
 }
 
-/// A corner that moves, and the short edge that goes with its move.
-type Move = (Corner, Option<EdgeId>);
+/// A corner that moves, and the short edges that go with its move ([`short_edges`]).
+type Move = (Corner, Vec<EdgeId>);
 
-/// Which of `corners` move, each with the short edge that goes with its move; `None` where two
-/// corners share a touch and no one short edge joins them, as the two ends of a strip of the post
-/// that has a face of its own do.
-fn moves(b: &Brep, corners: &[Corner]) -> Result<Option<Vec<Move>>> {
+/// Which of `corners` move, each with the short edges that go with its move; `None` where two
+/// corners share a touch and no short edges join them, as the two ends of a strip of the post that
+/// has a face of its own do, or where short edges run round in a ring.
+fn moves(k: &Kernel, b: &Brep, corners: &[Corner]) -> Result<Option<Vec<Move>>> {
     let mut found: Vec<Move> = Vec::new();
     let mut taken: Vec<VertexId> = Vec::new();
     for (i, corner) in corners.iter().enumerate() {
         if taken.contains(&corner.vertex) {
             continue;
         }
+        let Some((short, reached)) = short_edges(k, b, corner)? else {
+            return Ok(None);
+        };
         let mut same = corners.iter().skip(i + 1).filter(|other| {
             other.faces == corner.faces && other.touch.distance(corner.touch) <= b.tolerance()
         });
-        let short = match (same.next(), same.next()) {
-            (None, _) => None,
-            (Some(other), None) => {
-                let Some(short) = edge_between(b, corner, other.vertex)? else {
-                    return Ok(None);
-                };
-                taken.push(other.vertex);
-                Some(short)
-            }
-            _ => return Ok(None),
-        };
+        if same.any(|other| !reached.contains(&other.vertex)) {
+            return Ok(None);
+        }
+        taken.extend(reached);
         // a corner already there is left as it is
         let size = 1.0 + corner.touch.max_dimension();
         let off = vertex::point(b, corner.vertex)?.distance(corner.touch);
-        if short.is_some() || off > EFF_ZERO * size {
+        if !short.is_empty() || off > EFF_ZERO * size {
             found.push((*corner, short));
         }
     }
     Ok(Some(found))
 }
 
-/// The one edge between `corner`'s side and post from its vertex to `other`.
-fn edge_between(b: &Brep, corner: &Corner, other: VertexId) -> Result<Option<EdgeId>> {
-    let [side, post, _] = corner.faces;
-    let mut found = None;
-    for e in vertex::edges(b, corner.vertex, None)? {
-        if edge::other_vertex(b, e, Some(corner.vertex))? != Some(other)
-            || !between(b, e, side, post)?
-        {
-            continue;
+/// The edges between two crossings that lead from `corner` to every vertex they reach, and those
+/// vertices, the corner's first. Each edge comes after those that lead to it, so that taking them
+/// out one after the other into the corner's vertex finds it at one end every time. `None` where two
+/// of them lead to one vertex.
+fn short_edges(
+    k: &Kernel,
+    b: &Brep,
+    corner: &Corner,
+) -> Result<Option<(Vec<EdgeId>, Vec<VertexId>)>> {
+    let mut short: Vec<EdgeId> = Vec::new();
+    let mut reached = vec![corner.vertex];
+    let mut next = 0;
+    while let Some(&v) = reached.get(next) {
+        next += 1;
+        for e in vertex::edges(b, v, None)? {
+            if short.contains(&e) || !is_short(k, b, corner, e)? {
+                continue;
+            }
+            match edge::other_vertex(b, e, Some(v))? {
+                Some(other) if !reached.contains(&other) => {
+                    reached.push(other);
+                    short.push(e);
+                }
+                _ => return Ok(None),
+            }
         }
-        if found.is_some() {
-            return Ok(None);
-        }
-        found = Some(e);
     }
-    Ok(found)
+    Ok(Some((short, reached)))
+}
+
+/// Whether the edge `e` of `b` lies between two of `corner`'s faces and runs from one place between
+/// the two crossings there to another, and not the long way round the post: its middle is no
+/// farther from the touch than its ends are.
+fn is_short(k: &Kernel, b: &Brep, corner: &Corner, e: EdgeId) -> Result<bool> {
+    let faces = edge::faces(b, e, None)?;
+    if faces.len() != 2 || !faces.iter().all(|f| corner.faces.contains(f)) {
+        return Ok(false);
+    }
+    let (Some(from), Some(to)) = edge::start_end_vertices(b, e)? else {
+        return Ok(false);
+    };
+    if !beside(b, corner, from)? || !beside(b, corner, to)? {
+        return Ok(false);
+    }
+    let record = b.edge(e)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(false);
+    };
+    let middle = curve.evaluate_point(k, record.interval.evaluate(0.5))?;
+    let from = vertex::point(b, from)?.distance(corner.touch);
+    let to = vertex::point(b, to)?.distance(corner.touch);
+    Ok(middle.distance(corner.touch) <= from.max(to) + b.tolerance())
 }
 
 /// Whether the edge `e` of `b` lies between the faces `f` and `g` and no other.
@@ -393,24 +439,24 @@ fn between(b: &Brep, e: EdgeId, f: FaceId, g: FaceId) -> Result<bool> {
     Ok(faces.len() == 2 && faces.contains(&f) && faces.contains(&g))
 }
 
-/// Puts `corner` of `b` at its touch: takes out the edge `short` to the corner at the other crossing,
-/// if there is one, and ends the edges that are left at the touch. `false` where one of them is no
-/// piece of the line or the conic it should be; `b` is then half done, and an error leaves it so
-/// too: the caller works on a copy.
-fn move_corner(
-    k: &mut Kernel,
-    b: &mut Brep,
-    corner: &Corner,
-    short: Option<EdgeId>,
-) -> Result<bool> {
+/// Puts `corner` of `b` at its touch: takes out the edges `short` between the two crossings, in their
+/// order, and ends the edges that are left at the touch. A seam of the post that ends there keeps its
+/// line, for the caller to turn away. `false` where another edge is no piece of the line or the
+/// conic it should be; `b` is then half done, and an error leaves it so too: the caller works on a
+/// copy.
+fn move_corner(k: &mut Kernel, b: &mut Brep, corner: &Corner, short: &[EdgeId]) -> Result<bool> {
     let v = corner.vertex;
+    let [side, post, across] = corner.faces;
     let drawn = edit_brep(k, b, |k, b, scope| {
         let env = &mut *scope.env;
-        if let Some(short) = short {
-            squeeze_edge(k, b, env, short, v)?;
+        for &e in short {
+            squeeze_edge(k, b, env, e, v)?;
         }
         let mut drawn = Vec::new();
         for e in vertex::edges(b, v, None)? {
+            if edge::faces(b, e, None)?.as_slice() == [post] {
+                continue;
+            }
             let Some(curve) = ended_at_touch(k, b, corner, e)? else {
                 return Ok(None);
             };
@@ -446,12 +492,17 @@ fn move_corner(
         }
     }
     vertex::refresh_tolerance(b, v, false)?;
-    for f in corner.faces {
-        let tolerance = b.face(f)?.tolerance;
-        // makes the trims the edit took away
-        check_face(k, b, f, tolerance, None, false)?;
+    // the post's face is not whole until its seam is turned: the caller checks it then
+    for f in [side, across] {
+        check(k, b, f)?;
     }
     Ok(true)
+}
+
+/// The trimming check of the face `f` of `b`, which makes the trims an edit took away.
+fn check(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<()> {
+    let tolerance = b.face(f)?.tolerance;
+    check_face(k, b, f, tolerance, None, false)
 }
 
 /// The curve of the edge `e` at `corner`, run on or cut back along the line or the conic it is a
