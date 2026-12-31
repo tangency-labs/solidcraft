@@ -3002,6 +3002,128 @@ fn a_parameter_line_uses_the_end_span_and_leaves_an_interior_knot_to_its_caller(
     assert!(s.spline_line_derivatives([0.0, 0.0], [1.0, -1.0]).is_none());
 }
 
+/// Where a face's boundary runs along a knot, the partials are those of the span on the face's
+/// side. The bilinear sheet `(x(u), 0, v)`, `x` through -1, 0 and 2 at `u` = -1, 0 and 1, has
+/// `S_u = (1, 0, 0)` below the knot `u = 0` and `(2, 0, 0)` above it. Its natural normal is
+/// `x × z = -y`, so a boundary running up (+z) has the face on its left at lower `x`. The strip
+/// over the triangle (0, 0), (4, 0), (0, 3), closed in `u` over [0, 3], leaves its first corner
+/// along (4, 0) and comes back to it along (0, -3), so its ends are such a knot.
+#[test]
+fn partials_kept_at_a_knot_are_those_of_the_faces_side() {
+    let sheet = |u_knots: Vec<f64>, row: &[[f64; 2]]| {
+        SurfaceEval::new(&Surface::Spline {
+            u_knots,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: row
+                .iter()
+                .map(|&[x, y]| vec![[x, y, 0.0], [x, y, 1.0]])
+                .collect(),
+        })
+        .unwrap()
+    };
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    // `S_u` on the kept side, the same whichever way the line across the boundary is walked.
+    let su = |s: &SurfaceEval, u: f64, run: Vec3| {
+        let (_, across, _) = s.derivs(u, 0.5).unwrap();
+        let [there, back] =
+            [across, -across].map(|w| s.partials_kept([u, 0.5], run, w).map(|d| d[1][0]));
+        assert_eq!(there, back, "{u}");
+        there
+    };
+    let open = sheet(
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        &[[-1.0, 0.0], [0.0, 0.0], [2.0, 0.0]],
+    );
+    // A parameter a rounding off the knot, on either side of it, is at the knot.
+    for u in [-1e-13, 0.0, 1e-13] {
+        assert_eq!(su(&open, u, up), Some(Vec3::new(1.0, 0.0, 0.0)), "{u}");
+        assert_eq!(su(&open, u, -up), Some(Vec3::new(2.0, 0.0, 0.0)), "{u}");
+    }
+    // Inside a span and at an open end there is no knot to choose a side of.
+    for u in [-1.0, -0.5, 0.5, 1.0] {
+        assert_eq!(su(&open, u, up), None, "{u}");
+    }
+    // The same sheet with its `u` starting at 2^20 reads the same: a boundary 5e-4 past the knot is
+    // inside the span, and one a few units in the last place (2^-32) off it is at the knot.
+    let start = f64::from(1 << 20);
+    let far = sheet(
+        [-1.0, -1.0, 0.0, 1.0, 1.0].map(|u| start + u).to_vec(),
+        &[[-1.0, 0.0], [0.0, 0.0], [2.0, 0.0]],
+    );
+    for (s, start) in [(&open, 0.0), (&far, start)] {
+        for u in [-5e-4, 5e-4] {
+            assert_eq!(su(s, start + u, up), None, "{start} + {u}");
+        }
+        let near = 1.0 / f64::from(1_u32 << 31);
+        for u in [-near, 0.0, near] {
+            let at = if start == 0.0 { u * 1e-4 } else { start + u };
+            for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+                let d = su(s, at, run).unwrap();
+                assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{at}: {d:?}");
+            }
+        }
+    }
+    // Of two knots within rounding of each other, neither side reads the sliver between them,
+    // where `x` runs 5 a unit: 1 a unit below both and (2 - 5e-10) / (1 - 1e-10) above.
+    let sliver = sheet(
+        vec![-1.0, -1.0, 0.0, 1e-10, 1.0, 1.0],
+        &[[-1.0, 0.0], [0.0, 0.0], [5e-10, 0.0], [2.0, 0.0]],
+    );
+    for u in [0.0, 5e-11, 1e-10] {
+        for (run, speed) in [(up, 1.0), (-up, 2.0)] {
+            let d = su(&sliver, u, run).unwrap();
+            assert!(d.dist(Vec3::new(speed, 0.0, 0.0)) < 1e-9, "{u}: {d:?}");
+        }
+    }
+    // A boundary that crosses the knot has the face on both sides of it.
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    for run in [x, x + up] {
+        assert!(open.partials_kept([0.0, 0.5], run, up).is_none());
+    }
+
+    let closed = sheet(
+        vec![0.0, 0.0, 1.0, 2.0, 3.0, 3.0],
+        &[[0.0, 0.0], [4.0, 0.0], [0.0, 3.0], [0.0, 0.0]],
+    );
+    let (first, last) = (Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, -3.0, 0.0));
+    // The seam from its first side, where the normal is -y, and from its last, where it is -x:
+    // running up, the face is on the last span's side of both.
+    for u in [0.0, 3.0] {
+        assert_eq!(su(&closed, u, up), Some(last), "{u}");
+        assert_eq!(su(&closed, u, -up), Some(first), "{u}");
+    }
+}
+
+/// A second knot that crosses the boundary is read alike from both sides of it. The sheet
+/// `(x(u) + v, f(v), v)`, `x` through -1, 0 and 2 at `u` = -1, 0 and 1 and `f` 0 below `v = 0` and
+/// `v^2` above it, has skew parameter lines: into the face at lower `u`, `v` grows, and into the
+/// one at higher `u` it falls. `S_u` is that of each face's own side; `S_vv` jumps from 0 to
+/// `(0, 2, 0)` along `v = 0`, inside both faces, and is the plain reading's for both.
+#[test]
+fn partials_kept_read_a_knot_across_the_boundary_alike_from_both_sides() {
+    let sheet = SurfaceEval::new(&Surface::Spline {
+        u_knots: vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        v_knots: vec![-1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0],
+        points: [-1.0, 0.0, 2.0]
+            .iter()
+            .map(|x| {
+                [(-1.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (1.0, 1.0)]
+                    .map(|(v, f)| [x + v, f, v])
+                    .to_vec()
+            })
+            .collect(),
+    })
+    .unwrap();
+    let (run, along) = (Vec3::new(1.0, 0.0, 1.0), Vec3::new(1.0, 0.0, -1.0));
+    let plain = sheet.partials(0.0, 0.0).unwrap()[0][2];
+    assert_eq!(plain, Vec3::new(0.0, 2.0, 0.0));
+    for (run, speed) in [(run, 1.0), (-run, 2.0)] {
+        let d = sheet.partials_kept([0.0, 0.0], run, along).unwrap();
+        assert_eq!(d[1][0], Vec3::new(speed, 0.0, 0.0), "{run:?}");
+        assert_eq!(d[0][2], plain, "{run:?}");
+    }
+}
+
 /// Spline knots retain their own domain when a trim window is unwrapped by a period.
 #[test]
 fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
@@ -3076,5 +3198,115 @@ fn a_foot_is_where_the_point_lies_off_the_surface_along_its_normal() {
     assert_eq!(
         cylinder.is_foot(uv, q + n * 3.0 + t * 0.5, 1e-9),
         Some(false)
+    );
+}
+
+/// `spline_circle_centre_may_reach` never rules out a pick within reach of the centre the kernel
+/// reads a rational spline's circle with, down to arcs so short that three points hardly place it,
+/// and wherever the record is placed; it rules out picks well off a well-placed centre, straight
+/// splines and splines the kernel takes for no circle.
+#[test]
+fn a_spline_circles_centre_is_never_ruled_out_within_reach() {
+    use super::circle::spline_circle_centre_may_reach;
+    use crate::curve::ellipse::Ellipse;
+    use crate::curve::from_parameters::from_parameters;
+    let k = crate::kernel::Kernel::default();
+    let mut seed = 44908u64;
+    let mut unit = move || {
+        seed = seed
+            .wrapping_mul(0x5851_F42D_4C95_7F2D)
+            .wrapping_add(0x1405_7B7E_F767_814F);
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let (mut circles, mut short, mut left_out) = (0, 0, 0);
+    for _ in 0..4000 {
+        let radius = det::powf(10.0, 4.0 * unit() - 1.0);
+        let turn = det::powf(10.0, -6.5 * unit()) * 2.5;
+        let from = TAU * unit();
+        let place = det::powf(10.0, 4.0 * unit());
+        let mut near =
+            |s: f64| Vec3::new(s * (unit() - 0.5), s * (unit() - 0.5), s * (unit() - 0.5));
+        let (o, x) = (near(place), near(1.0).normalized().unwrap());
+        let y = x.cross(near(1.0)).normalized().unwrap();
+        let on = |t: f64, r: f64| o + x * (r * det::cos(t)) + y * (r * det::sin(t));
+        let w = det::cos(0.5 * turn);
+        let row = |p: Vec3, w: f64| [p.x * w, p.y * w, p.z * w, w];
+        let rows = [
+            row(on(from, radius), 1.0),
+            row(on(from + 0.5 * turn, radius / w), w),
+            row(on(from + turn, radius), 1.0),
+        ];
+        let reach = 1e-3 * (1.0 + radius);
+        // The record placed by a move along `by`: the kernel reads the moved one.
+        let by = near(place);
+        let moved = rows.map(|h| {
+            [
+                h[0] + by.x * h[3],
+                h[1] + by.y * h[3],
+                h[2] + by.z * h[3],
+                h[3],
+            ]
+        });
+        let record = Curve::RationalSpline {
+            knots: knots.to_vec(),
+            homogeneous: moved.to_vec(),
+        };
+        let curve = from_parameters(&k, &record, [0.0, 1.0]).unwrap().curve;
+        let Some(circle) = Ellipse::is_nurb_curve_circle(&k, &curve, None).unwrap() else {
+            continue;
+        };
+        circles += 1;
+        short += usize::from(turn < 1e-4);
+        let centre = circle.canonical().position.origin();
+        for _ in 0..4 {
+            let p = centre + near(1.1 * reach);
+            let picks = [p - by, p];
+            assert!(
+                p.dist(centre) > reach
+                    || spline_circle_centre_may_reach(&knots, &rows, &picks, reach),
+                "radius {radius}, turn {turn}, {:e} off",
+                p.dist(centre)
+            );
+        }
+        // Where the arc is long enough to place its centre, the arc itself is out of its reach.
+        if turn > 1e-2 {
+            let p = on(from, radius) + by;
+            assert!(!spline_circle_centre_may_reach(
+                &knots,
+                &rows,
+                &[p - by],
+                reach
+            ));
+            left_out += 1;
+        }
+        // The same circle on a form of degree 3 is no circle to the kernel.
+        let mid = |a: [f64; 4], b: [f64; 4]| std::array::from_fn(|i| (a[i] + 2.0 * b[i]) / 3.0);
+        let raised = [
+            rows[0],
+            mid(rows[0], rows[1]),
+            mid(rows[2], rows[1]),
+            rows[2],
+        ];
+        let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        assert!(!spline_circle_centre_may_reach(
+            &cubic,
+            &raised,
+            &[centre - by],
+            reach
+        ));
+        // A straight spline is left out, by its rounding too.
+        let (a, b) = (on(from, radius), o);
+        let line = [row(a, 1.0), row(a + (b - a) * 0.37, 0.8), row(b, 1.0)];
+        assert!(!spline_circle_centre_may_reach(
+            &knots,
+            &line,
+            &[a, b],
+            reach
+        ));
+    }
+    assert!(
+        circles > 2000 && short > 500 && left_out > 500,
+        "{circles}, {short}, {left_out}"
     );
 }
