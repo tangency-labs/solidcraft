@@ -657,6 +657,8 @@ pub fn wide_form_button(ui: &mut Ui, label: &str, primary: bool, enabled: bool) 
 pub struct HeaderActions<'a> {
     /// Right to left: OK, Apply, Cancel (those with a label).
     slots: Vec<(Action, &'a str, egui::Rect)>,
+    /// OK destroys something: it is drawn red, as in the footer.
+    danger: bool,
 }
 
 impl<'a> HeaderActions<'a> {
@@ -678,7 +680,13 @@ impl<'a> HeaderActions<'a> {
             slots.push((kind, label, rect));
             x = (rect.left() - t.space_4).max(band.left());
         }
-        Self { slots }
+        Self { slots, danger: false }
+    }
+
+    /// Draw OK as an action that destroys something ([`Footer::danger`]).
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
+        self
     }
 
     /// Where the buttons start; `right` when there are none.
@@ -699,7 +707,7 @@ impl<'a> HeaderActions<'a> {
             solidcraft_ui_registry::publish_count("dialog:apply:enabled", f64::from(valid && ui.is_enabled()));
         }
         let mut action = if ui.is_enabled() { keyboard(ui.ctx(), ok_enabled) } else { Action::None };
-        let look = ActionLook::new(ok_enabled, valid, None, false);
+        let look = ActionLook::new(ok_enabled, valid, None, self.danger);
         let padding = Tokens::get().space_8;
         for (kind, label, rect) in &self.slots {
             let builder = egui::UiBuilder::new()

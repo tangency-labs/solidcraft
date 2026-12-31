@@ -1978,6 +1978,8 @@ impl Session {
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
         let shown = self.model.state();
         let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        // The placement of the body whose face the sketch is on: its other placements hold nothing.
+        let mut face_on: Option<(&str, &[u64])> = None;
         let mut plane = plane;
         loop {
             match plane {
@@ -1993,15 +1995,22 @@ impl Session {
                 // so none is taken from the view.
                 PlaneRef::Face { anchor: None, .. } => return none,
                 PlaneRef::Face { anchor: Some(anchor), .. } => {
-                    kept.insert(anchor.target.body.as_str());
+                    face_on = Some((anchor.target.body.as_str(), anchor.path.as_slice()));
                     break;
                 }
                 _ => break,
             }
         }
         for link in &made.links {
-            kept.extend(link.source.bodies());
+            // The edges a sketch projects by itself are those of the face it is on, where it is placed.
+            let of_its_face = link.auto_face && face_on.is_some_and(|(body, _)| link.source.bodies() == [body]);
+            if !of_its_face {
+                kept.extend(link.source.bodies());
+            }
         }
+        // Held in every placement: an attachment or a link names the body, not where it is placed.
+        let kept_everywhere = kept.clone();
+        kept.extend(face_on.map(|(body, _)| body));
         let mut removed = std::collections::BTreeSet::new();
         // The placements a later Remove takes out, with everything inside them.
         let mut taken_out = std::collections::BTreeSet::new();
@@ -2047,13 +2056,19 @@ impl Session {
             return removed;
         }
         // A component's bodies are shown once per placement, each under its own name.
-        self.doc
-            .body_frames_with_source(&shown)
-            .into_iter()
-            .filter(|(_, source, _, path, _)| {
-                removed.contains(source) || (!kept.contains(source.as_str()) && path.iter().any(|o| taken_out.contains(o)))
-            })
-            .map(|(world, ..)| world)
+        let frames = self.doc.body_frames_with_source(&shown);
+        // A face whose placement isn't known, or isn't there any more, holds all of its body's.
+        let placed = |(body, on): &(&str, &[u64])| frames.iter().any(|(_, source, _, path, _)| source == body && path == on);
+        let on_one = face_on.filter(placed);
+        let holds = |source: &str, path: &[u64]| match on_one {
+            _ if kept_everywhere.contains(source) => true,
+            Some(on) if on.0 == source => on.1 == path,
+            _ => kept.contains(source),
+        };
+        frames
+            .iter()
+            .filter(|(_, source, _, path, _)| removed.contains(source) || (path.iter().any(|o| taken_out.contains(o)) && !holds(source, path)))
+            .map(|(world, ..)| world.clone())
             .collect()
     }
 

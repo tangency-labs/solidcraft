@@ -31472,6 +31472,11 @@ fn body_index_for_placement(doc: &Document, st: &ModelState, n: &str, path: Opti
     st.bodies.iter().position(|b| b.name == n)
 }
 
+/// The name a Pattern of bodies gives its copy number `i` by its `template`.
+pub(crate) fn numbered_copy_name(template: &str, i: u64) -> String {
+    template.replace("{i}", &i.to_string()).replace("{j}", "1").trim().to_string()
+}
+
 /// Diagnostic error for one or more unresolved source bodies in a body pattern.
 fn missing_pattern_bodies_error(missing: &[String]) -> DocError {
     let Some(first) = missing.first() else {
@@ -31895,7 +31900,7 @@ fn pattern_bodies(
                 .ok()
                 .and_then(|offset| start.checked_add(offset))
                 .ok_or_else(|| DocError::Invalid("body_name_start index overflow".into()))?;
-            let name = template.replace("{i}", &i.to_string()).replace("{j}", "1").trim().to_string();
+            let name = numbered_copy_name(template, i);
             if !taken.insert(name.clone()) {
                 return Err(DocError::Invalid(format!("Body name `{name}` is already in use")));
             }

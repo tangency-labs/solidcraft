@@ -9494,7 +9494,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
         // Deleting waits for the check that says what else goes, for the picks as they are now.
-        Kind::Delete(_) => apply_commands(app, &d).is_ok() && crate::dialogs_delete::ready(app),
+        Kind::Delete(_) => apply_commands(app, &d).is_ok() && crate::dialogs_delete::ready(app, &d),
         // OK waits for values the engine takes; the drawing says why it does not.
         Kind::ShaftSpline(_) => built.unwrap_or_else(|| apply_commands(app, &d).is_ok()),
         // A browser worker can refuse a display transfer limit while OK can still build the
@@ -9735,6 +9735,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Some(crate::ui_kit::Action::Cancel) => cancel = true,
             _ => {}
         }
+    }
+    // Something changed in the window in the frame its button was pressed: that isn't checked yet.
+    if ok && matches!(d.kind, Kind::Delete(_)) && !crate::dialogs_delete::ready(app, &d) {
+        ok = false;
     }
     app.viewport.corner_ok = ok_enabled;
     // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
@@ -11792,7 +11796,7 @@ fn run_primed(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
 }
 
 /// Answer the open Delete window now (`ui.confirm`): delete, or leave everything. `None` when it
-/// isn't open; its refusal keeps it open.
+/// isn't open; its refusal keeps it open, as does a check of what is picked that isn't in yet.
 pub(crate) fn answer_delete(app: &mut SolveApp, accept: bool) -> Option<Result<(), String>> {
     if app.applying.is_some() {
         return None;
@@ -11802,6 +11806,10 @@ pub(crate) fn answer_delete(app: &mut SolveApp, accept: bool) -> Option<Result<(
         app.dialog = Some(d);
         cancel(app);
         return Some(Ok(()));
+    }
+    if let Err(why) = crate::dialogs_delete::not_yet(app, &d) {
+        app.dialog = Some(d);
+        return Some(Err(why));
     }
     let run = run_primed(app, &d);
     match &run {

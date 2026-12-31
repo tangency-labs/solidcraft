@@ -568,6 +568,115 @@ fn an_open_tool_keeps_its_place() {
     assert!(h.app.dialog.is_none(), "no icon stands for both");
 }
 
+/// Going to Faces from a round hole's rim picks its wall, however shallow and wide the hole is: the
+/// pick is on the wall, not on its axis, where the floor is nearer.
+#[test]
+fn a_rim_goes_to_the_wall_of_a_shallow_hole() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [20, 20, 8], "radius": 15, "height": 5, "operation": "cut", "name": "Pocket"})).unwrap();
+    let rim = crate::dialogs::edge_sel(&h.app.session, crate::dialogs::Vec3::new(35.0, 20.0, 10.0)).expect("the rim");
+    h.app.session.selection = vec![rim];
+    crate::delete::delete_selection(&mut h.app);
+    h.frames_after_preview(4);
+    assert_eq!(on(&h), Some(What::Features));
+    click(&mut h, "dialog:ui.select:delete.face");
+    let [Sel::Face { point, .. }] = &picked(&h)[..] else { panic!("one face: {:?}", picked(&h)) };
+    let (x, y) = (point.x - 20.0, point.y - 20.0);
+    let from_axis = (x * x + y * y).sqrt();
+    assert!((from_axis - 15.0).abs() < 1e-6 && point.z > 8.0 && point.z < 10.0, "on the wall: {point:?}");
+    click(&mut h, "dialog:ok");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let world = h.app.session.world_state().unwrap();
+    let volume = world.bodies[0].measure().unwrap().volume;
+    assert!((volume - 16_000.0).abs() < 1.0, "the pocket is gone: {volume}");
+}
+
+/// The arrow keys go along the icons, one after another: the keyboard stays on the row.
+#[test]
+fn the_arrow_keys_go_along_the_icons() {
+    let mut h = plate_and_pegs();
+    h.app.session.selection = vec![face(&h, [13.0, 10.0, 5.0])];
+    h.app.start("face.delete");
+    h.frames_after_preview(4);
+    // Whether the keyboard is on the icon chosen now.
+    let on_the_icons = |h: &Harness| {
+        let focused = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id));
+        focused.zip(crate::scenario::handle_at("dialog:ui.select")).is_some_and(|(focused, at)| focused.interact_rect.contains(at))
+    };
+    // Tab goes to what is below the picks first, and Shift+Tab from there back to the icons.
+    h.step(&json!({"key": "Tab"})).unwrap();
+    for _ in 0..12 {
+        if on_the_icons(&h) {
+            break;
+        }
+        h.step(&json!({"key": "Tab", "shift": true})).unwrap();
+    }
+    assert!(on_the_icons(&h), "the keyboard reaches the icons: {:?}", h.ctx.memory(|m| m.focused()));
+    for next in [What::Bodies, What::Components, What::Features] {
+        h.step(&json!({"key": "ArrowRight"})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(on(&h), Some(next));
+        assert!(on_the_icons(&h), "the keyboard stays on them: {next:?}");
+    }
+}
+
+/// Remove with everything selected by Select All, which names no body itself, takes them all.
+#[test]
+fn remove_takes_every_body_of_select_all() {
+    let mut h = plate_and_pegs();
+    h.app.session.selection.clear();
+    h.app.session.selection_all_bodies = true;
+    assert!(h.app.session.all_bodies_selected());
+    h.app.start("solid.remove");
+    h.frames_after_preview(4);
+    assert_eq!((on(&h), picked(&h).len()), (Some(What::Bodies), 4));
+    click(&mut h, "dialog:ok");
+    assert_eq!((shown(&h), failing(&h).len()), (0, 0));
+}
+
+/// `ui.confirm` deletes nothing that wasn't checked: after a change in the window it waits for the
+/// check of the new picks, and with nothing picked it says so. The window stays open meanwhile.
+#[test]
+fn ui_confirm_waits_for_the_check_of_what_is_picked_now() {
+    let mut h = two_parts();
+    let (a, b) = (placement(&h, "A"), placement(&h, "B"));
+    delete(&mut h, json!({"occurrences": [b]}));
+    let features = h.app.session.doc.features.len();
+    let pick = |h: &mut Harness, items: Vec<Sel>| h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+    pick(&mut h, vec![Sel::Occurrence { path: vec![a] }]);
+    let early = h.call("ui.confirm", json!({"accept": true}));
+    assert!(early["ok"] == false && early.to_string().contains("still checking"), "{early}");
+    pick(&mut h, Vec::new());
+    let empty = h.call("ui.confirm", json!({"accept": true}));
+    assert!(empty["ok"] == false && empty.to_string().contains("select components first"), "{empty}");
+    assert!(form(&h).is_some() && h.app.session.doc.features.len() == features, "nothing went, and the window is open");
+    pick(&mut h, vec![Sel::Occurrence { path: vec![a] }]);
+    h.frames_after_preview(4);
+    assert_eq!(h.call("ui.confirm", json!({"accept": true}))["ok"], true);
+    assert!(h.app.dialog.is_none() && !h.app.session.doc.occurrences.iter().any(|o| o.id == a));
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == b), "what was picked first stays");
+}
+
+/// With a confirmation card up as well, `ui.confirm` reads and answers the window, and then the
+/// card; the card's own buttons answer the card. A window opened later replaces a card.
+#[test]
+fn the_window_is_answered_before_a_card() {
+    let mut h = two_parts();
+    let (a, b) = (placement(&h, "A"), placement(&h, "B"));
+    delete(&mut h, json!({"occurrences": [b]}));
+    let card = |h: &Harness| h.app.menu.confirm.as_ref().map(|c| c.params["occurrences"].clone());
+    // Asked for while the window is open: OnB fails without B, and the window's place is taken.
+    let both = json!({"occurrences": [a, b]});
+    delete(&mut h, both.clone());
+    assert!(form(&h).is_some() && card(&h) == Some(both["occurrences"].clone()));
+    assert!(h.call("ui.confirm", json!({}))["result"]["pending"].get("remove").is_some(), "the window is read");
+    assert_eq!(h.call("ui.confirm", json!({"accept": false}))["ok"], true);
+    assert!(form(&h).is_none() && card(&h).is_some(), "the window was answered");
+    delete(&mut h, json!({"occurrences": [b]}));
+    assert!(form(&h).is_some() && card(&h).is_none(), "the new window replaces the card");
+}
+
 /// `ui.confirm` reads and answers the window as it does the confirmation, and says so when there is
 /// nothing to answer.
 #[test]

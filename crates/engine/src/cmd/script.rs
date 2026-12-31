@@ -1709,8 +1709,17 @@ pub(crate) fn remap_replay_refs(value: &mut Value, components: &BTreeMap<u64, u6
     }
     match value {
         Value::Object(o) => {
+            // A Remove lists the placements it takes out by id. (A Pattern's `occurrences` are not
+            // placements of the design.)
+            let removes = o.get("type").and_then(Value::as_str) == Some("remove");
             for (key, v) in o.iter_mut() {
                 match key.as_str() {
+                    "occurrences" if removes => {
+                        for slot in v.as_array_mut().into_iter().flatten() {
+                            let id = slot.as_u64().ok_or_else(|| not_supported("a reference to an item this design does not have"))?;
+                            *slot = json!(mapped(occurrences, id)?);
+                        }
+                    }
                     "component" => {
                         if let Value::Number(n) = v {
                             let id = n.as_u64().ok_or_else(|| not_supported("a reference to an item this design does not have"))?;

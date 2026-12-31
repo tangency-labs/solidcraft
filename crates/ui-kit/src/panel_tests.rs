@@ -1014,16 +1014,29 @@ fn feature_frame_with(
     collapsed: Option<&mut bool>,
     events: Vec<egui::Event>,
 ) -> (bool, Action) {
+    feature_frame_drawn(ctx, (placement, false), rows, valid, collapsed, events).0
+}
+
+/// [`feature_frame_with`], OK drawn as one that destroys something where `danger` is set, with what
+/// was drawn.
+fn feature_frame_drawn(
+    ctx: &egui::Context,
+    (placement, danger): (DialogButtons, bool),
+    rows: usize,
+    valid: bool,
+    collapsed: Option<&mut bool>,
+    events: Vec<egui::Event>,
+) -> ((bool, Action), egui::FullOutput) {
     let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
     registry::clear_handles();
     let mut result = (false, Action::None);
     let mut collapsed = collapsed;
-    crate::test_support::raw_frame(ctx, egui::RawInput { screen_rect: Some(vp), events, focused: true, ..Default::default() }, |_| {
+    let output = crate::test_support::raw_frame(ctx, egui::RawInput { screen_rect: Some(vp), events, focused: true, ..Default::default() }, |_| {
         placement.publish(ctx);
         let side = crate::frame::Side::Right;
         let frame = Panel::feature_frame(ctx, crate::LayoutMode::Floating, side);
         let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
-        let panel = Panel::new("Fillet", egui::Id::unique("top_actions"), anchor, vp, side, frame);
+        let panel = Panel::new("Fillet", egui::Id::unique("top_actions"), anchor, vp, side, frame).danger(danger);
         panel.window(ctx).show(ctx, |ui| {
             let heading = FeatureOptions {
                 icon: "fillet",
@@ -1045,7 +1058,27 @@ fn feature_frame_with(
             };
         });
     });
-    result
+    (result, output)
+}
+
+/// OK of a panel that destroys something is red wherever the buttons sit, and only then.
+#[test]
+fn a_destructive_ok_is_red_at_the_top_and_at_the_bottom() {
+    let ctx = crate::test_support::context();
+    let red = Tokens::get().form_error;
+    for placement in [DialogButtons::Top, DialogButtons::Bottom] {
+        for danger in [true, false] {
+            let mut drawn = feature_frame_drawn(&ctx, (placement, danger), 2, true, None, Vec::new()).1;
+            for _ in 0..2 {
+                drawn = feature_frame_drawn(&ctx, (placement, danger), 2, true, None, Vec::new()).1;
+            }
+            let ok = registry::rect_of("dialog:ok").unwrap();
+            let filled = drawn.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == red && ok.expand(2.0).contains_rect(rect.rect) && rect.rect.intersects(ok))
+            });
+            assert_eq!(filled, danger, "{placement:?}");
+        }
+    }
 }
 
 #[test]

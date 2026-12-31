@@ -309,17 +309,22 @@ pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
     app.session.model.result(id)?.state.grown_faces(id).map(solidcraft_engine::doc::GrownFaces::notice)
 }
 
-/// Answer the Delete window or the confirmation (also `ui.confirm`): delete (or remove, where the
-/// window is set to), or keep everything. Whether either was open.
+/// Answer the Delete window, or the confirmation when the window isn't open (also `ui.confirm`):
+/// delete (or remove, where the window is set to), or keep everything. Whether either was open.
 pub fn confirm(app: &mut SolveApp, accept: bool) -> Result<bool, String> {
     if let Some(answered) = crate::dialogs::answer_delete(app, accept) {
         return answered.map(|()| true);
     }
-    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return Ok(false) };
+    Ok(answer_card(app, accept))
+}
+
+/// Answer the confirmation card alone, whatever else is open. Whether it was there.
+fn answer_card(app: &mut SolveApp, accept: bool) -> bool {
+    let Some(p) = app.menu.confirm.take_if(|p| p.session == app.session.uid) else { return false };
     if accept {
         run(app, &p.params, p.kept);
     }
-    Ok(true)
+    true
 }
 
 /// The confirmation card.
@@ -384,9 +389,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     match action {
-        ui_kit::Action::Ok => drop(confirm(app, true)),
-        ui_kit::Action::Cancel => drop(confirm(app, false)),
-        _ if closed => drop(confirm(app, false)),
-        _ => {}
-    }
+        ui_kit::Action::Ok => answer_card(app, true),
+        ui_kit::Action::Cancel => answer_card(app, false),
+        _ => closed && answer_card(app, false),
+    };
 }

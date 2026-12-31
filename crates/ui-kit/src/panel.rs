@@ -218,6 +218,12 @@ impl<'a> TopHeader<'a> {
         Self { icon, title, actions }
     }
 
+    /// Draw OK as an action that destroys something.
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.actions = self.actions.danger(danger);
+        self
+    }
+
     /// The icon (the compute spinner while busy), the title (the compute status while there is
     /// one: the footer that showed it is gone) and the buttons. Returns the action asked for.
     pub fn finish(&self, ui: &mut Ui, icon: &str, title: &str, state: &ComputeStatus, ok_enabled: bool) -> super::Action {
@@ -1186,7 +1192,7 @@ impl<'a> Panel<'a> {
             }
             let mut close = false;
             let top = if !pinned && left.is_none() && DialogButtons::current(ui.ctx()) == DialogButtons::Top {
-                Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close))
+                Some(TopHeader::new(ui, self.ok, heading.apply_label, self.cancel, collapsed.as_deref_mut(), &mut close).danger(self.danger))
             } else {
                 if let Some(collapsed) = collapsed.as_deref_mut() {
                     collapsible_header(ui, heading.icon, heading.title, collapsed, || close = true);

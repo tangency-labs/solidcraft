@@ -168,6 +168,9 @@ fn copied_without(f: &Feature, gone: &BTreeSet<String>, was: &Document, model: &
     *bodies = kept_slots(bodies, count, &stay)?;
     // The names are kept body by body, as many for each. The requests lack the empty ones at the end.
     let names = kept_slots(&f.body_names, count, &stay)?;
+    if let FeatureKind::Pattern { body_name_template: Some(template), body_name_start, .. } = &mut left.kind {
+        *body_name_start = Some(numbered_from(f, template, *body_name_start, count, &stay)?);
+    }
     if f.requested_body_names.len() > f.body_names.len() {
         return None;
     }
@@ -179,6 +182,26 @@ fn copied_without(f: &Feature, gone: &BTreeSet<String>, was: &Document, model: &
     left.body_names = names;
     keep_turn_point(f, &mut left, was, model)?;
     Some(Listed::Fewer(Box::new(left), lost))
+}
+
+/// The number a Pattern that numbers its copies by `template` starts at, once only the bodies `stay`
+/// of its `count` are left, for their copies to keep their names. `None` where no number does:
+/// a body from the middle went, or the copies have other names than the template gives.
+fn numbered_from(f: &Feature, template: &str, start: Option<u64>, count: usize, stay: &[usize]) -> Option<u64> {
+    let (first, last) = (*stay.first()?, *stay.last()?);
+    if last.checked_sub(first)?.checked_add(1)? != stay.len() || f.body_names.is_empty() || !f.body_names.len().is_multiple_of(count) {
+        return None;
+    }
+    let start = start.unwrap_or(1);
+    let numbered = |(slot, name): (usize, &String)| {
+        let number = u64::try_from(slot).ok().and_then(|slot| start.checked_add(slot));
+        number.is_some_and(|i| *name == crate::eval::numbered_copy_name(template, i))
+    };
+    if !f.body_names.iter().enumerate().all(numbered) {
+        return None;
+    }
+    let before = first.checked_mul(f.body_names.len() / count)?;
+    start.checked_add(u64::try_from(before).ok()?)
 }
 
 /// `f`, which takes material from the bodies it names, without those of `gone`. `None` for a

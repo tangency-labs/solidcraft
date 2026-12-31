@@ -1969,8 +1969,9 @@ fn ui_triad(app: &SolveApp) -> Outcome {
 /// `ui.confirm {accept?}`: the Delete window or confirmation.
 fn ui_confirm(app: &mut SolveApp, q: params::Confirm) -> Outcome {
     let Some(a) = q.accept else {
-        let card = app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone());
-        return ok(json!({"pending": card.or_else(|| crate::dialogs_delete::pending(app))}));
+        // The one an answer goes to first.
+        let card = || app.menu.confirm.as_ref().filter(|c| c.session == app.session.uid).map(|c| c.report.clone());
+        return ok(json!({"pending": crate::dialogs_delete::pending(app).or_else(card)}));
     };
     match crate::delete::confirm(app, a) {
         Ok(true) => ok(json!({"accepted": a})),

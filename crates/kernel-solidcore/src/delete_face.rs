@@ -832,11 +832,21 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 /// [`heal_apart`], or the refusal of the whole pick (`refused`) where that does not take it off. A
 /// stop is passed on as the stop, also where the stopped work only looked like no such pick.
 fn apart_or(body: &Body, faces: &[usize], refused: KernelError) -> Result<Body> {
-    match guard("delete face", || heal_apart(body, faces)) {
+    healed_or(refused, || heal_apart(body, faces))
+}
+
+/// What `heal` makes, or `refused` where it makes nothing ([`apart_or`]). `heal` runs further Delete
+/// Faces, which start [`blocking_face`]'s record anew: what it knew of `refused` is put back.
+fn healed_or(refused: KernelError, heal: impl FnOnce() -> Result<Option<Body>>) -> Result<Body> {
+    let told = BLOCKED.with_borrow(Clone::clone);
+    match guard("delete face", heal) {
         Ok(Some(healed)) => Ok(healed),
         Err(e) if stopped() => Err(e),
         Ok(None) if stopped() => Err(crate::watch::cancelled_error("Delete Face")),
-        Ok(None) | Err(_) => Err(refused),
+        Ok(None) | Err(_) => {
+            BLOCKED.with_borrow_mut(|now| *now = told);
+            Err(refused)
+        }
     }
 }
 
@@ -3813,6 +3823,23 @@ mod tests {
         let pick = [chamfers[0], top];
         let (whole, refused) = (super::delete_faces_plain(&shaft, &pick).unwrap_err(), delete_faces(&shaft, &pick).unwrap_err());
         assert_eq!(whole.to_string(), refused.to_string());
+    }
+
+    /// The parts of a pick are deletes of their own, which forget what the whole pick was refused
+    /// over: the refusal that stands still names the face in the way, whether a part was refused or
+    /// the parts came to nothing.
+    #[test]
+    fn the_face_in_the_way_is_known_after_the_parts_were_tried() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(3.0, 2.0, 1.0)).unwrap();
+        let part = || delete_faces(&block, &[0]);
+        let refused = super::blocked(4, "the whole pick");
+        assert!(part().is_err(), "a box doesn't close without a side");
+        assert_eq!(super::blocking_face(&refused), None, "a further Delete Face forgets it");
+        for comes_to_nothing in [false, true] {
+            let heal = || if part().is_err() && comes_to_nothing { Ok(None) } else { part().map(Some) };
+            let stands = super::healed_or(super::blocked(4, "the whole pick"), heal).unwrap_err();
+            assert_eq!((super::blocking_face(&stands), &stands), (Some(4), &refused), "{comes_to_nothing}");
+        }
     }
 
     /// A Delete Face stopped while its parts are looked at gives the stop back, not the refusal of

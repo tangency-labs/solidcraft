@@ -259,13 +259,14 @@ fn remove_bodies_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The bodies, by name: one, or a list of 1 to 10 000.", MAX_STRING_LIST)
 }
 
-/// Remove's `occurrences`: one id or name, or a list of 1 to 10 000.
+/// Remove's `occurrences`: one name, or a list of 1 to 10 000 ids or names.
 fn remove_occurrences<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
     const MESSAGE: &str = "`occurrences` must list occurrences by id or name";
     let list = match Value::deserialize(d)? {
         Value::Null => return Ok(None),
         Value::Array(list) => list,
-        one => vec![one],
+        one @ Value::String(_) => vec![one],
+        _ => return Err(D::Error::custom(whole(MESSAGE))),
     };
     if list.is_empty() || list.len() > MAX_STRING_LIST {
         return Err(D::Error::custom(whole("`occurrences` must list 1 to 10 000 occurrences")));

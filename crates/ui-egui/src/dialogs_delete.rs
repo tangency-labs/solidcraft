@@ -116,6 +116,9 @@ pub struct Form {
     read: Option<u64>,
     /// The feature this window lights in the view, which it puts out again.
     lit: Option<u64>,
+    /// The delete whose check the window was opened with, and the design's revision then: the lists
+    /// shown are that one's until something in the window or the design changes.
+    checked: Option<((&'static str, Value), u64)>,
 }
 
 impl Form {
@@ -133,6 +136,7 @@ impl Form {
             lists: Lists::default(),
             read: None,
             lit: None,
+            checked: None,
         }
     }
 
@@ -183,7 +187,10 @@ fn face_of_edge(s: &Session, world: &std::sync::Arc<ModelState>, body: &str, ind
     if of_latest.next().is_some() {
         return None;
     }
-    let point = crate::canvas::face_middle(world, body, *face)?;
+    // On the face itself: the middle of a hole's wall is on its axis, where another face is nearer.
+    let near = mesh.edges.get(index).map(|line| selection::polyline_mid(line));
+    let on_face = near.and_then(|near| b.body.face_point_clear_of_edges(*face, near, b.body.size() * 1e-2).ok().flatten());
+    let point = on_face.or_else(|| crate::canvas::face_middle(world, body, *face))?;
     Some(Sel::Face { body: body.to_string(), index: *face, point })
 }
 
@@ -329,7 +336,8 @@ pub(crate) fn start(app: &SolveApp, command: &str) -> Option<Dialog> {
     if !matches!(command, "solid.remove" | "face.delete") || app.session.active_sketch.is_some() {
         return None;
     }
-    let picks: Vec<Sel> = app.session.selection.clone();
+    // Select All names no body itself.
+    let picks: Vec<Sel> = app.session.selected_items().unwrap_or_default();
     let removes = command == "solid.remove";
     let fits = starts_on(&app.session, &picks);
     let what = match fits {
@@ -375,6 +383,13 @@ pub(crate) fn open(app: &mut SolveApp, params: &Value, report: Option<&Value>) -
         }
     }
     d.take_preselection(&mut app.session);
+    if report.is_some()
+        && let Kind::Delete(form) = &mut d.kind
+    {
+        form.checked = command(app, form, &items).ok().map(|asked| (asked, app.session.revision));
+    }
+    // The window is about the delete asked for last; a card still waiting was about another.
+    app.menu.confirm.take_if(|card| card.session == app.session.uid);
     app.view_windows.start_tool_panel(app.docs.current_tab());
     app.dialog = Some(d);
     true
@@ -591,6 +606,22 @@ fn choose(s: &Session, d: &mut Dialog, to: What) {
     d.error = None;
 }
 
+/// Repeat runs what the window is set to now, where it would run one of the window's commands.
+fn repeat_follows(app: &mut SolveApp, form: &Form) {
+    let ours = |(id, _): &(String, String)| matches!(id.as_str(), "solid.remove" | "face.delete" | "timeline.delete");
+    if !app.last_command.as_ref().is_some_and(ours) {
+        return;
+    }
+    let command = match form.what {
+        What::Faces => "face.delete",
+        _ if form.removes() => "solid.remove",
+        _ => "timeline.delete",
+    };
+    if let Some(spec) = solidcraft_engine::find_command(command) {
+        app.last_command = Some((spec.id.into(), spec.label.into()));
+    }
+}
+
 /// The feature in the way of the faces picked, when Delete Face was refused over one face.
 struct Blocked {
     row: Row,
@@ -617,10 +648,33 @@ pub(crate) fn says_refusal(app: &SolveApp, d: &Dialog) -> bool {
     matches!(&d.kind, Kind::Delete(form) if form.what == What::Faces) && d.error.is_none() && app.preview.error.is_some()
 }
 
+/// What the check of the window as `d` has it now came to: `None` until it is in, and for one the
+/// check that is shown was not of (the picks or a choice changed since).
+fn answer<'a>(app: &'a SolveApp, d: &Dialog) -> Option<Result<(), &'a str>> {
+    let answer = app.preview.answer()?;
+    let commands = crate::dialogs::preview_commands(app, d).ok()?;
+    app.preview.answers(&commands, app.session.revision).then_some(answer)
+}
+
 /// Whether what is picked was checked and can go: the button waits for that, so nothing is deleted
 /// before the window has said what else goes.
-pub(crate) fn ready(app: &SolveApp) -> bool {
-    matches!(app.preview.answer(), Some(Ok(())))
+pub(crate) fn ready(app: &SolveApp, d: &Dialog) -> bool {
+    matches!(answer(app, d), Some(Ok(())))
+}
+
+/// Why the window `d` can't be answered with its button now (`ui.confirm`): nothing is picked, what
+/// is picked can't go, or its check isn't in. The check it was opened with counts too.
+pub(crate) fn not_yet(app: &SolveApp, d: &Dialog) -> Result<(), String> {
+    let Kind::Delete(form) = &d.kind else { return Ok(()) };
+    let items = d.inputs.first().map(|i| i.items.as_slice()).unwrap_or_default();
+    let asked = command(app, form, items)?;
+    if form.checked.as_ref().is_some_and(|(checked, revision)| *checked == asked && *revision == app.session.revision) {
+        return Ok(());
+    }
+    match answer(app, d) {
+        Some(answer) => answer.map_err(str::to_string),
+        None => Err("the Delete window is still checking what goes with this".into()),
+    }
 }
 
 /// The rows of one list, as the shared named rows take them.
@@ -638,7 +692,9 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     host.show([Field::choice("delete_what", "ui.select", &mut what, &NAMES).with_icons(&ICONS)]);
     if let Some(to) = WHATS.get(what).filter(|_| what != was) {
         choose(&app.session, d, *to);
-        host.clear_focus();
+        if let Kind::Delete(form) = &d.kind {
+            repeat_follows(app, form);
+        }
     }
     picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
 
@@ -651,7 +707,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
     let checked = if let Kind::Delete(form) = &d.kind {
         if items.is_empty() || matches!(app.preview.answer(), Some(Err(_))) {
             Some(Lists::default())
-        } else if ready(app) && form.read != answered {
+        } else if form.read != answered && ready(app, d) {
             Some(lists_of_preview(app, form, &items))
         } else {
             None
@@ -686,6 +742,7 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         form.with_failing = false;
         form.lists = Lists::default();
         form.read = None;
+        repeat_follows(app, form);
     }
 
     let (mut on_also, mut on_fails, mut on_images, mut on_blocked) = (None, None, None, None);
@@ -750,7 +807,7 @@ pub(crate) fn applied(app: &mut SolveApp, form: &mut Form) {
     }
     form.base = (Some(form.what), Vec::new());
     form.derived.clear();
-    (form.read, form.lit) = (None, None);
+    (form.read, form.lit, form.checked) = (None, None, None);
 }
 
 /// What `ui.confirm` reports while the window is open: the last check's reply, or an empty one

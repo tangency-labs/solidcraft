@@ -986,8 +986,11 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     s.doc_mut().forget_input_marks(&gone_inputs);
     let (gone_bodies, left): (Vec<_>, Vec<_>) =
         feature_bodies.into_iter().flat_map(|(id, names)| names.into_iter().map(move |name| (id, name))).partition(|(id, _)| gone_ids.contains(id));
-    let mut deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
-    deleted_bodies.extend(dropped.copies);
+    // The copies a pattern no longer makes: `left` still has their names, from before the delete.
+    if !dropped.copies.is_empty() {
+        s.doc_mut().forget_bodies(&dropped.copies);
+    }
+    let deleted_bodies: std::collections::BTreeSet<String> = gone_bodies.iter().map(|(_, name)| name.clone()).collect();
     if !deleted_bodies.is_empty() {
         let surviving: std::collections::BTreeSet<String> =
             left.into_iter().map(|(_, name)| name).chain(s.doc.body_components.keys().cloned()).collect();

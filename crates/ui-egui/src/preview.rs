@@ -428,6 +428,8 @@ pub struct PreviewState {
     running_loft: bool,
     /// The key of the inputs last polled ([`PreviewState::answer`] says whether they built).
     polled: Option<u64>,
+    /// What the Delete window asked for when its inputs were last polled ([`PreviewState::answers`]).
+    polled_delete: Option<u64>,
     /// The inputs whose refusal was dropped when the inputs moved on. [`PreviewState::shown_key`]
     /// still names them, so the last shown result stays while the new inputs compute; a return
     /// to them computes them again, so the refusal neither vanishes nor reads as built.
@@ -618,6 +620,12 @@ impl PreviewState {
         Some(self.error.as_deref().map_or(Ok(()), Err))
     }
 
+    /// Whether [`PreviewState::answer`] is about the Delete window's `commands` on the design at
+    /// `revision`: they can have changed since the last poll.
+    pub(crate) fn answers(&self, commands: &[(String, Value)], revision: u64) -> bool {
+        self.polled_delete == Some(asked_key(commands, revision))
+    }
+
     /// The boxes the ground shadow lies under in place of the replaced bodies ([`Built::casts`]);
     /// `None` where the design's bodies keep their shadows, as before a rolled-back feature.
     pub(crate) fn shadow_casts(&self) -> Option<&[Aabb3]> {
@@ -770,6 +778,7 @@ impl PreviewState {
         self.plugin_inputs = None;
         self.shown_key = None;
         self.polled = None;
+        self.polled_delete = None;
         self.dropped_refusal = None;
         self.error = None;
         self.refused = None;
@@ -1476,6 +1485,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         key = h.finish();
     }
     let stream_key = stream_key(&cmds, app.session.revision, colors);
+    let deletes = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Delete(_)));
+    let asked = deletes.then(|| asked_key(&cmds, app.session.revision));
     let tool = as_new_body(&cmds).is_some() && joined.is_none();
     // What poses the preview, and the design it was computed against: a reader of the pose knows
     // what posed it and which design it belongs to.
@@ -1497,6 +1508,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.note_inputs(key, now);
     pv.poll(key, stream_key);
+    pv.polled_delete = asked;
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
@@ -1720,6 +1732,14 @@ fn job_key(cmds: &[(String, Value)], revision: u64, colors: Colors) -> u64 {
     serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
     revision.hash(&mut h);
     format!("{colors:?}").hash(&mut h);
+    h.finish()
+}
+
+/// `cmds` on the design at `revision`, whatever colours they are drawn in.
+fn asked_key(cmds: &[(String, Value)], revision: u64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(cmds).unwrap_or_default().hash(&mut h);
+    revision.hash(&mut h);
     h.finish()
 }
 

@@ -880,7 +880,8 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // The bodies that went, by the names they had: what a front end lists as a deleted feature's.
     let deleted_bodies: Vec<String> = {
         let (was, is) = (before.state(), s.model.state());
-        was.bodies.iter().filter(|b| is.body(&b.name).is_none()).map(|b| b.name.clone()).collect()
+        let left = is.bodies_by_name();
+        was.bodies.iter().filter(|b| !left.contains_key(b.name.as_str())).map(|b| b.name.clone()).collect()
     };
     // Every occurrence that went, alone or with its component, as `deleted` names the features.
     let left: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();

@@ -1202,13 +1202,16 @@ When you delete a component or the feature that made a body, a feature that does
 several bodies keeps working on the bodies that are left: a **Move**, **Align** or **Remove**, a
 **Scale** about a fixed point, a cut or a hole that does not split the bodies you picked, and a
 pattern, mirror or moved copy of bodies that does not join them. A **Move**, **Align**, **Scale** or
-**Remove** that listed only the deleted bodies goes with them. A feature that is made of the deleted
+**Remove** that listed only the deleted bodies goes with them. A **Move** that turns the bodies about
+their common centre keeps that point too, but while the history is rolled back before it, it can't,
+and it fails. A feature that is made of the deleted
 body, such as a **Combine** or a sketch on its face, fails.
 
 For bodies and components, **Action** chooses between **Delete** and **Remove**. Delete takes the
 component and its features, or the feature that made the body, out of the timeline. Remove adds a
-step at the end of the timeline that takes the body or component out from there on. Its features
-stay, so nothing that is built on it fails. Suppress, delete or roll back the **Remove** step to get
+step at the history marker, or at the end of the timeline when it isn't rolled back, that takes the
+body or component out from there on. Its features stay, so nothing before that step fails. With the
+history rolled back, a later feature that needs the body can fail. Suppress, delete or roll back the **Remove** step to get
 it back. Pressing **Delete** on a body removes it. **Remove** is also in the component's right-click
 menu, and in scripts it is `solid.remove` with `occurrences`. It takes out the placement you picked;
 other placements of the same component stay.

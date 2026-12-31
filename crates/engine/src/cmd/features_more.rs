@@ -1508,10 +1508,16 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let active = (s.active_component, s.active_occurrence_path.clone());
     // Work in a part that is taken out goes on in the design, as after its component is deleted.
     let left = s.active_path().iter().any(|id| occurrences.contains(id));
-    let placed_in = (bodies.is_empty() && body_features.is_empty()).then(|| common_parent(s, &occurrences));
+    let placed_in = (!occurrences.is_empty()).then(|| {
+        let parent = common_parent(s, &occurrences);
+        let body_elsewhere = bodies.iter().filter_map(|b| st.body(b)).any(|b| s.doc.model_body_component(b) != parent);
+        let feature_elsewhere = body_features.iter().filter_map(|id| s.doc.feature(id.0)).any(|f| f.component != parent);
+        if body_elsewhere || feature_elsewhere { 0 } else { parent }
+    });
     let kind = FeatureKind::Remove { bodies: bodies.into_iter().map(BodyName).collect(), body_features, occurrences };
     // The step belongs to the assembly the placements are in, whichever part is being worked in:
-    // it goes where that assembly goes, and stays when another part is deleted.
+    // it goes where that assembly goes, and stays when another part is deleted. One that takes out
+    // a body elsewhere too is the design's.
     if let Some(parent) = placed_in.or(left.then_some(0)) {
         s.active_component = parent;
         s.active_occurrence_path = None;

@@ -560,7 +560,16 @@ fn the_schemas_take_what_the_handlers_take() {
         boxes,
         "solid.remove",
         input_schema_for::<RemoveParams>(),
-        &[json!({"bodies": "B"}), json!({"bodies": ["A", "B"], "name": "Gone"}), json!({"bodies": []}), json!({"bodies": [5]}), json!({})],
+        &[
+            json!({"bodies": "B"}),
+            json!({"bodies": ["A", "B"], "name": "Gone"}),
+            json!({"bodies": []}),
+            json!({"bodies": [5]}),
+            json!({"occurrences": 5}),
+            json!({"occurrences": true}),
+            json!({"occurrences": []}),
+            json!({}),
+        ],
     );
     agree(
         badge,

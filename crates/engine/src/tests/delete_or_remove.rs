@@ -383,6 +383,59 @@ fn copies_of_a_deleted_part_leave_later_features() {
     assert_eq!(shown(&s), left);
 }
 
+/// A pattern that numbers its copies keeps the numbers of the ones left when the first or the last
+/// of its bodies is deleted, so a later feature finds them. When one in the middle goes no numbering
+/// gives the others their names: the pattern is left as it was, and the delete says it fails.
+#[test]
+fn numbered_copies_keep_their_numbers() {
+    for (start, gone, left, fails) in [
+        (None, "A", vec!["Block 3", "Block 4", "Block 5", "Block 6"], false),
+        (Some(7), "A", vec!["Block 9", "Block 10", "Block 11", "Block 12"], false),
+        (Some(7), "C", vec!["Block 7", "Block 8", "Block 9", "Block 10"], false),
+        (None, "B", vec![], true),
+    ] {
+        let mut s = three_parts();
+        let mut row = json!({"bodies": ["Abody", "Bbody", "Cbody"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30,
+            "body_name_template": "Block {i}", "name": "Row"});
+        if let Some(start) = start {
+            row["body_name_start"] = json!(start);
+        }
+        run(&mut s, "solid.pattern.rectangular", row);
+        if !fails {
+            run(&mut s, "solid.move", json!({"bodies": left, "translate": [0, 0, 40]}));
+        }
+        let going = placement(&s, gone);
+        let x = PARTS.iter().find(|(name, _)| *name == gone).unwrap().1 * 1000;
+        let kept: Vec<_> = shown(&s).into_iter().filter(|(_, at, _)| at[0] != x).collect();
+        let r = run(&mut s, "selection.delete", json!({"occurrences": [going]}));
+        assert_eq!(r["would_fail"], if fails { json!(["Row"]) } else { json!([]) }, "{start:?} {gone}: {r}");
+        if !fails {
+            assert_eq!(shown(&s), kept, "{start:?} {gone}");
+        }
+    }
+}
+
+/// What was recorded for a copy the pattern no longer makes goes with it when the feature of its
+/// body is deleted, as when its component is: a body that has the name later starts afresh.
+#[test]
+fn a_gone_copys_colour_does_not_come_back() {
+    for by_feature in [true, false] {
+        let mut s = three_parts();
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Abody", "Bbody"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+        let copy = shown(&s).into_iter().find(|(_, at, _)| at[0] == 0 && at[1] >= 30_000).unwrap().0;
+        run(&mut s, "appearance.assign", json!({"bodies": [copy], "color": "#d01c1c"}));
+        assert!(s.doc.appearances.bodies.contains_key(copy.as_str()));
+        if by_feature {
+            let made_a = s.doc.features.iter().find(|f| f.body_names.iter().any(|name| name == "Abody")).unwrap().id;
+            run(&mut s, "timeline.delete", json!({"feature": made_a}));
+        } else {
+            run(&mut s, "component.delete", json!({"component": "A"}));
+        }
+        assert!(failing(&s).is_empty() && !shown_names(&s).contains(&copy), "{:?}", failing(&s));
+        assert!(!s.doc.appearances.bodies.contains_key(copy.as_str()), "by feature {by_feature}");
+    }
+}
+
 /// Deleting the feature that made a body does the same as deleting its component, and
 /// `timeline.dependents` says beforehand what the delete then does.
 #[test]
@@ -486,6 +539,30 @@ fn a_remove_belongs_to_the_assembly_of_the_part() {
     assert_eq!(shown_names(&s), ["Cbody"]);
 }
 
+/// A step that takes out a body along with a placement is the design's when the body is in another
+/// part: deleting the part being worked in leaves both out. In one assembly, it is the assembly's.
+#[test]
+fn a_remove_of_a_body_and_a_part_belongs_to_what_holds_both() {
+    let mut s = three_parts();
+    run(&mut s, "component.activate", json!({"component": "A"}));
+    let b = placement(&s, "B");
+    let remove = run(&mut s, "solid.remove", json!({"occurrences": [b], "bodies": ["Cbody"]}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(remove).unwrap().component, 0);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.delete", json!({"component": "A"}));
+    assert_eq!((shown_names(&s), failing(&s)), (vec![], vec![]));
+
+    let mut s = three_parts();
+    let unit = run(&mut s, "component.create", json!({"name": "Unit"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "body_name": "Ubody"}));
+    run(&mut s, "component.create", json!({"name": "P", "parent": unit}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 80, 0], "body_name": "Pbody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let p = placement(&s, "P");
+    let remove = run(&mut s, "solid.remove", json!({"occurrences": [p], "bodies": ["Ubody"]}))["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(remove).unwrap().component, unit);
+}
+
 /// An assembly holding a removed part is copied and extracted to its own design without that part,
 /// and extracting it leaves no Remove of placements that are not here any more.
 #[test]
@@ -559,6 +636,30 @@ fn a_part_removed_later_stays_out_of_the_view_while_a_sketch_is_edited() {
     assert!(s.model.state().body("Bbody").is_some());
     let later: Vec<bool> = ["Abody", "Bbody", "Cbody"].iter().map(|name| s.body_removed_later(name)).collect();
     assert_eq!(later, [false, true, false]);
+}
+
+/// Of a part placed twice, only the placement the edited sketch is on stays in view when it is taken
+/// out later; the other one is out, though it shows the same body.
+#[test]
+fn the_other_placement_of_a_sketched_part_stays_out_when_removed_later() {
+    // On the first placement or the second, with the face's edges projected (the default) or not.
+    for (y, projects) in [(0, true), (0, false), (60, true), (60, false)] {
+        let mut s = three_parts();
+        s.auto_project = projects;
+        run(&mut s, "occurrence.copy", json!({"component": "B", "translate": [0, 60, 0]}));
+        let at = |s: &Session, y: i64| shown(s).into_iter().find(|(_, at, _)| at[0] == 40_000 && at[1] == y).unwrap().0;
+        let (first, second) = (at(&s, 0), at(&s, 60_000));
+        let b = s.doc.components.iter().find(|c| c.name == "B").unwrap().id;
+        let both: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.component == b).map(|o| o.id).collect();
+        run(&mut s, "sketch.create", json!({"plane": {"face": [50, 10 + y, 10]}, "name": "OnB"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.remove", json!({"occurrences": both}));
+        run(&mut s, "timeline.roll_to", json!({"feature": "OnB"}));
+        run(&mut s, "sketch.edit", json!({"sketch": "OnB"}));
+        let out = (s.body_removed_later(&first), s.body_removed_later(&second));
+        assert_eq!(out, (y != 0, y == 0), "on the one at {y}, projected {projects}: {first}, {second}");
+    }
 }
 
 /// `with_failing` takes what a delete would leave failing with it, and what fails without that, in

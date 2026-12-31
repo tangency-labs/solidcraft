@@ -7367,12 +7367,23 @@ fn delete_switches_between_bodies_and_faces() {
         |h: &Harness| h.app.dialog.as_ref().and_then(|d| if let Kind::Delete(form) = &d.kind { Some((form.what, d.inputs[0].accept)) } else { None });
     let bodies = Some((What::Bodies, crate::selection::BODY_OR_FEATURE));
     assert_eq!(on(&h), bodies, "bodies first");
+    let repeats = |h: &Harness| h.app.last_command.as_ref().map(|(id, _)| id.clone()).unwrap_or_default();
     h.step(&json!({"click": {"handle": "dialog:ui.select:delete.face"}})).unwrap();
     h.frames(3);
     assert_eq!(on(&h), Some((What::Faces, crate::selection::FACES)), "it picks faces");
+    assert_eq!(repeats(&h), "face.delete", "Repeat follows the window");
     h.step(&json!({"click": {"handle": "dialog:ui.select:delete.body"}})).unwrap();
     h.frames(3);
     assert_eq!(on(&h), bodies, "and back to bodies");
+    assert_eq!(repeats(&h), "solid.remove");
+    h.step(&json!({"click": {"handle": "delete:mode:delete"}})).unwrap();
+    h.frames(3);
+    assert_eq!(repeats(&h), "timeline.delete");
+    // Another command's Repeat is not the window's to change.
+    h.app.last_command = Some(("solid.shell".into(), "Shell".into()));
+    h.step(&json!({"click": {"handle": "dialog:ui.select:delete.face"}})).unwrap();
+    h.frames(3);
+    assert_eq!(repeats(&h), "solid.shell");
 }
 
 /// Editing a pattern of components keeps it a pattern of components: the window lists the

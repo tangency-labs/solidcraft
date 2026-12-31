@@ -1612,6 +1612,31 @@ fn items_renumbered_past_a_gap_keep_ownership_and_behaviour() {
     }
 }
 
+/// A Remove of a placement takes the same one out in the replay, where the placement has another
+/// id: a step deleted before it left a gap the replay doesn't have.
+#[test]
+fn a_removed_placement_stays_out_in_a_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "First"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "name": "Gone"}));
+    run(&mut s, "timeline.delete", json!({"features": ["Gone"]}));
+    // The first placement after the gap is the one the replay numbers differently.
+    for (name, x) in [("Out", 40), ("Kept", 0)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": format!("{name} body")}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let out = s.doc.occurrences.first().unwrap().id;
+    run(&mut s, "solid.remove", json!({"occurrences": [out]}));
+
+    let mut t = replay(&script(&mut s));
+    assert_ne!(t.doc.occurrences.first().unwrap().id, out, "the replay numbers it differently");
+    let shown = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    assert_eq!(shown(&s), ["First", "Kept body"]);
+    assert_eq!(shown(&t), shown(&s));
+    same_rebuilt(&mut s, &mut t);
+}
+
 /// A sketch placed on an occurrence's datum follows the occurrence to the id
 /// the replay gives it; a path through more than one occurrence cannot be
 /// predicted and is refused with its own message, apart from the one for
