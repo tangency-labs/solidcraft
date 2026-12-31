@@ -1275,3 +1275,50 @@ fn a_point_two_faces_share_is_written_for_each() {
     assert_invalid(write(quad(vec![0, 1, 1 << 24])), &["triangle 2", "face_ids"]);
     assert!(write(quad(vec![0, 1, (1 << 24) - 1])).is_ok());
 }
+
+#[test]
+fn export_glb_to_writer_matches_export_glb_bytes_and_padding() {
+    let (doc, mdl) = model(1);
+    let opts = GlbOptions::new(MeshQuality::Standard, true);
+    let buffered = export_glb(&doc, &mdl.state(), &mdl.state(), &[], "GLB box", &opts).unwrap();
+    let mut streamed = Vec::new();
+    let written = export_glb_to_writer(&doc, &mdl.state(), &mdl.state(), &[], "GLB box", &opts, &mut streamed).unwrap();
+    assert_eq!(written, buffered.len());
+    assert_eq!(streamed, buffered);
+
+    // Check every 4-byte alignment padding case (0, 1, 2, 3) for both JSON and BIN chunks.
+    for json_len in 1..=8usize {
+        for bin_len in 0..=8usize {
+            let json: Vec<u8> = (0..json_len).map(|i| b'a' + (i as u8 % 26)).collect();
+            let bin: Vec<u8> = (0..bin_len).map(|i| i as u8).collect();
+            let expected = container(&json, &bin).unwrap();
+            let mut got = Vec::new();
+            let n = write_container(&json, &bin, &mut got).unwrap();
+            assert_eq!(n, expected.len(), "json_len={json_len} bin_len={bin_len}");
+            assert_eq!(got, expected, "json_len={json_len} bin_len={bin_len}");
+        }
+    }
+}
+
+#[test]
+fn direct_write_glb_to_writer_matches_write_glb_and_padding() {
+    let bodies = [triangle()];
+    let mats = [material()];
+    let buffered = write_glb("direct", &[], &bodies, &mats, false).unwrap();
+    let mut streamed = Vec::new();
+    let written = write_glb_to_writer("direct", &[], &bodies, &mats, false, &mut streamed).unwrap();
+    assert_eq!(written, buffered.len());
+    assert_eq!(streamed, buffered);
+
+    for json_len in 1..=8usize {
+        for bin_len in 0..=8usize {
+            let json: Vec<u8> = (0..json_len).map(|i| b'a' + (i as u8 % 26)).collect();
+            let bin: Vec<u8> = (0..bin_len).map(|i| i as u8).collect();
+            let expected = container(&json, &bin).unwrap();
+            let mut got = Vec::new();
+            let n = write_container(&json, &bin, &mut got).unwrap();
+            assert_eq!(n, expected.len(), "json_len={json_len} bin_len={bin_len}");
+            assert_eq!(got, expected, "json_len={json_len} bin_len={bin_len}");
+        }
+    }
+}
