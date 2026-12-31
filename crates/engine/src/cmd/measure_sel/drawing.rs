@@ -47,6 +47,9 @@ pub enum MeasureDrawing {
     /// A face lit up (`fill`: its triangles, only to paint it), the value on a leader to `at`
     /// inside it.
     Face { fill: Vec<[Vec3; 3]>, at: Vec3 },
+    /// A place of its own, such as a centre of mass (#44982), the value on a leader to it. It is
+    /// often inside a body, so it shows through it.
+    Point { at: Vec3 },
 }
 
 impl Session {

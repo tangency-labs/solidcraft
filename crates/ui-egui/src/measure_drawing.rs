@@ -47,6 +47,15 @@ pub(crate) fn end_dot(painter: &egui::Painter, at: Pos2) {
     painter.circle(at, 3.5, Tokens::get().manipulator, Stroke::new(1.0, Color32::WHITE));
 }
 
+/// A centre of mass or another point worked out from the model: a cross in a ring, painted over the
+/// view, since such a point is often inside a body.
+pub(crate) fn centre_mark(painter: &egui::Painter, at: Pos2, t: &Tokens) {
+    painter.circle(at, 6.0, t.panel.gamma_multiply(0.8), Stroke::new(1.6, t.accent));
+    for arm in [vec2(10.0, 0.0), vec2(0.0, 10.0)] {
+        painter.line_segment([at - arm, at + arm], Stroke::new(1.2, t.accent));
+    }
+}
+
 fn flat(p: impl Into<[f32; 2]>) -> Flat {
     let [x, y] = p.into();
     Flat::new(f64::from(x), f64::from(y))
@@ -69,9 +78,10 @@ pub(crate) fn paint(painter: &egui::Painter, proj: &Proj, drawing: &MeasureDrawi
         end_dot(painter, a);
         end_dot(painter, b);
     };
-    let led = |at: Pos2| {
+    let led = |at: Pos2| Place { at, beside: Rect::from_min_size(at + LEADER - vec2(0.0, size.y * 0.5), size), leads: true };
+    let dotted = |at: Pos2| {
         end_dot(painter, at);
-        Place { at, beside: Rect::from_min_size(at + LEADER - vec2(0.0, size.y * 0.5), size), leads: true }
+        led(at)
     };
     Some(match drawing {
         MeasureDrawing::Span { from, to } => {
@@ -107,7 +117,7 @@ pub(crate) fn paint(painter: &egui::Painter, proj: &Proj, drawing: &MeasureDrawi
                     painter.add(Shape::line(run.iter().flatten().copied().collect(), Stroke::new(3.0, colour)));
                 }
             }
-            led(on(*at)?)
+            dotted(on(*at)?)
         }
         MeasureDrawing::Arc { mark, radius, .. } => {
             let centre = on(mark.centre)?;
@@ -138,7 +148,12 @@ pub(crate) fn paint(painter: &egui::Painter, proj: &Proj, drawing: &MeasureDrawi
                 }
                 painter.add(Shape::mesh(mesh));
             }
-            led(on(*at)?)
+            dotted(on(*at)?)
+        }
+        MeasureDrawing::Point { at } => {
+            let at = on(*at)?;
+            centre_mark(painter, at, &Tokens::view());
+            led(at)
         }
     })
 }

@@ -333,9 +333,7 @@ fn marks(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     MARKS.with(|m| {
         for (at, label) in m.borrow().iter() {
             let Some(q) = proj.to_screen(*at) else { continue };
-            painter.circle(q, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
-            painter.line_segment([q - egui::vec2(10.0, 0.0), q + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
-            painter.line_segment([q - egui::vec2(0.0, 10.0), q + egui::vec2(0.0, 10.0)], Stroke::new(1.2, tk.accent));
+            crate::measure_drawing::centre_mark(painter, q, &tk);
             let r = painter.text(
                 q + egui::vec2(12.0, -12.0),
                 egui::Align2::LEFT_BOTTOM,

@@ -193,19 +193,14 @@ fn not_kept(why: NotKept) -> &'static str {
     }
 }
 
-/// Keep a value of Properties, and say in the status line under which name, or why not. Whether it
-/// is kept.
-pub(crate) fn keep_value(app: &mut SolveApp, params: Value) -> bool {
+/// Keep a value of Properties, and say in the status line under which name, or why not.
+pub(crate) fn keep_value(app: &mut SolveApp, params: Value) {
     match change(app, "measurement.add", params) {
         Ok(row) => {
             let name = row["name"].as_str().unwrap_or_default();
             app.set_localized_status(tr!("measure.keep_done", name = name), false);
-            true
         }
-        Err(e) => {
-            app.set_status(e, true);
-            false
-        }
+        Err(e) => app.set_status(e, true),
     }
 }
 
@@ -245,6 +240,10 @@ fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, Str
     // positions are no longer the ones on screen, even for other rows.
     if before.model.0 != now.model.0 || before.moves != now.moves || before.dragged != now.dragged || before.poses != now.poses {
         return Ok(reply);
+    }
+    // Nothing Properties shows is another number now either: it need not measure again.
+    if let Some(asked) = app.menu.props_of.as_mut().filter(|asked| !rebuilds && asked.design == before.model) {
+        asked.design = now.model.clone();
     }
     let kept = &mut app.kept_measurements;
     if command == "measurement.callout"
@@ -640,7 +639,8 @@ fn reading_of(value: &str) -> Option<Reading> {
 }
 
 /// How a measured row is drawn in the view: as Measure draws the same value (#44972). `None` for
-/// one that could not be measured, and for a volume.
+/// one that could not be measured, and for one that has no place on the model: a volume, a mass, an
+/// inertia.
 fn drawing_of(session: &Session, row: &Value) -> Option<MeasureDrawing> {
     if row["state"] != "ok" {
         return None;
@@ -648,6 +648,10 @@ fn drawing_of(session: &Session, row: &Value) -> Option<MeasureDrawing> {
     let end = |key: &str| crate::dialogs::vec3_of(&row[key]);
     if let (Some(from), Some(to)) = (end("from"), end("to")) {
         return Some(MeasureDrawing::Span { from, to });
+    }
+    if matches!(row["value"].as_str(), Some("center_of_mass" | "center_of_volume")) {
+        let at = row["parts"].as_array()?.iter().map(|part| part["value"].clone()).collect();
+        return Some(MeasureDrawing::Point { at: crate::dialogs::vec3_of(&at)? });
     }
     session.measure_drawing(&measured_items(row), reading_of(row["value"].as_str()?)?)
 }
@@ -771,7 +775,8 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         Some(Kind::Measure { labels, .. }) => labels.places().collect(),
         _ => Vec::new(),
     };
-    let windows: Vec<_> = app.viewport.dialog_rect.into_iter().collect();
+    // The command's window, and Properties, whose Keep shows a label while it is open.
+    let windows: Vec<_> = app.viewport.dialog_rect.into_iter().chain(crate::design_properties::window_rect(app, ui.ctx())).collect();
     let travel_of = |size: egui::Vec2| Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
     let saved = |kept: &KeptMeasurement, size| Some(Rect::from_min_size(travel_of(size).lerp_inside(kept.callout_position?), size));
     // The ones with a place of their own come first, wherever they are in the list.
@@ -966,8 +971,15 @@ fn quantity(value: &str) -> &str {
         "radius" => tr!("ui.radius"),
         "angle" => tr!("ui.angle"),
         "length" => tr!("ui.length"),
-        "area" => tr!("Area"),
+        "area" | "surface_area" => tr!("Area"),
         "volume" => tr!("Volume"),
+        "mass" => tr!("Mass"),
+        "center_of_mass" => tr!("Center of mass"),
+        "center_of_volume" => tr!("ui.properties.center_of_volume"),
+        "inertia" => tr!("ui.properties.inertia"),
+        "principal_moments" => tr!("ui.properties.principal_moments"),
+        "radii_of_gyration" => tr!("measure.radii_of_gyration"),
+        "second_moments_of_area" => tr!("measure.area_moments"),
         _ => value,
     }
 }

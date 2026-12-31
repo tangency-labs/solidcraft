@@ -2813,3 +2813,135 @@ fn new_kept_labels_make_way_for_placed_ones() {
     assert!(crate::kept_measurements::label_at(&h.app, h.ctx.viewport_id(), at));
     assert!(!crate::kept_measurements::label_at(&h.app, egui::ViewportId::from_hash_of("another"), at));
 }
+
+/// Two blocks of `Long` × 20 × 10 mm (40 mm long), one on the other: 62.8 g of 7.85 g/cm³ under 21.6 g
+/// of 2.7 g/cm³. Their centre of mass is at Z = (62.8 · 5 + 21.6 · 15)/84.4 = 7.559 mm, in the lower one.
+fn heavy_and_light() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.change", json!({"name": "Long", "expression": "40 mm"})).unwrap();
+    for (z, body, material, density) in [(0, "Lower", "Heavy", 7.85), (10, "Upper", "Light", 2.7)] {
+        let block =
+            json!({"length": "Long", "width": 20, "height": 10, "corner": [0, 0, z], "operation": "new_body", "body_name": body, "name": body});
+        h.app.run("solid.box", block).unwrap();
+        h.app.run("material.create", json!({"name": material, "density_g_cm3": density})).unwrap();
+        h.app.run("material.assign", json!({"bodies": [body], "material": material})).unwrap();
+    }
+    h.call("ui.camera", json!({"yaw": -1.05, "pitch": 0.62, "distance": 125, "target": [20, 10, 10]}));
+    h
+}
+
+/// Keep `values` of the whole design with the buttons of Properties, and close it.
+fn keep_in_properties(h: &mut Harness, values: &[&str]) -> Vec<solidcraft_engine::doc::ids::ObjectId> {
+    let before = h.app.session.doc.measurements.len();
+    h.step(&json!({"start": "component.properties"})).unwrap();
+    h.frames(5);
+    for value in values {
+        press(h, &format!("properties:keep_{value}"));
+    }
+    assert!(h.app.menu.props.is_some() && h.app.menu.props_measuring.is_none(), "the card stays, measured once");
+    // Each shows at once, beside the card.
+    crate::kept_measurements::settle(h);
+    let card = crate::design_properties::window_rect(&h.app, &h.ctx).unwrap();
+    for kept in h.app.session.doc.measurements.iter().skip(before) {
+        let label = callout_rect(kept.id).unwrap();
+        assert!(!label.shrink(0.5).intersects(card), "{}: {label:?} under {card:?}", kept.name);
+    }
+    h.step(&json!({"widget": "Close"})).unwrap();
+    crate::kept_measurements::settle(h);
+    h.app.session.doc.measurements.iter().skip(before).map(|m| m.id).collect()
+}
+
+/// The centre marks painted in the view: a ring round each point.
+fn painted_centres(h: &mut Harness) -> Vec<egui::Pos2> {
+    let t = solidcraft_theme::Tokens::view();
+    let ring = |s: &egui::epaint::ClippedShape| match &s.shape {
+        egui::Shape::Circle(c) if c.radius == 6.0 && c.stroke == egui::Stroke::new(1.6, t.accent) => Some(c.center),
+        _ => None,
+    };
+    painted_shapes(h).iter().filter_map(ring).collect()
+}
+
+/// That the centre `id` alone is marked in the view, at `at` of the model.
+#[track_caller]
+fn assert_centre(h: &mut Harness, id: solidcraft_engine::doc::ids::ObjectId, at: [f64; 3]) {
+    let Some(solidcraft_engine::MeasureDrawing::Point { at: drawn }) = crate::kept_measurements::drawing(h, id) else { panic!("a point") };
+    assert!((drawn - cad_values::Vec3::from(at)).len() < 1e-3, "{drawn:?}, not {at:?}");
+    let marks = painted_centres(h);
+    let on = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap()).to_screen(at.into()).unwrap();
+    assert!(matches!(marks.as_slice(), [one] if one.distance(on) < 1.0), "{marks:?}, not at {on:?}");
+}
+
+/// #44982: a kept centre of mass is a point on the model, although it is inside a body, with its name
+/// and its coordinates. It has the eye the others have, its label drags away from it, and it follows
+/// the design.
+#[test]
+fn a_kept_centre_of_mass_shows_as_a_point_and_follows_the_design() {
+    let mut h = heavy_and_light();
+    let steps = h.app.session.undo.len();
+    let [id] = keep_in_properties(&mut h, &["center_of_mass"])[..] else { panic!("one is kept") };
+    assert_eq!(h.app.session.undo.len(), steps + 1, "keeping and showing are one step");
+    assert_centre(&mut h, id, [20.0, 10.0, 638.0 / 84.4]);
+    assert_painted(&mut h, &["Centre of mass 1 · (20.00, 10.00, 7.56) mm"], &[]);
+    // The label goes where it is put, and the line to it still starts at the point.
+    let from = callout_rect(id).unwrap().center();
+    h.frames(20);
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 60.0, "y1": from.y - 70.0, "steps": 6}));
+    h.frames(2);
+    assert!((callout_rect(id).unwrap().center() - from - egui::vec2(-60.0, -70.0)).length() < 1.0);
+    assert!(h.app.session.doc.measurements[0].callout_position.is_some());
+    assert_centre(&mut h, id, [20.0, 10.0, 638.0 / 84.4]);
+    let mark = painted_centres(&mut h)[0];
+    let leaders = painted_leaders(&mut h);
+    assert!(leaders.iter().any(|[start, _]| start.distance(mark) < 1.0), "{leaders:?} from {mark:?}");
+    // It follows a longer design, and a lighter block moves it.
+    h.app.run("parameters.change", json!({"name": "Long", "expression": "60 mm"})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_centre(&mut h, id, [30.0, 10.0, 638.0 / 84.4]);
+    h.app.run("material.assign", json!({"bodies": ["Lower"], "material": "Light"})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_centre(&mut h, id, [30.0, 10.0, 10.0]);
+    assert_painted(&mut h, &["Centre of mass 1 · (30.00, 10.00, 10.00) mm"], &["7.56"]);
+    // Not there while a block it is of is off.
+    h.app.run("timeline.suppress", json!({"features": ["Upper"], "suppressed": true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert_centre(&mut h, id, [30.0, 10.0, 5.0]);
+    h.app.run("timeline.suppress", json!({"features": ["Lower"], "suppressed": true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert!(painted_centres(&mut h).is_empty() && callout_rect(id).is_some(), "no body, no point");
+    h.app.run("timeline.suppress", json!({"features": ["Lower", "Upper"], "suppressed": false})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    // The eye of its row in the Browser.
+    press(&mut h, "fold:measurements");
+    let eye = format!("eye:measurement:{id}");
+    press(&mut h, &eye);
+    crate::kept_measurements::settle(&mut h);
+    assert!(painted_centres(&mut h).is_empty() && callout_rect(id).is_none());
+    press(&mut h, &eye);
+    crate::kept_measurements::settle(&mut h);
+    assert_centre(&mut h, id, [30.0, 10.0, 10.0]);
+}
+
+/// The two centres are two points. A mass and what turns have no place on the model: a label alone, as
+/// a volume. The Browser names each in words, and Properties shows no second mark for its own.
+#[test]
+fn only_the_centres_of_what_properties_keeps_have_a_place_on_the_model() {
+    let mut h = heavy_and_light();
+    let values = ["mass", "surface_area", "center_of_mass", "center_of_volume", "inertia", "principal_moments", "radii_of_gyration"];
+    let ids = keep_in_properties(&mut h, &values);
+    assert_eq!(ids.len(), values.len());
+    for (id, value) in ids.iter().zip(values) {
+        let point = matches!(crate::kept_measurements::drawing(&h, *id), Some(solidcraft_engine::MeasureDrawing::Point { .. }));
+        assert_eq!(point, value.starts_with("center"), "{value}");
+        assert!(callout_rect(*id).is_some(), "{value} has its label");
+    }
+    assert_eq!(painted_centres(&mut h).len(), 2);
+    let labels: Vec<_> = ids.iter().map(|id| callout_rect(*id).unwrap()).collect();
+    for (i, label) in labels.iter().enumerate() {
+        assert!(labels.iter().skip(i + 1).all(|other| !other.shrink(0.5).intersects(*label)), "{i}: {labels:?}");
+    }
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    let words = ["Mass", "Area", "Center of mass", "Center of volume", "Moment of inertia", "Principal moments", "Radii of gyration"];
+    assert_painted(&mut h, &words, &["center_of", "surface_area", "radii_of", "principal_moments"]);
+}

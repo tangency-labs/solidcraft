@@ -369,13 +369,22 @@ pub struct Asked {
     command: String,
     params: Value,
     fallback: String,
-    design: (String, usize, u64),
+    pub(crate) design: (String, usize, u64),
 }
 
-/// The design as the quick readout keys its measurement: the document, its address and the
-/// model's revision (selecting or hiding an item leaves it).
+/// The design as the quick readout keys its measurement.
 fn design(app: &SolveApp) -> (String, usize, u64) {
-    (app.session.document_id.clone(), Arc::as_ptr(&app.session.doc) as usize, app.session.model_revision())
+    crate::dialogs::measured_design(&app.session)
+}
+
+fn window_id() -> egui::Id {
+    egui::Id::unique("sc_props")
+}
+
+/// Where the window is, while it is open.
+pub(crate) fn window_rect(app: &SolveApp, ctx: &egui::Context) -> Option<egui::Rect> {
+    let open = app.menu.props.is_some() || app.menu.props_measuring.is_some();
+    ctx.memory(|m| m.area_rect(window_id())).filter(|_| open)
 }
 
 /// The open window follows the design too: a parameter edited, undo, a script or an agent
@@ -540,16 +549,15 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
         Some((done, total)) => tr!("ui.properties.measuring_bodies", done = &done.to_string(), total = &total.to_string()),
         None => tr!(app, "ui.properties.measuring").to_string(),
     };
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui_kit::text(ui, &text, ui_kit::Text::Note("measuring"));
-            });
-            if let Some((done, total)) = bodies.filter(|(_, total)| *total > 0) {
-                ui_kit::progress(ui, "properties_measuring", done as f32 / total as f32);
-            }
+    let (closed, action) = ui_kit::Window::new(window_id(), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui_kit::text(ui, &text, ui_kit::Text::Note("measuring"));
         });
+        if let Some((done, total)) = bodies.filter(|(_, total)| *total > 0) {
+            ui_kit::progress(ui, "properties_measuring", done as f32 / total as f32);
+        }
+    });
     if closed || action == ui_kit::Action::Cancel {
         // Closed while measuring: it stays closed at the next selection (#24463).
         app.menu.props_follows = None;
@@ -751,13 +759,7 @@ fn value_row(
 /// Keep `value` of what the window measured with the design (#44982), as Measure keeps a distance.
 fn keep(app: &mut SolveApp, value: &str) {
     let Some(items) = app.menu.props_of.as_ref().and_then(kept_items) else { return };
-    if crate::kept_measurements::keep_value(app, json!({"value": value, "items": items})) {
-        // Nothing the window shows is another number now: it need not measure again.
-        let now = design(app);
-        if let Some(asked) = &mut app.menu.props_of {
-            asked.design = now;
-        }
-    }
+    crate::kept_measurements::keep_value(app, json!({"value": value, "items": items, "show_callout": true}));
 }
 
 /// The window's title: just Properties for the whole design (its name would only be the
@@ -796,9 +798,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.line_segment([at, tip], Stroke::new(2.0, colour));
         painter.text(tip, Align2::LEFT_BOTTOM, axis_label(n), FontId::proportional(tk.font_small), colour);
     }
-    painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
-    painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
-    painter.line_segment([at - egui::vec2(0.0, 10.0), at + egui::vec2(0.0, 10.0)], Stroke::new(1.2, tk.accent));
+    crate::measure_drawing::centre_mark(painter, at, &tk);
 }
 
 /// Each item once, in the order first seen, with how many times it came. A properties reply
@@ -984,64 +984,63 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     let mut copied = false;
     let mut kept = None;
     let heading = window_title(&title, &v);
-    let (closed, action) =
-        ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
-            // Each value copies itself as shown, unit and all, when clicked (#12218).
-            for (label, value, as_kept) in &rows {
-                let label = solidcraft_ui_text::tr_label(label);
-                copied |= value_row(ui, (label, std::slice::from_ref(value)), false, as_kept.filter(|_| keeps), &mut kept, &copy_hint);
-            }
-            if let Some(text) = &unmeasured_text {
-                ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
-            }
-            for (n, warning) in warnings.iter().enumerate() {
-                ui_kit::text(ui, warning, ui_kit::Text::Note(&format!("properties_warning_{n}")));
-            }
-            if let Some(placement) = &placement {
-                copied |= show_placement(app, ui, placement, &copy_hint);
-            }
-            if let Some(first) = &first {
-                let name = format!("{first_label}: {first}");
-                ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
-            }
-            if !together.is_empty() {
-                ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
-                    for (name, value) in &together {
-                        let cell = format!("{name}: {value}");
-                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+    let (closed, action) = ui_kit::Window::new(window_id(), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
+        // Each value copies itself as shown, unit and all, when clicked (#12218).
+        for (label, value, as_kept) in &rows {
+            let label = solidcraft_ui_text::tr_label(label);
+            copied |= value_row(ui, (label, std::slice::from_ref(value)), false, as_kept.filter(|_| keeps), &mut kept, &copy_hint);
+        }
+        if let Some(text) = &unmeasured_text {
+            ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
+        }
+        for (n, warning) in warnings.iter().enumerate() {
+            ui_kit::text(ui, warning, ui_kit::Text::Note(&format!("properties_warning_{n}")));
+        }
+        if let Some(placement) = &placement {
+            copied |= show_placement(app, ui, placement, &copy_hint);
+        }
+        if let Some(first) = &first {
+            let name = format!("{first_label}: {first}");
+            ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
+        }
+        if !together.is_empty() {
+            ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
+                for (name, value) in &together {
+                    let cell = format!("{name}: {value}");
+                    ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                }
+            });
+        }
+        if !inertia.is_empty() || unavailable {
+            ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
+                if unavailable {
+                    ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
+                    if let Some(text) = &omitted_text {
+                        ui_kit::text(ui, text, ui_kit::Text::Note("inertia_omitted_bodies"));
                     }
-                });
-            }
-            if !inertia.is_empty() || unavailable {
-                ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
-                    if unavailable {
-                        ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
-                        if let Some(text) = &omitted_text {
-                            ui_kit::text(ui, text, ui_kit::Text::Note("inertia_omitted_bodies"));
-                        }
-                        return;
-                    }
-                    ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
-                    for (n, (label, cells)) in inertia.iter().enumerate() {
-                        copied |= value_row(ui, (label, cells), true, kept_row(total, n).filter(|_| keeps), &mut kept, &copy_hint);
-                        // Under the tensor's last row: copy it whole.
-                        if n == 2
-                            && let Some(text) = &copy
-                        {
-                            ui_kit::row(ui, "", |ui| {
-                                with_keep(ui, keeps.then_some("inertia"), &mut kept, |ui| {
-                                    let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
-                                    crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
-                                    if button.clicked() {
-                                        ui.ctx().copy_text(text.clone());
-                                    }
-                                });
+                    return;
+                }
+                ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
+                for (n, (label, cells)) in inertia.iter().enumerate() {
+                    copied |= value_row(ui, (label, cells), true, kept_row(total, n).filter(|_| keeps), &mut kept, &copy_hint);
+                    // Under the tensor's last row: copy it whole.
+                    if n == 2
+                        && let Some(text) = &copy
+                    {
+                        ui_kit::row(ui, "", |ui| {
+                            with_keep(ui, keeps.then_some("inertia"), &mut kept, |ui| {
+                                let button = ui_kit::button(ui, &copy_label, ui_kit::Button::Small);
+                                crate::scenario::publish_handle("properties:copy_inertia", button.rect.center());
+                                if button.clicked() {
+                                    ui.ctx().copy_text(text.clone());
+                                }
                             });
-                        }
+                        });
                     }
-                });
-            }
-        });
+                }
+            });
+        }
+    });
     if copied {
         app.set_status(tr!("ui.properties.value_copied"), false);
     }
