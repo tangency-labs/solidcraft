@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use solidcore_record::brep::{Brep, Curve, Curve2, Loop};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
 
 use crate::body::Body;
 use crate::validation::CheckFailure;
@@ -421,28 +421,60 @@ fn stoppable<T>(run: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
 /// tests #13 or #14: a degree 0 or 1 B-spline with at most two control points is a straight
 /// line, and a record keeps every straight UV trim as one. A record with none is left without
 /// converting it to solidcore-ops' body first.
-fn record_may_have_curve_cusp(rec: &Brep) -> bool {
-    fn spline_may_fail(knots: usize, controls: usize) -> bool {
-        match knots.checked_sub(controls.saturating_add(1)) {
-            Some(degree) => !(degree <= 1 && controls <= 2),
-            // A malformed knot vector is left for the kernel's own check.
-            None => true,
-        }
+fn spline_may_fail_cusp(knots: usize, controls: usize) -> bool {
+    match knots.checked_sub(controls.saturating_add(1)) {
+        Some(degree) => !(degree <= 1 && controls <= 2),
+        // A malformed knot vector is left for the kernel's own check.
+        None => true,
     }
-    rec.edges.iter().any(|e| match e.nurbs.as_deref().unwrap_or(&e.curve) {
-        Curve::Spline { knots, points } => spline_may_fail(knots.len(), points.len()),
-        Curve::RationalSpline { knots, homogeneous } => spline_may_fail(knots.len(), homogeneous.len()),
-        // A polyline is converted to a degree-1 B-spline with one control point per point.
-        Curve::Polyline { points } => points.len() > 2,
-        _ => false,
-    }) || rec.faces.iter().any(|f| {
-        f.loops.iter().any(|l| match l {
+}
+
+/// Whether `pcurve` is a rational quadratic (conic) B-spline.
+fn pcurve_is_conic(pcurve: &Curve2) -> bool {
+    match pcurve {
+        Curve2::RationalSpline { knots, homogeneous } => knots.len().checked_sub(homogeneous.len().saturating_add(1)) == Some(2),
+        Curve2::Spline { .. } => false,
+    }
+}
+
+/// Whether `e` is an analytic circle or ellipse: its label is a conic and its NURBS form,
+/// when present, is the rational quadratic conic form, so the kernel converts it to its
+/// analytic ellipse (not a B-spline) and tests #13/#14 never examine it.
+fn edge_is_analytic_conic(e: &Edge) -> bool {
+    if !matches!(e.curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
+        return false;
+    }
+    match e.nurbs.as_deref() {
+        None => true,
+        Some(Curve::RationalSpline { knots, homogeneous }) => knots.len().checked_sub(homogeneous.len().saturating_add(1)) == Some(2),
+        Some(_) => false,
+    }
+}
+
+fn record_may_have_curve_cusp(rec: &Brep) -> bool {
+    rec.edges.iter().any(|e| {
+        if edge_is_analytic_conic(e) {
+            return false;
+        }
+        match e.nurbs.as_deref().unwrap_or(&e.curve) {
+            Curve::Spline { knots, points } => spline_may_fail_cusp(knots.len(), points.len()),
+            Curve::RationalSpline { knots, homogeneous } => spline_may_fail_cusp(knots.len(), homogeneous.len()),
+            // A polyline is converted to a degree-1 B-spline with one control point per point.
+            Curve::Polyline { points } => points.len() > 2,
+            _ => false,
+        }
+    }) || rec.faces.iter().any(|face| {
+        let planar = face.nurbs.is_none() && matches!(&face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. });
+        face.loops.iter().any(|l| match l {
             Loop::Edges { edges } => edges.iter().any(|oe| {
+                if planar && pcurve_is_conic(&oe.pcurve) && rec.edges.get(oe.edge as usize).is_some_and(edge_is_analytic_conic) {
+                    return false;
+                }
                 let (knots, controls) = match &*oe.pcurve {
                     Curve2::Spline { knots, points } => (knots.len(), points.len()),
                     Curve2::RationalSpline { knots, homogeneous } => (knots.len(), homogeneous.len()),
                 };
-                spline_may_fail(knots, controls)
+                spline_may_fail_cusp(knots, controls)
             }),
             Loop::Vertex { .. } => false,
         })
@@ -1312,5 +1344,22 @@ mod tests {
         };
         edges[0].pcurve = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]] }.into();
         assert!(record_may_have_curve_cusp(&rec));
+    }
+
+    /// A cylinder and a plate with a round hole have analytic circle edges and planar
+    /// circular trims: no B-spline cusp candidate, so the heal leaves them without a form.
+    #[test]
+    fn a_cylinder_and_round_hole_have_no_curve_cusp_candidate() {
+        let v = solidcore_record::Vec3::new;
+        let cylinder = crate::build::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        assert!(!record_may_have_curve_cusp(cylinder.record()), "a cylinder is not a cusp candidate");
+        assert!(!cylinder.ops_settled());
+        assert!(heal_curve_cusps(&cylinder).unwrap().is_none());
+        assert!(!cylinder.ops_settled(), "the cusp heal converted a cylinder");
+
+        let plate = crate::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 2.0)).unwrap();
+        let hole = crate::build::cylinder(v(10.0, 10.0, -1.0), v(0.0, 0.0, 1.0), 3.0, 4.0).unwrap();
+        let cut = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!(!record_may_have_curve_cusp(cut.record()), "a plate with a round hole is not a cusp candidate");
     }
 }
