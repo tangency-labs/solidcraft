@@ -788,9 +788,12 @@ fn through_hole(
         match closed_ends(b, &wall, &mouth)?.as_slice() {
             [] => {}
             &[face] => {
-                let Some(plane) =
-                    consumed::plane(b, face)?.filter(|p| cylinder.is_square_to(p.normal))
-                else {
+                // (put back square to the axis, it must be the same end all the way across)
+                let square = |p: &consumed::Plane| {
+                    let lean = p.normal.cross(cylinder.axis).length();
+                    lean * (cylinder.radius() + cylinder.off_axis(p.origin)) <= tol
+                };
+                let Some(plane) = consumed::plane(b, face)?.filter(square) else {
                     return Ok(None);
                 };
                 let at = cylinder.along(plane.origin);

@@ -927,6 +927,38 @@ fn a_top_moved_with_the_wall_of_a_pin_is_right_or_refused() {
     }
 }
 
+/// A blind hole whose floor leans by one degree, about a line through the hole's axis: the floor
+/// keeps its lean, or the move is refused. A square floor there has the same volume.
+#[test]
+fn a_top_moved_past_a_hole_with_a_leaning_floor_keeps_the_floor() {
+    let ([x, y, r], z) = (HOLE, 6.0);
+    let (sin, cos) = det::sin_cos(1.0_f64.to_radians());
+    let lean = make_cylinder([0.0; 3], 10.0, 60.0).unwrap();
+    lean.transform(&[
+        [cos, 0.0, -sin, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [sin, 0.0, cos, 0.0],
+        [x, y, z, 1.0],
+    ])
+    .unwrap();
+    let tool = joined(bore(HOLE, 3.0).1, lean, BooleanOp::Intersect);
+    let b = Sloped::PART.with(&[(BooleanOp::Subtract, tool)]);
+    // a point of the floor's rim, off the wall's seam
+    let across = -r * det::cos(PI / 4.0);
+    let rim = [x + across, y - across, z - across * sin / cos];
+    let on_rim = |b: &Body| {
+        solidcore_ops::pick::edges(b, &[rim], 1e-4)
+            .unwrap()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(on_rim(&b), 1);
+    let top = [44.3, 29.3, Sloped::PART.top];
+    if let Ok(got) = moved(b, top, -2.725_763) {
+        assert_eq!(on_rim(&got), 1);
+    }
+}
+
 /// How deep the plates below are.
 const DEEP: f64 = 10.0;
 
