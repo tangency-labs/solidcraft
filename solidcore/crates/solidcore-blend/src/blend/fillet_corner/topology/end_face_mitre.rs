@@ -87,8 +87,8 @@ impl FilletCorner {
         let ring = end_face_ring(target, &solver_eus, &all)?.ok_or_else(|| {
             defect(
                 OP_NX2,
-                "the corner is not one of two blended edges next to each other among four, \
-                 though the Nx2 topology sends only such a corner here",
+                "the corner is not one of two blended edges next to each other among four or \
+                 five, though the Nx2 topology sends only such a corner here",
             )
         })?;
         let tangency_tol_deg = crate::math::rad_to_deg(self.tangency_tol_radians);
@@ -165,9 +165,16 @@ impl FilletCorner {
             fv.set_original_t_param(run_on.side_parameter);
             fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
             fv.set_status(FilStatus::Processed);
+        } else if let Some(mid_eu) = ring.mid {
+            let fv = pseudo.fillet_vertex_mut(q)?;
+            fv.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(mid_eu)));
+            fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
         } else {
             let fv = pseudo.fillet_vertex_mut(q)?;
-            fv.set_point_class(PointClassType::Face, Some(EntityRef::Face(ring.end_face)));
+            fv.set_point_class(
+                PointClassType::Face,
+                Some(EntityRef::Face(ring.end_faces[0])),
+            );
             fv.set_fillet_vertex_type(FilletVertexType::Precomputed);
         }
         self.vertices.push(q);
@@ -190,14 +197,17 @@ impl FilletCorner {
             )?;
         }
 
-        // edges: the mitre P-Q, then each round's end rib on F, Q-A and Q-B; or the mitre to X,
-        // where the crease leaves a round, and the other round's ribs X-Q and Q to its rail end
-        let on_f = Some(ring.end_face);
+        // edges: the mitre P-Q, then each round's end rib on its end face (Q-A on F0, Q-B on F1;
+        // F0 == F1 at four edges); or the mitre to X, where the crease leaves a round, and the
+        // other round's ribs X-Q and Q to its rail end
+        let [end0, end1] = ring.end_faces;
         let [wall0, wall1] = ring.walls;
         let (crease_end, ribs) = match run_on {
-            None => (q, [(q, a, g0, on_f), (q, b, g1, on_f)]),
-            Some(run_on) if run_on.left == 0 => (a, [(a, q, g1, Some(wall0)), (q, b, g1, on_f)]),
-            Some(_) => (b, [(b, q, g0, Some(wall1)), (q, a, g0, on_f)]),
+            None => (q, [(q, a, g0, Some(end0)), (q, b, g1, Some(end1))]),
+            Some(run_on) if run_on.left == 0 => {
+                (a, [(a, q, g1, Some(wall0)), (q, b, g1, Some(end1))])
+            }
+            Some(_) => (b, [(b, q, g0, Some(wall1)), (q, a, g0, Some(end0))]),
         };
         let mitre = pseudo.make_fillet_edge(Some(p), Some(crease_end), Some(corner))?;
         let primary =

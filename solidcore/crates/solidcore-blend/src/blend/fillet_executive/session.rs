@@ -3482,6 +3482,9 @@ impl<'target> FilletSession<'target> {
             let Some(ring) = end_face_ring(target, blended, all)? else {
                 continue;
             };
+            if ring.mid.is_some() {
+                continue;
+            }
             let solver = |eu| {
                 let object = FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
                 let Some(FilletObject::Solver(id)) = executive.fillet_solver_of_edgeuse(object)
@@ -5345,6 +5348,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 k,
                 target,
                 pseudo,
+                id,
                 corner,
                 extended_surfaces,
             )? {
