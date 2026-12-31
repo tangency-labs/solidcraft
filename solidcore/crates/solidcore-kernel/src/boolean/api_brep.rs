@@ -1042,7 +1042,6 @@ fn copy_of(b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> 
 /// The copies in a set of edges that can share one edge without making a crack.
 /// A face split by the imprint can leave copies eligible that were cracks before it.
 pub(super) fn copies_sharing_ends(
-    k: &Kernel,
     b: &Brep,
     edges: &[EdgeId],
     cracks: Cracks,
@@ -1114,7 +1113,7 @@ fn glue_copies_sharing_ends(
     b: &mut Brep,
     cracks: Cracks,
 ) -> Result<Vec<(EdgeId, EdgeId)>> {
-    let pairs = copies_sharing_ends(k, b, b.edge_list(), cracks)?;
+    let pairs = copies_sharing_ends(b, b.edge_list(), cracks)?;
     let glued = glue_all_or_none(k, b, &pairs, glue_pair)?;
     // all or none: every pair, or none when a pair failed
     Ok(if glued == pairs.len() {
