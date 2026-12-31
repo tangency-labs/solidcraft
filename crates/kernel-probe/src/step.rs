@@ -1,12 +1,12 @@
 //! The probe's own reader of STEP files: axis-aligned boxes in millimetres, with the file's face of each
 //! side. It knows enough of the format for the files SolidCraft writes of a box, and leaves any other
-//! solid out by name.
+//! solid out by name. Of one called `Sharp` it notes that a corner is sharp.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use solidcraft_kernel_api::{
-    BackendError, BackendId, CheckedInRead, HeldBody, HeldImport, ImportIssue, ImportReport, ImportedBody, IssueKind, StepImport, StepImporter,
+    BackendError, BackendId, CheckedInRead, HeldBody, HeldImport, ImportIssue, ImportReport, ImportedBody, IssueKind, Note, StepImport, StepImporter,
     StepNode, StepRead, StepSource, register_step_importer, step_import::whole_text,
 };
 
@@ -98,7 +98,7 @@ impl StepImporter for ProbeKernel {
         let (mut bodies, mut items, mut issues) = (Vec::new(), Vec::new(), Vec::new());
         for (at, &solid) in solids.iter().enumerate().filter(|(at, _)| how.body_index.is_none_or(|only| only == *at)) {
             let name = file.0.get(&solid).and_then(|(_, rest)| rest.split('\'').nth(1)).unwrap_or_default().to_owned();
-            let Some((body, mut face_origin)) = file.a_box(solid) else {
+            let Some((mut body, mut face_origin)) = file.a_box(solid) else {
                 issues.push(ImportIssue {
                     kind: IssueKind::NotImported,
                     item: Some(solid),
@@ -110,6 +110,9 @@ impl StepImporter for ProbeKernel {
                 });
                 continue;
             };
+            if name == "Sharp" {
+                body = body.noting(vec![Note { text: "one corner is sharp".into(), at: Vec::new() }]);
+            }
             // The probe lists its last face first.
             face_origin.reverse();
             items.push(solid);
