@@ -1157,3 +1157,25 @@ fn a_wall_that_a_delete_face_brought_to_a_fillet_still_moves() {
         run(&mut s, "edit.undo", json!({}));
     }
 }
+
+/// #42585: exact CLI command sequence for turning a wall with a foot fillet via Transform Face.
+/// Previously left the fillet behind at a crease (`20,155.860` at 2° and `20,365.065 mm³` at 5°);
+/// now takes the fillet along cleanly (`20,158.297` and `20,370.937 mm³`).
+#[test]
+fn transform_face_turning_wall_takes_foot_fillet_along() {
+    for (angle, want) in [("2 deg", 20_158.297_387), ("5 deg", 20_370.936_823), ("-5 deg", 19_664.010_645)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-40, 0, 0], "length": 80, "width": 20, "height": 10, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [-10, 0, 10], "length": 10, "width": 20, "height": 20, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 10]], "radius": 2}));
+        let reply =
+            run(&mut s, "solid.transform_face", json!({"body": "P", "face": [0, 10, 26], "axis": [0, 1, 0], "angle": angle, "origin": [0, 0, 10]}));
+        assert!(reply["warning"].is_null(), "angle={angle}: {reply}");
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-8, "angle={angle}: got {got:.6} != {want:.6}");
+        let state = s.model.state();
+        let body = &state.body("P").unwrap().body;
+        assert_eq!(body.shell_count(), 1);
+        assert!(body.validity().is_empty(), "angle={angle}: {:?}", body.validity());
+    }
+}

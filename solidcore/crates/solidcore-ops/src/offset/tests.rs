@@ -35073,3 +35073,155 @@ fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_
         0.004,
     );
 }
+
+/// solidcraft#42585: turning a flat face takes the fillet in its inside corner along instead of
+/// leaving the fillet behind at a crease. Covers turning a wall about its foot (`-10°..+15°`),
+/// turning about a mid-height pivot (`z = 20`), turning and translating together, turning the
+/// floor instead of the wall, and refusing a turn when a slot has cut a piece of the fillet free.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test oracle, not ops geometry
+fn a_flat_face_turned_takes_the_fillet_in_its_corner_along() {
+    all_fixes();
+    let make_wall = || {
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let b = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let e = edge_at(&b, [0.0, 10.0, 10.0]);
+        blend(&b, Blend::Round, &[e], &[2.0], &[], Corners::Filled).unwrap();
+        b
+    };
+
+    // Exact closed-form volume of plate 80x20x10 + wall x in [-10, x_foot + (z - 10)*tan(rad)]
+    // for z in [10, 30], plus fillet r = 2 in the inside corner of angle alpha = pi/2 - rad.
+    let exact_volume = |rad: f64, x_foot: f64| {
+        let alpha = std::f64::consts::FRAC_PI_2 - rad;
+        let fillet_area = 4.0 * (1.0 / det::tan(alpha / 2.0) - (PI - alpha) / 2.0);
+        let wall_area = (10.0 + x_foot) * 20.0 + 0.5 * 20.0 * 20.0 * det::tan(rad);
+        (80.0 * 10.0 + wall_area + fillet_area) * 20.0
+    };
+
+    // 1. Turning the wall about its foot (0, 0, 10), including the report's 2° and 5° cases.
+    for deg in [-10.0_f64, -5.0, -2.0, 2.0, 5.0, 10.0, 15.0] {
+        let b = make_wall();
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let rad = deg.to_radians();
+        assert!(
+            transform_face(&b, &o, f, [0.0; 3], [0.0, 0.0, 10.0], [0.0, 1.0, 0.0], rad)
+                .unwrap_or_else(|e| panic!("foot turn {deg}°: {e:?}")),
+            "foot turn {deg}°"
+        );
+        b.check_solid().unwrap();
+        let (got, want) = (volume(&b), exact_volume(rad, 0.0));
+        assert!(
+            rel(got, want) < 1e-9,
+            "foot turn {deg}°: {got:.6} != {want:.6}"
+        );
+        assert_eq!(b.counts().unwrap()[0], 11, "foot turn {deg}°");
+    }
+
+    // 2. Turning about a mid-height pivot z = 20 (foot shifts by -10*tan(rad)) and turning + translating.
+    for (deg, pivot_z, dx) in [
+        (5.0_f64, 20.0_f64, 0.0_f64),
+        (-5.0, 20.0, 0.0),
+        (5.0, 10.0, 1.0),
+        (-5.0, 10.0, -1.0),
+    ] {
+        let b = make_wall();
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let rad = deg.to_radians();
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                f,
+                [dx, 0.0, 0.0],
+                [0.0, 0.0, pivot_z],
+                [0.0, 1.0, 0.0],
+                rad,
+            )
+            .unwrap_or_else(|e| panic!("pivot {pivot_z} dx {dx} turn {deg}°: {e:?}")),
+            "pivot {pivot_z} dx {dx} turn {deg}°"
+        );
+        b.check_solid().unwrap();
+        let x_foot = dx - (pivot_z - 10.0) * det::tan(rad);
+        let (got, want) = (volume(&b), exact_volume(rad, x_foot));
+        assert!(
+            rel(got, want) < 1e-9,
+            "pivot {pivot_z} dx {dx} turn {deg}°: {got:.6} != {want:.6}"
+        );
+    }
+
+    // 3. Turning the floor instead of the wall: matches turning the floor first, then filleting.
+    for deg in [-3.0_f64, 3.0] {
+        let rad = deg.to_radians();
+        let b = make_wall();
+        let o = order(&b);
+        let floor = through(&b, &o, [20.0, 10.0, 10.0]);
+        assert!(
+            transform_face(
+                &b,
+                &o,
+                floor,
+                [0.0; 3],
+                [0.0, 0.0, 10.0],
+                [0.0, 1.0, 0.0],
+                rad,
+            )
+            .unwrap_or_else(|e| panic!("floor turn {deg}°: {e:?}")),
+            "floor turn {deg}°"
+        );
+        b.check_solid().unwrap();
+
+        let plate = make_box([-40.0, 0.0, 0.0], [80.0, 20.0, 10.0]).unwrap();
+        let wall = make_box([-10.0, 0.0, 10.0], [10.0, 20.0, 20.0]).unwrap();
+        let ref_body = crate::boolean::boolean(plate, wall, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let ro = order(&ref_body);
+        let rfloor = through(&ref_body, &ro, [20.0, 10.0, 10.0]);
+        assert!(transform_face(
+            &ref_body,
+            &ro,
+            rfloor,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            rad,
+        )
+        .unwrap());
+        let re = edge_at(&ref_body, [0.0, 10.0, 10.0]);
+        blend(&ref_body, Blend::Round, &[re], &[2.0], &[], Corners::Filled).unwrap();
+        let (got, want) = (volume(&b), volume(&ref_body));
+        assert!(
+            rel(got, want) < 1e-9,
+            "floor turn {deg}°: {got:.6} != {want:.6}"
+        );
+    }
+
+    // 4. An impossible turn (wall crossing its own back face at x = -10) is refused cleanly,
+    // leaving the body unchanged rather than leaving a stationary fillet behind at a crease.
+    {
+        let b = make_wall();
+        let before = volume(&b);
+        let o = order(&b);
+        let f = through(&b, &o, [0.0, 10.0, 26.0]);
+        let res = transform_face(
+            &b,
+            &o,
+            f,
+            [0.0; 3],
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            (-40.0_f64).to_radians(),
+        );
+        assert!(
+            res.is_err(),
+            "wall turning past its own back face must be refused: {res:?}"
+        );
+        assert!(rel(volume(&b), before) < 1e-12, "body changed on refusal");
+    }
+}

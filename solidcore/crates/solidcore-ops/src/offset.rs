@@ -1569,27 +1569,42 @@ fn transform_face_once(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
-        // (solidcraft#37981, solidcraft#42585) a flat face moved straight out or in takes the
-        // fillets in its inside corners along, as Offset Face does: left where they were, they
-        // stood in a pit as deep as the move, or on a step as high as it, which nobody modelled.
-        // A fillet that cannot be taken along leaves the move as without this, and so do a turn
-        // and a move in that Offset Face has no room for, whose results designs already hold.
-        if angle == 0.0 && matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
+        // (solidcraft#37981, solidcraft#42585) a flat face moved straight out or in, or turned,
+        // takes the fillets in its inside corners along, as Offset Face and Draft do: left where
+        // they were, they stood in a pit, on a step, or at a crease, which nobody modelled. For a
+        // straight move, a fillet that cannot be taken along leaves the move as without this (and
+        // a slot-cut fillet may slide as one); for a turn, failing to bring the fillets along is
+        // refused so a turned wall never runs into a stationary fillet at a crease.
+        if matches!(moved.surface.kind(), SurfaceKind::Plane(_)) {
             let by = Vec3::from_array(translate);
-            match moved_with_fillets(k, b, picked, by, &moved.surface, contract, expect, kept) {
+            match moved_with_fillets(
+                k,
+                b,
+                picked,
+                by,
+                angle,
+                &moved.surface,
+                contract,
+                expect,
+                kept,
+            ) {
                 Ok(Ok(false)) => {}
                 Ok(stop) => return Ok(stop),
-                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                Err(e) if e.is_cancelled() || angle != 0.0 => {
+                    return Ok(Err(status(e, &in_order(order))));
+                }
                 Err(_) => {}
             }
             // (solidcraft#38382, solidcraft#42585) a slot or a notch through the fillet stops
             // that: the flat and the pieces of fillet beside it then move as one, out or in,
             // where nothing is in the way
-            match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
-                Ok(Ok(false)) => {}
-                Ok(stop) => return Ok(stop),
-                Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
-                Err(_) => {}
+            if angle == 0.0 {
+                match slid_with_fillets(k, b, picked, by, contract, expect, kept) {
+                    Ok(Ok(false)) => {}
+                    Ok(stop) => return Ok(stop),
+                    Err(e) if e.is_cancelled() => return Ok(Err(status(e, &in_order(order)))),
+                    Err(_) => {}
+                }
             }
         }
         // (solidcraft#41254) a round face that runs smoothly into a wall the move runs along, a
@@ -1615,16 +1630,17 @@ fn transform_face_once(
     })?
 }
 
-/// Moves the flat face `picked` of `b` by `by`, straight out of the body or into it, onto `surface`
-/// with the fillets in its inside corners following ([`OffsetFacesExecutive::inside_corners`]):
-/// taken off, the face moved, put back at their sizes. Into the body only where it reaches deeper
-/// behind the face than the move, as [`offset_faces`] asks before it moves a face in
-/// ([`face_offset_room_of_proved`]): a pocket's floor moved onto or through the underside is no
-/// face offset, and moves as without this, to a through hole (solidcraft#36367). `false`, with `b`
-/// as it came in, where the move does not take the face off its plane, no such fillet is beside
-/// the face, a piece of one stands cut free of it ([`fillet_cut_free`]), a move in has no such
-/// room, or the body made does not meet `expect` under `contract`;
-/// the operation's error only where the check of the body made was cancelled or ran out of fuel.
+/// Moves the flat face `picked` of `b` onto `surface` (either straight out/in by `by` when
+/// `angle == 0.0`, or turned by `angle != 0.0`) with the fillets in its inside corners following
+/// ([`OffsetFacesExecutive::inside_corners`]): taken off, the face moved, put back at their sizes.
+/// For a straight move into the body (`angle == 0.0`), applies only where the body reaches deeper
+/// behind the face than the move ([`face_offset_room_of_proved`]): a pocket's floor moved onto or
+/// through the underside is no face offset, and moves as without this, to a through hole
+/// (solidcraft#36367). Returns `false`, with `b` unchanged, where no such fillet is beside the
+/// face, a straight move does not take the face off its plane, a straight move in has no such
+/// room, or a straight move cannot keep the fillets; on a turn (`angle != 0.0`), a cut-free or
+/// unfollowable fillet returns an error so the turned face never leaves a stationary fillet behind
+/// at a crease.
 ///
 /// # Errors
 /// The kernel's, from finding the fillets, the room test, the move or the proof; `b` is then as it
@@ -1635,15 +1651,21 @@ fn moved_with_fillets(
     b: &mut Brep,
     picked: FaceId,
     by: Vec3,
+    angle: f64,
     surface: &Surface,
     contract: Contract,
     expect: Expect,
     kept: &mut Proof,
 ) -> solidcore::Result<Result<bool>> {
-    let out = outward_move(k, b, picked, by)?;
-    if out.abs() <= b.tolerance() {
-        return Ok(Ok(false));
-    }
+    let out = if angle == 0.0 {
+        let out = outward_move(k, b, picked, by)?;
+        if out.abs() <= b.tolerance() {
+            return Ok(Ok(false));
+        }
+        out
+    } else {
+        0.0
+    };
     b.with_rollback(
         |b| {
             let mut exec = OffsetFacesExecutive::inside_corners();
@@ -1656,9 +1678,15 @@ fn moved_with_fillets(
             // of the flat is none of those found: the move would leave it where it was
             let taken: Vec<FaceId> = found.iter().filter_map(|x| x.blend).collect();
             if fillet_cut_free(k, b, picked, &taken)? {
+                if angle != 0.0 {
+                    return Ok(Err(Error::BlendsNotFollowed {
+                        exact: false,
+                        why: "a fillet cut free of the turned face would be left behind".into(),
+                    }));
+                }
                 return Ok(Ok(false));
             }
-            if out < 0.0 {
+            if angle == 0.0 && out < 0.0 {
                 let inward = out.abs();
                 let room = face_offset_room_of_proved(k, b, &[picked], inward)?;
                 if room_answer(room, inward).is_err() {
@@ -1673,7 +1701,13 @@ fn moved_with_fillets(
             };
             Ok(match made {
                 Ok(()) => Ok(true),
-                Err(e) => ring_failed(e).map_or(Ok(false), Err),
+                Err(e) => {
+                    if angle == 0.0 {
+                        ring_failed(e).map_or(Ok(false), Err)
+                    } else {
+                        Err(e)
+                    }
+                }
             })
         },
         |r| matches!(r, Ok(Ok(true))),
