@@ -279,6 +279,9 @@ mod surface_trim;
 mod surface_untrim;
 pub mod surfaces;
 mod sweep_api;
+mod sweep_faces;
+#[cfg(test)]
+mod sweep_faces_tests;
 mod sweep_path;
 #[cfg(test)]
 mod sweep_rails_tests;
@@ -329,6 +332,7 @@ pub use blend::fillet_g2_with_g2_corners_removing;
 pub use blend::fillet_least_setback;
 pub use blend::fillet_max;
 pub use blend::fillet_max_each;
+pub use blend::fillet_max_each_by;
 pub use blend::fillet_max_each_removing;
 pub use blend::fillet_max_why;
 pub use blend::fillet_two_distances;
@@ -408,6 +412,7 @@ pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_join_with;
+pub use boundary_network::boundary_side_seams;
 pub use boundary_network::boundary_surface;
 pub use boundary_network::boundary_surface_noted;
 pub use bridge::Frame;
@@ -539,6 +544,8 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_loops_across_with;
+pub use fill::patch_parts;
 pub use fill::patch_path;
 pub use held::RecordReadSite;
 pub use held::RecordReads;
@@ -833,8 +840,6 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
-pub use step_out::Ap242Edition;
-pub use step_out::CurveSet;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -863,6 +868,7 @@ pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
+pub use step_out::{Ap242Edition, CurveSet, LengthUnit};
 pub use stitch_split::stitch_split;
 pub use stitch_split::stitch_split_with;
 pub use surface_extend::ExtendLimit;
@@ -920,6 +926,7 @@ pub use surface_replace::replace_matched_face_with;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_edge_direction;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_noted;
@@ -998,6 +1005,7 @@ pub use surfaces::{
     stitch_distance,
 };
 pub use surfaces::{loft_space_paired, loft_space_shown};
+pub use sweep_faces::{PATH_ON_FACES, sweep_over_faces, sweep_over_faces_point_path};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepOptions;
 pub use sweep_path::SweepOrientation;
@@ -1156,14 +1164,10 @@ impl<T: Cause + ?Sized> Cause for &T {
 }
 
 /// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
-/// than an answer about the input; a call made inside another stays a failure
-/// ([`crate::body::ops_stopped`]).
+/// than an answer about the input ([`solidcraft_smlib::Error::is_stopped`]); a call made inside
+/// another stays a failure, as for [`crate::body::ops_stopped`].
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
-    match e {
-        solidcraft_smlib::Error::Cancelled(_) => true,
-        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
-        _ => false,
-    }
+    e.is_stopped()
 }
 
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
