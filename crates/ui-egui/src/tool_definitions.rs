@@ -3,7 +3,7 @@ use super::{Dialog, Kind, offset_through_point};
 use crate::tool_form::Field;
 use solidcraft_ui_intent::form::Quantity;
 
-pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
+pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
@@ -25,10 +25,16 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::choice("pp_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[super::targets::TARGETS]),
             ]
         }
-        Kind::Scale { factor, per_axis, factor_x, factor_y, factor_z } => {
-            let separate = *per_axis;
-            let mut fields = vec![Field::binary("scale_type", "Type", per_axis, ["scale.uniform", "scale.per_axis"])];
-            if separate {
+        Kind::Scale { factor, by, factor_x, factor_y, factor_z, size: [size_x, size_y, size_z], .. } => {
+            let now = *by;
+            let mut fields = vec![Field::choice("scale_type", "Type", by, &super::SCALE_TYPES)];
+            if now == super::SCALE_TO_SIZE {
+                fields.extend([
+                    Field::positive("size_x", "X", size_x, "").with_quantity(Quantity::Length),
+                    Field::positive("size_y", "Y", size_y, "").with_quantity(Quantity::Length),
+                    Field::positive("size_z", "Z", size_z, "").with_quantity(Quantity::Length),
+                ]);
+            } else if now == super::SCALE_PER_AXIS {
                 fields.extend([
                     Field::positive("x", "X", factor_x, "").with_quantity(Quantity::Unitless),
                     Field::positive("y", "Y", factor_y, "").with_quantity(Quantity::Unitless),

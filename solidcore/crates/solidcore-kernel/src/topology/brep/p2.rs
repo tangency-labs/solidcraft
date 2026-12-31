@@ -2250,6 +2250,13 @@ struct SharedBoundary {
 /// the far side of the one and the near side of the other), but the radial sectors of the edge
 /// do.
 ///
+/// `others` is empty when the ray found the one face alone. It can still be at an edge: the solves
+/// keep a hit only within the ray's tolerance (1e-12 in a boolean) of the nearest one, and a fitted
+/// edge lies off its faces by more, so the other face's hit was dropped and the edge's own missed.
+/// Then every edge `face` shares with another face counts, but not at its ends: there `face`'s own
+/// answer stands, as a vertex is read by a vote of its edges, each as if it ran on for ever, and
+/// near the tip of a pyramid of six sides four of six vote for the wrong side.
+///
 /// # Errors
 ///
 /// Those of the topology reads and the point drops.
@@ -2265,7 +2272,14 @@ fn shared_boundary_of_faces(
     let mut nearest: Option<(f64, EdgeId, f64)> = None;
     for e in crate::topology::topology_traverser::face_edges(b, face)? {
         let faces = edge::faces(b, e, None)?;
-        if !faces.iter().any(|f| others.contains(f)) {
+        let shared = |f: &FaceId| {
+            if others.is_empty() {
+                *f != face
+            } else {
+                others.contains(f)
+            }
+        };
+        if !faces.iter().any(shared) {
             continue;
         }
         let record = b.edge(e)?;
@@ -2273,6 +2287,19 @@ fn shared_boundary_of_faces(
             continue;
         };
         let tolerance = record.tolerance.max(b.tolerance());
+        // (most lone hits are well inside their face: a box costs less than a point drop)
+        if others.is_empty() {
+            let request = BoundingBoxRequest {
+                normal: true,
+                pseudo: false,
+                polar: false,
+            };
+            let boxed = native_failure(qedge::calculate_bounding_box(k, b, e, request, false))?
+                .and_then(|boxes| boxes.normal);
+            if boxed.is_some_and(|x| !x.contains_point(point, tolerance)) {
+                continue;
+            }
+        }
         let dropped = curve.drop_point(
             k,
             &record.interval,
@@ -2305,6 +2332,9 @@ fn shared_boundary_of_faces(
     ] {
         if let Some(vertex) = vertex {
             if curve.evaluate_point(k, end)?.distance(point) <= tolerance {
+                if others.is_empty() {
+                    return Ok(None);
+                }
                 return Ok(Some(SharedBoundary {
                     class: PointClassType::Vertex,
                     object: EntityRef::Vertex(vertex),
@@ -2384,7 +2414,7 @@ pub fn ray_fire(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        UnknownRegion::Refuse,
+        SplitVertexVote::Refuse,
         |mut b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2440,7 +2470,7 @@ pub fn ray_fire_kept<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        UnknownRegion::KeepHit,
+        SplitVertexVote::KeepHit,
         |b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2457,7 +2487,7 @@ pub fn ray_fire_kept<'e>(
 /// What a ray fire does at a hit that does not tell the region of the ray's start
 /// ([`leaves_region_unknown`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnknownRegion {
+enum SplitVertexVote {
     /// The fire fails, so a caller that reads the region fires its next ray.
     Refuse,
     /// The hit is returned with no region, for a caller that reads the hit alone.
@@ -2486,7 +2516,7 @@ fn ray_fire_with_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    unknown_region: UnknownRegion,
+    split_vote: SplitVertexVote,
     solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2496,7 +2526,7 @@ fn ray_fire_with_solver<'e>(
     let b = b.into();
     // (the loose box, `tight` off: it only reads the B-rep)
     let bbox = qbrep::calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
-    ray_fire_unknown_region(
+    ray_fire_split_vote(
         k,
         b,
         bbox,
@@ -2504,7 +2534,8 @@ fn ray_fire_with_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        unknown_region,
+        split_vote,
+        false,
         solve,
     )
 }
@@ -2512,6 +2543,8 @@ fn ray_fire_with_solver<'e>(
 /// [`ray_fire`] over the B-rep's box `bbox` and the caller's solve, for the callers that read
 /// the region (the point classification, region nesting): a vertex hit whose votes name more
 /// than one region fails with [`QueryFailure::VertexSectorsDisagree`].
+/// Each of them can fire another ray, so a lone face hit at an edge is classed by the edge
+/// ([`shared_boundary_of_faces`], not upstream).
 pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
@@ -2526,7 +2559,7 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         TopologySolveOptions<'_>,
     ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
 ) -> Result<RayFireResult> {
-    ray_fire_unknown_region(
+    ray_fire_split_vote(
         k,
         b,
         bbox,
@@ -2534,12 +2567,18 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
-        UnknownRegion::Refuse,
+        SplitVertexVote::Refuse,
+        true,
         solve,
     )
 }
 
-fn ray_fire_unknown_region<'e>(
+/// [`ray_fire`] over the B-rep's box `bbox`. `region_only` for a caller that asks for the start
+/// point's region and can fire another ray (not upstream): a lone face hit at an edge is then
+/// classed by the edge ([`shared_boundary_of_faces`]). A pick wants the face it met: with a wide
+/// edge tolerance the edge is not what was clicked, and seen along its other face it would refuse
+/// the only ray there is.
+fn ray_fire_split_vote<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
     bbox: Extent3d,
@@ -2547,7 +2586,8 @@ fn ray_fire_unknown_region<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    unknown_region: UnknownRegion,
+    split_vote: SplitVertexVote,
+    region_only: bool,
     mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
@@ -2584,7 +2624,7 @@ fn ray_fire_unknown_region<'e>(
     // next. The solve keeps the nearest hits, and none is nearer than the start, so what comes
     // after is asked for on its own.
     let start_tol = EFF_ZERO * (1.0 + start.max_dimension());
-    let candidates: Vec<Solution<CacheObject>> = if unknown_region == UnknownRegion::KeepHit
+    let candidates: Vec<Solution<CacheObject>> = if split_vote == SplitVertexVote::KeepHit
         && runs_along_start(
             k,
             &mut b,
@@ -2684,7 +2724,7 @@ fn ray_fire_unknown_region<'e>(
                 _ => None,
             })
             .collect();
-        if !others.is_empty() {
+        if !others.is_empty() || region_only {
             let point = start + best.start.solution_value * ray;
             if let Some(found) = shared_boundary_of_faces(k, &b, face, &others, point)? {
                 intersection.set_class_object(found.class, Some(found.object));
@@ -2737,7 +2777,7 @@ fn ray_fire_unknown_region<'e>(
     // (Not upstream) A hit that does not tell the start's region leaves the region unknown, not
     // the hit: a caller that reads the hit alone keeps it.
     let region = match ray_start_region(k, b.reborrow(), &line, &ivl, &intersection, ray, hit_tol) {
-        Err(e) if unknown_region == UnknownRegion::KeepHit && leaves_region_unknown(&e) => None,
+        Err(e) if split_vote == SplitVertexVote::KeepHit && leaves_region_unknown(&e) => None,
         sectored => sectored?,
     };
 

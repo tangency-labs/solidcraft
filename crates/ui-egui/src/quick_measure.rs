@@ -168,8 +168,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths =
-        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths = length_selection(selection);
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -194,8 +193,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         return None;
     }
     if lengths {
-        let edges = distinct_edges(session, selection)?;
-        let mut r = json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()});
+        let mut r = length_total(session, selection)?;
         // Edges that close a flat loop: the area inside too (#37717).
         if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
             r["enclosed"] = enclosed.clone();
@@ -208,6 +206,18 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         total += r.get("items").and_then(|items| items.get(0))?["area_mm2"].as_f64()?;
     }
     Some(json!({"count": selection.len(), "total_area_mm2": total}))
+}
+
+pub(crate) fn length_selection(selection: &[Sel]) -> bool {
+    selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+}
+
+/// Shared with Measure: a curve (including a spline) need only be measurable on its own.
+/// A missing length invalidates the whole sum.
+pub(crate) fn length_total(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
+    let edges = distinct_edges(session, selection)?;
+    let total = edges.iter().map(|(_, length)| length).sum::<f64>();
+    total.is_finite().then(|| json!({"count": edges.len(), "total_length_mm": total}))
 }
 
 /// The selected edges and sketch curves with their lengths, a whole circle once however many
@@ -265,54 +275,63 @@ pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
 
 /// Measure can add a second unit to each dimensional item value.
 pub(crate) fn item_lines_with_units(app: &SolveApp, it: &Value, dual: bool) -> Vec<String> {
+    item_values(app, it, dual).into_iter().map(|(line, _)| line).collect()
+}
+
+/// The rows of [`item_lines_with_units`], each with the `value` of `measurement.add` that keeps it
+/// (`None`: no kept measurement measures it, such as a perimeter or a position).
+pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String, Option<&'static str>)> {
     let mm = |v: &Value| v.as_f64().map(|x| crate::prefs::show_measure(app, x, 1, dual)).unwrap_or_default();
     let component = |v: &Value| v.as_f64().map(|x| crate::prefs::show_mm(app, x, 1)).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
+    // A round edge's length is its circumference or its arc length; a round face has no length.
+    let length = it.get("length_mm").map(|_| "length");
     if it.get("diameter").is_some() {
-        lines.push(format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])));
-        lines.push(format!("R  {}", mm(&it["radius"])));
+        lines.push((format!("{DIAMETER_SIGN}  {}", mm(&it["diameter"])), Some("diameter")));
+        lines.push((format!("R  {}", mm(&it["radius"])), Some("radius")));
         if it.get("circumference").is_some() {
-            lines.push(format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])));
+            lines.push((format!("{}  {}", tr!("Circumference"), mm(&it["circumference"])), length));
         } else if let Some(a) = it["angle_deg"].as_f64() {
-            lines.push(format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])));
-            lines.push(format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")));
+            lines.push((format!("{}  {}", tr!("Arc length"), mm(&it["arc_length"])), length));
+            lines.push((format!("{}  {a:.2}°", solidcraft_ui_text::tr_label("Angle")), Some("angle")));
         }
     }
     if let Some(sl) = it.get("slot") {
-        lines.push(format!("{}  {}", tr!("Slot width"), mm(&sl["width"])));
-        lines.push(format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])));
-        lines.push(format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])));
+        lines.push((format!("{}  {}", tr!("Slot width"), mm(&sl["width"])), None));
+        lines.push((format!("{}  {}", tr!("Centre to centre"), mm(&sl["center_distance"])), None));
+        lines.push((format!("{}  {}", tr!("Overall length"), mm(&sl["overall_length"])), None));
     }
     let round = it.get("diameter").is_some();
     match it["type"].as_str() {
-        Some("edge" | "sketch_curve") if !round => lines.push(format!("{}  {}", tr!("Length"), mm(&it["length_mm"]))),
+        Some("edge" | "sketch_curve") if !round => lines.push((format!("{}  {}", tr!("Length"), mm(&it["length_mm"])), Some("length"))),
         Some("face" | "profile") => {
-            lines.push(format!("{}  {}", tr_by_id("Area"), crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual)));
+            let area = crate::prefs::show_measure(app, it["area_mm2"].as_f64().unwrap_or(0.0), 2, dual);
+            lines.push((format!("{}  {area}", tr_by_id("Area")), Some("area")));
             for (id, key) in [
                 ("measure.perimeter", "perimeter_mm"),
                 ("measure.perimeter_outer", "outer_perimeter_mm"),
                 ("measure.perimeter_inner", "inner_perimeter_mm"),
             ] {
                 if it.get(key).is_some() {
-                    lines.push(format!("{}  {}", tr_by_id(id), mm(&it[key])));
+                    lines.push((format!("{}  {}", tr_by_id(id), mm(&it[key])), None));
                 }
             }
         }
         Some("vertex" | "sketch_point" | "point") => {
             let p = &it["position"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
         }
         Some("plane") => {
             let p = &it["point"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let n = &it["normal"];
-            lines.push(format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])));
+            lines.push((format!("Normal  {}, {}, {}", component(&n[0]), component(&n[1]), component(&n[2])), None));
         }
         Some("axis") => {
             let p = &it["origin"];
-            lines.push(format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])));
+            lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let d = &it["direction"];
-            lines.push(format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])));
+            lines.push((format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])), None));
         }
         _ => {}
     }
