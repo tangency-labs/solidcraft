@@ -1744,9 +1744,7 @@ pub(crate) fn drive_can_move_anything(s: &Session, id: u64, index: usize, from: 
         let mut t = s.scratch();
         t.clear_pending_moves();
         t.doc_mut().assembly.contact_enabled = false;
-        if free
-            && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index))
-        {
+        if free && let Some(limit) = t.doc_mut().assembly.joints.iter_mut().find(|j| j.id == id).and_then(|j| j.limits.get_mut(index)) {
             *limit = None;
         }
         let before = positions(&t);

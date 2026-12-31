@@ -1526,7 +1526,9 @@ fn a_linked_joint_that_moves_nothing_is_refused_by_sweep_and_find_limits() {
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at(c, 55.0), "b": at(d, 55.0), "name": "Loose"}));
     run(&mut s, "joint.create", json!({"type": "revolute", "a": at(e, 95.0), "b": at(f, 95.0), "name": "Follower"}));
     run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Follower", "ratio": 1}));
-    for (cmd, params) in [("joint.sweep", json!({"joint": "Loose", "from": 0, "to": 30, "step": 15})), ("joint.find_limits", json!({"joint": "Loose"}))] {
+    for (cmd, params) in
+        [("joint.sweep", json!({"joint": "Loose", "from": 0, "to": 30, "step": 15})), ("joint.find_limits", json!({"joint": "Loose"}))]
+    {
         let err = s.execute(cmd, &params).expect_err(cmd).to_string();
         assert!(err.contains("moves nothing"), "{cmd}: {err}");
     }

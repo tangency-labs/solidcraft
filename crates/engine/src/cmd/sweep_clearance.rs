@@ -1043,7 +1043,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         sampling: format!(
             "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
             positions.len(),
-            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
+            if matches!(&motion, Motion::Joint { id, .. } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
                 "degrees"
             } else {
                 "mm"

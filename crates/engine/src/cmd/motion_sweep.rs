@@ -487,7 +487,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, given_up: GivenUp,
         return Err(bad(cmd, why));
     }
     let after_from = positions(&t);
-    if moved(&before_from, &after_from).next().is_none() && !drive_can_move_anything(&t, id, index, from, step, free) {
+    if moved(&before_from, &after_from).next().is_none() && !drive_can_move_anything(&t, id, index, from, step.unwrap_or(0.0), free) {
         return Err(bad(cmd, "driving this joint moves nothing"));
     }
     if r["stopped_by_loop"].is_object() {
