@@ -152,7 +152,7 @@ pub struct StudWeld {
 }
 
 /// Something about a stud weld the user should know, though it builds.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum StudNotice {
     /// The stud's axis leans `degrees` off the face's normal; the collar is built round the stud's
     /// axis.

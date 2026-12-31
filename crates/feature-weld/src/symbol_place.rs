@@ -31,18 +31,8 @@ pub fn length(v: [f64; 3]) -> f64 {
 /// unit). A point, or a run along its side, takes the design axis least along the side as its
 /// "along".
 pub fn frame(run: [[f64; 3]; 2], side: [f64; 3]) -> [[f64; 3]; 3] {
-    let s = Vec3::from(side);
-    let d = Vec3::from(run[1]) - Vec3::from(run[0]);
-    let mut u = d - s * d.dot(s);
-    if u.len() <= 1e-9 * (1.0 + d.len()) {
-        let axis = (0..3).min_by(|&a, &b| side[a].abs().total_cmp(&side[b].abs())).unwrap_or(0);
-        let mut e = [0.0; 3];
-        e[axis] = 1.0;
-        let e = Vec3::from(e);
-        u = e - s * e.dot(s);
-    }
-    let u = u.normalized().unwrap_or(Vec3::from([1.0, 0.0, 0.0]));
-    [u.into(), side, u.cross(s).into()]
+    let [along, across] = cad_geom::space_points::axes_beside(Vec3::from(run[1]) - Vec3::from(run[0]), side.into());
+    [along.into(), side, across.into()]
 }
 
 /// The point `t` (0..=1, clamped; not finite: the middle) along the run. Taken as a weighted sum
