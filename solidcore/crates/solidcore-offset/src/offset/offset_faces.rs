@@ -5183,6 +5183,9 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
+        if local_operation::contract_offset_cone(k, b, &moved, distance)?.is_some() {
+            return Ok(());
+        }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
             return Ok(());
