@@ -2731,6 +2731,14 @@ pub mod loft_blend {
         refused("loft blend face breaks")
     }
 
+    /// Refuses a blend that runs over itself.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn refuse_folded(_body: &Body, _ends: &[(Vec<Frame>, Vec3)]) -> Result<()> {
+        refused("loft blend folded")
+    }
+
     /// Where to cut the sections of a loft into strips: nowhere, in the stub build.
     pub fn strip_parts(_breaks: [&[f64]; 2], turned: &[bool]) -> Vec<Vec<[f64; 2]>> {
         turned.iter().map(|_| vec![[0.0, 1.0]]).collect()

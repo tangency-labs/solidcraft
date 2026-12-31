@@ -822,6 +822,49 @@ fn unique(knots: &[f64]) -> (Vec<f64>, Vec<usize>) {
 
 const OP_RECERTIFY: &str = "sweep::section_blend::SectionBlendDefinition::recertify";
 
+/// How many steps [`folds`] takes over each span of a blend's net: along the run, where one span is
+/// all between two sections, and along the sections, where one is all between two stations.
+const FOLD_STEPS: [usize; 2] = [32, 8];
+
+/// Whether a blend's net runs over itself: its normals at two neighbouring points of a grid point
+/// against each other ([`crate::query::sheet_bend::turned_over`]), [`FOLD_STEPS`] of them to each of
+/// its spans, or the check of a body refuses it for a net that doubles back
+/// ([`crate::query::sheet_bend::refused_by_the_check`]), so nothing could be made of it. A blend
+/// left almost across its support face does where the leaving directions of neighbouring stations
+/// cross. Between two stations the net is one polynomial, so a grid in step with them finds a fold
+/// as narrow as one station's.
+///
+/// # Errors
+/// `InvalidInput` for a surface without a net; those of the evaluation.
+pub fn folds(net: &BSplineSurface) -> Result<bool> {
+    use crate::query::sheet_bend::{refused_by_the_check, turned_over};
+    let net = net
+        .gw_nurb()
+        .ok_or_else(|| invalid("a blend without a net"))?;
+    let steps =
+        |knots: &[f64], per: usize| unique(knots).0.len().saturating_sub(1).max(1) * per + 1;
+    let stations = [
+        steps(net.u_knots(), FOLD_STEPS[0]),
+        steps(net.v_knots(), FOLD_STEPS[1]),
+    ];
+    let r = net.parameter_bounds();
+    let whole = [[r.ul, r.ur], [r.vb, r.vt]];
+    Ok(turned_over(net, whole, stations)?.is_some()
+        || refused_by_the_check(std::slice::from_ref(net))?)
+}
+
+/// The share of the direction `leave` that the support face keeps at the middle one of `frames`,
+/// read through that face along `leave` ([`section_frames`]): 1 where `leave` runs in the face, 0
+/// where it is square to it. 0 without a frame and for a direction of no length.
+#[must_use]
+pub fn share_in_face(frames: &[SectionFrame], leave: Vec3) -> f64 {
+    let middle = frames.get(frames.len() / 2).map(|f| f.leave.unitize());
+    match (middle, leave.unitize()) {
+        (Some(Ok(kept)), Ok(leave)) => kept.dot(leave),
+        _ => 0.0,
+    }
+}
+
 /// The blend surface through `sections` ([`section_blend`]) as a surface keeping its
 /// definition ([`SectionBlendDefinition`]): what a face of the blend carries, and what
 /// [`Surface::procedural_blend`] reads back and re-certifies.

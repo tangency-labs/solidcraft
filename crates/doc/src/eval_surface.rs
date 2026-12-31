@@ -5133,6 +5133,9 @@ fn loft_blend(
         }
         Err(e) => return Err(DocError::Invalid(e.to_string())),
     };
+    // The frames each end held past G0 leaves its body's face by, and the way they were read along.
+    let mut left: Vec<(Vec<kernel::Frame>, Vec3)> = Vec::new();
+    let through_face = |i: usize| held(i) && matches!(pieces.get(i), Some(Piece::Body(..)));
     let body = if in_strips {
         let turned: Vec<bool> = (0..pieces.len()).map(|i| turns.get(i).copied().unwrap_or(false)).collect();
         let mut strips: Vec<Vec<Vec<kernel::Frame>>> = Vec::new();
@@ -5140,6 +5143,9 @@ fn loft_blend(
             for (j, mut part) in section(i, leave(i), held(i), parts)?.into_iter().enumerate() {
                 if *turn {
                     part.reverse();
+                }
+                if through_face(i) {
+                    left.push((part.clone(), leave(i)));
                 }
                 match strips.get_mut(j) {
                     Some(strip) => strip.push(part),
@@ -5152,6 +5158,9 @@ fn loft_blend(
         for (i, these) in frames.iter_mut().enumerate() {
             if held(i) {
                 *these = section(i, leave(i), true, &[WHOLE])?.pop().unwrap_or_default();
+                if through_face(i) {
+                    left.push((these.clone(), leave(i)));
+                }
             } else {
                 these.iter_mut().for_each(|f| f.leave = leave(i));
             }
@@ -5161,6 +5170,8 @@ fn loft_blend(
         }
         kernel::loft_blend(&frames, continuity, crown, stations)?
     };
+    // A loft left almost across the face can run over itself beside the edge (#41939).
+    kernel::loft_blend::refuse_folded(&body, &left)?;
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::new(name, body, f.id));
     Ok(())

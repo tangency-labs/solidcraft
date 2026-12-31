@@ -1425,6 +1425,31 @@ fn a_shallow_loft_to_a_wider_arc_leaves_the_wall_smoothly() {
     assert!(edges[0]["normal_angle_deg"]["value"].as_f64().unwrap() < 0.01, "{seams}");
 }
 
+/// #41939: a loft held past G0 below a quarter cylinder of radius 20, to an arc of radius 40 only 1.0
+/// lower: 18.0 out and 1.0 down, so 0.055 of the way between the two runs along the wall. Turned into
+/// the wall beside its middle that way points back at the middle from both sides, and so wide a loft
+/// would run over itself there. It is refused with what to change, and 10 lower it builds.
+#[test]
+fn a_shallow_loft_that_would_fold_at_its_middle_is_refused() {
+    for g in ["g1", "g2"] {
+        for (below, builds) in [(1.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            for (name, z, r) in [("Top", 0.0, 20.0), ("Below", -below, 40.0)] {
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+                run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [r, 0.0], "end": [0.0, r]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
+            let middle = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let sections = json!([{"body": "Wall", "edges": [[middle, middle, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
+            match s.execute("surface.loft", &json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft"})) {
+                Ok(_) => assert!(builds, "{g}, {below} lower"),
+                Err(e) => assert!(!builds && e.to_string().contains("set that end to G0, or move the next section"), "{g}, {below} lower: {e}"),
+            }
+        }
+    }
+}
+
 /// #41717: a wall of two flat faces that meet at a right angle, and the same chain 30 below it. The
 /// loft goes on in both planes and has the wall's corner: 2 faces of 30 x 30, which stitch to the
 /// wall as 4 faces of 4 edges with 4 seams, 12 edges. Moved out by 5 the two faces would leave the
