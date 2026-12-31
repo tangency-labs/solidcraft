@@ -1,5 +1,5 @@
 //! Contracts and result types for the commands in `cmd/sketch_modify.rs`: `sketch.trim`,
-//! `sketch.trim.path`, `sketch.break`, `sketch.extend`, `sketch.fillet`, the three
+//! `sketch.trim.path`, `sketch.break`, `sketch.extend`, `sketch.fillet`, `sketch.fillet.edit`, the three
 //! `sketch.chamfer.*`, `sketch.offset`, `sketch.offset.break`, `sketch.mirror`, `sketch.move`,
 //! `sketch.scale`, `sketch.transform` and the two `sketch.pattern.*` (#12551).
 //!
@@ -44,7 +44,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{Direction2, LengthExpr, Move2, Move3, Point2, Point3, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Move3, NumberExpr, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -557,7 +557,8 @@ impl ExtendParams {
 // ---------------------------------------------------------------------------------------------
 // Fillet and chamfers
 
-/// Round one or several corners of a sketch with an arc of one radius, tangent to both curves.
+/// Round one or several corners of a sketch with an arc of one radius, tangent to both curves,
+/// or with a curvature-continuous round (`type`).
 /// The corner is two lines, or a line and an arc, or two arcs, that meet at a point. Two lines
 /// that share no end are first brought to where they meet (the nearer end of a line that stops
 /// short moves there, and a line that runs past is cut there, losing its shorter piece). Two
@@ -579,6 +580,21 @@ pub struct FilletParams {
     pub radius: Option<Expr>,
     #[serde(flatten)]
     pub corners: CornerSelection,
+    /// The round, as `solid.fillet`'s `type` names it. `constant` (the default): an arc.
+    /// `curvature` (also `g2`): a curvature-continuous round between two straight lines, which
+    /// touches that arc in its middle, its curvature climbing from none at either line
+    /// towards the middle. It starts further out along the lines (1.91 times as far as the arc, or as
+    /// `lead_in` says).
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SketchFilletType>,
+    /// With `type: curvature`: how long the lead-in is, over the usual one's length. Default 1. Less
+    /// starts the round nearer its corner, for lines that have no room for more: it starts
+    /// 1 + 0.91 x `lead_in` times as far along them as the arc, so 1.46 at 0.5 and 1.18 at 0.2, and
+    /// its curvature still climbs from none. From 0.2 to 3: a number or a unitless
+    /// expression, of which the sketch keeps the number it is now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<Expr>,
     /// For two parallel lines `a` and `b` that share no end: which end the half circle that joins
     /// them closes, `start` (default) or `end`, along line `a`'s direction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -586,6 +602,25 @@ pub struct FilletParams {
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
+}
+
+/// `sketch.fillet`'s `type`, as the handler spells it (any case; `g2` is `curvature`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SketchFilletType {
+    Constant,
+    Curvature,
+}
+
+impl SketchFilletType {
+    pub fn read(p: &Value) -> Read<Option<Self>> {
+        let Some(kind) = p.get("type") else { return Ok(None) };
+        match kind.as_str().map(str::to_ascii_lowercase).as_deref() {
+            Some("constant") => Ok(Some(Self::Constant)),
+            Some("curvature" | "g2") => Ok(Some(Self::Curvature)),
+            _ => Err("`type` must be constant or curvature".into()),
+        }
+    }
 }
 
 fn fillet_required(schema: &mut Schema) {
@@ -607,7 +642,53 @@ impl FilletParams {
         };
         let sketch = sketch_of(p)?;
         let at = p.get("at").map(|_| params::req_vec2("sketch.fillet", p, "at").map_err(|e| e.to_string())).transpose()?;
-        Ok(FilletParams { at, radius, corners, end, sketch })
+        let kind = SketchFilletType::read(p)?;
+        let lead_in = lead_in_of(p)?;
+        Ok(FilletParams { at, radius, corners, kind, lead_in, end, sketch })
+    }
+}
+
+fn lead_in_of(p: &Value) -> Read<Option<Expr>> {
+    match p.get("lead_in") {
+        None | Some(Value::Null) => Ok(None),
+        given => expr(p, "lead_in").map(Some).ok_or_else(|| format!("`lead_in` {}", params::expr_problem(given))),
+    }
+}
+
+/// Give rounds already in a sketch another shape at the radius they have: an arc becomes a
+/// curvature-continuous round or the other way round, or the lead-in of one gets longer or shorter.
+/// Each stays the same curve with its radius dimension, and the lines beside it reach to its new
+/// ends. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = fillet_edit_required)]
+pub struct FilletEditParams {
+    /// The rounds, by id (one id is taken as a list of one): each rounds the corner of two straight
+    /// lines, tangent to both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub curves: Option<Vec<String>>,
+    /// The shape: `constant` (an arc) or `curvature` (also `g2`), as `sketch.fillet` makes them.
+    /// Default: the one each round has.
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SketchFilletType>,
+    /// How long the lead-in of a curvature-continuous round is, as in `sketch.fillet`. Default: the
+    /// one each round has, 1 for an arc that becomes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "NumberExpr")]
+    pub lead_in: Option<Expr>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+fn fillet_edit_required(schema: &mut Schema) {
+    require(schema, "curves");
+}
+
+impl FilletEditParams {
+    fn read(p: &Value) -> Read<Self> {
+        let sketch = sketch_of(p)?;
+        Ok(FilletEditParams { curves: names(p, "curves")?, kind: SketchFilletType::read(p)?, lead_in: lead_in_of(p)?, sketch })
     }
 }
 
@@ -970,6 +1051,11 @@ pub struct MirrorParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MirrorLine")]
     pub line: Option<MirrorLine>,
+    /// For curves mirrored one after another across one line: a point already tied to its copy
+    /// across it keeps that copy, so the copies meet as their sources do, and a curve whose mirror
+    /// image is already in the sketch is tied to it, not copied again.
+    #[serde(default)]
+    pub join: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -989,7 +1075,8 @@ impl MirrorParams {
         };
         let sketch = sketch_of(p)?;
         let entities = names(p, "entities")?;
-        Ok(MirrorParams { entities, line, sketch })
+        let join = flag(p, "join")?;
+        Ok(MirrorParams { entities, line, join, sketch })
     }
 }
 
@@ -1610,6 +1697,7 @@ read_params!(
     BreakParams,
     ExtendParams,
     FilletParams,
+    FilletEditParams,
     ChamferEqualParams,
     ChamferTwoParams,
     ChamferDistanceAngleParams,
@@ -1695,6 +1783,11 @@ pub struct TrimResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1718,6 +1811,11 @@ pub struct TrimPathResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
@@ -1740,6 +1838,11 @@ pub struct BreakResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
+    /// The features the cut left on one piece of the line, and what each has now: a Frame Member that
+    /// does not follow the other pieces, or gets new members on them, and an edge flange or hem on
+    /// the side of a sheet. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
@@ -1759,6 +1862,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The curves of the offsets whose copy was extended: each offset was released, and its curves
+    /// keep their distance from their sources. Left out when none was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offset_released: Vec<String>,
     /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
     /// its link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1786,10 +1893,12 @@ pub struct UsedUpLine {
 /// What `sketch.fillet` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FilletResult {
-    /// The arcs made, one per corner, in order.
+    /// The arcs made (with `type` curvature the rounds, each an exact spline), one per corner, in
+    /// order.
     pub curves: Vec<String>,
-    /// The constraints added: the tangencies, and the radius dimension on the first arc with the
-    /// others equal to it.
+    /// The constraints added: the tangencies (for a curvature-continuous round, the ones that hold
+    /// its corner on both lines), and the radius dimension on the first arc with the others equal
+    /// to it.
     pub constraints: Vec<String>,
     /// The parameter that holds the radius.
     pub param: Option<String>,
@@ -1824,6 +1933,21 @@ pub struct FilletResult {
     pub param_warnings: Vec<String>,
 }
 
+/// What `sketch.fillet.edit` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FilletEditResult {
+    /// The rounds named, with the ids they had.
+    pub curves: Vec<String>,
+    /// The constraints that went with points only the old shape had. Left out when none did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub released: Vec<String>,
+    /// The sketch's solve: `{solved, dof}`.
+    pub sketch: Value,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What the `sketch.chamfer.*` commands return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ChamferResult {
@@ -1836,6 +1960,9 @@ pub struct ChamferResult {
     /// The offsets whose corners were cut, released into ordinary curves: their curve ids.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offset_released: Vec<String>,
+    /// Says which projected curves had their link broken. Left out when none had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
@@ -1950,6 +2077,10 @@ pub struct MoveResult {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1962,6 +2093,10 @@ pub struct ScaleResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1977,6 +2112,10 @@ pub struct TransformResult {
     pub released: Vec<Value>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Names the picked pattern copies that stayed where their pattern puts them while the rest
+    /// moved, and how to move them. Left out when none stayed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

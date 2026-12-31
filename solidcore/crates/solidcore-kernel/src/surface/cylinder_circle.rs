@@ -1,6 +1,6 @@
 //! The circles and rulings of a cylinder that a gap in its face closes over.
 
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, TAU};
 
 use crate::geom::geom_utility::p1::line_coplanar_circle_intersect;
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
@@ -199,6 +199,38 @@ pub struct Arc {
     pub radius: f64,
     /// The angle swept, in (0, 2π].
     pub sweep: f64,
+}
+
+/// The axes of a circle turned so they are unit and square to rounding, as a circle's frame has
+/// to be: `x` in the plane normal to `axis`, `y` a quarter turn on from it on its own side. An arc
+/// drawn from a point a little off its circle's plane (a part whose faces meet only within its
+/// tolerance) has an `x` that leans out of it. `None` where `x` runs along the axis.
+#[must_use]
+pub fn square_axes(x: Vec3, y: Vec3, axis: Vec3) -> Option<(Vec3, Vec3)> {
+    let n = axis.unitize().ok()?;
+    // Twice: the first leaves round-off of the lean it takes away.
+    let flat = |v: Vec3| (v - n * v.dot(n)).unitize().ok();
+    let x = flat(flat(x)?)?;
+    let across = n.cross(x).unitize().ok()?;
+    let y = if across.dot(y) < 0.0 {
+        across * -1.0
+    } else {
+        across
+    };
+    Some((x, y))
+}
+
+/// The angle an arc of `radius` starts or ends at, or the whole number of quarter turns it lies
+/// within `tol` (a length along the arc) of. A circle's form has a piece per quarter: an arc past
+/// one by round-off alone would have a piece of no length there.
+#[must_use]
+pub fn angle_to_quarter(angle: f64, radius: f64, tol: f64) -> f64 {
+    let whole = (angle / FRAC_PI_2).round() * FRAC_PI_2;
+    if (angle - whole).abs() * radius <= tol {
+        whole
+    } else {
+        angle
+    }
 }
 
 /// The arc from `a` to `b` about `centre` in the plane normal to the unit `axis`, the way round
@@ -640,5 +672,32 @@ mod tests {
             // the short way round: x stays at 0.6 or more
             assert!(p.x >= 0.6 - 1e-9, "{p:?} the long way round");
         }
+    }
+
+    #[test]
+    fn leaning_axes_come_out_unit_and_square_on_their_own_side() {
+        // x leans 1e-6 out of the plane z = 0; y runs clockwise about z
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let (x, y) = square_axes(Vec3::new(0.6, 0.8, 1e-6), Vec3::new(0.8, -0.6, 0.0), z).unwrap();
+        let round = 8.0 * f64::EPSILON;
+        assert!((x.dot(x) - 1.0).abs() <= round && (y.dot(y) - 1.0).abs() <= round);
+        assert!(x.dot(y).abs() <= round && x.z.abs() <= round && y.z.abs() <= round);
+        assert!(x.dot(Vec3::new(0.6, 0.8, 0.0)) > 1.0 - 1e-11);
+        assert!(y.dot(Vec3::new(0.8, -0.6, 0.0)) > 1.0 - 1e-11);
+        // no direction across the axis
+        assert!(square_axes(z, Vec3::new(1.0, 0.0, 0.0), z).is_none());
+    }
+
+    #[test]
+    fn an_arc_ends_on_the_quarter_it_misses_by_round_off_and_on_no_other() {
+        // 2e-11 rad at radius 1.5 is 3e-11 past the quarter; 1e-3 rad is 1.5e-3
+        assert_eq!(angle_to_quarter(FRAC_PI_2 + 2e-11, 1.5, 1e-9), FRAC_PI_2);
+        assert_eq!(
+            angle_to_quarter(2.0 * FRAC_PI_2 - 2e-11, 1.5, 1e-9),
+            2.0 * FRAC_PI_2
+        );
+        assert_eq!(angle_to_quarter(-2e-11, 1.5, 1e-9), 0.0);
+        let past = FRAC_PI_2 + 1e-3;
+        assert_eq!(angle_to_quarter(past, 1.5, 1e-9), past);
     }
 }
