@@ -12606,6 +12606,28 @@ fn a_ring_a_hair_off_the_axis_of_the_ball_round_it_is_cut_where_its_seams_lie() 
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcraft#38192: a ring in a ball that it stands out of by a thin sliver, where the
+/// two walls run almost side by side. The sliver's tip lies on both, and the ball or the ring read
+/// it, and every point round it, as outside: the right intersection was refused with the ring first.
+/// The sliver is the integral of [`a_ring_a_hair_off_the_axis_of_the_ball_round_it_is_cut_where_its_seams_lie`].
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_ring_keeps_its_intersection_where_its_sliver_ends_on_both_walls() {
+    all_fixes();
+    let centre = [
+        -0.001_481_579_637_603_657_6,
+        0.024_833_584_833_138_91,
+        -0.029_476_377_183_327_684,
+    ];
+    let round = || make_sphere(centre, 93.193).unwrap();
+    let ball = 4.0 / 3.0 * PI * f64::powi(93.193, 3);
+    let wrong: Vec<String> = ring_in_round((66.006, 27.187), None, &round, ball, 7.469_790_202)
+        .into_iter()
+        .filter(|w| w.contains(" ring in round: ") || w.contains(" round in ring: "))
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// solidcraft#39711: the ball cut from such a ring leaves the sliver alone. The kernel read the
 /// point of the ring's seam across from the sliver as inside it, so the right body was turned down,
 /// and the cut refused. The slivers are the integrals of the test above, and one 0.001 mm high.

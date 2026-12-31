@@ -1914,8 +1914,8 @@ impl Witnesses {
     /// material or on its boundary. A vertex located in an operand's void at [`CLEAR_OF`] times
     /// the largest of its own tolerance and the two bodies', and at [`CLEAR_OF_SIDE`] of the longer
     /// operand's longest side, is a point the result holds and
-    /// that operand does not (the points around it too: [`void_around`]): the result keeps material
-    /// outside it, and an intersection of the
+    /// that operand does not (the points around it too: [`void_around`], and no face
+    /// near it: [`off_boundary`]): the result keeps material outside it, and an intersection of the
     /// operands was missed (a cube met by a box turned 6e-5 rad came back whole). `None` for a
     /// difference, whose witnesses stand for the void, and for operands that are not all solids.
     ///
@@ -1943,12 +1943,13 @@ impl Witnesses {
                 })
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &points);
-            let clear = points
-                .iter()
-                .zip(located)
-                .find(|(&(at, reach), l)| in_void(l) && void_around(k, &check.against, at, reach));
-            if let Some((&(at, _), _)) = clear {
-                return Ok(Some(at));
+            for (&(at, reach), l) in points.iter().zip(located) {
+                if in_void(&l)
+                    && void_around(k, &check.against, at, reach)
+                    && off_boundary(k, &check.against, at, reach)?
+                {
+                    return Ok(Some(at));
+                }
             }
         }
         Ok(None)
@@ -2098,6 +2099,22 @@ fn void_around(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> bool {
     locate_points_with_tolerances(k, b, &near)
         .iter()
         .all(in_void)
+}
+
+/// Not upstream (#38144): whether no face of `b` that bounds material comes within `reach` of `at`,
+/// asked of the faces themselves. The rays that locate a point can read a whole neighbourhood
+/// wrong: the tip of the sliver by which a ring stands out of the ball round it lies on both, to
+/// 1e-14 mm, and was located in the void with points 6e-4 mm inside. A failed read is no evidence,
+/// so it answers `false`.
+///
+/// # Errors
+/// A cancellation or a spent work budget.
+fn off_boundary(k: &Kernel, b: &Brep, at: [f64; 3], reach: f64) -> KernelResult<bool> {
+    match sm::first_on_boundary(k, b, &[(at.into(), reach)]) {
+        Ok(on) => Ok(on.is_none()),
+        Err(stop) if stop.is_cancelled() => Err(stop),
+        Err(_) => Ok(false),
+    }
 }
 
 /// How many zone tolerances from an operand a vertex of an intersection lies before it proves
