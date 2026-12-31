@@ -318,10 +318,10 @@ pub(crate) fn overlap(a: &str, b: &str) -> bool {
     a == b || first_of(a) == Some(b) || first_of(b) == Some(a)
 }
 
-/// A command whose key is read while it is held (Drag to Zoom), or by the panel that has the
+/// A command whose key is read while it is held (Drag to Zoom, Hold Snap), or by the panel that has the
 /// keyboard: a shortcut of two keys never reaches it.
 fn one_chord_only(id: &str) -> bool {
-    id == DRAG_ZOOM || solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
+    id == DRAG_ZOOM || id == crate::snap_cycle::HOLD || solidcraft_engine::panels::ContextualPanelAction::from_command_id(id).is_some()
 }
 
 /// The interface zoom's keys (`prefs_appearance::zoom_shortcuts`): Ctrl with 0, Minus, Plus or

@@ -1096,6 +1096,12 @@ pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &
         Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
         Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
         Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
         None if !shown => return false,
         _ => crate::keymap::press(app, both, false),
     }
