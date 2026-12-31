@@ -8,7 +8,8 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::body::Body;
-use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, extend_surface, measure, patch_region};
+use crate::surface_extend::ExtendNote;
+use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, extend_surface, extend_surface_noted, measure, patch_region};
 
 fn extended(sheet: &Body, picks: &[Vec3], limit: ExtendLimit) -> crate::Result<Body> {
     extend_surface(sheet, picks, &ExtendOptions { mode: ExtendMode::Natural, limit, neighbours: true, angle: 0.0 })
@@ -51,6 +52,20 @@ fn an_arc_side_that_curves_in_extends_up_to_a_target() {
         assert_area(&out, 1120.0);
         assert!((measure(&out).unwrap().bbox.min.y + 3.0).abs() < 1e-6);
     }
+}
+
+/// Up to an upright sheet on y = −3 that starts at x = 50, 10 past the side's right end: the whole side
+/// stands past its border, so it goes to the sheet's plane, continued. It gives the same rectangle, 40 by
+/// 28, and says that the end is off the sheet, its left corner 50 from it.
+#[test]
+fn an_arc_side_that_curves_in_goes_to_a_sheet_it_stands_past() {
+    let wall = upright(&[[50.0, -3.0], [90.0, -3.0]]);
+    let opts = ExtendOptions { mode: ExtendMode::Natural, limit: ExtendLimit::UpToBody(&wall), neighbours: true, angle: 0.0 };
+    let (out, notes) = extend_surface_noted(&over_an_arc(), &[Vec3::new(20.0, 5.0, 0.0)], &opts).unwrap();
+    assert_area(&out, 1120.0);
+    assert!((measure(&out).unwrap().bbox.min.y + 3.0).abs() < 1e-6);
+    let [ExtendNote::EndsPastBody { farthest, unchecked: None, .. }] = notes.as_slice() else { panic!("{notes:?}") };
+    assert!((farthest - 50.0).abs() < 1e-6, "{farthest}");
 }
 
 /// From 42.5 the circle has shrunk to nothing.

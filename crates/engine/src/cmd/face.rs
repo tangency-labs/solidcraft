@@ -55,6 +55,26 @@ fn face_normal_of(st: &solidcraft_doc::ModelState, hit: &FaceHit) -> Option<Vec3
     exact_plane_normal(st, &hit.body, hit.face).flatten()
 }
 
+/// The outward normal of the planar face at `p`, for a command that takes only the face's plane. Where
+/// faces of several bodies meet at `p` (bodies touching, a hidden one too), those in one plane give
+/// it, `first`'s face before the others', and a curved one is passed over; planar faces in
+/// different planes are refused with the bodies' names.
+pub(super) fn target_face_normal(s: &Session, p: Vec3, first: Option<&str>) -> std::result::Result<Vec3, String> {
+    let not_planar = || "the target face must be planar".to_string();
+    let Err(mut bodies) = face_at_in(s, p, None) else { return face_normal(s, p).ok_or_else(not_planar) };
+    // Stable: the others stay in model order.
+    bodies.sort_by_key(|b| Some(b.as_str()) != first);
+    let mut planar = bodies.iter().filter_map(|b| Some((b, face_normal_in(s, p, Some(b))?)));
+    let (body, normal) = planar.next().ok_or_else(not_planar)?;
+    match planar.find(|(_, n)| n.dist(normal) > 1e-9 && n.dist(-normal) > 1e-9) {
+        None => Ok(normal),
+        Some((other, _)) => {
+            let at = [p.x, p.y, p.z].map(short_number).join(", ");
+            Err(format!("the target point [{at}] is on faces of {body} and {other} in different planes: pick a point on one face only"))
+        }
+    }
+}
+
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
 /// kernel gives it: `Some(None)` for a face that is not a plane ([`flat_normal`]). A blend or a
 /// revolution the kernel finds flat (a disc a record keeps as a revolution) is a plane, as New

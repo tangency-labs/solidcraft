@@ -9,7 +9,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinSide, Touching};
+use solidcraft_doc::{Expr, OffsetEdges, Operation, ThinEnds, ThinSide, Touching};
 
 use super::check::{keyed, whole};
 use crate::params;
@@ -143,6 +143,37 @@ impl JsonSchema for ScaleFactors {
             "description": "Factors along X, Y and Z: three numbers or expressions.",
             "type": "array",
             "items": f,
+            "minItems": 3,
+            "maxItems": 3
+        })
+    }
+}
+
+/// Scale's `size`: three lengths, along X, Y and Z, each a [`LengthExpr`], or null for an axis that
+/// keeps its size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScaleSize(pub [Option<LengthExpr>; 3]);
+
+impl<'de> Deserialize<'de> for ScaleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Value::Array(given) = Value::deserialize(d)? else {
+            return Err(D::Error::custom("must be three lengths, null for an axis that keeps its size"));
+        };
+        let lengths = given.into_iter().map(|v| Option::<LengthExpr>::deserialize(v).map_err(D::Error::custom)).collect::<Result<Vec<_>, _>>()?;
+        <[Option<LengthExpr>; 3]>::try_from(lengths).map(ScaleSize).map_err(|_| D::Error::custom(whole("`size` must have three values")))
+    }
+}
+
+impl JsonSchema for ScaleSize {
+    fn schema_name() -> Cow<'static, str> {
+        "ScaleSize".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let length = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "Sizes along X, Y and Z: three lengths, null for an axis that keeps its size.",
+            "type": "array",
+            "items": {"anyOf": [length, {"type": "null"}]},
             "minItems": 3,
             "maxItems": 3
         })
@@ -1462,6 +1493,34 @@ impl JsonSchema for ThinSideParam {
     }
 }
 
+/// Which ends of a thin wall are closed, as `ThinEnds::parse` reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThinEndsParam(pub ThinEnds);
+
+impl<'de> Deserialize<'de> for ThinEndsParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = string_matching(
+            d,
+            |s| ThinEnds::parse(s).is_some(),
+            "none, start, end or both",
+            |_| whole("`close_ends` must be none, start, end or both".to_string()),
+        )?;
+        ThinEnds::parse(&s).map(ThinEndsParam).ok_or_else(|| D::Error::custom("must be one of none, start, end or both"))
+    }
+}
+
+impl JsonSchema for ThinEndsParam {
+    fn schema_name() -> Cow<'static, str> {
+        "ThinEnds".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        enum_schema(
+            &["none", "start", "end", "both"],
+            "Which ends of a thin wall are closed: none (the default), start (the end at the sketch, with two sides the second side's end, with symmetric the low end), end (the other end) or both. Matching ignores case and surrounding spaces.",
+        )
+    }
+}
+
 /// Which sketch profiles a feature uses. Accepted exactly when `features::profiles` accepts
 /// it or `features::mixed_picks` reads it as a mixed list; kept as the raw value for the handler.
 #[derive(Clone, Debug, PartialEq)]
@@ -2586,6 +2645,9 @@ pub struct ConstructionCommon {
 /// [`ConstructionCommon`] for a construction plane, whose name may not name an origin plane.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
 pub struct PlaneCommon {
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
     #[serde(default)]
     pub name: Option<PlaneName>,
     /// The bodies taking part, which every feature records; each an existing body or `*`. A
