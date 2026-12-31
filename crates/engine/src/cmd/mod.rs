@@ -305,6 +305,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
+pub use motion::linkage::{fit_report, link_pins, meeting_points, points_on_guide};
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use section::BOX_SPACE_MM;
@@ -1148,6 +1149,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(terminals::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());
+    v.extend(motion::linkage::COMMANDS.iter());
     v.extend(motion_simulate::COMMANDS.iter());
     v.extend(motion_simulate::load_case::COMMANDS.iter());
     v.extend(panels::COMMANDS.iter());

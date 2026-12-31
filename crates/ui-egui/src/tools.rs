@@ -65,6 +65,14 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "linkage.compare",
+            reason: "compares two motions on copies of the design; Fit Part to Link runs it for its own rows",
+        })
+    },
+    crate::dialogs_assembly::linkage::inputs::fit,
+    crate::dialogs_assembly::linkage::inputs::layout,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "measurement.add",
             reason: "keeps a measurement of the items given",
         })

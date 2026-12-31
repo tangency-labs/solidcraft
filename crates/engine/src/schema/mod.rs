@@ -149,6 +149,7 @@ pub mod joint_plate;
 pub mod joint_sweep;
 pub mod joints;
 pub mod libraries;
+pub mod linkage;
 pub mod living_hinge;
 pub mod loft_handles;
 pub mod machinability;

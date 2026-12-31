@@ -20,7 +20,7 @@ use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
 
 /// How long until a frame looks again for a trace under way.
-const POLL: Duration = Duration::from_millis(30);
+pub(super) const POLL: Duration = Duration::from_millis(30);
 
 #[cfg(test)]
 thread_local! {
@@ -114,9 +114,19 @@ fn range(s: &Session, joint: usize, index: usize) -> (String, String) {
     }
 }
 
-/// The occurrence path placing the picked body: the instance clicked, also when its component
-/// (or a sub-assembly holding it) is placed more than once (empty: the root design).
+/// The occurrence path placing the picked body or sketch point: the instance clicked, also when
+/// its component (or a sub-assembly holding it) is placed more than once (empty: the root design).
+/// `None` for a sketch point of the root design, which no joint moves.
 fn path(s: &Session, sel: &Sel) -> Option<Vec<u64>> {
+    match sel {
+        Sel::PlacedSketchPoint { path, .. } => return Some(path.clone()),
+        Sel::SketchPoint { id } => {
+            let sketch = id.split_once(':')?.0.parse().ok()?;
+            let component = s.doc.feature(sketch)?.component;
+            return (component != 0).then(|| s.feature_path(component));
+        }
+        _ => {}
+    }
     let body = body_of(sel)?;
     s.doc.body_frames(&s.model.state()).into_iter().find(|(name, ..)| name == body).map(|(_, _, path, _)| path)
 }
@@ -203,13 +213,13 @@ pub(crate) fn stop_text(v: &Value) -> Option<String> {
     Some(tr!("trace.stopped_by_contact", sample = &at, a = &name(c, "a"), b = &name(c, "b")))
 }
 
-/// `motion.trace` with `p` on a copy of the session.
-fn trace_now(mut scratch: Session, p: &Value) -> Result<Value, String> {
-    scratch.execute("motion.trace", p).map_err(|e| e.to_string())
+/// `cmd` with `p` on a copy of the session.
+fn trace_now(mut scratch: Session, cmd: &str, p: &Value) -> Result<Value, String> {
+    scratch.execute(cmd, p).map_err(|e| e.to_string())
 }
 
-/// Start the trace `p`, off the window thread where the app computes there, else at once.
-fn start(app: &crate::SolveApp, p: &Value, key: &str) -> Tracing {
+/// Start `cmd` with `p`, off the window thread where the app computes there, else at once.
+fn start(app: &crate::SolveApp, cmd: &'static str, p: &Value, key: &str) -> Tracing {
     #[cfg(test)]
     STARTED.with(|n| n.set(n.get() + 1));
     let tracing = Tracing { key: key.to_string(), answer: Default::default(), stop: Default::default() };
@@ -225,7 +235,7 @@ fn start(app: &crate::SolveApp, p: &Value, key: &str) -> Tracing {
                 if let Some(gate) = gate {
                     let _ = gate.lock().unwrap().recv();
                 }
-                trace_now(scratch, &p)
+                trace_now(scratch, cmd, &p)
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(trace));
             let _ = answer.set(r.unwrap_or_else(|_| Err("the motion trace failed".into())));
@@ -234,40 +244,43 @@ fn start(app: &crate::SolveApp, p: &Value, key: &str) -> Tracing {
             return tracing;
         }
     }
-    let _ = tracing.answer.set(trace_now(app.session.scratch(), p));
+    let _ = tracing.answer.set(trace_now(app.session.scratch(), cmd, p));
     tracing
 }
 
-/// Show the trace `p` (the one `key` names) once it is in. One runs at a time: one no longer
-/// wanted is stopped, and the last one wanted starts when it has ended.
-fn update(app: &crate::SolveApp, f: &mut TraceForm, p: Result<Value, String>, key: &str) {
-    if let Some(t) = f.tracing.as_ref().filter(|t| t.key != key) {
+/// What a dialog shows of a motion run on a copy: the answer with the key it is for, and the last
+/// run started.
+pub(super) type Run<'a> = (&'a mut Option<(String, Result<Value, String>)>, &'a mut Option<Arc<Tracing>>);
+
+/// Show `cmd`'s answer to `p` (the one `key` names) once it is in. One runs at a time: one no
+/// longer wanted is stopped, and the last one wanted starts when it has ended.
+pub(super) fn update(app: &crate::SolveApp, (shown, tracing): Run<'_>, cmd: &'static str, p: Result<Value, String>, key: &str) {
+    if let Some(t) = tracing.as_ref().filter(|t| t.key != key) {
         t.stop.stop();
     }
-    if f.shown.as_ref().is_some_and(|(k, _)| k == key) {
+    if shown.as_ref().is_some_and(|(k, _)| k == key) {
         return;
     }
     let r = match p {
         Ok(p) => {
-            f.tracing.take_if(|t| t.stop.is_stopped() && t.answer.get().is_some());
-            let t = f.tracing.get_or_insert_with(|| Arc::new(start(app, &preview_params(p), key)));
+            tracing.take_if(|t| t.stop.is_stopped() && t.answer.get().is_some());
+            let t = tracing.get_or_insert_with(|| Arc::new(start(app, cmd, &p, key)));
             let r = t.answer.get().filter(|_| !t.stop.is_stopped()).cloned();
             if r.is_none() {
                 // Why the values before had no trace is not why there is none yet.
-                f.shown.take_if(|(_, shown)| shown.is_err());
+                shown.take_if(|(_, r)| r.is_err());
             }
             r
         }
         Err(e) => Some(Err(e)),
     };
     if let Some(r) = r {
-        f.shown = Some((key.to_string(), r));
+        *shown = Some((key.to_string(), r));
     }
 }
 
-/// The dialog's rows; true when Enter was pressed in a value.
-pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
-    let s = &app.session;
+/// The rows of the motion the path is taken over; true when Enter was pressed in a value.
+pub(super) fn motion_rows(s: &Session, host: &mut impl ToolBody, f: &mut TraceForm) -> bool {
     let mut enter = false;
     let studies: Vec<&str> = s.doc.assembly.studies.iter().map(|m| m.name.as_str()).collect();
     f.by_study &= !studies.is_empty();
@@ -316,7 +329,16 @@ pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceFo
         Some(m) => (u64::from(m.steps) + 1).clamp(2, 500),
         None => 100,
     };
-    enter |= host.show([Field::expr("samples", "Samples", &mut f.samples, &default.to_string())]);
+    enter | host.show([Field::expr("samples", "Samples", &mut f.samples, &default.to_string())])
+}
+
+/// The dialog's rows; true when Enter was pressed in a value.
+pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceForm, inputs: &[SelInput]) -> bool {
+    let enter = motion_rows(&app.session, host, f);
+    let s = &app.session;
+    if !f.by_study && movable(s).is_empty() {
+        return enter;
+    }
     // The preview, traced again when what it traces (or the design) changes.
     let p = params(s, f, inputs);
     // Not `revision`: selecting or hiding an item moves it too.
@@ -324,7 +346,7 @@ pub fn rows(app: &mut crate::SolveApp, host: &mut impl ToolBody, f: &mut TraceFo
     let key = format!("{design}{p:?}");
     // The design changed: the trace shown is not its.
     f.shown.take_if(|(k, _)| !k.starts_with(&design));
-    update(app, f, p, &key);
+    update(app, (&mut f.shown, &mut f.tracing), "motion.trace", p.map(preview_params), &key);
     let viewed = Some((s.revision, key));
     if f.shown.as_ref().map(|(k, _)| k) != viewed.as_ref().map(|(_, k)| k) {
         host.request_frame_after(POLL);

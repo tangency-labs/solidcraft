@@ -466,6 +466,9 @@ library.places.list               material libraries: tested in crates/engine/sr
 library.places.refresh            material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.places.remove             material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
 library.places.set                material libraries: tested in crates/engine/src/cmd/libraries_tests.rs
+linkage.compare                   read-only motion on two copies; paths checked against closed forms in crates/engine/src/cmd/linkage_tests.rs
+linkage.fit_part                  joints moved from one placement to another, no geometry built; crates/engine/src/cmd/linkage_tests.rs
+linkage.layout                    sketches and joints made from a sketch's points, no body; crates/engine/src/cmd/linkage_tests.rs
 markup.add                        review markups: crates/engine/src/cmd/markups_tests.rs
 markup.delete                     review markups: crates/engine/src/cmd/markups_tests.rs
 markup.edit                       review markups: crates/engine/src/cmd/markups_tests.rs

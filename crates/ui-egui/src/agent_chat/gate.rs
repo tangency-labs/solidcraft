@@ -264,6 +264,7 @@ fn reads_only(id: &str) -> bool {
                 | "doc.info"
                 | "library.entry.status"
                 | "library.entry.picks"
+                | "linkage.compare"
                 | "motion.load_case"
                 | "canvas.check_dimensions"
         )

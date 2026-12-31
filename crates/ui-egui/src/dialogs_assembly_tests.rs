@@ -8323,3 +8323,345 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+/// Linkage Layout and Fit Part to Link (#44939) on the issue's parallelogram: ground pins 60 mm
+/// apart, two arms of 20 mm, a coupler of 60 mm.
+mod linkages {
+    use super::*;
+    use crate::scenario::Harness;
+
+    /// The app with the parallelogram's sketch, seen from above.
+    fn sketched() -> Harness {
+        let mut h = Harness::new();
+        for (id, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Scheme"})),
+            ("sketch.line", json!({"points": [[0, 0], [0, 20], [60, 20], [60, 0]], "infer": false})),
+            ("sketch.point", json!({"point": [30, 20]})),
+            ("sketch.finish", json!({})),
+        ] {
+            h.app.run(id, p).unwrap();
+        }
+        h.call("ui.view", json!({"view": "top"}));
+        h
+    }
+
+    /// Click a place in the view with input `input` waiting.
+    fn pick(h: &mut Harness, input: usize, at: [f64; 2]) {
+        h.app.dialog.as_mut().unwrap().active = input;
+        h.frame();
+        h.step(&json!({"click": {"world": [at[0], at[1], 0]}})).unwrap();
+        h.frames(2);
+    }
+
+    /// Frames until the preview and the comparison are in.
+    fn settle(h: &mut Harness) {
+        h.frames(3);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let comparing = match &h.app.dialog.as_ref().map(|d| &d.kind) {
+                Some(Kind::Assembly(Asm::FitPart(f))) => f.compare > 0 && f.shown.is_none(),
+                _ => false,
+            };
+            if !h.app.preview.busy && !comparing {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "the preview never came in");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        h.frames(2);
+    }
+
+    fn fit(h: &mut Harness) -> &mut FitForm {
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Assembly(Asm::FitPart(f))) => f,
+            k => panic!("{k:?}"),
+        }
+    }
+
+    fn command(h: &Harness) -> Result<Value, String> {
+        apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map(|mut c| c.remove(0).1)
+    }
+
+    fn click(h: &mut Harness, text: &str) {
+        h.step(&json!({"widget": text})).unwrap();
+        h.frames(2);
+    }
+
+    fn says(h: &Harness, what: &str) -> bool {
+        harness_text(h).iter().any(|t| t.contains(what))
+    }
+
+    /// The layout as the issue has it, made by the command.
+    fn laid_out() -> Harness {
+        let mut h = sketched();
+        let p = json!({
+            "sketch": "Scheme", "ground": ["l1.start", "l3.end"],
+            "links": [
+                {"name": "Arm A", "points": ["l1.start", "l1.end"]},
+                {"name": "Coupler", "points": ["l2.start", "l2.end", "p1"]},
+                {"name": "Arm B", "points": ["l3.start", "l3.end"]},
+            ],
+            "pins": [
+                {"point": "l1.start", "name": "O1"}, {"point": "l1.end", "name": "J1"},
+                {"point": "l2.end", "name": "J2"}, {"point": "l3.end", "name": "O2"},
+            ],
+        });
+        h.app.run("linkage.layout", p).unwrap();
+        h.app
+            .run("motion.trace.keep", json!({"joint": "O1", "from": 0, "to": 60, "samples": 7, "occurrence": "Coupler", "point": [30, 20, 0]}))
+            .unwrap();
+        h
+    }
+
+    /// A rod beside the linkage with two holes `span` apart, the first at (0, -50).
+    fn rod(h: &mut Harness, span: f64) {
+        for (id, p) in [
+            ("component.create", json!({"name": "Rod", "activate": true, "grounded": false})),
+            ("solid.box", json!({"length": span + 10.0, "width": 10, "height": 4, "corner": [-5, -55, 0], "body_name": "Rod body"})),
+            ("solid.hole", json!({"position": [0, -50, 4], "diameter": 6})),
+            ("solid.hole", json!({"position": [span, -50, 4], "diameter": 6})),
+            ("component.activate", json!({"component": 0})),
+        ] {
+            h.app.run(id, p).unwrap();
+        }
+    }
+
+    /// Open Fit Part to Link and pick the rod's two holes, at height `z` each.
+    fn fit_rod(h: &mut Harness, span: f64, z: [f64; 2]) {
+        h.app.start("linkage.fit_part");
+        for (x, z) in [0.0, span].into_iter().zip(z) {
+            let (_, sel) = rim(&h.app.session, "Rod body", Vec3::new(x, -50.0, z));
+            let app = &mut h.app;
+            let d = app.dialog.as_mut().unwrap();
+            d.active = 0;
+            d.pick(&app.session, sel);
+        }
+        settle(h);
+    }
+
+    /// Links are made one after the other from picked points; the places where they meet are
+    /// listed and none is a pin until it is ticked. With the four ticked, one input is left.
+    #[test]
+    fn layout_is_picked_link_by_link_and_pins_are_ticked() {
+        let mut h = sketched();
+        h.app.start("linkage.layout");
+        assert!(command(&h).is_err());
+        pick(&mut h, 0, [0.0, 0.0]);
+        pick(&mut h, 0, [60.0, 0.0]);
+        // A line stands for its two ends; the coupler has its midpoint too.
+        for link in [&[[0.0, 10.0]][..], &[[15.0, 20.0], [30.0, 20.0]], &[[60.0, 10.0]]] {
+            for at in link {
+                pick(&mut h, 1, *at);
+            }
+            click(&mut h, "Add Link");
+        }
+        settle(&mut h);
+        let p = command(&h).unwrap();
+        assert_eq!(p["links"][1], json!({"name": "Link 2", "points": ["l2.start", "l2.end", "p1"]}), "{p}");
+        assert_eq!((p["ground"].as_array().map(Vec::len), &p["pins"], &p["guides"]), (Some(2), &json!([]), &json!([])), "{p}");
+        // Nothing joined: three links with three freedoms each.
+        assert!(!says(&h, "driven by"), "{:?}", harness_text(&h));
+        assert_eq!(h.app.preview.placed.as_ref().map(|r| r["inputs"].clone()), Some(json!(9)), "{:?}", h.app.preview.error);
+
+        for place in ["Ground + Link 1", "Link 1 + Link 2", "Link 2 + Link 3", "Ground + Link 3"] {
+            h.step(&json!({"widget": place})).unwrap();
+            for _ in 0..3 {
+                h.frame();
+                // The row stays while the count is worked out: the boxes above keep their place.
+                assert!(says(&h, "Independent inputs"), "{place}: {:?}", harness_text(&h));
+            }
+        }
+        settle(&mut h);
+        assert_eq!(command(&h).unwrap()["pins"].as_array().map(Vec::len), Some(4));
+        assert_eq!(h.app.preview.placed.as_ref().map(|r| r["inputs"].clone()), Some(json!(1)), "{:?}", h.app.preview.error);
+        assert!(says(&h, "1, driven by Pin 1") && says(&h, "says nothing about clearance"), "{:?}", harness_text(&h));
+
+        assert!(h.app.session.doc.assembly.joints.is_empty(), "the preview changes nothing");
+        let steps = h.app.session.undo.len();
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!((h.app.session.doc.assembly.joints.len(), h.app.session.undo.len()), (4, steps + 1));
+    }
+
+    /// Picks of two sketches make no layout, and a link removed gives its points back.
+    #[test]
+    fn layout_takes_one_sketch_and_links_can_be_removed() {
+        let mut h = sketched();
+        for (id, p) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Other"})),
+            ("sketch.line", json!({"points": [[0, 40], [10, 40]], "infer": false})),
+            ("sketch.finish", json!({})),
+        ] {
+            h.app.run(id, p).unwrap();
+        }
+        let other = h.app.session.doc.find_feature("Other").unwrap().id;
+        h.app.start("linkage.layout");
+        pick(&mut h, 1, [0.0, 10.0]);
+        click(&mut h, "Add Link");
+        let app = &mut h.app;
+        let d = app.dialog.as_mut().unwrap();
+        d.active = 1;
+        d.pick(&app.session, Sel::ExternalSketchCurve { sketch: other, id: "l1".into() });
+        assert_eq!(command(&h).unwrap_err(), "select points of one sketch only");
+        h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+        assert_eq!(command(&h).unwrap()["links"], json!([{"name": "Link 1", "points": ["l1.start", "l1.end"]}]));
+        h.step(&json!({"click": {"handle": "dialog:button:Link 1:Delete"}})).unwrap();
+        h.frames(2);
+        assert_eq!(command(&h).unwrap_err(), "select two or more points for each link");
+    }
+
+    /// The rod of 60 mm: the window shows both spacings, compares the kept trace unasked, shows
+    /// the parts at a sample, and OK fits the part in one step that one undo takes back.
+    #[test]
+    fn a_rod_of_the_same_length_is_compared_and_fitted() {
+        let mut h = laid_out();
+        rod(&mut h, 60.0);
+        let before = h.app.session.doc.clone();
+        fit_rod(&mut h, 60.0, [4.0, 4.0]);
+        assert!(says(&h, "60 mm on the link, 60 mm on the part"), "{:?}", harness_text(&h));
+        assert!(!says(&h, "Fit It Anyway"));
+        let f = fit(&mut h);
+        let shown = f.shown.clone().unwrap().1.unwrap();
+        assert!(shown["max_displacement_mm"].as_f64().is_some_and(|d| d < 1e-6) && shown["after"]["stop"].is_null(), "{shown}");
+        assert!(says(&h, "Largest Displacement") && says(&h, "nothing about clearance"));
+
+        // Sample 4 of 7 from 0 to 60 degrees: the arm at 30.
+        fit(&mut h).at = 4;
+        settle(&mut h);
+        let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["linkage.fit_part", "joint.drive"]);
+        assert!(cmds[1].1["value"].as_f64().is_some_and(|v| (v - 30.0).abs() < 1e-9), "{:?}", cmds[1]);
+        assert_eq!(h.app.preview.error, None);
+        assert!(h.app.session.doc == before, "nothing changes before OK");
+
+        let steps = h.app.session.undo.len();
+        let d = h.app.dialog.take().unwrap();
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        assert!(h.app.session.doc.find_component("Coupler").is_none());
+        assert_eq!(h.app.session.doc.assembly.joints.len(), 4);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc == before);
+    }
+
+    /// The rod of 59 mm is not fitted before the difference is accepted: the window names it, and
+    /// OK changes nothing until then.
+    #[test]
+    fn a_rod_of_another_length_waits_for_an_answer() {
+        let mut h = laid_out();
+        rod(&mut h, 59.0);
+        let before = h.app.session.doc.clone();
+        fit_rod(&mut h, 59.0, [4.0, 4.0]);
+        assert!(says(&h, "60 mm on the link, 59 mm on the part"), "{:?}", harness_text(&h));
+        assert!(says(&h, "off the link's by up to 1 mm"), "{:?}", harness_text(&h));
+        // It is a question, not a failure of the design: nothing red, and nothing to report.
+        assert_eq!(h.app.preview.error, None);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc == before && command(&h).is_err_and(|e| e.contains("Fit It Anyway")), "{:?}", command(&h));
+        assert!(!says(&h, "Create Issue"), "{:?}", harness_text(&h));
+
+        click(&mut h, "Fit It Anyway");
+        settle(&mut h);
+        assert_eq!(command(&h).unwrap()["accept_length"], json!(true));
+        assert_eq!(h.app.preview.error, None);
+        let shown = fit(&mut h).shown.clone().unwrap().1.unwrap();
+        assert!(shown["max_displacement_mm"].as_f64().is_some_and(|d| d > 0.1), "{shown}");
+    }
+
+    /// A layout has no bodies: Motion Trace takes the coupler's sketch point, and follows it with
+    /// the coupler. At 30 degrees it is at (30 − 20 · sin 30°, 20 · cos 30°) = (20, 17.320508).
+    #[test]
+    fn a_sketch_point_of_a_link_is_traced() {
+        let mut h = laid_out();
+        h.app.start("motion.trace");
+        let sketch = h.app.session.doc.find_feature("Coupler layout").unwrap().id;
+        let coupler = occ(&h.app, "Coupler");
+        let app = &mut h.app;
+        let mut d = app.dialog.take().unwrap();
+        d.pick(&app.session, Sel::SketchPoint { id: format!("{sketch}:p1") });
+        let p = apply_commands(app, &d).unwrap()[0].1.clone();
+        assert_eq!((&p["occurrence"], &p["point_ref"]["sketch"]), (&json!([coupler]), &json!(sketch)), "{p}");
+        let mut p = trace::preview_params(p);
+        (p["from"], p["to"], p["samples"]) = (json!(0), json!(60), json!(3));
+        let r = app.session.scratch().execute("motion.trace", &p).unwrap();
+        let at = r["points"][1].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        assert!((at[0] - 20.0).abs() < 1e-6 && (at[1] - 17.320_508).abs() < 1e-6, "{r}");
+        // A point of the design's own sketch is on no component.
+        let root = app.session.doc.find_feature("Scheme").unwrap().id;
+        d.inputs[0].items = vec![Sel::SketchPoint { id: format!("{root}:p1") }];
+        assert_eq!(apply_commands(app, &d).unwrap_err(), "select a point on a component");
+    }
+
+    /// A trace that turns the arm past level: the pins come in line at 90 degrees, and the window
+    /// says that the path past it is one of two.
+    #[test]
+    fn a_dead_point_on_the_way_is_named() {
+        let mut h = laid_out();
+        // Tall enough for every row: one scrolled out of sight is not drawn.
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        rod(&mut h, 60.0);
+        fit_rod(&mut h, 60.0, [4.0, 4.0]);
+        assert!(!says(&h, "links are in line"), "{:?}", harness_text(&h));
+        let f = fit(&mut h);
+        f.compare = 2;
+        (f.motion.from, f.motion.to, f.motion.samples) = ("0 deg".into(), "120 deg".into(), "13".into());
+        f.shown = None;
+        let app = &mut h.app;
+        let d = app.dialog.as_mut().unwrap();
+        d.active = 1;
+        let sketch = app.session.doc.find_feature("Coupler layout").unwrap().id;
+        d.pick(&app.session, Sel::SketchPoint { id: format!("{sketch}:p1") });
+        settle(&mut h);
+        for who in ["With the link", "With the part"] {
+            assert!(says(&h, &format!("{who}, links are in line at O1 90.0°")), "{:?}", harness_text(&h));
+        }
+    }
+
+    /// One hole picked from below points the other way: the window says so, and picking the other
+    /// end or turning that axis over are the ways out.
+    #[test]
+    fn a_turned_axis_is_named_with_its_way_out() {
+        let mut h = laid_out();
+        rod(&mut h, 60.0);
+        fit_rod(&mut h, 60.0, [4.0, 0.0]);
+        assert!(command(&h).is_err_and(|e| e.contains("frame 2") && e.contains("the other way")), "{:?}", command(&h));
+        assert!(says(&h, "the other way") && !says(&h, "Create Issue"), "{:?}", harness_text(&h));
+        click(&mut h, "Turn the axis over at J2");
+        settle(&mut h);
+        // The rod is 4 mm thick: its other side is that far from the link's plane.
+        assert!(says(&h, "4.0000 mm along the axis") && !says(&h, "invalid parameters"), "{:?}", harness_text(&h));
+        click(&mut h, "Turn the axis over at J2");
+        let (_, top) = rim(&h.app.session, "Rod body", Vec3::new(60.0, -50.0, 4.0));
+        let app = &mut h.app;
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items.pop();
+        d.active = 0;
+        d.pick(&app.session, top);
+        settle(&mut h);
+        assert!(command(&h).is_ok() && h.app.preview.error.is_none(), "{:?}", command(&h));
+    }
+
+    /// The link picked in the Browser or by its sketch is the one to replace; else the one a kept
+    /// trace follows.
+    #[test]
+    fn the_selected_link_is_the_one_to_replace() {
+        let mut h = laid_out();
+        let [coupler, arm] = ["Coupler", "Arm B"].map(|name| occ(&h.app, name));
+        for (picked, link) in [(json!([]), coupler), (json!([Sel::Occurrence { path: vec![arm] }]), arm)] {
+            h.app.run("select.set", json!({ "items": picked })).unwrap();
+            h.app.start("linkage.fit_part");
+            assert_eq!(fit(&mut h).link, Some(link));
+        }
+    }
+
+    /// Without a link held by two joints the window says what is missing.
+    #[test]
+    fn nothing_to_replace_is_said() {
+        let mut h = sketched();
+        h.app.start("linkage.fit_part");
+        h.frames(3);
+        assert_eq!(command(&h).unwrap_err(), "no link is held by two joints yet");
+    }
+}

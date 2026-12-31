@@ -86,7 +86,7 @@ pub(super) fn source(s: &Session, p: &Value, cmd: &str) -> Result<MotionTrace> {
     })
 }
 
-fn params(t: &MotionTrace, point: Vec3) -> Value {
+pub(super) fn params(t: &MotionTrace, point: Vec3) -> Value {
     let mut p = match &t.motion {
         TraceMotion::Joint { joint, index, from, to } => json!({"joint":joint,"index":index,"from":from,"to":to}),
         TraceMotion::Study { study } => json!({"study":study}),
@@ -99,7 +99,7 @@ fn params(t: &MotionTrace, point: Vec3) -> Value {
     p
 }
 
-fn local(s: &Session, t: &MotionTrace) -> Result<Vec3> {
+pub(super) fn local(s: &Session, t: &MotionTrace) -> Result<Vec3> {
     if t.occurrence.len() > 64
         || t.seeds.len() > joints::MAX_JOINTS
         || t.seeds.iter().any(|(_, q)| q.len() > 6 || q.iter().any(|v| !v.is_finite()))
@@ -310,7 +310,7 @@ fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {
     Ok(json!([t.sketch, t.wire, t.occurrence, at, n, given, ends, joints, poses, links, study, contact]))
 }
 
-fn seeded(s: &Session, t: &MotionTrace) -> Session {
+pub(super) fn seeded(s: &Session, t: &MotionTrace) -> Session {
     let mut scratch = s.scratch();
     let seeds: BTreeMap<_, _> = t.seeds.iter().map(|(id, q)| (*id, q)).collect();
     for j in &mut scratch.doc_mut().assembly.joints {
