@@ -4150,17 +4150,6 @@ fn errored_cache_note(s: &Session) -> Option<String> {
     }
 }
 
-/// An agent's save into the system's temporary folder (#35583): the design is saved, but it is
-/// not safe there, and the agent should say so and save it in one of the user's folders.
-fn temp_folder_save_warning(temp: &std::path::Path) -> String {
-    format!(
-        "Saved in the system's temporary folder ({}), where it is not kept safe: the system may delete files there \
-         (on Windows, Storage Sense and Disk Cleanup do), and a later agent session cannot reach this server's own folder in it. \
-         Save the design in a folder of the user's to keep it.",
-        temp.display()
-    )
-}
-
 /// A successful save can exceed the opening limit on disk or when its contents are unpacked.
 fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
@@ -4428,7 +4417,7 @@ fn write_bytes(
     }
     notes.extend(s.doc.plugin_data.summary_warning());
     if !host_save && let Some(temp) = solidcraft_io::vfs::agent_path_in_temp_dir(path) {
-        notes.insert(0, temp_folder_save_warning(&temp));
+        notes.insert(0, crate::recovery::saved_in_temp_dir_warning(&temp));
     }
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);

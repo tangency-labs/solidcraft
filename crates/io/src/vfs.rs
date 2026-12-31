@@ -1884,14 +1884,18 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
-/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
-/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
-/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
-/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
-/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
-/// `None` without a scope: the user's own saves and the CLI are not judged.
+/// [`path_in_temp_dir`] when an agent's [`PathScope`] is active on this thread. `None` without a
+/// scope: the user's own saves and the CLI are not judged, and the MCP server judges those of an
+/// agent without a limit.
 pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
-    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+    if SCOPE.with(|s| s.borrow().is_some()) { path_in_temp_dir(path) } else { None }
+}
+
+/// The system's temporary folder, when `path` (an existing file, or one whose folder exists) lies
+/// inside it. A design an agent saved there is at risk: the system may empty the folder (Windows'
+/// Storage Sense and Disk Cleanup delete old files in it).
+pub fn path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
         return None;
     }
     let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
