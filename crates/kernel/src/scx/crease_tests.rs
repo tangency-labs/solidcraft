@@ -136,20 +136,31 @@ fn a_crease_merged_or_cut_is_not_the_one_it_was() {
     let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 80.0).unwrap();
     let brep = scx_of(post.held_body().unwrap()).unwrap();
     let faces: Vec<_> = brep.faces().map(|f| f.id()).collect();
-    let edges: Vec<_> = brep.edges().map(|e| e.id()).collect();
-    let ((e, e2), sides) = ((edges[0], edges[1]), [faces[0], faces[1]]);
+    // A rim between two faces of the post's three, another edge, and the third face.
+    let (e, sides) = brep
+        .edges()
+        .find_map(|e| match e.fins().map(|fin| fin.face).collect::<Vec<_>>()[..] {
+            [a, b] if a != b => Some((e.id(), [a, b])),
+            _ => None,
+        })
+        .unwrap();
+    let e2 = brep.edges().map(|x| x.id()).find(|&x| x != e).unwrap();
+    let third = *faces.iter().find(|f| !sides.contains(f)).unwrap();
     let holds = |change: &dyn Fn(&mut scx_brep::Changes)| {
         let mut c = scx_brep::Changes::default();
         change(&mut c);
-        CreasesBefore::of(&c).holds(e, sides)
+        CreasesBefore::of(brep, &c).holds(e, sides)
     };
     assert!(holds(&|_| {}));
+    let none = scx_brep::Changes::default();
+    assert!(CreasesBefore::of(brep, &none).holds(e, [sides[1], sides[0]]), "which side is named first is no change");
+    assert!(!CreasesBefore::of(brep, &none).holds(e, [sides[0], third]), "it lies beside another face now");
     assert!(holds(&|c| c.edges.replaced.push((e2, scx_brep::Touch::Geometry))));
     assert!(holds(&|c| c.faces.replaced.push((sides[0], scx_brep::Touch::Boundary))));
     assert!(!holds(&|c| c.edges.replaced.push((e, scx_brep::Touch::Boundary))));
     assert!(!holds(&|c| c.faces.replaced.push((sides[1], scx_brep::Touch::Geometry))));
     assert!(!holds(&|c| c.edges.merged.push(scx_brep::Merge { survivor: e, absorbed: vec![e2], taken: vec![] })));
     assert!(!holds(&|c| c.edges.split.push(scx_brep::Split { from: e2, pieces: vec![e2, e] })));
-    assert!(!holds(&|c| c.faces.merged.push(scx_brep::Merge { survivor: sides[1], absorbed: vec![faces[2]], taken: vec![] })));
-    assert!(!holds(&|c| c.faces.split.push(scx_brep::Split { from: sides[0], pieces: vec![sides[0], faces[2]] })));
+    assert!(!holds(&|c| c.faces.merged.push(scx_brep::Merge { survivor: sides[1], absorbed: vec![third], taken: vec![] })));
+    assert!(!holds(&|c| c.faces.split.push(scx_brep::Split { from: sides[0], pieces: vec![sides[0], third] })));
 }
