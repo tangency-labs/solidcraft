@@ -76,6 +76,21 @@ pub struct Grants {
     pub input_folder: bool,
 }
 
+/// A bounded callback owned by the open-panel host, never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelTimer {
+    pub plugin: String,
+    pub entry: String,
+    pub approval: String,
+    pub due_ms: u64,
+    pub interval_ms: Option<u64>,
+    /// A one-time timer whose callback is running. It leaves the list once its result is in, so
+    /// a result that is thrown away leaves it due again.
+    pub running: bool,
+    /// How often its callback's answer was lost.
+    pub lost: u8,
+}
+
 /// The consent and per-user settings half of [`AppState`], behind a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserState {
@@ -102,6 +117,14 @@ pub struct AppState {
     pub(crate) undo_caller: Option<String>,
     pub(crate) undo_requested: bool,
     pub(crate) own_undo_applied: bool,
+    /// Host-owned panel timers, outside designs and undo history.
+    pub timers: Vec<PanelTimer>,
+    /// Monotonic panel-host time used when registering a timer.
+    pub timer_now_ms: u64,
+    /// When `timer_now_ms` was read. A run can start well after the frame that set it.
+    pub timer_clock: Option<web_time::Instant>,
+    /// Window-owned plugins with a requested-open panel, excluding workspace-only activity.
+    pub timer_open_plugins: Option<BTreeSet<String>>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -117,6 +140,8 @@ pub struct AppState {
     pub(crate) link_reads: std::sync::Arc<BTreeSet<u64>>,
     /// Observations at the start of this evaluation, before any source reads or disk checks.
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
+    /// Restrict a panel opening hook to its own panel data.
+    pub(crate) on_show_panel: Option<String>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
     /// Window-owned set of plugins with an open panel or workspace.
@@ -540,6 +565,7 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.pending_own_undo.clone_from(&computed.plugin_state.pending_own_undo);
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    live.plugin_state.timers.clone_from(&computed.plugin_state.timers);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
@@ -1202,7 +1228,11 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub(crate) use events::merge_panel_timers;
+pub use events::{
+    LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, panel_shown, prune_panel_timers, settle_panel_timers,
+    timer_notifications,
+};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1339,6 +1369,22 @@ fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostE
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn schedule_timer(&mut self, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
+        let entries = self.form_source.as_ref().map(|(_, entries)| entries.as_slice()).unwrap_or_default();
+        if !entries.iter().any(|e| e.name == entry && e.effect == Effect::Read) {
+            return Err(HostError::InvalidInput { field: "timer.entry".into(), reason: "timers need a declared read entry".into() });
+        }
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::register_timer(session, ms, entry, repeating)
+    }
+
+    fn cancel_timer(&mut self, entry: &str) -> craft_plugin::Result<()> {
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::cancel_timer(session, entry)
+    }
+
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }

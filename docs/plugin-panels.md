@@ -245,3 +245,20 @@ brings the undone step back first, then the steps that were undone before it.
 
 Panel data and user settings the entry writes in the same run are kept with the
 undo. When the undo is refused, neither is.
+
+### Initial panel data
+
+A manifest panel may declare `"on_show": "refresh"` with the required
+`panel-on-show@0.1` capability (shown during installation). The entry must exist
+and be a read-only command. Hosts without this capability refuse the package
+before running code.
+
+The host invokes the entry when the panel first opens, and again after it has
+been closed and reopened. No button press is needed. It runs only for a plugin
+the user has approved. If something else changes while it runs, its answer is
+dropped and it runs again. The input is
+`{"panel":"<panel id>"}`. The entry follows panel listener restrictions: it may
+run permitted read commands and call `ui.set-data` for that panel only. It cannot
+edit the design, clear data, or change panel visibility. Each invocation has its
+own bounded listener budget. An error appears in the panel and leaves it open.
+Existing panels without `on_show` retain their behaviour.

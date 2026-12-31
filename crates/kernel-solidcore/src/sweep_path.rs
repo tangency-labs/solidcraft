@@ -183,10 +183,14 @@ pub(crate) fn controlled_stations(
     }
     let bad = || KernelError::Invalid("sweep path".into());
     let t0 = *tangents.first().ok_or_else(bad)?;
-    let f: Vec<[Vec3; 3]> = match ctl.orientation {
+    let f: Vec<[Vec3; 3]> = match &ctl.orientation {
         SweepOrientation::Perpendicular => frames(pts, tangents).ok_or_else(|| KernelError::Invalid("the sweep path doubles back".into()))?,
         SweepOrientation::Parallel => vec![[Vec3::X, Vec3::Y, Vec3::Z]; pts.len()],
-        SweepOrientation::Direction(d) => frames_toward(tangents, d)?,
+        SweepOrientation::Direction(d) => frames_toward(tangents, *d)?,
+        SweepOrientation::Stations(runs) => match runs.as_slice() {
+            [run] if run.len() == pts.len() => run.iter().map(cad_geom::normal_frames::SweepStation::frame).collect::<Option<_>>().ok_or_else(bad)?,
+            _ => return Err(bad()),
+        },
     };
     let f0 = *f.first().ok_or_else(bad)?;
     // Twist and scale act about the path where it leaves the profile (its start tangent): the

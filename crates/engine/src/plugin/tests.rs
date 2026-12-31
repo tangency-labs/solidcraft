@@ -2624,6 +2624,234 @@ mod native {
         fixture
     }
     #[test]
+    fn panel_timers_fire_once_repeat_and_stop_on_close() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        timer_notifications(&mut session, 249);
+        assert!(session.plugin_state.listener_data.is_empty());
+        let token = session.design_token();
+        timer_notifications(&mut session, 250);
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert!(session.plugin_state.timers.is_empty());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 500);
+        assert!(session.plugin_state.listener_data.is_empty(), "one-shot is consumed");
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        timer_notifications(&mut session, 750);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 5000);
+        assert!(session.plugin_state.listener_data.contains_key("sample.make"));
+        assert_eq!(session.plugin_state.timers.len(), 1, "missed intervals do not queue");
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5250);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::new());
+        session.plugin_state.listener_data = Default::default();
+        timer_notifications(&mut session, 6000);
+        assert!(session.plugin_state.timers.is_empty());
+        assert!(session.plugin_state.listener_data.is_empty());
+        assert_eq!(session.design_token(), token);
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        events::register_timer(&mut session, 250, "make", true).unwrap();
+        session.disabled_plugins.insert("sample".into());
+        timer_notifications(&mut session, 7000);
+        assert!(session.plugin_state.timers.is_empty(), "stopping a plugin cancels timers");
+    }
+
+    /// An entry has one timer: another call replaces it and `cancel` ends it, also while its
+    /// callback runs. Only a run whose result was thrown away is repeated.
+    #[test]
+    fn panel_timers_are_replaced_cancelled_and_repeated_only_when_their_result_is_lost() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        for n in 0..7 {
+            events::register_timer(&mut session, 250, &format!("other-{n}"), true).unwrap();
+        }
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        events::register_timer(&mut session, 1000, "make", true).unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 8, "the new timer takes the old one's place");
+        let make = session.plugin_state.timers.iter().find(|timer| timer.entry == "make").unwrap();
+        assert_eq!((make.due_ms, make.interval_ms), (1000, Some(1000)));
+        assert!(events::register_timer(&mut session, 250, "ninth", false).unwrap_err().to_string().contains("8 timers"));
+
+        events::cancel_timer(&mut session, "make").unwrap();
+        events::cancel_timer(&mut session, "make").unwrap();
+        assert_eq!(session.plugin_state.timers.len(), 7);
+        assert!(session.plugin_state.timers.iter().all(|timer| timer.entry != "make"));
+
+        // Thrown away: due again at once, as often as that happens.
+        session.plugin_state.timers.clear();
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        for _ in 0..5 {
+            assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+            assert!(advance_panel_timers(&mut session, 250).is_empty(), "a running callback isn't called a second time");
+            settle_panel_timers(&mut session, TimerRun::Discarded);
+        }
+        // Stopped while its callback runs: a lost result doesn't bring it back.
+        assert_eq!(advance_panel_timers(&mut session, 250).len(), 1);
+        events::cancel_timer(&mut session, "make").unwrap();
+        settle_panel_timers(&mut session, TimerRun::Discarded);
+        assert!(session.plugin_state.timers.is_empty());
+        // Set again while its callback runs: that run's end leaves the new timer alone.
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        advance_panel_timers(&mut session, 250);
+        events::register_timer(&mut session, 5000, "make", false).unwrap();
+        settle_panel_timers(&mut session, TimerRun::Delivered);
+        assert_eq!(session.plugin_state.timers[0].due_ms, 5000);
+        // A worker that always stops without an answer is tried three times.
+        for left in [1, 1, 0] {
+            assert_eq!(advance_panel_timers(&mut session, 5000).len(), 1);
+            settle_panel_timers(&mut session, TimerRun::Lost);
+            assert_eq!(session.plugin_state.timers.len(), left);
+        }
+    }
+
+    /// Another plugin's panel closes, and a repeating timer fires, while an action runs: the
+    /// action's own timer changes still arrive, and nothing else comes back.
+    #[test]
+    fn a_panel_action_changes_only_its_own_timers() {
+        let timer = |plugin: &str, entry: &str, due_ms| PanelTimer {
+            plugin: plugin.into(),
+            entry: entry.into(),
+            approval: "approved".into(),
+            due_ms,
+            interval_ms: Some(1000),
+            running: false,
+            lost: 0,
+        };
+        let source = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let mut live = vec![timer("sample", "tick", 1200), timer("sample", "old", 300), timer("sample", "hint", 400)];
+        let computed = vec![timer("closed", "tick", 100), timer("sample", "tick", 200), timer("sample", "hint", 900), timer("sample", "new", 500)];
+        merge_panel_timers(&mut live, &source, &computed);
+        assert_eq!(live, [timer("sample", "tick", 1200), timer("sample", "hint", 900), timer("sample", "new", 500)]);
+    }
+
+    /// A run that starts two seconds after the last frame still gets its whole delay.
+    #[test]
+    fn panel_timer_counts_from_the_run_not_from_the_last_frame() {
+        let fixture = panel_fixture();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.plugin_state.ui_caller = Some("sample".into());
+        session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        session.plugin_state.timer_now_ms = 1000;
+        session.plugin_state.timer_clock = web_time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+        assert!(session.plugin_state.timer_clock.is_some());
+        events::register_timer(&mut session, 250, "make", false).unwrap();
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due at {}", session.plugin_state.timers[0].due_ms);
+        // A repeating timer called late also waits its whole interval again.
+        session.plugin_state.timers[0].due_ms = 1000;
+        session.plugin_state.timers[0].interval_ms = Some(250);
+        assert_eq!(advance_panel_timers(&mut session, 1000).len(), 1);
+        assert!(session.plugin_state.timers[0].due_ms >= 3250, "due again at {}", session.plugin_state.timers[0].due_ms);
+    }
+
+    #[test]
+    fn panel_on_show_populates_initial_data_and_failure_keeps_it_open() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        let token = session.design_token();
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+        session.merge_plugin_panel_data();
+        assert_eq!(session.plugin_panels()[0].data.get("/jobs/0/state"), Some(&ui::UiValue::Text("ready".into())));
+        assert!(session.plugin_panels()[0].visible);
+        assert_eq!(session.design_token(), token);
+        let wasm = fixture.0.join("sample/plugin.wasm");
+        let source = include_str!("../../../craft-plugin-wasm/src/ui_fixture.wat");
+        let (package, version) = API.split_once('@').unwrap();
+        let source = source
+            .replace("__PACKAGE__", package)
+            .replace("__VERSION__", version)
+            .replace("__COMMAND__", "inspect.measure")
+            .replace("__COMMAND_LEN__", "15")
+            .replace("__ARGS__", "{}")
+            .replace("__ARGS_LEN__", "2")
+            .replace("      call $box", "      unreachable");
+        std::fs::write(wasm, wat::parse_str(source).unwrap()).unwrap();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        assert!(session.plugin_state.listener_failures.contains_key("sample"));
+        assert!(session.plugin_panels()[0].visible);
+    }
+
+    /// Opening a panel runs its entry only for a plugin the user approved: not once the approval is
+    /// revoked, nor for a package changed since, which the approval does not cover.
+    #[test]
+    fn panel_on_show_runs_nothing_without_an_approval_of_this_package() {
+        let fixture = panel_fixture();
+        let path = fixture.0.join("sample/plugin.json");
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+        manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let shown = |session: &mut Session| {
+            panel_shown(session, "sample", "jobs");
+            assert!(session.plugin_state.listener_failures.is_empty(), "{:?}", session.plugin_state.listener_failures);
+            let ran = !session.plugin_state.listener_data.is_empty();
+            session.merge_plugin_panel_data();
+            ran || session.plugin_panels().iter().any(|panel| !panel.data.values().is_empty())
+        };
+        let mut session = Session::default();
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        session.execute("plugin.revoke", &json!({"id":"sample"})).unwrap();
+        assert!(!shown(&mut session), "revoked");
+        let changed = Grants { package_hash: Some("another package".into()), ..Default::default() };
+        session.plugin_state.grants.insert("sample".into(), changed);
+        assert!(!shown(&mut session), "approved for another package");
+        fixture.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        assert!(shown(&mut session), "approved again");
+    }
+
+    #[test]
+    fn removed_panel_opening_hooks_clear_retained_failures() {
+        for remove_panel in [false, true] {
+            let fixture = panel_fixture();
+            let path = fixture.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+            manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let mut session = Session::default();
+            let installed = std::path::PathBuf::from(fixture.install(&mut session, json!({}))).join("plugin.json");
+            session.plugin_state.listener_entry_failures.insert("sample".into(), BTreeMap::from([("on_show:jobs".into(), "old failure".into())]));
+            session.plugin_state.listener_failures.insert("sample".into(), "on_show:jobs: old failure".into());
+            design_notifications(&mut session, None, false, &[]);
+            assert!(session.plugin_state.listener_entry_failures["sample"].contains_key("on_show:jobs"));
+            assert!(session.plugin_state.listener_failures.contains_key("sample"));
+            if remove_panel {
+                manifest["runtime"]["ui"]["panels"] = json!([]);
+            } else {
+                manifest["runtime"]["ui"]["panels"][0].as_object_mut().unwrap().remove("on_show");
+            }
+            std::fs::write(&installed, manifest.to_string()).unwrap();
+            design_notifications(&mut session, None, false, &[]);
+            assert!(!session.plugin_state.listener_entry_failures.contains_key("sample"));
+            assert!(!session.plugin_state.listener_failures.contains_key("sample"));
+        }
+    }
+
+    #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
         let path = fixture.0.join("sample/plugin.json");
@@ -3237,6 +3465,16 @@ mod native {
         let mut session = Session::default();
         let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
         fixed(&error.to_string(), "workspace hook");
+
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"].as_array_mut().unwrap().push(json!("panel-on-show@0.1"));
+        m["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, m.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        fixed(&session.plugin_state.listener_failures["sample"], "panel opening hook");
 
         let f = Fixture::new("(loop $forever br $forever)");
         let mut m = manifest();
@@ -9700,8 +9938,15 @@ fn precompile_refuses_unknown_plugin() {
 fn listener_panel_authority_refuses_other_panels_and_design_edits() {
     let mut host = panel_host();
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
+    host.session.plugin_state.on_show_panel = Some("jobs".into());
+    let package = host.session.plugin_state.panels.get_mut("sample").unwrap();
+    let mut other = package.declarations.panels[0].clone();
+    other.id = "other".into();
+    package.declarations.panels.push(other);
+    package.data.insert("other".into(), ui::PanelData::default());
     let before = host.session.doc.to_json();
     host.begin_transaction().unwrap();
+    assert!(host.ui_set_data("other", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     assert!(host.ui_set_data("another-plugins-panel", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).is_err());
     host.ui_set_data("jobs", &[ui::Datum { path: "/value".into(), value: ui::UiValue::Flag(true) }]).unwrap();
     assert!(host.run_command("solid.box", &json!({"length":1,"width":1,"height":1})).is_err());
@@ -9940,4 +10185,34 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn panel_timer_limits_and_open_panel_authority_are_plain_errors() {
+    let mut host = panel_host();
+    let source = parse_manifest(panel_manifest().to_string().as_bytes(), "sample").unwrap();
+    let mut entries = source.runtime.unwrap().entries;
+    entries[0].effect = craft_plugin::Effect::Read;
+    let entry = entries[0].name.clone();
+    host.form_source = Some(("sample".into(), entries));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(250, &entry, false).unwrap_err().to_string().contains("open panel"));
+    host.rollback_transaction().unwrap();
+    host.session.plugin_state.timer_open_plugins = Some(BTreeSet::from(["sample".into()]));
+    host.begin_transaction().unwrap();
+    assert!(host.schedule_timer(249, &entry, false).unwrap_err().to_string().contains("250"));
+    assert!(host.schedule_timer(250, "missing", false).unwrap_err().to_string().contains("read entry"));
+    // A second timer for one entry replaces the first, so eight need eight entries.
+    let entries = &mut host.form_source.as_mut().unwrap().1;
+    for n in 0..8 {
+        let mut other = entries[0].clone();
+        other.name = format!("other-{n}");
+        entries.push(other);
+    }
+    for n in 0..8 {
+        host.schedule_timer(250, &format!("other-{n}"), true).unwrap();
+    }
+    assert!(host.schedule_timer(250, &entry, true).unwrap_err().to_string().contains("8 timers"));
+    host.rollback_transaction().unwrap();
+    assert!(host.session.plugin_state.timers.is_empty(), "failed runs cannot retain timers");
 }
