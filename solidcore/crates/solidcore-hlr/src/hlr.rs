@@ -1684,7 +1684,9 @@ fn lines_of_within(
                         .max(2. * (2. * size * dev).sqrt()),
                     _ => (1e-9 * ctx.scale).max(1e-6 * size).max(far),
                 };
-                let behind = behind_cusps(&s.curve, &s.cusps, p.local_dir(view.d), own_eps);
+                let dl = p.local_dir(view.d);
+                let group = f.group.iter().filter_map(|g| def.faces.get(*g));
+                let behind = behind_cusps(s, &group.collect::<Vec<_>>(), dl, own_eps);
                 for r in &s.ranges {
                     stats.silhouettes += 1;
                     tracks.push(Track {
@@ -4915,13 +4917,26 @@ fn classify(t: &Track, x: f64, ctx: &Ctx) -> Result<Visibility, HlrError> {
 /// until it leaves through the surface at -2 z, or meets the surface there from outside. The point
 /// is hidden either way, by a face 3 z in front of it.
 /// A face within a bound of the surface has a cusp of its own, as near this one as the curve is to
-/// its outline.
-fn behind_cusps(curve: &C3, cusps: &[f64], d: Vec3, own_eps: f64) -> Vec<[f64; 2]> {
-    let C3::Polyline(pts) = curve else {
+/// its outline. The outline's own faces, `faces`, may end short of the surface in front, so each
+/// point is asked for the sheet there ([`S3::sheet_in_front`]); from the first without one on, the
+/// rays decide.
+fn behind_cusps(
+    outline: &silhouette::Sil,
+    faces: &[&FaceData],
+    d: Vec3,
+    own_eps: f64,
+) -> Vec<[f64; 2]> {
+    let covered = |cusp: Vec3, p: Vec3| {
+        faces.iter().any(|f| {
+            let uv = f.surface.sheet_in_front(cusp, p, d);
+            uv.is_some_and(|uv| f.trim.contains(uv) == Some(true))
+        })
+    };
+    let C3::Polyline(pts) = &outline.curve else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for &cusp in cusps {
+    for &cusp in &outline.cusps {
         let k = cusp as usize;
         let Some(at) = pts.get(k) else {
             continue;
@@ -4930,7 +4945,7 @@ fn behind_cusps(curve: &C3, cusps: &[f64], d: Vec3, own_eps: f64) -> Vec<[f64; 2
             let (mut last, mut n) = (0., 0usize);
             for p in points {
                 let z = (*p - *at).dot(d);
-                if z <= last {
+                if z <= last || !covered(*at, *p) {
                     break;
                 }
                 (last, n) = (z, n + 1);

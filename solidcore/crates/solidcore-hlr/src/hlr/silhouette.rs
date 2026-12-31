@@ -791,9 +791,9 @@ fn with_cusps(
     onto: &dyn Fn([f64; 2], [f64; 2]) -> Option<[f64; 2]>,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
     let across = |v: Vec3| v - d * v.dot(d);
-    // Which way the outline goes on screen at `at`, against `ahead`, going from `a` to `b`.
-    let onward = |at: [f64; 2], [a, b]: [[f64; 2]; 2], ahead: Vec3| -> Option<f64> {
-        let h = [0, 1].map(|k| 1e-3 * (vec::at(b, k) - vec::at(a, k)).abs());
+    // The outline's direction at `at`, going from `a` to `b`.
+    let direction = |at: [f64; 2], [a, b]: [[f64; 2]; 2]| -> Vec3 {
+        let h = [0, 1].map(|k| 0.03 * (vec::at(b, k) - vec::at(a, k)).abs());
         let h = h[0].max(h[1]);
         let step = |k: usize, by: f64| {
             let mut p = at;
@@ -804,8 +804,7 @@ fn with_cusps(
         let run = |k: usize| (s.point(step(k, h)) - s.point(step(k, -h))) * (0.5 / h);
         let along = [-slope(1), slope(0)];
         let forward = along[0] * (b[0] - a[0]) + along[1] * (b[1] - a[1]);
-        let screen = across(run(0) * along[0] + run(1) * along[1]).dot(ahead) * forward.signum();
-        screen.is_finite().then_some(screen)
+        (run(0) * along[0] + run(1) * along[1]) * forward.signum()
     };
     let cusp = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| -> Option<[f64; 2]> {
         let [pa, pm, pb] = [a, m, b].map(|uv| s.point(uv));
@@ -816,7 +815,10 @@ fn with_cusps(
             return None;
         }
         let ends = [a, b];
-        let sign = |at: [f64; 2]| onward(at, ends, ahead).map(|x| x > 0.);
+        let sign = |at: [f64; 2]| {
+            let onward = across(direction(at, ends)).dot(ahead);
+            onward.is_finite().then_some(onward > 0.)
+        };
         if sign(a)? == sign(b)? {
             return None;
         }
@@ -832,7 +834,11 @@ fn with_cusps(
                 hi = mid;
             }
         }
-        Some([0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])])
+        // In a cusp the outline runs straight along the view. A tight turn, however tight, goes on
+        // across it there: 1e-5 is what the differences above leave.
+        let found = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+        let there = direction(found, ends);
+        (across(there).len() <= 1e-5 * there.len()).then_some(found)
     };
     let mut out: Vec<[f64; 2]> = Vec::with_capacity(uvs.len());
     let mut turns = Vec::new();

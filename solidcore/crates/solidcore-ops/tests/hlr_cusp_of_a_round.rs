@@ -158,7 +158,12 @@ fn a_rounds_outline_is_hidden_from_its_cusp_on() {
             for (k, q, seen) in [(0, before, true), (1, past, false)] {
                 if runs_through(&points, q) {
                     let state = p.visibility;
-                    assert_eq!(state == Visibility::Visible, seen, "{state:?} at {q:?}");
+                    let expected = if seen {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    };
+                    assert_eq!(state, expected, "at {q:?}");
                     let ends = [points[0], points[points.len() - 1]];
                     let miss = off(ends[0], cusp).min(off(ends[1], cusp));
                     assert!(miss < 1e-4, "a piece ends {miss} mm from the cusp {cusp:?}");
