@@ -527,15 +527,23 @@ pub(super) fn hollow_lost_behind_a_piece(
 /// nearest one is on an edge the wall shares with an open face: past a wall that runs smoothly into
 /// an opening the hollow ends square to it, and may be nearer.
 ///
-/// Only a face that is the inset of a wall is measured. Every point of such a face lies the wall
-/// or more from every wall: its own wall is the wall behind it, and the inset of any other wall
-/// that came nearer would have cut it off there. The faces that close the hollow at an opening are
-/// no insets. They lie on the open face's own surface, on the open face and where that surface
-/// runs on into the part until it meets the inset of the wall beside it. Where a second wall
-/// stands on the open face, as the side of a bar that passes through the flat end of another, the
-/// surface run on crosses that wall's whole thickness, and the hollow rightly ends on it there,
-/// nearer to the wall than any tenth of it ([`on_an_opening`]). Nor is a point measured that the
-/// hollow's own face does not hold ([`off_its_face`]): it says nothing about the hollow.
+/// Only a face that is the inset of a wall is measured: one whose inside point lies the wall
+/// behind the whole surface of some wall ([`on_an_inset`]). Every point of such a face should lie
+/// the wall or more from every wall: its own wall is the wall behind it, and the inset of any other
+/// wall that came nearer would have cut it off there. The other faces of a hollow are passed by,
+/// as they can rightly lie nearer to a wall than any tenth of it:
+///
+/// - the faces that close the hollow at an opening, on the open face's own surface, also where it
+///   runs on into the part and crosses the whole thickness of a second wall that stands on the
+///   open face (the side of a bar that passes through the flat end of another);
+/// - an end of the hollow on a wall's own surface run on, as over a ledge narrower than the wall
+///   between an opening and a window;
+/// - the step from an open face down to the inset of a round at the round's tangent edge.
+///
+/// Nor is a point measured that the hollow's own face does not hold ([`off_its_face`]): it says
+/// nothing about the hollow. Whether a face is an inset is read from the whole surfaces of
+/// [`whole_walls`] alone, so it is always decided where anything is judged: a body with a wall of
+/// another kind, as a spline, is not judged at all, as before.
 ///
 /// # Errors
 ///
@@ -562,11 +570,6 @@ pub(super) fn reaches_into_a_wall(
         boxes.push(ignored(face_bounding_box(kernel, body, g, false))?);
     }
     let rims = open_rims(body, &walls, open)?;
-    let mut run_on = Vec::new();
-    for &f in open {
-        let surface = body.face(f)?.surface.as_ref();
-        run_on.push(surface.and_then(AnalyticSupport::of).map(|s| s.implicit()));
-    }
     let mut read = body.clone_standing_for_self()?;
     let mut hollow = cavity.clone_standing_for_self()?;
     for f in bp1::faces(cavity, None)? {
@@ -574,8 +577,7 @@ pub(super) fn reaches_into_a_wall(
         let Some(p) = ignored(face::calculate_an_internal_point(kernel, &mut hollow, f))? else {
             continue;
         };
-        if off_its_face(kernel, &mut hollow, f, p, margin)?
-            || on_an_opening(kernel, &mut read, open, &run_on, p, margin)?
+        if !on_an_inset(&whole, p, wall, margin) || off_its_face(kernel, &mut hollow, f, p, margin)?
         {
             continue;
         }
@@ -623,34 +625,19 @@ pub(super) fn reaches_into_a_wall(
     Ok(false)
 }
 
-/// Whether `p`, a point inside a face of a hollow, lies on the surface of one of the faces `open`
-/// of `body`: on the open face itself, or on its whole surface `run_on` where that is a plane,
-/// cylinder, cone, sphere or torus. The face then closes the hollow at that opening and is the
-/// inset of no wall.
+/// Whether `p`, a point inside a face of the hollow of a shell by `wall`, lies on the inset of one
+/// of the `whole` walls: the wall behind its whole surface, to `margin`. The face is then the
+/// inset of that wall.
 ///
-/// A hollow lies inside the body and ends at its openings, so an inset of a wall has a point on
-/// an open face's surface only along the edge where it meets the face that closes the hollow
-/// there, never inside it; a point inside a face, on that surface to `margin`, is the closing
-/// face's. Where an opening's surface is of another kind, how it runs on is not known, and only
-/// the open face itself counts.
-fn on_an_opening(
-    kernel: &mut Kernel,
-    body: &mut Brep,
-    open: &[FaceId],
-    run_on: &[Option<Implicit>],
-    p: Point3,
-    margin: f64,
-) -> Result<bool> {
-    for (&f, whole) in open.iter().zip(run_on) {
-        let on = match whole {
-            Some(whole) => whole.signed_distance(p).abs() <= margin,
-            None => nearest(kernel, body, f, p)?.is_some_and(|(distance, _)| distance <= margin),
-        };
-        if on {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The signed distance of a plane, cylinder, cone, sphere or torus is the true distance from its
+/// whole surface, so its inset is the set of points that lie the wall behind it. A face of the
+/// hollow that is no inset lies on another surface (an opening's, a wall's own run on, a step),
+/// which meets that set in a curve at most: a point inside the face is on it only by chance, and
+/// is then measured as an inset's would be.
+fn on_an_inset(whole: &[WholeWall], p: Point3, wall: f64, margin: f64) -> bool {
+    whole
+        .iter()
+        .any(|(on, out)| (-out * on.signed_distance(p) - wall).abs() <= margin)
 }
 
 /// Whether `p`, given as a point inside face `f` of `b`, is known not to lie inside it: its

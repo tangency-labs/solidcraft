@@ -33332,11 +33332,27 @@ fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
         let whole = volume(&b);
         let (s, c) = det::sin_cos(deg.to_radians());
         let o = order(&b);
-        // the flat faces at the far ends: on z = 80, or on the leaning bar's end plane, where the
-        // box's two corners in x and z lie on it
+        // the flat faces at the far ends: planes on z = 80, or on the leaning bar's end plane,
+        // where the box's two corners in x and z lie on it. There are four. The bars are mirror
+        // images in the plane that halves the angle between them, so the two end circles meet on
+        // it, at x = 80 tan(deg / 2), y = +-sqrt(169 - x^2), z = 80 (8.906 and 9.469 at 12.7
+        // degrees). The other bar's end plane cuts each end along the chord between those two
+        // points, and its side takes the lens before the chord, which reaches the rim at the same
+        // two points only: each end is left as a large piece and the segment past the chord. The
+        // piece of each bar's side that stands out past the other's end plane, between the chord
+        // and the rim, is no flat face, but its box has the same two corners on that plane (the
+        // chord's ends and the point of the rim at y = 0), so the boxes alone count it as well: two
+        // more where the side's seam at y = 0 parts it.
         let ends: Vec<usize> = {
             let k = Kernel::default();
             let brep = b.lock();
+            let flat = |i: usize| {
+                let surface = brep.face(o.faces[i]).unwrap().surface.as_ref().unwrap();
+                matches!(
+                    surface.kind(),
+                    solidcore::surface::surface::SurfaceKind::Plane(_)
+                )
+            };
             let flat_end = |bx: &Extent3d| {
                 let (lo, hi) = (bx.min(), bx.max());
                 let level = (lo.z - 80.0).abs() < 1e-6 && (hi.z - 80.0).abs() < 1e-6;
@@ -33345,7 +33361,9 @@ fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
                 level || leaning
             };
             (0..o.faces.len())
-                .filter(|&i| flat_end(&face_bounding_box(&k, &brep, o.faces[i], true).unwrap()))
+                .filter(|&i| {
+                    flat(i) && flat_end(&face_bounding_box(&k, &brep, o.faces[i], true).unwrap())
+                })
                 .collect()
         };
         assert_eq!(ends.len(), 4, "{what}");
