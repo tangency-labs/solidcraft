@@ -9197,10 +9197,42 @@ fn bodies_keep_their_material_when_other_profiles_are_picked() {
         assert_eq!(made_of(&s), rows(&[(third, 0, "Default"), (second, 40, "Default")]));
     }
     // Taking every profile of the sketch and then some of them tells the bodies apart as well.
-    let mut s = feet(&[0, 40, 80], json!({"body_name": "Foot", "profiles": Value::Null}));
+    let every = |s: &mut Session| {
+        let mut params = foot_params(&[], json!({"body_name": "Foot"}));
+        params.as_object_mut().unwrap().remove("profiles");
+        run(s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": params}))
+    };
+    let mut s = feet(&[0, 40, 80], json!({"body_name": "Foot"}));
+    every(&mut s);
     run(&mut s, "material.assign", json!({"bodies": ["Foot (3)"], "material": "Brass"}));
     edit_feet(&mut s, &[80], json!({}));
     assert_eq!(made_of(&s), rows(&[("Foot (3)", 80, "Brass")]));
+    // So does going from picked profiles to every one of them, under the same name.
+    let mut s = feet(&[40, 0], json!({"body_name": "Foot"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+    every(&mut s);
+    assert_eq!(made_of(&s), rows(&[("Foot", 0, "Default"), ("Foot (2)", 40, "Steel"), ("Foot (3)", 80, "Default")]));
+}
+
+/// #42775: the pieces a cut leaves are not its profiles' bodies: picking the same profiles in another
+/// order leaves each piece its name and material.
+#[test]
+fn a_cuts_pieces_keep_their_material_when_its_profiles_are_reordered() {
+    let mut s = feet(&[80], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, 5, 20], "length": 100, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"}));
+    let cut = |picks: &[i64]| foot_params(picks, json!({"distance": 40, "operation": "cut", "targets": ["Plate"]}));
+    let mut params = cut(&[0, 40]);
+    params["name"] = json!("C");
+    run(&mut s, "solid.extrude", params);
+    let pieces: Vec<String> = made_of(&s).into_iter().map(|(name, ..)| name).filter(|name| name != "Foot" && name != "Plate").collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    for (piece, material) in pieces.iter().zip(["Steel", "Brass"]) {
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": material}));
+    }
+    let before = made_of(&s);
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": "C", "command": "solid.extrude", "params": cut(&[40, 0])}));
+    assert_eq!(made_of(&s), before);
+    assert!(reply.get("note").is_none(), "{reply}");
 }
 
 /// #42775: a later step goes on acting on the body it named, and fails when that body's profile is taken out.
@@ -9209,15 +9241,19 @@ fn later_steps_stay_on_their_body_when_other_profiles_are_picked() {
     let moved = |names: &Value, picks: &[i64]| {
         let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
         let step = run(&mut s, "solid.move", json!({"bodies": ["Foot"], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
-        edit_feet(&mut s, picks, names.clone());
+        let reply = edit_feet(&mut s, picks, names.clone());
         let at: Vec<_> = placed(&s).into_iter().map(|(low, ..)| (low[0], low[2])).collect();
-        (at, s.model.result(step).unwrap().error.is_some())
+        (at, s.model.result(step).unwrap().error.is_some(), reply["note"].as_str().unwrap_or_default().to_string())
     };
     for names in [json!({}), json!({"body_name": "Foot"})] {
-        assert_eq!(moved(&names, &[40, 0]), (vec![(0, 50), (40, 0)], false), "{names}");
-        assert_eq!(moved(&names, &[80, 0, 40]), (vec![(0, 50), (40, 0), (80, 0)], false), "{names}");
+        assert_eq!(moved(&names, &[40, 0]), (vec![(0, 50), (40, 0)], false, String::new()), "{names}");
+        assert_eq!(moved(&names, &[80, 0, 40]), (vec![(0, 50), (40, 0), (80, 0)], false, String::new()), "{names}");
     }
-    assert_eq!(moved(&json!({}), &[40]), (vec![(40, 0)], true));
+    assert_eq!(moved(&json!({}), &[40]), (vec![(40, 0)], true, String::new()));
+    // An edit that gives the name of the body it takes out to another one: the step goes by the name.
+    let (at, failed, note) = moved(&json!({"body_name": "Foot"}), &[40]);
+    assert_eq!((at, failed), (vec![(40, 50)], false));
+    assert!(note.starts_with("later steps that name `Foot` act on"), "{note}");
 }
 
 /// #42755: where an edit doesn't tell which body is which, none takes another's material, and the

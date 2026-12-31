@@ -5028,6 +5028,16 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
     true
 }
 
+/// Whether a step after feature `fid` names body `name`.
+pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
+    let Some(at) = s.doc.feature_index(fid) else { return false };
+    let renames = BTreeMap::from([(name.to_string(), String::new())]);
+    s.doc.features.iter().skip(at + 1).any(|f| {
+        f.participants.iter().any(|b| b.as_str() == name)
+            || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
+    })
+}
+
 /// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
 pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
     if names.is_empty() {
