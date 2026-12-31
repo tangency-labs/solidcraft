@@ -38,7 +38,8 @@ use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface_through_surface;
 use solidcore::topology::brep::p2::{is_manifold_solid, is_sheet};
 use solidcore::topology::brep::p3::{
-    brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
+    brep_copy, brep_copy_mapped, collapse_proved_coincident_two_edge_faces, edit_brep,
+    with_kernel_callbacks,
 };
 use solidcore::topology::brep::p5::remove_faces_notified;
 use solidcore::topology::brep::p9::{orient_sheet_surfaces, OrientSheetNote};
@@ -632,8 +633,13 @@ fn both_sides(
         return Ok(Ok(None));
     };
     let [from_back, from_front] = left_over(&back, &front);
-    let back = without(k, back, &from_back)?;
-    let front = without(k, front, &from_front)?;
+    let mut back = without(k, back, &from_back)?;
+    let mut front = without(k, front, &from_front)?;
+    // (solidcore#3700) as after a boolean of solids: a facet the tool leaves no wider than the
+    // tolerance is between two edges that are one, and goes
+    for part in [&mut back, &mut front] {
+        collapse_proved_coincident_two_edge_faces(k, part)?;
+    }
     let closed = |b: &Brep| Ok(is_manifold_solid(b)? || brep_is_closed_touching_solids(b)?);
     if whole && !(closed(&back)? && closed(&front)?) {
         return Ok(Ok(None));
