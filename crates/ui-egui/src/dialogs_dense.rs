@@ -4378,7 +4378,7 @@ mod tests {
                 assert_eq!(marks.len(), 2, "moved {moved}, {when}: {marks:?}");
                 for (mark, at, dir, lit) in [(&marks[0], corner, Vec3::Z, lit[0]), (&marks[1], far, Vec3::Y, lit[1])] {
                     assert!(mark.at.dist(at) < 1e-9, "moved {moved}, {when}: {mark:?}");
-                    assert!((mark.dir.dot(dir).abs() - 1.0).abs() < 1e-9, "moved {moved}, {when}: {mark:?}");
+                    assert!(mark.dir.dist(dir).min(mark.dir.dist(dir * -1.0)) < 1e-9, "moved {moved}, {when}: {mark:?}");
                     assert_eq!(mark.lit, lit, "moved {moved}, {when}: {mark:?}");
                 }
             };
@@ -4415,6 +4415,31 @@ mod tests {
             h.frames(2);
             let marks = crate::lost_edges::shown(&h.app);
             assert!(marks.len() == 1 && marks[0].at.dist(far) < 1e-9, "moved {moved}: {marks:?}");
+        }
+    }
+
+    /// A missing edge's dashed line reaches 30 points to each side of its mark at any depth: in a
+    /// perspective view 150 mm from the target, for edges square to the view at the target, 75 mm
+    /// nearer and 300 mm farther. An edge with no saved direction has no line.
+    #[test]
+    fn a_missing_edges_dashed_line_keeps_its_length_in_perspective() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+        let cam = solidcraft_viewport::Camera { fov: 45f64.to_radians(), distance: 150.0, target: Vec3::ZERO, ..Default::default() };
+        let (right, _, _) = cam.basis();
+        let mut bounds = solidcraft_viewport::vec::Bounds::EMPTY;
+        for x in [-400.0, 400.0] {
+            bounds.add(Vec3::new(x, x, x));
+        }
+        let proj = crate::viewport::Proj { cam, vp: cam.view_proj_bounds(1.4, &bounds), rect, bounds: None };
+        for toward_eye in [0.0, 75.0, -300.0] {
+            let edge = crate::lost_edges::LostEdge { at: cam.back() * toward_eye, dir: right, lit: false };
+            let at = proj.to_screen(edge.at).unwrap();
+            let ends = crate::lost_edges::ends(&proj, &edge);
+            assert_eq!(ends.len(), 2, "{toward_eye}");
+            for end in ends {
+                assert!((end.distance(at) - 30.0).abs() < 0.01, "{toward_eye}: {}", end.distance(at));
+            }
+            assert!(crate::lost_edges::ends(&proj, &crate::lost_edges::LostEdge { dir: Vec3::ZERO, ..edge }).is_empty());
         }
     }
 

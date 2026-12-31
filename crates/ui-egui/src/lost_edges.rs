@@ -6,10 +6,9 @@ use crate::SolveApp;
 use crate::dialogs::Dialog;
 use crate::viewport::{LOST_SOURCE_RING, Proj};
 use cad_values::Vec3;
-use egui::{Shape, Stroke};
+use egui::{Pos2, Stroke};
 use solidcraft_engine::doc::{Feature, FeatureKind, IDENTITY, Mat, ModelState, apply_point, apply_vector};
 use solidcraft_engine::geom::Aabb3;
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Weak};
@@ -112,21 +111,23 @@ fn missing(s: &Session, f: &Feature) -> Vec<(Vec3, Vec3)> {
     lost.iter().filter_map(|&i| Some((picks(f).get(i)?.0, f.edge_refs.get(i).map_or(Vec3::ZERO, |r| r.dir)))).collect()
 }
 
+/// The ends on screen of the dashed line through `edge`'s mark, one to each side; none for an edge
+/// with no direction. Seen end on, the line shrinks into the ring.
+pub(crate) fn ends(proj: &Proj, edge: &LostEdge) -> Vec<Pos2> {
+    // At the mark's own depth: in perspective the line keeps its length near and far.
+    let reach = f64::from(REACH) * 2.0 * proj.cam.half_height_at(edge.at) / f64::from(proj.rect.height().max(1.0));
+    let ways = if edge.dir == Vec3::ZERO { vec![] } else { vec![edge.dir, edge.dir * -1.0] };
+    ways.into_iter().filter_map(|way| proj.to_screen(edge.at + way * reach)).collect()
+}
+
 pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let edges = shown(app);
-    if edges.is_empty() {
-        return;
-    }
     let colour = Tokens::get().sketch_lost;
-    let reach = f64::from(REACH) * 2.0 * proj.cam.half_height() / f64::from(proj.rect.height().max(1.0));
-    for edge in edges {
+    for edge in shown(app) {
         let Some(at) = proj.to_screen(edge.at) else { continue };
         let (ring, width) = if edge.lit { (LIT_RING, 3.0) } else { (LOST_SOURCE_RING, 2.0) };
-        for way in [edge.dir, edge.dir * -1.0] {
-            // Seen end on, the line shrinks into the ring.
-            if let Some(end) = proj.to_screen(edge.at + way * reach) {
-                painter.extend(Shape::dashed_line(&[at, end], Stroke::new(width, colour), 5.0, 3.0));
-            }
+        for end in ends(proj, &edge) {
+            // Cut to the view: an end beside the eye lies any distance off screen.
+            painter.extend(crate::ui_kit::dashed_line(&[at, end], painter.clip_rect(), Stroke::new(width, colour), 5.0, 3.0));
         }
         painter.circle_stroke(at, ring, Stroke::new(width, colour));
         painter.circle_filled(at, width, colour);
@@ -141,7 +142,7 @@ pub(crate) fn zoom_to(app: &mut SolveApp, d: &Dialog, row: usize) {
     let Some(&p) = d.missing_edges.get(row) else { return };
     let Some(edge) = frame(s, f.component).and_then(|frame| place(&frame, p, Vec3::ZERO, false)) else { return };
     // The body as it was when the edge was picked: the one there is now may have lost that side.
-    let body = picks(f).iter().position(|q| q.0 == p).and_then(|i| f.edge_refs.get(i)).map(|r| r.min.dist(r.max));
+    let body = picks(f).iter().position(|q| q.0 == p).and_then(|i| f.edge_refs.get(i)).map(|r| Aabb3 { min: r.min, max: r.max }.diagonal());
     let size = body.filter(|size| size.is_finite() && *size > 0.0).unwrap_or_else(|| crate::viewport::scene_radius(app));
     let half = Vec3::new(size, size, size) * 0.1;
     app.fit_bounds(Aabb3 { min: edge.at - half, max: edge.at + half });
