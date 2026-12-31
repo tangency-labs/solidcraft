@@ -1036,7 +1036,12 @@ fn read_at_joined<'a>(
     // recovery read. A successful build must never hide a missing source face.
     let solid = b
         .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
-        .map(|mut solid| {
+        .and_then(|mut solid| {
+            // not doubled facets kept as open surfaces ([`Assembly::finish_exterior_facets`]):
+            // each is a shell of its own there, and none encloses the others
+            if kind == Kind::Voids && !skipped && !sheets && !solid.sheet {
+                leave_outside_voids(&mut solid)?;
+            }
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for (listed, resolved) in expected {
                 let (source, reason) = match resolved {
@@ -1057,12 +1062,48 @@ fn read_at_joined<'a>(
                 }
             }
             solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
-            solid
+            Ok(solid)
         });
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
     solid
+}
+
+/// A proved exterior void bounds no cavity. Keep the remaining regions and renumber their
+/// topology together with its provenance. Inconclusive containment leaves the record alone.
+fn leave_outside_voids(solid: &mut Solid) -> R<()> {
+    let outside: HashSet<usize> = crate::kernel::outside_voids(&solid.brep).into_iter().collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let mut kept = solid.brep.clone();
+    for region in &mut kept.regions {
+        region.shells.retain(|s| !outside.contains(&(*s as usize)));
+    }
+    // The infinite region is always retained. Only the discarded cavities become empty.
+    let mut region = 0;
+    kept.regions.retain(|r| {
+        let keep = region == 0 || !r.shells.is_empty();
+        region += 1;
+        keep
+    });
+    let part = kept.canonical().map_err(|e| e.to_string())?;
+    let retained: HashSet<u32> = part.faces.iter().copied().collect();
+    for (face, origin) in solid.face_origin.iter().enumerate() {
+        if !retained.contains(&index(face)?) {
+            solid.notes.push(format!("face #{origin} not imported: its void shell lies wholly outside the outer shell and bounds no cavity"));
+        }
+    }
+    solid.face_origin = part.faces.iter().map(|&f| solid.face_origin.get(f as usize).copied().ok_or("face reference")).collect::<Result<_, _>>()?;
+    if !solid.edge_origin.is_empty() {
+        solid.edge_origin =
+            part.edges.iter().map(|&e| solid.edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;
+    }
+    solid.turned = part.faces.iter().enumerate().filter(|(_, f)| solid.turned.contains(f)).map(|(f, _)| index(f)).collect::<R<_>>()?;
+    solid.brep = part.brep;
+    solid.enclosing_shell_first &= solid.brep.shells.len() > 1;
+    Ok(())
 }
 
 /// A face of a solid read on its own ([`read_faces_with`]).
@@ -1959,7 +2000,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// A POLY_LOOP (ISO 10303-42: a closed polygon of points) as edge uses: a line from each
     /// point to the next and from the last back to the first, a point written twice in a row
     /// skipped. Each point is a vertex and each side an edge, shared with every other loop that
-    /// has the same two points, as the faces of a FACETED_BREP share them.
+    /// has the same two points, as the faces of a FACETED_BREP share them. A side shorter than the
+    /// tolerance is an edge too, as a short EDGE_CURVE is: [`feature_tolerance`] then has the solid
+    /// read at a tolerance that tells its ends apart. Two points closer than any edge the kernel
+    /// keeps ([`SHORTEST_EDGE`]) are one corner: joined, and the loop runs on without that side, as
+    /// an EDGE_LOOP does without a line of no length.
     fn poly_loop(&mut self, lp_id: u64, edges_so_far: &mut usize) -> R<Vec<(u32, bool)>> {
         let lp = entity(self.ex, lp_id)?;
         let mut pts = refs(lp.params().get(1), "poly loop")?;
@@ -1982,8 +2027,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             let (va, vb) = (self.point_vertex(key.0)?, self.point_vertex(key.1)?);
             let (pa, pb) = (self.asm.point(va)?, self.asm.point(vb)?);
-            if v3(pa).dist(v3(pb)) <= self.asm.tol {
-                return Err(format!("poly loop #{lp_id}: a side of no length"));
+            if v3(pa).dist(v3(pb)) < SHORTEST_EDGE && self.meet(va, vb)? {
+                continue;
             }
             let e = index(self.asm.edges.len())?;
             self.asm.edges.push(EdgeB {
@@ -1997,6 +2042,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             });
             self.poly_edges.insert(key, e);
             uses.push((e, forward));
+        }
+        if uses.is_empty() {
+            return Err(format!("poly loop #{lp_id} has only sides of no length"));
         }
         Ok(uses)
     }
