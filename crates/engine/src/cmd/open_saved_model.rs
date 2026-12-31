@@ -2547,7 +2547,7 @@ fn keep_bodies(
         if linked_component(&before.doc, body).is_none()
             && saved_state.body(&other.name).is_none()
             && displaced_name(&other.name, saved_state, &rebuilt) == Some(name.as_str())
-            && let Some(saved) = aligned.to_mut().bodies.iter_mut().find(|b| b.name == *name)
+            && let Some(saved) = aligned.to_mut().bodies.find_mut(|b| b.name == *name)
         {
             saved.name.clone_from(&other.name);
         }
@@ -5087,7 +5087,7 @@ mod tests {
         )
         .unwrap();
         let state = Arc::make_mut(&mut s.model.results.last_mut().unwrap().state);
-        state.bodies.iter_mut().find(|b| b.name == "W").unwrap().body = legacy;
+        state.bodies.find_mut(|b| b.name == "W").unwrap().body = legacy;
         s
     }
 

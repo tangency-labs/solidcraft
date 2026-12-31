@@ -1500,7 +1500,7 @@ impl SavedModel {
                 }
                 b.body = b.body.clone().with_paint(Some(paint));
             }
-            model_bodies.push(b);
+            model_bodies.push(Arc::new(b));
         }
         // Sheets made from surfaces: none in a model that holds none. Each one's weight is what it
         // costs to clone (its items and text), as a marking's is.
@@ -1661,7 +1661,6 @@ impl SavedModel {
         // All states of a loaded model share one `OriginFrames` cache (as evaluated states do),
         // so joint origin resolution on one state is reused across the timeline.
         let origin_frames = OriginFrames::default();
-        let stock_bodies = vec![std::sync::OnceLock::new(); model_bodies.len()];
         let built = kernel::map_on_threads(records, 16, |s: &Json| -> Result<ModelState> {
             // Runs of consecutive indices, each within the list it indexes.
             let ids = |key: &str, len: usize| -> Result<Vec<usize>> {
@@ -1849,8 +1848,7 @@ impl SavedModel {
                         .get(id)
                         .filter(|b| b.feature == member.feature && b.name == member.body && member.fitted.iter().any(Option::is_some))
                         .ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    let shared = stock_bodies.get(id).ok_or_else(|| bad("saved model: fitted member stock"))?;
-                    member.joint_stock = Some(shared.get_or_init(|| Arc::new(stock.clone())).clone());
+                    member.joint_stock = Some(stock.clone());
                 }
                 // A pre-identity cache cannot prove a member safe to rebuild, so re-evaluate.
                 let unmodified = record.get("unmodified").and_then(Json::as_bool).ok_or_else(|| bad("saved model: frame member identity"))?;
@@ -2509,10 +2507,19 @@ impl Model {
         // stated bounds. A certified design is left as it was saved.
         if kernel::rigor::for_design(doc.certify_geometry) == kernel::rigor::Rigor::Fast {
             kernel::with_rigor(kernel::rigor::Rigor::Fast, || {
+                // Each body once, however many states share it.
+                let mut told: HashMap<*const ModelBody, (Arc<ModelBody>, bool)> = HashMap::new();
                 for state in &mut states {
-                    let state = Arc::make_mut(state);
-                    for body in &mut state.bodies {
-                        body.body = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                    for body in Arc::make_mut(state).bodies.shared_mut() {
+                        let (named, changed) = told.entry(Arc::as_ptr(body)).or_insert_with(|| {
+                            let shape = kernel::rigor::with_fast_blend_faces(body.body.clone());
+                            let changed = shape.unchecked_faces().len() != body.body.unchecked_faces().len();
+                            let named = if changed { Arc::new(ModelBody { body: shape, ..(**body).clone() }) } else { body.clone() };
+                            (named, changed)
+                        });
+                        if *changed {
+                            *body = named.clone();
+                        }
                     }
                 }
             });
@@ -2561,6 +2568,8 @@ impl Model {
         let mut prev = 0;
         let mut results = Vec::with_capacity(features.len());
         let mut construction = HashMap::new();
+        // Each shared body told once what made it, however many states hold it.
+        let mut told: HashMap<(*const ModelBody, Option<u64>), Arc<ModelBody>> = HashMap::new();
         let mut prepared_states = std::collections::HashSet::new();
         let mut known_feature_bodies: BTreeMap<u64, Vec<String>> = BTreeMap::new();
         // The pose-only features saved at the pose `doc` gives them: their results stand.
@@ -2640,12 +2649,22 @@ impl Model {
                 let current = states.get_mut(at).ok_or_else(|| bad("saved model: state"))?;
                 // Each state is prepared before its first shared clone. Record and NameCell
                 // identity prove this is still the original geometry and its exact names.
-                for body in &mut Arc::make_mut(current).bodies {
+                for body in Arc::make_mut(current).bodies.shared_mut() {
                     let key = (body.body.solid_id(), body.names.id());
                     if original && body.feature == f.id && before.body(&body.name).is_none() {
                         construction.insert(key, f.id);
                     }
-                    body.names.cached_construction = construction.get(&key).copied();
+                    let cached = construction.get(&key).copied();
+                    if body.names.cached_construction != cached {
+                        *body = told
+                            .entry((Arc::as_ptr(body), cached))
+                            .or_insert_with(|| {
+                                let mut one = (**body).clone();
+                                one.names.cached_construction = cached;
+                                Arc::new(one)
+                            })
+                            .clone();
+                    }
                 }
                 if !skipped && !errored && exact {
                     sync_adopted_feature_bodies(f, &before, &mut known_feature_bodies, current);

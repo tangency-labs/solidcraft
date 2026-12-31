@@ -355,7 +355,7 @@ fn body_diff(before: &ModelState, after: &ModelState) -> Option<BodyDiff> {
     let mut diff = BodyDiff::default();
     for (i, old) in before.bodies.iter().enumerate() {
         match after_by_name.get(old.name.as_str()) {
-            Some(&j) if after.bodies[j].body.same(&old.body) => {}
+            Some(&j) if after.bodies.get(j).is_some_and(|new| new.body.same(&old.body)) => {}
             Some(&j) => diff.changed.push((i, j)),
             None => diff.removed.push(i),
         }
@@ -410,12 +410,12 @@ pub(super) fn modified_or_created_bodies_owned_by(
     own: u64,
     require_any: bool,
 ) -> bool {
-    let own_body = |b: &ModelBody| owned(doc, components, b, own);
+    let own_body = |b: Option<&ModelBody>| b.is_some_and(|b| owned(doc, components, b, own));
     let Some(diff) = components.diff(before, after) else { return false };
     let any = !(diff.changed.is_empty() && diff.removed.is_empty() && diff.created.is_empty());
-    diff.changed.iter().all(|&(i, j)| own_body(&before.bodies[i]) && own_body(&after.bodies[j]))
-        && diff.removed.iter().all(|&i| own_body(&before.bodies[i]))
-        && diff.created.iter().all(|&j| own_body(&after.bodies[j]))
+    diff.changed.iter().all(|&(i, j)| own_body(before.bodies.get(i)) && own_body(after.bodies.get(j)))
+        && diff.removed.iter().all(|&i| own_body(before.bodies.get(i)))
+        && diff.created.iter().all(|&j| own_body(after.bodies.get(j)))
         && (!require_any || any)
 }
 

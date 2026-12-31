@@ -268,7 +268,7 @@ fn a_countersink_beside_a_wall_stays_below_the_face() {
         json!({"position": [20, 23, 8], "direction": [0, 0, -1], "diameter": 6.4, "type": "countersink", "cs_diameter": 13.7, "cs_angle": 90}),
     );
     let st = s.model.state();
-    let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+    let Some(body) = st.bodies.only() else { panic!("one body, got {}", st.bodies.len()) };
     assert_eq!(body.body.face_count(), 10, "the wall is not notched");
     // In the wall's foot, 0.4 mm above the face: still solid.
     assert!(solid_at(&s, Vec3::new(20.0, 30.2, 8.4)), "the wall's foot is cut");

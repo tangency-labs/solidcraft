@@ -147,7 +147,7 @@ fn a_tube_weld_another_build_saved_is_built_here_and_told_where_it_stops() {
     s.execute("solid.cylinder", &json!({"radius": 20, "height": 120, "base": [0, 0, -60], "axis": "Z", "body_name": "Tubes"})).unwrap();
     s.execute("solid.cylinder", &json!({"radius": 18, "height": 60, "base": [0, 0, 0], "axis": "X", "operation": "join"})).unwrap();
     let state = s.model.state();
-    let [tubes] = state.bodies.as_slice() else { panic!("one part: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()) };
+    let Some(tubes) = state.bodies.only() else { panic!("one part: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()) };
     let (name, tubes) = (tubes.name.clone(), &tubes.body);
     let branch = tubes.face_hits_by_ray([40.0, 50.0, 0.0], [0.0, -1.0, 0.0]).unwrap().into_iter().find(|h| (h.point[1] - 18.0).abs() < 1e-6).unwrap();
     let main = tubes.face_hits_by_ray([-50.0, 0.0, -30.0], [1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] + 20.0).abs() < 1e-6).unwrap();

@@ -694,7 +694,7 @@ fn create3d_paths_carry_a_pipe_and_a_sweep_and_reopen() {
         let n = world.bodies.len();
         assert!(n >= 2, "a pipe and a sweep: {n} bodies");
         // A cylinder along the 10 mm line: the pipe of radius 3, then the swept circle of radius 2.
-        for (body, radius) in world.bodies[n - 2..].iter().zip([3.0_f64, 2.0]) {
+        for (body, radius) in world.bodies.iter().skip(n - 2).zip([3.0_f64, 2.0]) {
             let measure = solidcraft_kernel::measure(&body.body).unwrap();
             let expected = std::f64::consts::PI * radius * radius * 10.0;
             assert!((measure.volume - expected).abs() < 0.05, "radius {radius}: {} != {expected}", measure.volume);

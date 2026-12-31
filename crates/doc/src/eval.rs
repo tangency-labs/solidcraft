@@ -38,8 +38,8 @@ use crate::drawing::cutting_line::CuttingLine;
 use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
 use crate::{
-    AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker, PatternMember,
-    PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, PlaneTrimPiece, ProfileSel, Result, ScaleAbout,
+    AxisRef, BodyList, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker,
+    PatternMember, PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, PlaneTrimPiece, ProfileSel, Result, ScaleAbout,
 };
 
 type JointFaces = (Body, kernel::Result<Arc<[kernel::FaceInfo]>>);
@@ -2318,7 +2318,7 @@ impl MovedBy<'_> {
 /// `mb` as it was before the feature that is being built, where that feature has changed it: one copy
 /// of a repeated face move has moved a face, and the next one is on the same body. `bodies` are the
 /// bodies the feature began with.
-fn before_this<'a>(bodies: Option<&'a [ModelBody]>, mb: &ModelBody) -> Option<&'a ModelBody> {
+fn before_this<'a>(bodies: Option<&'a BodyList>, mb: &ModelBody) -> Option<&'a ModelBody> {
     bodies?.iter().find(|b| b.name == mb.name).filter(|b| !b.body.same(&mb.body))
 }
 
@@ -2753,7 +2753,7 @@ pub struct ModelState {
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
-    pub bodies: Vec<ModelBody>,
+    pub bodies: BodyList,
     /// Stored names of joined mirror pieces now contained in their source body.
     pub(crate) merged_mirror_pieces: BTreeMap<String, String>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
@@ -3017,7 +3017,7 @@ impl ModelState {
     /// This state with `bodies` in place of its own, the rest copied: a picture of some of a
     /// model's bodies (the bodies of a design being opened that are meshed so far) without
     /// copying every body of the model first and then dropping them.
-    pub fn with_bodies(&self, bodies: Vec<ModelBody>) -> ModelState {
+    pub fn with_bodies(&self, bodies: impl Into<BodyList>) -> ModelState {
         // Every field named, so a new one is not left out.
         let ModelState {
             first_box_pick,
@@ -3078,7 +3078,7 @@ impl ModelState {
             origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
-            bodies,
+            bodies: bodies.into(),
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
@@ -3325,8 +3325,17 @@ impl ModelState {
             }
         }
         let mut touched: Vec<String> = Vec::new();
-        for b in &mut self.bodies {
-            let start = first.get(b.name.as_str()).copied();
+        for shared in self.bodies.shared_mut() {
+            let start = first.get(shared.name.as_str()).copied();
+            // One the feature never wrote to has all of this from the state before, and stays shared with it.
+            if let Some(old) = start.and_then(|i| before.bodies.shared().get(i))
+                && Arc::ptr_eq(old, shared)
+                && old.feature != feature
+                && old.bytes > 0
+            {
+                continue;
+            }
+            let b = Arc::make_mut(shared);
             let olds = || std::iter::successors(start, |&i| next.get(i).copied().filter(|&j| j != usize::MAX)).filter_map(|i| before.bodies.get(i));
             if !matches!(f.kind, FeatureKind::BodyTransfer { .. })
                 && let Some(old) = olds().find(|old| old.transferred)
@@ -4913,10 +4922,18 @@ fn start_from(
     next.reserved_body_names.clone_from(reserved);
     next.frame_bodies = Arc::downgrade(frame_bodies);
     next.fingerprint_texts = Arc::downgrade(&steps.texts);
-    for b in &mut next.bodies {
+    for b in next.bodies.filter_mut(|b| !matches!(b.made, crate::lineage::Made::Before)) {
         b.made = crate::lineage::Made::Before;
     }
     next
+}
+
+/// `body` as a later feature finds it, shared where it is that already.
+fn as_before(body: &Arc<ModelBody>) -> Arc<ModelBody> {
+    match body.made {
+        crate::lineage::Made::Before => body.clone(),
+        _ => Arc::new(ModelBody { made: crate::lineage::Made::Before, ..(**body).clone() }),
+    }
 }
 
 /// Gives a step's lists their exact sizes before the step is kept (#27041). [`start_from`] clones
@@ -10900,8 +10917,8 @@ impl ModelState {
         if !same_rest || self.bodies.len() < before.bodies.len() || self.threads.len() < before.threads.len() {
             return None;
         }
-        let (prefix, added_bodies) = self.bodies.split_at(before.bodies.len());
-        if !prefix.iter().zip(&before.bodies).all(|(a, b)| a.name == b.name && a.key == b.key && a.body.same(&b.body)) {
+        let added_bodies: Vec<ModelBody> = self.bodies.iter().skip(before.bodies.len()).cloned().collect();
+        if !self.bodies.iter().zip(&before.bodies).all(|(a, b)| a.name == b.name && a.key == b.key && a.body.same(&b.body)) {
             return None;
         }
         if !added_bodies.iter().all(|b| b.feature == feature) {
@@ -10917,8 +10934,8 @@ impl ModelState {
                 return None;
             }
         }
-        let blocked = import_blocked_names(before, added_bodies, &import_names_stored(f, added_bodies));
-        Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies.to_vec()), threads: Arc::from(added_threads.to_vec()), blocked }))
+        let blocked = import_blocked_names(before, &added_bodies, &import_names_stored(f, &added_bodies));
+        Some(Change::Import(ImportChange { bodies: Arc::from(added_bodies), threads: Arc::from(added_threads.to_vec()), blocked }))
     }
 
     /// How feature `feature`, which read the bodies `read` of `before`, took it to this state
@@ -11069,11 +11086,9 @@ impl ModelState {
                 } else if !imp.blocked.is_empty() {
                     return None;
                 }
-                let mut bodies = Vec::with_capacity(self.bodies.len() + imp.bodies.len());
-                bodies.extend(self.bodies.iter().map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }));
-                bodies.extend(imp.bodies.iter().cloned());
+                let bodies = self.bodies.shared().iter().map(as_before).chain(imp.bodies.iter().cloned().map(Arc::new));
                 // Copy the rest of the state once instead of cloning every body a second time only to drop them.
-                let mut next = self.with_bodies(bodies);
+                let mut next = self.with_bodies(bodies.collect::<BodyList>());
                 next.threads.extend(imp.threads.iter().cloned());
                 return Some(next);
             }
@@ -11091,10 +11106,10 @@ impl ModelState {
             .bodies
             .iter()
             .map(|b| match b {
-                Changed::Kept(j) => self.bodies.get(*j).map(|b| ModelBody { made: crate::lineage::Made::Before, ..b.clone() }),
-                Changed::Made(b) => Some((**b).clone()),
+                Changed::Kept(j) => self.bodies.shared().get(*j).map(as_before),
+                Changed::Made(b) => Some(Arc::new((**b).clone())),
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<BodyList>>()?;
         Some(self.with_changed_bodies(change, feature, bodies, change.body_counter))
     }
 
@@ -11121,20 +11136,19 @@ impl ModelState {
             (relative.made.len() > 1).then(|| relative.made.iter().map(|m| m.name.as_str()).collect());
         let mut seen = std::collections::HashSet::with_capacity(relative.read.len());
         let mut bodies = Vec::with_capacity(self.bodies.len() + relative.made.len());
-        for b in &self.bodies {
+        for b in self.bodies.shared() {
             if single_made.is_some_and(|n| b.name == n) || made_names.as_ref().is_some_and(|m| m.contains(b.name.as_str())) {
                 return None;
             }
-            let before = || ModelBody { made: crate::lineage::Made::Before, ..b.clone() };
             match fates.get(b.name.as_str()) {
-                None => bodies.push(before()),
+                None => bodies.push(as_before(b)),
                 Some(fate) => {
                     if !seen.insert(b.name.as_str()) {
                         return None;
                     }
                     match fate {
-                        Fate::Kept => bodies.push(before()),
-                        Fate::Changed(c) => bodies.push((**c).clone()),
+                        Fate::Kept => bodies.push(as_before(b)),
+                        Fate::Changed(c) => bodies.push(Arc::new((**c).clone())),
                         Fate::Removed => {}
                     }
                 }
@@ -11144,12 +11158,12 @@ impl ModelState {
         if seen.len() != relative.read.len() {
             return None;
         }
-        bodies.extend(relative.made.iter().cloned());
-        Some(self.with_changed_bodies(change, feature, bodies, self.body_counter.max(relative.counter)))
+        bodies.extend(relative.made.iter().cloned().map(Arc::new));
+        Some(self.with_changed_bodies(change, feature, bodies.into_iter().collect(), self.body_counter.max(relative.counter)))
     }
 
     /// This state with `bodies` and the rest of `change` (feature `feature`'s) made to it.
-    fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: Vec<ModelBody>, body_counter: usize) -> ModelState {
+    fn with_changed_bodies(&self, change: &ModelChange, feature: u64, bodies: BodyList, body_counter: usize) -> ModelState {
         // Copy the rest of the state once via `with_bodies` so carried bodies and sketches are not cloned twice.
         let mut next = self.with_bodies(bodies);
         if let Some(s) = &change.sketch {
@@ -11449,9 +11463,9 @@ fn pose_moved(old: Option<&FeatureResult>, f: &Feature, fp: u64, state: &ModelSt
 /// `old` (a result after the moved pose-only features) with their new bodies in place of theirs.
 fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<ModelState> {
     let mut st = (**old).clone();
-    for b in &mut st.bodies {
+    for b in st.bodies.shared_mut() {
         if let Some(new) = moved.iter().filter(|(id, _)| *id == b.feature).flat_map(|(_, bodies)| bodies).find(|n| n.name == b.name) {
-            *b = new.clone();
+            *b = Arc::new(new.clone());
         }
     }
     Arc::new(st)
@@ -11461,6 +11475,24 @@ fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<Mod
 /// for its name, else its feature's, else the root.
 fn stamped_component(records: &BTreeMap<String, u64>, features: &std::collections::HashMap<u64, u64>, b: &ModelBody) -> u64 {
     records.get(&b.name).or_else(|| features.get(&b.feature)).copied().unwrap_or(0)
+}
+
+/// Tells each body of `state` its component and whether it is one's envelope. Most say so already
+/// and stay shared with the state before.
+fn stamp_components(
+    state: &mut ModelState,
+    doc: &Document,
+    envelopes: &std::collections::HashSet<u64>,
+    features: &std::collections::HashMap<u64, u64>,
+) {
+    for shared in state.bodies.shared_mut() {
+        let envelope = envelopes.contains(&shared.feature);
+        let component = if shared.transferred { shared.component } else { stamped_component(&doc.body_components, features, shared) };
+        if (shared.envelope, shared.component) != (envelope, component) {
+            let b = Arc::make_mut(shared);
+            (b.envelope, b.component) = (envelope, component);
+        }
+    }
 }
 
 /// Which kept bodies may carry another component than `records` ([`Document::body_components`])
@@ -15029,10 +15061,8 @@ impl Model {
                 };
                 if let Some((r, build, stamp)) = offered {
                     let mut next = (*r.state).clone();
-                    for b in &mut next.bodies {
-                        if b.key == made_body_key(build.stamped, &b.name) {
-                            b.key = made_body_key(stamp, &b.name);
-                        }
+                    for b in next.bodies.filter_mut(|b| b.key == made_body_key(build.stamped, &b.name)) {
+                        b.key = made_body_key(stamp, &b.name);
                     }
                     let next = Arc::new(next);
                     let detached = if build.deferred { checks.detach(&state, &next).map(|after| (after, replaced(&state, &next))) } else { None };
@@ -15663,18 +15693,13 @@ impl Model {
                         if let Some(old) = self.results.get(i).filter(|old| old.id == f.id) {
                             let made = old.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| (b.name.as_str(), b));
                             let made: std::collections::HashMap<&str, &ModelBody> = made.collect();
-                            for b in next.bodies.iter_mut().filter(|b| b.feature == f.id) {
+                            for b in next.bodies.filter_mut(|b| b.feature == f.id) {
                                 if let Some(old) = made.get(b.name.as_str()) {
                                     b.keep_meshes_of(old);
                                 }
                             }
                         }
-                        for b in &mut next.bodies {
-                            b.envelope = envelopes.contains(&b.feature);
-                            if !b.transferred {
-                                b.component = stamped_component(&eval_doc.body_components, feature_component, b);
-                            }
-                        }
+                        stamp_components(&mut next, eval_doc, &envelopes, feature_component);
                         exact_size(&mut next);
                         state = Arc::new(next);
                         if let Some(s) = stepper.as_mut() {
@@ -16516,12 +16541,14 @@ impl Model {
                 .entry(Arc::as_ptr(&r.state))
                 .or_insert_with(|| {
                     let mut st = (*r.state).clone();
-                    for b in st.bodies.iter_mut().filter(|b| b.name == old) {
+                    for b in st.bodies.filter_mut(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
                     }
                     // The pieces split off it, which keep their own names, say so by its new one.
-                    for b in &mut st.bodies {
+                    let split_off =
+                        |b: &ModelBody| b.split_from.iter().chain(b.separated_from.as_ref().map(|(from, _)| from)).any(|from| from == old);
+                    for b in st.bodies.filter_mut(split_off) {
                         for from in b.split_from.iter_mut().chain(b.separated_from.as_mut().map(|(from, _)| from)).filter(|from| *from == old) {
                             *from = new.to_string();
                         }
@@ -17886,7 +17913,7 @@ fn absorb_sheet_cuts(
             (Some(mb), Some(old)) => crate::lineage::sheet_lineage(Some(crate::lineage::SheetBefore::found(mb, &old.parts)), &sk, &built),
             _ => None,
         };
-        if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+        if let Some(b) = after.bodies.find_mut(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
         after.surface_sheets.set(i, sk);
@@ -19133,8 +19160,8 @@ fn tools_clear_note(target: &ModelBody, names: &[String], tools: &[Traced], op: 
 /// so it adds nothing (a cut that takes nothing says so, #9969). It names the body when one
 /// is left, and `check` says what to look at.
 fn join_adds_nothing_note(st: &ModelState, check: &str) -> String {
-    let inside = match st.bodies.as_slice() {
-        [only] => format!("`{}`", only.name),
+    let inside = match st.bodies.only() {
+        Some(only) => format!("`{}`", only.name),
         _ => "the bodies".to_string(),
     };
     format!("the join adds no material: what it builds lies inside {inside} already; {check}")
@@ -19923,8 +19950,8 @@ fn apply_traced_with(
             let mut extra = 0usize;
             // The kept bodies take their names from the feature's own list of them, in this order.
             let mut kept_slot = 0usize;
-            let mut split: Vec<ModelBody> = Vec::new();
-            for mb in std::mem::take(&mut state.bodies) {
+            let mut split = BodyList::new();
+            for mb in std::mem::take(state.bodies.shared_mut()) {
                 // The material kept from this body comes right after it, ahead of the pieces the
                 // cut split the body into, and takes the next of the feature's kept names.
                 let removed = kept
@@ -19934,9 +19961,14 @@ fn apply_traced_with(
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
-                let mut made = match affected.get(&mb.name).filter(|_| !sheet) {
-                    Some(&had) => newly_separated_pieces(doc, mb, had, &mut taken, f, &mut extra)?,
-                    None => vec![mb],
+                let mut made = match (affected.get(&mb.name).filter(|_| !sheet), &removed) {
+                    (Some(&had), _) => newly_separated_pieces(doc, Arc::unwrap_or_clone(mb), had, &mut taken, f, &mut extra)?,
+                    (None, Some(_)) => vec![Arc::unwrap_or_clone(mb)],
+                    // One the cut left alone stays shared with the state before.
+                    (None, None) => {
+                        split.shared_mut().push(mb);
+                        continue;
+                    }
                 };
                 // The body itself, the first piece, stays first.
                 if let Some(removed) = removed {
@@ -20080,7 +20112,7 @@ fn flush_pending_join(state: &mut ModelState, batch: PendingJoin) -> Result<()> 
     let into_keep = tool_frame(&batch.keep);
     let placed = batch.tools.iter().map(|(tool, _)| tool_in(tool, into_keep)).collect::<Result<Vec<_>>>()?;
     let (acc, _) = join_union_batch(&base, &placed, batch.all_missed)?;
-    if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == batch.keep) {
+    if let Some(mb) = state.bodies.find_mut(|b| b.name == batch.keep) {
         *mb = mb.remade(acc);
     }
     Ok(())
@@ -20116,7 +20148,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         let into_keep = tool_frame(keep);
         let placed = tools.iter().map(|tool| tool_in(tool, into_keep)).collect::<Result<Vec<_>>>()?;
         let (acc, all_apart) = join_union_batch(&base, &placed, placed.len() > 1)?;
-        if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
+        if let Some(mb) = state.bodies.find_mut(|b| b.name == *keep) {
             *mb = mb.remade(acc);
         }
         record_grown(state, keep, base.body, &placed);
@@ -20144,7 +20176,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
             let into_keep = tool_frame(keep);
             let placed = batch_tools.iter().map(|t| tool_in(t, into_keep)).collect::<Result<Vec<_>>>()?;
             let (acc, _) = join_union_batch(&base, &placed, placed.len() > 1)?;
-            if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == *keep) {
+            if let Some(mb) = state.bodies.find_mut(|b| b.name == *keep) {
                 *mb = mb.remade(acc);
             }
             if !joined.contains(keep) {
@@ -20260,7 +20292,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         }
         let (acc, _) = join_union_batch(&base, &operands, false)?;
         let absorbed: std::collections::BTreeSet<String> = met.into_iter().skip(1).collect();
-        if let Some(mb) = state.bodies.iter_mut().find(|b| b.name == keep) {
+        if let Some(mb) = state.bodies.find_mut(|b| b.name == keep) {
             *mb = mb.remade(acc);
         }
         target_boxes.remove(&keep);
@@ -20426,7 +20458,7 @@ fn separate_touching(
         }
     }
     split.extend(named.iter().skip(1).map(|b| b.name.clone()));
-    state.bodies.splice(i..=i, named);
+    state.bodies.replace(i, named);
     Ok(most)
 }
 
@@ -20700,7 +20732,7 @@ pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &
     let p = points.first().ok_or_else(|| DocError::Invalid("no faces selected".into()))?;
     // Only one body to choose from: its box cannot change the answer, and measuring the exact box of
     // a body with a rounded edge a notch cuts through took 15 s of an Offset Face's 17 s (#18294).
-    if let [_] = st.bodies.as_slice() {
+    if st.bodies.len() == 1 {
         return Ok(0);
     }
     let gaps: Vec<f64> = st.bodies.iter().map(|b| box_dist(b, *p)).collect();
@@ -26761,7 +26793,7 @@ fn evaluate_form_surface(
     let mut changed = original.remade(combined);
     changed.transferred = original.transferred;
     changed.source_name = original.source_name.clone();
-    if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == name) {
+    if let Some(slot) = st.bodies.find_mut(|b| b.name == name) {
         *slot = changed;
     }
     Ok(())
@@ -26885,7 +26917,7 @@ fn place_form(doc: &Document, f: &Feature, st: &mut ModelState, form: PreparedFo
                 let mut changed = base.remade(result);
                 changed.transferred = base.transferred;
                 changed.source_name = base.source_name.clone();
-                if let Some(slot) = st.bodies.iter_mut().find(|b| b.name == source) {
+                if let Some(slot) = st.bodies.find_mut(|b| b.name == source) {
                     *slot = changed;
                     return Ok(());
                 }
@@ -30818,7 +30850,7 @@ const PATTERN_CIRCULAR_COORDINATE_RANGE: &str = "A pattern copy would lie beyond
 /// a surface (`stays_surface`, #21969) is built again at each copy, and its copies are its sheet.
 fn stay_surfaces(st: &mut ModelState, src: &Feature, op: Operation, before: usize) {
     if op == Operation::NewBody && matches!(src.kind, FeatureKind::SurfaceLoft { stays_surface: true, .. }) {
-        for b in st.bodies.iter_mut().skip(before) {
+        for b in st.bodies.from_mut(before) {
             b.sheet = true;
         }
     }
@@ -30928,7 +30960,7 @@ impl CopiedEdges {
 /// the whole of it, and the second finds its edge gone.
 struct EarlierCopies {
     /// The bodies before the first copy.
-    before: Vec<ModelBody>,
+    before: BodyList,
     /// Each copy's body, by its place in `before`, and its edges' images there.
     copies: Vec<(usize, Vec<(usize, Mat, Vec3)>)>,
     /// The edges the first of `copies` had on their bodies before them, for as many as were asked.
@@ -37081,7 +37113,7 @@ fn with_tool_lineage<'s>(
     JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
     let Ok(scratch) = ran else { return unchanged };
     let mut state = before.clone();
-    for b in state.bodies.iter_mut().filter(|b| made_by_step(b)) {
+    for b in state.bodies.filter_mut(|b| made_by_step(b)) {
         // A lineage names faces by their place in the body, so only the same body takes it: the same
         // faces and edges in the same order, each where it was. A step that reports none leaves the
         // tool as it is.
@@ -38682,7 +38714,7 @@ fn replay_planned(
                 let nb = mb.traced().then(offset_faces_noting(
                     MovedBy { doc, f, history },
                     &mb,
-                    before_this(began_with.as_deref(), &mb),
+                    before_this(began_with.as_ref(), &mb),
                     &moved,
                     d,
                     warning,
@@ -38761,7 +38793,7 @@ fn replay_planned(
                     }
                 };
                 let target = st.bodies.get_mut(i).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-                let before = before_this(began_with.as_deref(), target);
+                let before = before_this(began_with.as_ref(), target);
                 moved.apply(MovedBy { doc, f, history }, target, before)?;
             }
             continue;
@@ -43999,7 +44031,7 @@ fn eval_feature_kind(
             }
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
-            st.bodies.splice(i..i + 1, bodies);
+            st.bodies.replace(i, bodies);
             // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
             for wall in said {
                 append_warning(warning, wall);
@@ -45611,7 +45643,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } => {
-            let owner = st.bodies.iter_mut().find(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let owner = st.bodies.find_mut(|b| b.name == *body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             FaceMotion::resolve(vals, face.0, translate, rotate_axis.0, origin.as_ref(), angle.as_ref())?.apply(
                 MovedBy { doc, f, history },
                 owner,
@@ -47399,7 +47431,7 @@ fn slot_body_state(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u6
             *b = shown;
         }
     }
-    Ok(Some(ModelState { bodies, ..ModelState::default() }))
+    Ok(Some(ModelState { bodies: bodies.into(), ..ModelState::default() }))
 }
 
 /// The move of `tool` from its own frame into the one its face point is kept in, as the feature
@@ -47466,7 +47498,7 @@ pub fn offset_face_names_one_piece(st: &ModelState, kind: &FeatureKind, names: &
     if !matches!(kind, FeatureKind::OffsetFace { .. }) {
         return false;
     }
-    let own: Vec<_> = kind.face_body().map(|n| st.bodies.iter().filter(|b| b.name == n).cloned().collect()).unwrap_or_default();
+    let own: BodyList = kind.face_body().map(|n| st.bodies.iter().filter(|b| b.name == n).cloned().collect()).unwrap_or_default();
     if own.is_empty() {
         return crate::name_lookup::names_one_piece(st, names);
     }
@@ -48412,7 +48444,7 @@ mod display_preparation_tests {
 
     fn state() -> ModelState {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(2.0, 3.0, 4.0)).unwrap();
-        ModelState { bodies: vec![ModelBody::new("Box".into(), body, 1)], ..Default::default() }
+        ModelState { bodies: vec![ModelBody::new("Box".into(), body, 1)].into(), ..Default::default() }
     }
 
     #[test]
@@ -48504,7 +48536,7 @@ mod display_preparation_tests {
             };
             bodies.push(ModelBody::new(format!("Simple{}", i + 1), body.unwrap(), 1));
         }
-        ModelState { bodies, ..Default::default() }
+        ModelState { bodies: bodies.into(), ..Default::default() }
     }
 
     /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
@@ -50122,7 +50154,8 @@ mod named_face_lookup_tests {
 
         let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
         let mesh = kernel::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y], &[[0, 1, 2]]).unwrap();
-        let st = ModelState { bodies: vec![ModelBody::new("Pin".into(), pin, 1), ModelBody::new("Mesh".into(), mesh, 2)], ..ModelState::default() };
+        let st =
+            ModelState { bodies: vec![ModelBody::new("Pin".into(), pin, 1), ModelBody::new("Mesh".into(), mesh, 2)].into(), ..ModelState::default() };
         let wall = face_at(&st, Vec3::new(0.0, 5.0, 5.0), None).unwrap();
         let (_, cap) = face_at(&st, Vec3::new(0.0, 0.0, 10.0), None).unwrap();
         let rim = Vec3::new(0.0, 5.0, 10.0);
@@ -50151,7 +50184,10 @@ mod named_face_lookup_tests {
         let picked = Plane::from_normal(at, Vec3::Z).unwrap();
         for mesh_first in [false, true] {
             let brep = ModelBody::new("Other".into(), other.clone(), 2);
-            let st = ModelState { bodies: if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] }, ..ModelState::default() };
+            let st = ModelState {
+                bodies: if mesh_first { vec![facet.clone(), brep].into() } else { vec![brep, facet.clone()].into() },
+                ..ModelState::default()
+            };
             for name in [Some(name.as_str()), None] {
                 let (reopened, note) = face_plane(&st, &picked, at, name).unwrap();
                 assert_eq!(reopened, picked, "mesh first: {mesh_first}, name: {name:?}");
@@ -50199,7 +50235,8 @@ mod named_face_lookup_tests {
         for failed_first in [true, false] {
             let failed = ModelBody::new("Unavailable".into(), unavailable.clone(), 1);
             let good = ModelBody::new("Support".into(), valid.clone(), 2);
-            let mut st = ModelState { bodies: if failed_first { vec![failed, good] } else { vec![good, failed] }, ..ModelState::default() };
+            let mut st =
+                ModelState { bodies: if failed_first { vec![failed, good].into() } else { vec![good, failed].into() }, ..ModelState::default() };
             let mut doc = Document::new("Unavailable support query");
             let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None, centred: false };
             let sketch = solidcraft_sketch::Sketch::new();
@@ -50269,7 +50306,7 @@ mod named_face_lookup_tests {
         for pin_first in [false, true] {
             let mut st = ModelState::default();
             let (b, p) = (ModelBody::new("Block".into(), block.clone(), 1), ModelBody::new("Pin".into(), pin.clone(), 2));
-            st.bodies = if pin_first { vec![p, b] } else { vec![b, p] };
+            st.bodies = if pin_first { vec![p, b].into() } else { vec![b, p].into() };
             for (at, want) in [(Vec3::new(13.0, 10.0, 5.0), "Pin"), (Vec3::new(15.0, 10.0, 5.0), "Block")] {
                 let i = body_at(&st, &None, &[at]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
@@ -50286,7 +50323,7 @@ mod named_face_lookup_tests {
         for part_first in [false, true] {
             let mut st = ModelState::default();
             let (p, a) = (ModelBody::new("Part".into(), part.clone(), 1), ModelBody::new("Around".into(), around.clone(), 2));
-            st.bodies = if part_first { vec![p, a] } else { vec![a, p] };
+            st.bodies = if part_first { vec![p, a].into() } else { vec![a, p].into() };
             for (z, want) in [(10.0, "Part"), (10.0 + 1e-9, "Part"), (10.0 + 1e-6, "Part"), (14.0, "Around"), (15.0 + 1e-9, "Around")] {
                 let i = body_at(&st, &None, &[Vec3::new(5.0, 5.0, z)]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at z = {z}, part first: {part_first}");
@@ -50303,7 +50340,7 @@ mod named_face_lookup_tests {
         for left_first in [false, true] {
             let mut st = ModelState::default();
             let (l, r) = (ModelBody::new("Left".into(), left.clone(), 1), ModelBody::new("Right".into(), right.clone(), 2));
-            st.bodies = if left_first { vec![l, r] } else { vec![r, l] };
+            st.bodies = if left_first { vec![l, r].into() } else { vec![r, l].into() };
             for (x, want) in [(10.0, "Left"), (10.0 + 5e-7, "Right")] {
                 let i = body_at(&st, &None, &[Vec3::new(x, 5.0, 5.0)]).unwrap();
                 assert_eq!(st.bodies[i].name, want, "pick at x = {x}, left first: {left_first}");
@@ -50337,8 +50374,10 @@ mod named_face_lookup_tests {
         let edge = Vec3::new(20.0, 0.0, 20.0);
         let rounded = kernel::fillet(&block, &[edge], 1.0).unwrap();
         let other = kernel::box_solid(Vec3::new(15.0, -10.0, 15.0), Vec3::new(25.0, 10.0, 20.0)).unwrap();
-        let st =
-            ModelState { bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)], ..Default::default() };
+        let st = ModelState {
+            bodies: vec![ModelBody::new("Block".into(), rounded, 1), ModelBody::new("Other".into(), other, 2)].into(),
+            ..Default::default()
+        };
         let mut doc = Document::new("t");
         let kind = FeatureKind::Fillet {
             faces: Vec::new(),

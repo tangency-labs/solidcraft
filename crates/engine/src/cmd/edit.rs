@@ -6867,7 +6867,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             // the unfold, the model lacks what the unfold saw, so nothing is assumed.
             let built = s.doc.marker.is_none_or(|marker| idx < marker);
             named == body.as_ref().map(|b| b.0.as_str())
-                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+                || (body.is_none() && built && s.model.state().bodies.only().is_some_and(|only| Some(only.name.as_str()) == named))
         }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));

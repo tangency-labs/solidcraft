@@ -1398,7 +1398,7 @@ fn a_mirror_of_a_mirror_of_a_body_pattern_ignores_a_later_move_of_the_seed_alone
     run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
     let st = s.model.state();
     assert_eq!(st.bodies.len(), before + 2);
-    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    let mut centres: Vec<f64> = st.bodies.iter().skip(before).map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
     centres.sort_by(f64::total_cmp);
     assert!((centres[0] - 10.0).abs() < 1e-6 && (centres[1] - 30.0).abs() < 1e-6, "expected outer Mirror centres at [10, 30], got {centres:?}");
 }
@@ -1416,7 +1416,7 @@ fn a_nested_mirror_and_pattern_markers_track_per_body_moves_after_inner_mirror()
     let pat = s.doc.features.last().map(|f| f.name.clone()).unwrap();
     let before_inner = s.model.state().bodies.len();
     run(&mut s, "solid.mirror", json!({"features": [pat], "plane": "YZ"}));
-    let inner_bodies: Vec<String> = s.model.state().bodies[before_inner..].iter().map(|b| b.name.clone()).collect();
+    let inner_bodies: Vec<String> = s.model.state().bodies.iter().skip(before_inner).map(|b| b.name.clone()).collect();
     let inner = s.doc.features.last().map(|f| f.name.clone()).unwrap();
     let inner_id = s.doc.features.last().map(|f| f.id).unwrap();
     // Move the Pattern's two bodies differently, and move the inner Mirror's copies together by +4.
@@ -1437,7 +1437,7 @@ fn a_nested_mirror_and_pattern_markers_track_per_body_moves_after_inner_mirror()
     run(&mut s, "solid.mirror", json!({"features": [inner], "plane": "YZ"}));
     let st = s.model.state();
     assert_eq!(st.bodies.len(), before + 2);
-    let mut centres: Vec<f64> = st.bodies[before..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+    let mut centres: Vec<f64> = st.bodies.iter().skip(before).map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
     centres.sort_by(f64::total_cmp);
     assert!((centres[0] - 6.0).abs() < 1e-6 && (centres[1] - 26.0).abs() < 1e-6, "expected outer Mirror centres at [6, 26], got {centres:?}");
 }
@@ -1457,7 +1457,7 @@ fn a_nested_mirror_after_a_seed_move_saved_by_0_65_0_says_it_came_out_differentl
     let outer_centres = |s: &Session| -> Vec<f64> {
         let st = s.model.state();
         assert_eq!(st.bodies.len(), 6, "expected 6 bodies");
-        let mut xs: Vec<f64> = st.bodies[4..].iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
+        let mut xs: Vec<f64> = st.bodies.iter().skip(4).map(|b| solidcraft_kernel::measure(&b.body).unwrap().centroid.x).collect();
         xs.sort_by(f64::total_cmp);
         xs
     };

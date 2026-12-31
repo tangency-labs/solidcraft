@@ -7,7 +7,7 @@ use crate::ui_kit::Menu;
 use egui::{FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{Document, Feature, FeatureKind, Model, ModelBody, ModelState};
+use solidcraft_engine::doc::{BodyList, Document, Feature, FeatureKind, Model, ModelState};
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_theme::Tokens;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -67,10 +67,8 @@ impl ComponentTracks {
         let f = &session.doc.features[i];
         let results = &session.model.results;
         let before_state = self.states.get(&f.id).and_then(|&(before, _)| before.map(|b| results[b].state.as_ref()));
-        let states = self
-            .states
-            .get(&f.id)
-            .map(|&(before, after)| (before.map_or(&[][..], |b| results[b].state.bodies.as_slice()), results[after].state.bodies.as_slice()));
+        let states =
+            self.states.get(&f.id).map(|&(before, after)| (before.map_or(&NO_BODIES, |b| &results[b].state.bodies), &results[after].state.bodies));
         let affected = affected_components(&session.doc, f, states, before_state, Some(final_state));
         for &cid in &affected {
             let first = self.first_use.entry(cid).or_insert(i);
@@ -2197,7 +2195,7 @@ fn chip_menu_items(is_suppressed: bool, sel_count: usize, targets: &[u64]) -> Ve
 pub fn feature_affected_components(doc: &Document, model: Option<&Model>, f: &Feature) -> Vec<u64> {
     let before = model.map(|m| m.state_before(f.id));
     let after = model.and_then(|m| m.result(f.id));
-    let states = before.as_ref().zip(after).map(|(a, b)| (a.bodies.as_slice(), b.state.bodies.as_slice()));
+    let states = before.as_ref().zip(after).map(|(a, b)| (&a.bodies, &b.state.bodies));
     let final_state = model.map(Model::state);
     affected_components(doc, f, states, before.as_deref(), final_state.as_deref())
 }
@@ -2207,10 +2205,13 @@ thread_local! {
     pub(super) static FEATURES_CHECKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The bodies before the first feature.
+static NO_BODIES: BodyList = BodyList::new();
+
 fn affected_components(
     doc: &Document,
     f: &Feature,
-    states: Option<(&[ModelBody], &[ModelBody])>,
+    states: Option<(&BodyList, &BodyList)>,
     before_state: Option<&ModelState>,
     final_state: Option<&ModelState>,
 ) -> Vec<u64> {

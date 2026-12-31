@@ -1117,7 +1117,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             Some(n) => start.saturating_add(n).min(total),
             None => total,
         };
-        let page = &world.bodies[start..end];
+        let page = world.bodies.shared().get(start..end).unwrap_or_default();
         // Sheet perforations belong to the definition and are placed by measure_sheet.
         let definitions = s.model.state();
         // Only bodies given in full are measured; names alone never need their geometry measured.
@@ -1963,7 +1963,7 @@ fn face_at(b: &solidcraft_doc::ModelBody, p: cad_values::Vec3) -> bool {
 /// Each body's exact box grown by twice its pick tolerance; `None` when the box is not known. The
 /// reference mesh a pick reads lies on the body's faces, inside that box, so a point outside the
 /// grown box is farther than the tolerance from every triangle (the second tolerance is margin).
-fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geom::Aabb3>> {
+fn pick_reach(bodies: &solidcraft_doc::BodyList) -> Vec<Option<solidcraft_geom::Aabb3>> {
     bodies
         .iter()
         .map(|b| {
@@ -1976,7 +1976,7 @@ fn pick_reach(bodies: &[solidcraft_doc::ModelBody]) -> Vec<Option<solidcraft_geo
 
 /// The body with a face at `p` nearest to it, the first of them on a tie. Only a body whose
 /// `reach` (from [`pick_reach`]) does not hold a finite `p` is left untested.
-fn body_at(bodies: &[solidcraft_doc::ModelBody], reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
+fn body_at(bodies: &solidcraft_doc::BodyList, reach: &[Option<solidcraft_geom::Aabb3>], p: cad_values::Vec3) -> Option<String> {
     let near = |i: usize| !p.is_finite() || reach.get(i).copied().flatten().is_none_or(|bb| bb.contains(p));
     bodies
         .iter()
@@ -2458,7 +2458,7 @@ mod appearance_pick_tests {
     }
 
     /// The search before #29370: every body is tested for a face at the point.
-    fn every_body(bodies: &[solidcraft_doc::ModelBody], p: Vec3) -> Option<String> {
+    fn every_body(bodies: &solidcraft_doc::BodyList, p: Vec3) -> Option<String> {
         bodies
             .iter()
             .filter(|b| solidcraft_doc::appearance::face_index_at(b, p).is_some())

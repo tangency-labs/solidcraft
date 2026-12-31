@@ -612,7 +612,7 @@ fn eval_component_chain(
         next.reserved_body_names.clone_from(&step.reserved);
         next.frame_bodies = Arc::downgrade(frame_bodies);
         next.fingerprint_texts = Arc::downgrade(&import_digests.texts);
-        for b in &mut next.bodies {
+        for b in next.bodies.filter_mut(|b| !matches!(b.made, crate::lineage::Made::Before)) {
             b.made = crate::lineage::Made::Before;
         }
         let mut warning = None;
@@ -756,12 +756,7 @@ fn stamp_local(
     };
     let named = naming_feature(vals, f);
     next.stamp(doc, before, &named, stamp_key, mats);
-    for b in &mut next.bodies {
-        b.envelope = envelopes.contains(&b.feature);
-        if !b.transferred {
-            b.component = super::stamped_component(&doc.body_components, feature_component, b);
-        }
-    }
+    super::stamp_components(next, doc, envelopes, feature_component);
 }
 
 #[cfg(test)]

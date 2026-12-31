@@ -166,10 +166,7 @@ impl Session {
         let Ok(plane) = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&st)) else { return false };
         let b = match body {
             Some(name) => st.body(name),
-            None => match st.bodies.as_slice() {
-                [only] => Some(only),
-                _ => None,
-            },
+            None => st.bodies.only(),
         };
         b.is_some_and(|b| solidcraft_doc::parting_draft::lies_on_a_face(&b.body, &plane))
     }

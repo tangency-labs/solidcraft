@@ -435,7 +435,7 @@ fn occurrence_sizes_caches_provisional_sizes_for_cold_masked_body_and_refreshes_
     // Warm all bodies except body 0 (simulating a hidden/masked cold body while others are meshed).
     let repeated = crate::open_meshing::repeated_parts(&world);
     let q = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
-    for b in &world.bodies[1..] {
+    for b in world.bodies.iter().skip(1) {
         crate::open_meshing::warm(b, false, false, &repeated, q);
     }
     assert!(!world.bodies[0].mesh_in_place_made() && !world.bodies[0].mesh_bounds_made(), "masked body 0 starts cold");
@@ -531,7 +531,7 @@ fn bench_joint_glyph_plan_during_open_meshing() {
         let world3 = s3.world_state().unwrap();
         let repeated3 = crate::open_meshing::repeated_parts(&world3);
         let q3 = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
-        for b in &world3.bodies[1..] {
+        for b in world3.bodies.iter().skip(1) {
             crate::open_meshing::warm(b, false, false, &repeated3, q3);
         }
         assert!(!world3.bodies[0].mesh_in_place_made() && !world3.bodies[0].mesh_bounds_made());

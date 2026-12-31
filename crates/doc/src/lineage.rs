@@ -1936,7 +1936,7 @@ impl crate::ModelBody {
 /// the points it picked on it: each name goes to the piece nearest the points the features
 /// naming it picked. Pieces no later feature names keep the order they came in; so do all of
 /// them where the picks do not tell the pieces apart.
-pub(crate) fn order_legacy_lumps(bodies: &mut [crate::ModelBody], before: &crate::ModelState, doc: &crate::Document, f: &crate::Feature) {
+pub(crate) fn order_legacy_lumps(bodies: &mut crate::BodyList, before: &crate::ModelState, doc: &crate::Document, f: &crate::Feature) {
     for members in made_families(bodies, before) {
         order_legacy_family(bodies, &members, doc, f);
     }
@@ -1944,7 +1944,7 @@ pub(crate) fn order_legacy_lumps(bodies: &mut [crate::ModelBody], before: &crate
 
 /// The families of [`lump_families`] the feature that left `bodies` after `before` made: a family
 /// it left as it was keeps its names.
-fn made_families(bodies: &[crate::ModelBody], before: &crate::ModelState) -> Vec<Vec<usize>> {
+fn made_families(bodies: &crate::BodyList, before: &crate::ModelState) -> Vec<Vec<usize>> {
     lump_families(bodies)
         .into_iter()
         .filter(|members| members.iter().filter_map(|i| bodies.get(*i)).any(|b| !before.bodies.iter().any(|o| o.body.same(&b.body))))
@@ -1956,7 +1956,7 @@ fn made_families(bodies: &[crate::ModelBody], before: &crate::ModelState) -> Vec
 /// it picked, 0 where `f` was saved since format 14 or split nothing. Those features come after
 /// `f`, so the state is `f`'s only while this is the same: a script replays them after it, and
 /// an edit may change what they pick or name.
-pub(crate) fn legacy_picks_digest(bodies: &[crate::ModelBody], before: &crate::ModelState, doc: &crate::Document, f: &crate::Feature) -> u64 {
+pub(crate) fn legacy_picks_digest(bodies: &crate::BodyList, before: &crate::ModelState, doc: &crate::Document, f: &crate::Feature) -> u64 {
     use std::hash::{Hash, Hasher};
     if !f.shell_piece_order {
         return 0;
@@ -1982,7 +1982,7 @@ pub(crate) fn legacy_picks_digest(bodies: &[crate::ModelBody], before: &crate::M
 
 /// The pieces each body a feature cut in two or more came out as (the bodies whose lineage is
 /// that one operand), as [`order_lumps`] finds them.
-fn lump_families(bodies: &[crate::ModelBody]) -> Vec<Vec<usize>> {
+fn lump_families(bodies: &crate::BodyList) -> Vec<Vec<usize>> {
     let mut families: Vec<(*const Operand, Vec<usize>)> = Vec::new();
     for (i, b) in bodies.iter().enumerate() {
         let Made::Traced(l) = &b.made else { continue };
@@ -2026,7 +2026,7 @@ fn later_picks(doc: &crate::Document, f: &crate::Feature, names: &[String]) -> V
     picks
 }
 
-fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: &crate::Document, f: &crate::Feature) {
+fn order_legacy_family(bodies: &mut crate::BodyList, members: &[usize], doc: &crate::Document, f: &crate::Feature) {
     if members.len() > 64 {
         return;
     }
@@ -2117,11 +2117,7 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
 /// Returns what the session stores in a record still empty: the body's feature and the key of the piece that kept the name, nothing for the
 /// face order (`Some([])`), or `None` when the cut split no body it can say either of.
 /// `origin` is the feature that made them, for naming their faces.
-pub(crate) fn order_lumps(
-    bodies: &mut [crate::ModelBody],
-    origin: &Arc<crate::naming::NamingOrigin>,
-    split_chose: bool,
-) -> Option<Vec<(u64, String)>> {
+pub(crate) fn order_lumps(bodies: &mut crate::BodyList, origin: &Arc<crate::naming::NamingOrigin>, split_chose: bool) -> Option<Vec<(u64, String)>> {
     let mut kept_by = Vec::new();
     let splits = matches!(origin.feature.kind, crate::FeatureKind::Split { .. });
     let record = origin.feature.name_kept_by.as_deref().filter(|_| !splits && crate::records_kept_piece(&origin.feature));
@@ -2284,7 +2280,7 @@ pub(crate) fn order_lumps(
 /// (`ModelBody::separated_from`) into the family of the body it was split off (#37253). A pattern
 /// joins copy by copy: one copy's join splits the piece off, and a later copy that doesn't meet
 /// the piece makes the rest again, so the two no longer come from one stage of the record.
-fn gather_separated(bodies: &[crate::ModelBody], feature: u64, families: &mut Vec<Vec<usize>>) {
+fn gather_separated(bodies: &crate::BodyList, feature: u64, families: &mut Vec<Vec<usize>>) {
     for (i, b) in bodies.iter().enumerate() {
         let Some((parent, _)) = b.separated_from.as_ref().filter(|(_, join)| *join == feature) else { continue };
         let Some(rest) = bodies.iter().position(|b| b.name == *parent).filter(|rest| *rest != i) else { continue };
@@ -2306,7 +2302,7 @@ const SAME_SIZE: f64 = 1e-6;
 /// The place in `keys` (pieces of one body in face order) of the first of the largest pieces, by
 /// the kernel's exact measure. `None` when a piece is open or the measure fails: then the face
 /// order stands.
-fn largest_piece(bodies: &[crate::ModelBody], keys: &[(PieceKey, usize)], what: &str) -> Option<usize> {
+fn largest_piece(bodies: &crate::BodyList, keys: &[(PieceKey, usize)], what: &str) -> Option<usize> {
     let pieces: Vec<&crate::ModelBody> = keys.iter().map(|(_, i)| bodies.get(*i)).collect::<Option<_>>()?;
     first_largest(&pieces, what)
 }
@@ -2467,7 +2463,7 @@ fn own_face(own: &[std::collections::BTreeSet<String>], at: usize) -> Option<Str
 /// the curves of its profile, and an outline drawn anew names them after new curves. `None` where
 /// no piece holds the face, or several do.
 fn piece_holding(
-    bodies: &[crate::ModelBody],
+    bodies: &crate::BodyList,
     families: &[Prepared],
     (id, face): &(u64, String),
     origin: &Arc<crate::naming::NamingOrigin>,
@@ -2498,7 +2494,7 @@ fn piece_holding(
 /// of its pieces holds, as `p.keys` lists them ([`faces_of_body`]). Empty where the body is not
 /// known. A cut records the least one only its piece holds ([`own_face`]), as a join does, beside
 /// the face it made on the piece.
-fn cut_own_faces(bodies: &[crate::ModelBody], p: &Prepared, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<std::collections::BTreeSet<String>> {
+fn cut_own_faces(bodies: &crate::BodyList, p: &Prepared, origin: &Arc<crate::naming::NamingOrigin>) -> Vec<std::collections::BTreeSet<String>> {
     let (Some(had), Some(was)) = (p.had.as_ref(), source_body(bodies, &p.members, &origin.before)) else { return Vec::new() };
     let body = std::collections::BTreeSet::from([was.name.clone()]);
     p.keys.iter().map(|(_, i)| bodies.get(*i).map(|b| faces_of_body(b, had, &body, origin)).unwrap_or_default()).collect()
@@ -2605,7 +2601,7 @@ impl crate::ModelState {
 /// the `#[…]` of a face name), to the one piece with a face the cut made of the key's stem
 /// (`naming::strip_piece`). An entry that matches in more than one family names none.
 fn recorded_piece(
-    bodies: &[crate::ModelBody],
+    bodies: &crate::BodyList,
     families: &[Prepared],
     (id, key): &(u64, String),
     origin: &Arc<crate::naming::NamingOrigin>,
@@ -2638,7 +2634,7 @@ fn recorded_piece(
 
 /// The place in `p.keys` of the one piece of family `p` with a face the cut made whose stem is
 /// `key`'s; `None` when no piece or several have one.
-fn stem_piece(bodies: &[crate::ModelBody], p: &Prepared, key: &str, origin: &Arc<crate::naming::NamingOrigin>) -> Option<usize> {
+fn stem_piece(bodies: &crate::BodyList, p: &Prepared, key: &str, origin: &Arc<crate::naming::NamingOrigin>) -> Option<usize> {
     let had = p.had.as_ref()?;
     let stem = crate::naming::strip_piece(key);
     let made_of_stem =
@@ -2697,14 +2693,14 @@ fn piece_key(b: &crate::ModelBody, origin: &Arc<crate::naming::NamingOrigin>, ha
 /// `bodies` were split from, as it was before `origin`'s feature: the body a piece past the first says it was
 /// split off, else the one whose name a piece kept. `None` where it was no body then: the feature
 /// made it itself, and its faces are all the feature's.
-fn faces_before(bodies: &[crate::ModelBody], members: &[usize], origin: &crate::naming::NamingOrigin) -> Option<std::collections::BTreeSet<String>> {
+fn faces_before(bodies: &crate::BodyList, members: &[usize], origin: &crate::naming::NamingOrigin) -> Option<std::collections::BTreeSet<String>> {
     let source = source_body(bodies, members, &origin.before)?;
     Some(names_as_saved(source, &origin.feature).iter().map(|n| crate::naming::strip_piece(n).to_string()).collect())
 }
 
 /// The body in `before` that the pieces `members` of `bodies` were split from: the one a piece
 /// was split off, or else the one with a piece's name.
-fn source_body<'a>(bodies: &[crate::ModelBody], members: &[usize], before: &'a crate::ModelState) -> Option<&'a crate::ModelBody> {
+fn source_body<'a>(bodies: &crate::BodyList, members: &[usize], before: &'a crate::ModelState) -> Option<&'a crate::ModelBody> {
     let family = || members.iter().filter_map(|i| bodies.get(*i));
     family().find_map(|b| b.split_from.as_deref().and_then(|n| before.body(n))).or_else(|| family().find_map(|b| before.body(&b.name)))
 }

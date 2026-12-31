@@ -1811,7 +1811,7 @@ impl Dialog {
                 );
                 // The draft takes the only body when none is named: show it.
                 let st = s.model.state();
-                if let ([only], Some(inp)) = (st.bodies.as_slice(), d.inputs.get_mut(1)) {
+                if let (Some(only), Some(inp)) = (st.bodies.only(), d.inputs.get_mut(1)) {
                     inp.items = vec![Sel::Body { name: only.name.clone() }];
                 }
                 d
@@ -13197,10 +13197,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Keep undrafted holds faces of the body being drafted only: a face of another body
             // there (one touching it) would be taken as the drafted body's face at that point.
-            let drafted = target.or_else(|| match s.model.state().bodies.as_slice() {
-                [only] => Some(only.name.clone()),
-                _ => None,
-            });
+            let drafted = target.or_else(|| s.model.state().bodies.only().map(|only| only.name.clone()));
             if let Some(drafted) = drafted
                 && sels(d, 2).iter().any(|x| matches!(x, Sel::Face { body, .. } if *body != drafted))
             {

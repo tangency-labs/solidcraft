@@ -888,7 +888,7 @@ fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     for _ in 0..2 {
         let (body, _, _) = solidcraft_doc::construct::named_edge_pick(&state, stale, &name).unwrap();
         assert_eq!(body, expected, "a stale pick chooses the nearer member in either body order");
-        state.bodies.reverse();
+        state.bodies.shared_mut().reverse();
     }
 }
 

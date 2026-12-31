@@ -289,7 +289,7 @@ fn make(s: &Session, parts: &mut [Part]) -> Result<(Vec<Vec<u8>>, Vec<String>)> 
     for part in parts.iter_mut() {
         refuse_cancelled_export()?;
         let name = &part.file.name;
-        state.bodies = std::mem::take(&mut part.bodies);
+        state.bodies = std::mem::take(&mut part.bodies).into();
         let bodies: Vec<String> = state.bodies.iter().map(|b| b.name.clone()).collect();
         let proof = prove_for_export(s, &bodies)?;
         let stem = std::path::Path::new(&part.file.path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();

@@ -457,7 +457,7 @@ mod tests {
     fn a_drag_finds_its_bodies_by_name_in_another_order() {
         let (mut s, dragged) = two_parts();
         let mut meshed = (*s.world_state().unwrap()).clone();
-        meshed.bodies.reverse();
+        meshed.bodies.shared_mut().reverse();
         let base = s.doc.occurrences.iter().find(|o| o.id == dragged).map(|o| o.transform).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": dragged, "base_transform": base, "translate": [3, 0, 0], "capture": false})).unwrap();
         let now = s.world_state().unwrap();

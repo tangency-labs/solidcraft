@@ -1154,7 +1154,8 @@ fn placements_of_a_mesh_measure_themselves() {
     assert!(super::placed_mesh::PlacedMeasure::new(&source, &placed, &turn).is_none());
 }
 
-fn assert_measures_match_kernel(bodies: &[ModelBody]) -> usize {
+fn assert_measures_match_kernel<'a>(bodies: impl IntoIterator<Item = &'a ModelBody>) -> usize {
+    let bodies: Vec<&ModelBody> = bodies.into_iter().collect();
     let (measured, work) = measure(|| bodies.iter().map(|b| b.measure().unwrap()).collect::<Vec<_>>());
     for (b, m) in bodies.iter().zip(&measured) {
         let own = kernel::measure(&b.body).unwrap();
@@ -1527,6 +1528,45 @@ fn body_pattern_in_multi_occurrence_component_never_regresses_against_main() {
         assert!((em.area - om.area).abs() <= 1e-9 * em.area.max(1.0));
         assert!(em.centroid.dist(om.centroid) <= 1e-9);
         assert_eq!((em.bbox.min, em.bbox.max), (om.bbox.min, om.bbox.max));
+    }
+}
+
+/// The states after the steps of a timeline hold one copy of a body between them (#36919), from
+/// the step after the one that made it (whose own state also says how it was made): a design of
+/// a thousand bodies made in a thousand steps held half a million. A step that changes a body has
+/// its own, and the states before it keep theirs. A saved model comes back shared too.
+#[test]
+fn the_steps_of_a_timeline_share_the_bodies_they_leave_alone() {
+    let mut doc = Document::new("shared bodies");
+    let mut block = |x: f64, height: &str, operation| {
+        let corner = point_expr(Vec3::new(x, 0.0, 0.0));
+        let (length, width, height) = ("10".into(), "10".into(), height.into());
+        doc.add_feature(FeatureKind::Box { corner, length, width, height, operation, centred: false, turn: None }, None).unwrap();
+    };
+    for x in [0.0, 20.0, 40.0, 60.0] {
+        block(x, "10", Operation::NewBody);
+    }
+    // Takes the lower half of the second block and touches no other.
+    block(20.0, "5", Operation::Cut);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let reopened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+    for model in [&model, &reopened] {
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let states: Vec<&ModelState> = model.results.iter().map(|r| r.state.as_ref()).collect();
+        assert_eq!(states.iter().map(|s| s.bodies.len()).collect::<Vec<_>>(), [1, 2, 3, 4, 4]);
+        for (step, pair) in states.windows(2).enumerate() {
+            for (i, (before, after)) in pair[0].bodies.iter().zip(&pair[1].bodies).enumerate() {
+                let made = i == step;
+                let cut = step == 3 && i == 1;
+                if !made {
+                    assert_eq!(std::ptr::eq(before, after), !cut, "body {i} after step {}", step + 2);
+                }
+            }
+        }
+        let volumes = |s: &ModelState| s.bodies.iter().map(|b| b.measure().unwrap().volume.round()).collect::<Vec<_>>();
+        assert_eq!(volumes(states[3]), [1000.0; 4]);
+        assert_eq!(volumes(states[4]), [1000.0, 500.0, 1000.0, 1000.0]);
     }
 }
 
@@ -11308,7 +11348,7 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
     assert!(!moved_a.same_shape(&moved_other));
     assert!(!moved_a.lazy_move_made() && !moved_b.lazy_move_made());
 
-    let state_of = |body: kernel::Body| ModelState { bodies: vec![ModelBody::new("A".into(), body, 1)], ..ModelState::default() };
+    let state_of = |body: kernel::Body| ModelState { bodies: vec![ModelBody::new("A".into(), body, 1)].into(), ..ModelState::default() };
     let before_lazy = state_of(moved_a.clone());
     let after_lazy = state_of(moved_b.clone());
     let after_other = state_of(moved_other.clone());
@@ -11348,7 +11388,7 @@ fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
     let mut stock = post(450.0);
     stock.names = crate::naming::NameCell::same(&source);
     let bytes = stock.body.retained_bytes();
-    let plain = ModelState { bodies: vec![post(400.0)], ..ModelState::default() };
+    let plain = ModelState { bodies: vec![post(400.0)].into(), ..ModelState::default() };
     let mut fitted = plain.clone();
     fitted.frame_members.push(crate::frame::MemberRecord {
         feature: 1,
@@ -23631,10 +23671,10 @@ fn what_a_thread_reads_beside_its_target_follows_bodies_added_removed_renamed_re
     st.bodies[screw].name = "Renamed".to_owned();
     assert_eq!(check("target renamed", &st), None);
     let mut st = base.clone();
-    st.bodies.swap(plate, screw);
+    st.bodies.shared_mut().swap(plate, screw);
     check("neighbour and target swapped", &st).unwrap();
     let mut st = base.clone();
-    st.bodies.swap(plate, far);
+    st.bodies.shared_mut().swap(plate, far);
     assert_ne!(check("neighbour and a far body swapped", &st).unwrap(), kept);
     // The same name over other geometry: the neighbour's body is a far plate's; the target's too.
     let mut st = base.clone();

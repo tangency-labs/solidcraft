@@ -442,7 +442,7 @@ mod weld_tests {
         assert_eq!(status(&mut s), "built");
         let world = s.world_state().unwrap();
         let shown = s.with_weld_beads(world.clone());
-        let bead = shown.bodies[world.bodies.len()..].first().map(|b| b.body.exact_bounds().unwrap()).expect("a bead");
+        let bead = shown.bodies.iter().nth(world.bodies.len()).map(|b| b.body.exact_bounds().unwrap()).expect("a bead");
         assert!((bead.min.x - -40.0).abs() < 1e-6 && (bead.max.x - 60.0).abs() < 1e-6, "{bead:?}");
 
         // made 10 mm higher up, off the plate: its bead is not carried up with it (the pick names
@@ -559,7 +559,9 @@ mod weld_tests {
     fn one_bead(s: &Session) -> ([f64; 3], [f64; 3]) {
         let world = s.world_state().unwrap();
         let shown = s.with_weld_beads(world.clone());
-        let [bead] = &shown.bodies[world.bodies.len()..] else { panic!("{} beads", shown.bodies.len() - world.bodies.len()) };
+        let [bead] = &*shown.bodies.iter().skip(world.bodies.len()).collect::<Vec<_>>() else {
+            panic!("{} beads", shown.bodies.len() - world.bodies.len())
+        };
         let b = bead.body.exact_bounds().unwrap();
         ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z])
     }
@@ -1096,7 +1098,7 @@ mod weld_tests {
         let beads = |s: &Session| {
             let world = s.world_state().unwrap();
             let shown = s.with_weld_beads(world.clone());
-            shown.bodies[world.bodies.len()..].to_vec()
+            shown.bodies.iter().skip(world.bodies.len()).cloned().collect::<Vec<_>>()
         };
         let before = beads(&s);
         assert_eq!(before.len(), 2, "{:?}", before.iter().map(|b| &b.name).collect::<Vec<_>>());
@@ -1203,7 +1205,7 @@ mod weld_tests {
         let beads = |s: &Session| {
             let world = s.world_state().unwrap();
             let shown = s.with_weld_beads(world.clone());
-            (world.clone(), shown.bodies[world.bodies.len()..].to_vec())
+            (world.clone(), shown.bodies.iter().skip(world.bodies.len()).cloned().collect::<Vec<_>>())
         };
         let min_x = |w: &Arc<solidcraft_doc::ModelState>, name: &str| w.body(name).unwrap().body.exact_bounds().unwrap().min.x;
         let (was, before) = beads(&s);
@@ -17158,7 +17160,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
         assert_eq!((h.error, h.warning), (None, None));
         assert!(rel(volume(s), want) < 1e-9, "{} vs {want}", volume(s));
         let st = s.model.state();
-        let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+        let Some(body) = st.bodies.only() else { panic!("one body, got {}", st.bodies.len()) };
         assert_eq!(body.body.face_count(), 4);
         let at = |x: f64| body.body.classify_point([x, 0.0, 2.5].into()).expect("classify a point in the disc");
         assert_eq!(at(10.0), solidcraft_kernel::PointClass::Outside, "the hole is at the merged point");
@@ -17187,7 +17189,7 @@ fn a_hole_at_a_merged_sketch_point_is_drilled_under_the_points_old_id() {
     let single = PI * 900.0 * 5.0 - PI * 2.25 * 3.0;
     assert!(rel(volume(&mut s), single) < 1e-9, "{} vs {single}", volume(&mut s));
     let st = s.model.state();
-    let [body] = st.bodies.as_slice() else { panic!("one body, got {}", st.bodies.len()) };
+    let Some(body) = st.bodies.only() else { panic!("one body, got {}", st.bodies.len()) };
     assert_eq!(body.body.face_count(), 5);
     let at = |z: f64| body.body.classify_point([10.0, 0.0, z].into()).expect("classify a point in the disc");
     assert_eq!((at(1.5), at(4.0)), (solidcraft_kernel::PointClass::Outside, solidcraft_kernel::PointClass::Inside));

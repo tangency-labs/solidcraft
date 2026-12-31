@@ -253,7 +253,7 @@ pub(super) fn eval_refined_weld(
         return Err(invalid("refined Weld could not retain both source body lineages"));
     }
     let result = a.remade(traced);
-    let slot = state.bodies.iter_mut().find(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
+    let slot = state.bodies.find_mut(|body| body.name == name).ok_or_else(|| invalid("missing first refined Weld body"))?;
     *slot = result;
     state.bodies.retain(|body| body.name != second_name.0);
     Ok(())
@@ -1516,7 +1516,7 @@ pub(super) fn eval(
             // Keep the unstitched pieces at the source body's slot so re-stitching them
             // preserves the body's rank in `st.bodies`.
             if count > 0
-                && let Some(tail) = st.bodies.get_mut(insert_at..)
+                && let Some(tail) = st.bodies.shared_mut().get_mut(insert_at..)
                 && count <= tail.len()
             {
                 tail.rotate_right(count);
@@ -2995,7 +2995,7 @@ fn round_seam_where_shown(
     let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
     let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], first);
     if !crate::is_identity(&placed) {
-        for slot in st.bodies.iter_mut().skip(made) {
+        for slot in st.bodies.from_mut(made) {
             let round = slot.traced();
             let moved = Traced::step(kernel::transform_matrix(&round.body, placed)?, &[&round]);
             *slot = ModelBody::traced_new(slot.name.clone(), moved, slot.feature);

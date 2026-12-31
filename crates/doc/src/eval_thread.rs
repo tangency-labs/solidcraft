@@ -1523,7 +1523,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
     for (index, face) in std::iter::once(face).chain(additional_faces).enumerate() {
         let scoped;
         let input = if let Some(body) = targets.as_ref().and_then(|bodies| bodies.get(index)) {
-            scoped = ModelState { bodies: vec![(**body).clone()], ..ModelState::default() };
+            scoped = ModelState { bodies: vec![(**body).clone()].into(), ..ModelState::default() };
             &scoped
         } else {
             &*st

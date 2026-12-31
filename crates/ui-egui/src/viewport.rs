@@ -9850,7 +9850,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
     let mut out = Vec::new();
     let mut emitted: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
     // `now`'s bodies by the body they place, grouped once rather than scanned for each `b`.
-    let placements = group_by_key(&now.bodies, |c| c.definition_name());
+    let placements = group_by_key(now.bodies.shared(), |c| c.definition_name());
     for b in &after.bodies {
         // The body as `now` shows it, once per placement (the body itself outside a component).
         let copies: Vec<_> = placements

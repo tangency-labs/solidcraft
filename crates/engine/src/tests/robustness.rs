@@ -852,7 +852,7 @@ fn block_under_a_turned_loft() -> (Value, Value) {
 /// The volume and the faces, edges and shells of the session's one body, checked as a sound solid.
 #[cfg(feature = "solidcore")]
 fn volume_and_counts(state: &solidcraft_doc::ModelState) -> (f64, [usize; 3]) {
-    let [b] = state.bodies.as_slice() else { panic!("{} bodies", state.bodies.len()) };
+    let Some(b) = state.bodies.only() else { panic!("{} bodies", state.bodies.len()) };
     assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
     let m = solidcraft_kernel::measure(&b.body).unwrap();
     (m.volume, [b.body.face_count(), b.body.edge_count(), m.shells])

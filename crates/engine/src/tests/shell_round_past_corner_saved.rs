@@ -5,7 +5,7 @@ use super::*;
 fn tray(s: &mut Session, when: &str) -> (f64, usize) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
     let state = s.model.state();
-    let [body] = state.bodies.as_slice() else { panic!("{when}: {} bodies", state.bodies.len()) };
+    let Some(body) = state.bodies.only() else { panic!("{when}: {} bodies", state.bodies.len()) };
     assert!(body.body.validity().is_empty(), "{when}: {:?}", body.body.validity());
     let m = run(s, "inspect.measure", json!({}));
     (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64().unwrap() as usize)

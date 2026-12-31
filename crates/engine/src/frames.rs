@@ -2481,10 +2481,7 @@ fn map_local_with_input(
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
     let body = body.or_else(|| {
-        let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
-            [b] => Some(b.name.clone()),
-            _ => None,
-        };
+        let only = |state: &solidcraft_doc::ModelState| state.bodies.only().map(|b| b.name.clone());
         (id == "solid.parting_draft").then(|| input.map_or_else(|| only(&s.model.state()), only)).flatten()
     });
     let mut out: Map<String, Value> = obj.clone();

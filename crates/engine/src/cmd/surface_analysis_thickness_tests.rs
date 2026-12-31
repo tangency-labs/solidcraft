@@ -114,7 +114,7 @@ fn keep(s: &Session, map: Arc<ThicknessMap>) {
 }
 
 /// What `s` keeps, body by body: whether each of `bodies` has a map kept, and how many maps.
-fn kept_state(s: &Session, bodies: &[ModelBody]) -> (Vec<bool>, usize, u64) {
+fn kept_state(s: &Session, bodies: &solidcraft_doc::BodyList) -> (Vec<bool>, usize, u64) {
     let each = bodies.iter().map(|b| s.thickness_kept(b).is_some()).collect();
     (each, s.thickness.lock().unwrap().len(), s.thickness_generation())
 }

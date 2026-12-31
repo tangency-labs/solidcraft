@@ -7178,10 +7178,7 @@ fn pattern_faces_body(s: &Session, p: &Value, faces: &[Vec3], cmd: &str) -> Resu
             _ => found = Some(name),
         }
     }
-    let only = || match st.bodies.as_slice() {
-        [body] => Some(body.name.clone()),
-        _ => None,
-    };
+    let only = || st.bodies.only().map(|body| body.name.clone());
     Ok(found.or_else(only))
 }
 
