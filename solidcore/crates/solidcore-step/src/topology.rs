@@ -164,12 +164,42 @@ pub fn is_body_item(name: &str) -> bool {
 /// step-import read such files (#2583, topology first): what the file's topology holds is read
 /// whether or not a product structure names it.
 pub fn roots(ex: &Exchange) -> Vec<u64> {
+    let presentation = |name: &str| name.ends_with("STYLED_ITEM") || matches!(name, "PRESENTATION_LAYER_ASSIGNMENT" | "INVISIBILITY");
+    unlisted(ex, &references(ex.entities.values().flat_map(|e| &e.records).filter(|r| !presentation(&r.name))))
+}
+
+/// [`roots`] of a damaged file. What listed a face can be lost while a tolerance, a note or a mesh
+/// still names it, and such a record does not own it. So only what holds topology counts: a solid
+/// or surface model, a shell, an oriented face, a set or sweep of them, or a representation. In a whole
+/// file a face only notes name is left out, as [`roots`] does.
+pub fn damaged_roots(ex: &Exchange) -> Vec<u64> {
+    const SETS: [&str; 12] = [
+        "FACE_BASED_SURFACE_MODEL",
+        "CONNECTED_FACE_SET",
+        "CONNECTED_FACE_SUB_SET",
+        "SUBFACE",
+        "GEOMETRIC_SET",
+        "BOOLEAN_RESULT",
+        "CSG_SOLID",
+        "SOLID_REPLICA",
+        "EXTRUDED_FACE_SOLID",
+        "REVOLVED_FACE_SOLID",
+        "SWEPT_FACE_SOLID",
+        "SURFACE_CURVE_SWEPT_FACE_SOLID",
+    ];
+    let holds = |e: &&Entity| e.records.iter().any(|r| is_body_item(&r.name) || SETS.contains(&r.name.as_str())) || representation(e).is_some();
+    unlisted(ex, &references(ex.entities.values().filter(holds).flat_map(|e| &e.records)))
+}
+
+/// Every entity the records refer to.
+fn references<'a>(records: impl Iterator<Item = &'a Record>) -> HashSet<u64> {
     fn refer(p: &Param, out: &mut HashSet<u64>, depth: usize) {
         match p {
             Param::Ref(id) => {
                 out.insert(*id);
             }
-            Param::List(items) | Param::Typed(_, items) if depth < 64 => {
+            // As deep as the parser reads.
+            Param::List(items) | Param::Typed(_, items) if depth <= 64 => {
                 for q in items {
                     refer(q, out, depth + 1);
                 }
@@ -177,15 +207,15 @@ pub fn roots(ex: &Exchange) -> Vec<u64> {
             _ => {}
         }
     }
-    let presentation = |name: &str| name.ends_with("STYLED_ITEM") || matches!(name, "PRESENTATION_LAYER_ASSIGNMENT" | "INVISIBILITY");
-    let mut referenced = HashSet::new();
-    for e in ex.entities.values() {
-        for r in e.records.iter().filter(|r| !presentation(&r.name)) {
-            for p in &r.params {
-                refer(p, &mut referenced, 0);
-            }
-        }
+    let mut out = HashSet::new();
+    for p in records.flat_map(|r| &r.params) {
+        refer(p, &mut out, 0);
     }
+    out
+}
+
+/// The solids, then the shells, then the faces that are not among the `referenced`.
+fn unlisted(ex: &Exchange, referenced: &HashSet<u64>) -> Vec<u64> {
     let mut out = Vec::new();
     for kinds in [&SOLID_ITEMS[..], &SHELL_ITEMS[..], &FACE_ITEMS[..]] {
         let mut ids: Vec<u64> =
@@ -1029,7 +1059,7 @@ fn read_at_joined<'a>(
         skipped |= any;
         shells.push(faces);
         if let Ok((listed, _)) = shell_faces(ex, s) {
-            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f))));
         }
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
@@ -1135,10 +1165,21 @@ pub fn gather_loose_faces(ex: &mut Exchange) -> Vec<u64> {
         }
         i
     }
-    let loose: Vec<u64> =
-        roots(ex).into_iter().filter(|id| ex.get(*id).is_some_and(|e| matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE" | "FACE"))).collect();
+    fn join(parent: &mut [usize], i: usize, other: usize) {
+        let (a, b) = (root(parent, i), root(parent, other));
+        if let Some(slot) = parent.get_mut(a.max(b)) {
+            *slot = a.min(b);
+        }
+    }
+    let loose: Vec<u64> = damaged_roots(ex)
+        .into_iter()
+        .filter(|id| ex.get(*id).is_some_and(|e| matches!(e.name(), "ADVANCED_FACE" | "FACE_SURFACE" | "FACE")))
+        .collect();
     let mut parent: Vec<usize> = (0..loose.len()).collect();
-    let mut first_use: HashMap<u64, usize> = HashMap::new();
+    // The first face that uses a loop, and an edge. A loop's edges are looked at once, however
+    // many bounds name it: a crafted file can name a long loop very often.
+    let mut loops: HashMap<u64, usize> = HashMap::new();
+    let mut edges: HashMap<u64, usize> = HashMap::new();
     let list = |id: u64, at: usize| -> Vec<u64> {
         let list = ex.get(id).and_then(|e| e.params().get(at)).and_then(Param::as_list).unwrap_or(&[]);
         list.iter().filter_map(Param::as_ref_id).collect()
@@ -1146,12 +1187,14 @@ pub fn gather_loose_faces(ex: &mut Exchange) -> Vec<u64> {
     let one = |id: u64, at: usize| ex.get(id).and_then(|e| e.params().get(at)).and_then(Param::as_ref_id);
     for (i, face) in loose.iter().enumerate() {
         // Face, bound, loop, oriented edge, edge.
-        let loops = list(*face, 1).into_iter().filter_map(|bound| one(bound, 1));
-        for edge in loops.flat_map(|ring| list(ring, 1)).filter_map(|used| one(used, 3)) {
-            let other = *first_use.entry(edge).or_insert(i);
-            let (a, b) = (root(&mut parent, i), root(&mut parent, other));
-            if let Some(slot) = parent.get_mut(a.max(b)) {
-                *slot = a.min(b);
+        for ring in list(*face, 1).into_iter().filter_map(|bound| one(bound, 1)) {
+            if let Some(&other) = loops.get(&ring) {
+                join(&mut parent, i, other);
+                continue;
+            }
+            loops.insert(ring, i);
+            for edge in list(ring, 1).into_iter().filter_map(|used| one(used, 3)) {
+                join(&mut parent, i, *edges.entry(edge).or_insert(i));
             }
         }
     }
@@ -1159,12 +1202,14 @@ pub fn gather_loose_faces(ex: &mut Exchange) -> Vec<u64> {
     for (i, face) in loose.iter().enumerate() {
         shells.entry(root(&mut parent, i)).or_default().push(Param::Ref(*face));
     }
-    let mut next = ex.entities.keys().copied().max().unwrap_or(0);
+    // A number of its own for each: not one that a record of the file still asks for, or a solid
+    // whose shell is lost would take these faces for its own. The largest is the caller's, for
+    // what no representation lists.
+    let asked = references(ex.entities.values().flat_map(|e| &e.records));
+    let last = ex.entities.keys().copied().max().unwrap_or(0);
+    let free = (last..u64::MAX).skip(1).filter(|id| !asked.contains(id));
     let mut out = Vec::new();
-    for faces in shells.into_values().filter(|faces| (2..=MAX_FACES).contains(&faces.len())) {
-        // The largest id is the caller's, for what no representation lists.
-        let Some(id) = next.checked_add(1).filter(|id| *id < u64::MAX) else { break };
-        next = id;
+    for (faces, id) in shells.into_values().filter(|faces| (2..=MAX_FACES).contains(&faces.len())).zip(free) {
         let records = vec![Record { name: "OPEN_SHELL".into(), params: vec![Param::Str(String::new()), Param::List(faces)] }];
         ex.entities.insert(id, Entity { records });
         out.push(id);
@@ -1172,25 +1217,34 @@ pub fn gather_loose_faces(ex: &mut Exchange) -> Vec<u64> {
     out
 }
 
-/// The faces solid or surface item `item` lists, whether or not the file has them: a reference
-/// to a missing face stands for it, and so does one to a missing shell, which has a face at least.
-/// An oriented face stands for the face it turns. For counting what a damaged file lost.
-pub fn listed_faces(ex: &Exchange, item: u64) -> Vec<u64> {
+/// The faces solid or surface item `item` lists, whether or not the file has them, each as the
+/// face an import names ([`turned_face`]), and whether a shell of it cannot be read: that says
+/// nothing about its faces, which can come in without it. For what a damaged file lost.
+pub fn listed_faces(ex: &Exchange, item: u64) -> (Vec<u64>, bool) {
     let Ok((shells, _)) = item_shells(ex, item) else {
-        return vec![item];
+        return (Vec::new(), true);
     };
-    let mut out = Vec::new();
+    let (mut out, mut lost) = (Vec::new(), false);
     for shell in shells {
-        let Ok((faces, _)) = shell_faces(ex, shell) else {
-            out.push(shell);
-            continue;
-        };
-        out.extend(faces.into_iter().map(|face| match ex.get(face) {
-            Some(e) if e.name() == "ORIENTED_FACE" => e.params().get(2).and_then(Param::as_ref_id).unwrap_or(face),
-            _ => face,
-        }));
+        match shell_faces(ex, shell) {
+            Ok((faces, _)) => out.extend(faces.into_iter().map(|face| turned_face(ex, face))),
+            Err(_) => lost = true,
+        }
     }
-    out
+    (out, lost)
+}
+
+/// The face under a shell's face `id`, through its ORIENTED_FACEs (as many as a face is read
+/// through). The last one reached, where the file does not have the next.
+fn turned_face(ex: &Exchange, id: u64) -> u64 {
+    let mut face = id;
+    for _ in 0..MAX_NESTING {
+        match ex.get(face).filter(|e| e.name() == "ORIENTED_FACE").and_then(|e| e.params().get(2)).and_then(Param::as_ref_id) {
+            Some(under) => face = under,
+            None => break,
+        }
+    }
+    face
 }
 
 /// The items a solid item is read as, each one body: the item itself, but for a surface model
@@ -2225,7 +2279,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
-            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f, 0)?)) {
+            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f)?)) {
                 skipped = true;
                 continue;
             }
@@ -2236,15 +2290,14 @@ impl<'b, 'a> Builder<'b, 'a> {
     }
 
     /// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
-    fn face_entity(&self, id: u64, depth: usize) -> R<u64> {
-        if depth > MAX_NESTING {
+    fn face_entity(&self, id: u64) -> R<u64> {
+        let face = turned_face(self.ex, id);
+        let e = entity(self.ex, face)?;
+        if e.name() == "ORIENTED_FACE" {
+            rid(e.params().get(2), "oriented face element")?;
             return Err("oriented faces nested too deeply".into());
         }
-        let e = entity(self.ex, id)?;
-        if e.name() == "ORIENTED_FACE" {
-            return self.face_entity(rid(e.params().get(2), "oriented face element")?, depth + 1);
-        }
-        Ok(id)
+        Ok(face)
     }
 }
 

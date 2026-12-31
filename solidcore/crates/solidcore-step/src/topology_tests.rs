@@ -16531,3 +16531,94 @@ fn a_pcurve_that_runs_ahead_of_its_edge_is_made_from_the_healed_sheet() {
     // 0.001 mm with the healed sheet, 0.22 mm with the sheet as it is.
     assert!(widest < 2e-3, "{widest}");
 }
+
+/// Faces of loops that share edges, or a loop, without geometry: what [`gather_loose_faces`] joins.
+fn faces_of(loops: &[&[u64]], more: &str) -> Exchange {
+    let mut w = W { n: 100, ..W::default() };
+    for edges in loops {
+        let used: Vec<u64> = edges.iter().map(|e| w.oe(*e, true)).collect();
+        let bound = w.bound(&used, true, true);
+        w.add(format!("ADVANCED_FACE('',(#{bound}),#1,.T.)"));
+    }
+    p21::parse(&format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}{more}ENDSEC;\nEND-ISO-10303-21;\n", w.s)).unwrap()
+}
+
+/// The faces each new shell lists.
+fn gathered(ex: &mut Exchange) -> Vec<(u64, Vec<u64>)> {
+    gather_loose_faces(ex).into_iter().map(|shell| (shell, listed_faces(ex, shell).0)).collect()
+}
+
+/// #39295: a shell made for loose faces gets no number a record of the file still asks for: a solid
+/// whose shell is lost would take the faces for its own.
+#[test]
+fn a_gathered_shell_takes_no_number_the_file_asks_for() {
+    // Two pairs of faces, the first on edge #2 and the second on #5. The last record is #116.
+    let pairs: [&[u64]; 4] = [&[2, 3], &[2, 4], &[5, 6], &[5, 7]];
+    let faces = |ex: &Exchange| -> Vec<u64> { damaged_roots(ex) };
+    let mut plain = faces_of(&pairs, "");
+    let last = *plain.entities.keys().max().unwrap();
+    let f = faces(&plain);
+    assert_eq!(gathered(&mut plain), [(last + 1, vec![f[0], f[1]]), (last + 2, vec![f[2], f[3]])]);
+    let asked = format!("#50=MANIFOLD_SOLID_BREP('',#{});\n#51=BREP_WITH_VOIDS('',#8,(#{}));\n", last + 1, last + 3);
+    let mut ex = faces_of(&pairs, &asked);
+    assert_eq!(gathered(&mut ex), [(last + 2, vec![f[0], f[1]]), (last + 4, vec![f[2], f[3]])]);
+    assert_eq!(listed_faces(&ex, 50), (Vec::new(), true), "its shell stays lost");
+    // No number left after the last: the faces stay on their own.
+    let mut full = faces_of(&pairs, &format!("#{}=CARTESIAN_POINT('',(0.,0.,0.));\n", u64::MAX - 1));
+    assert_eq!(gathered(&mut full), []);
+}
+
+/// #39295: a loop many bounds name is looked at once. Each of 30,000 bounds looking at the 30,000
+/// edges again would be 900 million steps for a file of 3 MB. The faces join as with one bound each.
+#[test]
+fn a_loop_named_by_many_bounds_joins_its_faces_once() {
+    let edges: Vec<u64> = (1_000_000..1_030_000).collect();
+    let mut w = W { n: 100, ..W::default() };
+    let used: Vec<u64> = edges.iter().map(|e| w.oe(*e, true)).collect();
+    let first = w.bound(&used, true, true);
+    let ring = first - 1;
+    let mut bounds = vec![first];
+    bounds.extend((0..30_000).map(|_| w.add(format!("FACE_BOUND('',#{ring},.T.)"))));
+    let many = w.add(format!("ADVANCED_FACE('',({}),#1,.T.)", list(&bounds)));
+    let same_loop = w.add(format!("ADVANCED_FACE('',(#{first}),#1,.T.)"));
+    let by_edge = w.oe(edges[29_999], false);
+    let by_edge = w.bound(&[by_edge], true, true);
+    let by_edge = w.add(format!("ADVANCED_FACE('',(#{by_edge}),#1,.T.)"));
+    let alone = w.oe(5, true);
+    let alone = w.bound(&[alone], true, true);
+    let alone = w.add(format!("ADVANCED_FACE('',(#{alone}),#1,.T.)"));
+    let mut ex = p21::parse(&format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n{}ENDSEC;\nEND-ISO-10303-21;\n", w.s)).unwrap();
+    assert_eq!(gathered(&mut ex), [(alone + 1, vec![many, same_loop, by_edge])]);
+}
+
+/// #39295: a record about a face does not own it, a face set or a representation does. A whole
+/// file's [`roots`] keep counting every record.
+#[test]
+fn only_what_holds_topology_owns_a_face_of_a_damaged_file() {
+    let one: [&[u64]; 1] = [&[2, 3]];
+    let face = roots(&faces_of(&one, ""))[0];
+    for (record, owns) in [
+        (format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',$,$,#{face})"), false),
+        (format!("TESSELLATED_FACE('',$,3,$,#{face})"), false),
+        (format!("STYLED_ITEM('',(),#{face})"), false),
+        (format!("OPEN_SHELL('',(#{face}))"), true),
+        (format!("ORIENTED_FACE('',*,#{face},.T.)"), true),
+        (format!("CONNECTED_FACE_SET('',(#{face}))"), true),
+        (format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('',(#{face}),$)"), true),
+    ] {
+        let ex = faces_of(&one, &format!("#50={record};\n"));
+        assert_eq!(damaged_roots(&ex).contains(&face), !owns, "{record}");
+        assert_eq!(roots(&ex).contains(&face), record.starts_with("STYLED_ITEM"), "{record}");
+    }
+}
+
+/// #39295: a listed face is the one an import names, through as many oriented faces as are read.
+#[test]
+fn listed_faces_are_the_ones_under_oriented_faces() {
+    let one: [&[u64]; 1] = [&[2, 3]];
+    let face = roots(&faces_of(&one, ""))[0];
+    let wrapped = format!("#50=ORIENTED_FACE('',*,#{face},.T.);\n#51=ORIENTED_FACE('',*,#50,.F.);\n#52=ORIENTED_FACE('',*,#99,.T.);\n");
+    let ex = faces_of(&one, &format!("{wrapped}#60=OPEN_SHELL('',(#51,#52));\n#61=OPEN_SHELL('',());\n"));
+    assert_eq!(listed_faces(&ex, 60), (vec![face, 99], false));
+    assert_eq!(listed_faces(&ex, 61), (Vec::new(), true));
+}

@@ -17431,10 +17431,75 @@ fn faces_whose_solid_or_shell_is_lost_come_in_as_one_part() {
     for lost_record in ["MANIFOLD_SOLID_BREP(", "CLOSED_SHELL("] {
         let imp = step_import(&text.replacen(lost_record, &format!("{lost_record}?"), 1)).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{lost_record}: {:?}", imp.warnings);
+        let lost = imp.report.incomplete.as_ref().unwrap();
+        assert_eq!((lost.faces_read, lost.faces_missing_at_least), (7, 0), "{lost_record}: a lost shell is no face");
         assert_eq!(face_areas(&imp).len(), 7, "{lost_record}");
         // The part is named by a face of the file, not by a number the reader gave it.
         let marked = imp.report.issues.iter().find(|i| i.kind == IssueKind::NeedsRepair).unwrap();
         let face = marked.detail.strip_prefix("face ").and_then(|rest| rest.split(' ').next()).unwrap();
         assert!(text.contains(&format!("\n{face}=ADVANCED_FACE(")), "{lost_record}: {}", marked.detail);
     }
+}
+
+/// #39295: two solids whose shells are lost keep their numbers to themselves. A shell the reader
+/// makes for the faces of one must not be the one the other still asks for.
+#[test]
+fn a_lost_shells_number_is_not_given_to_other_faces() {
+    let small = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let large = box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(90.0, 24.0, 10.0)).unwrap();
+    let text = step_export(&[&small, &large], "two").unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let mut solids: Vec<u64> = ex.entities.iter().filter(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").map(|(id, _)| *id).collect();
+    solids.sort_unstable();
+    let top = ex.entities.keys().max().unwrap();
+    // The shells get the two numbers after the last, the first solid's the higher, and cannot be read.
+    let mut bad = text.clone();
+    for (solid, moved) in solids.iter().zip([top + 2, top + 1]) {
+        let shell = ex.get(*solid).unwrap().params()[1].as_ref_id().unwrap();
+        bad = bad.replace(&format!("\n#{shell}=CLOSED_SHELL("), &format!("\n#{moved}=CLOSED_SHELL(?"));
+        bad = bad.replace(&format!(",#{shell});"), &format!(",#{moved});"));
+    }
+    let imp = step_import(&bad).unwrap();
+    assert_eq!(imp.report.incomplete.as_ref().unwrap().unreadable_total, 2);
+    let mut areas: Vec<f64> = imp.bodies.iter().map(|b| measure(&b.body).unwrap().area).collect();
+    areas.sort_by(f64::total_cmp);
+    // 6 × 10² and 2 × (40 × 24 + 40 × 10 + 24 × 10).
+    assert!(areas.len() == 2 && (areas[0] - 600.0).abs() < 1e-6 && (areas[1] - 3200.0).abs() < 1e-6, "{areas:?} {:?}", imp.warnings);
+    for body in &imp.bodies {
+        assert!(!solids.contains(&body.source_item), "#{} has faces of another solid: {:?}", body.source_item, imp.warnings);
+    }
+}
+
+/// #39295: a tolerance or note on a face does not own it: the face comes in with the others when
+/// their shell is lost. In a whole file such a record changes nothing.
+#[test]
+fn a_face_a_pmi_record_names_comes_in_when_its_shell_is_lost() {
+    let text = bored_plate();
+    let faces: Vec<u64> = face_areas(&step_import(&text).unwrap()).into_keys().collect();
+    let usage = format!("#9001=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',$,$,#{});\nENDSEC;\nEND-ISO", faces[2]);
+    let noted = text.replace("ENDSEC;\nEND-ISO", &usage);
+    let whole = step_import(&noted).unwrap();
+    assert!(whole.bodies.len() == 1 && whole.bodies[0].closed && whole.report.incomplete.is_none());
+    let imp = step_import(&noted.replacen("CLOSED_SHELL(", "CLOSED_SHELL(?", 1)).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert_eq!(face_areas(&imp).into_keys().collect::<Vec<_>>(), faces);
+    assert_eq!(imp.report.incomplete.as_ref().unwrap().faces_read, 7);
+}
+
+/// #39295: a face the shell uses through two ORIENTED_FACEs is counted as itself.
+#[test]
+fn a_face_turned_twice_is_not_counted_as_missing() {
+    let text = bored_plate();
+    let face = *face_areas(&step_import(&text).unwrap()).keys().next().unwrap();
+    let shell = text.lines().find(|l| l.contains("=CLOSED_SHELL(")).unwrap();
+    let turned = format!(
+        "#9001=ORIENTED_FACE('',*,#{face},.T.);\n#9002=ORIENTED_FACE('',*,#9001,.T.);\n{}",
+        shell.replacen(&format!("(#{face},"), "(#9002,", 1)
+    );
+    let cut = text.replace(shell, &turned);
+    let imp = step_import(cut.split("ENDSEC;\nEND-ISO").next().unwrap()).unwrap();
+    assert!(cut.contains("(#9002,") && imp.bodies.len() == 1 && imp.bodies[0].closed, "{:?}", imp.warnings);
+    let lost = imp.report.incomplete.as_ref().unwrap();
+    assert_eq!((lost.faces_read, lost.faces_missing_at_least), (7, 0));
+    assert!(imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{:?}", imp.warnings);
 }

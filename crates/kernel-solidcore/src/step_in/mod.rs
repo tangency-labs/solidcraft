@@ -652,9 +652,9 @@ impl Reader {
         let made: HashSet<u64> = self.bodies.iter().map(|b| b.source_item).collect();
         let mut broken = BTreeMap::new();
         for (_, p) in self.plan.iter().enumerate().filter(|(i, _)| !self.set_aside.contains(i)) {
-            let faces = solidcore_step::topology::listed_faces(&self.ex, p.item);
+            let (faces, shell_lost) = solidcore_step::topology::listed_faces(&self.ex, p.item);
             let loose = self.ex.get(p.item).is_some_and(|e| !solidcore_step::topology::is_solid_item(e.name()) && !tessellated::is_item(e));
-            if made.contains(&p.item) && (loose || faces.iter().any(|f| !came.contains(f))) {
+            if made.contains(&p.item) && (loose || shell_lost || faces.iter().any(|f| !came.contains(f))) {
                 broken.entry(p.item).or_insert((p.batch, faces.first().copied().filter(|_| loose)));
             }
             listed.extend(faces);
@@ -3282,7 +3282,7 @@ impl LiveReading {
         // representation context where it has exactly one.
         // In a damaged file also what a lost solid or representation would have listed.
         if rd.plan.is_empty() || damaged {
-            let mut roots = solidcore_step::topology::roots(&ex);
+            let mut roots = if damaged { solidcore_step::topology::damaged_roots(&ex) } else { solidcore_step::topology::roots(&ex) };
             roots.retain(|item| !damaged || !rd.used_items.contains(item));
             if !roots.is_empty() {
                 let mut contexts = ex.entities.iter().filter(|(_, e)| e.has("GEOMETRIC_REPRESENTATION_CONTEXT")).map(|(id, _)| *id);
