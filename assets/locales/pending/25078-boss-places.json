@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.boss_face_tip": "The face the bosses stand on. Leave it empty for the flat face nearest the sketch.",
+    "ui.boss_one_sketch": "The bosses of one feature stand at the points of one sketch. Use another Boss for the points of another sketch.",
+    "ui.boss_same_way": "The bosses of one feature stand on one body, on faces that look the same way. Use another Boss for the others.",
+    "ui.boss_several_places": "Several Places",
+    "ui.boss_several_tip": "Drag to move this boss; click to remove it",
+    "ui.boss_sketch_points": "Sketch Points"
+  },
+  "ar": {
+    "ui.boss_face_tip": "الوجه الذي تقف عليه النتوءات. اتركه فارغًا لاستخدام الوجه المستوي الأقرب إلى الرسم.",
+    "ui.boss_one_sketch": "تقف نتوءات الميزة الواحدة عند نقاط رسم واحد. استخدم ميزة نتوء أخرى لنقاط رسم آخر.",
+    "ui.boss_same_way": "تقف نتوءات الميزة الواحدة على جسم واحد، على وجوه متجهة في الاتجاه نفسه. استخدم ميزة نتوء أخرى للبقية.",
+    "ui.boss_several_places": "عدة مواضع",
+    "ui.boss_several_tip": "اسحب لتحريك هذا النتوء؛ انقر لإزالته",
+    "ui.boss_sketch_points": "نقاط الرسم"
+  },
+  "de": {
+    "ui.boss_face_tip": "Die Fläche, auf der die Ansätze stehen. Bleibt sie leer, gilt die ebene Fläche, die der Skizze am nächsten liegt.",
+    "ui.boss_one_sketch": "Die Ansätze eines Features stehen an den Punkten einer Skizze. Für Punkte einer anderen Skizze einen weiteren Ansatz verwenden.",
+    "ui.boss_same_way": "Die Ansätze eines Features stehen auf einem Körper, auf Flächen mit gleicher Richtung. Für die anderen einen weiteren Ansatz verwenden.",
+    "ui.boss_several_places": "Mehrere Stellen",
+    "ui.boss_several_tip": "Ziehen verschiebt diesen Ansatz; Klicken entfernt ihn",
+    "ui.boss_sketch_points": "Skizzenpunkte"
+  },
+  "he": {
+    "ui.boss_face_tip": "הפאה שעליה עומדות הבליטות. השאירו ריק כדי להשתמש בפאה השטוחה הקרובה ביותר לסקיצה.",
+    "ui.boss_one_sketch": "הבליטות של תכונה אחת עומדות בנקודות של סקיצה אחת. לנקודות של סקיצה אחרת השתמשו בבליטה נוספת.",
+    "ui.boss_same_way": "הבליטות של תכונה אחת עומדות על גוף אחד, על פאות הפונות לאותו כיוון. לאחרות השתמשו בבליטה נוספת.",
+    "ui.boss_several_places": "כמה מקומות",
+    "ui.boss_several_tip": "גררו כדי להזיז את הבליטה; לחצו כדי להסיר אותה",
+    "ui.boss_sketch_points": "נקודות סקיצה"
+  },
+  "ja": {
+    "ui.boss_face_tip": "ボスを立てる面です。空のままにすると、スケッチに最も近い平らな面を使います。",
+    "ui.boss_one_sketch": "1 つのフィーチャのボスは、1 つのスケッチの点に立ちます。別のスケッチの点には、別のボスを使ってください。",
+    "ui.boss_same_way": "1 つのフィーチャのボスは、1 つのボディの同じ向きの面に立ちます。それ以外には、別のボスを使ってください。",
+    "ui.boss_several_places": "複数の位置",
+    "ui.boss_several_tip": "ドラッグでこのボスを移動、クリックで削除",
+    "ui.boss_sketch_points": "スケッチ点"
+  },
+  "ko": {
+    "ui.boss_face_tip": "보스가 서는 면입니다. 비워 두면 스케치에서 가장 가까운 평평한 면을 사용합니다.",
+    "ui.boss_one_sketch": "한 피처의 보스는 한 스케치의 점에 놓입니다. 다른 스케치의 점에는 다른 보스를 사용하세요.",
+    "ui.boss_same_way": "한 피처의 보스는 한 바디에서 같은 방향을 향한 면에 놓입니다. 나머지에는 다른 보스를 사용하세요.",
+    "ui.boss_several_places": "여러 위치",
+    "ui.boss_several_tip": "드래그하면 이 보스를 옮기고, 클릭하면 제거합니다",
+    "ui.boss_sketch_points": "스케치 점"
+  },
+  "vi": {
+    "ui.boss_face_tip": "Mặt mà các vấu đứng trên đó. Để trống để dùng mặt phẳng gần bản phác thảo nhất.",
+    "ui.boss_one_sketch": "Các vấu của một đặc trưng đứng tại các điểm của một bản phác thảo. Hãy dùng một Vấu khác cho các điểm của bản phác thảo khác.",
+    "ui.boss_same_way": "Các vấu của một đặc trưng đứng trên một khối, trên các mặt cùng hướng. Hãy dùng một Vấu khác cho những vị trí còn lại.",
+    "ui.boss_several_places": "Nhiều vị trí",
+    "ui.boss_several_tip": "Kéo để di chuyển vấu này; nhấp để xóa nó",
+    "ui.boss_sketch_points": "Điểm phác thảo"
+  },
+  "zh": {
+    "ui.boss_face_tip": "凸台所在的面。留空则使用离草图最近的平面。",
+    "ui.boss_one_sketch": "一个特征的凸台位于同一个草图的点上。其他草图的点请使用另一个凸台。",
+    "ui.boss_same_way": "一个特征的凸台位于同一个实体上朝向相同的面。其他位置请使用另一个凸台。",
+    "ui.boss_several_places": "多个位置",
+    "ui.boss_several_tip": "拖动可移动此凸台；单击可将其移除",
+    "ui.boss_sketch_points": "草图点"
+  }
+}

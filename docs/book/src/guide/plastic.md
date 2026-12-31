@@ -2,7 +2,8 @@
 
 MODEL → CREATE lists the plastic enclosure features:
 
-- **Boss** (`plastic.boss`): screw bosses with a hole, fillets and optional ribs.
+- [**Boss**](#boss) (`plastic.boss`): screw bosses with a hole, fillets and optional ribs, one or
+  several in a feature.
 - [**Lip / Groove**](../reference/commands.md#command-plastic.lip) raises a ridge or cuts a recess
   around an opening. Select the flat rim across the tops of the walls. The guide shows where
   to pick on a shelled box and how to size the lip.
@@ -13,6 +14,25 @@ MODEL → CREATE lists the plastic enclosure features:
 
 Plastic Rules are in MANAGE → RULES. Rib and web in MODEL → CREATE complete the set. These features are checked against
 hand-computed geometry.
+
+## Boss
+
+A boss is a round post standing on a face, usually with a hole for a screw. **Placement** says
+where the bosses of the feature stand; they all have the same sizes:
+
+- **Single** (the default): one boss at the place you click. Another click moves it there.
+- **Several Places**: a boss at each place you click, on one body and on flat faces that look the
+  same way (two floors at different heights, for example).
+- **Sketch Points**: a boss at each point or circle centre you pick in one sketch. The bosses
+  follow the points when the sketch changes. The sketch may lie on the face or on another plane,
+  such as one offset from the face: each point is moved straight onto the face. That is the flat
+  face nearest the sketch, or the one you pick for **Face**.
+
+With points of a sketch selected, Boss opens in Sketch Points with them. A point deleted from the
+sketch takes only its own boss with it, and the feature says so.
+
+In a script, `plastic.boss` takes `positions` beside `position` for more places, or `sketch` with
+`points` (left out: every point and circle centre of the sketch).
 
 ## Lip / Groove
 

@@ -239,11 +239,14 @@ fn the_feature_schemas_and_the_key_check_agree() {
             "hole_diameter",
             "name",
             "participants",
+            "points",
             "position",
+            "positions",
             "rib_length",
             "rib_offset",
             "rib_thickness",
             "ribs",
+            "sketch",
             "touching",
         ],
     );
@@ -317,6 +320,8 @@ fn strict_keeps_the_features_errors() {
         ("plastic.boss", with(&up(boss()), "hole_diameter", json!("nope"))),
         ("plastic.boss", with(&up(boss()), "ribs", json!("2 mm"))),
         ("plastic.boss", with(&up(boss()), "draft", json!("2 mm"))),
+        ("plastic.boss", with(&up(boss()), "positions", json!([[20, 20]]))),
+        ("plastic.boss", with(&up(boss()), "points", json!(["p1"]))),
         ("plastic.lip", with(&lip(), "face", json!(null))),
         ("plastic.lip", with(&lip(), "face", json!([1, 25]))),
         ("plastic.lip", with(&lip(), "width", json!(null))),
@@ -397,6 +402,9 @@ fn the_feature_schemas_take_what_the_handlers_take() {
         with(&boss(), "touching", json!("glued")),
         with(&boss(), "body", json!("Body1")),
         with(&boss(), "name", json!("Post")),
+        with(&boss(), "positions", json!([[40, 20, 4]])),
+        with(&boss(), "positions", json!([[40, 20]])),
+        with(&boss(), "positions", json!([40, 20, 4])),
     ] {
         let takes = plate(ParamCheck::Off).execute("plastic.boss", &p).is_ok();
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");

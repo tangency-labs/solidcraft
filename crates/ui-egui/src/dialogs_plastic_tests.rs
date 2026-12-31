@@ -364,3 +364,73 @@ fn optional_field_hints_have_messages() {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }
 }
+
+/// Boss with sketch points selected opens in Sketch Points on them; the command finds the face
+/// under an offset sketch, and Edit Feature shows the points and that face and changes nothing on
+/// OK (#25078).
+#[test]
+fn a_boss_opens_on_selected_sketch_points() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spots"})),
+        ("sketch.point", json!({"point": [10, 10]})),
+        ("sketch.point", json!({"point": [30, 40]})),
+        ("sketch.finish", json!({})),
+    ]);
+    let sketch = app.session.doc.find_feature("Spots").unwrap().id;
+    let ids: Vec<String> = app.session.model.state().sketch(sketch).unwrap().sketch.points.iter().map(|p| p.id.to_string()).collect();
+    let picks: Vec<Sel> = ids.iter().rev().take(2).map(|id| Sel::ExternalSketchPoint { sketch, id: id.clone() }).collect();
+    app.session.selection = picks;
+    app.start("plastic.boss");
+    let d = app.dialog.clone().unwrap();
+    assert!(matches!(&d.kind, Kind::Plastic(Pl::Boss { placement: Placement::SketchPoints, .. })), "{:?}", d.kind);
+    assert_eq!(d.inputs[0].items.len(), 2);
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!((&c[0].1["sketch"], c[0].1["points"].as_array().map(Vec::len)), (&json!(sketch), Some(2)), "{c:?}");
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().clone();
+    assert!(
+        matches!(&f.kind, FeatureKind::Boss { points: Some(sp), position, .. } if sp.ids.len() == 2 && (position.0.z - 3.0).abs() < 1e-9),
+        "{f:?}"
+    );
+    let e = edit_dialog(&app, f.id, None).unwrap();
+    assert_eq!((e.inputs[0].items.len(), e.inputs[1].items.len()), (2, 1), "its points and its face");
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(f.id).unwrap().kind, f.kind);
+}
+
+/// Several Places sends the first place and the others, Edit Feature shows them all, and a switch
+/// of the placement keeps the picks that still fit.
+#[test]
+fn a_boss_at_several_places_edits_back() {
+    let mut app = app_with(&[("solid.box", json!({"length": 60, "width": 60, "height": 3}))]);
+    let at = |app: &SolveApp, x: f64, y: f64| face_sel(&app.session, Vec3::new(x, y, 3.0)).unwrap();
+    app.session.selection = vec![at(&app, 10.0, 10.0)];
+    app.start("plastic.boss");
+    let mut d = app.dialog.clone().unwrap();
+    set_placement(&mut d, Placement::Several, false);
+    assert_eq!(d.inputs[0].items.len(), 1, "the place picked before is kept");
+    d.inputs[0].items.extend([at(&app, 30.0, 40.0), at(&app, 50.0, 10.0)]);
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["positions"], json!([[30.0, 40.0, 3.0], [50.0, 10.0, 3.0]]));
+    run_all(&mut app, c);
+    let f = app.session.doc.features.last().unwrap().clone();
+    let mut e = edit_dialog(&app, f.id, None).unwrap();
+    assert_eq!(e.inputs[0].items.len(), 3);
+    let c = apply_commands(&app, &e).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(f.id).unwrap().kind, f.kind, "OK with nothing changed changes nothing");
+
+    set_placement(&mut e, Placement::SketchPoints, false);
+    assert!(e.inputs[0].items.is_empty());
+    assert!(apply_commands(&app, &e).is_err(), "no sketch point yet");
+    set_placement(&mut e, Placement::Several, false);
+    assert_eq!(e.inputs[0].items.len(), 3, "the places come back");
+
+    // A side face looks another way.
+    let side = face_sel(&app.session, Vec3::new(60.0, 30.0, 1.5)).unwrap();
+    e.inputs[0].items.push(side);
+    let why = apply_commands(&app, &e).unwrap_err();
+    assert!(why.contains("same way"), "{why}");
+}

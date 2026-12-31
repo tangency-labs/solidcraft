@@ -6,11 +6,11 @@ use solidcraft_doc::BodyName;
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::plastic::PlasticRule;
-use solidcraft_doc::{Dir, FacePick};
+use solidcraft_doc::{Dir, FacePick, SketchId, SketchPoints};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr};
+use super::features::{add_feature, check_expr, feature_sketch, sketch_hole_points};
 use crate::params::{bad, bool_, direction3, expr, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::plastic::{
@@ -35,7 +35,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
+            "position: [x,y,z] on a face, positions?: [[x,y,z], …] (more bosses like it, on the same body); or sketch: id or name, \
+             points?: [ids] (default: every point and circle centre; one boss at each, moved onto the face at position, else the nearest); \
+             direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
             feature_common_doc!(),
         )),
@@ -288,11 +290,160 @@ fn placed(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3)> {
     Ok((at, dir))
 }
 
+/// The most bosses one feature makes, as its evaluation has it.
+const MAX_BOSSES: usize = 1_000;
+
+/// The sketch points a boss's `sketch` and `points` name: every standalone point and circle centre
+/// when only the sketch is given.
+fn boss_points(s: &Session, p: &Value, cmd: &str) -> Result<SketchPoints> {
+    let sketch = feature_sketch(s, p, cmd)?;
+    let named = p.get("points").is_some_and(|v| !v.is_null());
+    let ids = if named { string_list(cmd, p, "points")? } else { sketch_hole_points(s, sketch) };
+    let st = s.model.state();
+    let found = st.sketch(sketch).ok_or_else(|| bad(cmd, "the sketch has no points now: is it suppressed or past the history marker?"))?;
+    if ids.is_empty() && !named {
+        return Err(bad(
+            cmd,
+            "the sketch has no points or circle centres to put a boss at (line and arc ends don't count): add a point for each boss",
+        ));
+    }
+    if ids.is_empty() || ids.len() > MAX_BOSSES {
+        return Err(bad(cmd, format!("`points` must list 1…{MAX_BOSSES} sketch point ids")));
+    }
+    if let Some(id) = ids.iter().find(|id| found.sketch.point_by_ref(id).is_none()) {
+        return Err(bad(cmd, format!("no point `{id}` in the sketch")));
+    }
+    Ok(SketchPoints { sketch: SketchId(sketch), ids, flip: false, single: false, onto_face: false, legacy_face_roles: false })
+}
+
+/// The planar face square to the sketch that lies nearest its first point, along the sketch's
+/// normal: its body (`only`, when given, else any shown), the place on it and its outward normal,
+/// in that body's frame. Of faces as near as each other, one that looks the way the sketch does.
+fn face_by_points(s: &Session, points: &SketchPoints, only: Option<&str>) -> Option<(String, Vec3, Vec3)> {
+    let st = s.model.state();
+    let sketch = st.sketch(points.sketch.0)?;
+    let first = points.ids.iter().find_map(|id| sketch.sketch.point_by_ref(id)).map(|q| sketch.plane.to_world(q.pos))?;
+    let normal = sketch.plane.normal();
+    let mut best: Option<(f64, bool, String, Vec3, Vec3)> = None;
+    for b in st.bodies.iter().filter(|b| only.map_or_else(|| s.body_visible(&b.name), |name| b.name == name)) {
+        let Ok(into) = s.doc.sketch_into_body(points.sketch.0, b) else { continue };
+        let (from, along) = match &into {
+            Some(m) => (solidcraft_doc::apply_point(m, first), solidcraft_doc::apply_vector(m, normal)),
+            None => (first, normal),
+        };
+        for face in 0..b.body.face_count() {
+            let solidcraft_kernel::SketchPlane::Flat(plane) = b.body.sketch_plane_of_face(face) else { continue };
+            let out = plane.normal();
+            let turned = out.dist(along) > 1e-6;
+            if turned && out.dist(-along) > 1e-6 {
+                continue;
+            }
+            let Ok(Some(hit)) = b.body.face_line_hit(face, from, along) else { continue };
+            let far = hit.dist(from);
+            let nearer = best.as_ref().is_none_or(|(d, t, ..)| far < d - 1e-6 || (far <= d + 1e-6 && *t && !turned));
+            if nearer {
+                best = Some((far, turned, b.name.clone(), hit, out));
+            }
+        }
+    }
+    best.map(|(_, _, name, at, out)| (name, at, out))
+}
+
+/// The other places of a boss (`positions`): with no `direction` given, each on a planar face that
+/// looks along `direction`, the one the first boss stands out along.
+fn more_positions(s: &Session, p: &Value, direction: Vec3, cmd: &str) -> Result<Vec<FacePick>> {
+    let Some(list) = p.get("positions").filter(|v| !v.is_null()) else { return Ok(Vec::new()) };
+    let wrong = || bad(cmd, "`positions` must be a list of points [x, y, z] on faces");
+    let list = list.as_array().ok_or_else(wrong)?;
+    if list.len() >= MAX_BOSSES {
+        return Err(bad(cmd, format!("`positions` takes at most {} places", MAX_BOSSES - 1)));
+    }
+    let chosen = p.get("direction").is_some_and(|v| !v.is_null());
+    list.iter()
+        .map(|v| {
+            let at = vec3(v).ok_or_else(wrong)?;
+            if !chosen {
+                let place = || format!("[{}, {}, {}]", at.x, at.y, at.z);
+                let out = super::face::face_normal_in(s, at, str_(p, "body")).ok_or_else(|| bad(cmd, format!("no planar face at {}", place())))?;
+                if out.dist(direction) > 1e-6 {
+                    return Err(bad(cmd, format!("the face at {} looks another way than the first boss's: use another Boss for it", place())));
+                }
+            }
+            Ok(FacePick(at))
+        })
+        .collect()
+}
+
+/// Give the bosses of the edited feature `new` the numbers they had in `old`, so that a fillet on
+/// one of them stays on it when another is removed: a boss at the place of an old one has its
+/// number (after a change of the face's height too), and with as many bosses as before the moved
+/// ones keep theirs in order. Any other boss is a new one with a number of its own.
+pub(super) fn keep_place_ids(old: &FeatureKind, new: &mut FeatureKind) {
+    let FeatureKind::Boss { position: was, positions: was_more, place_ids: had, points: None, direction, .. } = old else { return };
+    let FeatureKind::Boss { position, positions, place_ids, points: None, .. } = new else { return };
+    let places = |first: &FacePick, more: &[FacePick]| std::iter::once(first.0).chain(more.iter().map(|p| p.0)).collect::<Vec<Vec3>>();
+    let (before, after) = (places(was, was_more), places(position, positions));
+    let mut left: Vec<(u32, Vec3)> = if had.len() == before.len() { had.iter().copied().zip(before).collect() } else { (1..).zip(before).collect() };
+    let fresh = left.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let same_count = left.len() == after.len();
+    let mut ids: Vec<Option<u32>> = vec![None; after.len()];
+    let mut take = |same: &dyn Fn(Vec3, Vec3) -> bool| {
+        for (id, at) in ids.iter_mut().zip(&after).filter(|(id, _)| id.is_none()) {
+            if let Some(k) = left.iter().position(|(_, was)| same(*was, *at)) {
+                *id = Some(left.remove(k).0);
+            }
+        }
+    };
+    take(&|was, at| was.dist(at) < 1e-6);
+    take(&|was, at| cad_geom::vec_geom::line_point_distance(was, direction.0, at) < 1e-6);
+    if same_count {
+        take(&|_, _| true);
+    }
+    let mut next = fresh;
+    let ids: Vec<u32> = ids
+        .into_iter()
+        .map(|id| {
+            id.unwrap_or_else(|| {
+                next = next.saturating_add(1);
+                next
+            })
+        })
+        .collect();
+    *place_ids = if ids.iter().copied().eq((1..).take(ids.len())) { Vec::new() } else { ids };
+}
+
 fn boss(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "plastic.boss";
-    let (position, direction) = placed(s, p, cmd)?;
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
+    let mut body = str_(p, "body").map(BodyName::from);
+    let points = if given("sketch") {
+        if given("positions") {
+            return Err(bad(cmd, "give `positions` or a `sketch`, not both"));
+        }
+        Some(boss_points(s, p, cmd)?)
+    } else if given("points") {
+        return Err(bad(cmd, "`points` needs the `sketch` they are in"));
+    } else {
+        None
+    };
+    let (position, direction) = match &points {
+        Some(sp) if !given("position") => {
+            if given("direction") {
+                return Err(bad(cmd, "with a `sketch`, `direction` needs a `position` on the face the bosses stand on"));
+            }
+            let (name, at, out) = face_by_points(s, sp, str_(p, "body")).ok_or_else(|| {
+                bad(cmd, "no planar face square to the sketch lies at its first point: give a `position` on the face the bosses stand on")
+            })?;
+            body = Some(BodyName::from(name));
+            (at, out)
+        }
+        _ => placed(s, p, cmd)?,
+    };
     let kind = FeatureKind::Boss {
         position: FacePick(position),
+        positions: more_positions(s, p, direction, cmd)?,
+        place_ids: Vec::new(),
+        points,
         direction: Dir(direction),
         diameter: required(s, p, "diameter", Kind::Length, cmd)?,
         height: required(s, p, "height", Kind::Length, cmd)?,
@@ -304,7 +455,7 @@ fn boss(s: &mut Session, p: &Value) -> Result<Value> {
         rib_thickness: checked(s, p, "rib_thickness", Kind::Length, cmd)?,
         rib_length: checked(s, p, "rib_length", Kind::Length, cmd)?,
         rib_offset: checked(s, p, "rib_offset", Kind::Length, cmd)?,
-        body: str_(p, "body").map(BodyName::from),
+        body,
     };
     add_feature(s, p, kind)
 }
@@ -425,6 +576,169 @@ mod tests {
         run(&mut u, "plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "fillet": 2, "draft": 1}));
         assert!(volume(&mut u) > 10800.0 + PI * 25.0 * 10.0);
         assert!(u.execute("plastic.boss", &json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 20})).is_err());
+    }
+
+    /// The names of every face of the model.
+    fn face_names(s: &mut Session) -> Vec<String> {
+        let st = s.model.state();
+        st.bodies.iter().flat_map(|b| solidcraft_doc::naming::face_names(b).to_vec()).collect()
+    }
+
+    /// One Boss stands at several places, on faces at different heights too, and each has its
+    /// own hole, root fillet and ribs (#25078). The first keeps the face names of a single boss.
+    #[test]
+    fn one_boss_stands_at_several_places() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 60, "height": 3, "corner": [0, 0, 3], "operation": "join"}));
+        let plate = volume(&mut s);
+        let places = json!([[30, 45, 3], [50, 30, 3], [10, 30, 6], [50, 30, 3]]);
+        run(&mut s, "plastic.boss", json!({"position": [30, 15, 3], "positions": places, "diameter": 6, "height": 8, "hole_diameter": 3}));
+        // A place given twice is one boss.
+        let want = plate + 4.0 * PI * (9.0 - 2.25) * 8.0;
+        assert!(rel(volume(&mut s), want) < 1e-6, "{} {want}", volume(&mut s));
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 1);
+        let names = face_names(&mut s);
+        for part in ["post:top", "place:2:post:top", "place:3:post:top", "place:4:post:top"] {
+            assert_eq!(names.iter().filter(|n| n.split_once(':').is_some_and(|(_, role)| role == part)).count(), 1, "{part}: {names:?}");
+        }
+
+        // Rounds at each root and ribs round each post: twice what one boss adds.
+        let shape = |more: Value| {
+            let mut t = Session::default();
+            run(&mut t, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+            let mut p = json!({"position": [15, 30, 3], "diameter": 8, "height": 10, "fillet": 1, "ribs": 4, "rib_thickness": 1.5, "rib_length": 4});
+            p["positions"] = more;
+            run(&mut t, "plastic.boss", p);
+            volume(&mut t) - 10800.0
+        };
+        let (one, two) = (shape(json!([])), shape(json!([[42, 30, 3]])));
+        assert!(rel(two, 2.0 * one) < 1e-6, "{two} {one}");
+    }
+
+    /// A fillet on one of several bosses stays on it when another is removed, added or moved
+    /// (#25078), by a script's edit and by the window's.
+    #[test]
+    fn what_is_picked_on_one_of_several_bosses_stays_on_it() {
+        for window in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 90, "width": 20, "height": 3, "body_name": "Plate"}));
+            let boss =
+                json!({"position": [10, 10, 3], "positions": [[30, 10, 3], [50, 10, 3], [70, 10, 3]], "diameter": 6, "height": 8, "name": "Posts"});
+            run(&mut s, "plastic.boss", boss);
+            run(&mut s, "solid.fillet", json!({"edges": [[53, 10, 11]], "radius": 1}));
+            let mut edit = |s: &mut Session, places: &[f64]| {
+                let mut p = json!({"position": [places[0], 10, 3], "positions": places[1..].iter().map(|x| json!([x, 10, 3])).collect::<Vec<_>>()});
+                let made = if window {
+                    p["diameter"] = json!(6);
+                    p["height"] = json!(8);
+                    run(s, "timeline.redefine", json!({"feature": "Posts", "command": "plastic.boss", "params": p}))
+                } else {
+                    run(s, "timeline.edit", json!({"feature": "Posts", "set": p}))
+                };
+                assert!(made.get("failing").is_none(), "{made}");
+                // The place whose boss has the round at its top.
+                let st = s.model.state();
+                let body = &st.bodies[0];
+                let round = solidcraft_doc::naming::face_names(body).iter().position(|n| n.contains("blend(")).unwrap();
+                let up = Vec3::new(0.0, 0.0, 1.0);
+                places.iter().copied().find(|x| matches!(body.body.face_line_hit(round, Vec3::new(x + 2.5, 10.0, 0.0), up), Ok(Some(_)))).unwrap()
+            };
+            // The second goes, then the first; a new one comes, two change order, the fillet's own moves.
+            assert_eq!(edit(&mut s, &[10.0, 50.0, 70.0]), 50.0);
+            assert_eq!(edit(&mut s, &[50.0, 70.0]), 50.0);
+            assert_eq!(edit(&mut s, &[30.0, 70.0, 50.0]), 50.0);
+            assert_eq!(edit(&mut s, &[30.0, 70.0, 45.0]), 45.0);
+        }
+    }
+
+    #[test]
+    fn places_a_boss_cannot_take_are_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 3, "corner": [100, 0, 0], "body_name": "B", "operation": "new_body"}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [30, 30, 3]}, "name": "Spots"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [20, 5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = s.doc.features.len();
+        let mut refused = |extra: Value, why: &str| {
+            let mut p = json!({"diameter": 4, "height": 5});
+            for (key, value) in extra.as_object().unwrap() {
+                p[key] = value.clone();
+            }
+            let e = s.execute("plastic.boss", &p).expect_err(why).to_string();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(s.doc.features.len(), made, "nothing is added: {why}");
+        };
+        refused(json!({"position": [30, 30, 3], "positions": [[60, 30, 1.5]]}), "looks another way");
+        refused(json!({"position": [30, 30, 3], "positions": [[105, 5, 3]]}), "one body");
+        refused(json!({"position": [30, 30, 3], "positions": [[30, 30, 9]]}), "no planar face");
+        refused(json!({"position": [30, 30, 3], "positions": 4}), "`positions` must be a list of points");
+        refused(json!({"position": [30, 30, 3], "points": ["p1"]}), "needs the `sketch`");
+        refused(json!({"sketch": "Spots", "positions": [[30, 30, 3]]}), "not both");
+        refused(json!({"sketch": "Spots"}), "no points or circle centres");
+        refused(json!({"sketch": "Spots", "points": ["nope"]}), "no point `nope`");
+        refused(json!({}), "`position` must be a point");
+    }
+
+    /// Bosses at the points of a sketch follow them (#25078): from a sketch on a plane above the
+    /// face they stand on the face, a moved point takes its boss along, and one gone from the
+    /// sketch takes only its own boss with it.
+    #[test]
+    fn bosses_stand_at_sketch_points_and_follow_them() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spots"}));
+        let ids: Vec<Value> =
+            [[10, 10], [30, 40], [50, 10]].into_iter().map(|at| run(&mut s, "sketch.point", json!({"point": at}))["point"].clone()).collect();
+        run(&mut s, "sketch.finish", json!({}));
+        let made = run(&mut s, "plastic.boss", json!({"sketch": "Spots", "diameter": 6, "height": 8, "hole_diameter": 3, "name": "Bosses"}));
+        assert!(made["warning"].is_null(), "{made}");
+        let one = PI * (9.0 - 2.25) * 8.0;
+        assert!(rel(volume(&mut s), 10800.0 + 3.0 * one) < 1e-6, "{}", volume(&mut s));
+        let top = |s: &mut Session, at: [f64; 2]| {
+            let st = s.model.state();
+            let p = Vec3::new(at[0] + 2.25, at[1], 11.0);
+            st.bodies[0].body.nearest_face(p).is_some_and(|(d, _)| d < 1e-6)
+        };
+        assert!(top(&mut s, [10.0, 10.0]) && top(&mut s, [30.0, 40.0]) && top(&mut s, [50.0, 10.0]));
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Spots"}));
+        run(&mut s, "sketch.move_point", json!({"point": ids[1], "to": [30, 45]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(top(&mut s, [30.0, 45.0]) && !top(&mut s, [30.0, 40.0]), "the boss moved with its point");
+        assert!(rel(volume(&mut s), 10800.0 + 3.0 * one) < 1e-6);
+
+        run(&mut s, "sketch.edit", json!({"sketch": "Spots"}));
+        run(&mut s, "sketch.delete", json!({"entities": [ids[0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(rel(volume(&mut s), 10800.0 + 2.0 * one) < 1e-6, "{}", volume(&mut s));
+        let id = s.doc.find_feature("Bosses").unwrap().id;
+        let warning = s.model.results.iter().find(|r| r.id == id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("no longer in the sketch"), "{warning}");
+    }
+
+    /// A sketch in the design's root and a body in a moved part: the bosses stand where the
+    /// sketch is shown, on that part.
+    #[test]
+    fn sketch_points_reach_a_body_of_a_moved_part() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 3, "body_name": "Plate"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let placed = s.doc.occurrences[0].id;
+        run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [100, 0, 50], "capture": true}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 60], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Spots"}));
+        run(&mut s, "sketch.point", json!({"point": [105, 5]}));
+        run(&mut s, "sketch.point", json!({"point": [115, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "plastic.boss", json!({"sketch": "Spots", "diameter": 4, "height": 6}));
+        assert!(rel(volume(&mut s), 1200.0 + 2.0 * PI * 4.0 * 6.0) < 1e-6, "{}", volume(&mut s));
+        let st = s.world_state().unwrap();
+        for at in [[105.0, 5.0], [115.0, 15.0]] {
+            let p = Vec3::new(at[0], at[1], 59.0);
+            assert!(st.bodies[0].body.nearest_face(p).is_some_and(|(d, _)| d < 1e-6), "a boss under the point at {at:?}");
+        }
     }
 
     /// A drafted boss's ribs meet the post all the way up. They started half the post's radius

@@ -52,7 +52,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::Dome { .. }
         | FeatureKind::Dogbone { .. }
         | FeatureKind::TransformFace { .. }
-        | FeatureKind::Boss { .. }
+        | FeatureKind::Boss { points: None, .. }
         | FeatureKind::Lip { .. }
         | FeatureKind::SnapFit { .. }
         | FeatureKind::Rest { .. }

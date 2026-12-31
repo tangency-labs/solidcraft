@@ -530,6 +530,8 @@ impl TimelineKind {
             FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
             // A Hole at sketch points: the sketch is where its positions are edited (#43037).
             FeatureKind::Hole { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
+            // As are the places of bosses at sketch points (#25078).
+            FeatureKind::Boss { points: Some(SketchPoints { sketch, .. }), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }

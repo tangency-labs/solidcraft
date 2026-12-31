@@ -74,3 +74,40 @@ fn marker_moves_a_boss_from_edit_feature() {
     assert!(boss_position(&h).dist(Vec3::new(55.0, 30.0, 10.0)) < 0.5, "the Boss moved: {:?}", boss_position(&h));
     h.step(&json!({"expect": {"errors": 0, "bodies": 1}})).unwrap();
 }
+
+/// Several Places: each boss has its own marker, a drag moves that one only and a click takes it
+/// out; OK makes one feature with the bosses that are left (#25078).
+#[test]
+fn each_of_several_bosses_has_a_marker() {
+    use crate::dialogs_plastic::{Placement, set_placement};
+    let mut h = plate();
+    h.step(&json!({"start": "plastic.boss"})).unwrap();
+    set_placement(h.app.dialog.as_mut().unwrap(), Placement::Several, true);
+    for at in [[15, 12, 10], [40, 40, 10], [65, 12, 10]] {
+        h.step(&json!({"click": {"world": at}})).unwrap();
+        h.settle();
+    }
+    let places = |h: &Harness| -> Vec<Vec3> {
+        let items = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        items.iter().map(|x| if let Sel::Face { point, .. } = x { *point } else { panic!("a face place: {x:?}") }).collect()
+    };
+    assert_eq!(places(&h).len(), 3, "a click adds a place on the same face");
+    assert!(h.at(&json!({"handle": "boss:2"})).is_ok(), "each place has a marker");
+    let before = places(&h);
+    h.step(&json!({"drag": [{"handle": "boss:1"}, {"world": [40, 25, 10]}], "steps": 12})).unwrap();
+    h.settle();
+    let after = places(&h);
+    assert!(after[1].dist(Vec3::new(40.0, 25.0, 10.0)) < 0.5, "{after:?}");
+    assert_eq!((after[0], after[2]), (before[0], before[2]), "the others stay");
+    h.step(&json!({"click": {"handle": "boss:0"}})).unwrap();
+    h.settle();
+    assert_eq!(places(&h).len(), 2, "a click on a marker takes its boss out");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    let bosses: Vec<_> = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Boss { .. })).collect();
+    let [FeatureKind::Boss { positions, points: None, .. }] = bosses.iter().map(|f| &f.kind).collect::<Vec<_>>()[..] else {
+        panic!("one Boss: {bosses:?}")
+    };
+    assert_eq!(positions.len(), 1, "two bosses in one feature");
+    h.step(&json!({"expect": {"errors": 0, "bodies": 1}})).unwrap();
+}

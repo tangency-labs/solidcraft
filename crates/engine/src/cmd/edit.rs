@@ -3544,6 +3544,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.edge_names = names;
         }
     }
+    super::plastic::keep_place_ids(&f.kind, &mut nf.kind);
     // Edges the edit sends that the flange did not have, or has on another sheet now, are new picks
     // (#34762).
     if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, body: was, .. }) = (&nf.kind, &f.kind)
@@ -7649,6 +7650,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    super::plastic::keep_place_ids(&old.kind, &mut new.kind);
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }

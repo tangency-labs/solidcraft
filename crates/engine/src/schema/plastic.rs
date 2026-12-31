@@ -23,8 +23,8 @@ use solidcraft_geom::Vec3Geom as _;
 use super::check::whole;
 use super::config::NameList;
 use super::types::{
-    AngleExpr, Direction3, FeatureCommon, LengthExpr, LipSideParam, LipTypeParam, NumberExpr, Point3, TouchingParam, feature_common,
-    not_blank_pattern, present,
+    AngleExpr, Direction3, FeatureCommon, IdOrName, LengthExpr, LipSideParam, LipTypeParam, NumberExpr, Point3, StringList, TouchingParam,
+    feature_common, not_blank_pattern, present,
 };
 
 /// The longest rule name, in bytes once trimmed, as `plastic.manage_rules` reads it.
@@ -336,11 +336,25 @@ macro_rules! plastic_vector {
 }
 
 plastic_vector!(
-    /// Boss, Snap Fit and Rest's `position`.
+    /// Snap Fit and Rest's `position`.
     FacePosition,
     direction: false,
     "`position` must be a point [x, y, z] on a face",
     "A point in mm on the face the feature stands on: [x, y, z] or {\"x\", \"y\", \"z\"}."
+);
+plastic_vector!(
+    /// Boss's `position`.
+    BossPosition,
+    direction: false,
+    "`position` must be a point [x, y, z] on a face",
+    "A point in mm on the face the boss stands on: [x, y, z] or {\"x\", \"y\", \"z\"}. Needed without `sketch`. With `sketch`: any point on the face the bosses stand on, which the sketch's points are moved onto along `direction`; default: the planar face nearest the first point, square to the sketch."
+);
+plastic_vector!(
+    /// One of Boss's `positions`.
+    MorePosition,
+    direction: false,
+    "`positions` must be a list of points [x, y, z] on faces",
+    "A point in mm on a face: [x, y, z] or {\"x\", \"y\", \"z\"}."
 );
 plastic_vector!(
     /// Boss, Snap Fit and Rest's `direction`.
@@ -372,11 +386,29 @@ plastic_vector!(
 );
 
 /// Add a boss: a round post standing on a face, for a screw, with an optional hole, draft, root
-/// fillet and ribs. It joins the body it stands on. One undo step.
+/// fillet and ribs, or several like it: at `position` and `positions`, or at the points of a
+/// `sketch`. It joins the body it stands on. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BossParams {
-    pub position: FacePosition,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "BossPosition")]
+    pub position: Option<BossPosition>,
+    /// Places of more bosses with the same sizes, on the same body and on planar faces that look
+    /// the same way as the one at `position`: at most 999. Not with `sketch`.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<MorePosition>", length(max = 999))]
+    pub positions: Option<Vec<MorePosition>>,
+    /// The sketch whose points the bosses stand at, by id or name: one boss at each point, moved
+    /// square onto the face, so the sketch may lie on another plane. The bosses follow the points.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "IdOrName")]
+    pub sketch: Option<IdOrName>,
+    /// With `sketch`: the ids of the sketch points to stand at, 1 to 1000 of them. Default: every
+    /// standalone point and circle centre of the sketch (not line or arc ends, not the origin).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub points: Option<StringList>,
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FaceDirection")]
     pub direction: Option<FaceDirection>,
