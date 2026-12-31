@@ -488,3 +488,137 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
         assert_one_solid_of_its_volume("A a plane", 6.64e-6, TOOL_X1, false);
     }
 }
+
+/// #35699: a cut the Boolean refuses after it left out an edge of the intersection it could
+/// not place on its faces names that edge as the cause, under the refusal it gave before.
+/// The cuts are `boolean_api`'s cuts of a solid cone at its rim or apex by a 3 mm square
+/// prism standing on Z (`a_cut_at_the_rim_or_apex_of_a_solid_cone_is_never_an_invalid_body`),
+/// which may refuse.
+mod issue_35699_a_cut_refused_after_an_edge_left_out {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::curve::curve::Curve;
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::{Reason, SM_ERR};
+    use solidcore::math::det;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::primitive::api_primitives::create_cone;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    use solidcore::{Kernel, SolidError};
+
+    /// The difference of the cone (`frustum`: base radius 12, top radius 4, height 8; else
+    /// base radius 4 and apex at height 8) less the square prism from z = -1 to 10 with a
+    /// corner at radius `corner_r` on the ray at `deg` degrees (45 written as halves of
+    /// sqrt 2), one side along that ray, the other square to it.
+    fn cone_cut(frustum: bool, corner_r: f64, deg: f64) -> Result<(), SolidError> {
+        let mut k = Kernel::default();
+        let cone = if frustum {
+            create_cone(&mut k, Point3::ZERO, 12.0, 4.0, 8.0).unwrap()
+        } else {
+            create_cone(&mut k, Point3::ZERO, 4.0, 0.0, 8.0).unwrap()
+        };
+        let ray = if deg == 45.0 {
+            (
+                std::f64::consts::FRAC_1_SQRT_2,
+                std::f64::consts::FRAC_1_SQRT_2,
+            )
+        } else {
+            (det::cos(deg.to_radians()), det::sin(deg.to_radians()))
+        };
+        let across = (-ray.1, ray.0);
+        let c = (corner_r * ray.0, corner_r * ray.1);
+        let q = [
+            c,
+            (c.0 + 3.0 * ray.0, c.1 + 3.0 * ray.1),
+            (
+                c.0 + 3.0 * (ray.0 + across.0),
+                c.1 + 3.0 * (ray.1 + across.1),
+            ),
+            (c.0 + 3.0 * across.0, c.1 + 3.0 * across.1),
+        ];
+        let sides: Vec<Curve> = q
+            .iter()
+            .zip(q.iter().cycle().skip(1))
+            .map(|(a, b)| {
+                Curve::from(
+                    create_line_segment(Point3::new(a.0, a.1, -1.0), Point3::new(b.0, b.1, -1.0))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let srefs: Vec<_> = sides.iter().map(Some).collect();
+        let tool = create_linear_sweep(&mut k, &srefs, Vec3::Z, 11.0, true).unwrap();
+        boolean_difference(&mut k, cone, tool).map(|_| ())
+    }
+
+    /// The left-out edge in `e`'s chain of causes, if any.
+    fn left_out(e: &SolidError) -> Option<&SolidError> {
+        std::iter::successors(Some(e), |e| e.cause())
+            .find(|c| c.boolean_failure() == Some(&BooleanFailure::IntersectionEdgeLeftOut))
+    }
+
+    /// The apex cone cut with the prism's side plane 1e-9 off its apex, on either side and
+    /// with the square at 45 or 200 degrees: the Boolean leaves out an edge of the intersection
+    /// whose end, continued to its vertex, would lie off its faces past their tolerance, then
+    /// refuses where the merge finds the intersection's loop open across the cut. That refusal
+    /// is kept as it was (operation, reason, status, class and words), and the left-out edge,
+    /// with the imprint's error, ends its chain of causes.
+    #[test]
+    fn a_cone_cut_through_its_apex_names_the_edge_it_left_out() {
+        const BEFORE: &str = "boolean::merge::p4::manifold_boolean: the intersection loop is \
+            left open across the cut: the curves where the two bodies meet do not close within a \
+            tolerance the result can carry, so the faces on either side of the gap cannot take \
+            one class";
+        for deg in [45.0, 200.0] {
+            for r in [1e-9, -1e-9] {
+                let what = format!("apex, r = {r}, square at {deg} degrees");
+                let e = cone_cut(false, r, deg).expect_err(&what);
+                assert_eq!(
+                    e.operation(),
+                    "boolean::merge::p4::manifold_boolean",
+                    "{what}"
+                );
+                assert!(
+                    matches!(
+                        e.boolean_failure(),
+                        Some(BooleanFailure::LoopLeftOpenAcrossCut { .. })
+                    ),
+                    "{what}: {e:?}"
+                );
+                assert_eq!(e.sm_status(), Some(SM_ERR), "{what}: {e}");
+                assert!(!e.is_defect() && !e.is_refusal(), "{what}: {e}");
+                let text = e.to_string();
+                assert!(
+                    text.starts_with(&format!(
+                        "{BEFORE}; caused by boolean::merge::p4::manifold_boolean: an edge of \
+                         the intersection could not be placed on the faces it lies in, so it \
+                         was left out of the cut; caused by \
+                         topology::proto_topology::p2::imprint_ends: an intersection edge \
+                         continued "
+                    )),
+                    "{what}: {text}"
+                );
+                let left = left_out(&e).unwrap_or_else(|| panic!("{what}: {e}"));
+                let dropped = left.cause().unwrap_or_else(|| panic!("{what}: {e}"));
+                assert!(
+                    matches!(
+                        dropped.failure().map(|f| &f.reason),
+                        Some(Reason::EdgeOffItsFaces { .. })
+                    ),
+                    "{what}: {dropped:?}"
+                );
+                assert_eq!(e.root_cause(), dropped, "{what}");
+            }
+        }
+    }
+
+    /// The cuts beside them that build still build: through the apex itself, and the frustum
+    /// cut at its top rim.
+    #[test]
+    fn the_cone_cuts_that_build_still_build() {
+        for deg in [45.0, 200.0] {
+            cone_cut(false, 0.0, deg).unwrap();
+            cone_cut(true, 4.0, deg).unwrap();
+        }
+    }
+}

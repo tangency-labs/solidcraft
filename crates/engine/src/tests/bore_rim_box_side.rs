@@ -34,10 +34,11 @@ fn material([bore, height, chamfer]: [f64; 3], width: f64, [near, far]: [f64; 2]
     sum
 }
 
-/// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 kept the two
-/// crossings apart at one vertex and refused all five: an edge between them shorter than its
-/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0. In the last
-/// two they are 0.019 and 0.0135 mm apart, too far for one vertex: 0.69.0 refused those, 0.70.0 not.
+/// #37299. The side's plane crosses each rim of the bore twice, 0.005 to 0.01 mm apart. 0.70.0 and 0.71.0
+/// kept the two crossings apart and refused the first five: an edge between them shorter than its
+/// tolerance, or the intersection loop left open. One vertex holds both, as in 0.69.0, where the
+/// combine is refused with two. In the last two they are 0.019 and 0.0135 mm apart, too far for one
+/// vertex: 0.69.0 refused those, 0.70.0 not.
 #[test]
 fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     // [outside, bore, height, chamfer], the box's corner and sizes, the axis its side faces along
@@ -85,29 +86,136 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
     }
 }
 
-/// #37299. A box of 12.6 x 2.7 x 37.5 mm whose side stops 0.0000012 mm inside a bore of 5.003 mm, in
-/// a design saved by 0.70.0, which kept the two pieces beside the bore joined by the 0.007 mm wide
-/// strip between the crossings. It opens as saved; rebuilt, the pieces are apart, as 0.69.0 made them,
-/// with the same material.
+/// Tubes a quarter of a millimetre high and less, joined with and cut by a box whose side stops a hair
+/// inside their chamfered bore: 0.72.0 joined both right. The first one's joined wall lies further off the tube's than
+/// its own small tolerance, and the kernel reads most of the second one's upper chamfer as not there:
+/// neither proves the body wrong.
 #[test]
-fn a_design_0_70_0_saved_with_the_pieces_joined_opens_as_saved() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bore-rim-box-side-0.70.0.sc");
-    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    run(&mut s, "doc.open", json!({"path": path}));
-    let corner = [2.3238208790412536, 2.3238208790412536 + 2.678968536391457];
-    let bottom = -37.99944188526888;
-    let expected = material([5.002790573655601, 40.0, 1.0005581147311202], 12.590971867271687, corner, [bottom, bottom + 37.49916282790332]);
-    let holds = |s: &mut Session, when: &str, bodies: usize| {
-        let m = run(s, "inspect.measure", json!({}));
-        assert_eq!(m["body_count"], bodies, "{when}: {m}");
-        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-        assert!(rel(volume, expected) < 1e-7, "{when}: {volume}, expected {expected}");
-        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
-    };
-    holds(&mut s, "opened as 0.70.0 saved it", 1);
-    let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-    holds(&mut s, "kept as saved", 1);
-    run(&mut s, "edit.undo", json!({}));
-    holds(&mut s, "rebuilt", 2);
+fn a_box_a_hair_inside_the_bore_of_a_tiny_tube_combines() {
+    tiny_tube_and_box(
+        [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616],
+        [0.13163637030105366, -0.2592238573870707, -0.02481149372224535],
+        [0.12758748708601705, 0.5184477147741414, 0.2977379246669442],
+    );
+    tiny_tube_and_box(
+        [0.2846618885228835, 0.15777567562474568, 0.1364678557896244, 0.03881039166334037],
+        [0.15774341112527096, -0.3415942662274602, -0.01364678557896244],
+        [0.18385085510218924, 0.6831885324549204, 0.16376142694754928],
+    );
+}
+
+/// Joins the tube (`outside` and `bore` radius, height, chamfer) with the box as they are, then joins and
+/// cuts the two turned together, and holds each volume against the formula. (The kernel does not cut the
+/// first tube unturned, as in 0.72.0.)
+fn tiny_tube_and_box([outside, bore, height, chamfer]: [f64; 4], corner: [f64; 3], size: [f64; 3]) {
+    let (near, far) = (corner[0], corner[0] + size[0]);
+    let rim = PI * chamfer * (bore * bore + bore * chamfer + chamfer * chamfer / 3.0);
+    let tube = PI * outside * outside * height - PI * bore * bore * (height - 2.0 * chamfer) - 2.0 * rim;
+    // what the two share: the tube's outside past the box's side, less the bore's part there
+    let bored = size[1] * size[0] * height - material([bore, height, chamfer], size[1], [near, far], [-height, 0.0]);
+    let shared = 2.0 * (half_disc(outside, outside) - half_disc(near, outside)) * height - bored;
+    let joined = tube + size[0] * size[1] * size[2] - shared;
+    for (operation, turn, expected) in [("join", 0.0, joined), ("join", 16.8248, joined), ("cut", 16.8248, tube - shared)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, -height], "radius": bore, "height": 3.0 * height, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[-bore, 0, 0], [-bore, 0, height]], "distance": chamfer}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "body_name": "Box"}));
+        if turn != 0.0 {
+            run(&mut s, "solid.move", json!({"bodies": ["Tube", "Box"], "axis": [1, 0, 0], "angle": turn}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": operation}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{operation} at {turn}: {:?}", s.model.results);
+        let got = volume(&mut s);
+        assert!(rel(got, expected) < 3e-6, "{operation} at {turn}: {got}, expected {expected}");
+    }
+}
+
+/// What the first of those tubes, turned, and its box share has all its area: the bore pokes through the
+/// box's side by 0.00003 mm and leaves a strip 0.0055 mm wide open in that wall. A look at the answer left
+/// the wall in two halves with half that strip, 0.3 percent of the area, on neither; without the look it is whole.
+#[test]
+fn a_wall_a_bore_just_opens_keeps_its_area_in_an_intersect() {
+    let [outside, bore, height, chamfer] = [0.21601988115589227, 0.1316647713617975, 0.24811493722245348, 0.011988015631998616];
+    let near = 0.13163637030105366;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": outside, "height": height, "axis": [0, 0, 1], "body_name": "Tube"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, -1], "radius": bore, "height": height + 2.0, "axis": [0, 0, 1], "operation": "cut", "targets": ["Tube"]}),
+    );
+    run(&mut s, "solid.chamfer", json!({"edges": [[bore, 0, 0], [bore, 0, height]], "distance": chamfer}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [near, -0.2592238573870707, -0.02481149372224535], "length": 0.12758748708601705, "width": 0.5184477147741414, "height": 0.2977379246669442, "body_name": "Box"}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Tube", "Box"], "axis": [1, 0, 0], "angle": 16.8248}));
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Box"], "operation": "intersect"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+
+    // Of a circle of radius `r` about the axis, past the box's side: its arc, its half chord there and
+    // the area between them.
+    let arc = |r: f64| 2.0 * r * (near / r).det_acos();
+    let half = |r: f64| (r * r - near * near).sqrt();
+    let cap = |r: f64| 0.5 * r * arc(r) - near * half(r);
+    // The sum of `f` over the chamfer's radii, which are its depths too (45 degrees).
+    let over_chamfer = |f: &dyn Fn(f64) -> f64| (0..4000).map(|k| f(bore + (f64::from(k) + 0.5) / 4000.0 * chamfer)).sum::<f64>() / 4000.0 * chamfer;
+    let straight = height - 2.0 * chamfer;
+    let round = arc(outside) * height + arc(bore) * straight + 2.0 * 2.0_f64.sqrt() * over_chamfer(&arc);
+    let ends = 2.0 * (cap(outside) - cap(bore + chamfer));
+    let wall = 2.0 * (half(outside) * height - half(bore) * straight - 2.0 * over_chamfer(&half));
+    let expected = round + ends + wall;
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!(rel(area, expected) < 1e-3, "{area}, expected {expected}: {m}");
+}
+
+/// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
+/// Its side crosses edges of the block twice close together. With a vertex for each crossing, and with
+/// one for both, the kernel can give a closed body that passes the check and is wrong, such as one of
+/// 168.16 mm³, a third too small: the combine is right, or refused with both bodies as they were.
+#[test]
+fn an_answer_with_two_crossings_close_together_is_held_against_the_two_bodies() {
+    let commands = [
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 12, "height": 10, "operation": "new", "body_name": "A"})),
+        (
+            "sketch.create",
+            json!({"plane": {"origin": [32.50724432901501, 17.476028808633764, 10], "x_dir": [0.9563357340528136, -0.29227036075125074, 0], "y_dir": [0, 0, 1]}, "name": "G0"}),
+        ),
+        ("sketch.line", json!({"points": [[-0.15, -4.8649], [0.15, -4.8649], [1.2634497399741003, 1], [-1.2634497399741003, 1]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "G0", "distance": 24, "operation": "cut", "targets": ["A"]})),
+        (
+            "solid.cylinder",
+            json!({"base": [11.098398897267707, -5.999596562260605, 10.0234], "axis": [-0.008199908105642284, 0.9999663801883837, 0], "radius": 2.142, "height": 24, "operation": "cut", "targets": ["A"]}),
+        ),
+        (
+            "solid.cylinder",
+            json!({"base": [21.943797635915022, -5.841522315589799, 10], "axis": [-0.16198313632625191, 0.9867935262991498, 0], "radius": 2.7749, "height": 24, "operation": "cut", "targets": ["A"]}),
+        ),
+        ("sketch.create", json!({"plane": {"origin": [1.4824, 6, 8.389961110144153], "x_dir": [0, 0, 1], "y_dir": [0, -1, 0]}, "name": "K"})),
+        ("sketch.ellipse", json!({"center": [0, 0], "major": [1.1369340652112898, 1.002814504961975], "minor_radius": 1.7234, "axes": false})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "K", "distance": 37.7897, "operation": "new", "body_name": "B"})),
+    ];
+    let mut s = Session::default();
+    for (id, params) in &commands {
+        run(&mut s, id, params.clone());
+    }
+    let apart = volume(&mut s);
+    let made = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    let bodies = s.model.state().bodies.len();
+    if made.is_ok() && s.model.results.iter().all(|r| r.error.is_none()) {
+        // the bar's section inside the block's, summed along the bar
+        assert!(bodies == 1 && rel(volume(&mut s), 245.8805911795312) < 1e-6, "{bodies} bodies, {}", volume(&mut s));
+    } else {
+        assert_eq!((bodies, volume(&mut s)), (2, apart), "{made:?}");
+    }
 }

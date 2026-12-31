@@ -55,6 +55,76 @@ impl EndReport {
     }
 }
 
+/// The smallest gap at most `most` wide between two of the ends `open` ([`EndReport::open`], with the
+/// report's `untied` ends) that reads as one outline left open: its two ends and its width. The gap
+/// is under a hundredth of the shorter of the pieces it lies between, a piece being the curves joined
+/// end to end from an end on, and no third open end is nearly as near. So the gaps a drawing means
+/// are passed over: those of a dashed line, a centre mark or an arrow lie between pieces about as
+/// short as they are, and hatching has the next line beside every gap.
+pub fn outline_gap(sk: &Sketch, open: &[usize], untied: &[UntiedEnd], most: f64) -> Option<(usize, usize, f64)> {
+    // ponytail: looks at this many points past each along x, so thousands of ends above one
+    // another may hide a gap; a grid would find it.
+    const AHEAD: usize = 2_000;
+    let mut piece: Vec<usize> = (0..sk.points.len()).collect();
+    for c in &sk.constraints {
+        if let ConstraintKind::Coincident { p, q } = c.kind {
+            union(&mut piece, p, q);
+        }
+    }
+    let ends_of = |ci: usize| sk.curves.get(ci).filter(|_| profile_curve(sk, ci)).and_then(|c| c.kind.ends());
+    for (a, b) in (0..sk.curves.len()).filter_map(ends_of) {
+        union(&mut piece, a, b);
+    }
+    for end in untied {
+        let touched = match end.touches {
+            EndTouch::Point(q) => Some(q),
+            EndTouch::Curve(ci) => ends_of(ci).map(|(a, _)| a),
+        };
+        if let Some(q) = touched {
+            union(&mut piece, end.point, q);
+        }
+    }
+    let mut lengths: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    for ci in 0..sk.curves.len() {
+        if let Some((a, _)) = ends_of(ci) {
+            *lengths.entry(find(&mut piece, a)).or_default() += sk.segs(ci).iter().map(Seg2::length).sum::<f64>();
+        }
+    }
+    // Each end with the widest gap it can be one side of, from left to right.
+    let mut ends: Vec<(usize, Vec2, f64)> = Vec::with_capacity(open.len());
+    for &p in open {
+        if let Some(at) = sk.point(p).filter(|v| v.x.is_finite() && v.y.is_finite()) {
+            let length = lengths.get(&find(&mut piece, p)).copied().unwrap_or(0.0);
+            ends.push((p, at, (length * 0.01).min(most)));
+        }
+    }
+    ends.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)));
+    let along_x = |a: Vec2, b: Vec2| a.dist(Vec2::new(b.x, a.y));
+    let third_near = |i: usize, j: usize, apart: f64| {
+        [i, j].into_iter().any(|k| {
+            let Some(&(_, at, _)) = ends.get(k) else { return false };
+            let near = |&(m, end): &(usize, &(usize, Vec2, f64))| m != i && m != j && end.1.dist(at) < 3.0 * apart;
+            let level = |(_, end): &(usize, &(usize, Vec2, f64))| along_x(end.1, at) < 3.0 * apart;
+            ends.iter().enumerate().skip(k + 1).take(AHEAD).take_while(level).any(|end| near(&end))
+                || ends.iter().enumerate().take(k).rev().take(AHEAD).take_while(level).any(|end| near(&end))
+        })
+    };
+    let mut best: Option<(usize, usize, f64)> = None;
+    for (i, &(p, a, wide)) in ends.iter().enumerate() {
+        for (j, &(q, b, wide_b)) in ends.iter().enumerate().skip(i + 1).take(AHEAD) {
+            let least = best.map_or(wide, |(_, _, d)| d.min(wide));
+            if along_x(a, b) >= least {
+                break;
+            }
+            let apart = a.dist(b);
+            if apart < least.min(wide_b) && !third_near(i, j, apart) {
+                best = Some((p, q, apart));
+            }
+        }
+    }
+    best
+}
+
 /// Curves profiles are made of (the ones `find_profiles` reads).
 fn profile_curve(sk: &Sketch, ci: usize) -> bool {
     sk.curves.get(ci).is_some_and(|c| !(c.construction || c.centerline || c.infinite))
