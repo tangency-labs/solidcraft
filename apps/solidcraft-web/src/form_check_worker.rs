@@ -47,10 +47,10 @@ impl Port {
     /// compiled wasm (`compute_worker.rs`), so the app is downloaded and compiled once.
     pub(crate) fn open(ctx: &egui::Context) -> Result<Self, String> {
         let document = web_sys::window().and_then(|w| w.document()).ok_or("Form CAD worker: no page")?;
-        // Trunk's preload links name the files this page runs.
+        // The links `pattern_preload` (Trunk.toml) puts in the page name the files it runs.
         let link = |selector: &str| document.query_selector(selector).ok().flatten().and_then(|element| element.get_attribute("href"));
         let glue = link("link[rel='modulepreload'][href*='solidcraft-web']").filter(|href| app_file(href, ".js"));
-        let wasm = link("link[rel='preload'][href$='_bg.wasm']").filter(|href| app_file(href, "_bg.wasm"));
+        let wasm = link("link[rel='solidcraft-wasm'][href$='_bg.wasm']").filter(|href| app_file(href, "_bg.wasm"));
         let (Some(glue), Some(wasm)) = (glue, wasm) else { return Err("Form CAD worker: the app's files aren't named on this page".into()) };
         let options = WorkerOptions::new();
         options.set_type(WorkerType::Module);

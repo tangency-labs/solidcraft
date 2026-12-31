@@ -192,16 +192,16 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.entries = if view.collection == 3 {
             view.in_design(app)?.to_vec()
         } else {
-            app.run("appearance.library", json!({}))?["appearances"].as_array().cloned().unwrap_or_default()
+            look_up(app, "appearance.library", json!({}))?["appearances"].as_array().cloned().unwrap_or_default()
         };
         for entry in &mut view.entries {
             entry["library_kind"] = json!("appearances");
         }
         if view.collection == 0 {
             for kind in ["selene_appearances", "materials"] {
-                let reply = app.run("render.library.list", json!({"kind":kind,"limit":128}))?;
+                let reply = look_up(app, "render.library.list", json!({"kind":kind,"limit":128}))?;
                 for mut entry in reply["items"].as_array().cloned().unwrap_or_default() {
-                    let detail = app.run("render.library.describe", json!({"kind":kind,"id":entry["id"]}))?;
+                    let detail = look_up(app, "render.library.describe", json!({"kind":kind,"id":entry["id"]}))?;
                     entry["resource"] = detail["resource"].clone();
                     entry["projection"] = detail["projection"].clone();
                     entry["library_kind"] = json!(kind);
@@ -214,7 +214,7 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
     } else if view.light_scope == 3 && matches!(view.kind.as_str(), "scenes" | "selene_shots" | "lighting" | "environments") {
         view.entries.clear();
         for kind in ["scenes", "selene_shots", "lighting", "environments"] {
-            let reply = app.run("render.library.list", json!({"kind":kind,"query":view.query,"limit":128}))?;
+            let reply = look_up(app, "render.library.list", json!({"kind":kind,"query":view.query,"limit":128}))?;
             for mut entry in reply["items"].as_array().cloned().unwrap_or_default() {
                 entry["library_kind"] = json!(kind);
                 view.entries.push(entry);
@@ -223,12 +223,16 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.total = view.entries.len();
         view.next = None;
     } else {
-        let reply = app.run("render.library.list", json!({"kind":view.kind,"query":view.query,"offset":view.offset,"limit":48,"availability":if view.kind=="physical_profiles" {"all"} else {&view.availability}}))?;
+        let reply = look_up(
+            app,
+            "render.library.list",
+            json!({"kind":view.kind,"query":view.query,"offset":view.offset,"limit":48,"availability":if view.kind=="physical_profiles" {"all"} else {&view.availability}}),
+        )?;
         view.entries = reply["items"].as_array().cloned().ok_or_else(|| tr!("render.error_library_reply").to_string())?;
         // Capture authored optical parameters once per page; selection remains read-only.
         for entry in &mut view.entries {
             if let Some(id) = entry["id"].as_str() {
-                let detail = app.run("render.library.describe", json!({"kind":view.kind,"id":id}))?;
+                let detail = look_up(app, "render.library.describe", json!({"kind":view.kind,"id":id}))?;
                 entry["resource"] = detail["resource"].clone();
             }
         }
@@ -423,36 +427,54 @@ fn choose_in_stage(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) ->
     Ok(())
 }
 
+/// What the panel reads from the catalog to draw itself: one page takes a command per tile. They
+/// are no steps of the person's, so they stay out of the log and of a problem report's recent
+/// steps, which they pushed out (#18466). One that fails is written down as any failed command.
+pub(super) fn look_up(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    let reply = app.session.execute(id, &params).map_err(|error| error.to_string());
+    if reply.is_err() {
+        app.finish_command(id, &reply);
+        crate::issue_report::ticket::step_params(app, id, &params);
+    }
+    reply
+}
+
 /// Resolve previews and Inspector metadata through the same public catalog commands.
 fn look_signature(entry: &Value) -> Value {
-    json!([entry["name"], entry["color"], entry["opacity"], entry["pbr"]])
+    // A glow is a fifth part, so the keys of looks without one stay as they were saved.
+    match entry.get("emissive").filter(|glow| !glow.is_null()) {
+        Some(glow) => json!([entry["name"], entry["color"], entry["opacity"], entry["pbr"], glow]),
+        None => json!([entry["name"], entry["color"], entry["opacity"], entry["pbr"]]),
+    }
 }
 pub(super) fn appearance_id(entry: &Value) -> String {
     entry["id"].as_str().map(str::to_owned).unwrap_or_else(|| look_signature(entry).to_string())
 }
 fn describe(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<Value, String> {
     if kind != "appearances" {
-        return app.run("render.library.describe", json!({"kind":kind,"id":id}));
+        return look_up(app, "render.library.describe", json!({"kind":kind,"id":id}));
     }
     let detail = |items: &[Value]| {
         let resource = items.iter().find(|item| appearance_id(item) == id)?;
         Some(json!({"resource":resource,"projection":{"status":if resource["available"] == false { "blocked" } else { "native_appearance" }}}))
     };
-    let library = app.run("appearance.library", json!({}))?;
+    let library = look_up(app, "appearance.library", json!({}))?;
     if let Some(found) = library["appearances"].as_array().and_then(|items| detail(items)) {
         return Ok(found);
     }
     if let Some(found) = detail(&view.in_design(app)?) {
         return Ok(found);
     }
-    // Custom looks carry their complete scalar definition in their preference key,
+    // Custom looks carry their complete definition in their preference key,
     // so a favourite survives closing its originating design.
     if let Ok(Value::Array(parts)) = serde_json::from_str::<Value>(id)
-        && parts.len() == 4
+        && matches!(parts.len(), 4 | 5)
     {
-        return Ok(
-            json!({"resource":{"name":parts.first(),"color":parts.get(1),"opacity":parts.get(2),"pbr":parts.get(3)},"projection":{"status":"native_appearance"}}),
-        );
+        let mut resource = json!({"name":parts.first(),"color":parts.get(1),"opacity":parts.get(2),"pbr":parts.get(3)});
+        if let Some(glow) = parts.get(4) {
+            resource["emissive"] = glow.clone();
+        }
+        return Ok(json!({"resource":resource,"projection":{"status":"native_appearance"}}));
     }
     Err("appearance is no longer available".into())
 }
@@ -556,10 +578,12 @@ fn usage_for<'a>(entry: &Value, used: &'a [Value]) -> Option<&'a Value> {
         name.to_string()
     };
     let color = crate::dialogs_appearance::parse_color(&parameters["color"])?;
+    let glow = |look: &Value| look.get("emissive").and_then(crate::dialogs_appearance::parse_emissive);
     used.iter().find(|look| {
         look["name"].as_str() == Some(&name)
             && crate::dialogs_appearance::parse_color(&look["color"]) == Some(color)
             && look["opacity"].as_f64() == parameters["opacity"].as_f64()
+            && glow(look) == glow(source)
             && ["metallic", "roughness", "dielectric_ior"].iter().all(|key| look["pbr"][*key].as_f64() == parameters["pbr"][*key].as_f64())
     })
 }
@@ -1600,7 +1624,7 @@ fn resource_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id:
                 let params = if let Some(preset) = source["id"].as_str() {
                     json!({"bodies":[target.name],"appearance":preset})
                 } else {
-                    json!({"bodies":[target.name],"name":source["name"],"color":source["color"],"opacity":source["opacity"],"pbr":source["pbr"]})
+                    json!({"bodies":[target.name],"name":source["name"],"color":source["color"],"opacity":source["opacity"],"pbr":source["pbr"],"emissive":source["emissive"]})
                 };
                 match app.run("appearance.assign", params) {
                     Ok(_) => {
@@ -2944,6 +2968,28 @@ mod studio_browser_tests {
         let id = appearance_id(&custom);
         let detail = describe(&mut h.app, &mut view, "appearances", &id).unwrap();
         assert_eq!(detail["resource"]["color"], custom["color"]);
+        // A glowing look is a favourite of its own, and its key carries the glow.
+        let mut glowing = custom.clone();
+        glowing["emissive"] = json!({"color":"#ff2800","strength":3.0});
+        let glowing_id = appearance_id(&glowing);
+        assert_ne!(glowing_id, id);
+        let detail = describe(&mut h.app, &mut view, "appearances", &glowing_id).unwrap();
+        assert_eq!(detail["resource"]["emissive"], glowing["emissive"]);
+        assert!(usage_for(&detail, std::slice::from_ref(&custom)).is_none());
+        assert_eq!(usage_for(&detail, std::slice::from_ref(&glowing)), Some(&glowing));
+        let look = crate::dialogs_appearance::Look {
+            preset: None,
+            name: "Workshop look".into(),
+            category: String::new(),
+            color: [0x12, 0x34, 0x56],
+            opacity: 0.5,
+            pbr: None,
+            emissive: crate::dialogs_appearance::parse_emissive(&glowing["emissive"]),
+        };
+        assert_eq!(
+            crate::dialogs_appearance::favorite_id(&look),
+            appearance_id(&json!({"name":"Workshop look","color":"#123456","opacity":0.5,"pbr":null,"emissive":glowing["emissive"]}))
+        );
         assert!(crate::prefs::lenient(&json!({})).render_library_favorites.is_empty());
         let hostile = json!({"render_library_recent":vec![("surfaces","SURF-001");100],"render_library_favorites":[["surfaces",""]]});
         let prefs = crate::prefs::lenient(&hostile);
@@ -3027,5 +3073,31 @@ mod studio_browser_tests {
         choose(&mut h.app, &mut view, "native_scenes", "NATIVE-STUDIO-002").unwrap();
         assert_eq!(super::super::inspector::selected_editor(&h.app), super::super::inspector::Editor::Scene);
         assert_eq!(h.app.session.doc.to_json(), before);
+    }
+
+    /// #18466: a page of the catalog and the resources looked at filled a problem report's recent
+    /// steps and the log, so the commands before them were gone from the report.
+    #[test]
+    fn browsing_the_catalog_leaves_the_steps_of_a_report_alone() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+        let steps = h.app.issue_report.steps.clone();
+        let log = h.app.session.log.clone();
+        for kind in ["appearances", "surfaces", "hdr", "lighting"] {
+            let mut view = View::default();
+            switch_kind(&mut view, kind);
+            refresh(&mut h.app, &mut view).unwrap();
+            assert!(!view.entries.is_empty(), "{kind}");
+        }
+        let mut view = View::default();
+        choose(&mut h.app, &mut view, "surfaces", "SURF-001").unwrap();
+        assert_eq!(h.app.issue_report.steps, steps);
+        assert_eq!(h.app.session.log, log);
+
+        // A look-up that fails is a failed step, as before.
+        assert!(choose(&mut h.app, &mut view, "surfaces", "SURF-none").is_err());
+        let last = h.app.issue_report.steps.back().unwrap();
+        assert_eq!((&last["command"], &last["ok"]), (&json!("render.library.describe"), &json!(false)));
+        assert!(last["params"].to_string().contains("SURF-none"), "with what was asked for: {last}");
     }
 }

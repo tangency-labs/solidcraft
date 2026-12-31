@@ -7,7 +7,6 @@
 
 use std::f64::consts::PI;
 
-use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
 use solidcraft_geom::Vec3Geom;
@@ -107,18 +106,49 @@ fn a_loft_along_a_3d_line_or_arc_centerline_builds_as_along_the_same_curve_in_2d
     assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
 }
 
-/// A spline of a 3D sketch as the centerline is refused as it was, for the corners between the
-/// lines of its display points. The loft takes lines and arcs only, and the exact spline reached
-/// it as a spline, which it refused with another message.
+/// The solid loft follows a spline of a 3D sketch itself, not the lines between its display points,
+/// whose corners it refuses (#43383). The spline meets both circles of radius 2 square to them, so
+/// the volume is their area times its length, 35.52428264 (as in `a_surface_loft_follows_a_3d_spline`),
+/// by Pappus. Picked as the only guide rail it runs through the circles' middles and does the same.
+/// The design builds the same loft when it is opened again.
 #[test]
-fn a_loft_along_a_3d_spline_centerline_is_refused_for_its_corners_as_before() {
+fn a_loft_follows_a_3d_spline() {
     let mut s = setup();
-    let points: Vec<[f64; 3]> = (0..=8).map(|i| f64::from(i) * PI / 16.0).map(|a| [20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0]).collect();
-    run(&mut s, "sketch.create3d", json!({"name": "Spline3"}));
-    let spline = run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    for (name, origin, x_dir, y_dir) in [("Low", [0, 0, 0], [1, 0, 0], [0, 1, 0]), ("High", [20, 5, 20], [0, 1, 0], [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [0, 0, 10], [10, 5, 20], [20, 5, 20]]}))["curves"][0].clone();
     run(&mut s, "sketch.finish", json!({}));
-    let e = loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Spline3", "curves": [spline]}})).unwrap_err();
-    assert!(e.contains("a centerline with a corner"), "{e}");
+    let line = json!({"sketch": "Space", "curves": [spline]});
+    let want = 4.0 * PI * 35.52428264;
+    for (body, along) in [("Duct", json!({"centerline": line})), ("Railed", json!({"rails": [line]}))] {
+        loft(&mut s, ["Low", "High"], body, along).unwrap();
+        let built = volume(&s, body);
+        assert!((built - want).abs() < 1e-3 * want, "{body}: volume {built} vs {want}");
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&reopened, "Duct") - volume(&s, "Duct")).abs() < 1e-9 * want);
+}
+
+/// A straight spline of a 3D sketch was built before the loft followed splines, as the line through
+/// its points, and still is: the same solid, with the same faces, as along a 3D line.
+#[test]
+fn a_loft_along_a_straight_3d_spline_is_the_loft_along_the_line() {
+    let mut s = setup();
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [0, 20, 0]]}))["curves"][0].clone();
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[20, 0, 0], [15, 5, 0], [0, 20, 0]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut built = |body: &str, curve: Value| {
+        loft(&mut s, ["Start", "End"], body, json!({"centerline": {"sketch": "Space", "curves": [curve]}})).unwrap();
+        (volume(&s, body), s.world_state().unwrap().body(body).unwrap().body.face_count())
+    };
+    let ((v, faces), (straight, straight_faces)) = (built("Line", line), built("Spline", spline));
+    assert!((straight - v).abs() < 1e-9 * v, "volume {straight} vs {v}");
+    assert_eq!(straight_faces, faces);
 }
 
 /// A U bend: `Start` and `Far` are drawn on one plane, and the centerline is the half circle
