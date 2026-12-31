@@ -55,6 +55,8 @@ pub(crate) enum RecordCell {
     Ready(std::sync::Arc<Brep>),
     Moved(std::sync::Arc<LazyMove>),
     Held(std::sync::Arc<crate::held::HeldCell>),
+    /// What some of the steps made in one operation left ([`crate::steps`]), made when first read.
+    Step(std::sync::Arc<crate::steps::LazyStep>),
 }
 
 /// How a record moves by a rigid motion ([`crate::placement::moved`]).
@@ -188,6 +190,7 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.record(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+            RecordCell::Step(s) => s.record(),
         }
     }
 
@@ -200,6 +203,7 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.source(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+            RecordCell::Step(s) => s.record(),
         }
     }
 
@@ -227,6 +231,11 @@ impl RecordCell {
             }
             (RecordCell::Held(a), RecordCell::Held(b)) => std::sync::Arc::ptr_eq(a, b),
             (RecordCell::Held(_), _) | (_, RecordCell::Held(_)) => false,
+            (RecordCell::Step(a), RecordCell::Step(b)) => std::sync::Arc::ptr_eq(a, b),
+            (RecordCell::Step(s), RecordCell::Ready(r)) | (RecordCell::Ready(r), RecordCell::Step(s)) => {
+                s.made().is_some_and(|made| std::sync::Arc::ptr_eq(made, r))
+            }
+            (RecordCell::Step(_), RecordCell::Moved(_)) | (RecordCell::Moved(_), RecordCell::Step(_)) => false,
         }
     }
 
@@ -236,6 +245,7 @@ impl RecordCell {
             RecordCell::Ready(r) => std::sync::Arc::as_ptr(r) as usize,
             RecordCell::Moved(m) => std::sync::Arc::as_ptr(m) as *const u8 as usize,
             RecordCell::Held(h) => std::sync::Arc::as_ptr(h) as *const u8 as usize,
+            RecordCell::Step(s) => std::sync::Arc::as_ptr(s) as *const u8 as usize,
         }
     }
 
@@ -264,6 +274,7 @@ impl RecordCell {
                 (ready, Some(h.finish()))
             }
             RecordCell::Held(h) => (Some(std::sync::Arc::as_ptr(h) as *const u8 as usize), None),
+            RecordCell::Step(s) => (s.made().map(|r| std::sync::Arc::as_ptr(r) as usize), Some(std::sync::Arc::as_ptr(s) as *const u8 as u64)),
         }
     }
 
@@ -271,7 +282,7 @@ impl RecordCell {
     pub(crate) fn lazy(&self) -> Option<&LazyMove> {
         match self {
             RecordCell::Moved(m) => Some(m),
-            RecordCell::Ready(_) | RecordCell::Held(_) => None,
+            RecordCell::Ready(_) | RecordCell::Held(_) | RecordCell::Step(_) => None,
         }
     }
 
@@ -477,6 +488,7 @@ enum WeakRecord {
     Ready(std::sync::Weak<Brep>),
     Moved { cell: std::sync::Weak<LazyMove>, source: std::sync::Weak<Brep>, made: Option<std::sync::Weak<Brep>>, motion: crate::placement::Rigid },
     Held(std::sync::Weak<crate::held::HeldCell>),
+    Step(std::sync::Weak<crate::steps::LazyStep>),
 }
 
 impl WeakRecord {
@@ -490,6 +502,7 @@ impl WeakRecord {
                 motion: m.motion,
             },
             RecordCell::Held(h) => Self::Held(std::sync::Arc::downgrade(h)),
+            RecordCell::Step(s) => Self::Step(std::sync::Arc::downgrade(s)),
         }
     }
 
@@ -507,6 +520,10 @@ impl WeakRecord {
             (Self::Ready(r), RecordCell::Moved(m)) => m.made.get().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
             (Self::Held(a), RecordCell::Held(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
             (Self::Held(_), _) | (_, RecordCell::Held(_)) => false,
+            (Self::Step(a), RecordCell::Step(b)) => std::ptr::eq(a.as_ptr(), std::sync::Arc::as_ptr(b)),
+            (Self::Step(a), RecordCell::Ready(r)) => a.upgrade().is_some_and(|s| s.made().is_some_and(|m| std::sync::Arc::ptr_eq(m, r))),
+            (Self::Ready(r), RecordCell::Step(s)) => s.made().is_some_and(|made| std::ptr::eq(r.as_ptr(), std::sync::Arc::as_ptr(made))),
+            (Self::Step(_), RecordCell::Moved(_)) | (Self::Moved { .. }, RecordCell::Step(_)) => false,
         }
     }
 
@@ -517,6 +534,7 @@ impl WeakRecord {
                 cell.strong_count() > 0 || source.strong_count() > 0 || made.as_ref().is_some_and(|m| m.strong_count() > 0)
             }
             Self::Held(h) => h.strong_count() > 0,
+            Self::Step(s) => s.strong_count() > 0,
         }
     }
 }
@@ -855,7 +873,7 @@ pub fn placed_mesh(m: &Mesh, t: &[[f64; 4]; 4]) -> Option<Mesh> {
 
 /// Where each face of a body came from, for its name: kernel-api's values, the application's words.
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
-type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
+pub(crate) type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 
 /// How a body looks beyond its colour, and its faces and edges as the application sees them:
 /// kernel-api's values, moved unchanged so a build with no kernel names them too.
@@ -940,17 +958,27 @@ pub(crate) fn round_edge_tolerance_at(size: f64) -> f64 {
 fn span_of(record: &Brep) -> f64 {
     let mut bounds: Aabb3 = record.vertices.iter().map(|v| v3(v.point)).collect();
     for e in &record.edges {
-        if let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) {
-            let [t0, t1] = e.interval;
-            for i in 1..4 {
-                if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
-                    && p.is_finite()
-                {
-                    bounds.add(p);
-                }
+        add_edge(&mut bounds, e);
+    }
+    span_across(&bounds)
+}
+
+/// The points along `edge` that [`span_of`] measures by, put into `bounds`.
+pub(crate) fn add_edge(bounds: &mut Aabb3, edge: &solidcore_record::brep::Edge) {
+    if let Ok(c) = solidcore_ops::eval_curve::ExactCurve::read(edge.parameters()) {
+        let [t0, t1] = edge.interval;
+        for i in 1..4 {
+            if let Some(p) = c.point(t0 + (t1 - t0) * f64::from(i) / 4.0)
+                && p.is_finite()
+            {
+                bounds.add(p);
             }
         }
     }
+}
+
+/// [`span_of`] what `bounds` holds the points of.
+pub(crate) fn span_across(bounds: &Aabb3) -> f64 {
     let d = if bounds.is_empty() { 0.0 } else { bounds.diagonal() };
     if d.is_finite() && d > 0.0 { d } else { 0.0 }
 }
@@ -1530,6 +1558,12 @@ impl Body {
         Body::bare(empty_record(), Some(std::sync::Arc::new(mesh)))
     }
 
+    /// Whether the body's geometry is there: `false` for one made in one operation with others and
+    /// read by nothing yet ([`crate::StepsAhead`]), which reading it makes.
+    pub fn is_made(&self) -> bool {
+        !matches!(&self.record, RecordCell::Step(step) if step.made().is_none())
+    }
+
     /// The body's record: faces, edges and vertices in the body's own order. Empty for a mesh body.
     /// For a body another kernel holds, made from it the first time it is read, and every read
     /// counted where it was asked ([`crate::record_reads`]).
@@ -1594,7 +1628,7 @@ impl Body {
             RecordCell::Held(cell) if cell.body.backend().0 == kernel => cell.numbering()?,
             // A body `kernel` imported for an operation on it (solidcore's, or another kernel's):
             // that kernel's ids of its record's faces; none when it did not import it.
-            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) => {
+            RecordCell::Held(_) | RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => {
                 return crate::held::imports::of(kernel, &self.record).and_then(|own| faces.iter().map(|&f| own.numbering.face_id(f)).collect());
             }
         };
@@ -1609,7 +1643,7 @@ impl Body {
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
             RecordCell::Held(cell) => cell.numbering(),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => None,
         };
         Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
@@ -1639,7 +1673,7 @@ impl Body {
     pub fn held_body(&self) -> Option<&dyn solidcraft_kernel_api::HeldBody> {
         match &self.record {
             RecordCell::Held(h) => Some(&*h.body),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => None,
         }
     }
 
@@ -1859,6 +1893,7 @@ impl Body {
         let record = match &self.record {
             RecordCell::Ready(record) => record,
             RecordCell::Moved(moved) => moved.source(),
+            RecordCell::Step(step) => step.record(),
             RecordCell::Held(_) => return None,
         };
         let Loop::Edges { edges } = record.faces.get(face)?.loops.get(loop_index)? else { return None };
@@ -2173,6 +2208,7 @@ impl Body {
             },
             RecordCell::Ready(r) => r.tolerance,
             RecordCell::Moved(m) => m.source().tolerance,
+            RecordCell::Step(s) => s.record().tolerance,
         }
     }
 
@@ -2197,7 +2233,7 @@ impl Body {
                 Some(t) => BodyTopology::Held(t),
                 None => BodyTopology::Record(h.record(std::panic::Location::caller())),
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => BodyTopology::Record(self.record.topology()),
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => BodyTopology::Record(self.record.topology()),
         }
     }
 
@@ -2237,7 +2273,7 @@ impl Body {
                     .map(|(b, imported)| match (imported, &b.record) {
                         (Some(imported), _) => Ok(Some(&imported.numbering)),
                         (None, RecordCell::Held(h)) => h.numbering().map(Some).ok_or_else(no_topology),
-                        (None, RecordCell::Ready(_) | RecordCell::Moved(_)) => Ok(None),
+                        (None, RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_)) => Ok(None),
                     })
                     .collect::<Result<_>>()?,
             };
@@ -2257,7 +2293,7 @@ impl Body {
     pub fn held_record_reads(&self) -> Option<(bool, u64)> {
         match &self.record {
             RecordCell::Held(h) => Some((h.made(), h.reads())),
-            RecordCell::Ready(_) | RecordCell::Moved(_) => None,
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => None,
         }
     }
 
@@ -2739,7 +2775,15 @@ impl Body {
     }
 
     pub fn face_sources(&self) -> Option<&[Option<FaceSource>]> {
-        self.face_sources.as_deref().map(Vec::as_slice)
+        self.shared_face_sources().map(|sources| sources.as_slice())
+    }
+
+    /// [`Self::face_sources`], shared. A step made together with others has them with its record.
+    pub(crate) fn shared_face_sources(&self) -> Option<&FaceSources> {
+        match &self.record {
+            RecordCell::Step(step) => self.face_sources.as_ref().or_else(|| step.sources()),
+            _ => self.face_sources.as_ref(),
+        }
     }
 
     /// A current wall reconstructed from an exact contiguous section run.
@@ -3776,7 +3820,7 @@ impl Body {
         if producer == 0 {
             return Err(KernelError::Invalid("invalid cylinder producer".into()));
         }
-        let Some(sources) = &self.face_sources else {
+        let Some(sources) = self.shared_face_sources() else {
             return Err(KernelError::Failed("cylinder construction source".into()));
         };
         let mut sources = sources.as_ref().clone();
@@ -3801,7 +3845,7 @@ impl Body {
         if producer == 0 {
             return Err(KernelError::Invalid("invalid box producer".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             let mut sources = sources.as_ref().clone();
             for source in sources.iter_mut().flatten() {
                 if let FaceSource::Box { producer: id, .. } = source {
@@ -3818,7 +3862,7 @@ impl Body {
         if producer == 0 || sketch == 0 {
             return Err(KernelError::Invalid("invalid cap producer".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             if sources.len() != signatures.len() {
                 return Err(KernelError::Invalid("cap certificate count mismatch".into()));
             }
@@ -3877,7 +3921,7 @@ impl Body {
     }
 
     pub(crate) fn transformed_sources(&self, m: [[f64; 4]; 4]) -> Result<Option<FaceSources>> {
-        let Some(sources) = &self.face_sources else { return Ok(None) };
+        let Some(sources) = self.shared_face_sources() else { return Ok(None) };
         // Sources with no plane (an imported part's) do not move: every placement shares them.
         if !sources.iter().flatten().any(FaceSource::has_plane) {
             return Ok(Some(sources.clone()));
@@ -3910,7 +3954,7 @@ impl Body {
         if producer == 0 || sketch == 0 || curves.iter().flatten().any(|curve| curve.is_empty() || curve.len() > 128) {
             return Err(KernelError::Invalid("invalid constructed side certificate".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             if sources.len() != curves.len() {
                 return Err(KernelError::Invalid("side certificate count mismatch".into()));
             }
@@ -3934,7 +3978,7 @@ impl Body {
         if producer == 0 || digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
             return Err(KernelError::Invalid("invalid immutable import certificate".into()));
         }
-        if let Some(sources) = &self.face_sources {
+        if let Some(sources) = self.shared_face_sources() {
             let mut sources = sources.as_ref().clone();
             for source in sources.iter_mut().flatten() {
                 if let FaceSource::Imported { payload_sha256, producer: origin, .. } = source {
@@ -4022,7 +4066,7 @@ impl Body {
                 Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),
                 None => Ok(()),
             },
-            RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(()),
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => Ok(()),
         }
     }
 
@@ -4345,7 +4389,7 @@ impl Body {
                         .ok()?;
                 Some([Aabb3 { min: v3(lo), max: v3(hi) }, part])
             }
-            RecordCell::Ready(_) | RecordCell::Moved(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
+            RecordCell::Ready(_) | RecordCell::Moved(_) | RecordCell::Step(_) => record_edge_bounds(self.record()).map(|b| [b, b]),
         }
     }
 
@@ -4704,6 +4748,10 @@ impl Body {
                 .saturating_mul(24)
                 .saturating_add(m.triangles.len().saturating_mul(12))
                 .saturating_add(m.corner_normals.len().saturating_mul(72));
+        }
+        // (what a body not made yet costs once something reads it is counted then: `is_made`)
+        if !self.is_made() {
+            return std::mem::size_of::<Body>();
         }
         let topology = self.topology();
         let by_topology = topology.face_count().saturating_mul(2048).saturating_add(topology.loop_places().saturating_mul(512 + 96));
@@ -7418,7 +7466,7 @@ impl Body {
     pub fn parts(&self, groups: &[Vec<usize>]) -> Result<Vec<Body>> {
         let counts = [(self.face_count(), self.edge_count())];
         // Sources are by face position: a table of another length belongs to another body.
-        if self.face_sources.as_ref().is_some_and(|all| all.len() != self.face_count()) {
+        if self.shared_face_sources().is_some_and(|all| all.len() != self.face_count()) {
             return Err(KernelError::Invalid("lumps: face source table does not match the body".into()));
         }
         // The kernel holding the body cuts it, before its record is made.
@@ -7437,8 +7485,7 @@ impl Body {
                     .collect::<Result<Vec<_>>>()?;
                 let part = record.part(&picked).map_err(|e| KernelError::Failed(format!("lump: {e}")))?;
                 let sources = self
-                    .face_sources
-                    .as_ref()
+                    .shared_face_sources()
                     .map(|all| std::sync::Arc::new(part.faces.iter().map(|&f| all.get(f as usize).cloned().flatten()).collect::<Vec<_>>()));
                 let history = crate::history::of_part(&part, &counts);
                 // A cut copies each face with the bound it states and proves none: a face built fast
@@ -7476,7 +7523,7 @@ impl Body {
             None => part,
         };
         let parts = made.into_iter().map(|m| crate::adopt::made_from(m, self).map(still_unchecked)).collect::<Result<Vec<_>>>()?;
-        let Some(all) = self.face_sources.as_ref() else {
+        let Some(all) = self.shared_face_sources() else {
             return Ok(Some(parts.into_iter().map(|p| p.inherit_regularization_protection(self)).collect()));
         };
         let with_sources = |part: Body| {

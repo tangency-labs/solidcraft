@@ -18,7 +18,7 @@ use solidcraft_kernel::history::FaceOrigin;
 use crate::config::{ConfigFaceTarget, FaceCertificate};
 use crate::lineage::{DrawnLines, Lineage, Operand};
 use crate::name_lookup::{on_tolerance, split_top_level_bars};
-use crate::naming::{LinesUnder, NamingOrigin};
+use crate::naming::LinesUnder;
 use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
 use crate::{DocError, Document, Feature, FeatureKind, Mat, ModelBody, ModelState, Result};
 
@@ -427,14 +427,14 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
 fn lines_under(b: &ModelBody, face: usize) -> Option<(Arc<DrawnLines>, Mat)> {
     enum At<'a> {
         Body(&'a ModelBody),
-        Stage(&'a Lineage, &'a NamingOrigin),
+        Stage(&'a Lineage, &'a FeatureKind, &'a crate::ModelState),
     }
     let mut found: Option<(Arc<DrawnLines>, Mat)> = None;
     let (mut open, mut seen) = (vec![(At::Body(b), face, crate::IDENTITY)], std::collections::HashSet::new());
     while let Some((at, face, m)) = open.pop() {
         let mut lines = Vec::new();
-        let (lineage, origin): (&Lineage, &NamingOrigin) = match at {
-            At::Stage(lineage, origin) => (lineage, origin),
+        let (lineage, kind, before): (&Lineage, &FeatureKind, &crate::ModelState) = match at {
+            At::Stage(lineage, kind, before) => (lineage, kind, before),
             At::Body(body) => {
                 if !seen.insert((std::ptr::from_ref(body), face, m.map(|column| column.map(f64::to_bits)))) {
                     continue;
@@ -447,10 +447,14 @@ fn lines_under(b: &ModelBody, face: usize) -> Option<(Arc<DrawnLines>, Mat)> {
                     found = one_of(found, (drawn.clone(), crate::mat_mul(&m, moved)))?;
                     continue;
                 }
-                (&**body.names.lineage()?, &**body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?)
+                let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
+                // One of several features made together: over the body before all of them, as its names are.
+                match body.names.over_the_run() {
+                    Some((before, lineage)) => (lineage, &origin.feature.kind, before),
+                    None => (&**body.names.lineage()?, &origin.feature.kind, &*origin.before),
+                }
             }
         };
-        let kind = &origin.feature.kind;
         let moves = matches!(kind, FeatureKind::Move { .. } | FeatureKind::Align { .. });
         if !moves && !leaves_sides_in_place(kind) {
             return None;
@@ -465,9 +469,9 @@ fn lines_under(b: &ModelBody, face: usize) -> Option<(Arc<DrawnLines>, Mat)> {
                 None => return None,
             };
             match operand {
-                Operand::Body(name) | Operand::Copy { body: name, .. } => open.push((At::Body(origin.before.body(name)?), face, m)),
-                Operand::Stage(stage) => open.push((At::Stage(&stage.lineage, origin), face, m)),
-                Operand::Made(_) | Operand::CopiedTool { .. } => lines.push((placed?.drawn.clone()?, m)),
+                Operand::Body(name) | Operand::Copy { body: name, .. } => open.push((At::Body(before.body(name)?), face, m)),
+                Operand::Stage(stage) => open.push((At::Stage(&stage.lineage, kind, before), face, m)),
+                Operand::Made(_) | Operand::Rebuilt { .. } | Operand::CopiedTool { .. } => lines.push((placed?.drawn.clone()?, m)),
                 _ => return None,
             }
         }

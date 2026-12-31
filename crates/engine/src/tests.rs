@@ -24706,3 +24706,65 @@ fn a_set_screw_in_a_hole_into_a_cross_bore_follows_the_plate() {
     let z = joint["a"]["frame"]["origin"][2].as_f64().unwrap_or(f64::NAN);
     assert!((z - 8.0).abs() < 1e-6, "the screw stays at z = {z}");
 }
+
+/// A script that drills holes one after another evaluates them together before the first, and
+/// leaves the design, the replies and the errors the commands leave one by one (#17793).
+#[test]
+fn a_script_of_solids_clear_of_each_other_is_evaluated_ahead() {
+    let plate = json!({"command": "solid.box", "params": {"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0]}});
+    let hole = |i: usize| {
+        let (x, y) = (8.0 + 10.0 * (i % 9) as f64, 8.0 + 11.0 * (i / 9) as f64);
+        json!({"command": "solid.cylinder", "params": {"base": [x, y, -1], "radius": 2.5, "height": 12, "operation": "cut"}})
+    };
+    let steps: Vec<Value> = std::iter::once(plate).chain((0..24).map(hole)).collect();
+    let mut ahead = Session::default();
+    // (a reply says how long its command took)
+    let untimed = |mut reply: Value| {
+        reply.as_object_mut().unwrap().remove("ms");
+        reply
+    };
+    let replies: Vec<Value> = ahead.run_script(&json!(steps)).unwrap().into_iter().map(untimed).collect();
+    // The bodies between were not made: nothing asked for them.
+    let unmade = ahead.model.results.iter().flat_map(|r| &r.state.bodies).filter(|b| !b.body.is_made()).count();
+    assert!(unmade >= 20, "{unmade}");
+    let mut alone = Session::default();
+    let one_by_one: Vec<Value> = steps.iter().map(|c| untimed(alone.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap())).collect();
+    assert_eq!(replies, one_by_one);
+    // The offered results stay the same for the run, so no command goes through the timeline twice.
+    assert!(ahead.evaluations <= alone.evaluations, "{} {}", ahead.evaluations, alone.evaluations);
+    assert_eq!(serde_json::to_value(&*ahead.doc).unwrap(), serde_json::to_value(&*alone.doc).unwrap());
+    for (a, b) in ahead.model.results.iter().zip(&alone.model.results) {
+        assert_eq!(a.fingerprint(), b.fingerprint(), "{}", a.name);
+        assert!(a.state.bodies[0].body.try_record().unwrap() == b.state.bodies[0].body.try_record().unwrap(), "{}", a.name);
+    }
+    // Each command is a step of its own to undo, and what is left holds.
+    for s in [&mut ahead, &mut alone] {
+        run(s, "edit.undo", json!({}));
+        run(s, "edit.undo", json!({}));
+    }
+    assert_eq!(ahead.doc.features.len(), alone.doc.features.len());
+    assert!(
+        ahead.model.results.last().unwrap().state.bodies[0].body.try_record().unwrap()
+            == alone.model.results.last().unwrap().state.bodies[0].body.try_record().unwrap()
+    );
+
+    // A host that checks commands is asked about each of them once.
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut hosted = Session::default();
+    let count = asked.clone();
+    hosted.set_command_check(Some(std::sync::Arc::new(move |_, _, _| {
+        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    })));
+    hosted.run_script(&json!(steps)).unwrap();
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), steps.len());
+
+    // One that misses fails where it did, with the holes before it kept.
+    let mut steps = steps;
+    steps[15] = json!({"command": "solid.cylinder", "params": {"base": [500, 0, 0], "radius": 2.5, "height": 12, "operation": "cut"}});
+    let (mut ahead, mut alone) = (Session::default(), Session::default());
+    let said = ahead.run_script(&json!(steps)).map_err(|e| e.to_string());
+    let one = steps.iter().try_for_each(|c| alone.execute(c["command"].as_str().unwrap(), &c["params"]).map(drop)).map_err(|e| e.to_string());
+    assert_eq!(said.is_err(), one.is_err(), "{said:?} {one:?}");
+    assert_eq!(ahead.doc.features.len(), alone.doc.features.len());
+}

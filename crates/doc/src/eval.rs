@@ -17,6 +17,8 @@ mod state_steps;
 pub use state_steps::BodyStep;
 #[path = "eval_plane_trim.rs"]
 mod plane_trim;
+#[path = "eval_together.rs"]
+mod together;
 
 pub(crate) use placed_mesh::MeshCell;
 use placed_mesh::MeshRead;
@@ -3373,7 +3375,7 @@ impl ModelState {
                 Some(x) => {
                     b.key = x.key;
                     b.names = x.names.clone();
-                    b.bytes = if x.bytes > 0 { x.bytes } else { b.body.retained_bytes() };
+                    b.bytes = if x.bytes > 0 || !b.body.is_made() { x.bytes } else { b.body.retained_bytes() };
                     if b.feature == feature && !b.envelope && !touched.contains(&b.name) {
                         touched.push(b.name.clone());
                     }
@@ -3387,13 +3389,17 @@ impl ModelState {
                     // ([`Model::adopt`]), was stamped with this key when it was made: it keeps the
                     // names it was saved with, as the whole state taken back does, since its record
                     // holds no lineage to trace them from again.
-                    let saved = b.key == stamped && b.lineage().is_none() && b.names.is_saved();
+                    let step = b.step_made().cloned();
+                    let saved = b.key == stamped && step.is_none() && b.lineage().is_none() && b.names.is_saved();
                     b.key = stamped;
                     if saved {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = match step {
+                            Some(step) => crate::naming::NameCell::of_step(origin.clone(), step),
+                            None => crate::naming::NameCell::traced(Some(origin.clone()), b.lineage()),
+                        };
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -3419,7 +3425,8 @@ impl ModelState {
                         }
                         b.imported = crate::appearance::ImportedLook::of(old);
                     }
-                    b.bytes = b.body.retained_bytes();
+                    // (0, counted each time it is asked, for one that grows once something reads it)
+                    b.bytes = if b.body.is_made() { b.body.retained_bytes() } else { 0 };
                 }
             }
         }
@@ -3995,6 +4002,8 @@ impl EvalCache {
     /// drops what no longer fits. `held` counts the units the design's states hold now, and
     /// `moved` are those that left it or joined it since the last call: the ones to charge again.
     fn charge_display(&mut self, held: release::HeldDisplay, moved: Vec<usize>) {
+        self.states.charge_made();
+        self.changes.charge_made();
         let live = |id| held.holds(id);
         self.states.charge_display(live, moved.iter().copied());
         self.changes.charge_display(live, moved);
@@ -4557,6 +4566,8 @@ struct Store<V> {
     /// The units of opposite hands by the cell they are made in ([`HeldUnit::cells`]): charged
     /// again when the cell joins or leaves the design.
     in_cell: ByAddress<Vec<usize>>,
+    /// The values that hold bodies not made yet ([`Store::charge_made`]).
+    waiting: std::collections::BTreeSet<u64>,
 }
 
 /// The hash of an address: one multiplication. Results are put and let go of with every body of
@@ -4601,6 +4612,8 @@ struct Stored<V> {
     /// bytes of them it is charged, counted in `bytes` ([`Store::charge_display`]).
     units: Vec<usize>,
     display_bytes: usize,
+    /// The bodies it holds that were not made yet when it was charged ([`Store::charge_made`]).
+    unmade: Vec<Body>,
 }
 
 /// A display unit values in a [`Store`] hold, the values holding it, and the one charged for it
@@ -4646,6 +4659,7 @@ impl<V: Clone> Store<V> {
             units: Default::default(),
             dirty: Default::default(),
             in_cell: Default::default(),
+            waiting: Default::default(),
         }
     }
 
@@ -4666,6 +4680,7 @@ impl<V: Clone> Store<V> {
         let old = self.map.remove(&key)?;
         self.by_worth.remove(&(old.worth.to_bits(), key));
         self.bytes = self.bytes.saturating_sub(old.bytes);
+        self.waiting.remove(&key);
         self.unhold(key, &old.units);
         Some(old)
     }
@@ -4708,10 +4723,48 @@ impl<V: Clone> Store<V> {
                 id
             })
             .collect();
-        self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0 });
+        self.map.insert(key, Stored { value, bytes, ms, worth, units, display_bytes: 0, unmade: Vec::new() });
         self.bytes = self.bytes.saturating_add(bytes);
         self.by_worth.insert((worth.to_bits(), key));
         self.trim();
+    }
+
+    /// The value at `key` holds the bodies of `unmade` that are not made yet: it is charged for
+    /// each once something has read it ([`Store::charge_made`]).
+    fn hold_unmade(&mut self, key: u64, unmade: impl Iterator<Item = Body>) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        e.unmade = unmade.filter(|b| !b.is_made()).collect();
+        if !e.unmade.is_empty() {
+            self.waiting.insert(key);
+        }
+    }
+
+    /// Charges the values for the bodies made since they were put: one made together with other
+    /// features' costs nothing until something reads it, and all of its record from then on.
+    fn charge_made(&mut self) {
+        for key in std::mem::take(&mut self.waiting) {
+            let Some(e) = self.map.get_mut(&key) else { continue };
+            let before = std::mem::size_of::<Body>();
+            let made: usize = e.unmade.extract_if(.., |b| b.is_made()).map(|b| b.retained_bytes().saturating_sub(before)).sum();
+            if !e.unmade.is_empty() {
+                self.waiting.insert(key);
+            }
+            if made > 0 {
+                let bytes = e.bytes.saturating_add(made);
+                self.recharge(key, bytes);
+            }
+        }
+        self.trim();
+    }
+
+    /// The value at `key` holds `bytes` now: its worth follows its new size from the same floor.
+    fn recharge(&mut self, key: u64, bytes: usize) {
+        let Some(e) = self.map.get_mut(&key) else { return };
+        let worth = (e.worth - worth_per_byte(e.ms, e.bytes) + worth_per_byte(e.ms, bytes)).max(0.0);
+        self.by_worth.remove(&(e.worth.to_bits(), key));
+        self.bytes = self.bytes.saturating_sub(e.bytes).saturating_add(bytes);
+        (e.bytes, e.worth) = (bytes, worth);
+        self.by_worth.insert((worth.to_bits(), key));
     }
 
     /// Lets go of the hold the value at `key` had on display units `units`: a unit it paid for
@@ -4827,11 +4880,8 @@ impl<V: Clone> Store<V> {
                 let Some(e) = self.map.get_mut(&key) else { continue };
                 let display_bytes = e.display_bytes.saturating_add(on).saturating_sub(off);
                 let bytes = e.bytes.saturating_sub(e.display_bytes).saturating_add(display_bytes);
-                let worth = (e.worth - worth_per_byte(e.ms, e.bytes) + worth_per_byte(e.ms, bytes)).max(0.0);
-                self.by_worth.remove(&(e.worth.to_bits(), key));
-                self.bytes = self.bytes.saturating_sub(e.bytes).saturating_add(bytes);
-                (e.bytes, e.display_bytes, e.worth) = (bytes, display_bytes, worth);
-                self.by_worth.insert((worth.to_bits(), key));
+                e.display_bytes = display_bytes;
+                self.recharge(key, bytes);
             }
             self.trim();
         }
@@ -5035,7 +5085,10 @@ impl CacheEntry {
                     m.pin_import(self.feature, k, change, bytes);
                 } else {
                     let display = change.state.display_units();
+                    let mut unmade = Vec::new();
+                    change.state.each_body(|b| unmade.extend((!b.body.is_made()).then(|| b.body.clone())));
                     m.changes.put_with_display(k, change, bytes, ms, &display);
+                    m.changes.hold_unmade(k, unmade.into_iter());
                 }
             }
             let total_bytes = self.bytes.saturating_add(pinned_bytes);
@@ -5043,7 +5096,9 @@ impl CacheEntry {
             // `Store::put` keeps at least one entry, which would otherwise retain an entire
             // superseded timeline through `NamingOrigin::before`.
             if pinned_bytes == 0 || total_bytes <= m.states.budget {
+                let state = whole.state.clone();
                 m.states.put_with_display(self.key, whole, total_bytes, ms, &display);
+                m.states.hold_unmade(self.key, state.bodies.iter().map(|b| b.body.clone()));
             }
         }
     }
@@ -5256,6 +5311,11 @@ impl ChainGrid2 {
 }
 
 impl ModelState {
+    /// Whether a body of it is known to lack a step ([`Model::drops_lost_steps`]).
+    fn lost_a_step(&self) -> bool {
+        self.bodies.iter().any(ModelBody::lost_a_step)
+    }
+
     /// Rough heap footprint of this state's own containers (`ModelBody` slots and metadata
     /// collections, the Rebuild Surface and Surface from Net reports among them: each state holds
     /// its own copy of those maps), excluding shared `Body` geometry and `SolvedSketch` payloads.
@@ -5790,6 +5850,12 @@ pub struct Model {
     /// The [`Document::body_components`] the components on the results' bodies were stamped from
     /// ([`Stamps`]); `None` when unknown.
     stamped_records: Option<BTreeMap<String, u64>>,
+    /// The features of a saved model whose bodies were never made on their own (#17793), and how
+    /// far each body reaches: they are taken as the run they were made in, not evaluated again.
+    pub(crate) saved_steps: std::collections::HashMap<u64, f64>,
+    /// No features are made together any more: some could not be made on their own after all
+    /// ([`Model::drops_lost_steps`]).
+    in_turn: bool,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -10822,7 +10888,8 @@ fn names_alone(b: &ModelBody, f: &Feature) -> bool {
     if matches!(f.kind, FeatureKind::Move { .. }) || independent_solid(f) {
         return true;
     }
-    b.lineage().map_or(b.names.is_saved(), |l| exact(&l))
+    // (made with others: every face of it comes from the body or from a tool with named faces)
+    b.step_made().is_some() || b.lineage().map_or(b.names.is_saved(), |l| exact(&l))
 }
 
 /// Whether `f`'s geometric face-naming fallback (`crate::naming::geometric_names`) reads only
@@ -14547,11 +14614,38 @@ impl Model {
     /// ([`Document::runs_on`]).
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
+        let _ = self.drops_lost_steps();
         doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
+        // A feature that read such a body was evaluated on one that lacks a step.
+        if self.drops_lost_steps() {
+            doc.runs_on.run(|| kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor)));
+        }
         // An import with no result now (its evaluation was stopped or failed, or it is suppressed)
         // keeps what it had for the next one.
         let results = &self.results;
         self.import_digests.last.retain(|id, _| results.iter().find(|r| r.id == *id).is_none_or(|r| !r.stands()));
+    }
+
+    /// Whether a feature made together with others could not be made when its body was read
+    /// ([`kernel::StepsAhead::lost_a_step`]). The results are then let go of, and every feature is
+    /// evaluated on its own from now on, which gives the one that fails its error.
+    fn drops_lost_steps(&mut self) -> bool {
+        if self.in_turn || !self.results.iter().any(|r| r.state.lost_a_step()) {
+            return false;
+        }
+        self.in_turn = true;
+        self.results.clear();
+        self.rolled_results.retain(|_, (_, _, r)| !r.state.lost_a_step());
+        self.primed.retain(|p| !p.results.values().any(|r| r.state.lost_a_step()));
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.states.retain(|e| !e.state.lost_a_step());
+            cache.changes.retain(|c| {
+                let mut lost = false;
+                c.state.each_body(|b| lost |= b.lost_a_step());
+                !lost
+            });
+        }
+        true
     }
 
     /// Each import of this model as it was evaluated ([`LastImport`]), where its result stands.
@@ -14786,8 +14880,11 @@ impl Model {
         let mut let_go: Vec<(usize, kernel::KernelForms)> = Vec::new();
         // The last step's values with driven dimensions, taken again while its tables hold.
         let mut driven_step: Option<DrivenStep> = None;
+        // Cuts and joins that do not touch each other, made in one operation (#17793).
+        let mut runs = together::Runs::default();
         'pass: loop {
             if let Some(refused) = back.take() {
+                runs.clear();
                 let s = refused.saved;
                 start = refused.index;
                 state = s.state;
@@ -15377,6 +15474,30 @@ impl Model {
                 if prefetched_use.is_some() {
                     hit_relative = true;
                 }
+                let as_one = if reused.is_some()
+                    || prefetched_use.is_some()
+                    || validation != kernel::Validation::EachFeature
+                    || self.preview != PreviewRigor::Off
+                    || self.in_turn
+                    || stepper.is_some()
+                    || has_driven
+                    || !moved.is_empty()
+                {
+                    None
+                } else {
+                    // Up to a feature a check refused, and to one whose own result still stands.
+                    let stops = |j: usize, g: &Feature| {
+                        j >= marker
+                            || checks.refused_at(j).is_some()
+                            || carried.as_ref().is_some_and(|c| c.id == g.id)
+                            || (reuse && self.results.get(j).is_some_and(|r| r.id == g.id && !r.unkept))
+                    };
+                    let saved = |j: usize| {
+                        let old = self.results.get(j).filter(|r| unkept && r.unkept && !r.unkept_error)?;
+                        self.saved_steps.get(&old.id).map(|&size| together::SavedStep { size, ms: old.ms, used: old.results })
+                    };
+                    runs.take(i, &state, unkept, || together::Plan::from(eval_doc, vals, perr, i, &state, validation, stops, saved))
+                };
                 // Each feature computed is a profiler span named after its kind, with its id and
                 // name: the spans it runs (a STEP import's) are inside it on this thread (#22473).
                 let _feature_span = solidcraft_profile::span("feature", f.kind.type_name()).arg("feature", f.id).arg("name", &f.name);
@@ -15467,6 +15588,7 @@ impl Model {
                     matches!(&f.kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty()).then(|| warning.clone());
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
+                    None if as_one.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
                     None if was_refused && !retry_refused => {
                         let refused = refused.clone().map(|x| (x.error, x.warning, x.import_report, x.repair));
@@ -15710,7 +15832,13 @@ impl Model {
                 // bodies that check runs on: the bodies as its steps left them.
                 let check_warning = split_input_warning.clone().unwrap_or_else(|| warning.clone());
                 let checked_bodies: Option<Vec<Body>> = records.then(|| next.bodies.iter().map(|b| b.body.clone()).collect());
-                if r.is_ok() && cached.is_none() {
+                let shared_ms = as_one.as_ref().map(|t| t.ms);
+                if let Some(taken) = as_one.filter(|_| r.is_ok()) {
+                    taken.apply(&mut next, f);
+                }
+                // (one made with others leaves the one body one piece without a cavity, so there is
+                // nothing to say of it, and reading it would make it)
+                if r.is_ok() && cached.is_none() && shared_ms.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
                     let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
@@ -15743,7 +15871,7 @@ impl Model {
                     (Some(c), _) => c.ms,
                     (None, Some(x)) if retry_refused => x.ms + ms_since(t0),
                     (None, Some(x)) => x.ms,
-                    (None, None) => ms_since(t0),
+                    (None, None) => shared_ms.unwrap_or(0.0) + ms_since(t0),
                 };
                 // What it used, as the evaluation that made it did when it was taken from one.
                 let results = match &cached {
@@ -15864,7 +15992,12 @@ impl Model {
                             }
                         }
                         // A window opening the design can show what is built so far.
+                        // (not a body made with others, which showing it would make)
+                        let shown = state.bodies.iter().all(|b| b.body.is_made());
                         watched.offer_with(i + 1, || {
+                            if !shown {
+                                return None;
+                            }
                             if let Some(s) = stepper.as_mut() {
                                 s.flush(&state);
                             }
@@ -25063,6 +25196,29 @@ fn hole_placement_length_in_design_unit(f: &Feature) -> bool {
 /// when it was placed by its centre (#14487).
 fn box_low_corner(at: Vec3, size: Vec3, centred: bool) -> Vec3 {
     if centred { at - size * 0.5 } else { at }
+}
+
+/// The body a Box or a Cylinder feature draws, before it is joined to or cut from anything.
+fn block_or_rod(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Traced> {
+    let certified = |op: &Operation| matches!(op, Operation::NewBody | Operation::Join);
+    let tool = match &f.kind {
+        FeatureKind::Box { corner, length, width, height, operation, centred, turn } => {
+            let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
+            let pivot = point(vals, corner)?;
+            let corner = box_low_corner(pivot, s, *centred);
+            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
+            crate::lineage::box_tool(if certified(operation) { b.with_box_certificate(f.id)? } else { b })
+        }
+        FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
+            let axis = direction(vals, axis, "axis")?;
+            let base = cylinder_base(vals, st, f, base, axis)?;
+            let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
+            let b = kernel::cylinder(base, axis, radius, height)?;
+            crate::lineage::cylinder_tool(if certified(operation) { b.with_cylinder_certificate(f.id)? } else { b })
+        }
+        _ => return Err(DocError::Invalid(format!("{} is no box or cylinder", f.name))),
+    };
+    Ok(tool.with_recipe(tool_recipe_in(doc, f, vals, st)))
 }
 
 /// A box turned by `turn` about `pivot` (its stored point), as a moved or pasted box keeps its
@@ -46367,22 +46523,8 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Box { corner, length, width, height, operation, centred, turn } => {
-            let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let pivot = point(vals, corner)?;
-            let corner = box_low_corner(pivot, s, *centred);
-            let b = turned_box(kernel::box_solid(corner, corner + s)?, pivot, turn.as_ref())?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_box_certificate(f.id)? } else { b };
-            let tool = crate::lineage::box_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
-            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
-        }
-        FeatureKind::Cylinder { base, axis, radius, height, operation, .. } => {
-            let axis = direction(vals, axis, "axis")?;
-            let base = cylinder_base(vals, st, f, base, axis)?;
-            let (radius, height) = (val(vals, radius, Kind::Length)?, val(vals, height, Kind::Length)?);
-            let b = kernel::cylinder(base, axis, radius, height)?;
-            let b = if matches!(operation, Operation::NewBody | Operation::Join) { b.with_cylinder_certificate(f.id)? } else { b };
-            let tool = crate::lineage::cylinder_tool(b).with_recipe(tool_recipe_in(doc, f, vals, st));
+        FeatureKind::Box { operation, .. } | FeatureKind::Cylinder { operation, .. } => {
+            let tool = block_or_rod(doc, vals, f, st)?;
             warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, vec![tool], *operation, &[]))
         }
         FeatureKind::Sphere { center, radius, operation } => {

@@ -1605,6 +1605,7 @@ impl<'a> SheetBefore<'a> {
         let made = match &mb.made {
             Made::Before => None,
             Made::Traced(l) => Some(l.as_ref()),
+            Made::Step(step) => Some(step.lineage()?.as_ref()),
             Made::Unknown => return None,
         };
         Some(SheetBefore { name: &mb.name, body: &mb.body, model: mb, faces: mb.body.face_count(), parts, made })
@@ -2146,6 +2147,8 @@ pub(crate) enum Made {
     Before,
     /// Made or changed by the feature, with this lineage.
     Traced(Arc<Lineage>),
+    /// Changed by the feature in one operation with others, with a lineage made when read.
+    Step(Arc<crate::lineage_steps::Step>),
 }
 
 impl crate::ModelBody {
@@ -2168,8 +2171,9 @@ impl crate::ModelBody {
         remade.support_frame = self.support_frame.clone();
         // A surface stays a surface through a change to its shape (#21969). One read from a file
         // that closes on itself is a surface by its record alone, which holds nothing inside, and
-        // the change may rebuild it around material (#40402).
-        remade.sheet = self.sheet || self.is_closed_sheet();
+        // the change may rebuild it around material (#40402). A body nothing has made yet is a step
+        // of a solid, and asking it would make it (#17793).
+        remade.sheet = self.sheet || (self.body.is_made() && self.is_closed_sheet());
         remade
     }
 
@@ -2188,6 +2192,7 @@ impl crate::ModelBody {
         let lineage = match &self.made {
             Made::Before => Some(Lineage::of(&self.body, Operand::Body(self.name.clone()))),
             Made::Traced(l) => Some(l.as_ref().clone()),
+            Made::Step(step) => step.lineage().map(|l| l.as_ref().clone()),
             Made::Unknown => None,
         };
         Traced { body: self.body.clone(), lineage, recipe: None }
@@ -2209,10 +2214,24 @@ impl crate::ModelBody {
         Traced { body: self.body.clone(), lineage, recipe: None }
     }
 
+    /// The step that made this body in one operation with other features', when one did.
+    pub(crate) fn step_made(&self) -> Option<&Arc<crate::lineage_steps::Step>> {
+        match &self.made {
+            Made::Step(step) => Some(step),
+            Made::Traced(_) | Made::Before | Made::Unknown => None,
+        }
+    }
+
+    /// Whether it was made together with others' and one of them could not be made since.
+    pub(crate) fn lost_a_step(&self) -> bool {
+        self.step_made().is_some_and(|step| step.steps.ahead.lost_a_step())
+    }
+
     /// The lineage a feature left this body with, when it made or changed it with one.
     pub(crate) fn lineage(&self) -> Option<Arc<Lineage>> {
         match &self.made {
             Made::Traced(l) => Some(l.clone()),
+            Made::Step(step) => step.lineage().cloned(),
             Made::Before | Made::Unknown => None,
         }
     }
