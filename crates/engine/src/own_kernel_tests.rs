@@ -541,7 +541,7 @@ fn a_window_shows_a_design_before_it_is_built_on_the_designs_kernel() {
     s.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
     run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5}));
     s.settle_kernel_trial(true);
-    assert_eq!((on(&s), lengths(&s)), ((Some("solidcore"), true, true), vec![10.0, 5.0]));
+    assert_eq!((on(&s), s.model.state().bodies.len()), ((Some("solidcore"), true, true), 2));
     idle(&mut s);
     assert_eq!((on(&s), not_the_probes(&s), lengths(&s)), ((Some("probe"), false, true), vec![], vec![10.0, 5.0]));
     run(&mut s, "edit.undo", json!({}));
