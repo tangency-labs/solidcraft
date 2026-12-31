@@ -2616,6 +2616,10 @@ const SPLIT_PLACE: &str = "piece:";
 /// No face name has this form.
 const SPLIT_PICKED: &str = "picked";
 
+/// The form of the record of a piece picked by a point where several planes cut at once: its side of each,
+/// `+` where the plane's normal points, as in `sides:+-` ([`trim_name_record`]). No face name has this form.
+const SPLIT_SIDES: &str = "sides:";
+
 /// The piece of `parts`, what Split Body `f` cut `source` into, that keeps the body's name (#39553),
 /// with what [`crate::Feature::name_kept_by`] records of it. The first time it is the largest. From
 /// then on it is the piece the record names, whatever an upstream edit does to the sizes. `None`
@@ -2699,6 +2703,52 @@ pub(crate) fn split_pick_record(parts: &[Traced], source: &crate::ModelBody, bef
 pub(crate) fn trim_pick_record(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Option<Vec<(u64, String)>> {
     let face = own_face(&faces_of_parts(parts, source, before), at)?;
     Some(vec![(source.feature, face), (source.feature, SPLIT_PICKED.into())])
+}
+
+/// [`split_pick_record`] where several planes cut at once, into `parts` on the sides `pieces` give. The place of
+/// a piece in that list is another one once the body reaches past a further plane, so it is known by its
+/// sides. Where several are on the same ones, a third entry has a face of the body that only this one of them
+/// has, and without such a face there is no record.
+pub(crate) fn trim_name_record(
+    parts: &[Traced],
+    pieces: &[crate::PlaneTrimPiece],
+    source: &crate::ModelBody,
+    before: &crate::ModelState,
+    at: usize,
+) -> Option<Vec<(u64, String)>> {
+    let sides = sides_entry(pieces.get(at)?);
+    let (first, beside) = parts_on_sides(parts, pieces, &sides)?;
+    let face = if beside.len() > 1 { Some(own_face(&faces_of_parts(beside, source, before), at.checked_sub(first)?)?) } else { None };
+    let entries = [sides, SPLIT_PICKED.into()].into_iter().chain(face);
+    Some(entries.map(|entry| (source.feature, entry)).collect())
+}
+
+/// [`picked_split_piece`] where several planes cut at once ([`trim_name_record`]).
+pub(crate) fn picked_trim_piece(
+    parts: &[Traced],
+    pieces: &[crate::PlaneTrimPiece],
+    source: &crate::ModelBody,
+    before: &crate::ModelState,
+    f: &crate::Feature,
+) -> Option<usize> {
+    let (first, beside) = parts_on_sides(parts, pieces, picked_piece(f)?)?;
+    match f.name_kept_by.as_deref()?.get(2) {
+        Some((_, face)) => Some(first + recorded_split_piece(beside, source, before, face)?),
+        None => Some(first).filter(|_| beside.len() == 1),
+    }
+}
+
+/// How a record gives the sides of `piece` ([`SPLIT_SIDES`]).
+fn sides_entry(piece: &crate::PlaneTrimPiece) -> String {
+    let sides: String = piece.sides.iter().map(|side| if *side { '+' } else { '-' }).collect();
+    format!("{SPLIT_SIDES}{sides}")
+}
+
+/// The `parts` on the sides that `entry` gives, which are listed one after another, and the place of the first.
+fn parts_on_sides<'a>(parts: &'a [Traced], pieces: &[crate::PlaneTrimPiece], entry: &str) -> Option<(usize, &'a [Traced])> {
+    let first = pieces.iter().position(|piece| sides_entry(piece) == entry)?;
+    let count = pieces.iter().filter(|piece| sides_entry(piece) == entry).count();
+    Some((first, parts.get(first..first + count)?))
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in

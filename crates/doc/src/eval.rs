@@ -45263,7 +45263,7 @@ fn eval_feature_kind(
                     }
                 } else {
                     let (mut parts, mut pieces) = plane_trim::preview_pieces(cells)?;
-                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())?;
+                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), Some(&pieces))?;
                     if let Some(ordered) = pieces.get_mut(..=first) {
                         ordered.rotate_right(1);
                     }
@@ -45518,7 +45518,7 @@ fn eval_feature_kind(
             let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
             let as_ordered = by_solid.get() && keep_name_at.is_none();
             if !as_ordered
-                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())? != 0
+                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), None)? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
             {
                 sheets.swap(0, 1);
@@ -51051,27 +51051,39 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 /// the place it had: the piece that was at the saved `point` when it was picked
 /// ([`crate::lineage::picked_split_piece`]), the one there now where that is not recorded or, without a
 /// point, the piece [`crate::lineage::kept_split_piece`] finds. It is noted in `st` for the session to store.
+/// Where several planes cut at once, `by_planes` gives the sides each piece is on.
 fn put_name_keeping_piece_first(
     st: &mut ModelState,
     f: &Feature,
     source: &ModelBody,
     parts: &mut [Traced],
     point: Option<&crate::Position>,
+    by_planes: Option<&[crate::PlaneTrimPiece]>,
 ) -> Result<usize> {
     let (at, record) = if let Some(point) = point {
-        let at = match crate::lineage::picked_split_piece(parts, source, st, f) {
+        let picked = match by_planes {
+            Some(pieces) => crate::lineage::picked_trim_piece(parts, pieces, source, st, f),
+            None => crate::lineage::picked_split_piece(parts, source, st, f),
+        };
+        let at = match picked {
             Some(at) => at,
             None => named_split_piece(parts, point.0)?,
         };
-        (at, crate::lineage::split_pick_record(parts, source, st, at))
+        let record = match by_planes {
+            Some(pieces) => crate::lineage::trim_name_record(parts, pieces, source, st, at),
+            None => Some(crate::lineage::split_pick_record(parts, source, st, at)),
+        };
+        (at, record)
     } else {
         let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
-        (at, vec![record])
+        (at, Some(vec![record]))
     };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);
     }
-    st.name_kept_by.insert(f.id, record);
+    if let Some(record) = record {
+        st.name_kept_by.insert(f.id, record);
+    }
     Ok(at)
 }
 
