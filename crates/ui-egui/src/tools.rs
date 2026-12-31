@@ -83,6 +83,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "select.components",
+            reason: "it selects at once, from the component given or the selection",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "inspect.section.curves",
             reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
         })
