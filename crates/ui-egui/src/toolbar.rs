@@ -4978,14 +4978,14 @@ mod header_report_tests {
             h.settle();
             std::fs::read_to_string(&target).unwrap()
         };
-        let red = |text: &str| text.contains("1.,0.,0.") && text.contains("COLOUR_RGB(");
         let plain = export(&mut h, false);
         assert_eq!(export(&mut h, true), plain, "greyed out: a click leaves it off");
         h.app.run("appearance.identification_color", json!({"body":"Box","color":"#ff0000"})).unwrap();
         assert_eq!(export(&mut h, false), plain, "a mark alone changes nothing");
         let marked = export(&mut h, true);
         let colours = |text: &str| text.lines().filter(|line| line.contains("COLOUR_RGB(")).map(str::to_owned).collect::<Vec<_>>();
-        assert!(colours(&marked) != colours(&plain) && colours(&marked).iter().all(|line| red(line)), "{:?}", colours(&marked));
+        assert_eq!(colours(&plain).len(), 1);
+        assert!(matches!(colours(&marked).as_slice(), [line] if line.ends_with(",1.0,0.0,0.0);")), "{:?}", colours(&marked));
         assert_eq!(export(&mut h, false), plain, "it starts off each time");
         h.app.preferences.cadmpeg_export = true;
         assert_eq!(export(&mut h, true), marked);
