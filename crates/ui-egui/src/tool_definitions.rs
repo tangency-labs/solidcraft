@@ -131,7 +131,9 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             vec![field, Field::toggle("tangent", "ui.continuity_tangent", tangent).with_help(tr!("ui.draft_tangent_tip"))]
         }
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
-        Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
+        Kind::TangentPlane { angle } if d.extra.contains_key("reference") || d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => {
+            vec![Field::expr("angle", "Angle", angle, "")]
+        }
         Kind::PathPlane { t, chain, lie_along, .. } => vec![
             Field::expr("position", "Position (0 to 1)", t, ""),
             Field::binary("orientation", "ui.orientation", lie_along, ["ui.path_plane_across", "ui.path_plane_along"]),

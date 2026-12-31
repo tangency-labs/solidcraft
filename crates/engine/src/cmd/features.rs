@@ -8341,6 +8341,9 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
 
 /// Read the same plane in Mirror execution and its read-only body-contact preview.
 pub(crate) fn mirror_plane(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::PlaneRef> {
+    if let Some(saved) = saved_plane(s, p.get("plane"), cmd, "plane")? {
+        return Ok(saved);
+    }
     match p.get("plane").filter(|value| value.get("face").is_some()) {
         Some(face) => super::sketch::face::capture(s, face, cmd),
         None => plane_param(s, p.get("plane"), cmd),
@@ -9050,6 +9053,25 @@ pub(crate) fn explicit_plane(o: &Value, origin: Vec3) -> Option<cad_values::Plan
     }
 }
 
+/// The plane the feature being redefined holds, for a plane given with `saved: true`: Edit Feature
+/// sends where the plane is with it while no other is picked, so the reference stays as it is rather
+/// than its face being found again from a point, which could be another part's (#44890). Outside a
+/// redefinition (a preview) the plane is read where it is given.
+fn saved_plane(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::PlaneRef>> {
+    use solidcraft_doc::PlaneRef;
+    let Some(id) = s.redefining.filter(|_| v.and_then(|v| v.get("saved")).and_then(Value::as_bool) == Some(true)) else { return Ok(None) };
+    // The feature is redefined in its own component, whose frame the plane is held in.
+    let held = s.doc.feature(id).and_then(|f| match (&f.kind, cmd) {
+        (FeatureKind::ConstructionPlane { plane }, "construct.plane.offset") => match plane.support().unreversed().0 {
+            PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } => Some((**base).clone()),
+            _ => None,
+        },
+        (FeatureKind::Mirror { plane, .. }, "solid.mirror") => Some(plane.clone()),
+        _ => None,
+    });
+    held.map(Some).ok_or_else(|| bad(cmd, format!("`{key}`: the feature being edited holds no such plane to keep (`saved`)")))
+}
+
 /// A plane reference from a parameter: an origin plane, a construction plane (by name or
 /// feature id; kept by name, so the feature follows the plane when it changes), or an
 /// explicit plane `{origin, x_dir, y_dir}` / `{origin, normal}`. Every command that takes a
@@ -9163,9 +9185,18 @@ fn plane_offset(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(centred)) => *centred,
         Some(_) => return Err(bad(cmd, "`centred` must be true or false")),
     };
-    if let Some(face) = p.get("base").filter(|b| b.get("face").is_some()) {
-        let base = if centred { super::sketch::face::capture_centred(s, face, cmd)? } else { super::sketch::face::capture(s, face, cmd)? };
-        super::sketch::face::capture_positions(s, &base)?;
+    let captured = match saved_plane(s, p.get("base"), cmd, "base")? {
+        Some(saved) => Some(saved),
+        None => match p.get("base").filter(|b| b.get("face").is_some()) {
+            Some(face) => {
+                let base = if centred { super::sketch::face::capture_centred(s, face, cmd)? } else { super::sketch::face::capture(s, face, cmd)? };
+                super::sketch::face::capture_positions(s, &base)?;
+                Some(base)
+            }
+            None => None,
+        },
+    };
+    if let Some(base) = captured {
         let mut plane = offset(base);
         if let PlaneRef::ThroughPoint { point, .. } = &mut plane {
             // The captured face is local already; only the separately picked point is world geometry.

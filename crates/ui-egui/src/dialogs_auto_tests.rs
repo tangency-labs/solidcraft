@@ -273,6 +273,110 @@ fn edit_feature_changes_a_planes_method_and_keeps_what_is_built_on_it() {
     assert!((height("Upper") - 30.0).abs() < 1e-6, "the offset plane follows: {}", height("Upper"));
 }
 
+/// #44890: a Midplane being edited sends the faces it was made from only while they are its picks.
+/// Changed to Offset Plane it builds on the face its row shows; back at Midplane with other faces
+/// picked, it lies between those.
+#[test]
+fn a_midplane_changed_to_another_method_and_back_goes_by_its_picks() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"corner":[100,0,0],"operation":"new","body_name":"Tall"})).unwrap();
+    let made = json!({"a":{"face":[20,15,20]},"b":{"face":[20,15,0]},"name":"Mid"});
+    let mid = h.app.run("construct.plane.midplane", made).unwrap()["feature"].as_u64().unwrap();
+    let face = |app: &SolveApp, x: f64, z: f64| crate::dialogs::face_sel(&app.session, Vec3::new(x, 15.0, z)).unwrap();
+    let ok = |app: &mut SolveApp, d: &Dialog| {
+        let (command, params) = apply_commands(app, d).expect("it builds").remove(0);
+        app.session.execute(&command, &params).unwrap();
+        solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|p| p.1 == "Mid").unwrap().2.origin.z
+    };
+    let edit = |app: &SolveApp| crate::dialogs::for_feature(app, mid, None).unwrap();
+
+    let mut d = edit(&h.app);
+    set_method(&h.app, &mut d, "construct.plane.offset");
+    d.inputs[0].items = vec![face(&h.app, 120.0, 40.0)];
+    sync(&h.app, &mut d);
+    set_method(&h.app, &mut d, "construct.plane.midplane");
+    assert_eq!(d.command(), Some("construct.plane.midplane"));
+    let (top, tall) = (face(&h.app, 20.0, 20.0), face(&h.app, 120.0, 40.0));
+    for (row, pick) in [tall, top].into_iter().enumerate() {
+        if d.inputs[row].items != [pick.clone()] {
+            d.active = row;
+            d.pick(&h.app.session, pick);
+        }
+    }
+    let z = ok(&mut h.app, &d);
+    assert!((z - 30.0).abs() < 1e-6, "between the faces picked now, not at {z}");
+
+    let mut d = edit(&h.app);
+    set_method(&h.app, &mut d, "construct.plane.offset");
+    assert_eq!(d.command(), Some("construct.plane.offset"));
+    assert!(!d.inputs[0].items.is_empty(), "one of its faces is the base");
+    ok(&mut h.app, &d);
+    let f = h.app.session.doc.feature(mid).unwrap();
+    assert!(
+        matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { plane: solidcraft_engine::doc::PlaneRef::Offset { .. } }),
+        "{:?}",
+        f.kind
+    );
+}
+
+/// #44890: a fixed point refers to nothing, so no pick carries it: changed to another method and
+/// back, the point's own method has it again, and Automatic leaves a plane through one as it is.
+#[test]
+fn a_fixed_point_is_there_again_when_its_method_is() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let pin = h.app.run("construct.point.vertex", json!({"point":{"point":[5,0,50]},"name":"Pin"})).unwrap()["feature"].as_u64().unwrap();
+    let points = json!({"a":{"point":[5,0,50]},"b":{"vertex":[40,0,20]},"c":{"vertex":[40,30,20]},"name":"Three"});
+    let three = h.app.run("construct.plane.three_points", points).unwrap()["feature"].as_u64().unwrap();
+    let edit = |app: &SolveApp, id: u64| crate::dialogs::for_feature(app, id, None).unwrap();
+    let point = |app: &SolveApp| solidcraft_engine::view::construction_points(&app.session).into_iter().find(|p| p.0 == pin).unwrap().2;
+    let plane = |app: &SolveApp| {
+        let plane = solidcraft_engine::view::construction_planes(&app.session).into_iter().find(|p| p.1 == "Three").unwrap().2;
+        (plane.origin, plane.normal())
+    };
+    let ok = |app: &mut SolveApp, d: &Dialog| {
+        let (command, params) = apply_commands(app, d).expect("it builds").remove(0);
+        app.session.execute(&command, &params).unwrap();
+    };
+    let (point_was, plane_was) = (point(&h.app), plane(&h.app));
+    let mut d = edit(&h.app, pin);
+    set_method(&h.app, &mut d, "construct.point.average");
+    set_method(&h.app, &mut d, "construct.point.vertex");
+    ok(&mut h.app, &d);
+    assert!(point(&h.app).dist(point_was) < 1e-6, "{:?}", point(&h.app));
+    let mut d = edit(&h.app, three);
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.three_points"));
+    ok(&mut h.app, &d);
+    let now = plane(&h.app);
+    assert!(now.0.dist(plane_was.0) < 1e-6 && now.1.dist(plane_was.1) < 1e-6, "{plane_was:?} -> {now:?}");
+}
+
+/// #44890: an Offset Plane on a face of a turned part, edited from the design's root: Automatic
+/// leaves it an Offset Plane on the face it has.
+#[test]
+fn automatic_leaves_an_offset_plane_of_a_placed_part_as_it_is() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].clone();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"operation":"new"})).unwrap();
+    let made = json!({"base":{"face":[40,15,10]},"offset":"5 mm","name":"Datum"});
+    let datum = h.app.run("construct.plane.offset", made).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[0,300,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    let kind = |app: &SolveApp| app.session.doc.feature(datum).unwrap().kind.clone();
+    let before = kind(&h.app);
+    let mut d = crate::dialogs::for_feature(&h.app, datum, None).unwrap();
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.offset"));
+    let (command, params) = apply_commands(&h.app, &d).expect("it builds").remove(0);
+    h.app.session.execute(&command, &params).unwrap();
+    assert!(kind(&h.app) == before, "{before:?} -> {:?}", kind(&h.app));
+}
+
 /// #30164: Automatic in a construction plane's Edit Feature form hands the method back to the
 /// picks, as in the Plane tool: with its rows cleared, three corners picked make the same
 /// feature a plane through three points.

@@ -4134,6 +4134,9 @@ impl Dialog {
         if self.active == 0 && matches!(self.kind, Kind::OffsetPlane { .. }) {
             self.extra.remove("keep_origin");
         }
+        if matches!((&self.kind, self.active), (Kind::OffsetPlane { .. }, 0) | (Kind::Mirror, 1)) {
+            self.extra.remove(KEPT_PLANE);
+        }
         if self.active == 1 {
             coil_diameter_from_pick(s, &mut self.kind, &sel);
         }
@@ -6904,8 +6907,11 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
             _ => None,
         };
     }
-    if matches!(d.kind, Kind::TangentPlane { .. }) && index == 2 {
-        return Some("point");
+    if matches!(d.kind, Kind::TangentPlane { .. }) {
+        return ["face", "reference", "point"].get(index).copied();
+    }
+    if matches!(d.kind, Kind::Midplane { .. }) {
+        return ["a", "b"].get(index).copied();
     }
     // An edited Plane at Angle's saved fixed plane goes once another Plane is picked (#29494).
     if matches!(d.kind, Kind::AnglePlane { .. }) && index == 0 {
@@ -7133,6 +7139,8 @@ fn pick_text(
                 })
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
+        } else if stored_reference.is_some_and(|v| v.get("saved").is_some()) {
+            tr!("ui.pattern_saved_reference").into()
         } else if stored_reference.is_some()
             && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
@@ -7140,7 +7148,9 @@ fn pick_text(
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
-        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+        } else if stored_reference.is_some()
+            && (PATTERN_REFERENCE_LABELS.contains(&inp.label) || matches!(d.kind, Kind::Midplane { .. } | Kind::TangentPlane { .. }))
+        {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
         } else if custom_axis || stored_reference.is_some() {
             tr!("dialog.custom_axis").into()
@@ -13833,7 +13843,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     need(1, "the mirror plane")?;
                     let target = d.editing.and_then(|(id, _)| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
                     match sels(d, 1).first() {
-                        Some(sel @ Sel::Face { .. }) => crate::sketch_attachment_ui::face_plane(app, sel),
+                        Some(sel @ Sel::Face { .. }) => kept_plane(d, 1).or_else(|| crate::sketch_attachment_ui::face_plane(app, sel)),
                         Some(Sel::Plane { name, feature }) => {
                             Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))))
                         }
@@ -14038,7 +14048,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                             base["fixed"] = json!(true);
                             base
                         }
-                        pick => plane_arg(app, pick)?,
+                        pick => match kept_plane(d, 0) {
+                            Some(kept) => kept,
+                            None => plane_arg(app, pick)?,
+                        },
                     }
                 }
             };
@@ -14124,10 +14137,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("mesh.section_stack", p)
         }
         Kind::Midplane { other_bisector } => {
-            need(0, "the first plane")?;
-            need(1, "the second plane")?;
-            let a = plane_arg(app, sels(d, 0).first())?;
-            let b = plane_arg(app, sels(d, 1).first())?;
+            // A reopened plane keeps each saved side until another is picked (#44890).
+            let side = |i: usize, key: &str, what: &str| match d.extra.get(key) {
+                Some(saved) => Ok(saved.clone()),
+                None => need(i, what).and_then(|()| plane_arg(app, sels(d, i).first())),
+            };
+            let (a, b) = (side(0, "a", "the first plane")?, side(1, "b", "the second plane")?);
             let mut p = json!({"a": a, "b": b});
             if *other_bisector {
                 p["other_bisector"] = json!(true);
@@ -14219,12 +14234,16 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::AnglePlane { direction_only, .. } if one_line_angle_plane(s, d) => angle_plane_from_line(app, d, *direction_only)?,
         Kind::TangentPlane { .. } => {
-            need(0, "a curved face")?;
-            let face = construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?;
-            let mut p = match sels(d, 1).first() {
-                Some(reference) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
+            // A reopened plane keeps its saved face and reference until another is picked (#44890).
+            let face = match d.extra.get("face") {
+                Some(saved) => saved.clone(),
+                None => construct_ref(app, sels(d, 0).first().ok_or("pick a curved face")?)?,
+            };
+            let mut p = match (d.extra.get("reference"), sels(d, 1).first()) {
+                (Some(saved), _) => json!({"face": face, "reference": saved}),
+                (None, Some(reference)) => json!({"face": face, "reference": plane_arg(app, Some(reference))?}),
                 // A null `angle` keeps the descriptor's angle out: it turns the plane from a reference.
-                None => json!({"face": face, "angle": null}),
+                (None, None) => json!({"face": face, "angle": null}),
             };
             // A reopened plane keeps its saved point until another is picked.
             match (d.extra.get("point"), sels(d, 2).first()) {
@@ -15331,7 +15350,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
-            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" || k == KEPT_PLANE {
                 continue;
             }
             // An edited Plane at Angle's saved pivot goes with its pick (above), or not at all.
@@ -16935,6 +16954,19 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
     }
 }
 
+/// Input `index` of a reopened plane keeps `reference`, its saved face or plane placed in the world
+/// as the command reads it, until another is picked (#44890): found again from its point, it could be
+/// another part's face. The pick only shows it, and is left out where none is found.
+fn keep_saved_plane_pick(s: &Session, d: &mut Dialog, index: usize, reference: &solidcraft_engine::doc::construct::GeoRef) {
+    let Some(key) = stored_input_reference_key(d, index) else { return };
+    let Ok(saved) = serde_json::to_value(reference) else { return };
+    let _world = WorldRefill::start();
+    if let Some(input) = d.inputs.get_mut(index) {
+        input.items = geo_sel(s, reference).into_iter().collect();
+    }
+    d.extra.insert(key.into(), saved);
+}
+
 /// Parting Draft's picked plane (`inputs`' first pick) as its command takes it; `None` with
 /// none picked. An origin plane picked is the one shown, as Mirror takes it: the design's XY in a
 /// moved component is not that component's own XY. `editing`, the feature being edited.
@@ -17052,8 +17084,42 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
     }
 }
 
-fn refill_offset_base(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef) {
-    refill_plane_input(s, d, component, base, 0, "base");
+/// A picked face as the plane of a reopened Offset Plane or Mirror `f`: the command keeps the one saved
+/// until another is picked (#44890), since from its point another part's face could be found. The pick
+/// shows the face there, where the feature's part is now, and is left out where there is none.
+fn keep_saved_face_plane(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, plane: &PlaneRef, index: usize, key: &str) {
+    let PlaneRef::Face { at, plane: made, .. } = plane else { return };
+    let vals = s.doc.evaluation_values();
+    let state = s.model.state();
+    let now = s.doc.resolve_attached_plane(&vals, plane, f.component, &state, &state).unwrap_or(*made);
+    let mut saved = fixed_plane_value(&feature_frame(s, f.component), &now);
+    saved["saved"] = json!(true);
+    let shown = {
+        let _world = WorldRefill::start();
+        face_sel(s, solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *at))
+    };
+    match shown.as_ref().and_then(|pick| serde_json::to_value(pick).ok()) {
+        Some(pick) => d.extra.insert(KEPT_PLANE.into(), json!({"pick": pick, "plane": saved})),
+        None => d.extra.insert(key.into(), saved),
+    };
+    if let Some(input) = d.inputs.get_mut(index) {
+        input.items = shown.into_iter().collect();
+    }
+}
+
+/// The face pick that shows the saved plane of an edited Offset Plane or Mirror, and that plane.
+const KEPT_PLANE: &str = "kept_plane";
+
+/// The saved plane as the command takes it, while row `index` still holds the pick that shows it.
+fn kept_plane(d: &Dialog, index: usize) -> Option<Value> {
+    let kept = d.extra.get(KEPT_PLANE)?;
+    let pick = serde_json::to_value(sels(d, index).first()?).ok()?;
+    kept.get("plane").filter(|_| kept.get("pick") == Some(&pick)).cloned()
+}
+
+fn refill_offset_base(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, base: &PlaneRef) {
+    refill_plane_input(s, d, f.component, base, 0, "base");
+    keep_saved_face_plane(s, d, f, base, 0, "base");
     // A face plane made before planes took the face's middle keeps its origin while the same
     // face stays picked (`centred: false`), so an edit leaves it, and what is on it, in place.
     if let PlaneRef::Face { centred: false, .. } = base
@@ -18454,6 +18520,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 }
             }
             refill_plane_input(s, &mut d, f.component, plane, 1, "plane");
+            keep_saved_face_plane(s, &mut d, &f, plane, 1, "plane");
             // Body copies are a new body or joined to their source; a feature replay keeps its own operation.
             if !as_features {
                 d.extra.insert("combine".into(), json!(combine));
@@ -18796,12 +18863,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
         FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, .. } } => {
             let mut d = start("construct.plane.offset")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            refill_offset_base(s, &mut d, f.component, base);
+            refill_offset_base(s, &mut d, &f, base);
             d
         }
         FeatureKind::ConstructionPlane { plane: PlaneRef::ThroughPoint { base, point } } => {
             let mut d = start("construct.plane.offset")?;
-            refill_offset_base(s, &mut d, f.component, base);
+            refill_offset_base(s, &mut d, &f, base);
             let frame = feature_frame(s, f.component);
             if let Some(inp) = d.inputs.get_mut(1) {
                 // Face lookup during refill takes stored coordinates; the displayed point is world-space.
@@ -18975,14 +19042,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { .. } } => {
             let mut d = start("construct.plane.tangent")?;
             d.kind = Kind::simple_restore(&f.kind)?;
-            if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, face).into_iter().collect();
-            }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = reference.as_deref().and_then(|r| geo_sel(s, r)).into_iter().collect();
+            for input in d.inputs.iter_mut().take(2) {
+                input.items.clear();
             }
             // The saved point, placed in the world as the command reads it, is what is sent until
             // another is picked; its pick shows it. What is selected fills none in.
@@ -18991,6 +19055,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { face, reference, .. } } = &world {
+                keep_saved_plane_pick(s, &mut d, 0, face);
+                if let Some(reference) = reference {
+                    keep_saved_plane_pick(s, &mut d, 1, reference);
+                }
+            }
             if let FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { point: Some(point), .. } } = &world
                 && let Ok(saved) = serde_json::to_value(point)
                 && let Some(inp) = d.inputs.get_mut(2)
@@ -19001,14 +19071,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, other_bisector, .. } } => {
+        FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { other_bisector, .. } } => {
             let mut d = start("construct.plane.midplane")?;
             d.kind = Kind::Midplane { other_bisector: *other_bisector };
-            if let Some(inp) = d.inputs.first_mut() {
-                inp.items = geo_sel(s, a).into_iter().collect();
-            }
-            if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = geo_sel(s, b).into_iter().collect();
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            if let FeatureKind::ConstructionPlane { plane: PlaneRef::Midplane { a, b, .. } } = &world {
+                keep_saved_plane_pick(s, &mut d, 0, a);
+                keep_saved_plane_pick(s, &mut d, 1, b);
             }
             d
         }

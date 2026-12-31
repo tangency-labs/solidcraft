@@ -60,12 +60,21 @@ impl KeptMethods {
         self.0.iter().find(|(id, ..)| *id == method).map(|(_, kind, extra)| (kind, extra))
     }
 
-    /// `w`'s values, kept for its method when the window leaves it.
+    /// `w`'s values, kept for its method when the window leaves it. A saved reference that a pick
+    /// shows goes with that pick (`Auto::saved`), so it is not kept here; a fixed one goes with none.
     fn keep(&mut self, w: &Dialog) {
         let Some(method) = w.command() else { return };
         if !matches!(w.kind, Kind::ConstructAuto { .. }) {
             self.0.retain(|(id, ..)| *id != method);
-            self.0.push((method, w.kind.clone(), w.extra.clone()));
+            let mut extra = w.extra.clone();
+            for (i, _) in w.inputs.iter().enumerate().filter(|(_, input)| w.editing.is_some() && !input.multi && !input.items.is_empty()) {
+                if let Some(key) = super::stored_input_reference_key(w, i)
+                    && !extra.get(key).is_some_and(fixed)
+                {
+                    extra.remove(key);
+                }
+            }
+            self.0.push((method, w.kind.clone(), extra));
         }
     }
 }
@@ -141,8 +150,11 @@ fn ask(app: &SolveApp, d: &mut Dialog, asked: Option<&'static str>) {
     // with their saved references.
     let rows = d.editing.is_some().then(|| carried(d));
     let Some(a) = &mut d.auto else { return };
-    if let Some((picks, saved)) = rows {
+    if let Some((picks, mut saved)) = rows {
         a.picks = picks;
+        // Those of the methods before stay, for when a row holds their pick again.
+        let before = std::mem::take(&mut a.saved);
+        saved.extend(before.into_iter().filter(|(shown, _)| !a.picks.contains(shown)));
         a.saved = saved;
     }
     a.asked = asked;
@@ -199,7 +211,7 @@ pub(super) fn for_edit(d: &mut Dialog) {
     if !solidcraft_engine::cmd::is_construct_tool(tool) || !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
         return;
     }
-    let picks = d.items();
+    let picks = placed_picks(d);
     let saved = carried(d).1;
     d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method), saved, kept: KeptMethods::default() });
 }
@@ -234,6 +246,13 @@ fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
     (picks, saved)
 }
 
+/// The picks of `d` that say what it is built on: all but those that only show a fixed point or plane.
+fn placed_picks(d: &Dialog) -> Vec<Sel> {
+    let shows_fixed = |i: usize| super::stored_input_reference_key(d, i).and_then(|key| d.extra.get(key)).is_some_and(fixed);
+    let rows = d.inputs.iter().take(d.support_count()).enumerate();
+    rows.filter(|(i, input)| input.multi || !shows_fixed(*i)).flat_map(|(_, input)| input.items.iter().cloned()).collect()
+}
+
 /// Whether a saved reference is a fixed point or plane: a place, not a reference to anything.
 fn fixed(reference: &Value) -> bool {
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
@@ -245,19 +264,47 @@ fn fixed(reference: &Value) -> bool {
     }
 }
 
-/// Give each row of `d` that holds one of `saved`'s picks that pick's saved reference, as Edit
-/// Feature filled the rows of the method the feature was made with.
+/// Leave each one-pick row of `d` the saved reference of the pick it holds now, and no other: what
+/// the window kept for a method can belong to a pick taken out or replaced since. A reference with
+/// no pick to show it stays while its row is empty.
+fn settle_saved(d: &mut Dialog, was: &Dialog, saved: &[(Sel, Value)]) {
+    for i in 0..d.inputs.len() {
+        let Some(key) = super::stored_input_reference_key(d, i) else { continue };
+        let Some(input) = d.inputs.get(i).filter(|input| !input.multi) else { continue };
+        let Some(item) = input.items.first() else {
+            if d.extra.get(key).is_some_and(|kept| saved.iter().any(|(_, reference)| reference == kept)) {
+                d.extra.remove(key);
+            }
+            continue;
+        };
+        if let Some((_, reference)) = saved.iter().find(|(shown, _)| shown == item) {
+            // The base of an Offset Plane or a Plane at Angle is a plane, not the reference another
+            // method saves: its pick is sent.
+            let base = matches!(d.kind, Kind::OffsetPlane { .. } | Kind::AnglePlane { .. }) && key == "base";
+            let other = base && d.extra.get(key) != Some(reference);
+            if other {
+                d.extra.remove(key);
+            } else {
+                d.extra.insert(key.into(), reference.clone());
+            }
+            continue;
+        }
+        let same = was.command() == d.command() && was.inputs.get(i).is_some_and(|w| w.items.first() == Some(item));
+        if !same {
+            d.extra.remove(key);
+        }
+    }
+}
+
+/// Give each row of several picks in `d` that holds one of `saved`'s that pick's saved reference, as
+/// Edit Feature filled the rows of the method the feature was made with ([`settle_saved`] does the
+/// rows of one pick).
 fn keep_saved(d: &mut Dialog, saved: &[(Sel, Value)]) {
     for i in 0..d.inputs.len() {
         let Some(key) = super::stored_input_reference_key(d, i) else { continue };
-        let Some(input) = d.inputs.get(i) else { continue };
-        let multi = input.multi;
+        let Some(input) = d.inputs.get(i).filter(|input| input.multi) else { continue };
         for sel in input.items.clone() {
             let Some((_, reference)) = saved.iter().find(|(shown, _)| *shown == sel) else { continue };
-            if !multi {
-                d.extra.insert(key.into(), reference.clone());
-                continue;
-            }
             let Ok(shown) = serde_json::to_value(&sel) else { continue };
             for (k, value) in [(key.to_string(), reference.clone()), (super::saved_rows_key(key), shown)] {
                 match d.extra.get_mut(&k) {
@@ -280,7 +327,7 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         return;
     }
     // Local frame references never choose the plane construction method.
-    let items: Vec<_> = d.inputs.iter().take(d.support_count()).flat_map(|i| i.items.iter().cloned()).collect();
+    let items = placed_picks(d);
     if !a.dirty && items == a.placed {
         return;
     }
@@ -357,7 +404,32 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
     for inp in &mut d.inputs {
         inp.items.clear();
     }
-    place(&app.session, &mut d, picks, good).then_some(d)
+    // An Edit Feature form's rows send the references saved for the picks they hold.
+    let edited = was.filter(|w| w.editing.is_some()).and_then(|w| Some((w, w.auto.as_ref()?)));
+    let settled = |d: &Dialog| {
+        let mut d = d.clone();
+        if let Some((w, a)) = edited {
+            settle_saved(&mut d, w, &a.saved);
+        }
+        d
+    };
+    let fits = |d: &Dialog| if edited.is_some() { good(&settled(d)) } else { good(d) };
+    // Asked again with the picks it has: its rows stay, with a fixed point or plane among them.
+    if let Some((w, _)) = edited.filter(|(w, _)| w.command() == Some(spec.id) && w.support_count() == d.support_count()) {
+        let is_fixed = |i: usize| super::stored_input_reference_key(w, i).and_then(|key| w.extra.get(key)).is_some_and(fixed);
+        let rows = w.inputs.iter().take(w.support_count()).enumerate();
+        let held: Vec<&Sel> = rows.filter(|(i, _)| !is_fixed(*i)).flat_map(|(_, input)| &input.items).collect();
+        if held.len() == picks.len() && picks.iter().all(|pick| held.contains(&pick)) {
+            let mut same = d.clone();
+            for (input, row) in same.inputs.iter_mut().zip(w.inputs.iter().take(w.support_count())) {
+                input.items = row.items.clone();
+            }
+            if fits(&same) {
+                return Some(settled(&same));
+            }
+        }
+    }
+    place(&app.session, &mut d, picks, &fits).then(|| settled(&d))
 }
 
 /// The window of the method asked for in the Type row, where one was; else the first method's
@@ -432,7 +504,7 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     if let Some(w) = was.filter(|w| w.command() != d.command()) {
         kept.keep(w);
     }
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved, kept });
+    d.auto = Some(Auto { tool, placed: placed_picks(&d), picks, dirty: false, asked, saved, kept });
     d
 }
 
