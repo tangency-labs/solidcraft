@@ -16,6 +16,11 @@ use crate::Session;
 /// design is evaluated here, up to the last such split and once. A split that is suppressed, rolled back or
 /// fails stays open.
 pub(crate) fn settle(s: &mut Session) {
+    // In a run of edits that is evaluated at its end, the model is the one from before the run: it has the
+    // piece of a pick the run has edited since. What was open before the run is stored by now.
+    if s.deferred_dirty {
+        return;
+    }
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let open = |s: &Session| -> Vec<(usize, u64)> {
         let features = s.doc.features.iter().enumerate().take(marker);
@@ -81,7 +86,7 @@ pub(crate) type SplitPicksAsked = BTreeSet<u64>;
 /// Split Body `new` is `old` edited: where the pick is another one, or where the tool is no longer the one the
 /// piece was recorded for, the point decides again. A plane that only moved keeps its sides, so the piece
 /// that was picked stays the picked one.
-pub(super) fn after_edit(s: &Session, old: &Feature, new: &mut Feature) {
+pub(super) fn after_edit(s: &mut Session, old: &Feature, new: &mut Feature) {
     let (FeatureKind::Split { keep_name_at: was, plane_trim: had, .. }, FeatureKind::Split { keep_name_at: now, plane_trim: has, .. }) =
         (&old.kind, &new.kind)
     else {
@@ -89,21 +94,25 @@ pub(super) fn after_edit(s: &Session, old: &Feature, new: &mut Feature) {
     };
     let kept = |trim: &Option<solidcraft_doc::PlaneTrim>| trim.as_ref().and_then(|trim| trim.keep_piece.clone());
     let same_pick = was == now && kept(had) == kept(has);
-    // The one piece a trim keeps is known by a face of the body, whichever way its planes look.
-    let same_sides = now.is_none() || keeps_sides(s, old, &new.kind);
-    if !same_pick || !same_sides {
+    let by_point = now.is_some() || kept(has).is_some_and(|piece| piece.at.is_some());
+    if !same_pick || (by_point && !keeps_sides(s, old, &new.kind)) {
         new.name_kept_by = Some(Vec::new());
     }
 }
 
 /// Whether the tool of `new` cuts as that of `old` does, each side still on its side: the same tool, or planes
 /// that look the same way.
-fn keeps_sides(s: &Session, old: &Feature, new: &FeatureKind) -> bool {
+fn keeps_sides(s: &mut Session, old: &Feature, new: &FeatureKind) -> bool {
     let (mut was, mut now) = (old.kind.clone(), new.clone());
     let (before, after) = (take_planes(&mut was), take_planes(&mut now));
     if was != now || before.len() != after.len() {
         return false;
     }
+    if before == after {
+        return true;
+    }
+    // A plane can be one that an edit before this one, in the same run, turned over.
+    s.flush_deferred_edits();
     let values = s.doc.evaluation_values();
     let state = s.model.state_before(old.id);
     let normal = |plane: &PlaneRef| s.doc.resolve_plane_in(&values, plane, 0, old.component, Some(&state)).ok().map(|plane| plane.normal());

@@ -61,17 +61,22 @@ fn set(s: &mut Session, name: &str, mm: f64) {
     run(s, "parameters.change", json!({"name": name, "expression": format!("{mm} mm")}));
 }
 
-/// The fork of width W = 40 with its right prong kept, picked at x = 32.
-fn fork() -> Session {
+/// The fork of width W = 40, split across its prongs with the choice `pick`.
+fn fork_split(pick: Value) -> Session {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     run(&mut s, "solid.box", json!({"length": "W", "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
     let gap = json!({"corner": ["W/2-2", -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
     run(&mut s, "solid.box", gap);
-    let across = json!([{"origin": [0, 10, 0], "normal": [0, 1, 0]}]);
-    let kept = json!({"sides": [false], "at": [32, 5, 5]});
-    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": across, "trim_piece": kept, "name": "Split"}));
+    let mut params = json!({"body": "Fork", "trim_planes": [{"origin": [0, 10, 0], "normal": [0, 1, 0]}], "name": "Split"});
+    params.as_object_mut().unwrap().append(&mut pick.as_object().unwrap().clone());
+    run(&mut s, "solid.split_body", params);
     s
+}
+
+/// The fork with its right prong kept, picked at x = 32.
+fn fork() -> Session {
+    fork_split(json!({"trim_piece": {"sides": [false], "at": [32, 5, 5]}}))
 }
 
 fn right_prong(w: f64) -> [(&'static str, [f64; 3]); 1] {
@@ -200,4 +205,133 @@ fn a_pasted_split_keeps_the_piece_its_original_has() {
     let state = s.model.state();
     let named: Vec<f64> = state.bodies.iter().filter(|b| b.feature == pasted).map(|b| b.measure().unwrap().volume).collect();
     assert!(named.len() == 1 && (named[0] - 9000.0).abs() < 1e-6, "{named:?}");
+}
+
+/// The bar of length L cut by the planes x = 30 and x = 120 at once, `Bar` picked at `at`.
+fn bar_cut_twice(l: f64, at: Value) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": format!("{l} mm")}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "L", "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
+    let across = json!([plane(json!(30), 1), plane(json!(120), 1)]);
+    run(&mut s, "solid.split_body", json!({"body": "Bar", "trim_planes": across, "keep_name_at": at, "name": "Split"}));
+    s
+}
+
+/// Several planes at once: the pieces of all sides are in one list, and once the bar reaches past x = 120 its end is
+/// the first of them. The picked piece is the one on its sides of the planes, whatever its place is.
+#[test]
+fn a_piece_picked_between_planes_stays_when_another_side_gains_one() {
+    let end = |name: &'static str| (name, [9000.0, 120.0, 0.0]);
+    let middle = |name: &'static str, l: f64| (name, [300.0 * (l.min(120.0) - 30.0), 30.0, 0.0]);
+    let left = |name: &'static str| (name, [9000.0, 0.0, 0.0]);
+    let steps = |s: &mut Session, what: &str, at_100: &[(&str, [f64; 3])], at_150: &[(&str, [f64; 3])]| {
+        for l in [100.0, 150.0, 100.0, 150.0] {
+            set(s, "L", l);
+            let want = if l < 120.0 { at_100 } else { at_150 };
+            has(s, &format!("{what}, L = {l}"), want);
+            has(&from_text(s), &format!("{what}, L = {l}, reopened"), want);
+        }
+    };
+    let of_the_left = [left("Bar"), middle("Bar (1)", 100.0)];
+    let of_the_left_long = [left("Bar"), end("Bar (1)"), middle("Bar (2)", 150.0)];
+    let of_the_middle = [middle("Bar", 100.0), left("Bar (1)")];
+    let of_the_middle_long = [middle("Bar", 150.0), end("Bar (1)"), left("Bar (2)")];
+    for made in [100.0, 150.0] {
+        let mut s = bar_cut_twice(made, json!([10, 15, 5]));
+        steps(&mut s, &format!("left piece, made at {made}"), &of_the_left, &of_the_left_long);
+        let mut s = bar_cut_twice(made, json!([60, 15, 5]));
+        steps(&mut s, &format!("middle piece, made at {made}"), &of_the_middle, &of_the_middle_long);
+    }
+}
+
+/// Both prongs are on the same side of the plane: the picked one is told by a face only it has.
+#[test]
+fn a_prong_picked_for_the_name_stays_picked() {
+    let mut s = fork_split(json!({"keep_name_at": [32, 5, 5]}));
+    for w in [40.0, 80.0, 40.0, 80.0] {
+        set(&mut s, "W", w);
+        for (when, s) in [("live", &s), ("reopened", &from_text(&s))] {
+            let all = bodies(s);
+            assert_eq!(all.len(), 3, "W = {w}, {when}: {all:?}");
+            let [(_, want)] = right_prong(w);
+            assert!(all[0].0 == "Fork" && all[0].1.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "W = {w}, {when}: {all:?}");
+        }
+    }
+}
+
+/// The one piece a trim keeps stays the picked one when the plane moves. With the plane turned over its side is the
+/// other half of the fork, and the point, which decides again, lies outside that: the edit is refused and
+/// nothing changes. The rest of the fork has the picked prong's outer face too.
+#[test]
+fn a_trim_plane_turned_over_does_not_keep_what_is_across_it() {
+    let across = |y: &str, x_dir: [i32; 3], y_dir: [i32; 3]| {
+        let plane = json!({"type": "placed", "origin": ["0", y, "0"], "x_dir": x_dir, "y_dir": y_dir});
+        json!({"feature": "Split", "set": {"plane_trim": {"planes": [plane]}}})
+    };
+    let mut s = fork();
+    let refused = s.execute("timeline.edit", &across("10", [1, 0, 0], [0, 0, 1]));
+    assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("can no longer be identified")), "{refused:?}");
+    has(&s, "refused", &right_prong(40.0));
+    set(&mut s, "W", 80.0);
+    has(&s, "W = 80", &right_prong(80.0));
+    run(&mut s, "timeline.edit", across("12", [0, 0, 1], [1, 0, 0]));
+    has(&s, "plane moved", &[("Fork", [120.0 * 38.0, 42.0, 0.0])]);
+}
+
+/// A run of edits that is evaluated at its end picks as the same edits one by one do: a split put on a plane that
+/// the run turned over goes by its point, and a pick the run edits is not taken for the one from before it.
+#[test]
+fn a_run_of_edits_picks_as_the_edits_one_by_one() {
+    let edit = |s: &mut Session, feature: &str, set: Value| {
+        run(s, "timeline.edit", json!({"feature": feature, "set": set}));
+    };
+    for deferred in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
+        run(&mut s, "construct.plane.offset", json!({"name": "Middle", "base": "YZ", "offset": 30}));
+        let turning = json!({"name": "Turning", "base": "Middle", "axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "angle": "0 deg"});
+        run(&mut s, "construct.plane.at_angle", turning);
+        run(&mut s, "solid.split_body", json!({"body": "Bar", "plane": plane(json!(30), 1), "keep_name_at": [60, 15, 5], "name": "Split"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Bar"], "translate": [0, 0, 50], "name": "Lift"}));
+        s.set_defer_edit_refreshes(deferred);
+        edit(&mut s, "Turning", json!({"plane": {"angle": "180 deg"}}));
+        s.set_defer_edit_refreshes(false);
+        edit(&mut s, "Split", json!({"plane": {"type": "construction", "name": "Turning"}}));
+        has(&s, &format!("on the turned plane, deferred {deferred}"), &right_lifted(30.0));
+
+        let mut s = bar(json!([60, 15, 5]));
+        s.set_defer_edit_refreshes(deferred);
+        edit(&mut s, "Split", json!({"keep_name_at": [10, 15, 5]}));
+        s.set_defer_edit_refreshes(false);
+        edit(&mut s, "Box", json!({"height": "10 mm"}));
+        has(&s, &format!("picked again, deferred {deferred}"), &left_lifted(30.0));
+        edit(&mut s, "Split", json!({"plane.origin": [70, 0, 0]}));
+        has(&s, &format!("picked again and moved, deferred {deferred}"), &left_lifted(70.0));
+    }
+}
+
+/// Two arcs of a tube have all their faces from the same faces of it, so nothing tells the picked one and the point
+/// goes on deciding. That is looked for once, also where the edit runs on a copy the session takes over, as in the
+/// window. A copy with another design brings nothing of this one: its ids are other features.
+#[test]
+fn a_pick_nothing_tells_is_looked_for_once() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "H", "expression": "10 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 12, "height": "H", "body_name": "Tube", "name": "Rod"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": "H", "operation": "cut", "targets": ["Tube"], "name": "Bore"}));
+    let across = json!([{"origin": [0, -5, 0], "normal": [0, 1, 0]}, {"origin": [0, 5, 0], "normal": [0, 1, 0]}]);
+    let kept = json!({"sides": [true, false], "at": [11, 0, 5]});
+    run(&mut s, "solid.split_body", json!({"body": "Tube", "trim_planes": across, "trim_piece": kept, "name": "Split"}));
+    let split = s.doc.features.iter().find(|f| f.name == "Split").unwrap().id;
+    let mut copy = s.scratch();
+    set(&mut copy, "H", 12.0);
+    assert!(copy.split_picks_asked.contains(&split));
+    s.accept_computed(copy).unwrap();
+    assert!(s.split_picks_asked.contains(&split));
+    let all = bodies(&s);
+    assert!(all.len() == 1 && all[0].1[1] > 8.0, "{all:?}");
+    let mut copy = s.scratch();
+    run(&mut copy, "file.new", json!({}));
+    s.accept_computed(copy).unwrap();
+    assert!(s.split_picks_asked.is_empty());
 }
