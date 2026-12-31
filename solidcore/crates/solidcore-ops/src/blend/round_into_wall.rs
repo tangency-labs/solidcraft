@@ -68,10 +68,14 @@
 //! (tangency-labs/solidcraft#41015) A post's seam that ends a hair beside where its foot will
 //! leave the face for the blend cuts an edge of a few hundredths of a millimetre or less there,
 //! and the boolean that gives the post back fails on it. So where the seam of a wall standing on
-//! a face beside the picked edges ends within the blend's band on that face, the steps are taken
-//! on the part with that seam turned away ([`seams_out_of_the_band`]), and the seam is put back on
-//! what they built, which must still be a valid solid. Where no seam ends there, or a wall is too
-//! narrow for its seam to leave the band, the part is taken as it is.
+//! a face beside the picked edges ends within the blend's band on that face, nearer the band's
+//! edge (where the foot leaves the face) than the picked edge, the steps are taken on the part
+//! with that seam turned away ([`seams_out_of_the_band`]), and the seam is put back on what they
+//! built, which must still be a valid solid. Where no seam ends there, or a wall is too narrow
+//! for its seam to leave the band, the part is taken as it is. So is it where the seam ends nearer
+//! the picked edge: at a touch its end is the vertex the foot shares with the picked edge, which
+//! the plan reads the touch from, and short of one it lies in the middle of the span the band
+//! covers, far from both places where the foot is left.
 
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::chain_seams::{
@@ -510,8 +514,9 @@ struct SeamsAway {
 
 /// (tangency-labs/solidcraft#41015) A copy of `body` with the seam of each cylinder standing on
 /// a face of the picked `edges` (through `order`) turned away, where it ends on that face within
-/// `size` of one of them ([`seam_turns_out_of_band`]): in the band the blend takes, where the wall
-/// will meet it. `None` where there is no such seam, or the seams cannot be read or turned.
+/// `size` of one of them and farther than half of it ([`seam_turns_out_of_band`]): at the edge of
+/// the band the blend takes, where the wall's foot will leave the face. `None` where there is no
+/// such seam, or the seams cannot be read or turned.
 ///
 /// # Errors
 /// Cancellation and the session running out of fuel.
@@ -578,10 +583,11 @@ fn turned_away(
             return Ok(Ok(None));
         }
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        let walls: Vec<_> = turns.iter().map(|&(wall, _)| wall).collect();
         let turned = turn_seams(k, b, turns)?;
         // a wall narrower than the band has no place for its seam out of it: the part is taken
         // as it is
-        if seam_ends_in_band(k, b, &picked, size)? {
+        if seam_ends_in_band(k, b, &picked, size, &walls)? {
             return Ok(Ok(None));
         }
         let now: Option<Vec<usize>> = picked
@@ -641,8 +647,8 @@ fn with_seams_back(away: &SeamsAway, made: &[usize], options: BlendOptions) -> R
 /// last answer to the refusal ([`LastWalls`]); `None` where none of them is planned. `pieces`:
 /// which edges are blended where the cut parts a picked one ([`Pieces`]).
 ///
-/// (tangency-labs/solidcraft#41015) Built with the walls' seams that end in the blend's band
-/// turned away, where there are any ([`seams_out_of_the_band`]); `None`, `body` untouched, too
+/// (tangency-labs/solidcraft#41015) Built with the walls' seams that end at the edge of the
+/// blend's band turned away, where there are any ([`seams_out_of_the_band`]); `None`, `body` untouched, too
 /// where the result is no valid solid with them put back.
 ///
 /// # Errors

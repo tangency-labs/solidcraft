@@ -46,7 +46,7 @@
 //! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
 //! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
-//! | [`seam_turns_out_of_band`] | a cylinder standing on a face beside a blend whose seam ends in the blend's band there, turned so its seam is as far from its vertices as it goes (solidcraft#41015) |
+//! | [`seam_turns_out_of_band`] | a cylinder standing on a face beside a blend whose seam ends at the edge of the blend's band there, turned so its seam is as far from its vertices as it goes (solidcraft#41015) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -76,8 +76,11 @@
 //! turned onto a surface another face already lies on, so [`seams_back`] finds only the turned faces.
 //!
 //! The turns of [`seam_turns_out_of_band`] wait for no failure: the blend beside a wall built from
-//! the part without it meets the wall wherever the band does, so a seam that ends there is turned
-//! before the first step.
+//! the part without it leaves the wall's foot where the band's edge crosses it, so a seam that ends
+//! nearer that edge than the picked one is turned before the first step. A seam that ends nearer
+//! the picked edge stays: at a touch its end is the vertex the foot shares with the picked edge,
+//! which the plan of that blend reads the touch from, and short of one it ends in the middle of the
+//! span the band covers, as far from where the foot is left as it goes.
 //!
 //! The gap's window reads an ellipse's (a circle's) arc from its vertices, and any other chain
 //! edge by its own interval on its curve: an edge across the start of a closed curve that is
@@ -876,8 +879,9 @@ fn chain_seam_turns(
 
 /// (solidcraft#41015) The turns of the cylinders standing on a face beside the convex edges
 /// `picked` (their foot there concave: a hole's wall is not turned) whose seam ends on that face
-/// within `size` of one of them, in the band a blend of that size takes: each seam to the middle
-/// of the widest gap between its cylinder's vertices ([`cone_seam_in_vertex_gap`]). For the blend
+/// at the edge of the band a blend of `size` takes, where the foot leaves the face for the blend
+/// ([`SeamNear::at_band_edge`]): each seam to the middle of the widest gap between its cylinder's
+/// vertices ([`cone_seam_in_vertex_gap`]). For the blend
 /// beside a wall that solidcore-ops builds from the part without the wall, which puts the seams
 /// back on what it builds ([`turn_seams`], [`seams_back`]). None where one of `picked` is concave.
 ///
@@ -897,6 +901,7 @@ pub fn seam_turns_out_of_band(
     let mut walls: Vec<FaceId> = Vec::new();
     for near in seams_near(k, b, picked, size)? {
         if !walls.contains(&near.wall)
+            && near.at_band_edge(size)
             && edge::is_seam(k, b, near.seam)?
             && is_concave_edge(k, b, near.foot)?
         {
@@ -926,18 +931,29 @@ pub fn seam_turns_out_of_band(
 /// # Errors
 /// Those of the topology walks and the closest points.
 pub fn seam_may_end_in_band(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<bool> {
-    Ok(!seams_near(k, b, picked, size)?.is_empty())
+    Ok(seams_near(k, b, picked, size)?
+        .iter()
+        .any(|near| near.at_band_edge(size)))
 }
 
-/// Whether the seam of a wall that [`seam_turns_out_of_band`] turns ends in the band: asked again
-/// after the turns, it says whether one of them left its seam there, as on a post narrower than
-/// the band.
+/// Whether the seam of one of `walls`, the faces [`seam_turns_out_of_band`] has turned, ends in
+/// the band, anywhere across it: asked after the turns, it says whether one of them left its seam
+/// there, as on a post narrower than the band.
 ///
 /// # Errors
 /// Those of the topology walks, the seam tests and the closest points.
-pub fn seam_ends_in_band(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<bool> {
+pub fn seam_ends_in_band(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+    walls: &[FaceId],
+) -> Result<bool> {
     for near in seams_near(k, b, picked, size)? {
-        if edge::is_seam(k, b, near.seam)? && is_concave_edge(k, b, near.foot)? {
+        if walls.contains(&near.wall)
+            && edge::is_seam(k, b, near.seam)?
+            && is_concave_edge(k, b, near.foot)?
+        {
             return Ok(true);
         }
     }
@@ -952,6 +968,18 @@ struct SeamNear {
     foot: EdgeId,
     /// The edge with both its sides on `wall`.
     seam: EdgeId,
+    /// How far from the nearest picked edge it ends.
+    off: f64,
+}
+
+impl SeamNear {
+    /// Whether the seam ends nearer the edge of the band of a blend of `size`, where the wall's
+    /// foot leaves the face for the blend, than the picked edge: there it parts a short piece off
+    /// the foot (solidcraft#41015). Not so at a touch, where it ends on the picked edge, nor in
+    /// the middle of the span of a foot that stands short of the picked edge.
+    fn at_band_edge(&self, size: f64) -> bool {
+        2.0 * self.off > size
+    }
 }
 
 /// The edges with both their sides on a cylinder that meets a face beside `picked`, ending on that
@@ -980,10 +1008,17 @@ fn seams_near(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<Vec<
                 let (start, end) = edge::start_end_vertices(b, foot)?;
                 for v in [start, end].into_iter().flatten() {
                     for seam in vertex::edges(b, v, None)? {
-                        if edge::faces(b, seam, None)?.as_slice() == [wall]
-                            && within(k, b, picked, vertex::point(b, v)?, near)?
-                        {
-                            out.push(SeamNear { wall, foot, seam });
+                        if edge::faces(b, seam, None)?.as_slice() != [wall] {
+                            continue;
+                        }
+                        let off = distance(k, b, picked, vertex::point(b, v)?)?;
+                        if off <= near {
+                            out.push(SeamNear {
+                                wall,
+                                foot,
+                                seam,
+                                off,
+                            });
                         }
                     }
                 }
@@ -993,17 +1028,16 @@ fn seams_near(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<Vec<
     Ok(out)
 }
 
-/// Whether `p` lies no farther than `near` from one of `edges`.
+/// How far `p` lies from the nearest of `edges`: infinitely far from none.
 ///
 /// # Errors
 /// Those of the closest points.
-fn within(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3, near: f64) -> Result<bool> {
+fn distance(k: &Kernel, b: &Brep, edges: &[EdgeId], p: Point3) -> Result<f64> {
+    let mut least = f64::INFINITY;
     for &e in edges {
-        if edge_closest_point(k, b, e, p)?.closest.distance <= near {
-            return Ok(true);
-        }
+        least = least.min(edge_closest_point(k, b, e, p)?.closest.distance);
     }
-    Ok(false)
+    Ok(least)
 }
 
 /// The tolerance the gap's window measures the chain's edges `on` with (the largest of the
