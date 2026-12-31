@@ -15229,7 +15229,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             // Saved selection mode is editor state, not a command parameter.
-            if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
+            if matches!(d.kind, Kind::Split { .. }) && matches!(k.as_str(), "split_tool_mode" | SPLIT_SAVED_PLANE)
                 || m.contains_key("trim_planes") && matches!(k.as_str(), "tool_sketch" | "tool_curves")
             {
                 continue;

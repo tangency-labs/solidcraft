@@ -9020,6 +9020,10 @@ fn edit_ok_keeps_a_split_bodys_saved_plane() {
         assert_eq!(volumes(&mut h), [2000, 6000], "{case}");
         h.app.edit_feature(id);
         h.frames(6);
+        // The saved plane goes to the command as its `plane`, and only as that: strict
+        // validation refuses a parameter the command has no name for.
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(!sent[0].1.to_string().contains(SPLIT_SAVED_PLANE), "{case}: {}", sent[0].1);
         h.step(&json!({"widget":"OK"})).unwrap();
         h.frames(6);
         assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
