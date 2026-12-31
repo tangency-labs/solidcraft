@@ -648,6 +648,14 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         return Ok(None);
     };
     let gpu_path = matches!(settings.job, Some(RenderJob::GpuPath { .. }));
+    let penumbra = settings.uses_penumbra();
+    if penumbra && !gpu_path {
+        return Err(bad(command, "Penumbra requires a gpu_path job"));
+    }
+    if penumbra {
+        // Lower only the working copy. Executor selection remains exact.
+        settings.backend = solidcraft_render::builtin_backend().id;
+    }
     if let Some(message) = job_companion_refusal(object, gpu_path) {
         return Err(bad(command, message));
     }
@@ -671,7 +679,7 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
         }
         RenderJob::GpuPath { transparent_background, options } => {
             hdr = options.hdr.map(SavedHdr::Gpu);
-            json!({
+            let mut request = json!({
             "progressive":true,
             "transparent_background":transparent_background,
             "samples":options.samples,"max_depth":options.max_depth,"seed":options.seed,
@@ -680,7 +688,11 @@ fn normalize_saved_job(s: &Session, params: &Value, command: &str) -> Result<Opt
             "supersampling":options.supersampling,"denoise_settings":options.denoise_settings,"denoise_diagnostics":options.denoise_diagnostics,
             "finishing":options.finishing,"backdrop":options.backdrop,"linear_exr":options.linear_exr,
             "texture_filtering":options.texture_filtering,"metal_energy_compensation":options.metal_energy_compensation,"caustics":options.caustics,"adaptive":options.adaptive,"transmission_samples":options.transmission_samples,"volume":options.volume,"nested_media":options.nested_media,"aging":options.aging
-            })
+            });
+            if penumbra {
+                request["experimental_executor"] = json!("wavefront_v2");
+            }
+            request
         }
     };
     lowered["settings"] = serde_json::to_value(settings).map_err(|e| bad(command, e.to_string()))?;
@@ -2014,6 +2026,47 @@ mod capture_cache_tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn saved_explicit_penumbra_choice_normalizes_without_promoting_legacy_gpu() {
+        let mut session = Session::default();
+        for penumbra in [false, true] {
+            let setup = json!({"backend":if penumbra {"penumbra"} else {"builtin"},"job":{"method":"gpu_path"}});
+            let inline = normalize_saved_job(&session, &json!({"settings":setup}), "render.preflight").unwrap().unwrap();
+            assert_eq!(inline.params.get("experimental_executor"), penumbra.then_some(&json!("wavefront_v2")));
+            session.execute("render.settings.set", &json!({"name":"Studio","set":setup})).unwrap();
+            let saved = normalize_saved_job(&session, &json!({"setup":"Studio"}), "render.start").unwrap().unwrap();
+            assert_eq!(saved.params, inline.params);
+        }
+    }
+
+    #[test]
+    fn mixed_named_saved_jobs_route_only_explicit_penumbra() {
+        let mut session = Session::default();
+        for (name, setup, expected, progressive) in [
+            ("Legacy GPU", json!({"width":1280,"height":720,"job":{"method":"gpu_path","options":{"samples":47,"seed":123}}}), None, true),
+            (
+                "Penumbra",
+                json!({"backend":"penumbra","width":1280,"height":720,"job":{"method":"gpu_path","options":{"samples":47,"seed":123}}}),
+                Some("wavefront_v2"),
+                true,
+            ),
+            ("CPU", json!({"width":640,"height":480,"job":{"method":"cpu_raytrace"}}), None, false),
+            ("Raster", json!({"width":320,"height":200,"job":{"method":"raster"}}), None, false),
+        ] {
+            session.execute("render.settings.set", &json!({"name":name,"set":setup})).unwrap();
+            let normalized = normalize_saved_job(&session, &json!({"setup":name}), "render.start").unwrap().unwrap();
+            assert_eq!(normalized.params["experimental_executor"].as_str(), expected, "wrong executor for {name}");
+            assert_eq!(normalized.params["progressive"].as_bool().unwrap_or(false), progressive, "wrong request class for {name}");
+            let inline = normalize_saved_job(&session, &json!({"settings":session.doc.render.setups[name]}), "render.preflight").unwrap().unwrap();
+            assert_eq!(normalized.params, inline.params, "named and inline differ for {name}");
+        }
+        assert_eq!(session.doc.render.setups.len(), 4);
+        for (name, expected) in [("Legacy GPU", None), ("Penumbra", Some("wavefront_v2")), ("CPU", None), ("Raster", None)] {
+            let norm = normalize_saved_job(&session, &json!({"setup":name}), "render.preflight").unwrap().unwrap();
+            assert_eq!(norm.params["experimental_executor"].as_str(), expected);
         }
     }
 

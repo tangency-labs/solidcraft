@@ -121,7 +121,31 @@ pub(super) fn cpu_threads_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::text(ui, app.tr_by_id(key), ui_kit::Text::Note(key));
 }
 
+/// Penumbra does not support the old gpu-path image denoiser. Keep saved intent
+/// intact until the author explicitly clears it; never lower a request at launch.
+pub(super) fn penumbra_denoise_requested(app: &SolveApp) -> bool {
+    let studio = &app.render_workspace.view.studio;
+    studio.denoise || studio.denoise_diagnostics || !studio.denoise_settings.is_default()
+}
+
 pub(super) fn denoise_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
+    if super::penumbra_selected(app) {
+        ui_kit::text(ui, tr!(app, "render.penumbra.inline_denoise_unavailable"), ui_kit::Text::Note("render:penumbra:denoise-unavailable"));
+        if penumbra_denoise_requested(app) {
+            let response = ui_kit::button(ui, tr!(app, "render.penumbra.clear_denoise"), ui_kit::Button::Normal);
+            if ui.is_enabled() {
+                crate::scenario::publish_target("render:penumbra:clear-denoise", response.rect);
+            }
+            if response.clicked() {
+                let view = &mut app.render_workspace.view;
+                view.studio.denoise = false;
+                view.studio.denoise_diagnostics = false;
+                view.studio.denoise_settings = Default::default();
+                view.dirty = true;
+            }
+        }
+        return;
+    }
     // CPU and GPU sections can both stay expanded. Publish shared handles only
     // from the active section, so a disabled copy cannot shadow the real control.
     let publish_controls = ui.is_enabled();

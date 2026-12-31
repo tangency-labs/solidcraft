@@ -1,8 +1,7 @@
 # Integrated Render workspace (R3)
 
-The native image panel offers CPU raster for schematic output, optional CPU ray tracing and
-[GPU path tracing](render-path.md) as explicit image methods. All three methods can be edited and saved offline. Check and Start are enabled
-only when the selected method has an installed supporting host; an unavailable method never falls back.
+The native image panel offers Penumbra Render first, plus CPU raster, CPU ray tracing and the previous
+[GPU path tracer](render-path.md) as explicit alternative image methods. All methods can be edited and saved offline. The normal Render or Check action initializes Penumbra asynchronously when needed, then continues with the captured settings. No launch flag or separate initialization is needed. A refused or unsupported request never falls back to another renderer.
 
 R4a builds on this viewport contract with a separately advertised CPU product-image
 executor and Check/Start/Cancel/Export controls. See [render jobs](render-jobs.md) for
@@ -15,8 +14,7 @@ Minimum Radius, Mass Center, Continuity) does not lock the switcher: choosing Re
 the tool as Esc does. Isocurve's curves stay on.
 The current integrated GPU renderer shows a separate product scene. Return to Design
 restores its camera, projection preference and existing viewport drawing policy.
-New native setups select CPU ray tracing with progressive sampling when the installed
-host supports it. Existing saved final settings keep their interpretation.
+New native desktop setups select Penumbra without opening its device. Saved GPU shots with `backend: "penumbra"` keep that producer, while older GPU shots, explicit CPU/raster shots and job-less setups keep their previous meaning. The existing backend identifier preserves the shape of saved jobs. Older builds cannot execute this backend. The standalone CLI/MCP host registration is outside this desktop change: a missing Penumbra executor refuses the saved request instead of substituting the legacy GPU.
 Preferences > Graphics > **Use previous Render image defaults** restores the previous manual workflow.
 
 A first entry with an active saved shot restores its authored camera when that camera
@@ -31,8 +29,8 @@ the former camera-neutral thumbnail and entry-refit behaviour.
 
 ## Live image feedback
 
-Render automatically computes a separate live image after visual edits settle for
-200 ms. Appearance, lighting, camera, visibility and image settings invalidate the
+Once the chosen image host is available, Render automatically computes a separate live image after visual edits settle for
+200 ms. Before the first explicit Penumbra Render or Check action, the interactive product viewport remains the framing aid; live feedback does not initialize its device. Appearance, lighting, camera, visibility and image settings invalidate the
 capture; selecting an editor alone does not. The selected ray-traced method is retained.
 The stage bar identifies the live resolution and accepted/current sample count and
 offers Pause/Resume (`view.render_live {paused: true|false}`). Live resolution follows
@@ -193,8 +191,8 @@ edits or evaluates the design, moves the camera or creates an undo step.
 
 **CPU raster** produces the existing preview PNG with approximate transparency.
 **CPU ray tracing** requires a native worker and the `raytrace-cpu` build feature.
-Fresh native setups use **CPU progressive** with sample and seed controls. The
-normal UI presents progressive sampling as the active mode; a loaded fixed
+When CPU ray tracing is explicitly selected in the normal desktop workflow, the
+UI presents **CPU progressive** with sample and seed controls; a loaded fixed
 setup keeps its existing 1, 4 or 16 spatial samples until the user explicitly
 adopts progressive sampling. The compatibility preference also exposes the old
 Single image / Progressive selector. Sample and image limits follow the selected
@@ -217,22 +215,29 @@ and anisotropy retain their bounded API contracts. Indirect lighting has its own
 Sampling controls and validates saved or temporary optical bindings against the
 selected transport; unsupported combinations refuse without removing the bindings.
 
-**GPU path tracing** preserves asynchronous shader preparation and its timing display.
-Its independent image device requires Vulkan; the live viewport may use another backend.
-When no compatible Vulkan device is available, GPU settings remain editable and
-saveable, while Check and Start explain why GPU execution is unavailable.
-Sampling > Path tracing exposes progressive sample counts from 1 to 4096,
-maximum path depth (1–16) and random seed. Exposure (−32 to +32 EV) lives in Shot. One setup
-exposure field controls the selected image method. Switching methods retains their
+**Penumbra Render** is the default for new setups in the normal native desktop
+workflow. Selecting it does not open its device. The Render or Check action prepares the selected graphics device on demand; the live
+product viewport may use another backend. The previous **GPU path tracing**
+method remains an explicit alternative with its existing shader preparation.
+GPU settings remain editable and saveable without a compatible device; Check
+and Start report why the selected producer cannot execute.
+Sampling > Path tracing exposes authored sample counts from 1 to 16,384,
+path depth (1–64) and random seed. These are editor limits, not execution
+guarantees. Penumbra currently admits at most 512 samples and 16 bounces,
+subject to its other resource and scene constraints. Larger authored values
+are kept and refused, never clamped or sent to the previous GPU renderer.
+Exposure (−32 to +32 EV) lives in Shot. One setup exposure field controls the selected image method. Switching methods retains their
 local numeric drafts while submitting and saving only the active method. Reloading
 or choosing another setup replaces those drafts with the saved numeric intent.
 Automatic ray-traced live images use the captured image exposure, environment, lens and
 supported material effects at interactive resolution. The integrated direct-light preview
 is the fallback while no live image is available, or for Raster and the compatibility workflow.
 
-Effects > Tone exposes Reinhard / ACES fitted tone mapping. Sampling > Path tracing
-owns optional edge-aware noise reduction for progressive and final display images;
-Shot owns thin-lens depth of field. Positive aperture
+Effects > Tone exposes Reinhard / ACES fitted tone mapping. The previous GPU
+path tracer supports optional edge-aware noise reduction for progressive and final
+display images. Penumbra does not support that inline denoiser or its diagnostics;
+existing denoise settings are preserved until explicitly cleared. Shot owns
+thin-lens depth of field. Positive aperture
 requires a perspective product camera. Denoising preserves raw accumulation but can
 soften detail; glass and sharp specular first hits bypass its spatial filter.
 
@@ -689,9 +694,12 @@ read-only `render.preflight` without admitting a job. Notes offer links to their
 owning editor. Copy report and diagnostic JSON use `render.preflight.copy` and the
 platform clipboard queue; headless calls only validate and echo bounded text.
 GPU Draft, Balanced and High apply a fresh canonical fixed budget in one undo step.
-Sampling shows resolution, samples, path depth, seed and noise reduction; hovering
-the chips lists all three budgets. Imported library specifications keep their
-acknowledged review. The saved camera and other effects stay
+Sampling shows resolution, samples, path depth, seed and noise reduction availability;
+hovering the chips lists all three budgets. For Penumbra, inline presets keep
+denoising off; existing denoise intent requires an explicit edit. High/Final
+require 2,048 samples and are disabled for Penumbra, as are sample buttons above
+512. Check and Render refuse unsupported saved or typed budgets without changing them.
+Imported library specifications keep their acknowledged review. The saved camera and other effects stay
 intact; an incompatible combination leaves the draft unchanged. The highlight
 follows the actual budget fields and returns to Custom after an edit. These GPU
 budgets remain disabled on CPU and Raster. CPU keeps its own sample controls;

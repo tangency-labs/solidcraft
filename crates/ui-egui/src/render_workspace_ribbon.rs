@@ -58,7 +58,7 @@ pub(super) fn handled(id: &str) -> bool {
 }
 
 pub(super) fn busy(app: &SolveApp) -> bool {
-    if super::prepare::busy(app) {
+    if super::prepare::busy(app) || super::penumbra_pending(app) {
         return true;
     }
     if super::live::final_pending(app) {
@@ -74,6 +74,16 @@ pub(super) fn busy(app: &SolveApp) -> bool {
         .and_then(|job| app.session.render_job_handle(job).ok())
         .and_then(|job| job.status().ok())
         .is_some_and(|s| matches!(s.progress.phase, Phase::Queued | Phase::Preparing | Phase::Running | Phase::Encoding | Phase::Cancelling))
+}
+
+fn cold_penumbra_check(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return super::penumbra_selected(app) && super::penumbra::can_prepare(app);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
 }
 
 /// Reads only current host/job metadata and the numerical draft. No preflight,
@@ -93,14 +103,14 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
             if busy(app) {
                 return Err(tr!(app, "render.ribbon_job_active").into());
             }
-            super::image_params(app).map(|_| ())
+            image_action_params(app).map(|_| ())
         }
         "render.compare" if app.render_workspace.view.retained.is_empty() => Err(tr!(app, "render.ribbon_no_result").into()),
         "render.preflight" | "render.start" => {
-            if super::prepare::busy(app) || (id == "render.start" && busy(app)) {
+            if super::prepare::busy(app) || super::penumbra_pending(app) || ((id == "render.start" || cold_penumbra_check(app)) && busy(app)) {
                 return Err(tr!(app, "render.ribbon_job_active").into());
             }
-            super::image_params(app).map(|_| ())
+            image_action_params(app).map(|_| ())
         }
         "render.result.regrade" => {
             if busy(app) {
@@ -142,6 +152,22 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
     }
 }
 
+fn image_action_params(app: &SolveApp) -> Result<serde_json::Value, String> {
+    // Refuse the active unsupported draft before any native producer initialization.
+    // Saved/imported requests remain literal; never strip their requested options.
+    if let Some(reason) = inspector::penumbra_quality_refusal(app) {
+        return Err(app.tr_by_id(reason).to_string());
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if super::penumbra_selected(app) && super::penumbra::can_prepare(app) {
+        if app.session.model.is_stale() {
+            return Err(tr!(app, "render.image_scene_stale").into());
+        }
+        return super::image_request(app);
+    }
+    super::image_params(app)
+}
+
 pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo {
     // Play History swaps to Stop History while it runs, wherever the command is shown.
     if command.id == "timeline.play" {
@@ -165,18 +191,25 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
     action_ready(app, id)?;
     if matches!(id, "render.start" | "render.batch" | "render.result.regrade") {
         let params = match id {
-            "render.batch" => json!({"request":super::image_params(app)?}),
+            "render.batch" => json!({"request":image_action_params(app)?}),
             "render.result.regrade" => {
                 let source = app.render_workspace.view.completed.ok_or_else(|| tr!(app, "render.ribbon_no_result").to_string())?;
                 json!({"job":source,"presentation":presentation(app)})
             }
-            _ => super::image_params(app)?,
+            _ => image_action_params(app)?,
         };
         return submit_final(app, id, params);
     }
     match id {
         "render.preflight" => {
-            let request = super::image_params(app)?;
+            let request = image_action_params(app)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if super::penumbra_selected(app) {
+                let pending = capture_pending(app, id, request.clone());
+                if super::penumbra::defer(app, pending)? {
+                    return Ok(());
+                }
+            }
             if super::prepare::enabled(app) {
                 return super::prepare::begin_ui(app, solidcraft_engine::render_preparation::Kind::Check, request);
             }
@@ -196,6 +229,13 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
             app.run(id, json!({"job":job}))?;
         }
         "render.cancel" => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if super::penumbra::cancel(app) {
+                // A cancelled initialization must not immediately launch a Live image.
+                app.render_workspace.view.live_paused = true;
+                app.set_status(tr!(app, "render.preparation_cancelled"), false);
+                return Ok(());
+            }
             if super::prepare::cancel(app) {
                 return Ok(());
             }
@@ -226,26 +266,33 @@ pub(super) fn perform_job(app: &mut SolveApp, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn submit_explicit_final(app: &mut SolveApp, params: serde_json::Value) -> Result<(), String> {
-    if !super::prepare::enabled(app) || busy(app) {
-        return Err(tr!(app, "render.ribbon_job_active").into());
+fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
+    let pending = capture_pending(app, action, params);
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(action, "render.start" | "render.batch") && super::penumbra::defer(app, pending.clone())? {
+        return Ok(());
     }
-    submit_final(app, "render.start", params)
+    submit_after_host(app, pending)
 }
 
-fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
-    let pending = PendingFinal {
+fn capture_pending(app: &SolveApp, action: &str, params: serde_json::Value) -> PendingFinal {
+    PendingFinal {
         action: action.into(),
         params,
+        uid: app.session.uid,
+        exploded: app.session.exploded.clone(),
+        lights: app.render_workspace.view.lights.visibility.clone(),
         document: std::sync::Arc::downgrade(&app.session.doc),
         revision: app.session.revision,
         model: std::sync::Arc::downgrade(&app.session.model.state()),
         moves: app.session.pending_moves.clone(),
         shot: app.render_workspace.view.name.clone(),
         visual: final_visual(app),
-    };
-    if super::live::defer_final(app, pending.clone()) {
+    }
+}
+
+pub(super) fn submit_after_host(app: &mut SolveApp, pending: PendingFinal) -> Result<(), String> {
+    if pending.action != "render.preflight" && super::live::defer_final(app, pending.clone()) {
         return Ok(());
     }
     submit_deferred(app, pending)
@@ -255,6 +302,9 @@ fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> 
 pub(super) struct PendingFinal {
     action: String,
     params: serde_json::Value,
+    uid: u64,
+    exploded: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    lights: solidcraft_engine::schema::render_lights::Visibility,
     document: std::sync::Weak<solidcraft_engine::doc::Document>,
     revision: u64,
     model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
@@ -264,7 +314,19 @@ pub(super) struct PendingFinal {
 }
 pub(super) fn final_visual(app: &SolveApp) -> serde_json::Value {
     json!({"request":super::image_request(app).ok(),"presentation":presentation(app),
-        "hidden_bodies":app.session.visibility.hidden_bodies,"hidden_occurrences":app.session.visibility.hidden_occurrences})
+        "visibility":app.session.visibility})
+}
+pub(super) fn pending_current(app: &SolveApp, pending: &PendingFinal) -> bool {
+    std::sync::Weak::ptr_eq(&pending.document, &std::sync::Arc::downgrade(&app.session.doc))
+        && pending.uid == app.session.uid
+        && pending.exploded == app.session.exploded
+        && pending.lights == app.render_workspace.view.lights.visibility
+        && !app.session.model.is_stale()
+        && pending.revision == app.session.revision
+        && std::sync::Weak::ptr_eq(&pending.model, &std::sync::Arc::downgrade(&app.session.model.state()))
+        && pending.moves == app.session.pending_moves
+        && pending.shot == app.render_workspace.view.name
+        && pending.visual == final_visual(app)
 }
 /// Submit the exact click-time request only after live capture/work has released its leases.
 /// This bypasses the pending action's own busy flag, never its captured source guard.
@@ -274,17 +336,14 @@ pub(super) fn submit_deferred(app: &mut SolveApp, pending: PendingFinal) -> Resu
     if busy(app) {
         return Err(tr!(app, "render.ribbon_job_active").into());
     }
-    if !std::sync::Weak::ptr_eq(&pending.document, &std::sync::Arc::downgrade(&app.session.doc))
-        || pending.revision != app.session.revision
-        || !std::sync::Weak::ptr_eq(&pending.model, &std::sync::Arc::downgrade(&app.session.model.state()))
-        || pending.moves != app.session.pending_moves
-        || pending.shot != app.render_workspace.view.name
-        || pending.visual != final_visual(app)
-    {
+    if !pending_current(app, &pending) {
         return Err(tr!(app, "render.live.final_changed").into());
     }
     let id = pending.action.as_str();
     match id {
+        "render.preflight" => {
+            return super::prepare::begin_ui(app, solidcraft_engine::render_preparation::Kind::Check, pending.params);
+        }
         "render.batch" => {
             if super::prepare::enabled(app) {
                 return super::prepare::begin_batch_ui(app, pending.params);

@@ -49,7 +49,9 @@ cumulative work cap remains 1,000,000,000.
 
 The optional desktop feature `solidcraft/raytrace-cpu` forwards the engine feature
 and enables the Render image-method choice when the installed image host supports
-ray tracing. Raster remains the default. CPU **Edge samples** offers exactly
+ray tracing. Raster remains the compatibility default; ordinary new native desktop
+setups select Penumbra Render instead (see [Render workspace](render-workspace.md)).
+CPU **Edge samples** in the fixed-sampling workflow offers exactly
 1× (the original fixed centre), 4× or 16×. Preset lighting, cast shadows and
 exposure are temporary per-document editor choices. More samples cost more work
 and can exhaust the unchanged limits.

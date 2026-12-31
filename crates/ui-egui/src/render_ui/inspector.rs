@@ -68,8 +68,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
         .id_salt(("render_inspector", kind, app.docs.active))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let before = setups::draft(app).ok();
+            let before = setups::draft(app);
             let rollback = app.render_workspace.view.clone();
+            let revision = app.session.revision;
             let draw = |ui: &mut egui::Ui| match selection {
                 RenderSelection::Nothing => inspector::scene_controls(app, ui),
                 RenderSelection::Object(_) => {
@@ -91,10 +92,24 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, selection: &RenderSelection) {
             } else {
                 ui.scope(draw)
             };
-            if matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear)
-                && let Some(before) = before
-                && let Err(error) = setups::persist_editor(app, &before)
-            {
+            // Scene's quick controls and special celestial method choices already
+            // author their own transactions. Persist only an ordinary producer
+            // selection that has not already authored a revision.
+            let view = &app.render_workspace.view;
+            let scene_producer_changed = matches!(selection, RenderSelection::Nothing)
+                && app.session.revision == revision
+                && (view.method != rollback.method || view.penumbra != rollback.penumbra || view.draft.backend != rollback.draft.backend);
+            let numerical_editor =
+                matches!(selection, RenderSelection::Output | RenderSelection::Sampling | RenderSelection::Effects | RenderSelection::Wear);
+            let persisted = if scene_producer_changed {
+                before.and_then(|before| setups::persist_editor(app, &before))
+            } else if numerical_editor {
+                // Preserve existing numerical editor policy for an invalid old draft.
+                before.ok().map_or(Ok(()), |before| setups::persist_editor(app, &before))
+            } else {
+                Ok(())
+            };
+            if let Err(error) = persisted {
                 // Refuse the numerical edit without undoing transient editor navigation.
                 let inspector = std::mem::take(&mut app.render_workspace.view.inspector);
                 app.render_workspace.view = rollback;

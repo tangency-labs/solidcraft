@@ -42,6 +42,61 @@ fn ordered_sections(keys: &[&str], app: &SolveApp) {
 }
 
 #[test]
+fn scene_method_switch_persists_producer_before_output_edit_and_reload() {
+    use solidcraft_engine::doc::render_settings::RenderSetup;
+    for (from_penumbra, to_penumbra) in [(false, true), (true, false)] {
+        let mut h = fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        let backend = |penumbra| {
+            if penumbra { RenderSetup::penumbra_backend() } else { solidcraft_engine::render::builtin_backend().id }
+        };
+        let authored_camera = solidcraft_viewport::Camera { yaw: 0.41, ..Default::default() };
+        h.app
+            .run(
+                "render.settings.set",
+                json!({"name":"Studio","set":{
+                    "backend": backend(from_penumbra),"width":321,"height":241,"camera":authored_camera,
+                    "job":{"method":"gpu_path","options":{"samples":24,"max_depth":5,"seed":37,"denoise":false}}
+                }}),
+            )
+            .unwrap();
+        setups::load(&mut h.app);
+        assert_eq!(super::super::penumbra_selected(&h.app), from_penumbra);
+        let camera = h.app.cam;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        h.frames(3);
+        let history = h.app.session.undo.len();
+        let document = h.app.session.doc.clone();
+        h.frames(3);
+        assert!(Arc::ptr_eq(&document, &h.app.session.doc), "painting Scene must not author a setup");
+        h.step(&json!({"click":{"handle":"render:method"}})).unwrap();
+        h.frames(2);
+        let choice = if to_penumbra { "render:method-penumbra" } else { "render:method-gpu" };
+        h.step(&json!({"click":{"handle":choice}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.render.setups["Studio"].backend, backend(to_penumbra));
+        assert_eq!(h.app.session.undo.len(), history + 1, "one method selection, one edit");
+        assert_eq!(h.app.session.doc.render.setups["Studio"].camera, authored_camera);
+        assert_eq!(h.app.cam, camera);
+        h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
+        h.frames(3);
+        let size = "render:size:720";
+        reveal_inspector_target(&mut h, size);
+        h.step(&json!({"click":{"handle":size}})).unwrap();
+        h.frames(3);
+        let saved = &h.app.session.doc.render.setups["Studio"];
+        assert_eq!((saved.width, saved.height), (1280, 720));
+        assert_eq!(saved.backend, backend(to_penumbra));
+        assert_eq!(saved.camera, authored_camera);
+        assert_eq!(h.app.session.undo.len(), history + 2);
+        setups::load(&mut h.app);
+        assert_eq!(super::super::penumbra_selected(&h.app), to_penumbra);
+        assert_eq!(h.app.render_workspace.view.draft.backend, backend(to_penumbra));
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+}
+
+#[test]
 fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
     let mut h = fixture();
     setups::save(&mut h.app).unwrap();
@@ -3263,6 +3318,124 @@ mod quality_button_contract {
         h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
         h.frames(3);
         h
+    }
+
+    fn assert_penumbra_preset_disabled(h: &mut Harness, target: &str, include_size: bool) {
+        reveal_inspector_target(h, target);
+        let before = setups::draft(&h.app).unwrap();
+        let history = (h.app.session.revision, h.app.session.undo.len());
+        let reason = h.app.tr_by_id("render.penumbra.samples_unavailable").to_string();
+        assert_eq!(quality_reason(&h.app, 2), Some(reason.as_str()));
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(3);
+        assert_eq!(setups::draft(&h.app).unwrap(), before);
+        // A fresh plan must be checked too, even if a stale UI dispatched it.
+        assert_eq!(choose_quality_with_size(&mut h.app, 2, include_size), Err(reason));
+        assert_eq!(setups::draft(&h.app).unwrap(), before);
+        assert_eq!((h.app.session.revision, h.app.session.undo.len()), history);
+        assert_eq!(quality_selection_with_size(&h.app, include_size), 1);
+        assert!(super::super::super::penumbra_selected(&h.app));
+        assert!(h.app.render_workspace.view.job.is_none());
+    }
+
+    #[test]
+    fn penumbra_inline_presets_keep_budget_and_report_unavailable_denoise_and_high_samples() {
+        let mut h = gpu_fixture();
+        super::super::super::select_image_producer(&mut h.app, ImageMethod::GpuRaytrace, true);
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.run("view.render_select", json!({"kind":"sampling"})).unwrap();
+        h.frames(3);
+        let history = h.app.session.undo.len();
+        let label = "render:quality:balanced";
+        reveal_inspector_target(&mut h, label);
+        h.step(&json!({"click":{"handle":label}})).unwrap();
+        h.frames(3);
+        let view = &h.app.render_workspace.view;
+        assert_eq!((view.draft.width, view.draft.height, view.samples, view.max_depth, view.seed), (1600, 900, 512, 8, 21026));
+        assert!(!view.studio.denoise);
+        assert_eq!(h.app.session.undo.len(), history + 1);
+        assert_eq!(quality_selection(&h.app), 1);
+        assert_eq!(penumbra_quality_refusal(&h.app), None);
+        assert_penumbra_preset_disabled(&mut h, "render:quality:high", true);
+        let high = h.app.run("render.quality.prepare", json!({"id":"Q-003","variant":"fixed_samples_png","acknowledge_omissions":true})).unwrap();
+        assert_eq!(high["gpu_options"]["samples"], 2048);
+        assert_eq!(high["gpu_options"]["max_depth"], 12);
+        if crate::scenario::rect_of("render:gpu-samples").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:section:Path tracing"}})).unwrap();
+            h.frames(3);
+        }
+        let history = h.app.session.undo.len();
+        let target = "render:gpu-samples-preset:1024";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.render_workspace.view.samples, 512);
+        assert_eq!(h.app.session.undo.len(), history);
+        // Existing custom shots remain editable at their original sample count.
+        h.app.render_workspace.view.samples = 2048;
+        h.frames(3);
+        assert_eq!(penumbra_quality_refusal(&h.app), Some("render.penumbra.samples_unavailable"));
+        for id in ["render.start", "render.preflight", "render.batch"] {
+            let reason = super::super::super::ribbon::action_ready(&h.app, id).unwrap_err();
+            assert_eq!(reason, h.app.tr_by_id("render.penumbra.samples_unavailable"));
+        }
+        assert_eq!(h.app.render_workspace.view.samples, 2048);
+        h.app.render_workspace.view.samples = 512;
+        let source = quality_source(&h.app);
+        let canonical =
+            h.app.run("render.quality.prepare", json!({"id":"Q-002","variant":"fixed_samples_png","acknowledge_omissions":true})).unwrap();
+        assert_eq!(canonical["gpu_options"]["denoise"], true, "catalogue plan is unchanged");
+        let before = setups::draft(&h.app).unwrap();
+        assert!(apply_quality_transaction(&mut h.app, &canonical).is_err());
+        assert_eq!(setups::draft(&h.app).unwrap(), before);
+        super::super::super::select_image_producer(&mut h.app, ImageMethod::GpuRaytrace, false);
+        assert_ne!(quality_source(&h.app), source);
+        apply_quality_transaction(&mut h.app, &canonical).unwrap();
+        assert!(h.app.render_workspace.view.studio.denoise, "legacy GPU is unchanged");
+    }
+
+    #[test]
+    fn penumbra_quick_standard_and_final_keep_size_and_explicit_clear_is_not_paint_mutation() {
+        let mut h = gpu_fixture();
+        super::super::super::select_image_producer(&mut h.app, ImageMethod::GpuRaytrace, true);
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.width = 1200;
+        h.app.render_workspace.view.draft.height = 800;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        h.frames(3);
+        let target = "render:quick:quality:standard";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(3);
+        let view = &h.app.render_workspace.view;
+        assert_eq!((view.draft.width, view.draft.height, view.samples, view.max_depth, view.seed), (1200, 800, 512, 8, 21026));
+        assert!(!view.studio.denoise);
+        assert_eq!(quality_selection_with_size(&h.app, false), 1);
+        assert_penumbra_preset_disabled(&mut h, "render:quick:quality:final", false);
+        h.app.render_workspace.view.studio.denoise = true;
+        h.app.render_workspace.view.studio.denoise_diagnostics = true;
+        h.app.run("view.render_select", json!({"kind":"sampling"})).unwrap();
+        h.frames(3);
+        assert!(h.app.render_workspace.view.studio.denoise, "paint must not clear authored settings");
+        assert_eq!(penumbra_quality_refusal(&h.app), Some("render.penumbra.clear_denoise_required"));
+        let draft = setups::draft(&h.app).unwrap();
+        assert!(choose_quality(&mut h.app, 1).is_err());
+        assert_eq!(setups::draft(&h.app).unwrap(), draft, "preset cannot silently clear saved denoise");
+        for id in ["render.start", "render.preflight", "render.batch"] {
+            let reason = super::super::super::ribbon::action_ready(&h.app, id).unwrap_err();
+            assert_eq!(reason, h.app.tr_by_id("render.penumbra.clear_denoise_required"));
+        }
+        if crate::scenario::rect_of("render:gpu-samples").is_none() {
+            h.step(&json!({"click":{"handle":"dialog:section:Path tracing"}})).unwrap();
+            h.frames(3);
+        }
+        let target = "render:penumbra:clear-denoise";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(3);
+        assert!(!h.app.render_workspace.view.studio.denoise);
+        assert!(!h.app.render_workspace.view.studio.denoise_diagnostics);
+        assert!(h.app.render_workspace.view.job.is_none());
     }
 
     #[test]

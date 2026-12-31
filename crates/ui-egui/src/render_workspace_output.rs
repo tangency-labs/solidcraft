@@ -315,6 +315,7 @@ fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
         });
+        penumbra_quality_notice(app, ui);
         if let Some(reason) = quality_reason(app, 0) {
             ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:quality:unavailable"));
         }
@@ -344,7 +345,7 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         let aspect = super::shot::aspect_label(app, &view.draft);
         let frame = format!("{} · {lens} · {aspect}", view.name);
         let format = studio::export_format_label(app);
-        let output = format!("{} × {} · {format} · {}", view.draft.width, view.draft.height, app.tr_by_id(view.method.label()));
+        let output = format!("{} × {} · {format} · {}", view.draft.width, view.draft.height, app.tr_by_id(super::method_label(app)));
         for (stage, summary, icon) in [
             (super::Stage::Look, look, "appearance"),
             (super::Stage::Light, light, "environment_map"),
@@ -381,12 +382,11 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
                 app.start("render.status");
             }
         });
-        if app.render_workspace.view.method == ImageMethod::GpuRaytrace && !matches!(app.render_workspace.path_host, super::PathHost::Ready(_)) {
+        if app.render_workspace.view.method == ImageMethod::GpuRaytrace && !matches!(super::selected_path_host(app), super::PathHost::Ready(_)) {
             gpu_status(app, ui);
         } else {
             let state = super::ribbon::action_ready(app, "render.start");
-            let text =
-                state.err().unwrap_or_else(|| tr!("render.scene_renderer_ready", renderer = app.tr_by_id(app.render_workspace.view.method.label())));
+            let text = state.err().unwrap_or_else(|| tr!("render.scene_renderer_ready", renderer = app.tr_by_id(super::method_label(app))));
             ui_kit::text(ui, &text, ui_kit::Text::Note("render:scene:renderer"));
         }
         ui.horizontal_wrapped(|ui| {
@@ -535,7 +535,14 @@ fn renderer_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
     gpu_status(app, ui);
     let status = super::image_host(app, app.render_workspace.view.method).map_or_else(|e| e, |_| tr!(app, "render.output_backend_ready").into());
-    ui_kit::text(ui, &status, ui_kit::Text::Inline);
+    // gpu_status already shows this exact, wrapped cold-start note. Keep
+    // other host errors and the ready status visible; no readiness changes.
+    let duplicate_cold_note = super::penumbra_selected(app)
+        && matches!(super::selected_path_host(app), super::PathHost::NotStarted)
+        && status == tr!(app, "render.penumbra.click_to_prepare");
+    if !duplicate_cold_note {
+        ui_kit::text(ui, &status, ui_kit::Text::Inline);
+    }
     let key = match app.render_workspace.view.method {
         ImageMethod::Raster => "render.opaque_image_summary",
         ImageMethod::CpuRaytrace => "render.cpu_summary",
@@ -708,6 +715,7 @@ fn render_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn sampling_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
     editor_section(app, ui, "render_sampling_quality", "render.output_quality", |app, ui| {
         quality_choices(app, ui);
+        penumbra_quality_notice(app, ui);
         if app.render_workspace.view.method == ImageMethod::GpuRaytrace {
             let view = &app.render_workspace.view;
             let summary = quality_summary(app, view.draft.width, view.draft.height, view.samples, view.max_depth, view.seed, view.studio.denoise);
@@ -775,7 +783,9 @@ fn path_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::scenario::publish_target("render:gpu-samples", field.rect);
         field
     });
-    let preset = super::quality::sample_presets(ui, &mut samples, 1..=super::quality::MAX_UI_SAMPLES, "render:gpu-samples-preset");
+    // Keep typed and saved budgets literal. Only offer runnable sample chips.
+    let max_preset = if super::penumbra_selected(app) { PENUMBRA_MAX_SAMPLES } else { super::quality::MAX_UI_SAMPLES };
+    let preset = super::quality::sample_presets(ui, &mut samples, 1..=max_preset, "render:gpu-samples-preset");
     if response.changed() || preset {
         app.render_workspace.view.samples = if app.preferences.render_legacy_image_defaults {
             samples.checked_next_power_of_two().unwrap_or(super::quality::MAX_UI_SAMPLES).min(super::quality::MAX_UI_SAMPLES)
@@ -914,7 +924,7 @@ fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         |b| format!("{:.2} / {} MiB", b as f64 / 1048576.0, super::MAX_GEOMETRY_BYTES / 1048576),
     );
     for (key, value) in [
-        ("render.children.method", app.tr_by_id(view.method.label()).to_string()),
+        ("render.children.method", app.tr_by_id(super::method_label(app)).to_string()),
         ("render.output_image", format!("{} × {} · {}", view.draft.width, view.draft.height, studio::export_format_label(app))),
         ("render.children.sampling", sampling),
         ("render.children.memory", memory),
@@ -937,9 +947,15 @@ fn request_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
 fn renderer_status(app: &mut SolveApp, ui: &mut egui::Ui) {
     gpu_status(app, ui);
     let backend = app.session.render_backend();
-    for method in [ImageMethod::GpuRaytrace, ImageMethod::CpuRaytrace, ImageMethod::Raster] {
-        let status = super::image_host(app, method).map_or_else(|e| e, |_| tr!(app, "render.output_backend_ready").to_string());
-        ui_kit::row(ui, app.tr_by_id(method.label()), |ui| ui_kit::text(ui, &status, ui_kit::Text::Inline));
+    for (method, penumbra) in
+        [(ImageMethod::GpuRaytrace, true), (ImageMethod::GpuRaytrace, false), (ImageMethod::CpuRaytrace, false), (ImageMethod::Raster, false)]
+    {
+        if penumbra && cfg!(target_arch = "wasm32") && !super::penumbra_selected(app) {
+            continue;
+        }
+        let status = super::image_host_for(app, method, penumbra).map_or_else(|e| e, |_| tr!(app, "render.output_backend_ready").to_string());
+        let label = if penumbra { "render.penumbra.renderer_name" } else { method.label() };
+        ui_kit::row(ui, app.tr_by_id(label), |ui| ui_kit::text(ui, &status, ui_kit::Text::Inline));
     }
     ui_kit::text(ui, &backend.label, ui_kit::Text::Inline);
     for executor in backend.executors.iter().take(16) {
@@ -968,6 +984,7 @@ const QUALITY_IDS: [&str; 3] = ["Q-001", "Q-002", "Q-003"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct QualitySource {
     method: ImageMethod,
+    penumbra: bool,
     progressive: bool,
     budget: solidcraft_engine::render::job::CpuBudget,
     adaptive: Option<(u32, u32, [u64; 3])>,
@@ -977,6 +994,7 @@ fn quality_source(app: &SolveApp) -> QualitySource {
     let cpu = view.method == ImageMethod::CpuRaytrace;
     QualitySource {
         method: view.method,
+        penumbra: super::penumbra_selected(app),
         progressive: cpu && view.raytrace.progressive.is_some(),
         budget: if cpu { view.raytrace.budget } else { Default::default() },
         adaptive: if cpu {
@@ -1040,7 +1058,7 @@ fn quality_selection_with_size(app: &SolveApp, include_size: bool) -> usize {
                                     && plan["gpu_options"]["samples"].as_u64() == Some(u64::from(view.samples))
                                     && plan["gpu_options"]["max_depth"].as_u64() == Some(u64::from(view.max_depth))
                                     && plan["gpu_options"]["seed"].as_u64() == Some(u64::from(view.seed))
-                                    && plan["gpu_options"]["denoise"].as_bool() == Some(view.studio.denoise)
+                                    && inline_quality_denoise(app, plan) == Some(view.studio.denoise)
                             }
                             ImageMethod::CpuRaytrace => view.raytrace.progressive.is_some_and(|sampling| {
                                 plan["variant"] == "cpu_progressive_png"
@@ -1064,9 +1082,24 @@ fn quality_plan_samples(plan: &Value) -> Option<u64> {
     }
 }
 
+// Keep the cached choices, freshly prepared plans and authored shots in sync
+// with Wavefront's per-pixel check_request limit. Tiling cannot raise it.
+const PENUMBRA_MAX_SAMPLES: u32 = 512;
+
+fn quality_sample_limit<'a>(app: &'a SolveApp, plan: &Value) -> Option<&'a str> {
+    let samples = quality_plan_samples(plan)?;
+    if super::penumbra_selected(app) && samples > u64::from(PENUMBRA_MAX_SAMPLES) {
+        return Some(tr!(app, "render.penumbra.samples_unavailable"));
+    }
+    (samples > u64::from(super::quality::MAX_UI_SAMPLES)).then(|| tr!(app, "render.quality_preset_limit"))
+}
+
 fn quality_reason(app: &SolveApp, index: usize) -> Option<&str> {
     if index == 3 {
         return None;
+    }
+    if super::penumbra_selected(app) && super::quality::penumbra_denoise_requested(app) {
+        return Some(tr!(app, "render.penumbra.clear_denoise_required"));
     }
     if app.render_workspace.view.method == ImageMethod::Raster {
         return Some(tr!(app, "render.method_limit_raster"));
@@ -1075,12 +1108,39 @@ fn quality_reason(app: &SolveApp, index: usize) -> Option<&str> {
         return Some(tr!(app, "render.cpu_quality_progressive_required"));
     }
     match app.render_workspace.view.inspector.quality_plans.as_ref().and_then(|plans| plans.get(index)) {
-        Some(Ok(plan)) if quality_plan_samples(plan).is_some_and(|samples| samples > u64::from(super::quality::MAX_UI_SAMPLES)) => {
-            Some(tr!(app, "render.quality_preset_limit"))
-        }
-        Some(Ok(_)) => None,
+        Some(Ok(plan)) => quality_sample_limit(app, plan),
         Some(Err(reason)) => Some(reason),
         None => Some(tr!(app, "render.error_quality_projection")),
+    }
+}
+
+/// Project canonical *inline* preset denoise intent to the selected producer.
+/// Library plans remain literal and must refuse unsupported options.
+fn inline_quality_denoise(app: &SolveApp, plan: &Value) -> Option<bool> {
+    plan["gpu_options"]["denoise"].as_bool().map(|denoise| denoise && !super::penumbra_selected(app))
+}
+
+// Current native Wavefront request envelope (check_request); do not silently
+// reduce High/Final's authored sample budget to 512.
+pub(super) fn penumbra_quality_refusal(app: &SolveApp) -> Option<&'static str> {
+    if !super::penumbra_selected(app) {
+        return None;
+    }
+    if super::quality::penumbra_denoise_requested(app) {
+        return Some("render.penumbra.clear_denoise_required");
+    }
+    if app.render_workspace.view.samples > PENUMBRA_MAX_SAMPLES {
+        return Some("render.penumbra.samples_unavailable");
+    }
+    None
+}
+
+fn penumbra_quality_notice(app: &SolveApp, ui: &mut egui::Ui) {
+    if super::penumbra_selected(app) {
+        ui_kit::text(ui, tr!(app, "render.penumbra.preset_denoise_off"), ui_kit::Text::Note("render:penumbra:preset-denoise"));
+        if let Some(reason) = penumbra_quality_refusal(app) {
+            ui_kit::text(ui, app.tr_by_id(reason), ui_kit::Text::Error("render:penumbra:quality-refusal"));
+        }
     }
 }
 
@@ -1092,6 +1152,9 @@ fn choose_quality_with_size(app: &mut SolveApp, index: usize, include_size: bool
     if index == 3 {
         return app.run("view.render_select", json!({"kind":"sampling"})).map(|_| ());
     }
+    if super::penumbra_selected(app) && super::quality::penumbra_denoise_requested(app) {
+        return Err(tr!(app, "render.penumbra.clear_denoise_required").to_string());
+    }
     let id = QUALITY_IDS.get(index).ok_or_else(|| tr!(app, "render.error_quality_projection").to_string())?;
     let request = quality_request(app, id)?;
     // Canonical chips are reversible numerical presets. Imported library plans keep
@@ -1101,6 +1164,10 @@ fn choose_quality_with_size(app: &mut SolveApp, index: usize, include_size: bool
         let draft = &app.render_workspace.view.draft;
         plan["settings"]["width"] = json!(draft.width);
         plan["settings"]["height"] = json!(draft.height);
+    }
+    if super::penumbra_selected(app) {
+        let denoise = inline_quality_denoise(app, &plan).ok_or_else(|| tr!(app, "render.error_denoise_setting").to_string())?;
+        plan["gpu_options"]["denoise"] = json!(denoise);
     }
     apply_quality_transaction(app, &plan)
 }
@@ -1158,7 +1225,7 @@ fn quality_hover(app: &SolveApp) -> String {
                     field("gpu_options", "samples")?,
                     field("gpu_options", "max_depth")?,
                     field("gpu_options", "seed")?,
-                    plan["gpu_options"]["denoise"].as_bool()?,
+                    inline_quality_denoise(app, plan)?,
                 );
                 Some(format!("{}: {summary}", app.tr_by_id(label)))
             })
@@ -1198,6 +1265,9 @@ pub(super) fn quality_choices(app: &mut SolveApp, ui: &mut egui::Ui) {
 }
 
 pub(super) fn check_summary(app: &SolveApp) -> String {
+    if let Some(reason) = penumbra_quality_refusal(app) {
+        return app.tr_by_id(reason).to_string();
+    }
     let state = match &app.render_workspace.view.inspector.checked {
         Some(check) if check.current(app) && super::image_params(app).as_ref().ok() == Some(&check.request) => {
             if check.reply["error"].is_string() {
@@ -1310,7 +1380,7 @@ fn size_limit_reason_with(
     let (w, h) = limits.fit(u64::from(width), u64::from(height), None).unwrap_or((0, 0));
     let reason = tr!(
         "render.output_size_limit",
-        method = app.tr_by_id(app.render_workspace.view.method.label()),
+        method = app.tr_by_id(super::method_label(app)),
         dimension = &limits.max_dimension.to_string(),
         pixels = &limits.max_pixels.to_string(),
         width = &w.to_string(),
@@ -1402,8 +1472,11 @@ struct CheckLine {
 }
 fn check_lines(app: &SolveApp) -> Vec<CheckLine> {
     use ui_kit::CheckStatus::{Error, Ok, Warning};
+    if let Some(reason) = penumbra_quality_refusal(app) {
+        return vec![CheckLine { key: "penumbra_quality", label: app.tr_by_id(reason).into(), status: Error }];
+    }
     if app.render_workspace.view.method == ImageMethod::GpuRaytrace
-        && let Some(key) = app.render_workspace.path_host.pending_message_key()
+        && let Some(key) = super::selected_path_host(app).pending_message_key()
     {
         return vec![CheckLine { key: "backend_pending", label: app.tr_by_id(key).into(), status: Warning }];
     }
@@ -1530,8 +1603,8 @@ pub(super) fn apply_quality_transaction(app: &mut SolveApp, plan: &Value) -> Res
 }
 
 pub(super) fn apply_quality(app: &mut SolveApp, plan: &Value) -> Result<(), String> {
-    if quality_plan_samples(plan).is_some_and(|samples| samples > u64::from(super::quality::MAX_UI_SAMPLES)) {
-        return Err(tr!(app, "render.quality_preset_limit").to_string());
+    if let Some(reason) = quality_sample_limit(app, plan) {
+        return Err(reason.to_owned());
     }
     if app.render_workspace.view.method == ImageMethod::CpuRaytrace {
         return apply_cpu_quality(app, plan);
@@ -1550,6 +1623,9 @@ pub(super) fn apply_quality(app: &mut SolveApp, plan: &Value) -> Result<(), Stri
         u32_at("gpu_options", "seed")?,
     );
     let denoise = plan["gpu_options"]["denoise"].as_bool().ok_or(tr!("render.error_denoise_setting"))?;
+    if super::penumbra_selected(app) && (denoise || super::quality::penumbra_denoise_requested(app)) {
+        return Err(tr!(app, "render.penumbra.clear_denoise_required").to_string());
+    }
     if !(1..=solidcraft_engine::render::job::MAX_SAMPLES_PER_PIXEL).contains(&samples)
         || !(1..=u32::from(solidcraft_engine::render::job::MAX_PATH_DEPTH)).contains(&depth)
         || solidcraft_engine::render::job::GPU_PATH_LIMITS.fit(u64::from(width), u64::from(height), None)
@@ -1722,7 +1798,7 @@ fn reveal_section(app: &mut SolveApp, ui: &mut egui::Ui, section: &'static str) 
 }
 
 fn gpu_status(app: &mut SolveApp, ui: &mut egui::Ui) {
-    match &app.render_workspace.path_host {
+    match super::selected_path_host(app) {
         super::PathHost::Preparing(_, started) => super::setup_progress(ui, app, *started),
         super::PathHost::Failed(error) => {
             ui_kit::text(ui, &format!("{}: {error}", tr!(app, "render.gpu_path_failed")), ui_kit::Text::Error("render.gpu_path_failed"));
@@ -1730,7 +1806,8 @@ fn gpu_status(app: &mut SolveApp, ui: &mut egui::Ui) {
             super::backend_recovery(app, ui);
         }
         super::PathHost::NotStarted if app.render_workspace.view.method == ImageMethod::GpuRaytrace => {
-            ui_kit::text(ui, tr!(app, "render.gpu_path_not_started"), ui_kit::Text::Note("render.gpu_path_not_started"));
+            let key = if super::penumbra_selected(app) { "render.penumbra.click_to_prepare" } else { "render.gpu_path_not_started" };
+            ui_kit::text(ui, app.tr_by_id(key), ui_kit::Text::Note(key));
         }
         super::PathHost::NotStarted | super::PathHost::Ready(_) => {}
     }

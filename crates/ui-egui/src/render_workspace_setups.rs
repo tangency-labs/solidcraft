@@ -292,7 +292,13 @@ fn saved_or_initial(app: &SolveApp) -> RenderSetup {
         let mut setup = RenderSetup::default();
         // Only a new, unsaved setup adopts the useful native image route. Discovery is read-only;
         // saved Raster, fixed CPU and legacy job-less setups keep their exact interpretation.
-        if !app.preferences.render_legacy_image_defaults && super::image_host(app, ImageMethod::CpuRaytrace).is_ok() {
+        if !app.preferences.render_legacy_image_defaults && super::prepare::enabled(app) {
+            setup.backend = RenderSetup::penumbra_backend();
+            setup.job = Some(RenderJob::GpuPath {
+                transparent_background: false,
+                options: Box::new(GpuJob { linear_exr: true, denoise: false, clamp_indirect: None, ..Default::default() }),
+            });
+        } else if !app.preferences.render_legacy_image_defaults && super::image_host(app, ImageMethod::CpuRaytrace).is_ok() {
             setup.job = Some(RenderJob::CpuRaytrace {
                 transparent_background: false,
                 options: Box::new(CpuJob { progressive: Some(Default::default()), ..Default::default() }),
@@ -318,6 +324,7 @@ pub(super) fn load(app: &mut SolveApp) {
 
 fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
     view.method = ImageMethod::Raster;
+    view.penumbra = false;
     view.transparent = false;
     view.raytrace = RaytraceOptions::default();
     view.cpu_sampling_initialized = false;
@@ -406,6 +413,7 @@ fn load_values(view: &mut super::ViewState, setup: RenderSetup) {
         }
         Some(RenderJob::GpuPath { transparent_background, options }) => {
             view.method = ImageMethod::GpuRaytrace;
+            view.penumbra = setup.uses_penumbra();
             view.transparent = *transparent_background;
             view.samples = options.samples;
             view.max_depth = options.max_depth;
@@ -684,16 +692,23 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
             }
         )*};
     }
+    // Producer choice is one saved intent, not independent numerical fields.
+    // Undo/Redo within the GPU family can change only the backend and Penumbra
+    // selector. Apply that change atomically, but retain an unsaved local producer
+    // choice as a whole (including any unfamiliar backend identifier).
+    if (view.method, view.penumbra, &view.draft.backend) == (previous.method, previous.penumbra, &previous.draft.backend) {
+        view.method = updated.method;
+        view.penumbra = updated.penumbra;
+        view.draft.backend = updated.draft.backend.clone();
+    }
     // Only persisted fields participate. Reflections, optical bindings, file selectors,
     // editor selection, results and host/job state stay in their existing owners.
     sync!(
-        method,
         cpu_sampling_initialized,
         transparent,
         samples,
         max_depth,
         seed,
-        draft.backend,
         draft.mode,
         draft.width,
         draft.height,

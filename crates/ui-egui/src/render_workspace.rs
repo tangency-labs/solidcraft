@@ -152,7 +152,7 @@ pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
     penumbra_host: PathHost,
     #[cfg(not(target_arch = "wasm32"))]
-    penumbra_manual: bool,
+    penumbra_pending: Option<ribbon::PendingFinal>,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -462,6 +462,8 @@ pub struct ViewState {
     compare: Option<compare::View>,
     transparent: bool,
     method: ImageMethod,
+    /// Distinguish the two GPU producers without duplicating sampling/material editor state.
+    penumbra: bool,
     raytrace: RaytraceOptions,
     samples: u32,
     max_depth: u32,
@@ -593,6 +595,7 @@ impl Default for ViewState {
             compare: None,
             transparent: false,
             method: ImageMethod::Raster,
+            penumbra: false,
             raytrace: RaytraceOptions::default(),
             samples: 64,
             max_depth: 8,
@@ -626,7 +629,7 @@ impl Default for State {
             #[cfg(not(target_arch = "wasm32"))]
             penumbra_host: PathHost::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            penumbra_manual: false,
+            penumbra_pending: None,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -790,7 +793,7 @@ fn write_marker(path: &std::path::Path, key: &str) {
 /// that runs it again. Nothing else runs it.
 pub(crate) fn retry_crashed_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
-    if app.render_workspace.setup_crashed() {
+    if !penumbra_selected(app) && app.render_workspace.setup_crashed() {
         let response = crate::ui_kit::button(ui, tr!(app, "render.gpu_path_retry"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_target("render:gpu-path-retry", response.rect);
         if response.clicked() {
@@ -809,12 +812,18 @@ pub fn close(app: &mut SolveApp) {
     }
     // The render worker drops a cancelled job's GPU work, and maybe the device, after the job
     // says it is cancelled. Done while the process exits, that can crash the driver (seen on
-    // Linux with NVIDIA, #26384). Every design's session shares this one host.
+    // Linux with NVIDIA, #26384). Both producers are shared across designs.
     #[cfg(not(target_arch = "wasm32"))]
-    if let PathHost::Ready(host) = &app.render_workspace.path_host
-        && !host.close(std::time::Duration::from_secs(5))
     {
-        log::warn!("a GPU path render was still stopping as the app closed");
+        penumbra::cancel(app);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for slot in [&app.render_workspace.penumbra_host, &app.render_workspace.path_host] {
+            if let PathHost::Ready(host) = slot
+                && !host.close(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                log::warn!("a GPU path render was still stopping as the app closed");
+            }
+        }
     }
 }
 
@@ -971,7 +980,7 @@ pub(crate) fn inspect_state(app: &SolveApp) -> serde_json::Value {
     };
     json!({
         "active": active(app), "stage": view.stage.key(), "setup": view.name, "draft_dirty": view.dirty,
-        "method": method, "job": view.job, "completed": view.completed,
+        "method": method, "penumbra": penumbra_selected(app), "penumbra_preparing": penumbra_pending(app), "job": view.job, "completed": view.completed,
         "results": view.retained,
         "displayed_receipt": displayed::inspect(app),
         "comparison": view.compare,
@@ -1013,7 +1022,10 @@ pub fn host_executor(max_dimension: u32, depth: bool, samples: u32) -> Result<Ex
 /// so Render with the Raster or CPU method never starts it (#9041).
 #[cfg(not(target_arch = "wasm32"))]
 fn wants_path_host(app: &SolveApp) -> bool {
-    active(app) && app.render_workspace.view.method == ImageMethod::GpuRaytrace
+    active(app)
+        && app.render_workspace.view.method == ImageMethod::GpuRaytrace
+        && !penumbra_selected(app)
+        && !matches!(&app.render_workspace.penumbra_host, PathHost::Preparing(..))
 }
 
 /// Apply this computer's admission preference without replacing hosts or leases.
@@ -1075,7 +1087,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.copy_image(image);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if matches!(app.render_workspace.penumbra_host, PathHost::Preparing(..)) {
+    if penumbra_pending(app) || matches!(app.render_workspace.penumbra_host, PathHost::Preparing(..)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
@@ -1435,8 +1447,6 @@ pub(crate) fn job_busy(app: &SolveApp) -> bool {
 }
 pub(crate) fn output_stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     inspector::stage_tools(app, ui);
-    #[cfg(not(target_arch = "wasm32"))]
-    penumbra::controls(app, ui);
 }
 
 pub(crate) fn job_ready(app: &SolveApp, id: &str) -> Result<(), String> {
@@ -1522,8 +1532,39 @@ pub(crate) fn browser_mode(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     false
 }
 
+fn penumbra_selected(app: &SolveApp) -> bool {
+    app.render_workspace.view.method == ImageMethod::GpuRaytrace && app.render_workspace.view.penumbra
+}
+fn method_label(app: &SolveApp) -> &'static str {
+    if penumbra_selected(app) { "render.penumbra.renderer_name" } else { app.render_workspace.view.method.label() }
+}
+fn selected_path_host(app: &SolveApp) -> &PathHost {
+    #[cfg(not(target_arch = "wasm32"))]
+    if penumbra_selected(app) {
+        return &app.render_workspace.penumbra_host;
+    }
+    &app.render_workspace.path_host
+}
+fn penumbra_pending(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return app.render_workspace.penumbra_pending.is_some();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
 fn image_host(app: &SolveApp, method: ImageMethod) -> Result<&ImageHost, String> {
+    image_host_for(app, method, method == app.render_workspace.view.method && penumbra_selected(app))
+}
+fn image_host_for(app: &SolveApp, method: ImageMethod, penumbra: bool) -> Result<&ImageHost, String> {
     apply_memory_policy(app);
+    if penumbra {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self::penumbra::host(app);
+        #[cfg(target_arch = "wasm32")]
+        return Err(tr!(app, "render.gpu_unavailable").into());
+    }
     if method == ImageMethod::GpuRaytrace {
         let host = match &app.render_workspace.path_host {
             PathHost::NotStarted => return Err(tr!(app, "render.gpu_path_not_started").to_string()),
@@ -1560,7 +1601,20 @@ fn image_params(app: &SolveApp) -> Result<serde_json::Value, String> {
 
 /// Pure request construction is shared with offline setup editing; host checks stay above.
 fn image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
-    light::filter_request(app, raw_image_request(app)?)
+    let mut request = raw_image_request(app)?;
+    if request["settings"]["backend"] == solidcraft_engine::render::BackendId::PENUMBRA {
+        if !penumbra_selected(app) {
+            return Err(tr!(app, "render.gpu_unavailable").into());
+        }
+        // Transient HDR and material bindings have no saved job to normalize.
+        if request["settings"]["job"].is_null() {
+            request["settings"]["backend"] = json!(app.session.render_backend().id);
+        }
+    }
+    if penumbra_selected(app) {
+        request["experimental_executor"] = json!("wavefront_v2");
+    }
+    light::filter_request(app, request)
 }
 
 fn raw_image_request(app: &SolveApp) -> Result<serde_json::Value, String> {
@@ -1608,6 +1662,11 @@ fn celestial_switch_active(app: &SolveApp) -> bool {
 /// One prospective numerical command transfers every shared physical effect.
 /// Failure restores the full draft; navigation and saved camera stay untouched.
 fn switch_celestial_method(app: &mut SolveApp, method: ImageMethod, enable_indirect: bool) -> Result<(), String> {
+    let penumbra = method == ImageMethod::GpuRaytrace && penumbra_selected(app);
+    switch_celestial_producer(app, method, enable_indirect, penumbra)
+}
+
+fn switch_celestial_producer(app: &mut SolveApp, method: ImageMethod, enable_indirect: bool, penumbra: bool) -> Result<(), String> {
     if setups::has_unportable_bindings(app) {
         return Err(tr!(app, "render.setup_runtime_unsupported").into());
     }
@@ -1686,6 +1745,7 @@ fn switch_celestial_method(app: &mut SolveApp, method: ImageMethod, enable_indir
     }
     light::celestial_method(app, &mut next, method)?;
     next.method = method;
+    set_image_backend(&mut next, method == ImageMethod::GpuRaytrace && penumbra);
     next.dirty = true;
     app.render_workspace.view = next;
     let result = environment::validate_atmosphere(app)
@@ -1701,27 +1761,37 @@ fn switch_celestial_method(app: &mut SolveApp, method: ImageMethod, enable_indir
 }
 
 /// Volume and celestial choices share one atomic transaction, including both.
+#[cfg(test)]
 fn switch_volume_method(app: &mut SolveApp, method: ImageMethod, enable_indirect: bool) -> Result<(), String> {
     switch_celestial_method(app, method, enable_indirect)
 }
 
+#[cfg(test)]
 fn select_image_method(app: &mut SolveApp, method: ImageMethod) {
+    select_image_producer(app, method, false);
+}
+
+fn set_image_backend(view: &mut ViewState, penumbra: bool) {
+    // Change the saved backend only on deliberate method selection.
+    if view.draft.uses_penumbra() || view.draft.backend.as_str() == "builtin" {
+        view.draft.backend = if penumbra { RenderSetup::penumbra_backend() } else { solidcraft_engine::render::builtin_backend().id };
+    }
+    view.penumbra = penumbra;
+}
+
+fn select_image_producer(app: &mut SolveApp, method: ImageMethod, penumbra: bool) {
     if method != app.render_workspace.view.method
         && method != ImageMethod::Raster
         && app.render_workspace.view.method != ImageMethod::Raster
         && (celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some())
     {
-        let result = if app.render_workspace.view.studio.volume.is_some() {
-            switch_volume_method(app, method, false)
-        } else {
-            switch_celestial_method(app, method, false)
-        };
-        if let Err(error) = result {
+        if let Err(error) = switch_celestial_producer(app, method, false, penumbra) {
             app.set_status(error, true);
         }
         return;
     }
     app.render_workspace.view.method = method;
+    set_image_backend(&mut app.render_workspace.view, method == ImageMethod::GpuRaytrace && penumbra);
     if method == ImageMethod::CpuRaytrace && !app.render_workspace.view.cpu_sampling_initialized {
         let options = &mut app.render_workspace.view.raytrace;
         if !app.preferences.render_legacy_image_defaults && options.progressive.is_none() {
@@ -1752,22 +1822,27 @@ fn method_selector(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// The same method authority in an aligned editor row or the legacy master form.
 fn method_dropdown(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
     let current = app.render_workspace.view.method;
-    let label = app.tr_by_id(current.label()).to_string();
+    let label = app.tr_by_id(method_label(app)).to_string();
     let bounded =
         celestial_switch_active(app) || app.render_workspace.view.studio.volume.is_some() || app.render_workspace.view.studio.caustics.is_some();
     let width = ui.available_width().min(solidcraft_theme::Tokens::get().form_card_width);
     let choices = |ui: &mut egui::Ui| {
-        for (method, handle) in [
-            (ImageMethod::Raster, "render:method-raster"),
-            (ImageMethod::CpuRaytrace, "render:method-cpu"),
-            (ImageMethod::GpuRaytrace, "render:method-gpu"),
-        ] {
-            let capability = image_host(app, method).map(|_| ());
-            let label = app.tr_by_id(method.label()).to_string();
-            let response = crate::ui_kit::list_picker(ui, handle, &label, method == current);
+        let choices = [
+            (ImageMethod::GpuRaytrace, true, "render:method-penumbra"),
+            (ImageMethod::Raster, false, "render:method-raster"),
+            (ImageMethod::CpuRaytrace, false, "render:method-cpu"),
+            (ImageMethod::GpuRaytrace, false, "render:method-gpu"),
+        ];
+        for (method, penumbra, handle) in choices {
+            if penumbra && cfg!(target_arch = "wasm32") && !penumbra_selected(app) {
+                continue;
+            }
+            let capability = image_host_for(app, method, penumbra).map(|_| ());
+            let label = app.tr_by_id(if penumbra { "render.penumbra.renderer_name" } else { method.label() }).to_string();
+            let response = crate::ui_kit::list_picker(ui, handle, &label, method == current && penumbra == penumbra_selected(app));
             crate::scenario::publish_handle(handle, response.rect.center());
             if response.clicked() {
-                select_image_method(app, method);
+                select_image_producer(app, method, penumbra);
                 ui.close();
             }
             if let Err(reason) = capability {
@@ -1941,7 +2016,7 @@ fn image_edit_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.render_workspace.view.dirty = true;
         }
     }
-    match &app.render_workspace.path_host {
+    match selected_path_host(app) {
         PathHost::Preparing(_, started) => setup_progress(ui, app, *started),
         PathHost::Failed(error) => {
             ui.add(egui::Label::new(format!("{}: {error}", tr!(app, "render.gpu_path_failed"))).wrap());
@@ -2005,7 +2080,7 @@ fn restart_with_vulkan(app: &mut SolveApp) -> Result<(), String> {
 /// The same backend recovery action is used by the compact image controls and
 /// the Output inspector. Selecting an API never changes the image method.
 fn backend_recovery(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if app.render_workspace.view.method != ImageMethod::GpuRaytrace || app.services.graphics_path.is_none() {
+    if penumbra_selected(app) || app.render_workspace.view.method != ImageMethod::GpuRaytrace || app.services.graphics_path.is_none() {
         return;
     }
     if can_restart_with_vulkan(app) {
@@ -3958,7 +4033,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let full = ((rect.width() * ppp).max(1.0) as u64, (rect.height() * ppp).max(1.0) as u64);
         let (width, height) = preview_size(app.session.render_viewport(), full);
         let mut request = RenderRequest {
-            backend: Some(setup.backend.clone()),
+            backend: Some(if setup.uses_penumbra() { app.session.render_backend().id } else { setup.backend.clone() }),
             mode: setup.mode,
             operation: RenderOperation::Viewport,
             width,
@@ -4255,6 +4330,15 @@ pub(crate) fn show_shader_preparation(app: &mut SolveApp, ctx: &egui::Context) -
 /// `key` names the row's scenario handles (`ui_kit::progress_action`).
 pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) -> bool {
     if prepare::progress(app, ui) {
+        return true;
+    }
+    if penumbra_pending(app) {
+        crate::ui_kit::text(ui, tr!(app, "render.gpu_path_preparing"), crate::ui_kit::Text::Inline);
+        let cancel = crate::ui_kit::button(ui, tr!(app, "cmd.render_cancel"), crate::ui_kit::Button::Normal);
+        crate::scenario::publish_target("render:progress-cancel", cancel.rect);
+        if cancel.clicked() {
+            app.start("render.cancel");
+        }
         return true;
     }
     if live::final_pending(app) {

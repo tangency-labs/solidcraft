@@ -630,10 +630,14 @@ pub(crate) fn source_note(app: &SolveApp) -> (String, &'static str) {
     let Some(picture) = app.render_workspace.live.picture.as_ref().filter(|_| has_picture(app)) else {
         return (tr!(app, "render.stage_preview_note").into(), "render.preview_lighting_help");
     };
-    let method_matches = matches!(
-        (picture.executor.as_str(), app.render_workspace.view.method),
-        ("cpu-raytrace", ImageMethod::CpuRaytrace) | ("gpu-path", ImageMethod::GpuRaytrace)
-    );
+    let method_matches = if super::penumbra_selected(app) {
+        picture.executor.as_str() == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
+    } else {
+        matches!(
+            (picture.executor.as_str(), app.render_workspace.view.method),
+            ("cpu-raytrace", ImageMethod::CpuRaytrace) | ("gpu-path", ImageMethod::GpuRaytrace)
+        )
+    };
     let current = method_matches && picture_current(app);
     (source_text(app, picture.executor.as_str(), current), if current { "render.live.quality_help" } else { "render.live.source_outdated_help" })
 }
@@ -642,6 +646,7 @@ pub(super) fn source_text(app: &SolveApp, executor: &str, current: bool) -> Stri
     let method = match executor {
         "cpu-raytrace" => tr!(app, "render.method_cpu"),
         "gpu-path" => tr!(app, "render.method_gpu"),
+        solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID => tr!(app, "render.penumbra.renderer_name"),
         _ => executor,
     };
     solidcraft_ui_text::format(if current { "render.live.source_current" } else { "render.live.source_outdated" }, &[("method", method)])
@@ -660,7 +665,14 @@ pub(crate) fn controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         })
         .to_string()
     } else if let Some(error) = &state.error {
-        tr!("render.live.refused", reason = error)
+        if super::penumbra_selected(app)
+            && matches!(super::selected_path_host(app), super::PathHost::NotStarted)
+            && error == tr!(app, "render.penumbra.click_to_prepare")
+        {
+            tr!(app, "render.penumbra.awaiting_render").to_string()
+        } else {
+            tr!("render.live.refused", reason = error)
+        }
     } else if let Some(picture) = &state.picture {
         if picture.generation == state.generation && !state.suspended {
             if let Some(adaptive) = picture.adaptive {
