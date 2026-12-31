@@ -1830,7 +1830,11 @@ pub(crate) const CONTROL_DRAIN_BUDGET: std::time::Duration = std::time::Duration
 
 /// Wait the app's wait for a worker: `Some(result)` when it finished within it.
 fn within_wait(app: &SolveApp, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    let wait = app.apply_off_thread?;
+    within_wait_duration(app.apply_off_thread, rx)
+}
+
+fn within_wait_duration(wait: Option<std::time::Duration>, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
+    let wait = wait?;
     if wait.is_zero() {
         return None;
     }
