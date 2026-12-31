@@ -3011,7 +3011,7 @@ fn open_on_the_programs(s: &mut Session, p: &Value) -> Result<Value> {
     // What the open keeps and compares is of the design's own kernel too.
     let runs_on = opened.doc.runs_on.clone();
     let reply = runs_on.run(|| place_design(s, opened, file, path, read_only))?;
-    s.kernel_trial = beside.map(super::kernel_trial::KernelTrial::on);
+    s.kernel_trial = beside.map(|kernel| super::kernel_trial::KernelTrial::on(kernel, s));
     Ok(reply)
 }
 

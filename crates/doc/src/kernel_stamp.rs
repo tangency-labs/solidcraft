@@ -29,7 +29,8 @@ pub struct InsteadOf {
     pub kernel: &'static str,
     /// The kernel's version ([`WorkKernel::version`]).
     pub version: Option<String>,
-    /// It was found at an earlier opening and read from the design ([`KeptOnSolidcore`]).
+    /// It was found at an earlier opening and read from the design ([`KeptOnSolidcore`]) or from what
+    /// the program keeps beside it, which has the reasons too.
     pub known: bool,
     /// The steps it can't build and solidcore builds, in the design's order.
     pub steps: Vec<Finding>,
@@ -39,12 +40,11 @@ pub struct InsteadOf {
 }
 
 /// A step a kernel can't build, or a body it gives another shape.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub feature: u64,
     pub name: String,
-    /// The kernel's refusal, or how the shape differs. Empty where an earlier opening found it
-    /// ([`InsteadOf::known`]).
+    /// The kernel's refusal, or how the shape differs. Empty where it was read from the design.
     pub why: String,
 }
 

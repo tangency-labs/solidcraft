@@ -4172,6 +4172,12 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     w.app.home.open = false;
     w.app.session.replace_design(read(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel)));
     w.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+    let change = |w: &mut Win| {
+        let small = json!({"corner": [100, 0, 0], "length": 5, "width": 5, "height": 5});
+        w.app.session.execute("solid.box", &small).unwrap();
+        w.app.session.mark_saved();
+    };
+    change(&mut w);
     for _ in 0..400 {
         w.frame(vec![]);
     }
@@ -4185,7 +4191,8 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     // The operations panel has the build while it runs, and its X leaves the design as it is.
     let (go, waiting) = solidcraft_kernel_probe::WaitingKernel::new();
     w.app.session.replace_design(read(waiting));
-    w.app.session.tick_kernel_trial(Default::default(), std::sync::Arc::new(|| {}));
+    change(&mut w);
+    w.app.session.tick_kernel_trial(Default::default(), std::time::Duration::ZERO, std::sync::Arc::new(|| {}));
     let rows = crate::operations::current(&w.app);
     drop(go);
     let row = rows.iter().find(|row| row.key.starts_with("kernel-trial:")).unwrap();

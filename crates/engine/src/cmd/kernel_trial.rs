@@ -1,6 +1,7 @@
 //! The second build of a design a window opens, where a build names a kernel for designs: the window
-//! shows the design at once on solidcore, as it was saved, and the designs' kernel builds it beside the
-//! window. Comes it out there as it is, the design moves to that kernel; else it stays on solidcore and
+//! shows the design at once on solidcore, as it was saved. Once a change of the person's alters its
+//! shape, the designs' kernel builds it as it is then, beside the window: a design somebody only looks
+//! at costs nothing. Comes it out there as it is, the design moves to that kernel; else it stays on solidcore and
 //! says why ([`solidcraft_doc::kernel_stamp::RunsOn::instead_of`]). Nothing waits for it: not the window,
 //! not an edit, and not a save, which saves the design as it runs then. The build keeps to one thread
 //! ([`solidcraft_kernel::alone`]) and gives way to what the person has built ([`Session::rest_kernel_trial`]).
@@ -13,9 +14,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcraft_doc::display_quality::DisplayQuality;
 use solidcraft_doc::kernel_stamp::RunsOn;
 use solidcraft_doc::progress::{Progress, watch};
-use solidcraft_doc::{Document, Model};
+use solidcraft_doc::{Document, Model, ModelState};
 use solidcraft_kernel::held_kernel::WorkKernel;
 
+use super::kernel_answers;
 use super::open_on_kernel::instead_of_moving;
 use super::open_saved_model::{edited, taken_ahead};
 use crate::Session;
@@ -26,6 +28,15 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 /// A design on solidcore that is still to be built on `kernel`, the designs' own.
 pub(crate) struct KernelTrial {
     kernel: WorkKernel,
+    opened: Arc<Document>,
+    /// What it had when it was last found to be the design that was opened; `None` once a change
+    /// altered a shape.
+    shapes: Option<Arc<ModelState>>,
+    /// The design as last looked at, and since when it is as it is.
+    seen: Arc<Document>,
+    since: web_time::Instant,
+    /// A change made a build void: the next one waits for a pause without changes.
+    void: bool,
     /// The build under way; `None` until the window is idle.
     build: Option<Build>,
 }
@@ -65,13 +76,40 @@ impl Drop for Build {
 }
 
 impl KernelTrial {
-    pub(super) fn on(kernel: WorkKernel) -> KernelTrial {
-        KernelTrial { kernel, build: None }
+    pub(super) fn on(kernel: WorkKernel, s: &Session) -> KernelTrial {
+        let (opened, shapes) = (s.doc.clone(), Some(s.model.state()));
+        KernelTrial { kernel, seen: opened.clone(), opened, shapes, since: web_time::Instant::now(), void: false, build: None }
+    }
+
+    /// Whether the person altered a shape since the design was opened: a body more or less, or another
+    /// one in its place. A name, a colour, what is shown and where a part is placed alter none. `doc` is
+    /// the design now, with the bodies of `now`.
+    fn altered(&mut self, doc: &Arc<Document>, now: &Arc<ModelState>) -> bool {
+        if !Arc::ptr_eq(&self.seen, doc) {
+            if edited(&self.seen, doc) {
+                self.since = web_time::Instant::now();
+            }
+            self.seen = doc.clone();
+        }
+        let Some(before) = &self.shapes else { return true };
+        if Arc::ptr_eq(before, now) {
+            return false;
+        }
+        if !edited(&self.opened, doc) {
+            // Rebuilt by this version of the program, not changed.
+            self.shapes = Some(now.clone());
+            return false;
+        }
+        let same = before.bodies.len() == now.bodies.len() && before.bodies.iter().zip(&now.bodies).all(|(a, b)| a.body.same_shape(&b.body));
+        if !same {
+            self.shapes = None;
+        }
+        !same
     }
 }
 
 impl Build {
-    fn start(kernel: &WorkKernel, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
+    fn start(kernel: &WorkKernel, opened: &Arc<Document>, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
         /// Wakes the window once the outcome is there, or the build fell over.
         struct AtEnd(Arc<AtomicBool>, Wake);
         impl Drop for AtEnd {
@@ -83,6 +121,7 @@ impl Build {
         let (progress, over) = (Arc::new(Progress::default()), Arc::new(AtomicBool::new(false)));
         let (send, outcome) = std::sync::mpsc::channel();
         let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
+        let opened = opened.clone();
         let at_end = AtEnd(over.clone(), wake);
         let build = move || {
             // Dropped last: what the window finds then is final.
@@ -92,7 +131,7 @@ impl Build {
                 return;
             }
             let running = watched.clone();
-            let end = watch(running, || outcome_of(&kernel, &of, &here, validation, quality, &watched));
+            let end = watch(running, || outcome_of(&kernel, &opened, &of, &here, validation, quality, &watched));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
@@ -155,15 +194,19 @@ fn beside(job: Job) -> Result<(), String> {
 }
 
 /// What becomes of `of`, which the window shows on solidcore as `here`, built on `kernel`; `None` where
-/// it was stopped.
+/// it was stopped. What an earlier build found of the design as it was `opened` is not found again.
 fn outcome_of(
     kernel: &WorkKernel,
+    opened: &Document,
     of: &Document,
     here: &Model,
     validation: solidcraft_kernel::Validation,
     quality: DisplayQuality,
     watched: &Progress,
 ) -> Option<Outcome> {
+    if let Some(instead) = kernel_answers::of(kernel, opened, of) {
+        return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
+    }
     let on = RunsOn::only(kernel.clone());
     on.clone().run(|| {
         let design = Document { runs_on: on, ..of.clone() };
@@ -172,6 +215,9 @@ fn outcome_of(
             return None;
         }
         if let Some(stays) = instead_of_moving(kernel, &there, here) {
+            if let Some(instead) = stays.instead_of() {
+                kernel_answers::keep(kernel, opened, of, instead);
+            }
             return Some(Outcome::Stays(stays));
         }
         let ahead = taken_ahead(there.doc.clone(), &there.model);
@@ -204,27 +250,38 @@ impl Session {
     pub fn rest_kernel_trial(&mut self, busy: bool) {
         let doc = &self.doc;
         if let Some(trial) = &mut self.kernel_trial
-            && trial.build.as_mut().is_some_and(|build| (busy && build.runs()) || !build.is_of(doc))
+            && let Some(build) = &mut trial.build
         {
-            trial.build = None;
+            let void = !build.is_of(doc);
+            if void || (busy && build.runs()) {
+                trial.void |= void;
+                trial.build = None;
+            }
         }
     }
 
     /// For the window once it is idle, with nothing selected and no tool open: starts the build on the
     /// designs' own kernel, for drawing at `quality`, and takes it up once it has ended. `wake` is called
-    /// then. A design edited since the build began is built again as it is now. Returns whether the
-    /// window is to call again without being woken.
+    /// then. Nothing is built before a change alters a shape. A design edited since the build began is
+    /// built again as it is now, once it stayed so for `pause`: who works steadily doesn't start one
+    /// build after another. Returns whether the window is to call again without being woken.
     ///
     /// It waits for the rebuild of another version's saved model ([`Session::settle_recheck`]), and does
     /// nothing during a live edit or an open sketch.
-    pub fn tick_kernel_trial(&mut self, quality: DisplayQuality, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
+    pub fn tick_kernel_trial(&mut self, quality: DisplayQuality, pause: std::time::Duration, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
         self.settle_kernel_trial(false);
         if self.kernel_trial_held() {
-            return self.kernel_trial.is_some();
+            return self.kernel_trial.as_ref().is_some_and(|trial| trial.shapes.is_none());
         }
         let Some(mut trial) = self.kernel_trial.take() else { return false };
+        let altered = trial.altered(&self.doc, &self.model.state());
+        let waits = trial.void && trial.since.elapsed() < pause;
+        if trial.build.is_none() && (!altered || waits) {
+            self.kernel_trial = Some(trial);
+            return altered;
+        }
         if trial.build.is_none() {
-            trial.build = Build::start(&trial.kernel, self, quality, wake);
+            trial.build = Build::start(&trial.kernel, &trial.opened, self, quality, wake);
             if trial.build.is_none() {
                 return false;
             }
