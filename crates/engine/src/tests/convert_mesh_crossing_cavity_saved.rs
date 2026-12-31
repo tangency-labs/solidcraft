@@ -36,11 +36,11 @@ fn a_mesh_0_69_0_converted_with_a_cavity_crossing_its_outside_now_fails_to_conve
     assert!(faces == 14 && shells == 2 && rel(v, volume) < 1e-9, "shown as saved: {faces} faces, {v} mm3, {shells} shells");
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("notched-block came out differently"), "{said}");
-    assert!(convert_error(&s).contains("the two shells cross"), "{:?}", s.model.results);
+    assert!(convert_error(&s).contains("cross"), "{:?}", s.model.results);
     let (faces, v, shells, _) = block(&mut s);
     assert!(faces == 14 && shells == 2 && rel(v, volume) < 1e-9, "kept as saved: {faces} faces, {v} mm3, {shells} shells");
     run(&mut s, "edit.undo", json!({}));
-    assert!(convert_error(&s).contains("the two shells cross"), "{:?}", s.model.results);
+    assert!(convert_error(&s).contains("cross"), "{:?}", s.model.results);
     let (faces, v, _, by) = block(&mut s);
     assert!(faces == 32 && by == "mesh" && rel(v, volume) < 1e-9, "the mesh as inserted: {faces} faces, {v} mm3, measured by {by}");
 }

@@ -71,7 +71,23 @@ fn max_part() -> usize {
     max_design()
 }
 fn max_expanded() -> usize {
-    max_step_part().saturating_add(max_design())
+    expanded_in(in_force())
+}
+fn in_force() -> crate::limits::FileLimits {
+    crate::limits::FileLimits { step: max_step_part() as u64, design: max_design() as u64 }
+}
+fn expanded_in(limits: crate::limits::FileLimits) -> usize {
+    usize::try_from(limits.step.saturating_add(limits.design)).unwrap_or(usize::MAX)
+}
+fn part_limit_in(name: &str, limits: crate::limits::FileLimits) -> usize {
+    let limit = if name == FORM_DRAFT_ENTRY {
+        MAX_FORM_DRAFT_BYTES as u64
+    } else if name.ends_with(".step") || name.ends_with(".records") || name.ends_with(".mesh") {
+        limits.step
+    } else {
+        limits.design
+    };
+    usize::try_from(limit).unwrap_or(usize::MAX)
 }
 const MESH_MAGIC: &[u8; 8] = b"SCMESH01";
 const SHADED_MESH_MAGIC: &[u8; 8] = b"SCMESH02";
@@ -217,6 +233,33 @@ const LIMITS: Limits = Limits {
 /// is still written in full, never refused (data loss), and the caller says it is over the limit.
 const SAVE_LIMITS: Limits = Limits { max_expanded: || usize::MAX, part_limit: |_| usize::MAX, ..LIMITS };
 
+thread_local! {
+    /// The limits [`exceeds_expanded_limits`] checks against while it reads a directory.
+    static CHECKED_AGAINST: std::cell::Cell<crate::limits::FileLimits> = const { std::cell::Cell::new(crate::limits::FileLimits::DEFAULT) };
+}
+
+fn checked_expanded() -> usize {
+    expanded_in(CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+fn checked_part_limit(name: &str) -> usize {
+    part_limit_in(name, CHECKED_AGAINST.with(std::cell::Cell::get))
+}
+
+/// [`WRITTEN_LIMITS`] opening against the limits [`exceeds_expanded_limits`] is given.
+const CHECKED_LIMITS: Limits = Limits { max_expanded: checked_expanded, part_limit: checked_part_limit, ..WRITTEN_LIMITS };
+
+/// Whether the directory of container `bytes` exceeds a part or total opening limit of `limits`,
+/// as [`DesignContainerReader::exceeds_expanded_open_limit`] reports for the limits in force. False
+/// when the bytes can't be read as a container at all.
+pub fn exceeds_expanded_limits(bytes: &[u8], limits: crate::limits::FileLimits) -> bool {
+    let before = CHECKED_AGAINST.with(|checked| checked.replace(limits));
+    let exceeds =
+        Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(CHECKED_LIMITS)).is_ok_and(|reader| reader.exceeds_expanded_open_limit);
+    CHECKED_AGAINST.with(|checked| checked.set(before));
+    exceeds
+}
+
 /// [`LIMITS`] for reading back a container this process just wrote: no open-size check, since the
 /// bytes don't come from outside and a save may be over that limit (#18686).
 const WRITTEN_LIMITS: Limits = Limits { check_size: |_| Ok(()), ..SAVE_LIMITS };
@@ -300,15 +343,7 @@ impl std::ops::DerefMut for PackageWriter {
 /// The uncompressed size a part may have. STEP, import record and mesh blobs may be larger than
 /// the design file because they are stored compressed when they would not fit otherwise.
 fn part_limit(name: &str) -> usize {
-    if name == FORM_DRAFT_ENTRY {
-        MAX_FORM_DRAFT_BYTES
-    } else if name.ends_with(".step") || name.ends_with(".records") {
-        max_step_part()
-    } else if name.ends_with(".mesh") {
-        max_mesh_part()
-    } else {
-        max_part()
-    }
+    part_limit_in(name, in_force())
 }
 
 impl PackageWriter {
@@ -4247,6 +4282,7 @@ mod tests {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
@@ -6399,6 +6435,7 @@ mod tests {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         };
         let records = Arc::new(solidcraft_kernel::ImportRecords::new(vec![body], Vec::new(), Vec::new(), String::new()));
         let mut doc = document();
@@ -6528,6 +6565,7 @@ mod tests {
             copy_of: None,
             sheet: false,
             unchecked_faces: Vec::new(),
+            own_form: None,
         };
         solidcraft_kernel::ImportRecords::new(vec![tiny; count], Vec::new(), Vec::new(), system.into())
     }
@@ -8304,6 +8342,7 @@ mod tests {
             id,
             name: "Cable".into(),
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
+            from: None,
             od: Some(3.0),
             lengths: None,
             section: None,
@@ -8314,6 +8353,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
         assert!(raw.get("assembly").is_none(), "routes do not need a joint record");
         assert!(raw["cable_routes"].is_array(), "older readers keep the independent field");
+        assert!(raw["cable_routes"][0].get("from").is_none(), "standalone route omits `from`");
         for bytes in [plain, write_design_container(&doc).unwrap()] {
             let reopened = crate::read_design(&bytes).unwrap();
             assert_eq!(reopened.cable_routes, doc.cable_routes);
@@ -8338,6 +8378,57 @@ mod tests {
         let edited = crate::read_design(&serde_json::to_vec(&old).unwrap()).unwrap();
         assert_eq!(edited.cable_routes, doc.cable_routes);
         assert_eq!(edited.assembly.origins[0].name, "First origin");
+    }
+
+    #[test]
+    fn a_branched_route_round_trips_through_json_and_container() {
+        use cad_values::Vec3;
+        use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteBranch};
+
+        let mut doc = Document::new("Y-Harness");
+        let trunk_id = doc.allocate_id().unwrap();
+        let branch_id = doc.allocate_id().unwrap();
+        let anchor = |point| RouteAnchor {
+            occurrence: vec![],
+            component: 0,
+            point,
+            radius: None,
+            round: false,
+            direction: None,
+            slides: false,
+            normal: None,
+            sources: vec![],
+        };
+        doc.cable_routes.push(CableRoute {
+            id: trunk_id,
+            name: "Trunk".into(),
+            anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(120.0, 0.0, 0.0))],
+            from: None,
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            support: None,
+            accepted: None,
+        });
+        doc.cable_routes.push(CableRoute {
+            id: branch_id,
+            name: "Branch".into(),
+            anchors: vec![anchor(Vec3::new(120.0, 60.0, 0.0))],
+            from: Some(RouteBranch { route: trunk_id, anchor: 1 }),
+            od: Some(4.0),
+            lengths: None,
+            section: None,
+            support: None,
+            accepted: None,
+        });
+        let plain = crate::write_design(&doc).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&plain).unwrap();
+        assert!(raw["cable_routes"][0].get("from").is_none());
+        assert_eq!(raw["cable_routes"][1]["from"], serde_json::json!({"route": trunk_id, "anchor": 1}));
+        for bytes in [plain, write_design_container(&doc).unwrap()] {
+            let reopened = crate::read_design(&bytes).unwrap();
+            assert_eq!(reopened.cable_routes, doc.cable_routes);
+        }
     }
 
     #[test]
@@ -8780,6 +8871,13 @@ mod tests {
         let modified = writer.finish().unwrap().into_inner();
         let restored = crate::read_design(&modified).unwrap();
         assert_eq!(restored.to_json(), doc.to_json());
+    }
+
+    #[test]
+    fn a_container_is_checked_against_the_limits_given() {
+        let bytes = write_design_container(&Document::new("Given limits")).unwrap();
+        assert!(exceeds_expanded_limits(&bytes, crate::limits::FileLimits { step: 1, design: 1 }));
+        assert!(!exceeds_expanded_limits(&bytes, crate::limits::FileLimits::from_mb(64, 64)));
     }
 
     #[test]
