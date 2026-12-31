@@ -42,6 +42,60 @@ fn bent_sheet(length: f64) -> Body {
     extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, length).unwrap().pop().unwrap()
 }
 
+#[test]
+fn bounded_outlines_stop_during_sampling_and_never_cache_a_partial_body() {
+    use super::EDGE_POINTS_EVALUATED as samples;
+    let mut body = bent_sheet(50.0);
+    body.ray_kept = Default::default();
+    let edges = body.edge_count();
+    samples.with(|n| n.set(0));
+    // The edge count fits, but even a straight edge needs two points.
+    assert!(body.bounded_edge_faces_and_points(edges, || false).is_none());
+    assert!(samples.with(|n| n.get()) < 2 * edges);
+    assert!(body.ray_kept.edges.get().is_none());
+
+    samples.with(|n| n.set(0));
+    assert!(body.bounded_edge_faces_and_points(100_000, || samples.with(|n| n.get() >= 3)).is_none());
+    assert!((3..=4).contains(&samples.with(|n| n.get())));
+    assert!(body.ray_kept.edges.get().is_none());
+
+    let all = body.bounded_edge_faces_and_points(100_000, || false).unwrap();
+    let count = all.iter().map(|(_, p)| p.len()).sum::<usize>();
+    assert_eq!(all.len(), edges);
+    assert!(count > 2 * edges);
+    let mut reference = body.clone();
+    reference.ray_kept = Default::default();
+    assert_eq!(*all, reference.edge_faces_and_points());
+    assert!(body.bounded_edge_faces_and_points(count - 1, || false).is_none());
+    assert!(body.bounded_edge_faces_and_points(count, || true).is_none());
+    assert!(std::sync::Arc::ptr_eq(&all, &body.bounded_edge_faces_and_points(count, || false).unwrap()));
+}
+
+/// One edge asked for alone has the points the mesh draws it by, each round of the bend as an arc
+/// from vertex to vertex; a straight edge is its two ends. An edge past the body's is refused.
+#[test]
+fn an_edge_alone_is_drawn_as_the_mesh_draws_it() {
+    let b = bent_sheet(50.0);
+    let t = crate::MeshTolerance { chord: display_tol(&b), angle: Some(DISPLAY_ANGLE) };
+    let mesh = b.mesh(&t).unwrap();
+    assert_eq!(mesh.edges.len(), 24);
+    let mut arcs = 0;
+    for (i, drawn) in mesh.edges.iter().enumerate() {
+        let alone = b.edge_polyline(i, &t).unwrap();
+        assert_eq!((alone.first(), alone.last()), (drawn.first(), drawn.last()), "edge {i}");
+        if matches!(b.edge_curve_kind(i), crate::EdgeCurveKind::Circle { .. }) {
+            arcs += 1;
+            // A quarter turn at most 20 degrees a chord, halved until it is: eight chords.
+            assert_eq!(alone.len(), 9, "edge {i}");
+            assert_eq!(&alone, drawn, "edge {i}");
+        } else {
+            assert_eq!(alone.len(), 2, "edge {i}");
+        }
+    }
+    assert_eq!(arcs, 4, "both rounds of the bend at both ends");
+    assert!(b.edge_polyline(mesh.edges.len(), &t).is_err());
+}
+
 /// A 3000 x 1000 x 2 plate with round holes of `radius` at `centres`.
 fn plate_with_holes(centres: &[Vec2], radius: f64) -> Body {
     let holes = centres.iter().map(|c| Loop2::circle(*c, radius).reversed()).collect();

@@ -7,6 +7,14 @@ SolidCraft reads STEP (ISO 10303-21; AP203, AP214 and AP242 geometry) with its o
 - **Drag and drop** a STEP file on the window: inserted when the design has features, opened otherwise.
 - **Packed files**: `.stpZ`, `.stepZ`, `.step.gz` and `.stp.gz` open, insert and drop the same way. `crates/io/src/step_package.rs` unpacks them in memory before either reader sees them, so the import is the one the unpacked file gives. The first bytes say whether a file is a ZIP archive, GZip or plain text, not its name. A ZIP archive holds exactly one STEP file (a `.step`, `.stp` or `.p21` name, or contents that start as a STEP file does; other files beside it are ignored); none, several, an encrypted entry or an unsafe path is refused, as is a file that unpacks to more than the limit for STEP files (512 MB unless raised), counted while it unpacks. A packed file is never linked: `file.insert_step` brings it in as a copy. `.stpA` and `.stpxZ` are refused, with a message that says what they are; a plain `.stpx` is read ([STEP XML](#step-xml)).
 
+## Uncertainty names in AP242 files
+
+In Editions 1 to 4 the STEP reader checks `consistent_uncertainty` WR1 before choosing a distance tolerance for the geometry. Two uncertainty measures in one representation context must have different names, even if they have different values or units. A second context may reuse a name. The import report gives the edition, context and both record numbers. When the context identifies one body directly, its part and placement paths accompany the warning. The reader can still bring in the shape.
+
+A missing measure or unreadable name leaves the comparison indeterminate. The check stops after 64 findings or 16 MiB of names and skips sets larger than 65,536 entries with a warning. A file without a known AP242 edition cannot establish this rule.
+
+With `check_uncertainty: true`, `file.export_step` checks the final Part 21 text, including any PMI and provenance stamp, before writing. A failed or incomplete check leaves the previous file in place. The option defaults to false. It checks the context rule alone. It does not validate item qualifiers, other AP242 rules or the engineering choice of tolerance.
+
 ## Inspect one body from a script
 
 With SolidCraft's STEP reader, pass `body_index` to `file.insert_step` or `doc.open`.
@@ -40,6 +48,17 @@ A part bought in, such as a circuit board's 3D model, never moves inside, and it
 
 A solid no closed B-rep can be made of comes in as open surfaces of its faces, with no volume, so clearance and interference checks do not see it. `file.insert_step` (with or without `split_to_files`) lists each such body in `surface_bodies`, as `{name, reason?}` with the reason the import gives; the key is absent when every body is a solid. A face whose loop encloses no (u, v) area and whose neighbours coincide along its sides (a face of no width or no size) is left out instead, the faces beside it meeting where it was, and the solid stays closed, with a note saying how many faces were left out (naming the face for a face of no size or of several coincident pairs of edges).
 
+A STEP file can give one part several shapes: the exact solid and one or more meshes of it, for programs that only display the part. Where the file names a shape as an alternative (`NAME_ATTRIBUTE('alternative shape representation', …)`, as the CAx-IF recommended practices for alternative shapes describe), the part comes in once, so its mass counts once. The exact shape comes in where there is one, else the mesh that is the part's main shape. A part with several main shapes gets all of them, because they belong together; only the alternatives stay out. `file.insert_step` and `doc.open` list every shape of such a part in `representations`, as `{part, name?, kind, status}`: `name` is the shape's name in the file (`LOD_1`), `kind` is `exact` or `tessellated`, and `status` is `used` or `left_out`. The key is absent when the file names no alternatives.
+
+- Where the file calls the mesh the main shape and the exact one the alternative, the exact one still comes in, and a warning says so.
+- Where no body can be made of the shape chosen, the part's next shape comes in instead, at every place of the part.
+- A shape is left out of the part it is an alternative of, not of the file: a mesh that is another part's own shape comes in there.
+- `body_index` still counts the bodies of every shape, so a number a design or a script holds means the same body as before.
+- A closed mesh and an exact solid of one part that the file neither names as alternatives nor links to each other both come in, because a part may be made of both. A warning names the part and says that both count towards its mass; delete one if they show the same shape.
+- A design keeps the shapes it holds when it is opened. One saved before this keeps a body for each shape; insert the file again to get one. One that holds a mesh because the exact shape could not be read keeps the mesh, even if a later version can read the exact shape.
+- Where another shape stands in for the one a design holds, its body has the name of the one it stands in for. Of several bodies of a part nothing says which is which, so their names are kept for them and come back with them.
+- A linked file that changed is the exception: Update Links reads it as a new import does, so a part with alternative shapes then has one body.
+
 The Browser reuses body, sketch and construction-plane membership, child lists and resolved placements while the
 camera moves. Large assemblies keep their tree open without resolving every part and
 folder again on each frame. Geometry edits, assembly changes and uncaptured or reverted
@@ -62,7 +81,11 @@ The contents of an imported assembly are **rigid by default**: one rigid group (
 
 Designs saved before imports made components keep their Import where it is (no component is made for it) and rebuild as they did.
 
-Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
+Versions up to 0.75.0 read an inch as 1 mm where the file writes its conversion factor as a complex instance, so the part came in 25.4 times too small. A part in a design saved by them keeps that size, also where it was scaled by hand since, until its file is read again: **Update Links** on the linked part (also when the file has not changed), or inserting the file anew, gives it its real size. A part whose alternative shapes came in as a body each (versions up to 0.75.0) is left as it is by Update Links while its file is the same, since a new read takes one of the shapes; a warning says so, and inserting the file anew gives the real size. The refresh of changed files by itself (when a design opens or its tab comes back) keeps the size. Take out a scale made to correct it then.
+
+Read: manifold solid breps (with voids), faceted breps, shell-based surface models; planes, cylinders, cones, spheres, tori, B-spline and rational B-spline surfaces (with knots, Bézier, uniform, quasi-uniform), surfaces of revolution and linear extrusion, trimmed surfaces, offset surfaces (of an analytic surface exactly; of a B-spline or a sweep as the kernel's certified bicubic offset, within the file's distance uncertainty); lines, circles, ellipses, hyperbolas and parabolas (as exact rational curves, which export writes back as exact rational B-splines), B-spline curves, polylines, trimmed/surface/seam curves; length and angle units (SI prefixes, conversion-based units such as inches, their factor written as a simple or a complex instance; a length unit, or an angle unit that is needed, which the file leaves out or writes unreadably is named in a warning, and the file still opens); product names (meaningful solid names are kept, placeholders use part names; `names` below chooses); surface colours; assemblies (next-assembly-usage occurrences placed by item-defined transformations, and mapped items) — the product tree is kept in the feature and becomes the import's components (above). A part given as triangles (AP242: a triangulated surface set, or a tessellated solid or shell whose faces are triangles, or strips and fans of them) comes in as a mesh body, as an STL's does; a face of it that cannot be read is left out and named in a warning. A tessellated solid or shell linked to an exact body of the same file only shows that body and is not imported again. Files are untrusted: sizes, entity counts and nesting are capped and every kernel call is guarded. What cannot be read becomes a warning on the feature (a face left out gives an open body). A part the file declares a surface (a shell-based surface model of open shells, an open shell or a face on its own) comes in as a surface body with no note: it is open by definition. The note that a part came in as an open body is for a solid or a closed shell whose faces do not close. Not read yet: pcurve-only edges, and an offset of a spline that cannot be certified within the file's uncertainty.
+
+What the reader does with each of AP242's 2417 record types is in `xtask/step-records.txt`: read, named in a message, lost without one, or only serving another record. Tolerances, datums and dimensions are read or named only with `pmi: true`; without it an import does not mention them. `cargo xtask step-records` checks the list against the reader's code, so a change to the reader changes its line there too.
 
 Extruded circular and elliptical faces keep their profile's parameter seam outside
 the face trim, or on an explicit seam edge. Narrow faces such as rounded gear tooth
@@ -74,7 +97,7 @@ the supporting ellipse in the middle.
 Files from different systems differ in which way is up and in what they call their solids. `doc.open`, `file.insert_step` and the MCP `open` tool take two options for STEP and IGES files; without them a file comes in as written.
 
 - **`up`**: `"z"` (the default) keeps the file's axes. Many systems write Y up, so such a part lies on its back in SolidCraft's Z-up space. `"up": "y"` turns the import's component a quarter turn about X (+90°: Y becomes Z), as the window's "Stand it up" offer does, so an assembly's parts and instances turn together. The import and the turn are one undo step, the reply names the turned occurrence as `stand_up`, and only the file's component turns, not what is already in the design. The window offers to stand a part up after a STEP file opens unless the call said which way is up (`up: "z"` as well as `"y"`) or the file came from SolidCraft, which already writes Z up. A STEP reply's `system` is the originating system the file's header names (`SolidCraft` for SolidCraft's own exports). A header that names SolidWorks (in FILE_NAME's originating system or preprocessor version, or in FILE_DESCRIPTION; for IGES, the start of the global section's native system ID, which becomes the originating system) says the file has Y up: the reply carries `exporter` (`SolidWorks`) and `exporter_up` (`y`), and the window asks in the "Stand this part up?" dialog, which says so ("Exported by SolidWorks, which usually saves Y up"). The first opening never turns a file without asking, because the exporter may have saved it Z up; unchanged files reuse a remembered stand-up answer unless Preferences › Design › Remember stand-up answers is off; a component's right-click menu has Placement → Turn Up Axis (Y up → Z up, Z up → Y up: a quarter turn about X, one undo step) for fixing it any time. SolidCraft's own files say `z` and are left alone. Any other exporter is unknown, and such files are often upright already, so by default the window first looks at how the bodies rest: a part rests on its flat faces, so the flat area facing down Z is weighed against the larger flat area facing down or up Y (faces within 10° of the direction; one side must have at least 1.5 times the other's, else the thinner of the box's Y and Z sizes decides). Unless the file clearly stands upright, the window shows a small note over the view ("Did this part open the wrong way up?" with Stand it up and Close) that goes by itself after 10 seconds and never blocks input; a file that clearly stands upright gets nothing, and an unclear shape still gets the note. A SolidWorks file whose bodies clearly stand on Z already gets the note instead of the dialog, since it may have been saved Z up. Preferences › Design › "For files from unknown programs" picks the dialog for every file from another program, SolidWorks too, without looking at how it rests (Ask in a dialog, as before) or no offer (Don't offer) instead. The dialog and the note say "assembly" when the file brought more than one body or a component tree.
-- **`names`**: `"auto"` (the default) keeps meaningful solid names and replaces placeholders such as `Body1` or `Body 2 (3)` with the nearest named product, then the occurrence name if no product is named. `"solid"` keeps the solid's name; `"product"` chooses the part's name; `"instance"` chooses the assembly occurrence (`Post-2`), falling back to the product. If the chosen name is missing, the solid's name remains. Repeated names are numbered (`Post`, `Post (2)`). Names are stored with the Import feature and survive reopening the design. Files without names or assembly metadata retain generated body names and a flat structure.
+- **`names`**: `"auto"` (the default) keeps meaningful solid names and replaces placeholders such as `Body1` or `Body 2 (3)` with the nearest named product, then the occurrence name if no product is named. In a file whose header names SolidWorks, a name that program made up from the body's last feature (`Chamfer8`, `Boss-Extrude1`, `LPattern1[2]`, `Sharp Edges`) is a placeholder too; a feature word alone or among other words (`Mirror`, `Mirror bracket 2`) is kept. `"solid"` keeps the solid's name; `"product"` chooses the part's name; `"instance"` chooses the assembly occurrence (`Post-2`), falling back to the product. If the chosen name is missing, the solid's name remains. Repeated names are numbered (`Post`, `Post (2)`). Names are stored with the Import feature and survive reopening the design. Files without names or assembly metadata retain generated body names and a flat structure.
 - **Vertices off their curves**: some systems write an edge's vertex a little beside the end of its curve, often further off than the accuracy the file declares (`UNCERTAINTY_MEASURE_WITH_UNIT`). A vertex up to 1 mm off is read as that end of the edge: the vertex's tolerance covers the gap. A vertex further off leaves its face out, with a warning that says how far off it is. A vertex's place on a circle or ellipse is the curve's point nearest it, so a vertex a rounding off a very flat ellipse (radii 1000 and 0.3 mm) stays where it is along the curve.
 - **Curves that stop short**: a B-spline edge that ends before its vertex, with the vertex straight ahead of it to the file's accuracy, is carried on to the vertex by a straight, tangent piece, so the body meshes and exports. This applies to a gap over 10 times that accuracy and up to 1/32 of the distance between the edge's vertices (never more than 2/3 mm); the import says how many edges it carried on. Other gaps are read as described above.
 - **Edges with no curve**: some systems write an edge between two faces without its curve (`EDGE_CURVE('', #a, #b, $, .T.)`). Its curve is where the two faces' surfaces meet: the kernel traces their intersection from one vertex to the other, at the file's tolerance, and the import notes how many edges it rebuilt. An edge with no curve that only one face uses, or whose two faces' surfaces do not meet along it, leaves its face out with that reason.
@@ -128,6 +151,37 @@ colours remain the fallback under explicit design appearances and materials; fac
 colours follow persistent face names. A removed face has no colour assignment to
 display on the resulting body.
 
+## Inspect work instructions
+
+When SolidCraft reads an AP242 Edition 4 text file with task records, `doc.open` and
+`file.insert_step` return a `step_tasks` list. Each record has its STEP number (`id`),
+entity type (`kind`), literal attributes (`text`), named links (`references`) and any
+`issues`. Links contain one number or the members of a set in number order. The numbers
+belong to the source file, including when you split an assembly into separate designs.
+
+For a STEP XML assembly, each selected STEP text file contributes its records once,
+even when several parts use it. Each record includes `source_file`, the path relative to
+the assembly. Look up a reference by that same path and the referenced number. For example,
+record 42 in `left/part.stp` is separate from record 42 in `right/part.stp`. A standalone
+STEP file omits `source_file`.
+
+Follow `relating_method` and `related_method` to see which steps a relationship joins.
+A condition names the relationships it applies to. For example, two checks can share
+a predecessor and a successor. Listing check A first adds no dependency on A to check B.
+The record type distinguishes concurrent and simultaneous groups. Task assignments can
+lead through a property to a particular hole occurrence, even if another hole looks identical.
+
+On a link in a cycle, `cycle` is `loop_return` when the link leads from an explicit
+loop element back into the cycle. A cycle that remains without loop elements is
+`unmarked` and carries a warning. Check the issues on individual records for missing
+targets and unreadable conditions. The reader keeps condition text as supplied, never
+runs instructions and makes no decision about whether a plan is safe to use.
+
+The report is for inspection during import. It does not create editable design history
+or write instructions on export. Other editions, ambiguous task record numbers and reports
+over the limits (4,096 candidate records or reported records, 16,384 links or 1 MiB of
+text) give a warning and omit the report. The geometry is still read.
+
 ## STEP XML
 
 An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly without its shapes: the parts, their placements, and the names of the files the geometry is in. The file's extension comes first: `doc.open` and `file.insert_step` take the extensions of the solid formats (`.stpx`, `.step`, `.stp` and the others on this page), so an `.xml` file does not get here. Of a file they take, the bytes say whether it is STEP XML, whichever of those extensions it has. It is read with `crates/io/src/step_xml.rs`, written from the MBx-IF recommended practices "AP242 Domain Model XML Product & Assembly Structure" 4.0 (and 3.1, for Edition 3). That module turns the XML into plain values and opens no file; `crates/engine/src/cmd/file_step_xml.rs` finds the part files, reads each once with the STEP import, and makes the components.
@@ -140,6 +194,22 @@ An AP242 Domain Model XML file (`.stpx`, ISO/TS 10303-4442) holds an assembly wi
 - **Limits**: the size limit of STEP files, 20 million elements nested 256 deep, at most 4 million of them of the kinds the reader uses, assemblies nested 30 levels, 100,000 placed parts counted with every repetition, with those inside the part files and those already in the design, 64 levels of components counted the same way from the top of the design (an import that would go past either is refused, and the message says which and why), and 5,000 different parts. A document type definition and any entity but XML's own are refused, and nothing is fetched. An assembly that contains itself is refused with the chain of its names.
 
 `flatten`, `body_index`, `split_to_files` and `pmi` don't apply to a STEP XML file. The import keeps no link to the file, and reopening it reads the files again.
+
+### Inspection readings in STEP XML
+
+When an E3 assembly contains inspection evaluations, the import warning identifies the readings left out of the design. For example, `e1` uses `m2` (8.006 mm). A broken link leaves the assembly available and gives a reason in the warning.
+
+The I/O library's `step_xml::read_inspections` also works on a single member without geometry. Its two tables map evaluation UIDs to measurement UIDs and measurement UIDs to numerical lengths in the supplier's unit. Read each member separately. A shared measurement has one entry, even with several evaluations.
+
+| AP242 | Domain Model namespace segment | Supported reading |
+| --- | --- | --- |
+| E2 | `-ed-1` | `ActualCharacteristic` embeds the measurement. The supported projection has one `PropertyValueAssignment` with an inline numerical `PropertyValue` under `MeasuredCharacteristics`. Multiple assignments give an error naming the measurement. |
+| E3 | `ed-3` | `ActualCharacteristic` points by `uidRef` to a `MeasuredCharacteristic` in the data container. Its `MeasuredCharacteristics` is a numerical value. |
+| E4 | `ed-5` | The same reference form as E3. The `ed-4` draft is excluded. |
+
+This read-only profile uses a prefixed `Uos`, unqualified local fields, a single AP242 data container and an explicit local length unit. It checks up to 250,000 elements per member. Duplicate identifiers and missing or external targets fail the inspection read. It does not validate the whole schema, infer inspected items or plans, store inspection data in a design or write XML. Assembly opening remains E3 only.
+
+The inspection reader resolves both prefixes in `xsi:type="dm:NumericalValue"` using the namespace declarations in scope at that element. Aliases for the same namespace work in either order. The reader rejects a number marked as nil or given as a reference, and a unit declared as a different type.
 
 ## IGES
 
@@ -155,7 +225,7 @@ Preferences › General › Import with cadmpeg (`cadmpeg_import`, off by defaul
 
 ### FreeCAD feature history
 
-A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component:
+A FreeCAD file's design history is rebuilt as features by default (`history: features` on `doc.open` and `file.insert_step`; Preferences › General › FreeCAD files). cadmpeg decodes the file at full depth and `crates/io/src/native_cad/design.rs` writes one feature per FreeCAD feature, in history order, into the file's component. That decode is the slowest part of a file with many PartDesign bodies, so it runs once (`NativeHistory`): when the history is not rebuilt, the sketches that come in beside the solids are taken from the same reading. The features:
 
 | FreeCAD | SolidCraft |
 |---|---|

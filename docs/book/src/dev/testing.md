@@ -22,7 +22,7 @@ committed, uncommitted and untracked files, and:
 
 - formats the code;
 - runs the quick checks of `cargo xtask ci` (assets, lists, skills, layers, ui-containers,
-  mesh-decisions, and `shared`, `licences --check` and `icons` for what the change can affect);
+  mesh-decisions, step-records, and `shared`, `licences --check` and `icons` for what the change can affect);
 - runs `cargo clippy --workspace --all-targets --profile ci -- -D warnings`, the same build as
   `cargo xtask ci`, so a change that breaks another crate still fails;
 - tests only the packages whose files changed, as `scripts/ci/affected.py --owners` maps them,
@@ -45,8 +45,9 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 `cargo test`, which runs the heavy tests and the doc tests too and takes much longer: install it
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
-CI checks the rest. On the pull request it tests the packages that depend on yours and runs
-web-offline-test; the merge queue (and `main`) adds the wasm build of the application crates,
+CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
+compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
+depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
 
@@ -197,6 +198,8 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
 - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
   the two `step_in::tests::a_coil_spring_wire_*`, `heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges`
 - `solidcraft-smlib`: `ssi_corpus::solidcore_global_intersect_at_1e_6`
+- `solidcraft-ui-egui`: `viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it`
+  (96 pictures drawn in software)
 - `solidcraft-feature-forms`: `fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes`
 - `solidcraft-sketch`: `construct_tests::fan_polygons_mirror_without_the_seed`,
   `construct_tests::fan_polygons_keep_every_triangle_on_dimension_edits`
@@ -204,8 +207,9 @@ fixed sample (`a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_
 The **action matrix** (`apps/solidcraft-cli/tests/action_matrix.rs`) tries every ordinary action
 (sketch, offset plane, press pull, hole, draft, shell, fillet, chamfer, construction geometry, move,
 mirror, pattern) on every face, edge, vertex and body of a corpus of designs and compares with a
-checked-in baseline: an action that passed there and fails now fails the test. Every run checks a
-fixed sample; the nightly "Action matrix" job runs it all. After a fix, record what passes now with
+checked-in baseline: an action that passed there and fails now fails the test. The merge
+queue, `main` and the nightly run check a fixed sample; the nightly "Action matrix" jobs run it all,
+and each job's summary says how many actions had no entry to be judged by. After a fix, record what passes now with
 `cargo xtask action-matrix --bless`. The results and the causes of the failures are in
 [the action matrix page](https://github.com/bherbruck/solidcraft/blob/main/docs/action-matrix.md).
 
