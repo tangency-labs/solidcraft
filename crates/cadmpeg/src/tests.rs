@@ -1707,3 +1707,42 @@ fn decoding_is_capped_in_proportion_to_the_limit() {
     assert_eq!(raised.max_entities, 2 * service.max_entities);
     assert_eq!(raised.max_recursion_depth, service.max_recursion_depth);
 }
+
+/// A FreeCAD part of one flat face between `arc`, a curve trimmed to the parameters -1 to 1, and
+/// the chord between its ends, `half` mm either side of the x axis at x = `x`; both edges are
+/// moved 5 mm along x, as FreeCAD stores an edge it has moved to its place.
+fn face_on_a_moved_conic(arc: &str, x: f64, half: f64) -> Vec<u8> {
+    let curves = [format!("8 -1.0 1.0\n{arc}"), format!("1 {x:?} {:?} 0 0 1 0", -half)];
+    let surfaces = ["1 0 0 0 0 0 1 1 0 0 -0 1 0".to_string()];
+    let vertex = |y: f64| format!("Ve\n1e-07\n{x:?} {y:?} 0\n0 0\n\n0101101\n*");
+    let shapes = [
+        vertex(-half),
+        vertex(half),
+        "Ed\n 1e-07 1 1 0\n1  1 0 -1.0 1.0\n0\n\n0101000\n+6 0 -5 0 *".to_string(),
+        format!("Ed\n 1e-07 1 1 0\n1  2 0 0 {:?}\n0\n\n0101000\n+6 0 -5 0 *", 2.0 * half),
+        "Wi\n\n0101100\n-4 1 +3 1 *".to_string(),
+        "Fa\n0  1e-07 1 0\n\n0111000\n+2 0 *".to_string(),
+    ];
+    freecad_part("Locations 1\n1\n1 0 0 5\n0 1 0 0\n0 0 1 0", &curves, &surfaces, &shapes)
+}
+
+/// A file with a trimmed hyperbola or parabola on a moved edge opens (#45486): the face between
+/// the arc and its chord, moved with its edges.
+#[test]
+fn a_freecad_face_with_a_trimmed_conic_on_a_moved_edge_opens() {
+    let (sinh, cosh) = (cad_geom::det::sinh(1.0), cad_geom::det::cosh(1.0));
+    // Twice ∫₀¹ of the depth below the chord times dy.
+    let hyperbola = ("5 0 0 0 0 0 1 1 0 0 -0 1 0 10 10", 10.0 * cosh, 10.0 * sinh, 100.0 * (sinh * cosh - 1.0));
+    // x = y² / 4f with f = 2.5 and y the parameter.
+    let parabola = ("4 0 0 0 0 0 1 1 0 0 -0 1 0 2.5", 0.1, 1.0, 2.0 / 15.0);
+    for (arc, x, half, area) in [hyperbola, parabola] {
+        let file = face_on_a_moved_conic(arc, x, half);
+        let imported = import(&file, Format::FreeCad, &ImportOptions::new("conic.FCStd")).unwrap_or_else(|e| panic!("{arc}: {e:?}"));
+        let read = solidcraft_kernel::records_import(&imported.records).unwrap();
+        let [body] = read.bodies.as_slice() else { panic!("{arc}: {} bodies {:?}", read.bodies.len(), imported.records.warnings) };
+        let m = solidcraft_kernel::measure(&body.body).unwrap();
+        assert_eq!(m.faces, 1, "{arc}");
+        assert!((m.area - area).abs() < 1e-3 * area, "{arc}: area {}, want {area}", m.area);
+        assert!((m.bbox.max.x - (x + 5.0)).abs() < 1e-3, "{arc}: {:?}", m.bbox);
+    }
+}
