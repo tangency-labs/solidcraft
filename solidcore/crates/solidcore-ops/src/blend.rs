@@ -19379,14 +19379,18 @@ fn fillet_variable_chains_impl(
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
 ) -> Result<()> {
-    // each on the solid it is on, as in [`blend_impl`]; edges on two solids are no chain
+    // each on the solid it is on, as in [`blend_impl`]; with one chain on two solids the body is
+    // rounded as it is
     let law = (degree, knots, radii);
+    let several = chains.len() > 1;
+    let split = std::cell::Cell::new(false);
+    let (note, failure) = (crate::session::note(), crate::session::failed_so_far());
     let edges = chains.concat();
     let wanted = touching::Wanted {
         order: None,
         edges: &edges,
         vertices: &[],
-        on_one: chains.len() == 1,
+        on_one: !several,
     };
     let on_it = |body: &Body, picks: &touching::Picks| {
         let mut left = picks.places.iter().zip(&picks.edges).peekable();
@@ -19403,26 +19407,35 @@ fn fillet_variable_chains_impl(
                 continue;
             }
             if on.len() != chain.len() {
-                return Err(Error::Unsupported(
-                    "a radius law along edges that are not one open tangent chain",
-                ));
+                split.set(true);
+                return Err(Error::Argument);
             }
             here.push(on);
         }
         let here: Vec<&[usize]> = here.iter().map(Vec::as_slice).collect();
-        fillet_variable_chains_as_one(body, &here, start, law, with)
+        fillet_variable_chains_as_one(body, &here, several, start, law, with)
     };
-    let done = touching::where_picked(body, &wanted, Contract::Closed, on_it, |_| Ok(()))?;
+    let done = match touching::where_picked(body, &wanted, Contract::Closed, on_it, |_| Ok(())) {
+        // (what the chains before it noted is not the next answer's)
+        Err(_) if split.get() => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failure);
+            None
+        }
+        done => done?,
+    };
     match done {
         Some(_) => Ok(()),
-        None => fillet_variable_chains_as_one(body, chains, start, law, with),
+        None => fillet_variable_chains_as_one(body, chains, several, start, law, with),
     }
 }
 
-/// [`fillet_variable_chains_impl`] of the body as it is.
+/// [`fillet_variable_chains_impl`] of the body as it is. `several`: more chains than one are rounded in
+/// all, on this body or on others beside it.
 fn fillet_variable_chains_as_one(
     body: &Body,
     chains: &[&[usize]],
+    several: bool,
     start: [f64; 3],
     (degree, knots, radii): (usize, &[f64], &[f64]),
     with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
@@ -19442,7 +19455,7 @@ fn fillet_variable_chains_as_one(
             )
         })
     };
-    if chains.len() == 1 {
+    if !several {
         return first_run_on_that_builds(held_then(others), run);
     }
     // no round was built so before: the ways that stay clear of the edge's other end go

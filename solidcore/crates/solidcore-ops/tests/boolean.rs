@@ -28933,6 +28933,61 @@ fn a_radius_law_along_edges_of_two_stacked_boxes_is_refused() {
     assert!(body.volume(1e-9).unwrap() < full - 1.0);
 }
 
+/// Two chains of one radius law, each on another of three stacked boxes, are rounded in one step. With
+/// one radius all along each takes `(1 - pi / 4) r^2 h` off its box; with one that grows they take off what
+/// they do one after the other.
+#[test]
+fn chains_on_two_stacked_boxes_are_each_rounded_on_their_box() {
+    use solidcore_ops::blend::{fillet_variable_chain_from, fillet_variable_chains_from};
+    all_fixes();
+    let (size, heights) = ([27.264, 46.64], [47.788, 31.648, 23.472]);
+    let [x, y] = size;
+    let full = x * y * heights.iter().sum::<f64>();
+    let (start, knots) = ([x, y, 47.788], [0.0, 0.0, 1.0, 1.0]);
+    let at = [[x, y, 63.612], [0.0, y, 20.0]];
+    let rounded = |radii: [f64; 2]| {
+        let body = side_by_side(&stacked(size, heights, 1.0));
+        let chains: Vec<Vec<usize>> = edges_at(&body, &at).iter().map(|&e| vec![e]).collect();
+        fillet_variable_chains_from(&body, &chains, start, 1, &knots, &radii).unwrap();
+        body
+    };
+    let r = 1.3632;
+    let want = full - (1.0 - PI / 4.0) * r * r * (heights[0] + heights[1]);
+    holds_solids(Ok(Some(rounded([r, r]))), 3, want, "one radius");
+    let body = side_by_side(&stacked(size, heights, 1.0));
+    for p in at {
+        let edge = edges_at(&body, &[p]);
+        fillet_variable_chain_from(&body, &edge, start, 1, &knots, &[1.2, 2.4]).unwrap();
+    }
+    let want = body.volume(1e-9).unwrap();
+    assert!(want < full - 1.0);
+    holds_solids(Ok(Some(rounded([1.2, 2.4]))), 3, want, "one that grows");
+}
+
+/// Beside another chain, one with its edges on two of the boxes gets the answer of the body as it is:
+/// the refusal that chain gets alone. The body stays as it was, whichever chain comes first.
+#[test]
+fn a_chain_across_two_stacked_boxes_is_refused_beside_another_as_it_is_alone() {
+    use solidcore_ops::blend::fillet_variable_chains_from;
+    all_fixes();
+    let (size, heights) = ([27.264, 46.64], [47.788, 31.648, 23.472]);
+    let [x, y] = size;
+    let body = side_by_side(&stacked(size, heights, 1.0));
+    let full = x * y * heights.iter().sum::<f64>();
+    let across = edges_at(&body, &[[x, y, 63.612], [x, y, 20.0]]);
+    let other = edges_at(&body, &[[0.0, y, 63.612]]);
+    let law = |chains: &[Vec<usize>]| {
+        let (knots, radii) = ([0.0, 0.0, 1.0, 1.0], [1.2, 2.4]);
+        fillet_variable_chains_from(&body, chains, [x, y, 47.788], 1, &knots, &radii)
+    };
+    let alone = law(std::slice::from_ref(&across));
+    assert!(matches!(alone, Err(Error::Unsupported(_))), "{alone:?}");
+    assert_eq!(law(&[across.clone(), other.clone()]), alone);
+    assert_eq!(law(&[other, across]), alone);
+    let left = body.volume(1e-9).unwrap();
+    assert!((left - full).abs() < 1e-7 * full, "{left}");
+}
+
 /// The other blends of an upright edge of the box in the middle (tangency-labs/solidcraft#41633) take off
 /// it what they take off the box alone: chamfers `a b h / 2`, a round with a radius that grows along
 /// the edge and one between two distances as measured there.
