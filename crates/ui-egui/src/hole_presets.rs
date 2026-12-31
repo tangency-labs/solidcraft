@@ -553,7 +553,8 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
 /// The Hole dialog's Options, modes of the Hole tool kept for the next time: Remember the last
 /// hole's settings (`hole_remember`) for a new Hole only, as an edit, or Edit Holes on a folder,
 /// changes holes already made; and, with Single placement, Snap to sketch points off the face
-/// (`hole_off_face_points`), in an edit too, where a pick places the hole again.
+/// (`hole_off_face_points`) and Snap to drawn circles (`hole_in_circle`), in an edit too, where a
+/// pick places the hole again.
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
     let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
@@ -563,6 +564,7 @@ pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs:
             Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut app.preferences.hole_off_face_points)
                 .with_help(tr!("hole.off_face_points_tip")),
         );
+        rows.push(Field::toggle("hole_in_circle", tr!("hole.in_circle"), &mut app.preferences.hole_in_circle).with_help(tr!("hole.in_circle_tip")));
     }
     if d.editing.is_none() {
         rows.push(
