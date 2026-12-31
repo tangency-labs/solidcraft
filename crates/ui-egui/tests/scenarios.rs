@@ -300,6 +300,26 @@ fn sketch_toolbar_imports_use_file_picker() {
     .unwrap();
 }
 
+/// A drawing's built-in words with the catalogs as the app embeds them (#19884). This binary links
+/// the crate without `cfg(test)`, as the app does: every catalog but English and the right-to-left
+/// ones is a table with no JSON. Each word the pending catalog file gives a language prints as that
+/// text in a drawing in that language: from the table (French, German, Japanese), or from the JSON
+/// the right-to-left catalogs keep (Arabic, Hebrew).
+#[test]
+fn a_drawings_words_print_in_its_language_from_the_catalogs_the_app_embeds() {
+    use solidcraft_engine::geom::cell::PaperText;
+    use solidcraft_engine::paper_words;
+    solidcraft_ui_egui::i18n::install();
+    let pending: serde_json::Value = serde_json::from_str(include_str!("../../../assets/locales/pending/drawing-paper-text.json")).unwrap();
+    for language in ["fr", "de", "ja", "ar", "he"] {
+        let words = pending[language].as_object().unwrap();
+        assert!(!words.is_empty(), "{language} has no words, so this test proves nothing");
+        for (id, text) in words {
+            assert_eq!(paper_words::resolve(language, &PaperText::built_in(id)), text.as_str().unwrap(), "{language}: {id}");
+        }
+    }
+}
+
 #[test]
 fn narrow_toolbar_reaches_collapsed_commands() {
     use serde_json::json;
@@ -405,6 +425,30 @@ fn approved_plugin_sketch_finish_restores_saved_camera_only_after_success() {
             assert_eq!(h.app.cam, before_sketch, "restore the view saved on interactive entry");
         }
     }
+}
+
+/// A loft that builds but has no canvas handles says so in its dialog, and why. The reason is the
+/// engine's own, asked for here, so its wording may change. Here one section is a body's edge.
+#[test]
+fn a_surface_loft_without_handles_shows_the_engine_s_reason() {
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 40, "height": 10, "body_name": "Can"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 30], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Wide"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 60})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.frames(30);
+    h.step(&json!({"start": "surface.loft"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [60, 0, 30]}})).unwrap();
+    h.step(&json!({"click": {"world": [0, -40, 10]}})).unwrap();
+    h.frames(10);
+    h.step(&json!({"expect": {"dialog": "Edge {"}})).unwrap();
+    let sections = json!([{"sketch": "Wide", "profiles": [0]}, {"body": "Can", "edges": [[0, -40, 10]]}]);
+    let why = h.app.session.loft_handles("surface.loft", &json!({"sections": sections})).expect_err("no handles on a body's edge");
+    h.step(&json!({"expect": {"shown": format!("No connector dots or end arrows: {why}")}})).unwrap();
 }
 
 /// Every way to pick and move the T-spline Surface editor's cage, checked on the points of the
