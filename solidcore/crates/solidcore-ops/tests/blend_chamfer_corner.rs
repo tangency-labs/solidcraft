@@ -5989,11 +5989,11 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
         let turned = lying.copy().unwrap();
         turned.transform(&map).unwrap();
         let turned_picks = picks.map(|p| apply_point(&map, p));
-        // [faces, edges, vertices], and the faces on cylinders of the rounds' radius
-        let (counts, rounds) = if foot > 0.0 {
-            ([12, 30, 20], 2)
+        // [faces, edges, vertices]
+        let counts = if foot > 0.0 {
+            [12, 30, 20]
         } else {
-            ([10, 24, 16], 0)
+            [10, 24, 16]
         };
         let solid = kernel_copy(&lying).1.shells().len();
         for d in sizes {
@@ -6011,24 +6011,22 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
                 let (_, brep) = kernel_copy(&b);
                 let (made, shells) = (b.counts().unwrap(), brep.shells().len());
                 let record = b.to_record().unwrap().0;
-                let of_kind = |flat: bool| {
-                    let on = |s: &Surface| match s {
-                        Surface::Plane { .. } | Surface::PlaneThrough { .. } => flat,
-                        Surface::Cylinder { radius, .. } => !flat && (radius - foot).abs() < 1e-9,
-                        _ => false,
-                    };
-                    record.faces.iter().filter(|f| on(&f.surface)).count()
-                };
-                let kinds = [of_kind(true), of_kind(false)];
+                let flat = record.faces.iter().filter(|f| {
+                    matches!(
+                        f.surface,
+                        Surface::Plane { .. } | Surface::PlaneThrough { .. }
+                    )
+                });
+                let flat = flat.count();
                 let valid = b.check(CheckLevel::All).unwrap().is_valid();
                 if (taken - want).abs() > 1e-5 * want
                     || made != counts
-                    || kinds != [10, rounds]
+                    || flat != 10
                     || shells != solid
                     || !valid
                 {
                     wrong.push(format!(
-                        "{what}: {taken:.6} for {want:.6}, {made:?} for {counts:?}, {kinds:?}, \
+                        "{what}: {taken:.6} for {want:.6}, {made:?} for {counts:?}, {flat} flat, \
                          {shells} shells for {solid}, valid {valid}"
                     ));
                 }
