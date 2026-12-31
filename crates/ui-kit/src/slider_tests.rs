@@ -180,7 +180,7 @@ fn formatted_slider_editor_fits_without_shifting_the_track_during_a_scale_drag()
 #[test]
 fn a_sliders_value_box_takes_typed_numbers_and_clamps_them_to_its_range() {
     use crate::test_support::*;
-    for (typed, expected) in [("1.5", 1.5), ("9", 3.0), ("-4", 0.0), ("0", 0.0)] {
+    for (typed, expected) in [("1.5", 1.5), ("9", 3.0), ("-4", 0.0), ("−4", 0.0), ("–4", 0.0), ("0", 0.0)] {
         let ctx = crate::test_support::context();
         let mut value = 1.0_f32;
         let mut draw = |ui: &mut Ui| {

@@ -13,6 +13,7 @@
 
 use crate::prefs::FineStepKey;
 use egui::{Event, Key, Modifiers, MouseWheelUnit};
+use solidcraft_display_units::typed;
 
 /// Which value fields the mouse wheel steps.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -193,7 +194,7 @@ fn consume_tenths(ui: &egui::Ui, id: egui::Id, mode: Stepping, focused: bool, ho
 /// over the field, each as its own Design preference says. Returns whether the text
 /// changed; when focused, the whole new text is selected, so typing replaces it, as after a pick.
 pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
-    let mode = if ui.is_enabled() && plain(text).is_some() { stepping(ui.ctx()) } else { Stepping::default() };
+    let mode = if ui.is_enabled() && plain(&typed(text)).is_some() { stepping(ui.ctx()) } else { Stepping::default() };
     if mode.wheel != Wheel::Off {
         note_wheel_target(ui.ctx(), resp.id, resp.rect);
     }
@@ -227,7 +228,7 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     let width = column_width();
     if !enabled(ui.ctx())
         || !ui.is_enabled()
-        || plain(text).is_none()
+        || plain(&typed(text)).is_none()
         || resp.rect.width() < 4.0 * width
         || crate::ui_kit::has_own_arrows(ui.ctx(), resp.id)
         || !crate::ui_kit::keeps_step_column(ui.ctx(), resp.id)
@@ -357,9 +358,10 @@ struct Plain {
     comma: bool,
 }
 
-/// `text` as a plain number: an optional sign, digits with at most one decimal mark (a point, or
-/// a comma as expressions read it: `2,5 mm`), and at most a unit after it (one `expr::unit_info`
-/// knows, or an inch or foot mark); `None` for anything else.
+/// `text`, its minus signs already `-` ([`typed`]), as a plain number: an optional sign, digits
+/// with at most one decimal mark (a point, or a comma as expressions read it: `2,5 mm`), and at
+/// most a unit after it (one `expr::unit_info` knows, or an inch or foot mark); `None` for
+/// anything else.
 fn plain(text: &str) -> Option<Plain> {
     let start = text.len() - text.trim_start().len();
     let body = text.get(start..)?;
@@ -391,9 +393,10 @@ fn plain(text: &str) -> Option<Plain> {
 /// more for a tenth step on a whole number): "20 mm" up one is "21 mm", "2.5" up a tenth "2.6".
 /// `None` when `text` is not a plain number.
 fn stepped(text: &str, tenths: i64) -> Option<String> {
-    let p = plain(text)?;
+    let text = typed(text);
+    let p = plain(&text)?;
     let places = p.places.max(usize::from(tenths % 10 != 0));
-    rewritten(text, &p, p.value + tenths as f64 / 10.0, places)
+    rewritten(&text, &p, p.value + tenths as f64 / 10.0, places)
 }
 
 /// `text` with its plain number moved by what `by` answers for the unit it is written in (the
@@ -401,9 +404,10 @@ fn stepped(text: &str, tenths: i64) -> Option<String> {
 /// with at least the places the number had (`dim_view::window` steps by a length or an angle
 /// this way). `None` when `text` is not a plain number or `by` has no answer.
 pub(crate) fn shifted(text: &str, by: impl FnOnce(&str) -> Option<(f64, usize)>) -> Option<String> {
-    let p = plain(text)?;
+    let text = typed(text);
+    let p = plain(&text)?;
     let (amount, places) = by(text.get(p.end..)?.trim())?;
-    rewritten(text, &p, p.value + amount, places.max(p.places))
+    rewritten(&text, &p, p.value + amount, places.max(p.places))
 }
 
 /// `text` with its plain number `p` replaced by `v` written with `places` decimals, in the decimal

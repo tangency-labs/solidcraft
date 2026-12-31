@@ -1203,6 +1203,7 @@ fn render_setup_overrides_obey_shared_validation_before_host_initialization() {
         (&["--width", "1024", "--height", "1024"][..], "CPU Compact exceeds its 16777216 camera-sample admission"),
         (&["--width", "0"][..], "render output must be at least"),
         (&["--exposure", "NaN"][..], "render exposure must be finite"),
+        (&["--exposure", "−inf"][..], "render exposure must be finite"),
     ] {
         let output = cli()
             .arg("render")

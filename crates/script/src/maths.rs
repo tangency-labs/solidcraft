@@ -38,6 +38,13 @@ fn fail(message: String) -> Box<EvalAltResult> {
     Box::new(EvalAltResult::ErrorArithmetic(message, Position::NONE))
 }
 
+/// The text of one number for Rust to parse: trimmed, with a pasted minus sign, or a dash in its
+/// place, as `-`. The characters are those `solidcraft-display-units` reads as a minus; this crate
+/// uses no SolidCraft crate. A dash between two numbers is still no number.
+fn number_text(s: &str) -> String {
+    s.trim().replace(['\u{2212}', '\u{FE63}', '\u{FF0D}', '\u{2013}', '\u{2010}', '\u{2011}'], "-")
+}
+
 fn to_int(x: FLOAT, what: &str) -> Res<INT> {
     if !x.is_finite() || x < INT::MIN as FLOAT || x >= INT::MAX as FLOAT {
         return Err(fail(format!("{what}: {x} has no whole-number value")));
@@ -150,16 +157,16 @@ pub(crate) fn register_exact(engine: &mut Engine) {
     // Match Rhai's parsing semantics: trim surrounding whitespace, decimal by default,
     // and an explicit radix from 2 through 36. Rust parsing needs no libm.
     // Registering &str also accepts Rhai strings and method-style calls.
-    engine.register_fn("parse_int", |s: &str| -> Res<INT> { s.trim().parse::<INT>().map_err(|e| fail(format!("parse_int: {e}"))) });
+    engine.register_fn("parse_int", |s: &str| -> Res<INT> { number_text(s).parse::<INT>().map_err(|e| fail(format!("parse_int: {e}"))) });
     engine.register_fn("parse_int", |s: &str, radix: INT| -> Res<INT> {
         let base =
             u32::try_from(radix).ok().filter(|r| (2..=36).contains(r)).ok_or_else(|| fail(format!("parse_int: radix {radix}; use 2 to 36")))?;
-        INT::from_str_radix(s.trim(), base).map_err(|e| fail(format!("parse_int: {e}")))
+        INT::from_str_radix(&number_text(s), base).map_err(|e| fail(format!("parse_int: {e}")))
     });
     engine.register_fn("parse_float", |s: &str| -> Res<FLOAT> {
         // Like other float helpers, allow non-finite intermediate values. The JSON
         // boundary rejects them if returned, while is_nan/is_infinite can inspect them.
-        s.trim().parse::<f64>().map_err(|e| fail(format!("parse_float: {e}")))
+        number_text(s).parse::<f64>().map_err(|e| fail(format!("parse_float: {e}")))
     });
     engine.register_fn("to_int", |x: FLOAT| to_int(x, "to_int"));
     engine.register_fn("to_int", |x: INT| x);

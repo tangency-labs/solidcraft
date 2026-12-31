@@ -2,6 +2,7 @@
 use super::{Item, Menu, MenuItem};
 use crate::{BackingTooltipExt as _, Container, Surface};
 use egui::{Context, FontId, Id, Pos2, Rect, Response, Sense, Vec2, pos2, vec2};
+use solidcraft_display_units::typed;
 use solidcraft_theme::Tokens;
 
 /// Width of a menu number, in points. Five control heights fit a value such as "3200 %" with its suffix.
@@ -385,12 +386,7 @@ fn draw_level(
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
                         let mut response = crate::add_plain_number(ui, drag, |text| {
-                            text.chars()
-                                .filter(|c| !c.is_whitespace())
-                                .map(|c| if c == '\u{2212}' { '-' } else { c })
-                                .collect::<String>()
-                                .parse()
-                                .ok()
+                            typed(text).chars().filter(|c| !c.is_whitespace()).collect::<String>().parse().ok()
                         });
                         if step_changed {
                             response.mark_changed();
