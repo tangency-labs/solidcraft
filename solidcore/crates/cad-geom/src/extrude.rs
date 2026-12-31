@@ -116,6 +116,15 @@ pub fn leaning_map(plane: &Plane, direction: Vec3, measure: LeanMeasure) -> Opti
     map.iter().flatten().all(|v| v.is_finite()).then_some(map)
 }
 
+/// What a unit of height over a plane with the unit `normal` becomes under `map` (column-major
+/// 4x4, as [`leaning_map`] makes it): how far it rises along the normal, and how long it is.
+#[must_use]
+pub fn leaned_unit_height(map: &[[f64; 4]; 4], normal: Vec3) -> (f64, f64) {
+    let row = |i: usize| map[0][i] * normal.x + map[1][i] * normal.y + map[2][i] * normal.z;
+    let step = Vec3::new(row(0), row(1), row(2));
+    (step.dot(normal), step.len())
+}
+
 /// Distances from a parting plane to the two neutral planes when enlarging the outline.
 /// A wall grows by `distance * tan(angle)` at the parting plane. The least common growth
 /// that removes no material is the larger of the two `height * tan(angle)` values.
@@ -491,5 +500,22 @@ mod tests {
             }
         }
         assert!(leaning_map(&plane, Vec3::new(0.0, 1.0, -1.0), LeanMeasure::Along).is_none());
+    }
+
+    /// A line that rises 4 over 3 across: as a length along it, a unit of height rises 0.8 and
+    /// stays 1 long; as a level it rises 1 and is 1.25 long. A map that leans nothing keeps both.
+    #[test]
+    fn a_unit_height_rises_and_lengthens_with_its_lean() {
+        let plane = Plane::from_normal(Vec3::new(2.0, 7.0, -3.0), Vec3::Z).unwrap();
+        let line = Vec3::new(3.0, 0.0, 4.0);
+        for (line, measure, rise, long) in [
+            (line, LeanMeasure::Along, 0.8, 1.0),
+            (line, LeanMeasure::Level, 1.0, 1.25),
+            (Vec3::Z, LeanMeasure::Along, 1.0, 1.0),
+        ] {
+            let map = leaning_map(&plane, line, measure).unwrap();
+            let (rises, is_long) = leaned_unit_height(&map, plane.normal());
+            assert!((rises - rise).abs() < 1e-12 && (is_long - long).abs() < 1e-12);
+        }
     }
 }

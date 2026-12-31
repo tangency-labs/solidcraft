@@ -17796,10 +17796,7 @@ fn closed_thin_walls(
         ));
     }
     // What a unit of height becomes once the walls lean: how far it rises, and how long it is.
-    let (rise, long) = lean.map_or((1.0, 1.0), |map| {
-        let (n, step) = (ss.plane.normal(), crate::apply_vector(map, ss.plane.normal()));
-        (step.dot(n), step.len())
-    });
+    let (rise, long) = lean.map_or((1.0, 1.0), |map| cad_geom::extrude::leaned_unit_height(map, ss.plane.normal()));
     let thickness = thickness / rise;
     // An open end is cut through: the space runs past it.
     let past = thickness + 1.0;
