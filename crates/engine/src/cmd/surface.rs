@@ -6866,9 +6866,11 @@ mod tests {
 
     #[test]
     fn thicken_open_ring_sector_keeps_the_inward_trim() {
-        for (inner, outer, h, degrees, thickness, expected) in
-            [(150.0, 300.0, 60.0, 250.0, -1.0, 164_962.0088), (20.0, 80.0, 40.0, 240.0, -1.0, 17_246.216), (30.0, 60.0, 30.0, 255.0, -1.2, 9_283.272)]
-        {
+        for (inner, outer, h, degrees, thickness, expected) in [
+            (150.0, 300.0, 60.0, 250.0, -1.0, 164_962.008_8),
+            (20.0, 80.0, 40.0, 240.0, -1.0, 17_246.216),
+            (30.0, 60.0, 30.0, 255.0, -1.2, 9_283.272),
+        ] {
             let (mut s, _) = ring_sector(inner, outer, h, degrees, 0.0, "top_and_ends");
             run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": thickness, "body_name": "T"}));
             let state = s.world_state().unwrap();
