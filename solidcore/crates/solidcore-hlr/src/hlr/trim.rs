@@ -30,6 +30,7 @@ use super::vec::V3;
 use crate::eval::SurfaceEval;
 use crate::math::det;
 use crate::math::Vec3;
+use std::sync::OnceLock;
 
 /// Polylines one after another: each point is joined to the next one of its run. A segment is
 /// named by the place of its first point. A boundary sampled densely is held once as points,
@@ -502,6 +503,8 @@ struct Index {
     /// The shifts `[du, dv]` across periods, u's outer.
     shifts: Vec<[f64; 2]>,
     vcross: Vec<f64>,
+    /// [`Trim::detour`], made when a path first turns on the boundary.
+    detour: OnceLock<(f64, Vec<f64>, usize)>,
     /// Where each bucket's entries start in `entries`, and where the last one ends.
     starts: Vec<usize>,
     /// The buckets one after another, each in the order the segments were shifted.
@@ -638,6 +641,7 @@ fn index(segs: &Runs<[f64; 2]>, period: [Option<f64>; 2], r: [f64; 2]) -> Option
     Some(Index {
         shifts,
         vcross,
+        detour: OnceLock::new(),
         starts,
         entries,
         v0,
@@ -1082,7 +1086,9 @@ impl Trim {
     }
 
     /// Whether chart point `uv` lies inside the face; `None` when the trim is unsupported.
-    /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r.
+    /// Parity of boundary crossings on the path q -> (r.u, q.v) -> r to the inside point r. Where
+    /// that turns on the boundary, on one that turns elsewhere ([`Trim::detour`]), unless that does
+    /// too: then q is on the boundary itself, on a rim as high all along.
     pub fn contains(&self, uv: [f64; 2]) -> Option<bool> {
         if self.unsupported.is_some() {
             return None;
@@ -1094,6 +1100,25 @@ impl Trim {
             lift(uv[0], r[0], self.period[0]),
             lift(uv[1], r[1], self.period[1]),
         ];
+        let (mut crossings, clear) = self.crossings(ix, q, r, &ix.vcross);
+        if !clear {
+            let (u, vcross, more) = ix.detour.get_or_init(|| self.detour(ix, r));
+            if let (other, true) = self.crossings(ix, q, [*u, r[1]], vcross) {
+                crossings = other + more;
+            }
+        }
+        Some(crossings % 2 == 0)
+    }
+
+    /// Boundary crossings on the path q -> (r.u, q.v) -> r, `vcross` those of the line u = r.u, and
+    /// whether it turns clear of the boundary. Where it turns within rounding of it (r midway along
+    /// a face, q as high as the lowest point of a round hole there), either leg can take the
+    /// crossing there for the other's.
+    fn crossings(&self, ix: &Index, q: [f64; 2], r: [f64; 2], vcross: &[f64]) -> (usize, bool) {
+        let turn = 1e-11 * (1. + ix.v0.abs().max(ix.v1.abs()));
+        let below = |v: f64| vcross.partition_point(|x| *x < v);
+        let mut clear = below(q[1] - turn) == below(q[1] + turn);
+        let turn = 1e-11 * (1. + r[0].abs());
         let mut crossings = 0usize;
         // Horizontal leg at v = q.v between q.u and r.u. Outside [v0, v1) no non-horizontal
         // segment can span q.v.
@@ -1115,6 +1140,7 @@ impl Trim {
                 let (a, b) = ([a[0] + dx, a[1] + dy], [b[0] + dx, b[1] + dy]);
                 if spans(q[1], a[1], b[1]) {
                     let u = a[0] + (b[0] - a[0]) * (q[1] - a[1]) / (b[1] - a[1]);
+                    clear &= (u - r[0]).abs() >= turn;
                     if u > ulo && u <= uhi {
                         crossings += 1;
                     }
@@ -1123,10 +1149,41 @@ impl Trim {
         }
         // Vertical leg at u = r.u between q.v and r.v.
         let (vlo, vhi) = (q[1].min(r[1]), q[1].max(r[1]));
-        let first = ix.vcross.partition_point(|v| *v <= vlo);
-        let last = ix.vcross.partition_point(|v| *v <= vhi);
-        crossings += last.saturating_sub(first);
-        Some(crossings % 2 == 0)
+        let first = vcross.partition_point(|v| *v <= vlo);
+        let last = vcross.partition_point(|v| *v <= vhi);
+        (crossings + last.saturating_sub(first), clear)
+    }
+
+    /// Another line u = const for the path to the inside point `r` to turn on, away from the middle
+    /// of the face, where its holes are likely to be: where it is, the boundary's crossings with it
+    /// in order, and how often the boundary is crossed from it to `r` along v = r.v.
+    fn detour(&self, ix: &Index, r: [f64; 2]) -> (f64, Vec<f64>, usize) {
+        let (lo, hi) = self.uv_bounds().unwrap_or((r, r));
+        let u = lift(lo[0] + 0.381_966 * (hi[0] - lo[0]), r[0], self.period[0]);
+        let mut vcross: Vec<f64> = self
+            .copies(ix)
+            .filter(|(a, b)| spans(u, a[0], b[0]))
+            .map(|(a, b)| a[1] + (b[1] - a[1]) * (u - a[0]) / (b[0] - a[0]))
+            .collect();
+        vcross.sort_by(f64::total_cmp);
+        let (from, to) = (u.min(r[0]), u.max(r[0]));
+        let more = self
+            .copies(ix)
+            .filter(|(a, b)| spans(r[1], a[1], b[1]))
+            .map(|(a, b)| a[0] + (b[0] - a[0]) * (r[1] - a[1]) / (b[1] - a[1]))
+            .filter(|x| *x > from && *x <= to)
+            .count();
+        (u, vcross, more)
+    }
+
+    /// The boundary's segments under every shift.
+    fn copies<'a>(&'a self, ix: &'a Index) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + 'a {
+        ix.shifts.iter().flat_map(|[dx, dy]| {
+            let shift = move |p: [f64; 2]| [p[0] + dx, p[1] + dy];
+            self.uv
+                .segments()
+                .map(move |(_, a, b)| (shift(a), shift(b)))
+        })
     }
 
     /// The chart box of the unwrapped boundary.
@@ -1200,7 +1257,7 @@ impl Trim {
 
 #[cfg(test)]
 mod tests {
-    use super::{index, straighten, Exact, Runs};
+    use super::{index, straighten, Exact, Runs, Trim};
     use crate::hlr::curve::C3;
     use crate::math::Vec3;
 
@@ -1266,6 +1323,47 @@ mod tests {
         assert!(index.entries.is_empty());
         assert!(index.starts.is_empty());
         assert_eq!(index.vcross, [0., 1.]);
+    }
+
+    /// A square hole standing on its corner, midway along a plate whose inside point is beside the
+    /// middle of its long edge: the path from a point as high as the hole's lowest or highest
+    /// corner turns on that corner.
+    #[test]
+    fn a_point_as_high_as_a_corner_above_the_inside_point_is_inside() {
+        let (long, wide, half) = (61.7, 33.1, 5.1);
+        let (x, y) = (0.5 * long, 0.5 * wide);
+        let ring = |p: [[f64; 2]; 4]| [0, 1, 2, 3].map(|i| (p[i], p[(i + 1) % 4]));
+        let plate = ring([[0., 0.], [long, 0.], [long, wide], [0., wide]]);
+        let hole = ring([[x - half, y], [x, y + half], [x + half, y], [x, y - half]]);
+        let uv = runs(&[plate, hole].concat());
+        let period = [None, None];
+        let inside = [x, 0.9 * wide];
+        let far = Vec3::new(f64::MAX, f64::MAX, f64::MAX);
+        let trim = Trim {
+            index: index(&uv, period, inside),
+            uv,
+            period,
+            inside: Some(inside),
+            chords: Vec::new(),
+            exact: Vec::new(),
+            pieces: Vec::new(),
+            chord_error: 0.,
+            lo: far,
+            hi: -far,
+            unsupported: None,
+            grid: None,
+        };
+        for v in [y - half, y + half, y, 0.31 * wide] {
+            for (u, want) in [
+                (3.7, true),
+                (long - 3.7, true),
+                (-3.7, false),
+                (long + 3.7, false),
+            ] {
+                assert_eq!(trim.contains([u, v]), Some(want), "at {u} {v}");
+            }
+        }
+        assert_eq!(trim.contains([x, y]), Some(false));
     }
 
     /// A segment shifted across periods is named, not copied: each bucket lists the segment and
