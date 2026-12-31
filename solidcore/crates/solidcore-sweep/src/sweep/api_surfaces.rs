@@ -380,9 +380,29 @@ fn profile_spans(s: &BSplineSurface) -> Result<Vec<(f64, f64)>> {
         .collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many profile curves [`station_row`] has cut out of a surface on this thread.
+    static STATION_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether every one of a wall's control `rows` runs from its first end to its last forwards along
+/// `d`. Then so does the wall at every station, and it never turns round: the wall's weights are
+/// positive and constant along each row ([`refuse_crossing_walls`] asks for both), so the way
+/// between its ends at a station is a mean of the rows' ways, with weights that are not negative.
+fn keeps_its_way(rows: &[Vec<Vec3>], d: Vec3) -> bool {
+    rows.iter().all(|row| {
+        row.first()
+            .zip(row.last())
+            .is_some_and(|(first, last)| (*last - *first).dot(d) > 0.0)
+    })
+}
+
 /// The control points of the profile curve of `s` over the range `v` at `station` of
-/// [`WALL_STATIONS`], and their coordinates' error bound.
+/// [`WALL_STATIONS`], and their coordinates' error bound. It splits the whole surface.
 fn station_row(s: &BSplineSurface, v: (f64, f64), station: i32) -> Option<(Vec<Vec3>, f64)> {
+    #[cfg(test)]
+    STATION_ROWS.with(|rows| rows.set(rows.get() + 1));
     let domain = s.natural_uv_domain();
     let (lo, hi) = (domain.min().x, domain.max().x);
     let at = |i: i32| lo + (hi - lo) * f64::from(i) / f64::from(WALL_STATIONS);
@@ -570,6 +590,9 @@ fn crosses_where_it_turns_round(
     else {
         return Ok(false);
     };
+    if keeps_its_way(rows, d) {
+        return Ok(false);
+    }
     // The longest the wall is at any station, and whether it points each way at some station.
     let mut longest: Option<(f64, i32, Vec<Vec3>)> = None;
     let (mut forward, mut back) = (false, false);
@@ -723,6 +746,11 @@ fn refuse_crossing_walls(
         let Some((d, bound)) = along else {
             continue;
         };
+        // Between the many knots of a spline section nearly every span is as straight as this: the
+        // stations, each a split of the whole surface, are for a wall that can turn round.
+        if keeps_its_way(&rows, d) || keeps_its_way(&rows, d * -1.0) {
+            continue;
+        }
         let typed = bound > exact;
         // The stations with a clear width: the way from the wall's first end to its last, and
         // whether that runs along `d`.
@@ -1213,6 +1241,40 @@ mod tests {
             api_curves::create_circle(Point3::new(0.0, 0.0, z), 5.0 - z / 5.0).expect("c")
         });
         assert!(create_skin(k, &three).is_ok());
+    }
+
+    /// A wall through two spline sections of different shapes and numbers of points: every span
+    /// between its knots is all but straight and keeps its way, so none is measured station by
+    /// station (#45282). A wall whose end row runs back is.
+    #[test]
+    fn only_a_wall_that_can_turn_round_is_measured_at_its_stations() {
+        let k = &Kernel::default();
+        let section = |points: u32, height: f64, z: f64| {
+            let pts: Vec<Point3> = (0..=points)
+                .map(|i| {
+                    let x = 60.0 * f64::from(i) / f64::from(points);
+                    Point3::new(x, height * det::sin(x / 5.0), z)
+                })
+                .collect();
+            api_curves::create_curve(&pts).expect("curve")
+        };
+        let wall = create_skin(k, &[section(60, 2.0, 0.0), section(47, 1.5, 20.0)]).expect("skin");
+        let spans = profile_spans(&wall).expect("spans").len();
+        assert!(spans > 60, "{spans}");
+        let measured = |wall: &BSplineSurface| {
+            STATION_ROWS.with(|rows| rows.set(0));
+            refuse_crossing_walls(k, wall, std::slice::from_ref(wall), 1.0e-5)
+                .expect("no crossing");
+            STATION_ROWS.with(std::cell::Cell::get)
+        };
+        assert_eq!(measured(&wall), 0);
+
+        let straight = |x0: f64, x1: f64, z: f64| {
+            let at = |t: f64| Point3::new(x0 + (x1 - x0) * t / 3.0, 0.0, z);
+            api_curves::create_curve(&[at(0.0), at(1.0), at(2.0), at(3.0)]).expect("curve")
+        };
+        let turning = create_skin(k, &[straight(0.0, 4.0, 0.0), straight(3.0, 1.0, 20.0)]);
+        assert!(measured(&turning.expect("skin")) >= 32);
     }
 
     /// Two segments 1000 long that pass each other halfway, 5e-7 to either side at their ends: an
