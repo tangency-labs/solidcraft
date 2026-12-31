@@ -3874,6 +3874,50 @@ fn creating_parameter_group_preserves_cpu_reflection_bindings() {
     assert!(!setups::same_model_source(&h.app, &Arc::downgrade(&before_extra)));
 }
 
+/// Keeping a measurement takes an id and changes nothing a picture shows: what was set for the
+/// bodies stays set, also once the measurement is deleted, undone or kept again.
+#[test]
+fn keeping_a_measurement_preserves_cpu_reflection_bindings() {
+    use solidcraft_engine::render::job::ReflectionMode;
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Target"})).unwrap();
+    enter(&mut h.app, true).unwrap();
+    select_image_method(&mut h.app, ImageMethod::CpuRaytrace);
+    setups::save(&mut h.app).unwrap();
+    cpu::set_reflection(&mut h.app, "Target", Some(ReflectionMode::Mirror)).unwrap();
+    let baseline = image_request(&h.app).unwrap();
+    let source = h.app.session.doc.clone();
+    let keep = |h: &mut Harness| {
+        let volume = json!({"value":"volume","items":[{"type":"body","body":"Target"}]});
+        h.app.run("measurement.add", volume).unwrap()["id"].as_u64().unwrap()
+    };
+    let same = |h: &Harness| setups::same_model_source(&h.app, &Arc::downgrade(&source));
+
+    let first = keep(&mut h);
+    assert!(h.app.session.doc.next_id > source.next_id, "keeping a measurement allocates an id");
+    assert!(same(&h), "kept");
+    h.app.run("measurement.delete", json!({"measurement":first})).unwrap();
+    assert!(same(&h), "deleted again");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(same(&h), "undone");
+    assert!(keep(&mut h) > first, "an undone id is not given again");
+    assert!(same(&h), "kept again");
+    setups::sync_revision(&mut h.app);
+    let after = image_request(&h.app).expect("a kept measurement must not make a CPU reflection binding stale");
+    assert_eq!(after["raytrace"]["reflections"], baseline["raytrace"]["reflections"]);
+
+    // An id nothing accounts for still counts, and so does a change of the model beside it.
+    let mut bumped = (*h.app.session.doc).clone();
+    bumped.next_id += 1;
+    let kept = std::mem::replace(&mut h.app.session.doc, Arc::new(bumped));
+    assert!(!same(&h), "an unrelated id");
+    h.app.session.doc = kept;
+    h.app.run("appearance.assign", json!({"bodies":["Target"],"color":"#123456"})).unwrap();
+    assert!(!same(&h), "another material");
+}
+
 #[test]
 fn nested_parameter_groups_and_namespace_renames_handle_cpu_reflection_bindings() {
     use solidcraft_engine::render::job::ReflectionMode;
@@ -17239,4 +17283,35 @@ fn frame_chips_use_smaller_free_regions_and_hide_only_what_does_not_fit() {
     let short = chips(size.width() + 2.0, size.height() + 2.0);
     assert!(short.0.is_some() && short.1.is_none());
     assert_eq!(chips(10.0, 10.0), (None, None));
+}
+
+#[test]
+fn render_workspace_decal_gpu_images_include_face_decals_only() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+    let png_path = std::env::temp_dir().join(format!("solidcraft-ui-decal-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+
+    // Reference canvas on XY plane stays out of Render workspace decal quads.
+    h.app.run("canvas.insert", json!({"path": png_str, "plane": "XY", "width": 12, "name": "Ref"})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+
+    // Face decal appears in Render workspace decal quads.
+    h.app.run("canvas.decal", json!({"path": png_str, "face": [15, 15, 10], "width": 10, "name": "Logo"})).unwrap();
+    let decals = crate::ref_images::decal_gpu_images(&h.app);
+    assert_eq!(decals.len(), 1);
+    assert_eq!(decals[0].size, [4, 4]);
+
+    // Hiding the decal or its host body removes it from the Render preview quads.
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": true})).unwrap();
+    assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
+    h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
 }

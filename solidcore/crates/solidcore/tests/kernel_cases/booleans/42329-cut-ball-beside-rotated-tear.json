@@ -1,0 +1,52 @@
+{
+  "area": "booleans",
+  "case": "42329-cut-ball-beside-rotated-tear",
+  "sources": [
+    "tangency-labs/solidcraft#42329",
+    "tangency-labs/solidcraft#42732"
+  ],
+  "what": "Subtract a 0.616 mm ball at (-415.996199, 410.639499, 1) from the flat strip beside a tear. The sheet was turned 90 degrees about Z and reopened from STEP. The ball lies between z = 0 and 2, wholly in the end strip from x = -434 to -399.3. A ray along +X meets both banks of the tear.",
+  "bodies": {
+    "b0": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "records": "42329-cut-ball-beside-rotated-tear.bodies.json.gz",
+  "calls": [
+    {
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "op": "boolean_tagged",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "op": "subtract"
+      }
+    }
+  ],
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b2"
+    }
+  ],
+  "expected": {
+    "source": "analytic",
+    "method": "Start with 413.4 by 434 by 2 mm. Over 434 - 2(34.7) mm replace the last 5 mm of the base with a quarter annulus of radii 3 and 5 mm and a 160 mm straight leg. Subtract 4 pi (0.616)^3 / 3 for the enclosed ball.",
+    "body_count": 1,
+    "volume_mm3": 476437.91961766453,
+    "tolerance": {
+      "rel": 1e-12
+    }
+  },
+  "operation_expressible": true,
+  "expressible": true
+}

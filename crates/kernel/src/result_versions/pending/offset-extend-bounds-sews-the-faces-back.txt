@@ -1,0 +1,1 @@
+offset: Surface Extend back to the bounds on a sheet of several faces sews each face it untrims back to the faces it shared edges with, instead of leaving it apart (#34039)

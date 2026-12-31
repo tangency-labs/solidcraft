@@ -1,0 +1,1 @@
+make: a cut in a sheet metal part past the corner beside a bend that gets no relief slot, where the flange is set back by no more than the relief is wide, takes that corner along, and a flange added later stops at the cut (#42857)
