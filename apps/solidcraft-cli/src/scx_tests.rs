@@ -214,8 +214,9 @@ struct Pair {
     edges: usize,
 }
 
-fn pairs() -> [Pair; 5] {
+fn pairs() -> [Pair; 8] {
     let cube = || box_solid(Vec3::ZERO, v(10.0, 10.0, 10.0));
+    let ledge = || box_solid(v(2.0, -2.0, 10.0), v(5.0, 5.0, 12.0));
     [
         Pair {
             what: "a hole of radius 2 through a box 10 by 20 by 30",
@@ -267,6 +268,30 @@ fn pairs() -> [Pair; 5] {
             faces: 10,
             edges: 24,
         },
+        Pair {
+            what: "a box on a cube, hanging over its front",
+            a: cube,
+            b: ledge,
+            op: BoolOp::Union,
+            volume: 1042.0,
+            area: 652.0,
+            faces: 12,
+            edges: 28,
+        },
+        Pair { what: "the same, the box first", a: ledge, b: cube, op: BoolOp::Union, volume: 1042.0, area: 652.0, faces: 12, edges: 28 },
+        Pair {
+            what: "a wall across a bar, with a shelf level with the bar's top on one side of it",
+            a: || box_solid(Vec3::ZERO, v(30.0, 10.0, 10.0)),
+            b: || {
+                let (shelf, wall) = (box_solid(v(0.0, 10.0, 0.0), v(10.0, 20.0, 10.0))?, box_solid(v(10.0, -5.0, 0.0), v(20.0, 20.0, 15.0))?);
+                Ok(boolean(&shelf, &wall, BoolOp::Union)?.unwrap())
+            },
+            op: BoolOp::Union,
+            volume: 6750.0,
+            area: 2550.0,
+            faces: 13,
+            edges: 33,
+        },
     ]
 }
 
@@ -290,9 +315,22 @@ fn solidcore_reads_the_booleans_scx_makes() {
     }
 }
 
-/// What each edge of `b` came from, in no order.
-fn edges_came_from(b: &Body) -> Vec<String> {
-    let mut all: Vec<String> = b.history().unwrap().edges.iter().map(|e| format!("{:?}", e.origins)).collect();
+/// Each edge of `b` by its two ends, to a thousandth, with what it came from, in order.
+fn edges_came_from(b: &Body) -> Vec<([[i64; 3]; 2], String)> {
+    let record = b.record();
+    let end = |vertex: u32| record.vertices[vertex as usize].point.map(|c| (c * 1e3).round() as i64);
+    let history = b.history().unwrap();
+    assert_eq!(history.edges.len(), record.edges.len());
+    let mut all: Vec<_> = record
+        .edges
+        .iter()
+        .zip(&history.edges)
+        .map(|(edge, prov)| {
+            let mut ends = edge.vertices.map(end);
+            ends.sort_unstable();
+            (ends, format!("{:?}", prov.origins))
+        })
+        .collect();
     all.sort();
     all
 }
@@ -313,10 +351,14 @@ fn a_boolean_on_scx_traces_solidcores_bodies_as_solidcore_does() {
         let (mut made_edges, mut own_edges) = (edges_came_from(&made), edges_came_from(&own));
         // solidcore cuts a closed edge at the seam of a round face beside it (the half ball's rim is
         // two edges, each from the same two faces): then what the edges came from is compared, not
-        // how often. How many scx makes, `measured` has compared with the count by hand.
+        // where they end nor how often. How many scx makes, `measured` has compared with the count
+        // by hand.
         if own.edge_count() != pair.edges {
-            made_edges.dedup();
-            own_edges.dedup();
+            for edges in [&mut made_edges, &mut own_edges] {
+                edges.iter_mut().for_each(|(ends, _)| *ends = [[0; 3]; 2]);
+                edges.sort();
+                edges.dedup();
+            }
         }
         assert_eq!(made_edges, own_edges, "{what}");
     }

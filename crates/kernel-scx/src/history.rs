@@ -18,18 +18,17 @@ const ALONG: f64 = 1e-7;
 /// The most work one look at an edge may do, in scx's units.
 const LOOK: u64 = 10_000;
 
-/// The history of `made` over `operands`.
+/// The history of `made` over `operands`. A face that comes from one face alone, where another of
+/// the result comes from that one too, is a piece of it: also where the other took in more.
 pub(crate) fn of(made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -> Result<HeldHistory, BackendError> {
     let mut provs = made.ids().faces.iter().map(|&f| face(f, made, changes, operands)).collect::<Result<Vec<_>, _>>()?;
     let mut pieces: HashMap<FaceOrigin, usize> = HashMap::new();
-    for prov in &provs {
-        if let [origin] = prov.origins[..] {
-            *pieces.entry(origin).or_default() += 1;
-        }
+    for origin in provs.iter().flat_map(|prov| &prov.origins) {
+        *pieces.entry(*origin).or_default() += 1;
     }
     for prov in &mut provs {
         if let [origin] = prov.origins[..]
-            && prov.change != Change::Merged
+            && matches!(prov.change, Change::Kept | Change::Modified)
             && pieces.get(&origin).is_some_and(|n| *n > 1)
         {
             prov.change = Change::Split;
@@ -40,11 +39,12 @@ pub(crate) fn of(made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -> 
     Ok(HeldHistory { operands: operands.len(), faces: (0..).zip(provs).collect(), edges })
 }
 
-/// The operand's face or edge `origin` names, by the operand's number.
+/// The operand's face, edge or vertex `origin` names, by the operand's number.
 fn named(origin: Origin) -> Option<(usize, Entity)> {
     match origin {
         Origin::Face(f) => Some((0, Entity::Face(f))),
         Origin::Edge(e) => Some((0, Entity::Edge(e))),
+        Origin::Vertex(v) => Some((0, Entity::Vertex(v))),
         Origin::Operand(operand, entity) => Some((operand.index(), entity)),
         _ => None,
     }
@@ -116,7 +116,8 @@ fn edge(e: EdgeId, made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2], f
 
 /// Whether face `new` of `after` bounds what face `old` of the operand `before` did: on the same
 /// surface, with every corner it had, and each of its edges along one it had. An edge cut in two by
-/// a new corner on it, or replaced by another along it, changes no region.
+/// a new corner on it, or replaced by another along it, changes no region. scx has no question for
+/// this yet.
 fn same_region((operand, before): (usize, &Brep), old: FaceId, after: &Brep, new: FaceId, changes: &Changes) -> bool {
     let (Some(old), Some(new)) = (before.face(old), after.face(new)) else { return false };
     if old.surface() != new.surface() {

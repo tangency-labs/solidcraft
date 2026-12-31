@@ -441,6 +441,60 @@ fn a_cut_says_where_each_face_and_edge_came_from() {
     assert_eq!((own, rims, seams), ((0..12).collect(), 2, 1));
 }
 
+/// A cube with a box on its top that hangs over its front. The cube's front loses nothing, though the
+/// box's sides cut its upper edge in three, and so do the box's sides, whose lower edges the cube's
+/// edge cuts: only the cube's top and the box's bottom are less than they were, whichever is first.
+#[test]
+fn a_face_with_an_edge_cut_in_pieces_is_kept() {
+    let cube = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
+    let ledge = Primitive::Box { a: v(2.0, -2.0, 10.0), b: v(5.0, 5.0, 12.0) };
+    for (what, a, b) in [("cube first", cube, ledge), ("ledge first", ledge, cube)] {
+        let history = combined(a, b, BoolOp::Union).unwrap().unwrap().history().unwrap().unwrap();
+        let changes = |of: usize| {
+            let from = |origin: &FaceOrigin| matches!(origin, FaceOrigin::Face { operand, .. } if *operand == of);
+            let mut all: Vec<String> =
+                history.faces.iter().filter(|(_, p)| p.origins.iter().any(from)).map(|(_, p)| format!("{:?}", p.change)).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(history.faces.len(), 12, "{what}");
+        let want = ["Kept", "Kept", "Kept", "Kept", "Kept", "Modified"];
+        assert_eq!([changes(0), changes(1)], [want, want], "{what}");
+    }
+}
+
+/// A wall across a bar, with a shelf beside the bar on one side of the wall, level with its top. The
+/// bar's top is left in two pieces: one becomes one face with the shelf's top, and the other, alone,
+/// is still a piece of it.
+#[test]
+fn a_piece_is_one_where_the_other_took_in_more() {
+    let bar = made(Primitive::Box { a: Vec3::ZERO, b: v(30.0, 10.0, 10.0) });
+    let shelf = Primitive::Box { a: v(0.0, 10.0, 0.0), b: v(10.0, 20.0, 10.0) };
+    let wall = Primitive::Box { a: v(10.0, -5.0, 0.0), b: v(20.0, 20.0, 15.0) };
+    let tool = combined(shelf, wall, BoolOp::Union).unwrap().unwrap();
+    let history = ScxKernel.boolean(&*bar, &*tool, BoolOp::Union).unwrap().unwrap().unwrap().history().unwrap().unwrap();
+    let mut beside_a_merged_one = 0;
+    for (face, prov) in &history.faces {
+        let [origin] = prov.origins.as_slice() else { continue };
+        let others: Vec<Change> = history.faces.iter().filter(|(f, p)| f != face && p.origins.contains(origin)).map(|(_, p)| p.change).collect();
+        assert_eq!(prov.change == Change::Split, !others.is_empty(), "face {face}: {prov:?} beside {others:?}");
+        beside_a_merged_one += usize::from(others.contains(&Change::Merged));
+    }
+    assert_eq!(beside_a_merged_one, 1);
+}
+
+/// The place of a note is where scx says, not where the words round it to.
+#[test]
+fn a_note_keeps_the_place_to_the_last_digit() {
+    let at = 0.0004;
+    let [low, high] = [Primitive::Box { a: v(-9.0, -9.0, -9.0), b: v(at, 0.0, 0.0) }, Primitive::Box { a: v(at, 0.0, 0.0), b: v(9.0, 9.0, 9.0) }];
+    let notes = combined(low, high, BoolOp::Union).unwrap().unwrap().notes();
+    let [note] = notes.as_slice() else { panic!("{notes:?}") };
+    assert!(note.text.contains("(0.000, 0.000, 0.000)"), "{}", note.text);
+    let point = note.at[0].point.unwrap();
+    near("the contact", [point.x, point.y, point.z], [at, 0.0, 0.0]);
+}
+
 #[test]
 fn a_boolean_that_leaves_nothing_says_so() {
     let small = Primitive::Box { a: v(2.0, 3.0, 4.0), b: v(3.0, 4.0, 5.0) };

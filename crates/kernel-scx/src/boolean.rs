@@ -160,9 +160,10 @@ fn note(kind: &WarningKind) -> Option<Note> {
         _ => return None,
     };
     let Some(at) = at else { return Some(Note { text: text.to_owned(), at: Vec::new() }) };
-    // A coordinate that shows as zero is shown without a sign.
-    let [x, y, z] = at.map(|c| if c.mm().abs() < 5e-4 { 0.0 } else { c.mm() });
+    let [x, y, z] = at.map(|c| c.mm());
     let place = Place { on: PlaceOn::Made, point: Some(Vec3::new(x, y, z)), edge: None, face: None };
+    // A coordinate that shows as zero is shown without a sign.
+    let [x, y, z] = [x, y, z].map(|c| if c.abs() < 5e-4 { 0.0 } else { c });
     Some(Note { text: text.replace("{at}", &format!("({x:.3}, {y:.3}, {z:.3})")), at: vec![place] })
 }
 
