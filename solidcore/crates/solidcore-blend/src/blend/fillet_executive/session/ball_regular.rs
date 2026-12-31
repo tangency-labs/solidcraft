@@ -24,6 +24,7 @@
 //! | `ball_section_at` (private) | `sm_BallSectionAt`                               |
 //! | `solve_section` (private)  | none (`sm_BallSectionAt`'s solves, wrapping a closed base's seam) |
 //! | `regular_at` (private)     | `sm_RegularAt`                                    |
+//! | `ball_section_on_a_sphere`, `centre_between` (private) | none (SolidCraft #44820) |
 //! | `dip_pass` (private)       | none (#3459: the ball where the faces' wedge dips) |
 //!
 //! Deviations: the solver's virtuals are a match on the session's concrete solver
@@ -48,9 +49,10 @@ use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
+use crate::blend::fillet_solver::p2::eval_offset;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::vector2d::Point2;
@@ -60,6 +62,7 @@ use crate::math::det;
 use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1009,28 +1012,7 @@ fn ball_section_solved(
 ) -> Result<Option<TsectPnt>> {
     k.work_counters.add_ball_section();
     let ops = ops_of(solver);
-    let bases: [Surface; 2] = {
-        let s0 = ops
-            .solver()
-            .surface(0)?
-            .ok_or_else(offset_surface_missing)?;
-        let s1 = ops
-            .solver()
-            .surface(1)?
-            .ok_or_else(offset_surface_missing)?;
-        [
-            s0.surface.base_surface().clone(),
-            s1.surface.base_surface().clone(),
-        ]
-    };
-    // the domains the trace solves on: the natural ones, extended as for the trace
-    let mut domains: [Extent2d; 2] = [
-        bases[0].natural_uv_domain_with_nurb(k)?,
-        bases[1].natural_uv_domain_with_nurb(k)?,
-    ];
-    for (base, domain) in bases.iter().zip(domains.iter_mut()) {
-        ops.setup_offset_extension(k, base, domain)?;
-    }
+    let (bases, domains) = bases_on_the_trace_s_domains(k, ops)?;
     let pv = edge_curve.evaluate(k, t, 1, true, false)?;
     let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
         return Ok(None);
@@ -1079,6 +1061,221 @@ fn ball_section_solved(
     );
     ops.solver_mut().seam_domain = saved;
     solved
+}
+
+/// The base surfaces of `ops`' two rails, and the domains the trace solves on: the natural ones,
+/// extended as for the trace.
+///
+/// # Errors
+/// A solver without an offset surface; those of the domains.
+fn bases_on_the_trace_s_domains(
+    k: &Kernel,
+    ops: &dyn FilletSolverOps,
+) -> Result<([Surface; 2], [Extent2d; 2])> {
+    let bases: [Surface; 2] = {
+        let s0 = ops
+            .solver()
+            .surface(0)?
+            .ok_or_else(offset_surface_missing)?;
+        let s1 = ops
+            .solver()
+            .surface(1)?
+            .ok_or_else(offset_surface_missing)?;
+        [
+            s0.surface.base_surface().clone(),
+            s1.surface.base_surface().clone(),
+        ]
+    };
+    let mut domains: [Extent2d; 2] = [
+        bases[0].natural_uv_domain_with_nurb(k)?,
+        bases[1].natural_uv_domain_with_nurb(k)?,
+    ];
+    for (base, domain) in bases.iter().zip(domains.iter_mut()) {
+        ops.setup_offset_extension(k, base, domain)?;
+    }
+    Ok((bases, domains))
+}
+
+/// The steps [`centre_between`] takes from the edge's point to the ball's centre.
+const CENTRE_STEPS: u32 = 32;
+
+/// The most Newton corrections of one step of [`centre_between`].
+const CENTRE_CORRECTIONS: u32 = 8;
+
+/// Not the fork's (SolidCraft #44820): the section [`ball_section_at`] asks for, where one of
+/// the two faces is a sphere and the other a plane, a cone, a cylinder, a sphere or a torus,
+/// found in space from the surfaces' equations: the ball's centre lies in the plane square to
+/// the edge at `t`, `offsets` (their sizes) from the two surfaces.
+///
+/// [`ball_section_at`] looks for the two contacts' parameters. A sphere's have a pole, where one
+/// partial vanishes and which its parameters do not run on across: a floor hollowed to a sphere,
+/// its pole under a part, has it on the filleted edge or between the edge and the ball's contact.
+/// A solve that starts at it has no step to take, and one on the wrong side of it has to go
+/// round. The answer then depended on where the sphere's axis stood, not on its shape. Here the
+/// parameters are read once the ball is known.
+///
+/// `None` for other faces, for a solver whose offsets are not the same all along the edge, where
+/// no ball is reached from the edge's point ([`centre_between`]), and where a contact lies past
+/// the domain the trace solves on, whose reach is the caller's to widen: a section returned is
+/// the solver's own offsets meeting at the centre, within its fit tolerance.
+///
+/// # Errors
+/// Those of the evaluations; a cancellation.
+pub(super) fn ball_section_on_a_sphere(
+    k: &Kernel,
+    solver: &mut SolverObject,
+    offsets: &[f64; 2],
+    edge_curve: &Curve,
+    t: f64,
+) -> Result<Option<TsectPnt>> {
+    let ops = ops_of(solver);
+    if !ops.uses_constant_offset_equations() {
+        return Ok(None);
+    }
+    let analytic = |rail: usize| -> Result<Option<AnalyticSupport>> {
+        let slot = ops
+            .solver()
+            .surface(rail)?
+            .ok_or_else(offset_surface_missing)?;
+        Ok(AnalyticSupport::of(slot.surface.base_surface()))
+    };
+    let (Some(a), Some(b)) = (analytic(0)?, analytic(1)?) else {
+        return Ok(None);
+    };
+    let sphere = |s: &AnalyticSupport| matches!(s, AnalyticSupport::Sphere { .. });
+    if !sphere(&a) && !sphere(&b) {
+        return Ok(None);
+    }
+    let faces = [a.implicit(), b.implicit()];
+    let tol = ops.solver().approx_tol_3d;
+    let pv = edge_curve.evaluate(k, t, 1, true, false)?;
+    let (Some(&point), Some(&tangent)) = (pv.first(), pv.get(1)) else {
+        return Ok(None);
+    };
+    if !(tangent.length() > EFF_ZERO) || !(tol > 0.0) {
+        return Ok(None);
+    }
+    let normal = tangent.unitize()?;
+    k.work_counters.add_ball_section();
+    let (bases, domains) = bases_on_the_trace_s_domains(k, ops)?;
+    // the side of each surface the ball lies on, read off the solver's own offset at the middle
+    // of the surface's domain, away from a pole
+    ops.setup_offset_values(&TsectPnt::new(), None)?;
+    let mut sides = [0.0_f64; 2];
+    for (rail, (((side, face), base), offset)) in sides
+        .iter_mut()
+        .zip(&faces)
+        .zip(&bases)
+        .zip(offsets)
+        .enumerate()
+    {
+        let natural = base.natural_uv_domain_with_nurb(k)?;
+        let middle = (natural.min + natural.max) * 0.5;
+        let Some(at) = ignored(eval_offset(k, ops.solver_mut(), rail, middle))? else {
+            return Ok(None);
+        };
+        *side = face.signed_distance(at);
+        // an offset past the surface's axis or centre comes out on its other side
+        if !((side.abs() - offset.abs()).abs() <= tol) {
+            return Ok(None);
+        }
+    }
+    let Some(centre) = centre_between(&faces, sides, point, normal, tol) else {
+        return Ok(None);
+    };
+    let mut section = TsectPnt::new();
+    for (rail, ((face, base), domain)) in faces.iter().zip(&bases).zip(&domains).enumerate() {
+        let Some(away) = face.away(centre) else {
+            return Ok(None);
+        };
+        let foot = centre - away * face.signed_distance(centre);
+        // on the surface's own domain first: the trace's runs on past a closed surface's seam,
+        // where the same point has a second pair of parameters, a turn off, which the face's
+        // trims do not know
+        let natural = base.natural_uv_domain_with_nurb(k)?;
+        let mut contact = None;
+        for on in [&natural, domain] {
+            // a drop that fails finds nothing here, and at a pole itself the surface may have no
+            // normal to offset along: the caller's solve is asked there, as before
+            let options = DropPointOptions::default();
+            let dropped = ignored(base.drop_point::<NoObject>(k, foot, on, &options))?;
+            let Some(uv) = dropped.filter(|d| d.success).map(|d| d.result_uv) else {
+                continue;
+            };
+            let met = ignored(eval_offset(k, ops.solver_mut(), rail, uv))?;
+            if met.is_some_and(|met| (met - centre).length() <= tol) {
+                contact = Some(uv);
+                break;
+            }
+        }
+        let Some(contact) = contact else {
+            return Ok(None);
+        };
+        let srf = if rail == 0 {
+            SrfIndex::First
+        } else {
+            SrfIndex::Second
+        };
+        *section.uv_pos_mut(srf) = contact;
+    }
+    Ok(Some(section))
+}
+
+/// The point of the plane through `start` square to the unit `normal` whose signed distances
+/// from `faces` are `sides`, followed from `start`: both distances go from what they are there
+/// to `sides` in [`CENTRE_STEPS`] equal steps, each met by Newton's method on the two distances.
+/// From a point of the edge the two faces meet at, that is the centre of the ball rolling in
+/// their corner as it grows from nothing to its size, so of the balls of that size that touch
+/// both surfaces in the plane it is the one in the corner. `None` where the way stops: the two
+/// surfaces run alongside each other in the plane (no larger ball fits), or a distance has no
+/// direction to grow in. Met to a thousandth of `tol`.
+fn centre_between(
+    faces: &[Implicit; 2],
+    sides: [f64; 2],
+    start: Point3,
+    normal: Vec3,
+    tol: f64,
+) -> Option<Point3> {
+    let [first, second] = faces;
+    let miss = |c: Point3| {
+        [
+            first.signed_distance(c) - sides[0],
+            second.signed_distance(c) - sides[1],
+        ]
+    };
+    let from = miss(start);
+    let met = 1.0e-3 * tol;
+    // no single correction goes farther than the whole way does
+    let reach = 2.0 * (from[0].abs() + from[1].abs());
+    let mut centre = start;
+    for step in 1..=CENTRE_STEPS {
+        let left = 1.0 - f64::from(step) / f64::from(CENTRE_STEPS);
+        let mut there = false;
+        for _ in 0..=CENTRE_CORRECTIONS {
+            let now = miss(centre);
+            let r = [now[0] - left * from[0], now[1] - left * from[1]];
+            if r[0].abs() <= met && r[1].abs() <= met {
+                there = true;
+                break;
+            }
+            // the move `d` in the plane with `g0 . d = -r0` and `g1 . d = -r1`
+            let (g0, g1) = (first.away(centre)?, second.away(centre)?);
+            let (m0, m1) = (g1.cross(normal), normal.cross(g0));
+            let turn = g0.dot(m0);
+            if !(turn.abs() > 1.0e-9) {
+                return None;
+            }
+            let d = (m0 * r[0] + m1 * r[1]) * (-1.0 / turn);
+            if !(d.length() <= reach) {
+                return None;
+            }
+            centre += d;
+        }
+        if !there {
+            return None;
+        }
+    }
+    Some(centre)
 }
 
 /// The seeds of one scan of a solver's edge ([`ball_is_regular_scan`]): [`seed_guesses`]'s

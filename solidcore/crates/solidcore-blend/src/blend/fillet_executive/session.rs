@@ -9072,6 +9072,26 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         }
         crate::blend::fillet_solver::p5::is_concave_edge(k, self.target, edge)
     }
+    fn geometry_rail_behind_the_face_beyond(
+        &mut self,
+        k: &mut Kernel,
+        solver: FilletObject,
+    ) -> Result<bool> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let solver = self
+            .solvers
+            .get_mut(id.0 as usize)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| invalid("solver is not live in this session"))?;
+        FilletSolver::rail_behind_the_face_beyond(
+            live_solver_ops(solver),
+            k,
+            self.target,
+            &self.pseudo,
+        )
+    }
     fn geometry_generator_is_linear(&self, solver: FilletObject) -> Result<bool> {
         let FilletObject::Solver(id) = solver else {
             return Err(invalid("object is not a solver"));

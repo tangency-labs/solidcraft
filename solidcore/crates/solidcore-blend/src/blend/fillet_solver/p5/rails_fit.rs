@@ -43,6 +43,7 @@
 
 use super::edge_ride::{edge_ride, ride_beyond};
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
+use crate::blend::edge_support::outward_normal_near;
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
 use crate::blend::fillet_geom::p6::rail_end_inside_body;
@@ -52,7 +53,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure};
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::SolverOperation;
 use crate::intersect::api_intersectors::curve_plane_parameters;
@@ -60,8 +61,10 @@ use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::Point3;
 use crate::math::BIG_DOUBLE;
+use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::edgeuse::p2 as eu2;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, edgeuse::p1 as eu, Brep, EdgeId, FaceId};
@@ -236,7 +239,7 @@ pub(super) fn concave_from_dots(first_dot: f64, second_dot: f64) -> Result<bool>
     if !first_dot.is_finite() || !second_dot.is_finite() {
         return Err(SolidError::blend(OP, BlendFailure::CrossingNotFinite));
     }
-    Ok(!(first_dot > -crate::math::EFF_ZERO && second_dot > -crate::math::EFF_ZERO))
+    Ok(!(first_dot > -EFF_ZERO && second_dot > -EFF_ZERO))
 }
 
 /// Whether the edge bounds material: a use of it in a loop of a shell of a region that is
@@ -335,6 +338,72 @@ pub fn inside_material(k: &Kernel, target: &mut Brep, face: FaceId, point: Point
     let nearest = nearest
         .ok_or_else(|| SolidError::blend_solver(OP, SolverFailure::PointDropsOnNoFaceEdge))?;
     is_concave_edge(k, target, nearest)
+}
+
+/// The first edge of `face`, but for `filleted`, that the straight way `to` (a vector and its
+/// length) from the point of `plane` (a point and its unit normal) crosses before its end, and
+/// its parameter there; `None` where it crosses none within `tol`. A seam of the face with itself
+/// bounds nothing.
+///
+/// # Errors
+/// Those of the lookups and the crossings.
+fn first_edge_on_the_way(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    filleted: EdgeId,
+    (from, normal): (Point3, Vec3),
+    (to, far): (Vec3, f64),
+    tol: f64,
+) -> Result<Option<(EdgeId, f64)>> {
+    let way = to * (1.0 / far);
+    let mut first: Option<(f64, EdgeId, f64)> = None;
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if e == filleted || !edge::faces(target, e, None)?.iter().any(|&f| f != face) {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, e)? else {
+            continue;
+        };
+        // an edge that lies in the plane has no crossing of its own
+        let crossings = ignored(curve_plane_parameters(
+            k,
+            curve,
+            &edge::interval(target, e)?,
+            from,
+            normal,
+        ))?;
+        for t in crossings.unwrap_or_default() {
+            let at = curve.evaluate_point(k, t)? - from;
+            let run = at.dot(way);
+            let on_the_way = run > tol && run < far - tol && (at - way * run).length() <= tol;
+            if on_the_way && first.is_none_or(|(least, _, _)| run < least) {
+                first = Some((run, e, t));
+            }
+        }
+    }
+    Ok(first.map(|(_, e, t)| (e, t)))
+}
+
+/// Whether `point` lies behind `face`, on the body's side of its surface, by more than `tol`.
+///
+/// # Errors
+/// Those of the drop and the normal's evaluation.
+fn behind_face(k: &Kernel, target: &Brep, face: FaceId, point: Point3, tol: f64) -> Result<bool> {
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(false);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(false);
+    }
+    let foot = surface.evaluate_point(k, dropped.result_uv)?;
+    let Some(outward) = outward_normal_near(k, target, face, point)? else {
+        return Ok(false);
+    };
+    Ok((point - foot).dot(outward) < -tol)
 }
 
 /// The edge the solver fillets.
@@ -1361,6 +1430,97 @@ impl FilletSolver {
             judge_material,
         )
         .map(|(judged, _)| judged)
+    }
+
+    /// Not the fork's (SolidCraft #44820): whether a rail of this solver's untrimmed round lies,
+    /// at the middle of the filleted edge, past a smooth edge of the face it rolls on and
+    /// inside the body behind the face beyond that edge. The caller asks for a convex round with
+    /// a rail nowhere on its face.
+    ///
+    /// Such a round is no cliff overflow. Past a cliff the ball touches the face carried on in the
+    /// open, and the round is trimmed where it meets the cliff. Here the body goes on past the
+    /// edge, the face beyond bending away from the ball (a flat wall that runs on into a hollow
+    /// round), so the band ends inside the body and cuts a notch there. A face beyond that falls
+    /// away the other way leaves the rail in the open: not this case. A face beyond in line with
+    /// the first (a seam within one plane) has the rail on it, neither inside nor outside: not
+    /// this case either.
+    ///
+    /// Read in the plane square to the edge at its middle, where the ball's section lies: the
+    /// first edge of the face the straight way from the edge's middle to the rail crosses. On a
+    /// support whose section there is not straight (one curved across the edge) that way crosses
+    /// none of its edges within the tolerance, and the answer is `false`.
+    ///
+    /// # Errors
+    /// A filleted edge without a curve; those of the evaluations, the tangency test and the
+    /// drops.
+    pub(crate) fn rail_behind_the_face_beyond(
+        solver: &dyn FilletSolverOps,
+        k: &Kernel,
+        target: &mut Brep,
+        fillets: &FilletBrep,
+    ) -> Result<bool> {
+        let fil_edge = filleted_edge(solver.solver(), target)?;
+        let at = edge::interval(target, fil_edge)?.evaluate(0.5);
+        let pv = filleted_curve(target, fil_edge)?.evaluate(k, at, 1, true, false)?;
+        let (Some(&middle), Some(&along)) = (pv.first(), pv.get(1)) else {
+            return Err(SolidError::blend_null_defect(OP, JET_SHORT));
+        };
+        let speed = along.length();
+        if speed.is_nan() || speed <= EFF_ZERO {
+            return Ok(false);
+        }
+        let along = along.unitize()?;
+        let tol = solver.solver().approx_tol_3d.max(target.tolerance());
+        let tangency = solver.rollover_tolerance(k, target)?;
+        for id in solver.solver().fillet_geoms() {
+            let geom = fillets.geom(id)?;
+            if geom.fillet_geom_type() != FilletGeomType::Default {
+                continue;
+            }
+            for ii in 0..2 {
+                let Some(rail) = geom.rail(ii) else {
+                    continue;
+                };
+                let (Some(curve), Some(face)) = (
+                    edge::curve(fillets.brep(), rail)?,
+                    fillets.fillet_edge(rail)?.original_face(),
+                ) else {
+                    continue;
+                };
+                // the rail's point in the section plane, nearest the edge's middle
+                let mut contact: Option<(f64, Point3)> = None;
+                let whole = curve.natural_interval();
+                let crossings = ignored(curve_plane_parameters(k, curve, &whole, middle, along))?;
+                for t in crossings.unwrap_or_default() {
+                    let p = curve.evaluate_point(k, t)?;
+                    let far = (p - middle).length();
+                    if contact.is_none_or(|(least, _)| far < least) {
+                        contact = Some((far, p));
+                    }
+                }
+                let Some((far, contact)) = contact else {
+                    continue;
+                };
+                if far.is_nan() || far <= 2.0 * tol {
+                    continue;
+                }
+                let plane = (middle, along);
+                let to = (contact - middle, far);
+                let crossed = first_edge_on_the_way(k, target, face, fil_edge, plane, to, tol)?;
+                let Some((side, t)) = crossed else {
+                    continue;
+                };
+                if !test_manifold_tangent_rollover_at(k, target, side, t, tangency)?.0 {
+                    continue;
+                }
+                for beyond in edge::faces(target, side, None)? {
+                    if beyond != face && behind_face(k, target, beyond, contact, tol)? {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// [`FilletSolver::rails_fit_their_faces_judged_with_ops`], and the crossings it

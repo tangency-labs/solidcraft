@@ -3132,6 +3132,17 @@ pub trait SolverGeometryAccess<O: ClassObject + SolutionObject + Ord> {
             "blend.fillet_executive_p3",
         ))
     }
+    /// Not the fork's (SolidCraft #44820): whether a rail of `solver`'s convex round lies past
+    /// a smooth edge of its face, inside the body behind the face beyond
+    /// (`FilletSolver::rail_behind_the_face_beyond`). The default, for an accessor without live
+    /// context: `false`.
+    ///
+    /// # Errors
+    /// Those of the crossings, the drops and the tangency test.
+    fn geometry_rail_behind_the_face_beyond(&mut self, k: &mut Kernel, solver: O) -> Result<bool> {
+        let _ = (k, solver);
+        Ok(false)
+    }
     /// The fork's `SmFilletSolver::EndSectionsFitTheirFaces` for `solver` (WR-631,
     /// tangency-labs/smlib `a307480`): whether its fillet's
     /// end section at each Nx1 end lies on its end face. An accessor may also name
@@ -3654,6 +3665,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         self.end_runs.clear();
         let mut rolls_over = false;
         let mut wraps = false;
+        // Not the fork's (SolidCraft #44820): a convex round nowhere on its face, its rail behind
+        // the face that carries on smoothly from it. No cliff cuts that face off
+        let mut behind_the_face_beyond = false;
         let mut overflowing = Vec::new();
         let mut fitting = Vec::new();
         let mut overflow_end_pairs = Vec::new();
@@ -3746,6 +3760,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             wraps |= judged.wraps_past_both_ends && !crashes;
             if !bounded_cliff && !adds_material && !access.geometry_generator_is_linear(solver)? {
                 cliff_rounds.push(solver);
+                // a rail nowhere on its face leaves it across no edge (`None`)
+                behind_the_face_beyond |= !judged.fit
+                    && judged.left_across.contains(&None)
+                    && access.geometry_rail_behind_the_face_beyond(k, solver)?;
             }
             if bounded_cliff {
                 bounded_cliffs.insert(solver);
@@ -3849,9 +3867,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             // Known cliffs, the Roll-over's concave chain and certified fixed-offset
             // concave crashes are trimmed at their creases. A rail leaving its support
             // elsewhere still needs its own construction.
-            let why = if wraps {
+            let why = if wraps || behind_the_face_beyond {
                 // not the fork's (tangency-labs/solidcore#2175): no cliff cuts the face off;
-                // it is smaller than the blend beyond both ends of the edge
+                // it is smaller than the blend beyond both ends of the edge. Nor does one where
+                // the face carries on smoothly into another that bends away from the ball
+                // (SolidCraft #44820): built on the first face carried on, the round would cut
+                // a notch into the body behind the second
                 Some((
                     NoRoomReason::RailLeavesFace,
                     "Fillet Error: a rail leaves the face it rolls on (the blend is larger than the faces allow)",

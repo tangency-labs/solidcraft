@@ -14013,3 +14013,273 @@ mod round_consumes_small_arc {
         }
     }
 }
+
+/// #44820: a foot under an overhanging plate, the inside corner under the plate rounded, so the
+/// foot's flat wall x = 0 is only `WALL` high and runs on smoothly into that hollow round. The
+/// foot stands on a floor hollowed to a sphere, and the wall's bottom edge is rounded.
+mod low_wall_on_a_sphere {
+    use super::*;
+
+    /// The flat wall's height, the hollow round's radius, the floor's, and the foot's width.
+    const WALL: f64 = 1.15;
+    const HOLLOW: f64 = 2.35;
+    const FLOOR: f64 = 43.0;
+    const WIDTH: f64 = 6.7;
+
+    /// Ends square to the wall.
+    const SQUARE: [f64; 2] = [0.0; 2];
+
+    /// The foot's half width at `x`: its ends are the planes y = -`WIDTH` / 2 + `lean[0]` x and
+    /// y = `WIDTH` / 2 + `lean[1]` x.
+    fn half(lean: [f64; 2], x: f64) -> f64 {
+        WIDTH / 2.0 + (lean[1] - lean[0]) / 2.0 * x
+    }
+
+    /// The y at the share `eta` of the way from the foot's middle to its ends (-1 and 1) at `x`.
+    fn across(lean: [f64; 2], eta: f64, x: f64) -> f64 {
+        (lean[0] + lean[1]) / 2.0 * x + eta * half(lean, x)
+    }
+
+    /// The bar from `x0` to `x1` and from `z0` to `z1`, between the foot's ends.
+    fn bar([x0, x1]: [f64; 2], [z0, z1]: [f64; 2], lean: [f64; 2]) -> Body {
+        let q = [
+            [x0, across(lean, -1.0, x0), z0],
+            [x1, across(lean, -1.0, x1), z0],
+            [x1, across(lean, 1.0, x1), z0],
+            [x0, across(lean, 1.0, x0), z0],
+        ];
+        let sides: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: q[i],
+                end: q[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        extrude(&sides, up, z1 - z0, 0.0, DraftCorner::default(), true).unwrap()
+    }
+
+    /// The foot, on the sphere about (`cx`, 0) that passes through the origin, or on the flat
+    /// floor z = 0.
+    fn foot(cx: Option<f64>, lean: [f64; 2]) -> Body {
+        let under = WALL + HOLLOW;
+        let bottom = if cx.is_some() { -3.0 } else { 0.0 };
+        let post = bar([0.0, 8.5], [bottom, under + 2.0], lean);
+        let plate = bar([-4.4, 8.5], [under, under + 2.0], lean);
+        let b = boolean(post, plate, BooleanOp::Union).unwrap().unwrap();
+        let corner = edge_at(&b, [0.0, 0.0, under]);
+        blend(&b, Blend::Round, &[corner], &[HOLLOW], &[], Corners::Filled).unwrap();
+        let Some(cx) = cx else {
+            return b;
+        };
+        let ball = make_sphere([cx, 0.0, (FLOOR * FLOOR - cx * cx).sqrt()], FLOOR).unwrap();
+        boolean(b, ball, BooleanOp::Intersect).unwrap().unwrap()
+    }
+
+    /// Simpson's rule with `n` (even) steps.
+    fn simpson(from: f64, to: f64, n: u32, f: impl Fn(f64) -> f64) -> f64 {
+        let h = (to - from) / f64::from(n);
+        let sum: f64 = (0..=n)
+            .map(|i| {
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == n => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * f(from + h * f64::from(i))
+            })
+            .sum();
+        sum * h / 3.0
+    }
+
+    /// The volume a round `r` takes off the edge between the wall and the sphere of radius
+    /// `floor` about (`cx`, 0, `cz`), `cz` = sqrt(`floor`^2 - `cx`^2).
+    ///
+    /// The ball's centre at y lies `floor` - r from the sphere's centre and either r from the
+    /// wall's plane, or, where that puts it above the wall's flat, `HOLLOW` + r from the hollow
+    /// round's axis (-`HOLLOW`, `WALL`): in the plane y, where two circles meet. It touches the
+    /// sphere on the line from the sphere's centre through its own, so at `floor` / (`floor` - r)
+    /// times its distance, and the hollow round in its own plane y, `HOLLOW` from the axis.
+    ///
+    /// Over (x, y) between those two contact lines the round takes off what lies between the
+    /// body's own underside (the sphere for x > 0, the hollow round for x < 0) and the underside
+    /// of the rolling ball. The rolling ball's lowest point over (x, y) is on the ball whose
+    /// centre C has (P - C) . C' = 0. The integral runs over eta (y = across(eta, x)), and over
+    /// angles for x, x = r (1 - cos u) and x = -`HOLLOW` (1 - cos v), in which all of it is smooth.
+    fn removed(cx: f64, floor: f64, lean: [f64; 2], r: f64) -> f64 {
+        let cz = (floor * floor - cx * cx).sqrt();
+        let centre = |y: f64| -> (f64, f64) {
+            let z = cz - ((floor - r).powi(2) - (r - cx).powi(2) - y * y).sqrt();
+            if z <= WALL {
+                return (r, z);
+            }
+            let (dx, dz) = (cx + HOLLOW, cz - WALL);
+            let apart = dx * dx + dz * dz;
+            let reach = (HOLLOW + r).powi(2);
+            let s = (reach - ((floor - r).powi(2) - y * y) + apart) / (2.0 * apart);
+            let h = (reach / apart - s * s).sqrt();
+            (-HOLLOW + s * dx + h * dz, WALL + s * dz - h * dx)
+        };
+        let on_the_wall = |y: f64| {
+            let (x, z) = centre(y);
+            if z <= WALL {
+                0.0
+            } else {
+                -HOLLOW + (x + HOLLOW) * HOLLOW / (HOLLOW + r)
+            }
+        };
+        let on_the_floor = |y: f64| {
+            let out = floor / (floor - r);
+            cx + (centre(y / out).0 - cx) * out
+        };
+        let ball = |x: f64, y: f64| {
+            let deep = |c: f64, at: f64| {
+                let left = r * r - (x - c).powi(2) - (y - at).powi(2);
+                left.max(0.0).sqrt()
+            };
+            let mut at = y;
+            for _ in 0..20 {
+                let step = 1e-5;
+                let (here, on, back) = (centre(at), centre(at + step), centre(at - step));
+                let (dx, dz) = ((on.0 - back.0) / 2.0 / step, (on.1 - back.1) / 2.0 / step);
+                at = y - (deep(here.0, at) * dz - (x - here.0) * dx);
+            }
+            let (c, z) = centre(at);
+            z - deep(c, at)
+        };
+        simpson(-1.0, 1.0, 16, |eta| {
+            // where the line eta meets a contact line
+            let meet =
+                |line: &dyn Fn(f64) -> f64| (0..30).fold(0.0, |x, _| line(across(lean, eta, x)));
+            let (low, high) = (meet(&on_the_wall), meet(&on_the_floor));
+            let over_the_floor = simpson(0.0, det::acos(1.0 - high / r), 120, |u| {
+                let x = r * (1.0 - det::cos(u));
+                let y = across(lean, eta, x);
+                let under = cz - (floor * floor - (x - cx).powi(2) - y * y).sqrt();
+                half(lean, x) * (ball(x, y) - under) * r * det::sin(u)
+            });
+            let over_the_hollow = simpson(0.0, det::acos(1.0 + low / HOLLOW), 120, |v| {
+                let x = -HOLLOW * (1.0 - det::cos(v));
+                let y = across(lean, eta, x);
+                let under = WALL + HOLLOW * det::sin(v);
+                half(lean, x) * (ball(x, y) - under) * HOLLOW * det::sin(v)
+            });
+            over_the_floor + over_the_hollow
+        })
+    }
+
+    /// The volume taken off by the round `r`, or `None` where it is refused as larger than its
+    /// faces allow: then the body is as it was.
+    fn taken(b: &Body, r: f64, case: &str) -> Option<f64> {
+        let before = b.volume(1e-9).unwrap();
+        let e = edge_at(b, [0.0, 0.0, 0.0]);
+        let built = blend(b, Blend::Round, &[e], &[r], &[], Corners::Filled);
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        let off = before - b.volume(1e-9).unwrap();
+        match built {
+            Ok(_) => Some(off),
+            Err(err) => {
+                assert!(
+                    err.is_no_room() || matches!(err, Error::TooLarge { .. }),
+                    "{case}: {err:?}"
+                );
+                assert!(off.abs() < 1e-9, "{case}: refused, but took {off}");
+                None
+            }
+        }
+    }
+
+    /// The sphere's centres: on the open side of the edge, over it, and on the foot's side,
+    /// between the edge and the larger balls' contact with the floor and past it.
+    const CENTRES: [f64; 4] = [-2.15, 0.0, 1.65, 4.35];
+
+    /// The round's contact stays on the flat wall all along at 0.65 (its height is at most 0.86) and
+    /// lies above it all along at 1.85 and 2.85 (the ball's centre at 1.7 at least), for every one of
+    /// [`CENTRES`] and [`LEANS`].
+    const RADII: [f64; 3] = [0.65, 1.85, 2.85];
+
+    /// The volume the round `r` takes off on the flat floor, between square ends: a square of side
+    /// `r` less a quarter disc all along while the ball touches the flat wall; past that
+    /// [`removed_between_leaning_ends`], which holds only where it touches the hollow round.
+    fn removed_on_a_flat_floor(r: f64) -> f64 {
+        if r <= WALL {
+            return WIDTH * r * r * (1.0 - PI / 4.0);
+        }
+        removed_between_leaning_ends((WALL, HOLLOW, r), true, |_| WIDTH)
+    }
+
+    #[test]
+    fn the_oracle_is_the_flat_floor_s_on_a_very_large_sphere() {
+        for r in RADII {
+            let flat = removed_on_a_flat_floor(r);
+            let round = removed(0.0, 1e6, SQUARE, r);
+            assert!((flat - round).abs() < 1e-3, "r {r}: {flat} vs {round}");
+        }
+    }
+
+    /// How the two ends lean: apart, together, side by side (at 22 and 31 degrees), and one alone.
+    const LEANS: [[f64; 2]; 6] = [
+        [-0.11, 0.11],
+        [-0.29, 0.29],
+        [0.23, -0.23],
+        [0.41, 0.41],
+        [0.61, 0.61],
+        [0.0, 0.29],
+    ];
+
+    #[test]
+    fn a_round_on_a_flat_floor_rolls_on_into_the_hollow_round() {
+        fixes();
+        for r in RADII {
+            let case = format!("flat, r {r}");
+            let got = taken(&foot(None, SQUARE), r, &case);
+            let want = removed_on_a_flat_floor(r);
+            assert!(
+                got.is_some_and(|got| (got - want).abs() < 1e-6),
+                "{case}: took {got:?}, by hand {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_round_on_a_sphere_rolls_on_into_the_hollow_round() {
+        fixes();
+        for cx in CENTRES {
+            for r in RADII {
+                let case = format!("cx {cx}, r {r}");
+                let got = taken(&foot(Some(cx), SQUARE), r, &case);
+                let want = removed(cx, FLOOR, SQUARE, r);
+                assert!(
+                    got.is_some_and(|got| (got - want).abs() < 2e-3 * want),
+                    "{case}: took {got:?}, by hand {want}"
+                );
+            }
+        }
+    }
+
+    /// Between leaning ends the ball's contact in the plane square to the edge at its end can lie
+    /// beside the hollow round's trimmed face, though the end face cuts the round off before it
+    /// gets there. Such a round rolls on where its contact line, as cut off, is proved on the hollow
+    /// round, and may be refused where it isn't; it is never built on the wall carried on, which
+    /// takes far more and leaves a notch above the wall.
+    #[test]
+    fn a_round_on_a_sphere_between_leaning_ends_is_right_or_refused() {
+        fixes();
+        for lean in LEANS {
+            for cx in CENTRES {
+                for r in RADII {
+                    let case = format!("lean {lean:?}, cx {cx}, r {r}");
+                    let Some(got) = taken(&foot(Some(cx), lean), r, &case) else {
+                        continue;
+                    };
+                    let want = removed(cx, FLOOR, lean, r);
+                    assert!(
+                        (got - want).abs() < 2e-3 * want,
+                        "{case}: took {got}, by hand {want}"
+                    );
+                }
+            }
+        }
+    }
+}
