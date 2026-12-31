@@ -1262,6 +1262,17 @@ fn auto_to_a_face_reached_through_the_material_still_cuts() {
     run(&mut s, "sketch.finish", json!({}));
     let drilled = json!({"sketch": "Below", "to": [100, 40, 30], "participants": ["Plate"]});
     assert_eq!(crate::auto_operation(&s, &drilled).unwrap(), Some("cut"), "a plate on the way");
+    // The same from right under the plate, where halfway to the pick is in the shaft and both bodies take
+    // part. Then with the plate made one with the shaft, by a web beside the profile.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, -80], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Near"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let near = json!({"sketch": "Near", "to": [100, -40, 30]});
+    assert_eq!(crate::auto_operation(&s, &near).unwrap(), Some("cut"), "a plate right before the shaft");
+    run(&mut s, "solid.box", json!({"corner": [50, 45, -58], "length": 100, "width": 5, "height": 58, "operation": "new", "body_name": "Web"}));
+    run(&mut s, "solid.combine", json!({"target": "Shaft", "tools": ["Plate", "Web"], "operation": "join"}));
+    assert_eq!(s.model.state().bodies.len(), 1, "one body");
+    assert_eq!(crate::auto_operation(&s, &near).unwrap(), Some("cut"), "a flange of the shaft's own");
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Block"}));

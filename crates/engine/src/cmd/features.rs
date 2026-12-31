@@ -862,13 +862,30 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // Whether the way from the profile to `reach` along `travel` meets none of the bodies: one it
+    // goes through first is cut.
+    let nothing_before = |travel: Vec3, reach: f64| {
+        bodies.iter().zip(&frames).all(|(b, m)| {
+            let into = |m: &solidcraft_doc::Mat| (solidcraft_doc::apply_point(m, base), solidcraft_doc::apply_vector(m, travel));
+            let (from, along) = m.as_ref().map_or((base, travel), into);
+            let mut way = solidcraft_geom::Aabb3::EMPTY;
+            way.add(from);
+            way.add(from + along * reach);
+            // (a mesh body answers no ray: its box stands for it)
+            let tol = b.body.tolerance();
+            b.body.exact_bounds().is_ok_and(|bx| !bx.may_penetrate(&way, tol))
+                || b.body.face_hits_by_ray(from.into(), along.into()).is_ok_and(|hits| !meets_before(&hits, reach, tol))
+        })
+    };
     // Halfway to a To pick can lie inside a body the extrude only comes up to: it is then asked
     // halfway to where it meets the picked face.
     let half = base + n * (d * 0.5);
     let d = match p.get("to").and_then(vec3) {
         Some(to) if !inside(base + n * near(d)) && inside(half) => {
             let frame = grouped.is_none().then_some(frame);
-            reach_from_the_open(s, st, frame, (base, half), n * d.signum(), to).map_or(d, |reach| reach * d.signum())
+            let travel = n * d.signum();
+            let reach = reach_from_the_open(s, st, frame, (base, half), travel, to).filter(|&reach| nothing_before(travel, reach));
+            reach.map_or(d, |reach| reach * d.signum())
         }
         _ => d,
     };
@@ -912,6 +929,11 @@ pub(crate) fn auto_operation_point_tests() -> usize {
     AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
 }
 
+/// Whether a ray's `hits` hold one between its start and `reach`, off both by more than `tol`.
+fn meets_before(hits: &[solidcraft_kernel::api::FaceHit], reach: f64, tol: f64) -> bool {
+    hits.iter().any(|h| h.distance > tol && reach - h.distance > tol)
+}
+
 /// How far an extrude To Object goes from its start `base` along `travel` before it first meets
 /// the face picked at `to`, when it comes to that face from the open. A pick on a round or
 /// slanted face says nothing of that by its own height: one on the upper half of a lying shaft is
@@ -919,7 +941,7 @@ pub(crate) fn auto_operation_point_tests() -> usize {
 /// shaft, and a post up to the shaft read as a Cut (#45707).
 ///
 /// `None` when the pick's height stands: on no face, on a mesh body, on an edge whose level is the
-/// end, on a face the line from `base` misses, or on one it meets from inside the material (a
+/// end, on a face the line from `base` misses, or on one it meets after other faces of the body (a
 /// bore's wall, a part's far side), where the extrude goes through the body to get there. Also
 /// when `half`, the point halfway to the pick, is not in the picked body: another one is there.
 ///
@@ -958,10 +980,9 @@ fn reach_from_the_open(
     };
     let hits = body.face_hits_by_ray(base.into(), travel.into()).ok()?;
     let reach = hits.iter().find(|h| h.distance > body.tolerance() && is_picked(h.face))?.distance;
-    // Asked midway from the face before it, or from the start: a wall between the two may be thin.
-    let passed = hits.iter().map(|h| h.distance).filter(|at| reach - at > body.tolerance()).fold(0.0, f64::max);
-    let before = base + travel * ((passed + reach) * 0.5);
-    matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside)).then_some(reach)
+    let before = base + travel * (reach * 0.5);
+    let open = !meets_before(&hits, reach, body.tolerance()) && matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside));
+    open.then_some(reach)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
