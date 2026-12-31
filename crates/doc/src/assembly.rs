@@ -349,9 +349,11 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                 *placement = Some(captured);
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -379,9 +381,11 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
                 }
                 return Ok(());
             }
-            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::ThroughPoint { base, .. } => {
-                current = base
-            }
+            PlaneRef::Offset { base, .. }
+            | PlaneRef::Flipped { base, .. }
+            | PlaneRef::AtAngle { base, .. }
+            | PlaneRef::Attached { base, .. }
+            | PlaneRef::ThroughPoint { base, .. } => current = base,
             _ => return Ok(()),
         }
     }
@@ -640,6 +644,7 @@ impl PlaneRef {
     pub fn make_origin_explicit(&mut self) {
         let mut base = self;
         while let PlaneRef::Offset { base: inner, .. }
+        | PlaneRef::Attached { base: inner, .. }
         | PlaneRef::ThroughPoint { base: inner, .. }
         | PlaneRef::AtAngle { base: inner, .. }
         | PlaneRef::Flipped { base: inner, .. } = base
@@ -684,6 +689,10 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             *at = apply_point(m, *at);
         }
         PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => map_plane_ref(m, base),
+        PlaneRef::Attached { base, attachment } => {
+            map_plane_ref(m, base);
+            attachment.transform_geometry(m);
+        }
         PlaneRef::ThroughPoint { base, point } => {
             map_plane_ref(m, base);
             map_geo_ref(m, point);
@@ -719,6 +728,15 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             for r in p.refs_mut() {
                 map_geo_ref(m, r);
             }
+        }
+    }
+}
+
+impl crate::construct::PlaneAttachment {
+    /// Reframe the picks independently of a support already expressed in the author's component.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        for g in self.refs_mut() {
+            map_geo_ref(m, g);
         }
     }
 }
@@ -1899,13 +1917,7 @@ impl Document {
     /// [`MAX_PLACEMENTS`], and a branch past [`MAX_PLACEMENT_DEPTH`] levels, so a placement it
     /// holds may have occurrences it never walked; the walk is whole when none does.
     pub fn placements_complete(&self) -> bool {
-        let mut children = std::collections::HashMap::<u64, usize>::new();
-        for o in self.active_occurrences() {
-            *children.entry(o.parent).or_default() += 1;
-        }
-        let walk = self.placements();
-        let reached = walk.iter().fold(0usize, |n, (c, _, _)| n.saturating_add(children.get(c).copied().unwrap_or(0)));
-        walk.len() == reached.saturating_add(1)
+        crate::occurrence_tree::OccurrenceTree::new(self).placements_complete()
     }
 
     /// The placement `path` of `component` at `world`, and every placement below it: (component,

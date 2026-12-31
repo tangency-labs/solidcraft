@@ -61,6 +61,10 @@ fn device_error(e: impl std::fmt::Display) -> JobError {
 }
 
 fn core_setup_error(error: Box<dyn std::error::Error + Send + Sync>) -> JobError {
+    let error = match error.downcast::<JobError>() {
+        Ok(job) => return *job,
+        Err(error) => error,
+    };
     // Geometry packing can fail before creating any GPU resources.
     // The failed reservation gives no estimate of the available memory.
     if error.is::<std::collections::TryReserveError>() {
@@ -2188,6 +2192,7 @@ impl ImageExecutor for Executor {
             adaptive,
             o.aging.active(),
             hdr,
+            &cancel,
         )
         .map_err(core_setup_error)?;
         cancel.check()?;

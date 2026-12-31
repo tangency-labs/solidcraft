@@ -598,8 +598,31 @@ fn check_sketch_origin(m: &Map<String, Value>) -> Result<(), String> {
     origin_end(m, false)
 }
 
+/// A slot point identifies one rim and both of its round walls on the picked component.
+pub(crate) fn check_slot_faces(m: &Map<String, Value>) -> Result<(), String> {
+    let Some(names) = m.get("slot_faces").filter(|v| !v.is_null()) else { return Ok(()) };
+    if m.get("point").and_then(params::vec3).is_none()
+        || ["face", "circle", "edge", "faces", "sketch", "plane", "axis", "frame"].iter().any(|k| m.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return Err("`slot_faces` requires a point origin".into());
+    }
+    let valid = |n: &Value| n.as_str().is_some_and(|s| !s.is_empty() && s.len() <= MAX_FACE_NAME);
+    if !names.as_array().is_some_and(|a| a.len() == 3 && a.iter().all(valid)) {
+        return Err("`slot_faces` needs the rim face name and two round wall names".into());
+    }
+    Ok(())
+}
+
+fn slot_faces_schema() -> Value {
+    json!({"description":"With point, follow the middle of one straight slot. Name the face around the opening, then both round walls.",
+        "type":"array","items":{"type":"string","minLength":1,"maxLength":MAX_FACE_NAME},"minItems":3,"maxItems":3})
+}
+
 impl JointOriginArg {
     fn read(v: &Value) -> Result<Self, String> {
+        if let Some(m) = v.as_object() {
+            check_slot_faces(m)?;
+        }
         check_past_chamfer(v)?;
         if v.is_string() {
             return Ok(JointOriginArg(v.clone()));
@@ -661,7 +684,8 @@ impl JsonSchema for JointOriginArg {
                         "faces": {"description": "Two distinct parallel planar faces of one occurrence, a world point on each. Defines the midplane, independent of their order. Do not also give another reference, x or z.", "allOf": [faces]},
                         "snap": {"description": "With `faces`: an optional snap reference on the same occurrence whose resolved point is projected onto the midplane.", "allOf": [snap]},
                         "edge": at("A point [x, y, z] on an edge of a planar face: the edge's middle. On a round edge it is a point on the rim, not the centre: use circle for a hole."),
-                        "point": {"description": "A point [x, y, z], fixed in the part: it does not follow a hole or a face that moves (use circle for a hole). Or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\"), which follows the sketch.", "anyOf": [point, {"type": "string", "minLength": 1}]},
+                        "slot_faces": slot_faces_schema(),
+                        "point": {"description": "A point [x, y, z], fixed in the part unless slot_faces names a slot opening (use circle for a hole). Or with sketch a sketch point id (e.g. \"c1.center\", \"p1\", \"origin\"), which follows the sketch.", "anyOf": [point, {"type": "string", "minLength": 1}]},
                         "sketch": {"description": "A sketch on the component, by id or name, paired with point or curve.", "type": ["number", "string"]},
                         "curve": {"description": "With sketch: a circle, arc or ellipse curve id whose centre the origin snaps to.", "type": "string", "minLength": 1},
                         "plane": {"description": "The plane to sit on: \"XY\", \"XZ\" or \"YZ\" (the design's own), \"o:<ids>/origin/<item>\" (a placement's origin plane), a construction plane's name, or a plane definition object.", "anyOf": [{"type": "string", "minLength": 1}, {"type": "object"}]},
@@ -1471,6 +1495,7 @@ impl JsonSchema for SnapShape {
                 "a": face_pick, "b": face_pick,
                 "snap": {"type": "object", "properties": {"type": {"enum": ["frame", "face_center", "circle_center", "edge", "point", "plane", "axis", "sketch_point"]}}, "required": ["type"]},
                 "origin": point, "pick": point, "z": point,
+                "slot_faces": slot_faces_schema(),
                 "point": {"anyOf": [point, {"type": "string"}]},
                 "sketch": {"type": "integer", "minimum": 0},
                 "x": {"description": "A direction [x, y, z], or {face, pick?}: a face the turn is taken from."},
@@ -2777,12 +2802,17 @@ pub struct MakeJointOriginParams {
     #[schemars(with = "WorldPoint")]
     pub edge: Option<Value>,
     /// A point: the frame's origin there, z along `z` (default: the world's z), x along `x`. It is
-    /// fixed in the part and does not follow a hole or a face that moves: use `circle` for a hole.
+    /// fixed in the part unless `slot_faces` names a slot opening. Use `circle` for a hole.
     /// Or with `sketch`, a sketch point id (e.g. `c1.center`, `p1`, `origin`), which follows the
     /// sketch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "OriginFace")]
     pub point: Option<Value>,
+    /// With `point`, follow the middle of a straight slot by the names of the face around
+    /// the opening and the two round walls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "[String; 3]")]
+    pub slot_faces: Option<Value>,
     /// A sketch on the component, by id or name, paired with `point` (a point id or
     /// `<curve>.center`) or `curve` (a circle, arc or ellipse id).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2971,6 +3001,7 @@ fn check_between_faces_origin(m: &Map<String, Value>) -> Result<(), String> {
 impl MakeJointOriginParams {
     /// The keys `origin_param` reads, in the cases it reads them, in the order it reads them.
     fn check(m: &Map<String, Value>) -> Result<(), String> {
+        check_slot_faces(m)?;
         if m.get("past_chamfer").is_some_and(|value| !value.is_boolean()) {
             return Err("`past_chamfer` must be true or false".into());
         }
@@ -3089,6 +3120,7 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
             circle: raw("circle"),
             edge: raw("edge"),
             point: raw("point"),
+            slot_faces: raw("slot_faces"),
             sketch: raw("sketch"),
             curve: raw("curve"),
             plane: raw("plane"),
