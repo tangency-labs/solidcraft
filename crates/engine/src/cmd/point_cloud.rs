@@ -644,6 +644,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A cloud given twice in one `selection.delete`, by its id or by its id and its name, goes
+    /// once, with the answer and the one undo step of giving it once: a cloud named like its id
+    /// stays (#9738).
+    #[test]
+    fn a_cloud_given_twice_to_delete_takes_no_cloud_named_like_its_id() {
+        let d = dir("given-twice");
+        let path = ply(&d, "scan.ply", &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], false);
+        let mut s = Session::default();
+        let mut insert = |name: &str| s.execute("pointcloud.insert", &json!({"path": path, "name": name})).unwrap()["cloud"].as_u64().unwrap();
+        let first = insert("Scan");
+        let (namesake, alone) = (insert(&first.to_string()), insert("Alone"));
+        let left = |s: &Session| s.doc.point_clouds.iter().filter_map(|c| c.id.number()).collect::<Vec<_>>();
+        let once = s.execute("selection.delete", &json!({"point_clouds": [first]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        for (clouds, stay) in [
+            (json!([first, first]), vec![namesake, alone]),
+            (json!(["Scan", first]), vec![namesake, alone]),
+            (json!([first, "Scan", first]), vec![namesake, alone]),
+            (json!([alone, first, alone]), vec![namesake]),
+            // As a text the id is a name first: this gives two clouds, and both go.
+            (json!([first, first.to_string()]), vec![alone]),
+        ] {
+            let (before, depth) = (s.doc.clone(), s.undo.len());
+            let would = s.execute("selection.delete", &json!({"point_clouds": clouds, "dry_run": true})).unwrap();
+            assert_eq!((&s.doc, s.undo.len()), (&before, depth), "{clouds}: a dry run");
+            let r = s.execute("selection.delete", &json!({"point_clouds": clouds})).unwrap();
+            assert_eq!(left(&s), stay, "{clouds}");
+            assert_eq!((&r, &would), (&once, &once), "{clouds}: the answer");
+            assert_eq!(s.undo.len(), depth + 1, "{clouds}: one undo step");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(left(&s), [first, namesake, alone], "{clouds}: undone");
+        }
+        // With no cloud named like the id, giving it twice is not refused either.
+        s.execute("selection.delete", &json!({"point_clouds": [alone, "Alone"]})).unwrap();
+        assert_eq!(left(&s), [first, namesake]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn a_large_scan_is_thinned_and_centred() {
         let d = dir("thin");

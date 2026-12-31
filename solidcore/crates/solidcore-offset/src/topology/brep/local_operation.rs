@@ -9,6 +9,7 @@
 //! | [`local_operation`] | `SmBrep::LocalOperation`  |
 //! | [`local_operation_simple`] | (not upstream) `SmBrep::LocalOperation` with its own notification identities |
 //! | [`transformed_face_surface`] | (not upstream) one face's support under a rigid motion |
+//! | [`local_operation_moved`] | (not upstream) [`local_operation_simple`] of that support |
 //!
 //! Deviations: the offset executive's local-operation geometry creator
 //! (`SmLocalOperationGeometryCreation`) is the face and surface lists the executive
@@ -36,6 +37,8 @@
 //! middle, which for a full cylinder given to a round lies across the axis. (not
 //! upstream, #32076) Two analytic cylinders compare whether each normal points away from
 //! its own axis instead: a bore moved more than its radius has the old middle across it.
+//! (not upstream, solidcraft#39008) So does any surface moved as a whole ([`MovedSupport`]), at the
+//! same parameters.
 //! (not upstream) The static API contracts a complete cylindrical or conical draft by
 //! subtracting its closed radial sweep (`contract_complete_cone`), intersecting intervening
 //! walls through their interiors. Exact trim predicates, and the two supports' one axis and
@@ -78,6 +81,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::expansion as exact;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
+use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::VolumeSign;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
@@ -106,7 +110,7 @@ use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
 use crate::topology::{Brep, EdgeId, FaceId};
 
-pub use crate::offset::offset_executive::p2::local_operation_simple;
+pub use crate::offset::offset_executive::p2::{local_operation_moved, local_operation_simple};
 
 const OP: &str = "topology::brep::local_operation::local_operation";
 
@@ -1867,7 +1871,19 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    local_operation_for_thread(k, b, faces, surfaces, notifications, false).map(drop)
+    local_operation_for_thread(k, b, faces, surfaces, notifications, Moves::default()).map(drop)
+}
+
+/// What the caller of a local operation knows of its new surfaces.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Moves {
+    /// A rounded thread's adjacent support charts were joined before
+    /// ([`OffsetExecutive::set_thread_reach`]).
+    pub rounded_seam_joined: bool,
+    /// [`MovedSupport::turned_over`] of one of them.
+    pub turned_over: bool,
+    /// Each is its face's own support moved as a whole ([`MovedSupport`]).
+    pub rigid: bool,
 }
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole
@@ -1878,7 +1894,7 @@ pub(crate) fn local_operation_for_thread(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    rounded_seam_joined: bool,
+    moves: Moves,
 ) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -1912,7 +1928,7 @@ pub(crate) fn local_operation_for_thread(
     let closed_a_recess = Cell::new(false);
     let how = How {
         attempt: Attempt::BluntEndsExact(&blunt_end),
-        rounded_seam_joined,
+        moves,
         closed_a_recess: &closed_a_recess,
     };
     let before = surfaces.clone();
@@ -2031,8 +2047,8 @@ enum Attempt<'a> {
 #[derive(Debug, Clone, Copy)]
 struct How<'a> {
     attempt: Attempt<'a>,
-    /// Of a thread's move ([`local_operation_for_thread`]): its rounded seam is joined.
-    rounded_seam_joined: bool,
+    /// What the caller knows of its new surfaces.
+    moves: Moves,
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
@@ -2121,7 +2137,7 @@ fn attempted_once(
 }
 
 /// A cylinder's placement and radius: an analytic cylinder, or a cone of semi-angle 0.
-fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
+pub(super) fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
     match AnalyticSupport::of(s)? {
         AnalyticSupport::Cylinder { placement, radius } => Some((placement, radius)),
         AnalyticSupport::Cone {
@@ -2131,6 +2147,12 @@ fn cylinder_axis(s: &Surface) -> Option<(Axis2Placement, f64)> {
         } => (semi_angle_deg == 0.0).then_some((placement, base_radius)),
         _ => None,
     }
+}
+
+/// Whether `s` is a ball or a cylinder, a surface with an outside.
+fn is_ball_or_cylinder(s: &Surface) -> bool {
+    matches!(AnalyticSupport::of(s), Some(AnalyticSupport::Sphere { .. }))
+        || cylinder_axis(s).is_some()
 }
 
 /// Whether a cylinder's normal at `uv` points away from its axis (the placement's z
@@ -2143,7 +2165,7 @@ fn away_from_axis(
     k: &Kernel,
     s: &Surface,
     (placement, radius): &(Axis2Placement, f64),
-    uv: crate::geom::vector2d::Point2,
+    uv: Point2,
 ) -> Result<Option<bool>> {
     let evaluated = s.evaluate_point(k, uv).and_then(|p| {
         let n = s.evaluate_normal(k, uv, Side::Left, Side::Left)?;
@@ -2262,7 +2284,20 @@ fn local_operation_on(
                 ),
                 _ => (None, None),
             };
-            let opposed = if let (Some(o), Some(n)) = sides {
+            let opposed = if how.moves.rigid && !how.moves.turned_over && is_ball_or_cylinder(old) {
+                // (not upstream, solidcraft#39008) moved as a whole, a ball's or a cylinder's
+                // outside stays its outside. Turned by a right angle, its normals at the same
+                // parameters are square to each other, and rounding would choose
+                false
+            } else if how.moves.rigid && !how.moves.turned_over {
+                // (not upstream, solidcraft#39008) the face's own surface moved as a whole and
+                // tilted by less than a right angle faces the way it did, as its normals at the
+                // same parameters tell. Nearest the old middle does not: a ball or a ring moved
+                // further than its radius has its far side there
+                let old_normal = old.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                let new_normal = new.evaluate_normal(k, old_uv, Side::Left, Side::Left)?;
+                old_normal.dot(new_normal) < 0.0
+            } else if let (Some(o), Some(n)) = sides {
                 o != n
             } else {
                 // (not upstream, which takes the middle of the new surface's domain)
@@ -2362,6 +2397,8 @@ fn local_operation_on(
     // is gone, is refused as before
     let mut gone: Vec<(FaceId, [FaceId; 2])> = Vec::new();
     let mut bands: Vec<EliminatedBand> = Vec::new();
+    // how far the move goes before each of them closes
+    let mut closes_at: Vec<f64> = Vec::new();
     while let Some((face, beside, largest)) = closing_band(b, &all_faces, &new_list, &gone)? {
         let rails = if gone.is_empty() && !moving.contains(&face) {
             band_pairs(k, b, face, beside, notifications)?
@@ -2385,6 +2422,7 @@ fn local_operation_on(
             beside,
             pairs: rails,
         });
+        closes_at.push(largest);
     }
 
     // the Brep's bounding sphere gives the executive an offset distance it does not use
@@ -2418,7 +2456,7 @@ fn local_operation_on(
                 "the screw offset's adjacent supports do not have a certified reach",
             )
         })?;
-        executive.set_thread_reach(reach, how.rounded_seam_joined);
+        executive.set_thread_reach(reach, how.moves.rounded_seam_joined);
     }
     if drop_swallowed {
         executive.set_drop_swallowed();
@@ -2447,7 +2485,16 @@ fn local_operation_on(
         }
         meets = points;
     }
+    if how.moves.turned_over {
+        executive.set_turned_over();
+    }
+    if how.moves.rigid {
+        executive.set_moved_whole();
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    if has_a_free_edge(b)? {
+        executive.set_moves_open_sheet();
+    }
     executive.find_carries_round(k, b)?;
     if read_tori {
         executive.read_tori();
@@ -2482,7 +2529,9 @@ fn local_operation_on(
     // Build a new Brep by merging in all the faces with their new surfaces; (not upstream,
     // whose status is then `SM_ERR`) the offset's error is the operation's, with its own
     // status and reason, as the reach's and the final gate's refusals are
-    let offset = executive.do_extended_offset(k, Some(&mut *b), notifications);
+    let offset = executive
+        .do_extended_offset(k, Some(&mut *b), notifications)
+        .map_err(|e| closed_band_refusal(e, &bands, &closes_at));
     if let Attempt::BluntEndsExact(made) = how.attempt {
         made.set(executive.blunt_end_made());
     }
@@ -2564,6 +2613,31 @@ fn local_operation_on(
     Ok(Some(Run::Built { swallowed }))
 }
 
+/// (not upstream, solidcraft#40942) The offset's error `e`, or, where it says that a band of
+/// `bands` collapsed, the band's own refusal, naming how far the move goes before it closes
+/// (`closes_at`, one for each band). The offset leaves a band out and mates its neighbours across
+/// it, and where they do not meet (a blind hole's floor moved out past the hole's mouth) it knows
+/// no size but the distance it was made with, which is half the body's bounding radius here and
+/// has nothing to do with the move.
+fn closed_band_refusal(e: SolidError, bands: &[EliminatedBand], closes_at: &[f64]) -> SolidError {
+    let Some(&OffsetFailure::Collapses { face, .. }) = e.offset_failure() else {
+        return e;
+    };
+    match bands.iter().zip(closes_at).find(|(b, _)| b.face == face) {
+        Some((band, &largest)) => Failure::new(
+            OP,
+            OffsetFailure::FaceCloses {
+                face,
+                beside: band.beside,
+                largest,
+            },
+        )
+        .caused_by(e)
+        .into_error(),
+        None => e,
+    }
+}
+
 /// (not upstream) The local operation's final gate: the body it built is refused when it
 /// fails what its input did not ([`validation::soundness`] of both, `input` measured
 /// before the edit, the body on a private copy):
@@ -2601,7 +2675,11 @@ fn local_operation_on(
 ///
 /// [`OffsetFailure::Unsound`] naming what the body fails; those of the copy and the
 /// measurement.
-fn refuse_unsound(k: &mut Kernel, b: &mut Brep, input: &mut InputStanding) -> Result<()> {
+pub(super) fn refuse_unsound(
+    k: &mut Kernel,
+    b: &mut Brep,
+    input: &mut InputStanding,
+) -> Result<()> {
     use crate::error::offset::Unsoundness;
     let (mut copy, mut found, mut added) = measure_result(k, b, input)?;
     // (not upstream, #37554) a vertex that misses its tolerance by the rounding of a second
@@ -4309,8 +4387,8 @@ enum SeamEnd {
 /// A seam use's UV trim curve read exactly ([`uv_line`]): its control points (Euclidean
 /// UV) and its two ends.
 struct UvLine {
-    points: Vec<crate::geom::vector2d::Point2>,
-    ends: [crate::geom::vector2d::Point2; 2],
+    points: Vec<Point2>,
+    ends: [Point2; 2],
     // A clamped linear spline with two Euclidean controls spans exactly their segment.
     exact_segment: bool,
 }
@@ -4325,7 +4403,7 @@ fn uv_rounding(scale: f64) -> f64 {
 }
 
 /// The coordinate of `p` in the seam's direction (`in_u`), or across it (`!in_u`).
-fn coordinate(p: crate::geom::vector2d::Point2, in_u: bool) -> f64 {
+fn coordinate(p: Point2, in_u: bool) -> f64 {
     if in_u {
         p.x
     } else {
@@ -4566,11 +4644,11 @@ fn seam_gap(
 
 /// The sweep coordinate `t` and the height `h` of a cone or cylinder as a UV point, the sweep
 /// in u when `in_u`.
-fn swept(in_u: bool, t: f64, h: f64) -> crate::geom::vector2d::Point2 {
+fn swept(in_u: bool, t: f64, h: f64) -> Point2 {
     if in_u {
-        crate::geom::vector2d::Point2::new(t, h)
+        Point2::new(t, h)
     } else {
-        crate::geom::vector2d::Point2::new(h, t)
+        Point2::new(h, t)
     }
 }
 
@@ -4590,8 +4668,8 @@ fn cone_points_apart(
     k: &Kernel,
     surface: &Surface,
     cone: &crate::surface::cone::Cone,
-    a: crate::geom::vector2d::Point2,
-    b: crate::geom::vector2d::Point2,
+    a: Point2,
+    b: Point2,
 ) -> Result<crate::geom::certified::Bounded> {
     use crate::geom::certified::{distance, gamma, Bounded};
     let origin = cone.rev().position().origin();
@@ -5053,7 +5131,178 @@ impl FaceMotion {
     }
 }
 
-/// The selected face's support under `motion`. Returns `None` for an invariant
+/// A face's support where a [`FaceMotion`] takes it ([`transformed_face_surface`]).
+#[derive(Debug)]
+pub struct MovedSupport {
+    /// The support moved.
+    pub surface: Surface,
+    /// Whether it is turned by a right angle or more, what turns it onto itself left out: a
+    /// direction on the face and the same direction moved may then be opposite, so comparing the
+    /// two tells nothing (`OffsetExecutive::set_turned_over`, solidcraft#39008). So for a ball or
+    /// a cylinder whose face comes to lie on the far side (`lands_on_its_far_side`): `surface` is
+    /// then moved by the whole motion.
+    pub turned_over: bool,
+    /// The support of a ball or a cylinder moved by the whole motion, where `surface` leaves out
+    /// a turn onto itself of no more than a right angle: the same points with the poles and the seam
+    /// elsewhere. [`local_operation_moved`] takes it where `surface` is refused.
+    pub as_asked: Option<Surface>,
+}
+
+/// Not upstream (solidcraft#39008): `motion` as it moves the support `own` of a face whose middle
+/// is at `uv`, without the part that takes the support onto itself, and whether what is left
+/// turns it by a right angle or more.
+///
+/// A sphere turned about its centre, or any other analytic support about its axis (a plane: its
+/// normal), is the same set of points with other parameters. The neighbours bound the face, not
+/// the parameters: a dome turned over and moved up is the dome moved up, but its pole and its
+/// seam would lie on the far side. So a sphere only moves with its centre; a plane, a cylinder,
+/// a torus and a surface of revolution tilt by the least turn that takes the axis where the
+/// motion does, a plane's, a cylinder's and a torus's axis either way round (a plane turned over
+/// is the same plane, and the local operation turns a new surface's normal to the old one's side),
+/// and a plane slides along itself and a cylinder along its axis no further than the tilt takes
+/// them: a flat turned in its own plane by more than its walls allow no longer covered them.
+///
+/// `None`: `motion` itself, where it has no such part, the support has none that is known, or what
+/// is left turns it by a right angle or more.
+///
+/// # Errors
+///
+/// Those of evaluating a plane or a cylinder at `uv`.
+fn motion_of_support(
+    k: &Kernel,
+    own: &Surface,
+    uv: Point2,
+    motion: &FaceMotion,
+) -> Result<(Option<Axis2Placement>, bool)> {
+    use AnalyticSupport as A;
+    if motion.angle == 0.0 {
+        return Ok((None, false));
+    }
+    let given = &motion.placement;
+    let whole_turn = det::cos(motion.angle) <= 0.0;
+    let axis_of = |p: &Axis2Placement| (p.origin(), p.z_axis());
+    // the axis, whether either of its senses is the same support, and whether the support
+    // slides along its axis, or square to it, on itself
+    let ((at, axis), either_way, slides_along, slides_across) = match AnalyticSupport::of(own) {
+        Some(A::Sphere { placement, .. }) => {
+            let mut moved = Axis2Placement::IDENTITY;
+            let centre = placement.origin();
+            moved.translate(given.transform_point(centre) - centre);
+            return Ok((Some(moved), false));
+        }
+        Some(A::Plane { placement, .. }) => {
+            let middle = own.evaluate_point(k, uv)?;
+            ((middle, placement.z_axis()), true, false, true)
+        }
+        Some(A::Cylinder { placement, .. }) => {
+            let (origin, axis) = axis_of(&placement);
+            let along = (own.evaluate_point(k, uv)? - origin).dot(axis);
+            let at = origin + axis * along;
+            ((at, axis), true, true, false)
+        }
+        Some(A::Torus { placement, .. }) => (axis_of(&placement), true, false, false),
+        Some(A::Cone { placement, .. }) => (axis_of(&placement), false, false, false),
+        None => match own.kind() {
+            SurfaceKind::SurfOfRevolution(r) => (axis_of(&r.position), false, false, false),
+            _ => return Ok((None, whole_turn)),
+        },
+    };
+    // (a turn square to the axis is the least one already, up to a right angle)
+    let square = exact::dot(motion.axis, axis).is_some_and(|d| exact::is_zero(&d));
+    if square && !whole_turn {
+        return Ok((None, false));
+    }
+    let mut onto = given.transform_vector(axis);
+    if either_way && onto.dot(axis) < 0.0 {
+        onto = -onto;
+    }
+    let (across, along) = (axis.cross(onto), axis.dot(onto));
+    // (tilted by a right angle or more nothing is told by comparing, and near half a turn `across`
+    // is all rounding and names no line to turn about: the motion as it is)
+    if along <= 0.0 {
+        return Ok((None, true));
+    }
+    let mut moved = Axis2Placement::IDENTITY;
+    if let Some((sine, about)) = across.length_and_unit() {
+        moved.rotate_about_axis_at_point(det::atan2(sine, along), at, about);
+    }
+    let mut by = given.transform_point(at) - at;
+    if slides_across {
+        by = onto * by.dot(onto);
+    }
+    if slides_along {
+        by = by - onto * by.dot(onto);
+    }
+    moved.translate(by);
+    Ok((Some(moved), false))
+}
+
+/// Not upstream (solidcraft#39008): whether `motion`, which turns by more than a right angle, takes
+/// the face of `own` over `domain` to the far side of its ball or cylinder, `moved` being where that
+/// comes to lie.
+///
+/// A ball's top turned over about its apex is the bottom of the ball above it: the body under it
+/// ends in a dish, and no longer in the top of the moved ball, which lies past it. Turned over about
+/// the ball's centre instead, and moved a little, the ball is where it was but for that little, and
+/// the body still ends in its top. The two differ in where the ball goes: with `out` the direction
+/// from its centre (its axis) in which the face lies, the far side is the nearer one to the face's
+/// middle `centre + radius out` where that point lies on the other side of the moved centre. About a
+/// line through the middle that is so past a right angle and not before it.
+///
+/// The whole wall of a pin and a whole ball lie in no direction: they have no side to turn over, and
+/// are only moved. `false` for any other surface.
+///
+/// # Errors
+///
+/// Those of evaluating `own`.
+fn lands_on_its_far_side(
+    k: &Kernel,
+    own: &Surface,
+    domain: &crate::geom::extent2d::Extent2d,
+    moved: &Surface,
+    motion: &FaceMotion,
+) -> Result<bool> {
+    // (evenly spread, so that all round an axis they cancel)
+    const SPREAD: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+    use AnalyticSupport as A;
+    // the centre, and the axis (none: zero), from which a point's direction is measured
+    let centre = |s: &Surface| match A::of(s) {
+        Some(A::Sphere { placement, radius }) => Some(((placement.origin(), Vec3::ZERO), radius)),
+        Some(A::Cylinder { placement, radius }) => {
+            Some(((placement.origin(), placement.z_axis()), radius))
+        }
+        _ => None,
+    };
+    let (Some((was, radius)), Some((now, _))) = (centre(own), centre(moved)) else {
+        return Ok(false);
+    };
+    let from = |(origin, axis): (Point3, Vec3), p: Point3| {
+        let v = p - origin;
+        v - axis * v.dot(axis)
+    };
+    let mut sum = Vec3::ZERO;
+    for u in SPREAD {
+        for v in SPREAD {
+            sum += from(was, own.evaluate_point(k, domain.evaluate(u, v))?);
+        }
+    }
+    // the mean direction, nothing but rounding where they cancel
+    if sum.length() <= 16.0 * radius.abs() * EFF_ZERO {
+        return Ok(false);
+    }
+    let out = sum.unitize_or_z();
+    if motion.placement.transform_vector(out).dot(out) >= 0.0 {
+        return Ok(false);
+    }
+    // the face's middle: on a cylinder at the height of its domain's
+    let along = |(_, axis): (Point3, Vec3), v: Vec3| axis * v.dot(axis);
+    let middle = own.evaluate_point(k, domain.evaluate(0.5, 0.5))?;
+    let middle = was.0 + along(was, middle - was.0) + out * radius.abs();
+    Ok(from(now, middle).dot(out) < 0.0)
+}
+
+/// The selected face's support under `motion`, without the part of it that takes the support
+/// onto itself (`motion_of_support`). Returns `None` for an invariant
 /// support; otherwise the replacement is an independent copy, including its definition.
 ///
 /// # Errors
@@ -5065,7 +5314,7 @@ pub fn transformed_face_surface(
     b: &Brep,
     face: FaceId,
     motion: &FaceMotion,
-) -> Result<Option<Surface>> {
+) -> Result<Option<MovedSupport>> {
     const TRANSFORM: &str = "topology::brep::local_operation::transformed_face_surface";
     let invalid = |reason| SolidError::invalid_input(TRANSFORM, reason);
     let (translate, axis, angle) = (motion.translate, motion.axis, motion.angle);
@@ -5109,16 +5358,25 @@ pub fn transformed_face_surface(
     if invariant == Some(true) {
         return Ok(None);
     }
+    let uv = b.face(face)?.uv_domain.evaluate(0.5, 0.5);
+    let (left, turned_over) = motion_of_support(k, own, uv, motion)?;
+    // (a turn of the support onto itself, to the transform's resolution. A push below that
+    // resolution beside such a turn is left out with it: the face stays within `EFF_ZERO` of where it
+    // was sent, and what is left holds the turn's rounding too, so the push can't be told from it)
+    if left.is_some_and(|left| left.is_identity(EFF_ZERO)) {
+        return Ok(None);
+    }
+    let placement = left.unwrap_or(motion.placement);
     // The surface transform itself skips placements within EFF_ZERO of identity.
     // That is not a proof of an invariant support. Do not retrim on an unmoved
     // copy (or silently accept a genuinely normal displacement) in that case.
-    if motion.placement.is_identity(EFF_ZERO) {
+    if placement.is_identity(EFF_ZERO) {
         return Err(invalid(
             "the face's rigid motion is below the surface transform's resolution",
         ));
     }
     let mut moved = own.copy(k)?;
-    moved.transform(k, &motion.placement, None)?;
+    moved.transform(k, &placement, None)?;
     if is_own_surface(own, &moved) {
         if invariant == Some(false) {
             return Err(invalid(
@@ -5127,7 +5385,39 @@ pub fn transformed_face_surface(
         }
         return Ok(None);
     }
-    Ok(Some(moved))
+    // (solidcraft#39008) turned over onto its far side the face is no longer the side it was: the
+    // surface goes where it was sent, poles and seam with it, and is met as upstream meets it
+    if det::cos(angle) <= 0.0 {
+        let domain = b.face(face)?.uv_domain;
+        if lands_on_its_far_side(k, own, &domain, &moved, motion)? {
+            let mut surface = own.copy(k)?;
+            surface.transform(k, &motion.placement, None)?;
+            return Ok(Some(MovedSupport {
+                surface,
+                turned_over: true,
+                as_asked: None,
+            }));
+        }
+    }
+    // (solidcraft#39008) a tilt of a shallow ball top about its apex shifts the ball's centre far
+    // sideways, and shifted only, its pole leaves the top, where the turn as asked holds it: the
+    // extended offset keeps a pole and a seam where the face has them. So a cylinder's seam. Past
+    // a right angle (90 degrees in radians is a hair less than one) a direction on the face and the
+    // same one turned tell nothing of each other, and the wrong side of the ball was taken without
+    // a message
+    let turned_onto_itself = left.is_some() && det::cos(angle) > 0.0;
+    let as_asked = if turned_onto_itself && is_ball_or_cylinder(own) {
+        let mut asked = own.copy(k)?;
+        asked.transform(k, &motion.placement, None)?;
+        Some(asked)
+    } else {
+        None
+    };
+    Ok(Some(MovedSupport {
+        surface: moved,
+        turned_over,
+        as_asked,
+    }))
 }
 
 /// A bare net whose control points all lie in a plane parallel to `delta` slides
@@ -5282,6 +5572,20 @@ fn same_axis(p: &Axis2Placement, q: &Axis2Placement) -> bool {
         )
     };
     same().unwrap_or(false)
+}
+
+/// Whether an edge of `b` bounds one face alone: `b` is an open sheet, no solid (solidcraft#38616).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn has_a_free_edge(b: &Brep) -> Result<bool> {
+    for e in bp1::edges(b, None)? {
+        if crate::topology::edgeuse::p1::edge_is_lamina(b, e)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether every edge of `face` is lamina (`SmEdge::IsLamina`): the face is a lone
@@ -6112,6 +6416,149 @@ mod tests {
         assert_eq!(m.reach(1.0), (5.0, 0.5));
     }
 
+    /// solidcraft#39008: what turns a support onto itself is left out of its motion. The support is
+    /// where the whole motion takes it (its middle and its axis, a plane's and a cylinder's either
+    /// way round), turned no further than its axis tilts, and none of these is turned over.
+    #[test]
+    fn a_turn_onto_itself_is_left_out_of_a_supports_motion() {
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        let mut k = Kernel::default();
+        let ball = create_sphere(&mut k, Point3::new(1.0, 2.0, 3.0), 5.0).unwrap();
+        let pin = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let axis_of = |s: &Surface| match AnalyticSupport::of(s).unwrap() {
+            AnalyticSupport::Plane { placement, .. }
+            | AnalyticSupport::Cylinder { placement, .. }
+            | AnalyticSupport::Cone { placement, .. }
+            | AnalyticSupport::Sphere { placement, .. }
+            | AnalyticSupport::Torus { placement, .. } => placement,
+        };
+        for (axis, degrees) in [
+            (Vec3::Z, 100.0_f64),
+            (Vec3::Z, 180.0),
+            (Vec3::X, 100.0),
+            (Vec3::X, 180.0),
+            (Vec3::new(1.0, 1.0, 1.0), 130.0),
+            (Vec3::new(1.0, 1.0, 1.0), 20.0),
+        ] {
+            let up = Vec3::new(0.5, 0.0, 7.0);
+            let motion =
+                FaceMotion::new(up, Vec3::new(3.0, 0.0, 1.0), axis, degrees.to_radians()).unwrap();
+            for b in [&ball, &pin] {
+                for f in bp1::faces(b, None).unwrap() {
+                    let own = face_ops::surface(b, f).unwrap().unwrap();
+                    let was = axis_of(own);
+                    let moved = transformed_face_surface(&k, b, f, &motion)
+                        .unwrap()
+                        .unwrap();
+                    let now = axis_of(&moved.surface);
+                    let (at, onto) = (
+                        motion.placement.transform_point(was.origin()),
+                        motion.placement.transform_vector(was.z_axis()),
+                    );
+                    let off = at - now.origin();
+                    let tilt = was.z_axis().dot(now.z_axis());
+                    match own.kind() {
+                        SurfaceKind::Sphere(_) => {
+                            assert!(off.length() < 1e-12 && !moved.turned_over);
+                            assert!((now.x_axis() - was.x_axis()).length() < 1e-12);
+                            assert!((tilt - 1.0).abs() < 1e-12);
+                        }
+                        SurfaceKind::Cone(_) => {
+                            assert!(off.cross(onto).length() < 1e-12 && !moved.turned_over);
+                            assert!((tilt - onto.dot(was.z_axis()).abs()).abs() < 1e-12);
+                        }
+                        _ => {
+                            assert!(off.dot(onto).abs() < 1e-12);
+                            assert!(onto.cross(now.z_axis()).length() < 1e-12);
+                            assert!(tilt > -1e-12 && !moved.turned_over);
+                        }
+                    }
+                    // the least turn that tilts the axis so leaves the line square to both
+                    let square = was.z_axis().cross(now.z_axis());
+                    let turned = |v: Vec3| {
+                        let on = |p: &Axis2Placement| {
+                            Vec3::new(v.dot(p.x_axis()), v.dot(p.y_axis()), v.dot(p.z_axis()))
+                        };
+                        (on(&was) - on(&now)).length()
+                    };
+                    if degrees > 90.0 && square.length() > 1e-9 && !moved.turned_over {
+                        assert!(turned(square) < 1e-12, "{degrees} about {axis:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// solidcraft#39008: a leaning support turned over by half a turn about a line square to its axis
+    /// lies where the motion takes it. The axis and the turned one are then opposite but for
+    /// rounding, and what that rounding leaves of their cross product is no axis to turn about. A
+    /// plane is the same one either way up, and does not turn over; a cone is another cone.
+    #[test]
+    fn a_leaning_support_turned_over_goes_where_the_motion_takes_it() {
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        let mut k = Kernel::default();
+        let pin = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+        let cone = create_cone(&mut k, Point3::ZERO, 10.0, 4.0, 20.0).unwrap();
+        for (body, flat) in [(&pin, true), (&cone, false)] {
+            let face = bp1::faces(body, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    let s = face_ops::surface(body, f).unwrap().unwrap();
+                    matches!(s.kind(), SurfaceKind::Plane(_)) == flat
+                })
+                .unwrap();
+            let uv = body.face(face).unwrap().uv_domain.evaluate(0.5, 0.5);
+            for lean in [0.1, 0.35, 0.6, 1.0, 1.25] {
+                let mut own = face_ops::surface(body, face)
+                    .unwrap()
+                    .unwrap()
+                    .copy(&k)
+                    .unwrap();
+                let mut leaning = Axis2Placement::IDENTITY;
+                leaning.rotate_about_axis(lean, Vec3::new(1.0, 2.0, 0.5));
+                own.transform(&k, &leaning, None).unwrap();
+                let was = match AnalyticSupport::of(&own).unwrap() {
+                    AnalyticSupport::Plane { placement, .. }
+                    | AnalyticSupport::Cone { placement, .. } => placement,
+                    other => panic!("{other:?}"),
+                };
+                for square in [
+                    was.x_axis(),
+                    was.y_axis(),
+                    was.x_axis() - was.y_axis() * 0.3,
+                ] {
+                    for degrees in [100.0_f64, 179.0, 180.0] {
+                        let motion = FaceMotion::new(
+                            Vec3::new(0.5, 0.0, 7.0),
+                            Vec3::new(3.0, 0.0, 1.0),
+                            square,
+                            degrees.to_radians(),
+                        )
+                        .unwrap();
+                        let (left, turned_over) = motion_of_support(&k, &own, uv, &motion).unwrap();
+                        let given = &motion.placement;
+                        let onto = given.transform_vector(was.z_axis());
+                        let by = left.unwrap_or(motion.placement);
+                        let now = by.transform_vector(was.z_axis());
+                        assert_eq!(turned_over, !flat, "{lean} {degrees}");
+                        let expected = if flat { -onto } else { onto };
+                        assert!((now - expected).length() < 1e-12, "{lean} {degrees}");
+                        // and it is that plane, or that cone, not one beside it
+                        let off =
+                            by.transform_point(was.origin()) - given.transform_point(was.origin());
+                        let off = if flat {
+                            off.dot(onto).abs()
+                        } else {
+                            off.length()
+                        };
+                        assert!(off < 1e-10, "{lean} {degrees}: {off}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The removed volume is the cylinder less the frustum, independently of how
     /// the sheets are stitched. At the hinge the circular edge closes without a cap.
     #[test]
@@ -6597,7 +7044,7 @@ mod tests {
             assert!((t * b.x - b.y - 2.0).abs() <= 8.0 * f64::EPSILON, "{b:?}");
         }
         for [u, v] in [[0.0, 0.0], [0.25, 0.75], [0.5, 0.5], [1.0, 1.0]] {
-            let uv = crate::math::Point2::new(u, v);
+            let uv = Point2::new(u, v);
             let a = own.evaluate_point(&k, uv).unwrap();
             let b = moved.evaluate_point(&k, uv).unwrap();
             assert!((b - (a + translation)).length() <= 8.0 * f64::EPSILON);
