@@ -233,12 +233,12 @@ fn rebuilt_here(s: &mut Session, p: &Value) -> Result<RebuiltTimeline> {
     }
     let (made, mut check) = matching(s, p)?;
     cancelled(REBUILD)?;
-    let active = (s.active_component, s.active_occurrence_path.clone());
     let title = format!("{} rebuilt", check.proposal.body);
-    let component = s.execute("component.create", &json!({"name": title, "parent": 0, "activate": true, "grounded": true}))?;
-    let names = names_in(s, &check.proposal);
-    let body = build(s, &made.source, &check.proposal, &names)?;
-    (s.active_component, s.active_occurrence_path) = active;
+    let (component, (names, body)) = in_new_component(s, &title, |s| {
+        let names = names_in(s, &check.proposal);
+        let body = build(s, &made.source, &check.proposal, &names)?;
+        Ok((names, body))
+    })?;
     let state = s.world_state()?;
     let new = state.body(&body).ok_or_else(|| bad(REBUILD, "the rebuilt component has no body"))?;
     let faces = faces_of(&new.body, REBUILD).map_err(|why| bad(REBUILD, why))?;
@@ -248,7 +248,18 @@ fn rebuilt_here(s: &mut Session, p: &Value) -> Result<RebuiltTimeline> {
     }
     check.trials.clear();
     let parameters = driving(&check.proposal).map(|d| names.of(&d.id)).collect();
-    Ok(RebuiltTimeline { path: None, body, component: component["component"].as_u64(), parameters, check })
+    Ok(RebuiltTimeline { path: None, body, component, parameters, check })
+}
+
+/// `make` in a new grounded component called `title`, with the component that was active active
+/// again after it, whether or not it could be made; the new component's id with what was made.
+fn in_new_component<T>(s: &mut Session, title: &str, make: impl FnOnce(&mut Session) -> Result<T>) -> Result<(Option<u64>, T)> {
+    let active = (s.active_component, s.active_occurrence_path.clone());
+    let made = s
+        .execute("component.create", &json!({"name": title, "parent": 0, "activate": true, "grounded": true}))
+        .and_then(|component| Ok((component["component"].as_u64(), make(s)?)));
+    (s.active_component, s.active_occurrence_path) = active;
+    made
 }
 
 /// What comes of `import.rebuild_timeline` with `p`: the comparison, and, where it matches, what was
@@ -731,7 +742,14 @@ impl Made {
         let Some(after) = after else { return failed(out, "the edit leaves no such part".into()) };
         let Some(values) = self.measured_in(&after) else { return failed(out, "the edit leaves other faces than there are".into()) };
         for (id, now) in values {
-            let before = self.dimensions.iter().find(|d| d.id == id).map_or(now, |d| d.value.unwrap_or(d.measured));
+            let own = self.dimensions.iter().find(|d| d.id == id);
+            let before = own.map_or(now, |d| d.value.unwrap_or(d.measured));
+            // A whole size holds the side that was outermost. Where the edit brings out another, or
+            // a round one bulges past the axis, the part is not the size its dimension says.
+            let says = trial.set.get(&id).copied().unwrap_or(before);
+            if own.is_some_and(|d| d.drives) && (now - says).abs() > EXACT.length {
+                return failed(out, format!("the edit cannot be made: with `{id}` at {says} mm the part would measure {now:.6} mm there"));
+            }
             if keep.contains(&id) && (now - before).abs() > EXACT.length {
                 out.broken.push(id.clone());
             }
@@ -847,7 +865,9 @@ fn names_in(s: &Session, proposal: &ProposedTimeline) -> Names {
         std::iter::once(name.to_owned()).chain(next).find(|n| !taken(n)).unwrap_or_else(|| name.to_owned())
     };
     let sketch = if proposal.kind == TimelineKind::Turned { "Section" } else { "Profile" };
-    let ids = proposal.dimensions.iter().map(|d| (d.id.clone(), free(&d.id, &|n| s.doc.param(n).is_some())));
+    // Neither a name of the design's nor one that another dimension here goes by.
+    let taken = |own: &str, n: &str| s.doc.name_taken(n) || proposal.dimensions.iter().any(|d| d.id == n && d.id != own);
+    let ids = proposal.dimensions.iter().map(|d| (d.id.clone(), free(&d.id, &|n| taken(&d.id, n))));
     Names { sketch: free(sketch, &|n| s.doc.features.iter().any(|f| f.name == n)), parameters: ids.collect() }
 }
 

@@ -216,7 +216,7 @@ impl Straight {
         let p = &self.profile;
         let one = |d: Option<&Dimension>| {
             let size = d.map(|d| d.size);
-            let (measured, drives) = d.map_or((p.reach[1] - p.reach[0], true), |d| (d.measured, d.drives));
+            let (measured, drives) = d.map_or((p.depth(), true), |d| (d.measured, d.drives));
             ProposedDimension {
                 id: id_of(p, size),
                 kind: kind_of(p, size),
@@ -291,8 +291,7 @@ impl Straight {
     pub(super) fn measured_in(&self, names: &Straight, after: &Straight) -> Option<Vec<(String, f64)>> {
         let one = |d: Option<&Dimension>| {
             let Some(d) = d else {
-                let [a, b] = after.profile.reach;
-                return Some(("depth".to_owned(), b - a));
+                return Some(("depth".to_owned(), after.profile.depth()));
             };
             let on = self.profile.face_in(d.size.on, &after.profile)?;
             Some((id_of(&names.profile, Some(d.size)), after.profile.measure(Size { on, ..d.size })?))

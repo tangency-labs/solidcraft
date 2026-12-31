@@ -350,10 +350,16 @@ impl Side {
         }
     }
 
-    /// Whether both are the same side.
+    /// Whether both are the same side. Two arcs of one round between the same ends that turn the
+    /// other way are not: together they make up the whole round.
     fn same(&self, o: &Side, tol: f64) -> bool {
         let whole = |s: &Side| matches!(s.curve, Curve::Circle { .. });
+        let turn = |s: &Side| match s.curve {
+            Curve::Arc { turn, .. } => turn > 0.0,
+            _ => true,
+        };
         whole(self) == whole(o)
+            && turn(self) == turn(o)
             && self.on_one_with(o, tol)
             && (whole(self) || (self.a.dist(o.a) <= tol && self.b.dist(o.b) <= tol))
     }
@@ -690,6 +696,13 @@ fn turned_area(sides: &[Side]) -> f64 {
         .sum()
 }
 
+/// A loop with its signed area and the middle of the box about it, in a column of such middles.
+struct Placed {
+    column: usize,
+    at: [f64; 2],
+    of: (f64, Vec<Side>),
+}
+
 /// The largest loop first and counter-clockwise, the others clockwise and from the left; each from
 /// its lower left corner on.
 fn in_order(loops: Vec<Vec<Side>>) -> Option<Vec<Vec<Side>>> {
@@ -708,16 +721,30 @@ fn in_order(loops: Vec<Vec<Side>>) -> Option<Vec<Vec<Side>>> {
             of(reach(points().map(|p| p.y))),
         ]
     };
-    all.sort_by(|(_, a), (_, b)| {
-        let (a, b) = (place(a), place(b));
-        let near = (a[0] - b[0]).abs() <= 1e-6;
-        let by_x = if near {
-            std::cmp::Ordering::Equal
-        } else {
-            a[0].total_cmp(&b[0])
-        };
-        by_x.then(a[1].total_cmp(&b[1]))
+    // From the left, then in columns: those within 1e-6 of a column's first are in it, and lie in
+    // it from below. A comparison that called two so near equal would not be an order of all.
+    let placed = all.into_iter().map(|of| Placed {
+        column: 0,
+        at: place(&of.1),
+        of,
     });
+    let mut placed: Vec<Placed> = placed.collect();
+    placed.sort_by(|a, b| {
+        a.at[0]
+            .total_cmp(&b.at[0])
+            .then(a.at[1].total_cmp(&b.at[1]))
+    });
+    let (mut column, mut left) = (0, f64::NEG_INFINITY);
+    for l in &mut placed {
+        let with_it = l.at[0] - left <= 1e-6;
+        if !with_it {
+            column += 1;
+            left = l.at[0];
+        }
+        l.column = column;
+    }
+    placed.sort_by(|a, b| (a.column.cmp(&b.column)).then(a.at[1].total_cmp(&b.at[1])));
+    let all = placed.into_iter().map(|l| l.of);
     let mut out = Vec::new();
     for (i, (area, sides)) in std::iter::once(first).chain(all).enumerate() {
         let mut sides = sides;
@@ -797,8 +824,15 @@ fn short(
         let through = rim.is_some_and(|[a, b]| {
             (a - ends[0]).abs() <= tol.length && (b - ends[1]).abs() <= tol.length
         });
-        if !through || (covered - 1.0).abs() > tol.area {
-            out.extend(group.iter().map(|&f| (f, Why::Short(covered.min(1.0)))));
+        // An area that is no number explains nothing.
+        let explained = through && (covered - 1.0).abs() <= tol.area;
+        if !explained {
+            let share = if covered.is_finite() {
+                covered.min(1.0)
+            } else {
+                0.0
+            };
+            out.extend(group.iter().map(|&f| (f, Why::Short(share))));
         }
         on.extend(group);
     }
@@ -839,6 +873,12 @@ impl Profile {
             Part::Side(at) => self.side(at).map(|s| s.faces.clone()).unwrap_or_default(),
             Part::End(k) => self.ends.get(k).map(|f| vec![*f]).unwrap_or_default(),
         }
+    }
+
+    /// How far it is from its first end to the other.
+    #[must_use]
+    pub fn depth(&self) -> f64 {
+        self.reach[1] - self.reach[0]
     }
 
     /// Its size along x and y.

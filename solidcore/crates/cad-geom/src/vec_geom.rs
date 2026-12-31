@@ -540,6 +540,14 @@ pub fn point_toward(from: Vec2, to: Vec2, length: f64) -> Vec2 {
     }
 }
 
+/// The line from `a` to `b` carried on by `share` of its length at each end: how an axis is drawn
+/// past what lies on it.
+#[must_use]
+pub fn carried_past(a: Vec3, b: Vec3, share: f64) -> [Vec3; 2] {
+    let more = (b - a) * share;
+    [a - more, b + more]
+}
+
 /// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
 /// segments. `chord` (from the first point towards the last) stands in where an end segment has no
 /// length or there is none.
@@ -954,6 +962,15 @@ mod tests {
         assert_eq!(
             point_toward(p(1.0, 1.0), p(f64::NAN, 5.0), 10.0),
             p(1.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_line_is_carried_past_both_ends() {
+        let v = Vec3::new;
+        assert_eq!(
+            carried_past(v(1.0, 0.0, 2.0), v(5.0, 0.0, 10.0), 0.25),
+            [v(0.0, 0.0, 0.0), v(6.0, 0.0, 12.0)]
         );
     }
 

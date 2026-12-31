@@ -235,6 +235,57 @@ fn a_blind_bore_is_named_by_its_floor_and_its_wall() {
     );
 }
 
+/// A wall whose area is no number is not explained by the outline.
+#[test]
+fn a_wall_without_an_area_is_named() {
+    let mut p = part(&plate(3.0, 6.0), &[10.0, 10.0], &Plane::XY);
+    let wall = plate_profile(3.0, 6.0).faces(Part::Side((0, 2)))[0];
+    p.faces[wall].area = f64::NAN;
+    // The direction is the plate's: only the wall is in question.
+    let run = run_along(&p.faces, Vec3::new(0.0, 0.0, 1.0), &TOL).unwrap();
+    let found = profile(
+        &p.faces,
+        &|f| p.loops[f].clone(),
+        &run,
+        &Plane::XY,
+        None,
+        &TOL,
+    )
+    .unwrap();
+    assert_eq!(found.unresolved, [(wall, Why::Short(0.0))]);
+}
+
+/// Three bores nearly above each other: with "nearly" taken as "equal" they had no order, 15 before
+/// 15.0000015 by x, the one between them after either by y. In columns 1e-6 wide they have one,
+/// from whichever they are read first.
+#[test]
+fn bores_nearly_above_each_other_have_one_order() {
+    let bores = [[15.0, 3.0], [15.000_000_75, 2.0], [15.000_001_5, 1.0]];
+    let outer = vec![
+        line([0.0, 0.0], [40.0, 0.0]),
+        line([40.0, 0.0], [40.0, 24.0]),
+        line([40.0, 24.0], [0.0, 24.0]),
+        line([0.0, 24.0], [0.0, 0.0]),
+    ];
+    for read_as in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let mut loops = vec![outer.clone()];
+        loops.extend(read_as.map(|i| vec![circle(bores[i], 0.25)]));
+        let ordered = in_order(loops).unwrap();
+        let heights: Vec<f64> = ordered[1..]
+            .iter()
+            .map(|l| l[0].curve.round().unwrap().0.y)
+            .collect();
+        assert_eq!(heights, [2.0, 3.0, 1.0], "read as {read_as:?}");
+    }
+}
+
 #[test]
 fn a_split_wall_and_a_split_bore_are_one_side_each() {
     let mut loops = plate(3.0, 6.0);
@@ -286,6 +337,14 @@ fn only_what_lies_elsewhere_has_moved() {
     assert_eq!(before.unmatched(&before, 1e-6), [vec![], vec![]]);
     let bore = plate_profile(3.0, 8.0);
     assert_eq!(before.moved(&bore, 1e-6), [Part::Side((1, 0))]);
+    // The corner the other way round between the same ends: three quarters of its circle.
+    let mut other_way = before.clone();
+    if let Curve::Arc { turn, .. } = &mut other_way.loops[0][1].curve {
+        *turn = -*turn;
+    }
+    let corner = vec![Part::Side((0, 1))];
+    assert_eq!(before.unmatched(&other_way, 1e-6), [corner.clone(), corner]);
+    assert_eq!(before.moved(&other_way, 1e-6), []);
 }
 
 /// The walls of `loops` as triangles, each round in steps of `step` degrees.

@@ -312,6 +312,45 @@ fn rebuild_as_timeline_puts_the_result_beside_the_body() {
     assert_eq!(h.app.session.doc, before);
 }
 
+/// Enter in a value that has just changed waits for its reading: what was read before does not go
+/// into the design in its place.
+#[test]
+fn rebuild_as_timeline_waits_for_the_value_enter_ends() {
+    let mut h = Harness::new();
+    let body = plate(&mut h, 10.0, false);
+    opened(&mut h, &body);
+    assert!(form(&h).ready(&h.app));
+    let before = h.app.session.doc.clone();
+    // Typed and ended in one frame.
+    let Some(Kind::RebuildTimeline(f)) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no window") };
+    f.into = HERE;
+    f.rows.iter_mut().filter(|r| r.id == "corner_1").for_each(|r| r.text = "5 mm".into());
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_some() && h.app.session.doc == before, "the plate with its corner of 3 mm was put in");
+    read_through(&mut h);
+    assert!(!form(&h).ready(&h.app), "5 mm is not the body's");
+    assert!(form(&h).here(&h.app).is_err());
+}
+
+/// A joint that is played or dragged moves the part and changes no design: what was read where the
+/// part was is read again.
+#[test]
+fn rebuild_as_timeline_reads_a_moved_part_again() {
+    let mut h = Harness::new();
+    let body = plate(&mut h, 10.0, false);
+    opened(&mut h, &body);
+    assert!(form(&h).ready(&h.app));
+    let mut at = [[0.0; 4]; 4];
+    (0..4).for_each(|i| at[i][i] = 1.0);
+    at[3][0] = 25.0;
+    let design = h.app.session.doc.clone();
+    h.app.session.drag_preview = Some(solidcraft_engine::DragPreview { design, moves: [(1, at)].into() });
+    assert!(!form(&h).ready(&h.app), "read where it was");
+    h.frames(1);
+    read_through(&mut h);
+    assert!(form(&h).shown.as_ref().unwrap().placed == Placed::of(&h.app.session) && form(&h).ready(&h.app));
+}
+
 /// A bore that stops at 6 mm is no hole through the part: OK waits, and the window offers the
 /// section tool for the body, with the body picked in it.
 #[test]

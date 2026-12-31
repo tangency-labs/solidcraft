@@ -1491,7 +1491,7 @@ fn computes_on_ok(d: &Dialog) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn begin_applying(app: &SolveApp, d: &Dialog) -> Option<Applying> {
     let wait = app.apply_off_thread?;
-    let rebuilds_here = matches!(&d.kind, Kind::RebuildTimeline(f) if f.here().is_some());
+    let rebuilds_here = matches!(&d.kind, Kind::RebuildTimeline(f) if f.goes_here());
     let on_a_mesh = matches!(d.kind, Kind::MeshReduce { .. } | Kind::MeshConvert { .. });
     if !(computes_on_ok(d) || on_a_mesh || rebuilds_here || d.editing.is_some()) {
         return None;
@@ -11637,7 +11637,7 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
         return crate::dialogs_insert_design::run(app, f);
     }
     if let Kind::RebuildTimeline(f) = &d.kind
-        && f.here().is_none()
+        && !f.goes_here()
     {
         return crate::dialogs_rebuild_timeline::run(app, f);
     }
@@ -14516,7 +14516,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Sketch | Kind::Measure { .. } => return Ok(Vec::new()),
         // For a new design it changes nothing in this one: OK opens it (`dialogs_rebuild_timeline::run`).
-        Kind::RebuildTimeline(f) => return Ok(f.here().into_iter().collect()),
+        Kind::RebuildTimeline(f) => return f.here(app).map(|c| c.into_iter().collect()),
         Kind::Assembly(k) => return crate::dialogs_assembly::commands(app, k, &d.inputs),
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),

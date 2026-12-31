@@ -94,9 +94,12 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     if id == "file.export_parts" {
         return if params.get("dry_run").and_then(Value::as_bool) == Some(true) { Effect::ReadsOnly } else { Effect::WritesFile };
     }
-    // The rebuilt design is saved to `path`, or opens in a tab.
+    // The rebuilt design is saved to `path`, opens in a tab, or with `here` goes into this design.
+    // A blank `path` is none, as the command reads it.
     if id == "import.rebuild_timeline" {
-        return if params.get("path").is_some_and(|p| !p.is_null()) { Effect::WritesFile } else { Effect::Changes };
+        let saved = params.get("path").and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty());
+        let here = params.get("here").and_then(Value::as_bool) == Some(true);
+        return if saved && !here { Effect::WritesFile } else { Effect::Changes };
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
@@ -155,6 +158,16 @@ mod tests {
             assert_eq!(effect("control.joint_drive", &json!({"action": action})), Effect::ReadsOnly);
         }
         assert_eq!(effect("control.joint_drive", &json!({"action": "finish"})), Effect::Changes);
+    }
+
+    /// As the command reads `path` and `here`: only a path that names a file, without `here`, saves one.
+    #[test]
+    fn a_rebuilt_timeline_writes_a_file_only_where_its_command_does() {
+        let of = |p: Value| command_effect("import.rebuild_timeline", &p);
+        assert_eq!(of(json!({"path": "part.solidcraft"})), Effect::WritesFile);
+        for p in [json!({}), json!({"path": null}), json!({"path": " "}), json!({"here": true}), json!({"here": true, "path": ""})] {
+            assert_eq!(of(p.clone()), Effect::Changes, "{p}");
+        }
     }
 
     #[test]

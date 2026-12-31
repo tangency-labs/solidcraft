@@ -8,11 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
+use cad_geom::vec_geom::carried_past;
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Stroke;
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::timeline_rebuild::{self, Made};
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::joints::PlacedPose;
+use solidcraft_engine::doc::{Document, Mat};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::Stop;
 use solidcraft_engine::schema::timeline_rebuild::{
@@ -48,6 +50,7 @@ type Reply = Arc<Mutex<Option<Result<Arc<Answer>, String>>>>;
 struct Job {
     params: Value,
     design: Weak<Document>,
+    placed: Placed,
     reply: Reply,
     stop: Stop,
     started: f64,
@@ -59,11 +62,26 @@ impl Drop for Job {
     }
 }
 
+/// Where the parts show while a joint is dragged, played or previewed, which is not in the design:
+/// a body is read where it shows.
+#[derive(Clone, Default, PartialEq)]
+struct Placed {
+    poses: Option<Vec<PlacedPose>>,
+    moves: BTreeMap<u64, Mat>,
+}
+
+impl Placed {
+    fn of(s: &Session) -> Placed {
+        Placed { poses: s.pending_poses.clone(), moves: s.drag_moves().clone() }
+    }
+}
+
 /// What was read, and what from.
 #[derive(Clone)]
 struct Shown {
     params: Value,
     design: Weak<Document>,
+    placed: Placed,
     answer: Result<Arc<Answer>, String>,
 }
 
@@ -138,7 +156,10 @@ impl RebuildForm {
     pub(crate) fn ready(&self, app: &SolveApp) -> bool {
         self.job.is_none()
             && self.trial.is_none()
-            && self.shown.as_ref().is_some_and(|s| same(&s.design, app) && s.answer.as_ref().is_ok_and(|a| a.check.status == TimelineMatch::Matches))
+            && self
+                .shown
+                .as_ref()
+                .is_some_and(|s| same(&s.design, &s.placed, app) && s.answer.as_ref().is_ok_and(|a| a.check.status == TimelineMatch::Matches))
     }
 }
 
@@ -152,16 +173,27 @@ impl RebuildForm {
         self.tried.as_ref()?.result.as_ref().ok().filter(|t| t.why.is_none())
     }
 
+    /// Whether the result goes in this design, not in a new one.
+    pub(crate) fn goes_here(&self) -> bool {
+        self.into == HERE
+    }
+
     /// The command that puts the result in this design, where that is where it goes.
-    pub(crate) fn here(&self) -> Option<(String, Value)> {
-        let mut params = self.shown.as_ref().filter(|_| self.into == HERE)?.params.clone();
+    /// Not before what is typed has been read and matches: Enter comes with the change it ends.
+    pub(crate) fn here(&self, app: &SolveApp) -> Result<Option<(String, Value)>, String> {
+        if !self.goes_here() {
+            return Ok(None);
+        }
+        let shown = self.shown.as_ref().filter(|_| self.ready(app)).ok_or_else(|| tr!("rebuild_timeline.wait").to_string())?;
+        let mut params = shown.params.clone();
         params["here"] = json!(true);
-        Some((COMMAND.to_owned(), params))
+        Ok(Some((COMMAND.to_owned(), params)))
     }
 }
 
-fn same(design: &Weak<Document>, app: &SolveApp) -> bool {
-    design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &app.session.doc))
+/// Whether the design shown is `design` with its parts as they were `placed`.
+fn same(design: &Weak<Document>, placed: &Placed, app: &SolveApp) -> bool {
+    design.upgrade().is_some_and(|d| Arc::ptr_eq(&d, &app.session.doc)) && *placed == Placed::of(&app.session)
 }
 
 pub(crate) fn start(s: &Session) -> Dialog {
@@ -207,8 +239,14 @@ pub(crate) fn evidence(kind: &Kind) -> Option<Vec<Sel>> {
 /// Start reading the body with `params`: beside the window when the app runs work there, else now.
 fn read(app: &SolveApp, params: Value) -> Job {
     let (stop, reply) = (Stop::new(), Reply::default());
-    let job =
-        Job { params: params.clone(), design: Arc::downgrade(&app.session.doc), reply: reply.clone(), stop: stop.clone(), started: crate::now_ms() };
+    let job = Job {
+        params: params.clone(),
+        design: Arc::downgrade(&app.session.doc),
+        placed: Placed::of(&app.session),
+        reply: reply.clone(),
+        stop: stop.clone(),
+        started: crate::now_ms(),
+    };
     let mut copy = app.session.scratch();
     // Where the part shows now, as the command reads it.
     copy.pending_poses.clone_from(&app.session.pending_poses);
@@ -384,7 +422,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
             Err(_) => {}
         }
         form.rows_from = job.design.clone();
-        form.shown = Some(Shown { params: job.params.clone(), design: job.design.clone(), answer });
+        form.shown = Some(Shown { params: job.params.clone(), design: job.design.clone(), placed: job.placed.clone(), answer });
     }
 
     let mut enter = false;
@@ -409,11 +447,11 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &SolveApp, d: &mut Dialog) -
 
     match asked(app, base, &form.rows, &form.drive) {
         Ok(params) => {
-            let current = |p: &Value, design: &Weak<Document>| *p == params && same(design, app);
-            let reading = form.job.as_ref().is_some_and(|j| current(&j.params, &j.design));
+            let current = |p: &Value, design: &Weak<Document>, placed: &Placed| *p == params && same(design, placed, app);
+            let reading = form.job.as_ref().is_some_and(|j| current(&j.params, &j.design, &j.placed));
             // A result that was taken but could not be opened is made again.
             let taken = |a: &Answer| a.check.status == TimelineMatch::Matches && a.made.try_lock().is_ok_and(|m| m.is_none());
-            let whole = |s: &Shown| current(&s.params, &s.design) && !s.answer.as_ref().is_ok_and(|a| taken(a));
+            let whole = |s: &Shown| current(&s.params, &s.design, &s.placed) && !s.answer.as_ref().is_ok_and(|a| taken(a));
             let known = form.job.is_none() && form.shown.as_ref().is_some_and(whole);
             if !reading && !known {
                 form.trial = None;
@@ -696,7 +734,8 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
     let straight = proposal.kind == TimelineKind::Straight;
     // The axis, a little past the faces that show it, whether or not they close to a section.
     if let Some([a, b]) = proposal.axis.as_ref().and_then(|a| a.ends).map(|e| e.map(|[x, y, z]| Vec3::new(x, y, z)))
-        && let Some(l) = line(a - (b - a) * 0.15, b + (b - a) * 0.15)
+        && let [a, b] = carried_past(a, b, 0.15)
+        && let Some(l) = line(a, b)
     {
         painter.extend(ui_kit::dashed_line(&l, painter.clip_rect(), Stroke::new(1.5, t.accent), 9.0, 4.0));
     }
@@ -771,7 +810,7 @@ fn dimension_lines(
             painter.circle_filled(end, 2.0, about);
         }
         let value = length(app, d.value.unwrap_or(d.measured));
-        paint_dim_pill(painter, l[0] + (l[1] - l[0]) * 0.5, &value, egui::FontId::proportional(11.0), about, t);
+        paint_dim_pill(painter, l[0] + (l[1] - l[0]) * 0.5, &value, egui::FontId::proportional(t.font_small), about, t);
     }
 }
 

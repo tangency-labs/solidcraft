@@ -607,6 +607,47 @@ fn rebuilt_beside_the_reference_and_undone_at_once() {
     assert_eq!((s.world_state().unwrap().bodies.len(), &s.doc), (bodies, &before));
 }
 
+/// The names a design has are no names for the new parameters, whatever has them, nor are those the
+/// rebuild itself uses; and a component that is edited stays the active one, made or not.
+#[test]
+fn a_rebuild_beside_the_body_keeps_to_names_and_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    plate(&mut made, 10.0);
+    let mut s = as_mesh(&mut made, dir.path());
+    run(&mut s, "parameters.add", json!({"name": "depth", "expression": "deep", "unit": "text"}));
+    let own = run(&mut s, "component.create", json!({"name": "Own", "activate": true}))["component"].as_u64().unwrap();
+    assert_eq!(s.active_component, own);
+    let reply = run(&mut s, "import.rebuild_timeline", json!({"here": true}));
+    assert!(reply["parameters"].as_array().unwrap().contains(&json!("depth_2")), "{reply}");
+    assert_eq!(s.active_component, own);
+    let failed = super::in_new_component(&mut s, "Never", |s| {
+        assert_ne!(s.active_component, own);
+        s.execute("solid.extrude", &json!({"sketch": "none", "distance": 1}))
+    });
+    assert!(failed.is_err() && s.active_component == own);
+}
+
+/// Walls 10 apart and 14 high under a round 1 higher: r = (5² + 1²) / 2 = 13 about (5, 2). With its
+/// centre at x = 6 the top is still on the part. At x = 11 it is beside it, and the part is only
+/// 2 + √(13² - 1²) = 14.961481 high.
+#[test]
+fn an_edit_the_whole_height_does_not_survive_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = Session::default();
+    run(&mut made, "sketch.create", json!({"name": "S", "plane": "xy"}));
+    run(&mut made, "sketch.line", json!({"points": [[0, 14], [0, 0], [10, 0], [10, 14]], "ids": ["a", "b", "c"]}));
+    run(&mut made, "sketch.arc.center_point", json!({"center": [5, 2], "start": "c.end", "end": "a.start"}));
+    run(&mut made, "sketch.finish", json!({}));
+    run(&mut made, "solid.extrude", json!({"sketch": "S", "distance": 6, "operation": "new"}));
+    let mut s = as_step(&mut made, dir.path());
+    let check = run(&mut s, "inspect.check_timeline", json!({"trials": [{"set": {"corner_1_x": 11}}, {"set": {"corner_1_x": 6}}]}));
+    assert_eq!(check["status"], "matches", "{check}");
+    let why = check["trials"][0]["why"].as_str().unwrap_or_default();
+    assert!(why.contains("`height` at 15 mm") && why.contains("14.961481 mm"), "{}", check["trials"]);
+    assert!(check["trials"][1]["why"].is_null(), "the top is still on the part: {}", check["trials"]);
+}
+
 /// Other profiles: a slot, a bracket with a notch and two holes, and a wedge no wall of which but
 /// one is square to another.
 #[test]

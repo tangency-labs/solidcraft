@@ -561,7 +561,8 @@ impl Document {
             || self.is_driven_param(n)
     }
 
-    pub(crate) fn name_taken(&self, n: &str) -> bool {
+    /// Whether a new parameter cannot be called `n`: a parameter row or a namespace folder is.
+    pub fn name_taken(&self, n: &str) -> bool {
         self.user_parameter_groups.roots().any(|name| name == n) || self.has_parameter(n)
     }
 
