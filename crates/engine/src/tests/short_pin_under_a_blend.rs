@@ -308,6 +308,8 @@ fn a_covered_tube_s_bore_that_steps_aside_or_meets_a_hole_across_it_stays_open()
             .sum();
         over + disc(r) * 30.0
     };
+    // every case is run, so that one run shows all that fail
+    let mut wrong = Vec::new();
     // the hole's radius and how far below the floor its top is; none for the bore that steps aside
     for across in [None, Some((1.0, 0.1)), Some((1.0, 0.02)), Some((0.4, 0.05))] {
         for round in [true, false] {
@@ -333,15 +335,22 @@ fn a_covered_tube_s_bore_that_steps_aside_or_meets_a_hole_across_it_stays_open()
                 (0.35, disc(0.35) * 0.15 + disc(0.1) * 2.85)
             };
             run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
-            if round {
-                run(&mut s, "solid.fillet", json!({"edges": [[3, -10, 10]], "radius": 5}));
+            let blended = if round {
+                s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 5}))
             } else {
-                run(&mut s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 5}));
+                s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 5}))
+            };
+            if let Err(e) = blended {
+                wrong.push(format!("across {across:?}, round {round}: {e}"));
+                continue;
             }
             let (made, want) = (volume(&mut s), covered_tube(40.0, round, wide, under));
-            assert!((made - want).abs() < 1e-5, "across {across:?}, round {round}: {made} against {want}");
+            if (made - want).abs() >= 1e-5 || made.is_nan() {
+                wrong.push(format!("across {across:?}, round {round}: {made} against {want}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The 16 chamfers of #39830: 4 and 5, over a tube 0.1 and 0.4 high whose bore ends from 0 to 3 below

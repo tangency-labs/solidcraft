@@ -1188,7 +1188,11 @@ pub fn run_on_in_plane(k: &Kernel, b: &mut Brep, c: &CarriedFace) -> Result<Vec<
 /// a bore that reaches the face is open however little of it lies below: covered, that would be a
 /// closed space in the part (solidcraft#39830). The bores are then read just above the face, each as wide
 /// as it leaves it. Without, for a round, the finished body is read for the bores it lost, and the round
-/// made again with them kept (solidcraft#38840).
+/// made again with them kept (solidcraft#38840). A bore that [`BORE_BELOW`] down has run into a wider
+/// space, which the section there does not close as a hole (a hole across it, right through the part),
+/// is read just above the face for a round too: straight under its middle the part has no material,
+/// there and halfway down to there ([`in_no_material`]), so it is as deep as a hole the section shows.
+/// One that ends higher has material under it there, and is left to the finished body's reading.
 ///
 /// Nothing where a hole beside the pins runs at an angle to the face ([`BORE_ASIDE`]), or one in a pin
 /// does both below the face and above it: the opening straight over it would leave out some of the
@@ -1492,6 +1496,32 @@ pub fn raised(
             });
         }
     }
+    // A bore that runs into a wider space below the face (a hole across it, right through the
+    // part) is no hole of the section there: that space is open to the section's outside. It is
+    // the part's hole all the same, as deep as one the section shows, and is taken as it leaves
+    // the face, as for a chamfer.
+    if known && !down_to_the_face {
+        let over = |one: &Loop2, other: &Loop2| {
+            one.holds(middle(other)) == Some(true) || other.holds(middle(one)) == Some(true)
+        };
+        let unseen: Vec<&Loop2> = above
+            .iter()
+            .filter(|(hole, square)| *square && !deep.iter().any(|(o, _)| over(hole, o)))
+            .map(|(hole, _)| hole)
+            .collect();
+        if !unseen.is_empty() {
+            let sections = [section_at(b, 0.5 * depth)?, section_at(b, depth)?];
+            for hole in unseen {
+                let at = middle(hole);
+                if sections.iter().all(|section| in_no_material(section, at)) {
+                    out.bores.push(Region2 {
+                        outer: hole.reversed(),
+                        holes: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
     for (hole, square) in deep {
         if in_a_foot(&hole) {
             continue;
@@ -1527,6 +1557,14 @@ pub fn raised(
         });
     }
     Ok(out)
+}
+
+/// Whether `at` lies in none of the material of a section, its `regions`: outside each of them, or
+/// in one of its holes. `false` where that cannot be told of one (`at` on its boundary).
+fn in_no_material(regions: &[Region2], at: Point2) -> bool {
+    regions.iter().all(|r| {
+        r.outer.holds(at) == Some(false) || r.holes.iter().any(|h| h.holds(at) == Some(true))
+    })
 }
 
 /// The faces that stand on the face of `c` and are seen from outside: from across the edges `rims` of the
