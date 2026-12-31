@@ -2038,7 +2038,9 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     let saved = name;
     let ((name, at), (current, here)) = (instance_suffix(name), instance_suffix(current));
     if at != here {
-        return None;
+        // A copy split after it was made has its copy before the piece (`F2:top@F5.1#[…]`): a piece
+        // of the copy's whole face (`F2:top@F5.1`), as a piece of the original's is of that one.
+        return saved.strip_suffix(here).is_some_and(|whole| descends(current, whole)).then_some(Match::Piece);
     }
     let by_line = info.map(|info| by_own_line(info, current, name));
     let name = by_line.as_deref().unwrap_or(name);

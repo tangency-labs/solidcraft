@@ -4952,3 +4952,91 @@ fn a_coil_keeps_a_moved_components_split_edge_that_moved_past_its_pick() {
         .unwrap();
     assert!((plate - (18_000.0 - 360.0 - 180.0)).abs() < 1e-3, "{plate}");
 }
+
+/// A saved name of a whole face finds the pieces it was split into since, on a copy as on the body it
+/// was copied from (#25455). A slot made longer cuts the top in two: the edge at the end stays one
+/// edge and keeps its round. The edge across the slot is two edges then, and asks for a new pick.
+#[test]
+fn a_round_on_a_copy_keeps_its_edge_when_a_longer_slot_splits_the_top_as_on_the_original() {
+    let quarter = (1.0 - std::f64::consts::FRAC_PI_4) * 20.0;
+    for (copy, x) in [(false, 0.0), (true, 60.0)] {
+        for (edge, want) in [([x, 10.0, 10.0], Some(7520.0 - quarter)), ([x + 5.0, 20.0, 10.0], None)] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "len", "expression": "12 mm"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+            if copy {
+                run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [60, 0, 0], "copy": true, "body_names": ["Copy"]}));
+            }
+            let body = if copy { "Copy" } else { "Block" };
+            let slot = json!({"corner": [x + 15.0, 0, 6], "length": 6, "width": "len", "height": 10, "operation": "cut", "targets": [body]});
+            run(&mut s, "solid.box", slot);
+            run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 1, "name": "Round"}));
+            run(&mut s, "parameters.change", json!({"name": "len", "expression": "20 mm"}));
+            match want {
+                Some(want) => {
+                    assert_eq!(error(&s, "Round"), None, "copy: {copy}");
+                    assert!(has_volume(&s, body, want), "copy: {copy}, {} {want}", volume_of(&s, body));
+                }
+                None => assert!(reselect(&s, "Round").is_some(), "copy: {copy}, {:?}", error(&s, "Round")),
+            }
+        }
+    }
+}
+
+/// A ring whose outer wall is drawn as two lines, `outer` above and `lowOuter` below by the parameter
+/// `below`, which the round at a boss makes one face. That face is named after either half, by its
+/// size. A hole through both sides of the ring names its pieces after the walls beside them, and a
+/// round on its rim keeps its edge when the wall takes the other half's name (#25455).
+#[test]
+fn a_round_on_a_hole_keeps_its_edge_when_the_merged_wall_beside_it_takes_its_other_name() {
+    let ring = |below: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "below", "expression": below}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Section"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["mid"], "construction": true}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "mid.start", "b": "origin"}));
+        run(&mut s, "sketch.line", json!({"points": [[44, 0], [44, 30]], "ids": ["inner"]}));
+        run(&mut s, "sketch.line", json!({"points": ["inner.end", [50, 30]], "ids": ["top"]}));
+        run(&mut s, "sketch.line", json!({"points": ["top.end", "mid.end"], "ids": ["outer"]}));
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "inner.start", "b": "mid"}));
+        run(&mut s, "sketch.line", json!({"points": ["mid.end", [50, -30]], "ids": ["lowOuter"]}));
+        run(&mut s, "sketch.line", json!({"points": ["lowOuter.end", [44, -30]], "ids": ["bottom"]}));
+        run(&mut s, "sketch.line", json!({"points": ["bottom.end", "inner.start"], "ids": ["lowInner"]}));
+        for line in ["mid", "top", "bottom"] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": "horizontal"}));
+        }
+        for line in ["inner", "outer", "lowOuter", "lowInner"] {
+            run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line, "mode": "vertical"}));
+        }
+        for (point, value, kind) in [
+            ("outer.start", "50 mm", "horizontal"),
+            ("inner.start", "44 mm", "horizontal"),
+            ("top.start", "30 mm", "vertical"),
+            ("bottom.start", "below", "vertical"),
+        ] {
+            run(&mut s, "sketch.dimension", json!({"entities": ["origin", point], "value": value, "type": kind}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "Section", "axis": "Z", "operation": "new", "body_name": "Ring"}));
+        run(&mut s, "solid.box", json!({"corner": [47, -9, -30], "length": 11, "width": 18, "height": 60, "operation": "join"}));
+        let foot = (50.0f64 * 50.0 - 9.0 * 9.0).sqrt();
+        run(&mut s, "solid.fillet", json!({"edges": [[foot, 9, 8], [foot, -9, 8]], "radius": 2}));
+        // The rim starts and ends at the point picked on it, where its circle does.
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Hole"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Hole", "direction": "symmetric", "distance": 140, "operation": "cut"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-(50.0f64 * 50.0 - 9.0).sqrt(), 3, 0]], "radius": 1, "name": "Rim"}));
+        s
+    };
+    let wall = |s: &Session| s.doc.find_feature("Rim").unwrap().edge_names[0].clone();
+    let (upper, lower) = (wall(&ring("30 mm")), wall(&ring("31 mm")));
+    assert_ne!(upper, lower, "the wall is named after its larger half");
+    for (from, to) in [("30 mm", "31 mm"), ("30 mm", "40 mm"), ("31 mm", "29 mm")] {
+        let mut s = ring(from);
+        run(&mut s, "parameters.change", json!({"name": "below", "expression": to}));
+        assert_eq!(error(&s, "Rim"), None, "{from} to {to}");
+        let want = volume_of(&ring(to), "Ring");
+        assert!(has_volume(&s, "Ring", want), "{from} to {to}: {} {want}", volume_of(&s, "Ring"));
+    }
+}
