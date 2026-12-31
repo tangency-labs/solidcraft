@@ -101,6 +101,27 @@ fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
     }
 }
 
+/// The rounds along a bar's top edge and round the boss it runs into meet in a corner patch of a few
+/// mm² (the kernel case `1207-fillet-bar-top-edge-and-boss-arc-together`). The kernel's point inside
+/// the patch lies 0.1 mm off it, nearer the boss's round (#44686): the patch's point is one on it, and
+/// every face's point picks that face.
+#[test]
+fn a_small_corner_patch_has_a_point_that_picks_it() {
+    let bar = solidcraft_kernel::box_solid(Vec3::new(0.0, -15.0, 0.0), Vec3::new(100.0, 15.0, 10.0)).unwrap();
+    let boss = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+    let arm = solidcraft_kernel::boolean(&bar, &boss, solidcraft_kernel::BoolOp::Union).unwrap().unwrap();
+    let arm = solidcraft_kernel::fillet(&arm, &[Vec3::new(60.0, -15.0, 10.0), Vec3::new(16.0, 12.0, 10.0)], 2.0).unwrap();
+    let arm = ModelBody::new("Arm".into(), arm, 1);
+    let spots = crate::naming::face_spots(&arm);
+    assert_eq!(spots.len(), arm.body.face_count());
+    for (face, spot) in spots.into_iter().enumerate() {
+        let p = spot.unwrap().point;
+        assert!(arm.body.point_lies_on_face(face, p, arm.body.tolerance()).unwrap().is_some(), "{p} is off face {face}");
+        assert_eq!(arm.body.face_at_point(p).unwrap(), Some(face), "{p}");
+        assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p}");
+    }
+}
+
 /// A click's point lies on a display triangle. On a 0.2 mm wall of radius 200 mm the triangles of
 /// the outside lie nearer the exact inside than the outside, and still name the side clicked.
 #[test]

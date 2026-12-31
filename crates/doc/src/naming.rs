@@ -2475,14 +2475,19 @@ fn points_over(b: &ModelBody) -> Vec<solidcraft_kernel::api::AreaSample> {
 }
 
 /// Of the points `over` the faces of `b`, the one that stands for the most of face `face` among those
-/// where the exact body finds that face alone, else among those a pick finds it at: of a small corner
-/// patch the points of its edges alone can lie on it (#44686).
+/// where the exact body finds that face alone, else the middle one of those a pick finds it at: of a
+/// small corner patch the points of its edges alone can lie on it (#44686), its corners first.
 fn point_over(b: &ModelBody, face: usize, over: &[solidcraft_kernel::api::AreaSample]) -> Option<Vec3> {
     let mut own: Vec<_> = over.iter().filter(|p| p.face == face).collect();
     own.sort_by(|p, q| q.area.total_cmp(&p.area));
     let own: Vec<(usize, Vec3)> = own.into_iter().map(|p| (face, p.point.into())).collect();
     let alone = alone(b, &own, b.body.tolerance()).first().map(|(_, p)| *p);
-    alone.or_else(|| own.iter().map(|(_, p)| *p).find(|p| b.body.face_at_point(*p).ok().flatten() == Some(face)))
+    alone.or_else(|| {
+        let points: Vec<Vec3> = own.into_iter().map(|(_, p)| p).collect();
+        let found = b.body.faces_at_points(&points).unwrap_or_default();
+        let picks: Vec<Vec3> = points.into_iter().zip(found).filter(|(_, found)| *found == Some(face)).map(|(p, _)| p).collect();
+        picks.get(picks.len() / 2).copied()
+    })
 }
 
 /// Picks from the names listed by `model.faces` on one solid. The caller resolves any
