@@ -527,6 +527,9 @@ impl Menu {
         ctx.data(|data| data.get_temp::<Vec<(Id, u64, bool)>>(key))
             .is_some_and(|entries| entries.iter().any(|(_, seen, open)| *open && seen.saturating_add(1) >= frame))
     }
+
+    const HOLD_SLOP: f32 = 5.0;
+
     /// Optional press-and-hold opening gesture for a marking presentation.
     pub fn marking_trigger(ctx: &Context, id: Id, enabled: bool, can_start: bool) -> Option<Pos2> {
         let key = state_id(ctx, id).with("marking");
@@ -542,7 +545,7 @@ impl Menu {
                 state.press = point.map(|point| (point, time));
             }
             if let Some((start, since)) = state.press {
-                if !down || point.is_some_and(|point| point.distance(start) > 5.0) {
+                if !down || point.is_some_and(|point| point.distance(start) > Self::HOLD_SLOP) {
                     state.press = None;
                 } else if time - since > 0.35 {
                     state.press = None;
@@ -594,12 +597,13 @@ impl Menu {
         let radius = crate::RADIAL_RADIUS + Tokens::get().space_4;
         let ring = Rect::from_center_size(center, vec2(radius * 2.0, radius * 2.0));
         let pointer = ctx.pointer_hover_pos();
-        let hot = pointer.and_then(|point| Self::marking_sector(point - center));
         let key = state_id(ctx, id).with("marking");
         let mut state = ctx.data(|data| data.get_temp::<MarkingState>(key)).unwrap_or_default();
         if ctx.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary)) && pointer.is_some_and(|point| ring.contains(point)) {
             state.flick = true;
         }
+        // Near a window edge the ring moves inward. A stationary hold must not select a command.
+        let hot = pointer.filter(|point| !state.flick || point.distance(at) > Self::HOLD_SLOP).and_then(|point| Self::marking_sector(point - center));
         let mut picked = None;
         Container::new(ctx, Surface::Popup)
             .area(id.with("marking-ring"))
@@ -612,9 +616,7 @@ impl Menu {
             });
         if state.flick && ctx.input(|input| input.pointer.button_released(egui::PointerButton::Secondary)) {
             state.flick = false;
-            if pointer.is_some_and(|point| point.distance(center) > 36.0) {
-                picked = hot.and_then(|index| slots.get(index)).filter(|item| item.enabled).cloned().or(picked);
-            }
+            picked = hot.and_then(|index| slots.get(index)).filter(|item| item.enabled).cloned().or(picked);
         }
         ctx.data_mut(|data| data.insert_temp(key, state));
         let position = Self::marking_list_place(center, height(items), ctx.content_rect());
