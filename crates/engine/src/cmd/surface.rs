@@ -12879,6 +12879,60 @@ mod tests {
         assert!(json!(new[1]) == names[1] && !new[2].is_empty() && json!(new[2]) != names[2], "{new:?}");
     }
 
+    /// #43131 with a distance per face (#34044): a Surface Offset of the L of
+    /// `offset_surface_takes_a_distance_per_face` typed in a design in inches, read with
+    /// `timeline.inspect` and added to the same L in a design in other units, keeps the size of each
+    /// face's distance, 10 · (40 + d1 + d2) mm², also reopened and after its first distance is changed:
+    /// `1/4` is 6.35 and `w+1`, with w 10 mm, 35.4. So does the step as the design's file has it, where
+    /// it says the units (`design_units`); there the distances say what they were saved with too.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_distance_per_face_keeps_its_size_in_a_design_with_other_units() {
+        let design = |units: &str| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+            run(&mut s, "document.units", json!({ "units": units }));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+            s
+        };
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        for (from, to, typed, sizes) in [
+            ("in", "mm", ["1/8", "1/4"], [3.175, 6.35]),
+            ("in", "mm", ["w+1", "1/4"], [35.4, 6.35]),
+            ("in", "cm", ["2 mm", "1/4"], [2.0, 6.35]),
+            ("mm", "in", ["10/2", "4/2"], [5.0, 2.0]),
+            ("in", "in", ["1/8", "1/4"], [3.175, 6.35]),
+        ] {
+            let what = format!("{typed:?} from {from} to {to}");
+            let want = 10.0 * (40.0 + sizes[0] + sizes[1]);
+            let mut source = design(from);
+            run(&mut source, "surface.offset", json!({"body": "L", "faces": faces, "distance": typed, "body_name": "O", "name": "Off"}));
+            assert!((area(&source, "O") - want).abs() < 1e-6, "{what}: {} for {want}", area(&source, "O"));
+            let inspected = run(&mut source, "timeline.inspect", json!({"feature": "Off"}));
+            let saved: Value = serde_json::from_str(&source.doc.to_json()).unwrap();
+            let mut in_file = saved["features"].as_array().unwrap().iter().find(|f| f["type"] == "surface_offset").cloned().unwrap();
+            assert_eq!(in_file["distances_saved_with"]["inputs"]["units"], from, "{in_file}");
+            in_file["design_units"] = json!(from);
+            for (how, feature) in [("inspected", inspected), ("as saved", in_file)] {
+                let what = format!("{what}, {how}");
+                let mut target = design(to);
+                let reply = run(&mut target, "timeline.add", json!({ "feature": feature }));
+                assert!(reply["error"].is_null() && reply["warning"].is_null(), "{what}: {reply}");
+                assert!((area(&target, "O") - want).abs() < 1e-6, "{what}: {} for {want}", area(&target, "O"));
+                let reopened = Session::new(solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap());
+                assert!((area(&reopened, "O") - want).abs() < 1e-6, "{what}, reopened: {} for {want}", area(&reopened, "O"));
+                // each distance is still its own face's
+                let first = target.doc.find_feature("Off").unwrap().param_names[1].clone();
+                run(&mut target, "parameters.change", json!({"name": first, "expression": "7 mm"}));
+                let changed = 10.0 * (40.0 + 7.0 + sizes[1]);
+                assert!((area(&target, "O") - changed).abs() < 1e-6, "{what}, the first 7: {} for {changed}", area(&target, "O"));
+            }
+        }
+    }
+
     /// A list given in an edit says each pick's own distance, also where they are all as long (#34044):
     /// on the L of `offset_surface_takes_a_distance_per_face`, 10 · (40 + d1 + d2), [2, 4] made [5, 5] is
     /// 500 and each keeps its name, so a box as long as the second is 5 mm; with the picks given in the
