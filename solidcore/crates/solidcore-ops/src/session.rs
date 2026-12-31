@@ -51,7 +51,7 @@ use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
     Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    PoleReading, PoleReadings, RayWidth, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -293,7 +293,7 @@ pub fn tries_sizes() -> bool {
 }
 
 /// Runs `f` with this thread's calls asking which solid of a body a point is in by rays no wider
-/// than the point's own tolerance (solidcore's `Kernel::rays_as_asked`): a second try of a face's
+/// than the point's own tolerance (solidcore's `Kernel::ray_width`): a second try of a face's
 /// move on a body of several solids that lie on each other (tangency-labs/solidcraft#44810).
 pub fn with_rays_as_asked<R>(f: impl FnOnce() -> R) -> R {
     asking_rays(true, f)
@@ -1445,8 +1445,8 @@ fn most_idle() -> usize {
 
 /// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
 /// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
-/// "Certify geometry", its rays ([`rays_as_asked`]), its fuel and its stop token). On one item, in the browser build (no
-/// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
+/// "Certify geometry", its rays ([`rays_as_asked`]), its fuel and its stop token). On one item,
+/// in the browser build (no threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
 /// the system refuses a thread, the items run here in turn. On an error the items not yet
 /// started are skipped and the first error in the items' order is returned.
 ///
@@ -1656,7 +1656,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
-        let rays = k.rays_as_asked;
+        let rays = k.ray_width;
         let at_vertex = k.trims_meet_at_vertex();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
@@ -1707,7 +1707,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
-                    wk.rays_as_asked = rays;
+                    wk.ray_width = rays;
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
@@ -2319,8 +2319,9 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
-    k.rays_as_asked = rays_as_asked();
-    if k.rays_as_asked {
+    k.ray_width = RayWidth::OfBody;
+    if rays_as_asked() {
+        k.ray_width = RayWidth::AsAsked;
         CALLS_WITH_RAYS_AS_ASKED.with(|n| n.set(n.get() + 1));
     }
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());

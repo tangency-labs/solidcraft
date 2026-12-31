@@ -2824,7 +2824,7 @@ impl FilletCorner {
             memoize_curve_caches: env.k.memoize_curve_caches,
             certify_geometry: env.k.certify_geometry,
             trying_size: env.k.trying_size,
-            rays_as_asked: env.k.rays_as_asked,
+            ray_width: env.k.ray_width,
             fixes: env.k.fixes,
             cancel: env.k.cancel.clone(),
             ..Kernel::default()

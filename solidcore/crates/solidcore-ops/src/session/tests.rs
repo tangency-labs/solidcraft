@@ -2068,14 +2068,22 @@ fn helpers_ask_with_the_callers_rays_and_keep_nothing_of_it() {
     let both = std::sync::Barrier::new(2);
     let mut k = fresh();
     for on in [true, false, true, false] {
-        k.rays_as_asked = on;
+        let width = if on {
+            RayWidth::AsAsked
+        } else {
+            RayWidth::OfBody
+        };
+        k.ray_width = width;
         let on_kernels = run_parallel(&mut k, vec![(), ()], |k, ()| {
             both.wait();
-            Ok((std::thread::current().id(), k.rays_as_asked))
+            Ok((std::thread::current().id(), k.ray_width))
         })
         .unwrap();
         assert_ne!(on_kernels[0].0, on_kernels[1].0);
-        assert_eq!(on_kernels.iter().map(|x| x.1).collect::<Vec<_>>(), [on, on]);
+        assert_eq!(
+            on_kernels.iter().map(|x| x.1).collect::<Vec<_>>(),
+            [width; 2]
+        );
 
         let on_threads = asking_rays(on, || {
             map_parallel(vec![(), ()], |()| {
