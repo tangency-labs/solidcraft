@@ -355,6 +355,28 @@ fn a_fixed_point_is_there_again_when_its_method_is() {
     assert!(now.0.dist(plane_was.0) < 1e-6 && now.1.dist(plane_was.1) < 1e-6, "{plane_was:?} -> {now:?}");
 }
 
+/// #44890: an Offset Plane on a face of a turned part, edited from the design's root: Automatic
+/// leaves it an Offset Plane on the face it has.
+#[test]
+fn automatic_leaves_an_offset_plane_of_a_placed_part_as_it_is() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].clone();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"operation":"new"})).unwrap();
+    let made = json!({"base":{"face":[40,15,10]},"offset":5,"name":"Datum"});
+    let datum = h.app.run("construct.plane.offset", made).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part,"translate":[0,300,0],"axis":[0,0,1],"angle":"90 deg"})).unwrap();
+    let kind = |app: &SolveApp| app.session.doc.feature(datum).unwrap().kind.clone();
+    let before = kind(&h.app);
+    let mut d = crate::dialogs::for_feature(&h.app, datum, None).unwrap();
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.command(), Some("construct.plane.offset"));
+    let (command, params) = apply_commands(&h.app, &d).expect("it builds").remove(0);
+    h.app.session.execute(&command, &params).unwrap();
+    assert!(kind(&h.app) == before, "{before:?} -> {:?}", kind(&h.app));
+}
+
 /// #30164: Automatic in a construction plane's Edit Feature form hands the method back to the
 /// picks, as in the Plane tool: with its rows cleared, three corners picked make the same
 /// feature a plane through three points.

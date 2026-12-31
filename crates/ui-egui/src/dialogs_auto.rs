@@ -237,8 +237,6 @@ fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
             if reference.as_ref().is_some_and(fixed) {
                 continue;
             }
-            // `{saved: id}` is the edited feature's own plane, which no other method has.
-            let reference = reference.filter(|r| r.get("saved").is_none());
             picks.push(sel.clone());
             if let Some(reference) = reference {
                 saved.push((sel.clone(), reference));

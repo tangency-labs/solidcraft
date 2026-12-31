@@ -9002,29 +9002,35 @@ pub(crate) fn explicit_plane(o: &Value, origin: Vec3) -> Option<cad_values::Plan
     }
 }
 
-/// The plane that the feature `{saved: id}` names holds, as the active component reads it: Edit Feature
-/// sends it while no other plane is picked, so the reference stays as it is rather than its face being
-/// found again from a point, which could be another part's (#44890).
+/// The plane the feature being redefined holds, for a plane given with `saved: true`: Edit Feature
+/// sends where the plane is with it while no other is picked, so the reference stays as it is rather
+/// than its face being found again from a point, which could be another part's (#44890). Outside a
+/// redefinition (a preview) the plane is read where it is given.
 fn saved_plane(s: &Session, v: Option<&Value>, cmd: &str, key: &str) -> Result<Option<solidcraft_doc::PlaneRef>> {
     use solidcraft_doc::PlaneRef;
-    let Some(id) = v.and_then(|v| v.get("saved")) else { return Ok(None) };
+    let Some(id) = s.redefining.filter(|_| v.and_then(|v| v.get("saved")).and_then(Value::as_bool) == Some(true)) else { return Ok(None) };
     let held = || {
-        let f = s.doc.feature(id.as_u64()?)?;
+        let f = s.doc.feature(id)?;
         let mut kind = f.kind.clone();
-        if f.component != s.active_component {
+        let moved = f.component != s.active_component;
+        if moved {
             kind.transform_geometry(&s.placed_document().component_transform(f.component));
             kind.transform_geometry(&solidcraft_doc::mat_inverse(&s.active_component_frame())?);
         }
-        match (kind, cmd) {
+        let mut held = match (kind, cmd) {
             (FeatureKind::ConstructionPlane { plane }, "construct.plane.offset") => match plane.support().unreversed().0 {
                 PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } => Some((**base).clone()),
                 _ => None,
             },
             (FeatureKind::Mirror { plane, .. }, "solid.mirror") => Some(plane),
             _ => None,
+        }?;
+        if moved && let PlaneRef::Face { anchor: Some(anchor), .. } = &mut held {
+            anchor.author_path = s.doc.first_path(s.active_component);
         }
+        Some(held)
     };
-    held().map(Some).ok_or_else(|| bad(cmd, format!("`{key}`: `saved` must be the id of the feature being edited, which holds such a plane")))
+    held().map(Some).ok_or_else(|| bad(cmd, format!("`{key}`: the feature being edited holds no such plane to keep (`saved`)")))
 }
 
 /// A plane reference from a parameter: an origin plane, a construction plane (by name or

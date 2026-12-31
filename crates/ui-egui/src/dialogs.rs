@@ -16962,28 +16962,32 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
 /// until another is picked (#44890), since from its point another part's face could be found. The pick
 /// shows the face there, where the feature's part is now, and is left out where there is none.
 fn keep_saved_face_plane(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, plane: &PlaneRef, index: usize, key: &str) {
-    let PlaneRef::Face { at, .. } = plane else { return };
+    let PlaneRef::Face { at, plane: made, .. } = plane else { return };
+    let vals = s.doc.evaluation_values();
+    let now = s.doc.resolve_plane_in(&vals, plane, 0, f.component, Some(&s.model.state())).unwrap_or(*made);
+    let mut saved = fixed_plane_value(&feature_frame(s, f.component), &now);
+    saved["saved"] = json!(true);
     let shown = {
         let _world = WorldRefill::start();
         face_sel(s, solidcraft_engine::doc::apply_point(&feature_frame(s, f.component), *at))
     };
     match shown.as_ref().and_then(|pick| serde_json::to_value(pick).ok()) {
-        Some(pick) => d.extra.insert(KEPT_PLANE.into(), json!({"pick": pick, "saved": f.id})),
-        None => d.extra.insert(key.into(), json!({"saved": f.id})),
+        Some(pick) => d.extra.insert(KEPT_PLANE.into(), json!({"pick": pick, "plane": saved})),
+        None => d.extra.insert(key.into(), saved),
     };
     if let Some(input) = d.inputs.get_mut(index) {
         input.items = shown.into_iter().collect();
     }
 }
 
-/// The face pick that shows the saved plane of an edited Offset Plane or Mirror, and the feature.
+/// The face pick that shows the saved plane of an edited Offset Plane or Mirror, and that plane.
 const KEPT_PLANE: &str = "kept_plane";
 
 /// The saved plane as the command takes it, while row `index` still holds the pick that shows it.
 fn kept_plane(d: &Dialog, index: usize) -> Option<Value> {
     let kept = d.extra.get(KEPT_PLANE)?;
     let pick = serde_json::to_value(sels(d, index).first()?).ok()?;
-    (kept.get("pick") == Some(&pick)).then(|| json!({"saved": kept.get("saved")}))
+    kept.get("plane").filter(|_| kept.get("pick") == Some(&pick)).cloned()
 }
 
 fn refill_offset_base(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, base: &PlaneRef) {
