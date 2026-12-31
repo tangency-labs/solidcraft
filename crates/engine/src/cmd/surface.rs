@@ -1662,6 +1662,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         stays_surface: stays_surface(p, cmd)?,
         shown_pick: false,
         picks_on_bodies: false,
+        chain_side: None,
     };
     add_feature(s, p, pick_frame(s, kind))
 }
@@ -12219,6 +12220,241 @@ mod tests {
         run(&mut s, "edit.redo", json!({}));
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Draft") - area(&s, "Draft")).abs() < 1e-9);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #43662: editing a Ruled Surface's `edges` (adding, removing or reordering edges) through
+    /// either `timeline.redefine` (Edit Feature) or `timeline.edit` saves one staying edge's prior
+    /// chain direction so the strip keeps its side and downstream Offset Surface / Thicken stay on
+    /// the same side; `edit.undo` takes the saved side back.
+    #[test]
+    fn editing_a_ruled_surface_edges_keeps_its_strip_side() {
+        let bbox = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+        let has_chain_side = |s: &Session| {
+            s.doc
+                .features
+                .iter()
+                .find_map(|f| match &f.kind {
+                    FeatureKind::SurfaceRuled { chain_side, .. } => Some(chain_side.is_some()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        let orders = [
+            ("x=20 then y=0", json!([[20, 10, 20], [10, 0, 20]])),
+            ("y=0 then x=20", json!([[10, 0, 20], [20, 10, 20]])),
+            ("x=20 then y=20", json!([[20, 10, 20], [10, 20, 20]])),
+            ("y=20 then x=20", json!([[10, 20, 20], [20, 10, 20]])),
+        ];
+
+        for via_redefine in [true, false] {
+            for (label, new_edges) in &orders {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+                run(
+                    &mut s,
+                    "surface.ruled",
+                    json!({
+                        "body": "Box",
+                        "edges": [[20, 10, 20]],
+                        "distance": 10,
+                        "mode": "direction",
+                        "direction": [0, 0, 1],
+                        "body_name": "Strip"
+                    }),
+                );
+                assert!(!has_chain_side(&s), "unedited strip must not save chain_side ({label})");
+                run(&mut s, "surface.offset", json!({"body": "Strip", "faces": [[20, 10, 25]], "distance": 2, "body_name": "Off"}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+                let off0 = bbox(&s, "Off");
+                let wall0 = bbox(&s, "Wall");
+                assert!((off0.min.x - 22.0).abs() < 1e-4 && (off0.max.x - 22.0).abs() < 1e-4, "{label} before off: {off0:?}");
+                assert!((wall0.min.x - 20.0).abs() < 1e-4 && (wall0.max.x - 22.0).abs() < 1e-4, "{label} before wall: {wall0:?}");
+
+                if via_redefine {
+                    run(
+                        &mut s,
+                        "timeline.redefine",
+                        json!({
+                            "feature": "RuledSurface1",
+                            "command": "surface.ruled",
+                            "params": {
+                                "body": "Box",
+                                "edges": new_edges,
+                                "distance": 10,
+                                "mode": "direction",
+                                "direction": [0, 0, 1],
+                                "body_name": "Strip"
+                            }
+                        }),
+                    );
+                } else {
+                    run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": new_edges}}));
+                }
+
+                assert!(has_chain_side(&s), "edited strip must save chain_side (redefine={via_redefine}, {label})");
+                let off1 = bbox(&s, "Off");
+                let wall1 = bbox(&s, "Wall");
+                assert!(
+                    (off1.min.x - 22.0).abs() < 1e-4 && (off1.max.x - 22.0).abs() < 1e-4,
+                    "redefine={via_redefine} {label}: offset flipped to {off1:?}"
+                );
+                assert!((wall1.max.x - 22.0).abs() < 1e-4, "redefine={via_redefine} {label}: wall flipped inside x=20 ({wall1:?})");
+
+                // Round-trip through JSON keeps the saved chain_side and side.
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                assert!(has_chain_side(&cold));
+                let off_cold = bbox(&cold, "Off");
+                assert!((off_cold.min.x - 22.0).abs() < 1e-4 && (off_cold.max.x - 22.0).abs() < 1e-4);
+
+                // Undo takes `chain_side` and the added edge back cleanly.
+                run(&mut s, "edit.undo", json!({}));
+                assert!(!has_chain_side(&s), "undo must clear chain_side (redefine={via_redefine}, {label})");
+                let off_undo = bbox(&s, "Off");
+                assert!((off_undo.min.x - 22.0).abs() < 1e-4 && (off_undo.max.x - 22.0).abs() < 1e-4);
+            }
+        }
+
+        // Parametric resize after editing `edges`: saving the staying edge's own pick keeps the
+        // wall on its side when the box shrinks past the old midpoint and grows back (#43662).
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[40, 3, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            assert!((wall0.min.x - 40.0).abs() < 1e-4 && (wall0.max.x - 42.0).abs() < 1e-4, "before edit: {wall0:?}");
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[40, 3, 20], [4, 0, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert!((wall1.max.x - 42.0).abs() < 1e-4, "after edit: {wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Shrink w from 30 to 10 (the old midpoint y=15 lies 5 mm past the edge, while the
+            // staying pick y=3 stays on it): wall must stay outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert!((wall_short.max.x - 42.0).abs() < 1e-4, "after w=10: {wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Grow w back to 30: wall still stays outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert!((wall_back.max.x - 42.0).abs() < 1e-4, "after w=30: {wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // If a saved side reference genuinely cannot be found on the chain (e.g. a saved point
+            // off the shortened edge), the feature reports a warning instead of flipping silently.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"chain_side": {"point": [40, 15, 20], "tangent": [0, 1, 0]}}}));
+            let warn = s.model.result(ruled_id).unwrap().warning.clone();
+            assert_eq!(
+                warn.as_deref(),
+                Some(
+                    "the saved side reference at [40, 15, 20] was not found on the ruled surface's edge chain, so the strip fell back to its natural side and may have turned over"
+                ),
+                "missing chain_side must report a warning: {warn:?}"
+            );
+        }
+
+        // Second resize case: shrinking l from 40 to 12 keeps the wall on its side for [4, 30, 20]
+        // edited to [[0, 3, 20], [4, 30, 20]].
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[4, 30, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            let outside_y = wall0.max.y > 31.0;
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[0, 3, 20], [4, 30, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert_eq!(wall1.max.y > 31.0, outside_y, "after edit: before={wall0:?}, after={wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "12 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert_eq!(wall_short.max.y > 31.0, outside_y, "after l=12: before={wall0:?}, after={wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "40 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert_eq!(wall_back.max.y > 31.0, outside_y, "after l=40: before={wall0:?}, after={wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #43662: unedited Ruled Surfaces (including designs saved by 0.76.0 without `chain_side`)
+    /// keep today's natural chain side on open and rebuild, without flipping or refusing Thicken.
+    #[test]
+    fn unedited_ruled_surface_keeps_its_0_76_0_side_on_open_and_rebuild() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+        run(&mut s, "surface.ruled", json!({"body": "Box", "edges": [[20, 0, 20]], "distance": 10, "mode": "tangent", "body_name": "Strip"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+        let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb.min.z - 18.0).abs() < 1e-4 && (bb.max.z - 20.0).abs() < 1e-4, "expected z=18..20, got {bb:?}");
+
+        // Simulate a 0.76.0 saved file (format solidcraft/105, no `chain_side` field).
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        saved["format"] = json!("solidcraft/105");
+        let saved_json = serde_json::to_string(&saved).unwrap();
+        assert!(!saved_json.contains("chain_side"), "unedited strip must not serialize chain_side");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved_json).unwrap());
+        let bb2 = solidcraft_kernel::measure(&reopened.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb2.min.z - 18.0).abs() < 1e-4 && (bb2.max.z - 20.0).abs() < 1e-4, "reopened z=18..20, got {bb2:?}");
+        // Editing distance (not edges) also preserves the natural side without saving chain_side.
+        run(&mut reopened, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"distance": "12"}}));
+        let bb3 = solidcraft_kernel::measure(&reopened.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb3.min.z - 18.0).abs() < 1e-4 && (bb3.max.z - 20.0).abs() < 1e-4, "distance edit z=18..20, got {bb3:?}");
+
+        // Plate 40x30x10 with r=6 hole, Ruled Surface on top rim of hole at Angle 30 deg, distance 10, Thicken 2.
+        let mut h = Session::default();
+        run(&mut h, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut h, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "H"}));
+        run(&mut h, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch": "H", "distance": -10, "operation": "cut", "targets": ["Plate"]}));
+        run(
+            &mut h,
+            "surface.ruled",
+            json!({"body": "Plate", "edges": [[26, 15, 10]], "distance": 10, "mode": "angle", "angle": "30 deg", "body_name": "Rim"}),
+        );
+        run(&mut h, "surface.thicken", json!({"bodies": ["Rim"], "thickness": 2, "body_name": "Collar"}));
+        let vol = solidcraft_kernel::measure(&h.world_state().unwrap().body("Collar").unwrap().body).unwrap().volume;
+        assert!((vol - 548.65).abs() < 1.0, "expected ~548.65 mm³, got {vol}");
     }
 
     #[cfg(feature = "solidcore")]

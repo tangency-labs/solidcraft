@@ -419,6 +419,10 @@ fn planned(s: &Session, p: &Value, shown: &BTreeMap<u64, Mat>) -> Result<Planned
         super::mirror::placed_by_mirror(s, *id, cmd)?;
     }
     let group = s.drag_group(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    // A copy welded to what it is placed from drags it along, and so moves.
+    if let Some(&id) = path.last() {
+        super::placed_by_pattern(s, id, &group.iter().filter_map(|member| member.last().copied()).collect(), cmd)?;
+    }
     let dragged = placed(&path).map_err(|e| bad(cmd, e.to_string()))?;
     let inverse = mat_inverse(&dragged.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
     let local_delta = mat_mul(&mat_mul(&inverse, &world_move), &dragged.parent_world);

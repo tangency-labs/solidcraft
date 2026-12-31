@@ -141,9 +141,9 @@ pub use unrouted::{
     loft_sheet_relimited, loft_sheet_shaped, loft_sheet_space_connected, loft_sheet_space_with_rails_joined,
     loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, nurbs_region_sheet,
     nurbs_region_sheet_with_planar_support, nurbs_sheet, offset_loop, offset_on_face, offset_on_face_to, offset_surface, offset_surface_with,
-    offset_tool, patch_path, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_noted,
-    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, thicken_tapered,
-    touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
+    offset_tool, patch_path, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face,
+    ruled_chain_edge_direction, ruled_surface_noted, sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split,
+    stop_at_bodies, thicken_opposite_sides, thicken_tapered, touch_on_plane, trim_sheet_keep, untrim, wall_to_next,
 };
 
 pub mod affine;

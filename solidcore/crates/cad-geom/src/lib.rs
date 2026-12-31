@@ -12,8 +12,10 @@
 //! sphere that best stands in for a closed mesh ([`simple_shape`], a robot export's collisions).
 //!
 //! The statistics of parts that vary are here too, on plain numbers: normal probabilities
-//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), values that vary
-//! together ([`correlation`]) and what a count of failures proves ([`failure_limit`]).
+//! ([`normal_tail`]), processes and their repeatable draws ([`process_spread`]), means that move
+//! ([`process_drift`]), values that vary together ([`correlation`], [`shared_spread`]), what a count
+//! of failures proves ([`failure_limit`]) and the clearance a chain of toleranced lengths leaves
+//! ([`tolerance_stack`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -108,6 +110,7 @@ pub mod least_width;
 pub mod leg_angle;
 pub mod line_pair;
 pub mod line_turn;
+pub mod linear_range;
 pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
@@ -146,6 +149,7 @@ mod plate_layout_tests;
 pub mod plate_samples;
 pub mod point_layout;
 pub mod polyline;
+pub mod process_drift;
 pub mod process_spread;
 pub mod profile;
 pub mod random_shapes;
@@ -168,6 +172,7 @@ pub mod round_toes;
 pub mod rounded_line;
 pub mod run;
 pub mod runs_along;
+pub mod scatter;
 pub mod seam_bead;
 pub mod seam_marks;
 pub mod section_axes;
@@ -175,6 +180,7 @@ pub mod section_line;
 pub mod section_path;
 pub mod section_points;
 pub mod shadow_strips;
+pub mod shared_spread;
 pub mod sheet_crossing;
 pub mod sheet_round;
 pub mod sheet_section;
@@ -193,6 +199,7 @@ pub mod space_section;
 mod space_section_tests;
 pub mod split_curve;
 pub mod spread;
+pub mod spread_sum;
 pub mod stepped_lines;
 pub mod stock_surf;
 pub mod strip;
@@ -203,9 +210,11 @@ pub mod taper;
 #[cfg(test)]
 mod test_rng;
 pub mod thickness_ramp;
+pub mod tolerance_stack;
 pub mod torus_view;
 pub mod touch;
 pub mod track;
+pub mod trial_counts;
 pub mod tube_collar;
 pub mod turned_wall;
 #[cfg(test)]

@@ -2137,7 +2137,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = server_folders(entry.kind);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -3659,12 +3659,10 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
-            // Instructions and allowed folders edited since the last session apply from this one on.
+            // Instructions edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
             chat.synced_instructions = Some(app.preferences.agent_instructions.clone());
-            b.set_allow_paths(&allow_paths);
             b.new_session();
         }
     }
@@ -3674,11 +3672,11 @@ pub fn new_chat(app: &mut SolveApp) {
     }
 }
 
-/// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
-/// folder `work`, where the agent works and saves (#34299), and the folders configured in
-/// Assistant preferences (`agent_allowed_paths`, #20326). A request without folders of its own
-/// gets just these; one from the bridged MCP server keeps its own (recovery and scratch folders)
-/// as well. Nothing else is added.
+/// Add the folders a request of a model that reaches files only through the app
+/// (`ControlRequest::app_only`) may use to its `allow_paths`: the chat's own working folder `work`,
+/// where it works and saves (#34299), and the folders configured in Assistant preferences
+/// (`agent_allowed_paths`, #20326). Folders the request names itself are kept. An agent program
+/// gets none: it has the machine already, under its own permissions.
 fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[String]) {
     let Some(o) = params.as_object_mut() else { return };
     let mut add = vec![json!(work.to_string_lossy())];
@@ -3700,16 +3698,17 @@ fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[Strin
     }
 }
 
-/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
-/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
-/// folders configured in Assistant preferences (#20326).
-fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
-    let work = working_dir();
-    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
-    std::iter::once(work).chain(configured).collect()
+/// The folders the MCP server of an agent of this `kind` is limited to (`--allow-path`). An agent
+/// program has the machine already, under its own permissions, so its server gets no limit. The server
+/// of a model behind an API gets the chat's working folder, so it can read back what the app saved
+/// there for it (a screenshot, #34299); it runs for as long as the chat is connected, so the folders
+/// configured in Preferences come with each request instead ([`add_chat_folders`]), and one taken
+/// out is out of reach at once.
+fn server_folders(kind: agents::Kind) -> Vec<std::path::PathBuf> {
+    if kind.is_api() { vec![working_dir()] } else { Vec::new() }
 }
 
-/// Configured extra folders the assistant's MCP bridge may reach (#20326).
+/// The folders configured in Assistant preferences (#20326).
 fn configured_allow_paths(paths: &[String]) -> Vec<std::path::PathBuf> {
     paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect()
 }
@@ -4805,7 +4804,9 @@ fn pump_tools_for(
         // reaches files only through the app (`ControlRequest::app_only`).
         req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
-        add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
+        if req.app_only {
+            add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
+        }
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {
