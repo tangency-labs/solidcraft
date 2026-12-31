@@ -30116,3 +30116,77 @@ fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
         }
     }
 }
+
+/// Two equal rings side by side whose holes touch in one point: there the hollow above and the
+/// hollow below them meet. A point level with the touch and to the left of it was taken for
+/// outside the united rings, as its ray ends in that point, so the union was refused as one that
+/// had lost material (tangency-labs/solidcraft#14150).
+///
+/// The rings' cross-sections at one height are two equal flat rings, so what they share is an
+/// integral of circle overlaps; the expected volumes are worked out so, without the kernel.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's expected points, not ops computing geometry
+fn two_rings_whose_holes_touch_in_a_point_join() {
+    all_fixes();
+    // each ring's wall stays in the pieces the union cuts it into along lines of the ring
+    for (major, tube, together, counts) in [
+        (12.0, 7.0, 17_650.852_735_518, [12, 21, 10]),
+        (20.0, 5.0, 18_342.849_365_942, [9, 25, 13]),
+        (9.0, 6.0, 8_836.332_547_616, [12, 21, 10]),
+    ] {
+        let apart = 2.0 * (major - tube);
+        let ring = || solidcore_ops::make_torus([0.0; 3], major, tube).unwrap();
+        let left = ring();
+        moved(&left, [-apart, 0.0, 0.0]);
+        let joined = boolean(ring(), left, BooleanOp::Union).unwrap().unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{major} {tube}: {}", report.text);
+        assert_eq!(joined.counts().unwrap(), counts, "{major} {tube}");
+        let (_, order) = joined.to_record().unwrap();
+        let edges: Vec<usize> = (0..joined.counts().unwrap()[1]).collect();
+        // the walls cross in the plane halfway between the rings, where each is its section
+        let half = major - tube;
+        for across in [0.0, 0.3, 0.6, 0.9, 1.0] {
+            let y = across * ((major + tube) * (major + tube) - half * half).sqrt();
+            let wide = (half * half + y * y).sqrt() - major;
+            let up = (tube * tube - wide * wide).max(0.0).sqrt();
+            for at in [
+                [-half, y, up],
+                [-half, y, -up],
+                [-half, -y, up],
+                [-half, -y, -up],
+            ] {
+                let closest = joined.closest_to_point(&order, &[], &edges, at);
+                let off = closest.unwrap().unwrap().distance;
+                // written to accept: a NaN distance fails
+                assert!(off <= 1e-5, "{major} {tube}: {off:e} off at {at:?}");
+            }
+        }
+        let volume = joined.volume(1e-9).unwrap();
+        assert!(near(volume, together), "{major} {tube}: {volume}");
+        // level with the touch, in the left ring, past it on both sides, and in the open
+        let level = [
+            [-apart - major, 0.0, 0.0],
+            [tube - major - 1.0, 0.0, 0.0],
+            [tube - major + 1.0, 0.0, 0.0],
+            [major, 0.0, 0.0],
+            [-apart - major - tube - 1.0, 0.0, 0.0],
+            [tube - major, 0.0, 1.0],
+        ];
+        let inside = [true, true, true, true, false, false];
+        for (at, inside) in joined
+            .locate_points(&level)
+            .unwrap()
+            .into_iter()
+            .zip(inside)
+        {
+            let at = at.unwrap();
+            assert_eq!(
+                at == solidcore_ops::PointLocation::Inside,
+                inside,
+                "{major} {tube}: {at:?}"
+            );
+            assert_ne!(at, solidcore_ops::PointLocation::OnBoundary);
+        }
+    }
+}
