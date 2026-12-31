@@ -1,0 +1,1 @@
+boolean: a body that touches an edge of the other at that edge's end meets it at one vertex there, without the edge under a hundredth of a millimetre long that some sizes had beside it (#40889)

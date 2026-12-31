@@ -3282,4 +3282,96 @@ mod tests {
             assert_eq!(solids, 2, "seam={seam}: expected two solid pieces");
         }
     }
+
+    /// solidcraft#40889: a pipe r 5 along X, 35 up, joined to a tank r 20 whose dome starts 30 up.
+    /// The pipe's lowest line meets the tank's circle at (20, 0, 30) and nowhere else (the pipe
+    /// is 30 + y^2 / 10 up beside it, to the first order), and the dome's seam puts the circle's
+    /// own vertex there: one vertex. At a length of 60 a second crossing was computed 3.8e-4 along
+    /// the circle, and an edge that long was left between the two.
+    ///
+    /// A pipe 1e-3 lower crosses the circle at y = -+ sqrt(5^2 - 4.999^2) = -+ 0.099995, and the
+    /// circle's vertex is 1e-3 inside it, a hundred tolerances: the two crossings, and no vertex
+    /// between them.
+    #[test]
+    fn a_pipe_that_touches_a_circle_at_its_own_vertex_leaves_one_vertex_there() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::mass::enclosure::enclose_volume;
+        use crate::math::{det, Point3, Vec3};
+        use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
+        use crate::query::api_queries::{get_edges, get_faces};
+        use crate::query::edge::edge_vertices;
+
+        let (sin, cos) = det::sin_cos(0.6131);
+        // The pipe's part inside the tank runs along X from 0 to the ball, sqrt(20^2 - rho^2)
+        // at rho from the ball's centre in (y, z). The pipe's section is the disc
+        // rho <= 10 cos(theta) there, so its volume is the integral over theta, from -pi/2 to
+        // pi/2, of (20^3 - (20^2 - (10 cos(theta))^2)^1.5) / 3. That has the period pi and is
+        // smooth, so 64 evenly spaced values give it to rounding.
+        let pi = std::f64::consts::PI;
+        let overlap = (0..64)
+            .map(|i| {
+                let c = det::cos(pi * f64::from(i) / 64.0);
+                let left = 400.0 - 100.0 * c * c;
+                (8000.0 - left * left.sqrt()) / 3.0 * pi / 64.0
+            })
+            .sum::<f64>();
+        let tank_less_overlap = pi * 400.0 * 30.0 + 2.0 / 3.0 * pi * 8000.0 - overlap;
+        for (length, drop, want) in [(59.0, 0.0, 1), (60.0, 0.0, 1), (60.0, 1e-3, 2)] {
+            let mut k = Kernel::default();
+            let wall = Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(cos, sin, 0.0),
+                Vec3::new(-sin, cos, 0.0),
+            );
+            let wall = create_cylinder_on(&mut k, &wall, 20.0, 30.0).unwrap();
+            let dome = create_sphere(&mut k, Point3::new(0.0, 0.0, 30.0), 20.0).unwrap();
+            let tank = boolean(&mut k, wall, dome, BooleanOperation::Union)
+                .unwrap()
+                .result;
+            let pipe = Axis2Placement::new(
+                Point3::new(0.0, 0.0, 35.0 - drop),
+                Vec3::new(0.0, cos, sin),
+                Vec3::new(0.0, -sin, cos),
+            );
+            let pipe = create_cylinder_on(&mut k, &pipe, 5.0, length).unwrap();
+            let mut joined = boolean(&mut k, tank, pipe, BooleanOperation::Union)
+                .unwrap()
+                .result;
+            let touch = Point3::new(20.0, 0.0, 30.0);
+            let edges = get_edges(&joined).unwrap();
+            let mut there = BTreeSet::new();
+            for v in edges
+                .iter()
+                .flat_map(|&e| edge_vertices(&joined, e).unwrap())
+            {
+                let at = vertex::point(&joined, v).unwrap();
+                if at.distance(touch) < 0.2 {
+                    there.insert(v);
+                }
+            }
+            assert_eq!(there.len(), want, "length {length}, {drop} lower");
+            if drop != 0.0 {
+                continue;
+            }
+            assert_eq!(edges.len(), 10, "length {length}");
+            // the wall and its foot, the dome, the pipe's side and its far end
+            assert_eq!(get_faces(&joined).unwrap().len(), 5, "length {length}");
+            // the vertex is at the touch, which is on the wall, the dome and the pipe, and its
+            // tolerance is still the default one
+            let &v = there.first().unwrap();
+            let off = vertex::point(&joined, v).unwrap().distance(touch);
+            let tol = vertex::tolerance(&joined, v).unwrap();
+            assert!(
+                off <= tol && tol <= 1e-5,
+                "length {length}: {off} off the touch, tolerance {tol}"
+            );
+            let volume = enclose_volume(&k, &mut joined, 0.01).unwrap();
+            let want = tank_less_overlap + pi * 25.0 * length;
+            assert!(
+                volume.lo <= want && want <= volume.hi && volume.hi - volume.lo <= 0.01,
+                "length {length}: {volume:?}, not {want}"
+            );
+        }
+    }
 }
