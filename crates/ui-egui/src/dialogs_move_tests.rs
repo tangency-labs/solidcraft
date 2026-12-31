@@ -2724,6 +2724,67 @@ fn free_move_reads_a_face_and_a_round_edge_where_the_steps_made_so_far_show_them
     }
 }
 
+/// Of construction features that share a name, a frame is the one that was picked: the second plane
+/// (z = 25), the second axis (x = 30) and the second point, and the plane in the other component,
+/// which lies 7 above its origin at (0, 0, 50). Align's and Joint's sides read them as Free Move
+/// does (#39314).
+#[test]
+fn a_frame_is_the_picked_one_of_construction_features_of_one_name() {
+    use coordinates::*;
+    let (mut h, part, other) = two_parts_and_a_root_body();
+    for z in [5, 25] {
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": z, "name": format!("Level{z}")})).unwrap();
+    }
+    for x in [0, 30] {
+        h.app.run("construct.axis.two_points", json!({"a": {"point": [x, 0, 0]}, "b": {"point": [x, 10, 0]}, "name": "Guide"})).unwrap();
+        h.app.run("construct.point.vertex", json!({"point": {"point": [x, 3, 4]}, "name": "Mark"})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "Other"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 7, "name": "Level"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": other, "translate": [0, 0, 50]})).unwrap();
+    // As an older design has them: two planes of the root share their name.
+    for feature in &mut std::sync::Arc::make_mut(&mut h.app.session.doc).features {
+        if feature.name.starts_with("Level") {
+            feature.name = "Level".into();
+        }
+    }
+    h.app.session.refresh();
+    let ids = |name: &str| h.app.session.doc.features.iter().filter(|f| f.name == name).map(|f| f.id).collect::<Vec<_>>();
+    let (levels, guides, marks) = (ids("Level"), ids("Guide"), ids("Mark"));
+    assert_eq!((levels.len(), guides.len(), marks.len()), (3, 2, 2), "they share their names");
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, REFERENCE, CUSTOM);
+    let mut align = Dialog::for_command(&h.app, "occurrence.align").unwrap();
+    crate::dialogs_align::frames::configure(&mut align, true);
+    let level = |i: usize| Sel::Plane { name: "Level".into(), feature: Some(levels[i]) };
+    let guide = |i: usize| Sel::Axis { name: "Guide".into(), feature: Some(guides[i]) };
+    let mark = |i: usize| Sel::ConstructionPoint { name: "Mark".into(), feature: Some(marks[i]) };
+    let near = |what: &str, pick: &Sel, got: Vec3, want: Vec3| {
+        // An axis has no place along itself.
+        let got = if matches!(pick, Sel::Axis { .. }) { Vec3::new(got.x, 0., got.z) } else { got };
+        assert!(got.dist(want) < 1e-9, "{what}, {pick:?}: {got:?}");
+    };
+    for (pick, at) in [
+        (level(0), Vec3::new(0., 0., 5.)),
+        (level(1), Vec3::new(0., 0., 25.)),
+        (level(2), Vec3::new(0., 0., 57.)),
+        (guide(0), Vec3::ZERO),
+        (guide(1), Vec3::new(30., 0., 0.)),
+        (mark(0), Vec3::new(0., 3., 4.)),
+        (mark(1), Vec3::new(30., 3., 4.)),
+    ] {
+        near("Free Move", &pick, apply_point(&picked_frame(&h.app, &d, &pick).unwrap(), Vec3::ZERO), at);
+        near("Align", &pick, apply_point(&crate::pick_frame::world(&h.app, &align.inputs[2], &pick).unwrap(), Vec3::ZERO), at);
+        let side = crate::dialogs_assembly::snap_in(&h.app, &SelInput::frame("Component 1"), &pick).unwrap();
+        near("the marker", &pick, side.at, at);
+        let origin = h.app.session.joint_origin_for_alignment(&side.param).unwrap();
+        let s = &h.app.session;
+        near("Joint", &pick, apply_point(&joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).unwrap(), Vec3::ZERO), at);
+    }
+}
+
 /// With Free Move's Reference active, a click on a component's row and on a named joint origin's
 /// picks it there and leaves what moves alone (#39314).
 #[test]

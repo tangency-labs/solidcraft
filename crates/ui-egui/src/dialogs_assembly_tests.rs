@@ -6436,6 +6436,36 @@ fn secondary_alignment_review_helper_markers_follow_their_occurrence_without_a_b
     assert_eq!(app.session.doc, before);
 }
 
+/// The marker of a component and of a joint origin on it stays on the part a joint's preview moves,
+/// where the part had a move not captured before. A rigid joint puts Component 1's origin on
+/// Component 2's, so both markers of a side lie on A's origin, (0, 0, 0) (#39314).
+#[test]
+fn a_frame_marker_follows_a_part_whose_move_is_not_captured() {
+    let mut app = two_boxes();
+    let (a, b) = (occ(&app, "A"), occ(&app, "B"));
+    app.run("joint.origin", json!({"name":"Seat","occurrence":b,"frame":{"origin":[40,10,30],"x":[1,0,0],"z":[0,0,1]}})).unwrap();
+    for pending in [false, true] {
+        if pending {
+            app.run("occurrence.move", json!({"occurrence": b, "translate": [0, 25, 0], "capture": false})).unwrap();
+        }
+        assert_eq!(app.session.pending_moves.contains_key(&b), pending);
+        for side in [Sel::Occurrence { path: vec![b] }, Sel::JointOrigin { name: "Seat".into() }] {
+            app.start("joint.create");
+            let mut d = app.dialog.take().unwrap();
+            d.pick(&app.session, side.clone());
+            d.pick(&app.session, Sel::Occurrence { path: vec![a] });
+            app.dialog = Some(d);
+            settle_alignment_update(&mut app, &egui::Context::default());
+            assert!(app.preview.active && app.preview.interaction.is_some(), "{side:?} previews");
+            for pick in [&side, &Sel::Occurrence { path: vec![a] }] {
+                let marker = placed_snap(&app, pick, snap_of(&app.session, pick).unwrap());
+                assert!(marker.at.dist(Vec3::ZERO) < 1e-6, "pending: {pending}, {side:?}, marker of {pick:?} at {:?}", marker.at);
+            }
+            app.dialog = None;
+        }
+    }
+}
+
 /// Edit Joint shows a limit typed as an expression as that expression, and OK keeps it (#20242).
 #[test]
 fn edit_joint_keeps_a_limit_typed_as_an_expression() {

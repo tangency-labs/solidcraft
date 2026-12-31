@@ -477,18 +477,29 @@ impl SelInput {
         true
     }
 
+    /// Is this a frame that takes a round sketch curve as its centre (Align's From and To for
+    /// bodies)?
+    pub(crate) fn takes_curve_centres(&self) -> bool {
+        self.is_frame() && self.accept & BODIES == 0 && self.accept & CURVES != 0
+    }
+
     /// A joint's origin and a frame have no position on a sketch curve: `fits`/`accepts` let
     /// `Sel::SketchCurve` through via its `AXES` bit, but `snap_of` can't resolve it. Reject it here
     /// so every path into such an input shares one definition. Free Move's Pivot and Reference,
     /// which take a body too, read a sketch line as the axis it is. A field of another purpose
-    /// (Measure's items take sketch curves too) handles them itself.
+    /// (Measure's items take sketch curves too) handles them itself. Align's frames for bodies take
+    /// a round sketch curve as its centre, so there `field_takes` asks for the curve.
     ///
     /// A field for one point of the model ([`SelInput::point`]) has no reference to a sketch point
     /// on another copy of its part, which `fits` lets through with the snap points: OK would fail
     /// on it.
     pub fn rejects(&self, sel: &Sel) -> bool {
         ((self.is_joint_origin() || self.is_frame() && self.accept & BODIES == 0)
-            && matches!(sel, Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+            && match sel {
+                Sel::SketchCurve { .. } => !self.takes_curve_centres(),
+                Sel::ExternalSketchCurve { .. } => true,
+                _ => false,
+            })
             || (self.vertices_only && matches!(sel, Sel::ConstructionPoint { .. }))
             || (self.purpose == Purpose::Point && matches!(sel, Sel::PlacedSketchPoint { .. }))
             // A curve or point of the open sketch itself, as a pre-selection or a marquee has it.

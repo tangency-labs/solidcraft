@@ -359,6 +359,9 @@ pub struct JointInteraction {
     /// The solver's actual fixed roots, including its implicit root for a floating assembly.
     pub fixed_occurrences: Vec<u64>,
     pub document: std::sync::Arc<solidcraft_engine::doc::Document>,
+    /// `document` with its parts where the preview shows them: a part the joint leaves alone keeps
+    /// its move not captured.
+    pub shown: std::sync::Arc<solidcraft_engine::doc::Document>,
     pub state: std::sync::Arc<ModelState>,
     pub to_document: std::collections::HashMap<String, solidcraft_engine::doc::Mat>,
 }

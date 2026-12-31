@@ -4017,7 +4017,7 @@ impl Dialog {
         if matches!(sel, Sel::SketchPoint { .. }) && single_hole_takes_free_points(self) {
             set_hole_placement(self, true);
         }
-        if self.active_input().is_some_and(|i| i.rejects(&sel)) {
+        if self.active_input().is_some_and(|i| i.rejects(&sel) || field_takes::lacks_a_centre(s, i, &sel)) {
             return;
         }
         // Align Scan takes source points even when the viewport shows them in a new placement.

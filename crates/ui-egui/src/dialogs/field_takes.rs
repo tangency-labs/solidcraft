@@ -35,7 +35,7 @@ pub(crate) fn takes_with(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel, 
         && !input.rejects(sel)
         && match sel {
             Sel::Face { body, index, .. } => input.accept & FACES != 0 || flat(body, *index),
-            _ => true,
+            _ => !lacks_a_centre(s, input, sel),
         }
         && has_an_axis(s, kind, input, sel)
 }
@@ -55,6 +55,18 @@ fn has_an_axis(s: &Session, kind: &Kind, input: &SelInput, sel: &Sel) -> bool {
         Kind::Primitive { cmd: "solid.coil", .. } => coil_takes_as_axis(s, sel),
         _ => axis_input_takes(s, input, sel),
     }
+}
+
+/// Is `sel` a sketch curve without a centre (a line, a spline), where `input` takes round ones as
+/// their centre?
+pub(crate) fn lacks_a_centre(s: &Session, input: &SelInput, sel: &Sel) -> bool {
+    use solidcraft_engine::sketch::CurveKind;
+    let Sel::SketchCurve { id, sketch } = sel else { return false };
+    input.takes_curve_centres()
+        && !crate::open_meshing::session_world(s).sketches.iter().filter(|ss| sketch.is_none_or(|sketch| ss.feature == sketch)).any(|ss| {
+            let curve = ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i));
+            curve.is_some_and(|c| matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. } | CurveKind::Ellipse { .. }))
+        })
 }
 
 /// Is this face flat, for a `kind` dialog? Create Sketch also takes one a sketch can lie on.

@@ -1648,9 +1648,51 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
     }
 }
 
+/// The snap of the construction plane, axis or point `feature`, on the first placement of its part.
+fn construct_snap(s: &Session, feature: u64) -> Option<SnapPt> {
+    use solidcraft_engine::doc::construct::ConstructGeom;
+    let state = s.model.state();
+    let c = state.construct.iter().find(|c| c.feature == feature)?;
+    let component = s.doc.feature(feature)?.component;
+    let occ = if component == 0 { 0 } else { s.doc.occurrence_of(component).map_or(0, |o| o.id) };
+    let t = if occ == 0 { solidcraft_engine::doc::IDENTITY } else { solidcraft_engine::doc::joints::occurrence_world(&s.doc, occ) };
+    // The third row of a frame is its Z, of length 1.
+    let place = |at: Vec3, z: Vec3| {
+        let (at, z) = (solidcraft_engine::doc::apply_point(&t, at), solidcraft_engine::doc::apply_vector(&t, z));
+        let [x, y, z, _] = solidcraft_engine::doc::joints::frame_of(at, z, None)?[2];
+        Some((at, Vec3::new(x, y, z)))
+    };
+    // By its name, as designs and scripts have it. In an older design another one of its component
+    // can share that name; then by its id.
+    let shared = |o: &solidcraft_engine::doc::construct::Construct| {
+        o.feature != feature && o.name == c.name && s.doc.feature(o.feature).is_some_and(|f| f.component == component)
+    };
+    let side = if state.construct.iter().any(shared) { json!({"type": "construction", "feature": feature}) } else { json!(c.name) };
+    Some(match &c.geom {
+        ConstructGeom::Plane(p) => {
+            let (at, z) = place(p.origin, p.normal())?;
+            SnapPt { at, z, kind: SnapKind::FaceCenter, param: json!({"occurrence": occ, "plane": side}) }
+        }
+        ConstructGeom::Axis { origin, dir } => {
+            let (at, z) = place(*origin, *dir)?;
+            SnapPt { at, z, kind: SnapKind::EdgeMid, param: json!({"occurrence": occ, "axis": side}) }
+        }
+        ConstructGeom::Point(p) => {
+            let (at, z) = place(*p, Vec3::Z)?;
+            SnapPt { at, z, kind: SnapKind::Vertex, param: json!({"occurrence": occ, "point": pt(at), "z": pt(z)}) }
+        }
+    })
+}
+
 /// The snap a picked item stands for: `at` and `z` in world coordinates as the viewport shows
 /// them, `param` where the design has the part.
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
+    // The construction feature that was picked: another can share its name (#28984).
+    if let Sel::Plane { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::ConstructionPoint { feature: Some(id), .. } = sel
+        && let Some(snap) = construct_snap(s, *id)
+    {
+        return Some(snap);
+    }
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
     let (body, mut snap) = match sel {
@@ -4629,6 +4671,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 source_revision: s.revision,
                 fixed_occurrences,
                 document: preview.doc.clone(),
+                shown: preview.shown_doc.clone(),
                 state: preview.after.clone(),
                 to_document,
             });
@@ -4983,9 +5026,13 @@ fn placed_snap(app: &SolveApp, sel: &Sel, mut snap: SnapPt) -> SnapPt {
                 solidcraft_kernel::affine::then(&inverse, &after).ok()
             })
             .or_else(|| {
-                // A component or a joint origin on it: as that placement moves.
-                let path = crate::pick_frame::owner(&app.session, sel).filter(|path| !path.is_empty())?;
-                let (before, after) = (app.session.doc.path_placement(&path)?.1, interaction.document.path_placement(&path)?.1);
+                // A component or a joint origin on it: as that placement moves, from where it is
+                // shown now. Only a construction point's snap is where the saved design has it.
+                let s = &app.session;
+                let path = crate::pick_frame::owner(s, sel).filter(|path| !path.is_empty())?;
+                let saved = matches!(sel, Sel::ConstructionPoint { feature: Some(_), .. });
+                let before = if saved { s.doc.path_placement(&path)?.1 } else { s.placed_document().path_placement(&path)?.1 };
+                let after = interaction.shown.path_placement(&path)?.1;
                 solidcraft_kernel::affine::then(&solidcraft_kernel::affine::inverse(&before).ok()?, &after).ok()
             });
         if let Some(frame) = frame {

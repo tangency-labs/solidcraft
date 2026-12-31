@@ -1274,8 +1274,8 @@ fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
     }
 }
 
-/// A sketch line has no place on it that Align could read, for components and for bodies alike, so
-/// From and To leave it as a joint's sides do (#39314). The design's axis stays a pick.
+/// A sketch line has no centre that Align could read, for components and for bodies alike, so From
+/// and To leave it as a joint's sides do (#39314). The design's axis stays a pick.
 #[test]
 fn frames_leave_a_sketch_line_for_bodies_too() {
     let mut h = Harness::new();
@@ -1293,6 +1293,43 @@ fn frames_leave_a_sketch_line_for_bodies_too() {
             let axis = Hit::Axis { name: "X".into(), feature: None };
             assert!(d.candidate(&h.app.session, &axis).is_some(), "{command}: {}", d.inputs[i].label);
         }
+    }
+}
+
+/// A sketch circle, an arc and an ellipse are their centre in From and To for bodies, as Align reads
+/// them: (20, 0), (40, 0) and (60, 0) on XY. A spline has no centre (#39314).
+#[test]
+fn frames_take_a_sketch_circle_as_its_centre_for_bodies() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":6})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let mut drawn = |command: &str, params| h.app.run(command, params).unwrap()["curves"][0].as_str().unwrap().to_owned();
+    let circle = drawn("sketch.circle.center", json!({"center":[20,0],"radius":5}));
+    let arc = drawn("sketch.arc.center_point", json!({"center":[40,0],"start":[45,0],"sweep":90}));
+    let ellipse = drawn("sketch.ellipse", json!({"center":[60,0],"major":[66,0],"minor_radius":3}));
+    let spline = drawn("sketch.spline.fit_point", json!({"points":[[80,0],[85,5],[90,0]]}));
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.align").unwrap();
+    crate::dialogs_align::frames::configure(&mut d, true);
+    let s = &h.app.session;
+    for i in [1, 2] {
+        for (id, x) in [(&circle, 20.), (&arc, 40.), (&ellipse, 60.)] {
+            // A pick steps on to the next field.
+            d.active = i;
+            let hit = Hit::SketchCurve { sketch, id: id.clone(), straight: false, point: Vec3::new(x + 5., 0., 0.), ink_frame: None };
+            let pick = d.candidate(s, &hit).unwrap_or_else(|| panic!("{} leaves {id}", d.inputs[i].label));
+            d.inputs[i].items.clear();
+            d.pick(s, pick.clone());
+            assert_eq!(d.inputs[i].items, std::slice::from_ref(&pick), "{id}");
+            let m = crate::pick_frame::world(&h.app, &d.inputs[i], &pick).unwrap();
+            assert!(Vec3::new(m[3][0], m[3][1], m[3][2]).dist(Vec3::new(x, 0., 0.)) < 1e-9, "{id}: {m:?}");
+        }
+        d.active = i;
+        let hit = Hit::SketchCurve { sketch, id: spline.clone(), straight: false, point: Vec3::new(85., 5., 0.), ink_frame: None };
+        assert_eq!(d.candidate(s, &hit), None, "a spline has no centre");
+        d.inputs[i].items.clear();
+        d.pick(s, Sel::SketchCurve { id: spline.clone(), sketch: Some(sketch) });
+        assert_eq!(d.inputs[i].items, [], "a spline has no centre");
     }
 }
 
