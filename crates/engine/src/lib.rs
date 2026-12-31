@@ -1108,6 +1108,17 @@ impl SheetSketchEdit {
     }
 }
 
+/// The positions of a session not captured yet ([`Session::uncaptured`]): the moves shown, how each
+/// was made, and where the driven joints were. They are outside the document, so one document can
+/// have had several. [`Session::accept_computed`] puts the computation's in place of the session's:
+/// what adopts one after the session went on compares these too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Uncaptured {
+    moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    records: Vec<PendingMoveRecord>,
+    joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
+}
+
 /// One pending occurrence move recorded before `component.capture_position`, preserving exact
 /// chronological order and parameter expressions alongside `Session::pending_moves`.
 #[derive(Clone, Debug, PartialEq)]
@@ -4025,6 +4036,11 @@ impl Session {
     /// Remember the design as `doc.open` just made it from another kind of file.
     pub(crate) fn opened_from_import(&mut self) {
         self.opened_import = Some(self.doc.clone());
+    }
+
+    /// The positions not captured yet, to tell later whether one changed ([`Uncaptured`]).
+    pub fn uncaptured(&self) -> Uncaptured {
+        Uncaptured { moves: self.pending_moves.clone(), records: self.pending_move_records.clone(), joint_bases: self.pending_joint_bases.clone() }
     }
 
     /// A component was moved and its position not captured yet (#9736). The placements of an
@@ -9378,13 +9394,15 @@ impl Session {
             && self.active_component == source.active_component
             && self.active_occurrence_path == source.active_occurrence_path
             && self.pending_moves == source.pending_moves
-            && self.same_form_draft(source)
+            && self.same_form_draft(source.forms_prototype.as_deref())
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
     }
 
-    fn same_form_draft(&self, source: &Session) -> bool {
-        match (&self.forms_prototype, &source.forms_prototype) {
+    /// Whether `self` carries the same active Form draft as `source` (ignoring view-only
+    /// isolation).
+    pub fn same_form_draft(&self, source: Option<&forms_prototype::Form>) -> bool {
+        match (&self.forms_prototype, source) {
             (None, None) => true,
             (Some(a), Some(b)) => a.same_authoring_source(b),
             _ => false,
@@ -9409,7 +9427,7 @@ impl Session {
             && self.pending_moves == source.pending_moves
             && self.pending_move_records == source.pending_move_records
             && self.pending_joint_bases == source.pending_joint_bases
-            && self.same_form_draft(source)
+            && self.same_form_draft(source.forms_prototype.as_deref())
             && self
                 .revision
                 .checked_sub(source.revision)
