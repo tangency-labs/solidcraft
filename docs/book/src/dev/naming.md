@@ -109,6 +109,24 @@ face: what names it still says it is lost. Joints and sketches on a linked
 face are found again by their own picks, on the same surface at the point picked; a sketch's
 projection of the face it sits on takes the name its attachment then has.
 
+A linked STEP file has no such names, so its faces stay `F<import>:face:<k>`. A new version of the
+file may list the same faces in another order, so Update Links matches the faces of the two versions
+by their exact geometry (one plane, cylinder or cone within the same edges; else one surface, and a
+point inside one face lies on the other) and the Import
+feature keeps the number each face goes by (`Feature::link_face_numbers`): `<k>` is the face's place
+in the file only until the order changes. The numbers are saved with the digest of the file and are
+ignored beside any other. A hollow that a surface model lists before the solid round it is named
+`F<import>:within:<k>`; as the next version may list it elsewhere, each face of a body with kept
+numbers answers to both forms. A body the new file renames is known by the faces it shares with the old
+one, or by being the only one left. A face that is new gets a number no face had. A wall that
+moved is found by its place, if the face there is new too, of the same kind and faces the same way,
+or by being the only new face where one old face is not found;
+the reply of Update Links names the features and joints on it. So it does for a face that no longer
+borders one it bordered and that is still there, unless a new face (a round) lies between the two, and
+for a feature on an edge whose two faces are still there but share no edge any more. Where the kernel can't measure the
+faces of a body, they go by their place, and the reply names all that is on them. A face that is gone leaves its
+features without it: they fail, and the reply says so.
+
 ### Where there is no history
 
 A body made by an operation that does not report history yet (some kernel paths return none; see
@@ -156,7 +174,13 @@ exactly one edge runs between them it is that edge, even after a split of one of
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
-and the sketch says so. When no edge has the name any more the link is lost and keeps its last
+and the sketch says so. An edge along faces a join merged from two features' coplanar faces is
+named after the first feature's faces. When an edit parts the faces again (a taper on one of
+them), the name finds the first feature's piece of the edge, and the link keeps it. Where the
+link's point lies on the other feature's piece then, the sketch says that the edge is no longer
+where it was picked and names the edge the point lies on. A projected face, and the face a
+sketch or a plane is placed on, do the same.
+When no edge has the name any more the link is lost and keeps its last
 geometry, as it does for a face: it does not take whichever edge is nearest now. The sketch then
 fails, naming every such link by its source and curves (`DocError::LostProjections`), never by
 the persistent name. `Model::failed_sketch_shown` builds it with those links marked lost, for

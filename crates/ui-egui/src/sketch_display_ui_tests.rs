@@ -414,6 +414,24 @@ fn a_profile_of_many_short_pieces_keeps_its_fill() {
     assert!(!crate::sketch_display::region_triangles(&region, &ss.plane, &proj, ppp).is_empty());
 }
 
+/// Some fonts end a letter's outline a millionth of a millimetre from its start. The profile is
+/// found and extrudes, so it is filled too, wherever in the loop the gap falls (#42300).
+#[test]
+fn a_profile_with_a_hairline_gap_at_its_loop_start_keeps_its_fill() {
+    let mut h = Harness::new();
+    let sid = circle(&mut h);
+    let state = h.app.session.world_state().unwrap();
+    let ss = state.sketch(sid).unwrap();
+    let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+    let ppp = h.app.viewport.pixels_per_point();
+    let corners = [Vec2::new(0.0, 0.0), Vec2::new(0.8, 0.0), Vec2::new(0.8, 0.8), Vec2::new(0.0, 0.8)];
+    let mut outer = cad_values::Loop2::polygon(&corners);
+    let cad_values::Seg2::Line { b, .. } = &mut outer.segs[3] else { panic!("a polygon is lines") };
+    b.y += 1.8e-6;
+    let region = cad_values::Region2 { outer, holes: Vec::new() };
+    assert!(!crate::sketch_display::region_triangles(&region, &ss.plane, &proj, ppp).is_empty());
+}
+
 /// A profile over its budget at the finest bound (0.5 physical pixels) is filled at a coarser
 /// one instead of not at all. A chord's sag grows with the square of its length, so at four
 /// times the bound (2 px) every pair of a circle's chords merges into one: half the vertices

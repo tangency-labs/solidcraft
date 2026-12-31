@@ -875,9 +875,6 @@ fn a_recipe_uses_a_draft_angle_and_a_plane_origin_written_as_text() {
             assert!((v - volume).abs() < 0.01, "{angle}, flipped {flipped}: {v}");
         }
     }
-    // One value in place of three is refused, not taken for the origin.
-    let output = run_with_stdin(&["run", "-"], &box_recipe(json!("5 mm"), &[]).to_string());
-    assert!(!output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
     for origin in [json!([0, 0, 5]), json!([0, 0, "5 mm"]), json!([0, "0 mm", "2 mm + 3 mm"])] {
         let (_, low, high) = built(&box_recipe(origin.clone(), &[]));
         assert!((low - 5.0).abs() < 1e-6 && (high - 15.0).abs() < 1e-6, "{origin}: {low} to {high}");
@@ -904,6 +901,8 @@ fn a_recipe_names_a_value_it_cannot_use() {
             json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": [null, [5, 0, 0]]}]}),
             "`P`: `fit_points`",
         ),
+        (json!({"op": "sketch", "name": "P", "plane": {"ref": "XY", "origin": "5 mm"}}), "`P`: `origin`"),
+        (json!({"op": "sketch", "name": "P", "plane": {"ref": "XY", "origin": [0, 0]}}), "`P`: `origin`"),
     ] {
         std::fs::write(&file, box_recipe(json!([0, 0, 0]), std::slice::from_ref(&feature)).to_string()).unwrap();
         let output = cli().arg("recipe").arg(&file).output().unwrap();
