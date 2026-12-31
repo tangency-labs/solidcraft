@@ -1,0 +1,1 @@
+offset: a blend that ends at a leaning cylinder's or cone's wall ends there again, not past it across the notch's floor (#45133)
