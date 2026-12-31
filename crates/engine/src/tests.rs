@@ -3877,6 +3877,7 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coaxial_tori_rounds_saved;
 mod coil_touches_rod_saved;
+mod coincident_pair_crumb_saved;
 mod combine_pattern_saved;
 mod component_frames;
 mod cone_past_apex_import_saved;

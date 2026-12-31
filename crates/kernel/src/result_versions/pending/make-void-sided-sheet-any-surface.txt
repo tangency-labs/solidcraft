@@ -1,0 +1,1 @@
+make: an extrusion or primitive merged into a solid drops a sheet of any surface kind left with the outside on both sides, as it dropped cone sheets (#35742)

@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection of two solids drops a sheet of any surface kind left with the outside on both sides, where both operands show no material beside it, instead of returning a solid that is not manifold (#35742)
