@@ -76,6 +76,19 @@ impl Sag<'_> {
     fn rules(&self) -> Rules {
         Rules { tol: self.tol, max_len: self.h, turn: self.turn, focus: self.focus }
     }
+
+    /// How far the flat point `chord` lies from the surface at `on`, the surface's point at the same
+    /// parameters, where its normal is `normal`. The display counts the departure across the surface
+    /// alone, as its last pass does ([`super::sag`]): the straight (u, v) line between two points of
+    /// a spline need not be the nearest to their chord, and points put in for that sideways part
+    /// change nothing to see. The mesh path ([`Sag::strays`]) keeps the whole distance, so its
+    /// triangles are unchanged.
+    fn departure(&self, on: Vec3, normal: Option<Vec3>, chord: Vec3) -> f64 {
+        match normal {
+            Some(n) if self.strays.is_none() => (on - chord).dot(n).abs(),
+            _ => on.dist(chord),
+        }
+    }
 }
 
 /// What [`Sag::strays`] asks of a side: its ends' parameters and its ends in 3D, for the
@@ -1462,7 +1475,7 @@ fn refine_sag(
             // How far the surface lies from the triangle at `q`.
             let gap = |q: Point2<f64>, chord: Vec3| {
                 let uv = from(q);
-                (sag.eval)(uv[0], uv[1]).map_or(0.0, |(s, _)| s.dist(chord))
+                (sag.eval)(uv[0], uv[1]).map_or(0.0, |(s, n)| sag.departure(s, n, chord))
             };
             let rules = sag.rules();
             let off = |q: Point2<f64>, [x, y]: [Vec3; 2]| gap(q, (x + y) * 0.5) > rules.along(x, y).tol;
@@ -1471,7 +1484,7 @@ fn refine_sag(
                 let uv = from(c);
                 match (sag.eval)(uv[0], uv[1]) {
                     Some((s, nc)) => (
-                        s.dist((a + b + d) * (1.0 / 3.0)),
+                        sag.departure(s, nc, (a + b + d) * (1.0 / 3.0)),
                         nc.is_some_and(|nc| [na, nb, nd].into_iter().flatten().any(|n| det::acos(n.dot(nc).clamp(-1.0, 1.0)) > QUARTER_TURN)),
                     ),
                     None => (0.0, false),

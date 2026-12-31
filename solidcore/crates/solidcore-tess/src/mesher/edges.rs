@@ -4,10 +4,12 @@
 use solidcore::Vec3;
 use solidcore_record::brep::{self, Curve};
 use solidcore::eval::CurveEval;
+use solidcore::eval::plan::EvalSurface;
 use solidcore_convert as kernel;
 use crate::vec::VecExt as _;
 
 use super::size::{Rules, SizeAt};
+use super::surface::Params;
 use crate::{Result, TessError};
 use solidcore::math::det;
 
@@ -65,6 +67,58 @@ pub(crate) fn strays(curve: &CurveEval, ts: [f64; 2], chord: [Vec3; 2], tol: f64
     (broken || c.degree() > 3) && c.strays_from_chord(ts, chord, BETWEEN * tol)
 }
 
+/// The most the straight (u, v) step between two nodes of an edge may leave the edge on a face
+/// beside it (mm), whatever the tolerance: farther out the face shows past its own edge, over the
+/// neighbour that ends there.
+const MAX_TRIM_GAP: f64 = 0.005;
+
+/// An edge as the free-form faces beside it hold it: each such face's surface and the edge's
+/// pcurve there. The mesher joins two nodes of an edge by a straight step in the face's (u, v) and
+/// fills the face up to it. On a plane, a cylinder or a sphere's meridian that step follows the
+/// edge as well as its chord does; on a spline the pcurve of an edge straight in space can bend
+/// all the same, and only the face shows it.
+struct Charts(Vec<(EvalSurface, Params, solidcore::eval::Curve2Eval)>);
+
+impl Charts {
+    fn new(b: &brep::Brep, edge: &brep::Edge) -> Self {
+        let chart = |u: &brep::EdgeUseRef| {
+            let face = b.faces.get(u.face as usize)?;
+            if matches!(
+                face.surface,
+                brep::Surface::Plane { .. }
+                    | brep::Surface::PlaneThrough { .. }
+                    | brep::Surface::Cylinder { .. }
+                    | brep::Surface::Cone { .. }
+                    | brep::Surface::Sphere { .. }
+                    | brep::Surface::Torus { .. }
+            ) {
+                return None;
+            }
+            let brep::Loop::Edges { edges } = face.loops.get(u.r#loop as usize)? else { return None };
+            // A face or pcurve that does not evaluate is refused, by name, where its boundary is read.
+            let pcurve = kernel::curve2(&edges.get(u.position as usize)?.pcurve).evaluator()?;
+            let (surface, params) = super::surface::eval_face(face).ok()?;
+            Some((surface, params, pcurve))
+        };
+        Self(edge.uses.iter().filter_map(chart).collect())
+    }
+
+    /// Whether a face's straight (u, v) step between the edge's points at `ts` leaves the edge by
+    /// more than `limit` at its middle, measured square to `chord`, the points' step in space. It is
+    /// measured from the edge's place on that face, so a pcurve that lies off the edge by the
+    /// edge's tolerance does not count: no division would mend that.
+    fn leave(&self, [a, b]: [f64; 2], [pa, pb]: [Vec3; 2], limit: f64) -> bool {
+        let Some(along) = (pb - pa).normalized() else { return false };
+        self.0.iter().any(|(surface, params, pcurve)| {
+            let q = |t: f64| pcurve.eval(t).map(|q| params.to_eval(q));
+            let (Some(qa), Some(qb), Some(qm)) = (q(a), q(b), q(0.5 * (a + b))) else { return false };
+            let on = |[u, v]: [f64; 2]| Vec3::from(surface.eval(u, v).0);
+            let off = on([0.5 * (qa[0] + qb[0]), 0.5 * (qa[1] + qb[1])]) - on(qm);
+            off.cross(along).len() > limit
+        })
+    }
+}
+
 /// What [`bisect_at`] asks of a curve besides its points.
 pub(crate) struct Between<'a> {
     /// Its derivative at a parameter, `None` where it has none.
@@ -80,7 +134,8 @@ impl Between<'_> {
 
 /// Nodes of edge `ei` of `b` from its start to its end: every chord within the tolerance of
 /// the curve (checked at the quarter points, so an S-bend in one segment is not missed, and
-/// between them on a spline: [`strays`]), at
+/// between them on a spline: [`strays`]), and beside a free-form face so near the straight step in
+/// that face's (u, v) that the face ends at the edge ([`Charts`]), at
 /// most `h` long, within the rules' facet angle and never spanning more than a quarter turn of
 /// the curve. The end nodes are the vertices' own points, so edges meeting at a vertex meet
 /// exactly. A curve that does not evaluate somewhere on its interval is an error naming the
@@ -124,7 +179,8 @@ pub(crate) fn excess(turn: Option<super::size::Turn>, tol: f64, h: f64, c: Chord
 ///
 /// `directed`: whether a chord must also follow the curve's direction at its middle (see
 /// [`bisect_at`]), as the display's edges do (#33085); the mesh path (an export) samples by
-/// points alone, as before that rule, so its triangles are unchanged.
+/// points alone, as before that rule, so its triangles are unchanged. The free-form faces
+/// beside the edge ([`Charts`]) are asked for the display alone too.
 pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64, size_at: Option<SizeAt<'_>>, directed: bool) -> Result<Nodes> {
     let fail = |why: String| TessError::Failed(format!("tessellation: edge {ei}: {why}"));
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
@@ -141,8 +197,10 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     if !(t0.is_finite() && t1.is_finite() && t1 > t0) {
         return Err(fail(format!("interval [{t0}, {t1}]")));
     }
+    let charts = if directed { Charts::new(b, edge) } else { Charts(Vec::new()) };
+    let leaves = |ts: [f64; 2], [a, b]: [Vec3; 2]| charts.leave(ts, [a, b], rules.along(a, b).tol.min(MAX_TRIM_GAP));
     if matches!(edge.curve, Curve::Line { .. }) {
-        if h == f64::INFINITY && size_at.is_none() {
+        if h == f64::INFINITY && size_at.is_none() && charts.0.is_empty() {
             return Ok(Nodes { points: vec![front, back], params: vec![t0, t1], ..Nodes::default() });
         }
         // Evenly, as few segments as keep each at most `h`. The ends are the vertices' own
@@ -158,6 +216,12 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
             let on_line = |t: f64| -> Result<Vec3> { Ok(front + along * ((t - t0) / (t1 - t0))) };
             let local = |pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5);
             return bisect_at(&on_line, &Between::POINTS, [t0, t1], [front, back], initial, rules, &local);
+        }
+        if !charts.0.is_empty() {
+            let initial = u32::try_from(n).map_err(|_| fail(format!("{n} segments")))?;
+            let on_line = |t: f64| -> Result<Vec3> { Ok(front + (back - front) * ((t - t0) / (t1 - t0))) };
+            let between = Between { direction: &|_| None, strays: &leaves };
+            return bisect(&on_line, &between, [t0, t1], [front, back], initial, rules, h);
         }
         let mut pts: Vec<Vec3> = (0..=n).map(|i| front + (back - front) * (i as f64 / n as f64)).collect();
         let mut params: Vec<f64> = (0..=n).map(|i| t0 + (t1 - t0) * (i as f64 / n as f64)).collect();
@@ -182,7 +246,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // turn is within half of one of its direction too. Holes and rounds are most curved edges.
     let directed = directed && !matches!(edge.curve, Curve::Circle { .. });
     let direction = |t: f64| if directed { curve.derivs(t).map(|d| d.1).filter(|d| d.is_finite()) } else { None };
-    let strays = |ts: [f64; 2], [a, b]: [Vec3; 2]| strays(&curve, ts, [a, b], rules.along(a, b).tol);
+    let strays = |ts: [f64; 2], [a, b]: [Vec3; 2]| strays(&curve, ts, [a, b], rules.along(a, b).tol) || leaves(ts, [a, b]);
     let between = Between { direction: &direction, strays: &strays };
     // On a cone a straight segment in the face's (angle, height) chart bows
     // between its ends. A plane cut at a slant to the axis can be nearly
@@ -192,7 +256,6 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // to 5 microns even for a coarse view. A plane square to the axis cuts
     // the cone along a circle, which the chart follows exactly: such an edge
     // keeps the sampling below.
-    const MAX_TRIM_GAP: f64 = 0.005;
     let surfaces = || edge.uses.iter().filter_map(|u| b.faces.get(u.face as usize).map(|f| &f.surface));
     let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
     if let Some(frame) = surfaces().find_map(|s| match s {
@@ -271,7 +334,7 @@ pub(crate) fn bisect(
 /// splits besides is only divided finer.
 ///
 /// `between.strays` is asked last, of a chord every other rule takes: whether the curve leaves it
-/// between the points looked at ([`strays`]).
+/// between the points looked at ([`strays`]), or a free-form face beside it does ([`Charts`]).
 pub(crate) fn bisect_at(
     at: &impl Fn(f64) -> Result<Vec3>,
     &Between { direction, strays }: &Between<'_>,
