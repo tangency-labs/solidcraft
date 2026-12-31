@@ -3299,6 +3299,40 @@ fn adding_a_placement_keeps_the_placement_reuse_proof() {
     assert!(Arc::ptr_eq(&state, &model.state()), "the evaluated model is kept");
 }
 
+#[test]
+fn a_single_solved_region_needs_no_snapshot_for_leaving_out_slivers() {
+    for extra in [false, true] {
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        sketch.add_circle(Vec2::ZERO, 2.0, None, Some("rim")).unwrap();
+        if extra {
+            sketch.add_circle(Vec2::new(8.0, 0.0), 2.0, None, Some("other")).unwrap();
+        }
+        let mut doc = Document::new("sliver retry");
+        let plane = PlaneRef::Origin { name: "XY".into() };
+        let id = doc.add_feature(FeatureKind::Sketch { plane, sketch }, None).unwrap();
+        let extrude = |profiles| FeatureKind::Extrude {
+            thin: None,
+            sketch: crate::SketchId(id),
+            profiles,
+            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            operation: Operation::NewBody,
+            targets: Vec::new(),
+            target_features: Vec::new(),
+        };
+        let curves = ProfileSel::Curves { loops: vec![vec!["rim".into()]], sides: vec![], holes: vec![], beside: vec![] };
+        let kind = extrude(curves);
+        doc.add_feature(kind.clone(), None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()));
+        let state = model.state();
+        assert_eq!(state.bodies.len(), 1);
+        assert_eq!(state.bodies[0].name, "Body1");
+        assert_eq!(super::LeftOutSlivers::needs_snapshot(&state, &kind), extra);
+        assert!(super::LeftOutSlivers::needs_snapshot(&state, &extrude(ProfileSel::All)));
+    }
+}
+
 /// A root design with two 10 x 10 x 4 mm plates, "Plate" at the origin and "Other" 30 mm along Y,
 /// and a sketch on origin plane `plane` of the rectangle `profile` spans (opposite corners, in mm):
 /// (the plate part, the other part, the sketch).
