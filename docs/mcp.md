@@ -137,7 +137,9 @@ Endpoints and multi-client serialization:
   `503 Service Unavailable` until a session ends. Calls still run one at a time.
 - By default all connected clients share the same
   in-memory design session, and concurrent HTTP requests are dispatched serially in strict FIFO
-  order so the session is never corrupted. When multiple clients edit the same design, wrap
+  order so the session is never corrupted. A `notifications/cancelled` from the same session
+  does not wait in that queue: it reaches the running or queued request at once, and a long call
+  such as `run_script` or `batch` stops as it does over stdio. When multiple clients edit the same design, wrap
   multi-step edits (such as sketch creation, geometry, `sketch.finish` and `solid.extrude`) in a
   single atomic `batch` (default `rollback: true`) so another client's request cannot interleave
   mid-sequence, and check `document.revision` when coordinating reads and writes across clients.

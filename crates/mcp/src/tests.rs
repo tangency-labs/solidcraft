@@ -9802,6 +9802,75 @@ fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
     assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
 }
 
+/// Over `--http` the calls of every client wait for the one running, so a cancel has to reach it
+/// while it runs (stdio's reader does the same).
+#[test]
+fn notifications_cancelled_ends_an_endless_script_over_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use solidcraft_mcp_server::{HttpConfig, HttpStop};
+
+    let token = "http-cancel-token-0123456789abcdef";
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = HttpConfig::new(token);
+    let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+    let server_thread = std::thread::spawn(move || server().serve_http_listener(listener, config));
+    let post = |session: Option<&str>, body: &Value| {
+        let payload = body.to_string();
+        let session = session.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |stream: TcpStream| {
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut body) = (String::new(), String::new());
+        while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+        reader.read_to_string(&mut body).unwrap();
+        (head, body)
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}});
+    let (head, _) = read(post(None, &init));
+    let session = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string())).unwrap();
+
+    let call = json!({"name": "run_script", "arguments": {"source": "while (true) {}", "timeout_ms": 20000}});
+    let running = post(Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}));
+    let done = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let reply = std::thread::scope(|scope| {
+        // Sent until answered: one that lands before the server has the call changes nothing.
+        scope.spawn(|| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+            let mut sent = Vec::new();
+            while !done.load(Ordering::SeqCst) && sent.len() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                sent.push(post(Some(&session), &cancel));
+            }
+        });
+        let (_, body) = read(running);
+        done.store(true, Ordering::SeqCst);
+        body
+    });
+    stop.stop();
+    server_thread.join().unwrap().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}: {reply}", started.elapsed());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["error"]["type"], "cancelled", "{body}");
+}
+
 /// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
 /// start, and holds it no longer.
 #[test]
