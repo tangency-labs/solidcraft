@@ -108,6 +108,84 @@ fn a_missing_3d_profile_index_is_refused() {
     assert!(err.to_string().contains("profile"), "{err}");
 }
 
+/// A 3D sketch with one 3D polyline through `points` (a 3D line between each two in turn).
+fn sketch_3d(points: &[[f64; 3]]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": points }));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn the_issue_saddle_loop_lists_after_the_planar_loops_and_patches_with_one_face() {
+    // #34059: a 20 mm square whose corners rise and fall 4 mm in turn lies in no plane.
+    let mut s = sketch_3d(&[[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [20.0, 20.0, 0.0], [0.0, 20.0, 4.0], [0.0, 0.0, 0.0]]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let p3 = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(p3.len(), 1, "{si}");
+    assert_eq!((p3[0]["index"].as_u64(), p3[0]["planar"].as_bool()), (Some(0), Some(false)));
+    assert_eq!(p3[0]["curves"].as_array().unwrap().len(), 4);
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0], "body_name": "P" }));
+    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let body = &m["bodies"][0];
+    assert_eq!((body["faces"].as_u64(), body["kernel"]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
+    // Between the lowest and highest corners, to the fill's tolerance (10⁻⁶ of the corners'
+    // ball, 28.6 mm across: 2.9·10⁻⁵ mm).
+    let z = |end: &str| body["bbox"][end][2].as_f64().unwrap();
+    assert!(z("min") >= -3e-5 && z("max") <= 4.0 + 3e-5, "{m}");
+}
+
+#[test]
+fn the_issue_five_curve_loop_patches_with_one_face() {
+    let mut s = sketch_3d(&[[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [25.0, 12.0, 0.0], [10.0, 22.0, 4.0], [-4.0, 12.0, 0.0], [0.0, 0.0, 0.0]]);
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["kernel"]["edges"].as_u64()), (Some(1), Some(5)), "{m}");
+    // Between its lowest and highest corners (z 0 and 4), to the fill's tolerance.
+    let z = |end: &str| m["bodies"][0]["bbox"][end][2].as_f64().unwrap();
+    assert!(z("min") >= -4e-5 && z("max") <= 4.0 + 4e-5, "{m}");
+}
+
+#[test]
+fn a_planar_loop_keeps_its_index_and_a_loop_in_no_plane_follows_it() {
+    // The tilted square of `a_sketch_with_only_3d_loops_patches` and, apart from it, the saddle:
+    // the planar loop is index 0 and patches as before; the saddle is index 1.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[50.0, 0.0, 0.0], [70.0, 0.0, 4.0], [70.0, 20.0, 0.0], [50.0, 20.0, 4.0], [50.0, 0.0, 0.0]] }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[-6.0, -6.0, 0.0], [6.0, -6.0, 4.0], [6.0, 6.0, 4.0], [-6.0, 6.0, 0.0], [-6.0, -6.0, 0.0]] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let p3 = si["profiles_3d"].as_array().unwrap();
+    assert_eq!(p3.len(), 2, "{si}");
+    assert!(p3[0]["area_mm2"].is_number() && p3[1]["planar"] == json!(false), "{si}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
+    assert!((area - 12.0 * 160.0f64.sqrt()).abs() < 1e-4, "the tilted square, as before: {area}");
+    let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1] }));
+    assert_eq!(out["created_bodies"].as_array().unwrap().len(), 1, "{out}");
+    let err = s.execute("surface.patch", &json!({ "sketch": "A", "profiles_3d": [2] })).unwrap_err();
+    assert!(err.to_string().contains("has no 3D profile 2"), "{err}");
+}
+
+#[test]
+fn a_3d_line_hanging_off_the_saddle_leaves_the_loop_as_it_is() {
+    // The saddle and a 3D line from one of its corners away: the loop is still the four lines.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [20.0, 20.0, 0.0], [0.0, 20.0, 4.0], [0.0, 0.0, 0.0]] }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[20.0, 20.0, 0.0], [30.0, 30.0, 9.0]] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    assert_eq!(si["profiles_3d"][0]["curves"].as_array().map(Vec::len), Some(4), "{si}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["kernel"]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
+}
+
 /// A 3D sketch `name` holding the closed loops `loops`, each a ring of corners drawn as 3D lines,
 /// and the circles `circles` (centre, radius, in z = centre's z), each as two 3D arcs.
 fn loops_sketch(s: &mut Session, name: &str, loops: &[&[[f64; 3]]], circles: &[([f64; 3], f64)]) {
@@ -244,12 +322,15 @@ fn a_solid_loft_through_3d_sketch_loops_refuses_what_it_cannot_build() {
     // point or the face is looked for (neither is there).
     refused(&mut s, json!({ "sketch": "Two", "point": "p1", "profiles_3d": [9] }), "`point` or `profiles_3d`, not both");
     refused(&mut s, json!({ "face": [0.0, 0.0, 0.0], "profiles_3d": [0] }), "`face` or `profiles_3d`, not both");
-    // A quad with one corner 0.5 mm off the plane of the other three is no flat loop at all.
+    // A quad with one corner 0.5 mm off the plane of the other three is no flat loop: it is listed
+    // as a loop that lies in no plane, which only a Patch takes (#34059).
     let bent = [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.5], [-10.0, 10.0, 0.0]];
     loops_sketch(&mut s, "Bent", &[&bent], &[]);
     let si = run(&mut s, "sketch.inspect", json!({ "sketch": "Bent" }));
-    assert_eq!(si["profiles_3d"].as_array().unwrap().len(), 0, "{si}");
+    let listed = si["profiles_3d"].as_array().unwrap();
+    assert!(listed.len() == 1 && listed[0]["planar"] == json!(false), "{si}");
     refused(&mut s, json!({ "sketch": "Bent" }), "no closed profiles");
+    refused(&mut s, json!({ "sketch": "Bent", "profiles_3d": [0] }), "3D loop 0 of the section's sketch lies in no plane");
 
     // The pyramid's sketch has its square in its own plane: the section is the square, as before.
     let legs = legs_to_apex();
@@ -503,6 +584,336 @@ fn a_3d_arc_loop_patched_by_0_64_0_says_it_came_out_differently() {
     assert!((rebuilt - disc).abs() < 1e-9 && edges == 2, "{rebuilt}, {edges} edges");
 }
 
+/// The saddle of the issue (#34059) as a closed ring of points.
+const SADDLE: [[f64; 3]; 5] = [[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [20.0, 20.0, 0.0], [0.0, 20.0, 4.0], [0.0, 0.0, 0.0]];
+
+/// A flat right triangle of 3D lines apart from the saddle, 10 mm along x and 10 up: 50 mm².
+const TRIANGLE: [[f64; 3]; 4] = [[40.0, 0.0, 0.0], [50.0, 0.0, 0.0], [40.0, 0.0, 10.0], [40.0, 0.0, 0.0]];
+
+/// Runs `edits` in sketch A, then rebuilds the design to its end.
+fn edit_a(s: &mut Session, edits: &[(&str, Value)]) {
+    run(s, "sketch.edit", json!({ "sketch": "A" }));
+    for (cmd, params) in edits {
+        run(s, cmd, params.clone());
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "timeline.rollback", json!({}));
+}
+
+/// The curves of loop `i` of sketch A's `profiles_3d`, and whether it is a planar loop.
+fn loop_of_a(s: &mut Session, i: usize) -> (Vec<String>, bool) {
+    let si = run(s, "sketch.inspect", json!({ "sketch": "A" }));
+    let l = &si["profiles_3d"][i];
+    let curves = l["curves"].as_array().unwrap_or_else(|| panic!("no loop {i}: {si}"));
+    (curves.iter().map(|c| c.as_str().unwrap().to_string()).collect(), l["planar"] != json!(false))
+}
+
+/// Why the design's last feature does not build, if it does not.
+fn last_error(s: &Session) -> Option<String> {
+    let id = s.doc.features.last().unwrap().id;
+    s.model.result(id).and_then(|r| r.error.clone())
+}
+
+/// The saved 3D loops of the design's last feature, a Patch: by index, and by their curves.
+fn saved_loops(s: &Session) -> (Vec<usize>, Vec<Vec<String>>) {
+    match &s.doc.features.last().unwrap().kind {
+        solidcraft_doc::FeatureKind::Patch { profiles_3d, spatial_loops, .. } => (profiles_3d.clone(), spatial_loops.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A patched loop that lies in no plane is that loop however the sketch's list is numbered: a flat
+/// triangle drawn after the patch takes its index 0, one drawn before the saddle and deleted after
+/// the patch gives it index 0 back, and the patch keeps its four edges and its area both times,
+/// saved and reopened too. Before, the patch turned into the triangle, or failed.
+#[test]
+fn a_patched_saddle_stays_the_saddle_when_a_flat_triangle_is_drawn_or_deleted() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (area, edges) = patched(&mut s);
+    // The fill lies over the 20 mm square, and slopes.
+    assert!(area > 400.0 && edges == 4, "{area}, {edges} edges");
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    assert_eq!(saved_loops(&s), (Vec::new(), vec![saddle.clone()]), "kept by its curves");
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": TRIANGLE }))]);
+    assert!(loop_of_a(&mut s, 0).1, "the triangle is loop 0 now");
+    assert_eq!(loop_of_a(&mut s, 1), (saddle, false));
+    assert_eq!(last_error(&s), None);
+    let (now, edges) = patched(&mut s);
+    assert!((now - area).abs() < 1e-9 && edges == 4, "the saddle still: {now} vs {area}, {edges} edges");
+    let mut again = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(saved_loops(&again), saved_loops(&s));
+    let (now, edges) = patched(&mut again);
+    assert!((now - area).abs() < 1e-9 && edges == 4, "reopened: {now} vs {area}, {edges} edges");
+
+    // The triangle first: the saddle is loop 1 when it is patched, and loop 0 after.
+    let mut s = sketch_3d(&TRIANGLE);
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": SADDLE }))]);
+    let (triangle, flat) = loop_of_a(&mut s, 0);
+    assert!(flat);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1] }));
+    let (was, edges) = patched(&mut s);
+    assert!((was - area).abs() < 1e-9 && edges == 4, "{was} vs {area}, {edges} edges");
+    edit_a(&mut s, &[("sketch.delete", json!({ "entities": triangle }))]);
+    assert!(!loop_of_a(&mut s, 0).1, "the saddle is loop 0 now");
+    assert_eq!(last_error(&s), None);
+    let (now, edges) = patched(&mut s);
+    assert!((now - area).abs() < 1e-9 && edges == 4, "{now} vs {area}, {edges} edges");
+}
+
+/// Both kinds in one patch: the planar loop is saved by its index, as before, and the other by its
+/// curves, whichever is picked first; the patches come planar loop first.
+#[test]
+fn a_patch_of_both_kinds_saves_the_planar_loop_by_index_and_the_other_by_its_curves() {
+    let mut s = sketch_3d(&SADDLE);
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": TRIANGLE }))]);
+    let (saddle, _) = loop_of_a(&mut s, 1);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1, 0] }));
+    assert_eq!(saved_loops(&s), (vec![0], vec![saddle]));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let area = |i: usize| m["bodies"][i]["area_mm2"].as_f64().unwrap();
+    assert!((area(0) - 50.0).abs() < 1e-9 && area(1) > 400.0, "{m}");
+}
+
+/// A curve of the patched loop taken away, or drawn again as a new curve, is refused by name with
+/// what to do about it, and never read as another loop; picking the loop again builds it.
+#[test]
+fn a_patched_saddle_with_a_curve_gone_is_refused_by_name() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (area, _) = patched(&mut s);
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    // A flat triangle stands by to be taken for it.
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": TRIANGLE })), ("sketch.delete", json!({ "entities": [saddle[1]] }))]);
+    let refused = |s: &Session| {
+        let e = last_error(s).expect("the patch is refused");
+        assert!(e.contains(&saddle.join(", ")) && e.contains("pick the patch's loop again"), "{e}");
+    };
+    refused(&s);
+    // The same line drawn again is another curve: the loop closes, but it is not the one picked.
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": [SADDLE[1], SADDLE[2]] }))]);
+    let (redrawn, flat) = loop_of_a(&mut s, 1);
+    assert!(!flat && redrawn.len() == 4 && !redrawn.contains(&saddle[1]), "{redrawn:?}");
+    refused(&s);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1], "body_name": "Again" }));
+    assert_eq!(last_error(&s), None);
+    let m = run(&mut s, "inspect.measure", json!({ "bodies": ["Again"] }));
+    assert!((m["bodies"][0]["area_mm2"].as_f64().unwrap() - area).abs() < 1e-9, "{m}");
+}
+
+/// A curve of the patched loop split in two is followed as both pieces, as a sheet drawn along
+/// curves follows them: the patch has five edges, still between the saddle's lowest and highest
+/// corners (z 0 and 4, to the fill's tolerance of 2.9·10⁻⁵ mm). The loop is the same in space, so
+/// the area is the same but for how the fill samples its sides: closer than to another surface on
+/// the loop, Boundary's Coons patch, whose area is 0.008 mm² less. A third curve joining the
+/// loop's corner leaves no loop that is the patch's own, and is refused.
+#[test]
+fn a_patched_saddle_follows_a_split_curve() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (area, _) = patched(&mut s);
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    // The first line runs over (10, 0) on the sketch's plane.
+    edit_a(&mut s, &[("sketch.break", json!({ "curve": saddle[0], "points": [[10.0, 0.0]] }))]);
+    assert_eq!(last_error(&s), None);
+    assert_eq!(saved_loops(&s).1[0].len(), 5, "{:?}", saved_loops(&s));
+    let (now, edges) = patched(&mut s);
+    assert!((now - area).abs() < 0.008 && edges == 5, "{now} vs {area}, {edges} edges");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let z = |end: &str| m["bodies"][0]["bbox"][end][2].as_f64().unwrap();
+    assert!(z("min") >= -3e-5 && z("max") <= 4.0 + 3e-5, "{m}");
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": [SADDLE[0], SADDLE[2]] }))]);
+    let e = last_error(&s).expect("no loop is the patch's own");
+    assert!(e.contains("another curve joins them"), "{e}");
+}
+
+/// A corner of the patched loop rounded is followed too: the loop is the four lines and the arc.
+/// The two lines meet at 87.8°, so a 3 mm round takes about 9·(cot 43.9° − 0.8046) = 2.1 mm² off
+/// the corner; the fill settles a little differently elsewhere.
+#[test]
+fn a_patched_saddle_follows_a_rounded_corner() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (area, _) = patched(&mut s);
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    edit_a(&mut s, &[("sketch.fillet", json!({ "a": saddle[0], "b": saddle[1], "radius": 3 }))]);
+    assert_eq!(last_error(&s), None);
+    let (rounded, flat) = loop_of_a(&mut s, 0);
+    assert!(!flat && rounded.len() == 5, "{rounded:?}");
+    let mut sorted = rounded;
+    sorted.sort_unstable();
+    assert_eq!(saved_loops(&s), (Vec::new(), vec![sorted]), "the arc is in the saved loop");
+    let (now, edges) = patched(&mut s);
+    assert!((area - now - 2.11).abs() < 0.7 && edges == 5, "{now} vs {area}, {edges} edges");
+}
+
+/// The saddle's two high corners moved down into the plane of the others: the same four curves
+/// now close a planar loop, and the patch is the flat 20 mm square, 400 mm².
+#[test]
+fn a_patched_saddle_moved_into_a_plane_is_that_plane() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    let down = |wire: &str, to: [f64; 3]| ("sketch.move3d", json!({ "wire": wire, "index": 1, "to": to }));
+    edit_a(&mut s, &[down(&saddle[0], [20.0, 0.0, 0.0]), down(&saddle[2], [0.0, 20.0, 0.0])]);
+    assert!(loop_of_a(&mut s, 0).1, "a planar loop now");
+    assert_eq!(last_error(&s), None);
+    let (area, edges) = patched(&mut s);
+    assert!((area - 400.0).abs() < 1e-6 && edges == 4, "{area}, {edges} edges");
+}
+
+/// Two patched loops in no plane, the first then moved into one: the patch made again with the
+/// loops where they are listed now, as Edit Feature does, still has both by their curves and in
+/// their order, so the bodies keep their names and the first loop can be bent again. A flat loop
+/// picked beside them is saved by its index, as in a new patch.
+#[test]
+fn a_patch_edited_while_its_loop_is_flat_keeps_the_loop_by_its_curves() {
+    let second = SADDLE.map(|[x, y, z]| [x + 100.0, y, z + 5.0 * y / 20.0]);
+    let mut s = sketch_3d(&SADDLE);
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": second }))]);
+    let (a, b) = (loop_of_a(&mut s, 0).0, loop_of_a(&mut s, 1).0);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1, 0], "name": "P" }));
+    let saved = saved_loops(&s);
+    assert_eq!(saved, (Vec::new(), vec![b.clone(), a.clone()]));
+    let sizes = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap().iter();
+        bodies.map(|b| (b["name"].as_str().unwrap().to_string(), b["area_mm2"].as_f64().unwrap())).collect::<Vec<_>>()
+    };
+    let before = sizes(&mut s);
+    let heights = |z: f64| [(0, [20.0, 0.0, z]), (2, [0.0, 20.0, z])];
+    let moved = |s: &mut Session, z: f64| {
+        let to = heights(z).map(|(k, to)| ("sketch.move3d", json!({ "wire": a[k], "index": 1, "to": to })));
+        edit_a(s, &to);
+    };
+    moved(&mut s, 0.0);
+    assert_eq!((loop_of_a(&mut s, 0), loop_of_a(&mut s, 1)), ((a.clone(), true), (b.clone(), false)));
+    let flat = sizes(&mut s);
+    assert!((flat[1].1 - 400.0).abs() < 1e-6, "{flat:?}");
+    let again = |s: &mut Session, loops: Value| {
+        let params = json!({ "sketch": "A", "profiles_3d": loops, "name": "P" });
+        run(s, "timeline.redefine", json!({ "feature": "P", "command": "surface.patch", "params": params }));
+    };
+    again(&mut s, json!([1, 0]));
+    assert_eq!(saved_loops(&s), saved, "the same loops, the same way");
+    assert_eq!(sizes(&mut s), flat);
+    moved(&mut s, 4.0);
+    assert_eq!(last_error(&s), None);
+    assert_eq!(sizes(&mut s), before);
+
+    // Flat again, with a flat triangle beside it that the patch takes too.
+    moved(&mut s, 0.0);
+    edit_a(&mut s, &[("sketch.line3d", json!({ "points": TRIANGLE }))]);
+    let triangle = usize::from(loop_of_a(&mut s, 0).0 == a);
+    assert!(loop_of_a(&mut s, 1 - triangle).0 == a && loop_of_a(&mut s, triangle).1 && loop_of_a(&mut s, 2).0 == b);
+    again(&mut s, json!([2, 1 - triangle, triangle]));
+    assert_eq!(saved_loops(&s), (vec![triangle], saved.1));
+}
+
+/// The saddle's corners moved so that the four curves cross in the plane z = 0 (a bow tie, its
+/// first and third lines crossing): they bound no one face, so the patch is refused by name, not
+/// built on a boundary that crosses itself; nor does the list offer those four curves as a loop.
+#[test]
+fn a_patched_saddle_moved_into_a_bow_tie_is_refused() {
+    let mut s = sketch_3d(&SADDLE);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let (saddle, _) = loop_of_a(&mut s, 0);
+    let to = |wire: &str, to: [f64; 3]| ("sketch.move3d", json!({ "wire": wire, "index": 1, "to": to }));
+    // (0, 0), (20, 20), (20, 0), (0, 20). The third corner first: the second goes where that was.
+    edit_a(&mut s, &[to(&saddle[1], [20.0, 0.0, 0.0]), to(&saddle[0], [20.0, 20.0, 0.0]), to(&saddle[2], [0.0, 20.0, 0.0])]);
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    let listed = si["profiles_3d"].as_array().unwrap();
+    assert!(listed.iter().all(|l| l["area_mm2"].is_number() && l["curves"].as_array().unwrap().len() == 3), "{si}");
+    let e = last_error(&s).expect("refused");
+    assert!(e.contains(&saved_loops(&s).1[0].join(", ")) && e.contains("pick the patch's loop again"), "{e}");
+}
+
+/// A Loft reads the list a Patch does: a loop that lies in no plane is there, after the flat ones,
+/// and as a section it is refused for what it is. The flat loop keeps its index beside it.
+#[test]
+fn a_loft_section_on_a_loop_in_no_plane_is_refused_by_name() {
+    let mut s = crate::session();
+    loops_sketch(&mut s, "Lo", &[&SADDLE[..4]], &[]);
+    loops_sketch(&mut s, "Both", &[&SADDLE[..4], &square_at(50.0, 0.0)], &[]);
+    loops_sketch(&mut s, "Hi", &[&square_at(80.0, 0.0)], &[]);
+    let mut section = |of: Value| s.execute("solid.loft", &json!({ "sections": [of, { "sketch": "Hi", "profiles_3d": [0] }], "operation": "new" }));
+    for (sketch, i) in [("Lo", 0), ("Both", 1)] {
+        let e = section(json!({ "sketch": sketch, "profiles_3d": [i] })).unwrap_err().to_string();
+        assert!(e.contains(&format!("3D loop {i} of the section's sketch lies in no plane")), "{e}");
+    }
+    let e = section(json!({ "sketch": "Both", "profiles_3d": [2] })).unwrap_err().to_string();
+    assert!(e.contains("has no 3D loop 2 (it has 2"), "{e}");
+    section(json!({ "sketch": "Both", "profiles_3d": [0] })).unwrap();
+    // 20 × 20 from z = 50 to 80.
+    let m = run(&mut s, "inspect.measure", json!({}));
+    near(m["bodies"][0]["volume_mm3"].as_f64().unwrap(), 12_000.0, "between the flat loops");
+}
+
+/// The saddle drawn in a component that is then placed by (x, y, z) → (20 − y, 30 + x, 40 + z), and
+/// patched from the design's root: the patch lies on the loop where it is shown, x 0…20, y 30…50
+/// and z 40…44, to the fill's tolerance.
+#[test]
+fn a_saddle_in_a_moved_component_is_patched_where_it_is_shown() {
+    let mut s = crate::session();
+    let c = run(&mut s, "component.create", json!({ "name": "Part", "grounded": false }));
+    let (component, occurrence) = (c["component"].clone(), c["occurrence"].clone());
+    run(&mut s, "component.activate", json!({ "component": component }));
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": SADDLE }));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({ "component": "root" }));
+    run(&mut s, "occurrence.move", json!({ "occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg", "translate": [20, 30, 40] }));
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    assert_eq!(last_error(&s), None);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let bbox = &m["bodies"][0]["bbox"];
+    for (end, corner) in [("min", [0.0, 30.0, 40.0]), ("max", [20.0, 50.0, 44.0])] {
+        for (k, want) in corner.iter().enumerate() {
+            let got = bbox[end][k].as_f64().unwrap();
+            assert!((got - want).abs() < 4e-5, "{end} {k}: {got} vs {want}: {m}");
+        }
+    }
+}
+
+/// A planar loop is still saved by its index, and an index is only ever a planar loop's: the
+/// tilted square bent out of its plane after it was patched is refused, as before, and says why.
+#[test]
+fn a_planar_loop_bent_after_it_was_patched_is_refused() {
+    let square = [[-6.0, -6.0, 0.0], [6.0, -6.0, 4.0], [6.0, 6.0, 4.0], [-6.0, 6.0, 0.0], [-6.0, -6.0, 0.0]];
+    let mut s = sketch_3d(&square);
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    assert_eq!(saved_loops(&s), (vec![0], Vec::new()));
+    let (curves, _) = loop_of_a(&mut s, 0);
+    edit_a(&mut s, &[("sketch.move3d", json!({ "wire": curves[0], "index": 1, "by": [0.0, 0.0, 3.0] }))]);
+    assert!(!loop_of_a(&mut s, 0).1, "in no plane now");
+    let e = last_error(&s).expect("refused");
+    assert!(e.contains("has no 3D profile 0 that lies in a plane any more"), "{e}");
+}
+
+/// `patch-planar-3d-loop-0.69.0.sc` and `-0.71.0.sc` were saved by those release CLIs: a 3D sketch
+/// with a saddle (which neither lists) and a tilted square, 12 by √(12² + 4²), patched as planar
+/// loop 0. Each opens and builds as it did, its loop still saved by index, and nothing is said to
+/// have come out differently.
+#[test]
+fn a_planar_3d_loop_patched_by_a_release_opens_and_builds_as_before() {
+    let square = 12.0 * 160.0f64.sqrt();
+    for version in ["0.69.0", "0.71.0"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/patch-planar-3d-loop-{version}.sc"));
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({ "path": path }));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{version}: {said}");
+        assert_eq!(last_error(&opened), None, "{version}");
+        assert_eq!(saved_loops(&opened), (vec![0], Vec::new()), "{version}");
+        let (area, edges) = patched(&mut opened);
+        assert!((area - square).abs() < 1e-9 && edges == 4, "{version}: {area} vs {square}, {edges} edges");
+        let mut rebuilt = crate::session_new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+        let (area, edges) = patched(&mut rebuilt);
+        assert!((area - square).abs() < 1e-9 && edges == 4, "{version} rebuilt: {area} vs {square}, {edges} edges");
+    }
+}
+
 /// `loft-ring-on-mesh-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the four sides of
 /// a 20 × 20 square projected onto a mesh plate's top, so each is a linked 3D curve known only as
 /// points (a mesh has no exact curve), lofted as a closed ring to a square sketched 30 above. It
@@ -676,6 +1087,53 @@ fn a_patch_keeps_its_3d_loop_when_a_side_is_drawn_again() {
     run(&mut s, "sketch.finish", json!({}));
     assert_eq!(patch_error(&s), None);
     assert_eq!(covers(&mut s), before, "still the middle cell");
+}
+
+/// A square's three or four sides deleted and drawn again leave the patch on it, as 0.72.0 did, also
+/// beside other squares and wherever it is in their list. It says that it took the one loop that
+/// fits, which may be another one. With all four drawn again and a second new loop, two fit and the
+/// patch asks for its boundary.
+#[test]
+fn a_patch_keeps_its_3d_loop_when_most_of_its_sides_are_drawn_again() {
+    let said = |s: &Session| s.model.results.last().unwrap().warning.clone();
+    let covers = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+    // The index of the loop with this curve.
+    let loop_with = |s: &mut Session, curve: &Value| {
+        let loops = run(s, "sketch.inspect", json!({ "sketch": "A" }))["profiles_3d"].clone();
+        loops.as_array().unwrap().iter().position(|p| p["curves"].as_array().unwrap().contains(curve)).unwrap()
+    };
+    for (sizes, at) in [(&[40.0][..], 0), (&[40.0, 10.0], 0), (&[10.0, 40.0], 1), (&[10.0, 40.0, 20.0], 1)] {
+        for (sides, another) in [(3, false), (3, true), (4, false), (4, true)] {
+            let what = format!("{sizes:?}, {sides} sides, another loop drawn: {another}");
+            let (mut s, wires) = squares(sizes);
+            let own = loop_with(&mut s, &wires[at][0]);
+            run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [own], "body_name": "P", "name": "Patch1" }));
+            let before = covers(&mut s);
+            assert!(!before.is_null(), "{what}");
+            let x = 100 * at;
+            let corners = [[x, 0, 0], [x + 40, 0, 0], [x + 40, 40, 0], [x, 40, 0], [x, 0, 0]];
+            run(&mut s, "sketch.edit", json!({ "sketch": "A" }));
+            run(&mut s, "sketch.delete", json!({ "entities": wires[at].as_array().unwrap()[..sides] }));
+            let drawn = run(&mut s, "sketch.line3d", json!({ "points": corners[..=sides] }))["created"]["wires"][0].clone();
+            if another {
+                run(&mut s, "sketch.line3d", json!({ "points": corners.map(|[x, y, z]| [x, y + 100, z]) }));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            if another && sides == 4 {
+                assert!(patch_error(&s).is_some_and(|e| e.contains("pick its boundary again")), "{what}");
+                continue;
+            }
+            assert_eq!(patch_error(&s), None, "{what}");
+            let (area, _) = patched(&mut s);
+            assert!((area - 1600.0).abs() < 1e-9, "{what}: {area}");
+            assert_eq!(covers(&mut s), before, "{what}: where it was");
+            assert!(said(&s).is_some_and(|w| w.contains("was drawn again in sketch `A`")), "{what}: {:?}", said(&s));
+            // Picked again, the loop is the patch's own.
+            let now = loop_with(&mut s, &drawn);
+            run(&mut s, "timeline.edit", json!({ "feature": "Patch1", "set": { "profiles_3d": [now] } }));
+            assert_eq!((patch_error(&s), said(&s)), (None, None), "{what}, picked again");
+        }
+    }
 }
 
 /// The sides of a pyramid share their legs: with one leg gone, a patch on a side that had it does

@@ -1,10 +1,11 @@
 # Export the current view as DXF
 
 Choose **File → Export Current View as DXF…**, choose whether to omit hidden edges or
-export them as dashed lines, choose the drawing's **Zero point** — **Camera target** (the
+export them as dashed lines, choose whether to export **Tangent edges**, choose the drawing's **Zero point** — **Camera target** (the
 point the camera looks at) or **Model origin** (the model's origin as seen from the camera,
 for machining from a part corner) — set **Curve tolerance**, then choose **Export DXF…** and
-a destination. All three settings are remembered. The Japanese menu is
+a destination. The settings are remembered, except Tangent edges, which are exported unless you
+choose otherwise each time. The Japanese menu is
 **ファイル → 現在の表示をDXFでエクスポート…**.
 
 On desktop, the export runs on a background worker while the window continues repainting
@@ -55,8 +56,11 @@ is embedded in the file. The polyline flags follow the
 [Autodesk DXF reference](https://help.autodesk.com/cloudhelp/2017/ENU/AutoCAD-DXF/files/GUID-748FC305-F3F2-4F74-825A-61F04D757A50.htm).
 
 Edges are split where another surface occludes them, including partial occlusion by another
-body. Hidden edges are never included in omit mode. Triangle diagonals and smooth seams
-are excluded; curved-body silhouettes are included. Very complex drawings fail with an
+body. Hidden edges are never included in omit mode.
+Tangent edges are those where two faces run smoothly into each other, such as a flat face into
+a fillet. **Do not export tangent edges** (`"tangent_edges": false`) leaves them out. One
+that is also the outline stays, and so do the other edges inside it, such as a chamfer's.
+Triangle diagonals and smooth seams are excluded; curved-body silhouettes are included. Very complex drawings fail with an
 error rather than returning an incomplete export. If geometry crosses the perspective
 camera's eye plane, zoom out before exporting.
 

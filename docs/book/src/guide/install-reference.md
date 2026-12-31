@@ -62,6 +62,9 @@ or directory`, AppImageLauncher 2.x is intercepting it: it can't start AppImages
 static runtime, as SolidCraft's is. Update AppImageLauncher to 3.0 (so far only published as
 betas; 3.0.0-beta-3 or newer works), or remove it.
 
+If Open, Import and Save As show no file window and the status line says that none can open, install
+`zenity`, or `xdg-desktop-portal` with the part for your desktop (such as `xdg-desktop-portal-gtk`).
+
 ## Linux apt repository
 
 A `.deb` you installed by hand is the same package: after these steps apt updates it.
