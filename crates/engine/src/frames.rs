@@ -12,6 +12,7 @@
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::{Mat, apply_point, apply_vector, is_identity, map_dir_expr, map_point_expr, map_vector_expr, mat_inverse};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
 
