@@ -66,6 +66,7 @@ pub fn command_reads_only(id: &str) -> bool {
             id,
             "doc.info"
                 | "document.inspect"
+                | "document.standards"
                 | "engine.commands"
                 | "engine.describe"
                 | "browser.find"

@@ -275,6 +275,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.silhouette",
     // The exact section of every shown body, by default.
     "inspect.section.measure",
+    // Builds the design again for each other configuration that a drawing's view draws.
+    "document.standards",
     // Builds the design up to the pick as a checkpoint has it.
     INSPECT_PICK,
     // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
