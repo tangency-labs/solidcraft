@@ -999,8 +999,10 @@ pub(super) fn eval(
             if let Some(said) = runs_through_the_sheet(&kernel::extension_crossings(sheet, &out)?) {
                 append_warning(warning, said);
             }
+            // A further extension finds its side by its place around the rim, as this one did.
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &out);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
+                *slot = ModelBody { sheet: mb.sheet || *stays_surface, rim_anchor, ..ModelBody::new(mb.name, out, mb.feature) };
             }
             Ok(())
         }
@@ -1563,8 +1565,9 @@ pub(super) fn eval(
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // A closed surface made in the design has a record that holds material (#40402).
             let turned = mb.traced().then(kernel::reverse_faces(mb.exchange_body()?.as_ref(), &crate::plain(faces))?);
+            let rim_anchor = crate::naming::kept_rim_anchor(&mb, &turned.body);
             if let Some(slot) = st.bodies.get_mut(i) {
-                *slot = mb.remade(turned);
+                *slot = ModelBody { rim_anchor, ..mb.remade(turned) };
             }
             Ok(())
         }

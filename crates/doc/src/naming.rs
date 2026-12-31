@@ -2023,6 +2023,33 @@ pub(crate) fn moved_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body, m
     Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != other_way }))
 }
 
+/// The anchor of `from` on `to`, the same sheet after a step that keeps its sides: some of them
+/// lengthened or pushed out (Surface Extend), or its face turned over (Reverse Normal). A side that
+/// isn't pushed out still runs through its old middle, so those sides tell where each of the others
+/// is now, the anchor's too when it is the one pushed out (#40636). `None` where the sheet has
+/// another number of sides, or those found don't follow one another as they did.
+pub(crate) fn kept_rim_anchor(from: &ModelBody, to: &solidcraft_kernel::Body) -> Option<Arc<RimAnchor>> {
+    let anchor = from.rim_anchor.as_ref()?;
+    let (was, now) = (simple_rim(&from.body)?, simple_rim(to)?);
+    let sides = was.len();
+    if now.len() != sides {
+        return None;
+    }
+    let place = |edge: u32| {
+        let at = solidcraft_kernel::edge_middle(&from.body, edge as usize).ok()??;
+        let (distance, edge) = solidcraft_kernel::comb_edge_near(to, at).ok()??;
+        now.iter().position(|&(e, _)| e as usize == edge).filter(|_| distance <= to.tolerance())
+    };
+    let found: Vec<(usize, usize)> = was.iter().enumerate().filter_map(|(k, &(edge, _))| Some((k, place(edge)?))).collect();
+    let &(k0, at0) = found.first()?;
+    // Where side `k` is, counted from the first one found the way the loop ran, or against it.
+    let there = |k: usize, back: bool| if back { (at0 + k0 + sides - k) % sides } else { (at0 + sides + k - k0) % sides };
+    let back = [false, true].into_iter().find(|&back| found.iter().all(|&(k, at)| there(k, back) == at))?;
+    let first = was.iter().position(|&(e, _)| e as usize == anchor.edge)?;
+    let edge = now.get(there(first, back))?.0 as usize;
+    Some(Arc::new(RimAnchor { source: anchor.source.clone(), edge, turned: anchor.turned != back }))
+}
+
 /// The single cycle of free edges. A seam, pole or hole has no such order.
 fn simple_rim(body: &solidcraft_kernel::Body) -> Option<Vec<(u32, bool)>> {
     if body.is_mesh() || body.face_count() != 1 {

@@ -1278,7 +1278,7 @@ impl Model {
                 records["rib_draft_records"] = json!(1);
             }
             if has_rim_source(doc) && !self.rim_anchors_missing {
-                records["rim_anchor_records"] = json!(1);
+                records["rim_anchor_records"] = json!(rim_records(doc));
             }
             let own_distances = crate::pick_distances::kinds(&doc.features);
             if !own_distances.is_empty() {
@@ -2609,7 +2609,7 @@ impl Model {
         }
         // Another build's model is still shown as saved while it rebuilds. An extension held by an
         // edge's number stays so meanwhile ([`Document::with_settled_sheet_picks`]).
-        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(1);
+        let rim_anchors_missing = has_rim_source(doc) && saved.records.get("rim_anchor_records").and_then(Json::as_u64) != Some(rim_records(doc));
         if rim_anchors_missing && fingerprints_match {
             return Err(bad("saved model: sheet rim anchors need reevaluation"));
         }
@@ -3158,6 +3158,13 @@ fn final_state_kept(results: &[FeatureResult]) -> bool {
 
 fn has_rim_source(doc: &Document) -> bool {
     doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Patch { sketch: Some(_), .. } | FeatureKind::SurfaceExtrude { .. }))
+}
+
+/// Which sheets of `doc`'s saved model have their place around the rim: 1 as a sketch made them, 2
+/// also after a step that keeps their sides (#40636), where `doc` has one.
+fn rim_records(doc: &Document) -> u64 {
+    let keeps_sides = |f: &Feature| matches!(f.kind, FeatureKind::SurfaceExtend { .. } | FeatureKind::ReverseNormal { .. });
+    if doc.features.iter().any(keeps_sides) { 2 } else { 1 }
 }
 
 /// Whether `doc` holds any legacy sheet feature to settle from `model.state_before(f.id)` on open:
