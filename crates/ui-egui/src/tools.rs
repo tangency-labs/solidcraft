@@ -176,6 +176,7 @@ fn combine_meshes() -> Result<solidcraft_ui_intent::form::registration::Registra
         Input { parameter: None, route: Route::PickGroup { field: field("pick_1")?, role: id("tools")?, parameters: &["tools", "tools[]"] } },
         Input { parameter: Some("operation"), route: Route::Panel(field("mesh_combine_operation")?) },
         Input { parameter: Some("keep_tools"), route: Route::Panel(field("keep_tools")?) },
+        system("allow_long", "The panel asks before going on with work that can take very long"),
         system("name", "The timeline names the feature, and renames it there"),
         system("participants", "Only scripts limit the bodies a feature takes part in"),
         system("participants[]", "Only scripts limit the bodies a feature takes part in"),
