@@ -23,6 +23,7 @@ mod product;
 #[cfg(feature = "raytrace-cpu")]
 pub mod raytrace;
 pub mod screen_sheet;
+pub mod see_through;
 pub mod sheet_image;
 mod silhouette;
 pub mod stage;

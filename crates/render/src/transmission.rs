@@ -14,6 +14,8 @@ pub struct Transmission {
     thin_wall_thickness_mm: Option<f64>,
     shadow_transmission: bool,
     subsurface: Option<Subsurface>,
+    /// Set by [`Transmission::for_look`] only.
+    for_look: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +55,27 @@ impl Transmission {
         if thin_wall_thickness_mm.is_some_and(|v| !v.is_finite() || !(0.0..=10000.0).contains(&v)) {
             return Err(TransmissionError::Thickness);
         }
-        Ok(Self { model: None, absorption_per_mm, thin_wall_thickness_mm, shadow_transmission: thin_wall_thickness_mm.is_some(), subsurface: None })
+        Ok(Self {
+            model: None,
+            absorption_per_mm,
+            thin_wall_thickness_mm,
+            shadow_transmission: thin_wall_thickness_mm.is_some(),
+            subsurface: None,
+            for_look: false,
+        })
+    }
+    /// The thin sheet that stands for a see-through look without glass settings
+    /// ([`crate::see_through`]): the same optics as [`Transmission::new`] with a thickness, on a
+    /// surface nobody authored as glass. A renderer traces it as the mesh gives it, as it does an
+    /// opaque surface, and does not hold it to the exact boundary rules of authored glass (no
+    /// contact with other glass, no triangle that collapses at upload precision): an imported
+    /// body must not be refused over the glass it was never given.
+    pub fn for_look(absorption_per_mm: Vec3, thickness_mm: f64) -> Result<Self, TransmissionError> {
+        Ok(Self { for_look: true, ..Self::new(absorption_per_mm, Some(thickness_mm))? })
+    }
+    /// Whether this is the thin sheet of a see-through look, not authored glass.
+    pub fn is_for_look(self) -> bool {
+        self.for_look
     }
     pub fn with_model(mut self, model: crate::glass_model::GlassModel) -> Result<Self, TransmissionError> {
         model.validate(1.5).map_err(|_| TransmissionError::Model)?;

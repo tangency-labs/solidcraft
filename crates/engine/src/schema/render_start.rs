@@ -48,6 +48,7 @@ pub(crate) const GPU_ONLY: &[&str] = &[
     "linear_exr",
     "metal_energy_compensation",
     "nested_media",
+    "see_through",
     "supersampling",
     "texture_filtering",
     "tone_map",
@@ -244,6 +245,14 @@ impl JsonSchema for RenderRequest {
         );
         put("nested_media", switch("GPU: trace strictly nested solids (glass in glass, an air bubble) as nested media. Default: false."));
         put(
+            "see_through",
+            json!({"description": "GPU path tracing: what a see-through look (opacity below 1) on a body or face without glass settings \
+            renders as. `thin_glass`: a thin sheet of glass tinted by the look, and opaque where the look's opacity is above 0.5. \
+            `opaque`: the look's colour, opaque. `refuse`: the \
+            render is refused and names the body. Glass settings (`render.optics.bind`) always win. Default: thin_glass.",
+            "type": "string", "enum": ["thin_glass", "opaque", "refuse"], "default": "thin_glass"}),
+        );
+        put(
             "texture_filtering",
             switch(
                 "GPU: filter surface maps by the ray's footprint (mip levels and bounded anisotropy). \
@@ -374,6 +383,24 @@ pub struct RenderStarted {
     /// value), as in Check Render Request. Left out for a GPU request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_controls: Option<Vec<&'static str>>,
+    /// For a GPU path tracing request: the see-through looks without glass settings it renders as
+    /// thin glass or opaque, as in Check Render Request. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub see_through_looks: Option<SeeThroughLooks>,
+}
+
+/// The see-through looks (opacity below 1) on bodies or faces without glass settings that the GPU
+/// path tracer renders as the request's `see_through` says, rather than as authored glass.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct SeeThroughLooks {
+    /// What they render as: `thin_glass` (a thin sheet of glass tinted by the look), `opaque`, or
+    /// `thin_glass_and_opaque` when `thin_glass` keeps the looks of opacity above 0.5 opaque and
+    /// the scene has both kinds.
+    pub rendered_as: &'static str,
+    /// The first body, in scene order, with such a look on it or on one of its faces.
+    pub body: String,
+    /// How many more bodies have such a look.
+    pub others: usize,
 }
 
 /// What Check Render Request (`render.preflight`) returns: the request as a job would run it, and
@@ -423,6 +450,10 @@ pub struct GpuChecked {
     /// With `clamp_indirect`: how indirect light is clamped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indirect_clamp: Option<IndirectClamp>,
+    /// The see-through looks without glass settings the GPU path tracer renders as thin glass or
+    /// opaque (the request's `see_through`). Left out when there are none, and for `refuse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub see_through_looks: Option<SeeThroughLooks>,
 }
 
 /// What both forms of Check Render Request return.
