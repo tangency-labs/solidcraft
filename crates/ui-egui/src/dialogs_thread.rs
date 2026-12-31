@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::thread::LocalKey;
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::thread_forms::{self as threads, ClassLimitsMm, ScrewThread, SteepFlank, ThreadHand, ThreadTip};
 use solidcraft_engine::doc::{Document, Expr, Feature, FeatureKind, ThreadLimit, ThreadRunout};
@@ -402,11 +403,21 @@ impl HoleThreadDraft {
     /// The size of the draft's diameter and pitch, as the thread service writes a size of its
     /// series by its numbers (`write_size`: the listed size where one matches, `M8` and not
     /// M8x1.25, else the family's spelling, `M8.5x1`), into `authored`; or why there is none.
-    /// Authored designation text is never rewritten just by displaying a dialog.
+    /// Authored designation text is never rewritten just by displaying a dialog. A bare number is in
+    /// the design's unit, and a parameter without a unit is in mm, as in the Custom series' rows
+    /// ([`CustomRows`]).
     fn update(&mut self, doc: &Document, authored: &mut String) {
         let candidate = || -> Result<String, String> {
-            let d = doc.eval(&self.diameter, solidcraft_engine::doc::expr::Kind::Length).map_err(|e| format!("nominal diameter: {e}"))?;
-            let p = doc.eval(&self.pitch, solidcraft_engine::doc::expr::Kind::Length).map_err(|e| format!("pitch: {e}"))?;
+            use solidcraft_engine::doc::expr::{self, Kind as Quantity};
+            let length = |text: &str| {
+                if expr::references(text).is_empty() {
+                    crate::length_input::eval(doc, text, Quantity::Length)
+                } else {
+                    doc.eval(text, Quantity::Length)
+                }
+            };
+            let d = length(&self.diameter).map_err(|e| format!("nominal diameter: {e}"))?;
+            let p = length(&self.pitch).map_err(|e| format!("pitch: {e}"))?;
             let refused = "use a positive nominal diameter and a pitch smaller than it";
             let text = kernel_threads::write_size(self.series, d, p).map_err(|_| refused)?;
             thread(&text).ok_or(refused)?;
@@ -862,6 +873,11 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Does the thread run a typed length, not the whole face or up to a place?
+    pub(crate) fn has_length(&self) -> bool {
+        self.extent == LENGTH
+    }
+
     /// A taper has a direction even at full length. Use the actual size, since a single
     /// series can include both tapered and parallel threads (Rc and Rp).
     pub fn starts_at_an_end(&self, doc: &Document, designation: &str) -> bool {
@@ -1600,6 +1616,69 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
     solidcraft_engine::kernel::cylinder_face_at(&world.body(body)?.body, *point).map(|c| (c.internal, 2.0 * c.radius))
 }
 
+/// What [`start`] was worked out for, besides the model.
+#[derive(PartialEq)]
+struct StartKey {
+    body: String,
+    point: Vec3,
+    series: ThreadItem,
+    designation: Option<String>,
+    from: Option<Vec3>,
+    offset: f64,
+    modeled: bool,
+}
+
+type Start = Option<(Vec3, Vec3)>;
+
+thread_local! {
+    static START: RefCell<Option<(std::sync::Weak<solidcraft_engine::doc::ModelState>, StartKey, Start)>> = const { RefCell::new(None) };
+}
+
+/// Where the thread of the first picked face starts, beside the pick, and the way it runs from
+/// there, as the rebuild finds them (#41268); none while the command would refuse to choose an
+/// end. Kept until the model or what it depends on changes: it is asked for in every frame, and
+/// the Length pulled there does not change it.
+pub(crate) fn start(app: &crate::SolveApp, d: &Dialog) -> Start {
+    let Kind::Thread { designation, options, .. } = &d.kind else { return None };
+    let Sel::Face { body, point, .. } = d.inputs.first()?.items.first()? else { return None };
+    let doc = &app.session.doc;
+    let typed = options.offset.trim();
+    let key = StartKey {
+        body: body.clone(),
+        point: *point,
+        series: options.series,
+        designation: (!designation.trim().is_empty()).then(|| evaluated_designation(doc, designation)),
+        from: d.inputs.iter().find(|i| i.label == START_END).and_then(|i| match i.items.first()? {
+            Sel::Edge { point, .. } | Sel::Vertex { point, .. } => Some(*point),
+            _ => None,
+        }),
+        offset: if typed.is_empty() { 0.0 } else { doc.eval(typed, solidcraft_engine::doc::expr::Kind::Length).ok()? },
+        modeled: d.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
+    };
+    let world = crate::open_meshing::session_world(&app.session);
+    let model = std::sync::Arc::downgrade(&world);
+    START.with(|slot| {
+        if let Some((known, asked, start)) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(known, &model)
+            && *asked == key
+        {
+            return *start;
+        }
+        let mut state = solidcraft_engine::doc::ModelState::default();
+        state.bodies = world.bodies.iter().filter(|candidate| candidate.name == *body).cloned().collect();
+        let ask = solidcraft_engine::doc::ThreadStartAsk {
+            series: key.series,
+            designation: key.designation.as_deref(),
+            from: key.from,
+            offset: key.offset,
+            modeled: key.modeled,
+        };
+        let start = solidcraft_engine::doc::thread_start_in(&state, key.point, &ask).ok();
+        *slot.borrow_mut() = Some((model, key, start));
+        start
+    })
+}
+
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
 pub(crate) fn sync_inputs(
@@ -2086,6 +2165,35 @@ mod contribution_tests {
         }
         assert!(apply_commands(&app, &dialog).is_err());
     }
+    /// A bare number in the Nominal diameter and Pitch of a tapped hole's Custom size is in the
+    /// design's unit, as the Custom series' rows and every other length field read it: `0.25` in an
+    /// inch design is a quarter inch, not 0.25 mm.
+    #[test]
+    fn a_custom_hole_thread_size_reads_bare_numbers_in_the_design_unit() {
+        for (units, diameter, pitch, major, step) in [
+            ("in", "0.25", "0.05", 6.35, 1.27),
+            ("in", "1/4", "1/20", 6.35, 1.27),
+            ("mm", "8.5", "1", 8.5, 1.0),
+            ("in", "8.5 mm", "1 mm", 8.5, 1.0),
+            // A parameter without a unit is in mm in a thread's size, whatever the design's unit.
+            ("in", "BoltD", "BoltP", 8.5, 1.0),
+            ("in", "BoltD", "0.05", 8.5, 1.27),
+        ] {
+            let (mut app, mut dialog) = hole();
+            app.run("document.units", json!({"units": units})).unwrap();
+            app.run("parameters.add", json!({"name": "BoltD", "expression": "8.5", "unit": ""})).unwrap();
+            app.run("parameters.add", json!({"name": "BoltP", "expression": "1", "unit": ""})).unwrap();
+            let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("not a hole") };
+            let mut draft = HoleThreadDraft::new(&opts.thread);
+            draft.diameter = diameter.into();
+            draft.pitch = pitch.into();
+            draft.update(&app.session.doc, &mut opts.thread);
+            assert_eq!(draft.error, None, "{units}: {diameter} x {pitch}");
+            let t = thread(&opts.thread).unwrap();
+            assert!((t.major_diameter - major).abs() < 1e-9 && (t.pitch - step).abs() < 1e-9, "{units}: {diameter} x {pitch}: {t:?}");
+        }
+    }
+
     #[test]
     fn contribution_tapped_holes_derive_the_drill_from_the_catalogue() {
         for (designation, expected) in [("M5", 4.2), ("M6x1", 5.0), ("M5x0.5", 4.5)] {
