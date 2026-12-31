@@ -12,6 +12,8 @@
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.audit            model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.compare          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -31,6 +33,7 @@ annotation.plane.list             model annotations: no geometry, tested in crat
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.zone.save_check        model annotations: saves a measurement, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 appearance.assign                 appearance only: colours and textures
 appearance.chain                  appearance only: colours and textures
 appearance.copy                   appearance only: colours and textures
@@ -69,6 +72,7 @@ body.print_faces                  reports which bodies have a print face; crates
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
 body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
+body.visual_style                 display only: individual body styles (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
 browser.expand_visible            the browser tree: order, groups and folding
@@ -76,12 +80,14 @@ browser.find                      the browser tree: search by name; crates/engin
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
+browser.name_order                display order only, tested in crates/ui-egui/src/occurrence_ui_tests.rs
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
 browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
+browser.toggle_bodies             visibility only: crates/engine/src/cmd/browser.rs tests
 browser.toggle_planes             the browser: crates/engine/src/cmd/browser.rs tests
 browser.toggle_reference          the browser: crates/engine/src/cmd/browser.rs tests
 browser.ungroup                   the browser tree: order, groups and folding
@@ -190,6 +196,7 @@ drawing.create                    a drawing: its tests in crates/engine/src/cmd/
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.compare         read-only comparison of native dimensions tested in crates/engine/src/cmd/drawing_dimension_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -257,6 +264,7 @@ drawing.sketch.create             sheet sketch lifecycle: its tests in crates/en
 drawing.sketch.edit               sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
 drawing.sketch.fill               a drawing fill: crates/engine/src/cmd/drawing_tests.rs and solidcore hatch tests
 drawing.sketch.inspect            sheet sketch lifecycle: its tests in crates/engine/src/cmd/drawing_tests.rs
+drawing.sketch.line_weight        line weights on the sheet: its test in crates/engine/src/drawing_scene_tests.rs
 drawing.status                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.define             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.symbol.delete             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -477,6 +485,10 @@ material.inspect                  materials and their properties
 material.list                     materials and their properties
 material.properties.directional   materials and their properties
 material.properties.validate      materials and their properties
+measurement.add                   kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.delete                kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.edit                  kept measurements: crates/engine/src/cmd/markups_tests.rs
+measurement.list                  kept measurements: crates/engine/src/cmd/markups_tests.rs
 mesh.reduce                       reduces a mesh without changing the source; tested in crates/engine/src/tests/mesh_convert.rs::reduction_persists_a_separate_mesh_for_conversion_and_undo
 mesh.section_stack                sketches on a row of planes through a mesh body, and slabs between them; crates/engine/src/cmd/mesh_tests.rs
 model.body_features               a listing of the model's timeline per body; crates/engine/src/schema/inspect_tests.rs
@@ -491,6 +503,7 @@ motion.export                     writes a study's results to a file
 motion.export_animation           writes an animation
 motion.list                       a listing of motion studies
 motion.load_case                  read-only part loads over a simulated motion; hand-checked cases in crates/engine/src/cmd/motion_load_case_tests.rs
+motion.motor_check                read-only motors and their supply over a simulated motion; hand-worked cases in crates/engine/src/cmd/motion_motor_check_tests.rs
 motion.simulate                   read-only sampled rigid-body motion; six analytical, unchanged-design and refusal cases in crates/engine/src/cmd/motion_simulate_tests.rs
 named_selection.apply             selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
 named_selection.delete            selection only: crates/engine/tests/unit/cmd/named_selection_tests.rs
@@ -504,6 +517,7 @@ note.list                         notes anchored to the model; crates/engine/tes
 note.update                       notes anchored to the model; crates/engine/tests/unit/cmd/notes_tests.rs::add_update_delete_and_list_round_trip
 occurrence.bom_type               the bill of materials: its tests in crates/engine/src/cmd/bom_tests.rs
 occurrence.enable                 turns a placement off and on, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::disabling_a_placement_keeps_it_in_the_assembly_and_undoes
+occurrence.rename                 names one placement, its geometry unchanged; crates/engine/src/cmd/occurrence_tests.rs::occurrence_rename_names_one_placement
 panel.action                      controller actions; no geometry (crates/engine/tests/unit/panels/tests.rs and crates/ui-egui/src/panel_runtime/tests.rs)
 panel.activate                    application panel layout; no geometry (engine/UI/MCP tests)
 panel.close                       application panel layout; no geometry (engine/UI/MCP tests)
@@ -642,6 +656,7 @@ route.check                       a motion analysis report: crates/engine/src/cm
 route.create                      saved assembly route and anchor identity: crates/engine/src/cmd/motion_tests.rs
 route.delete                      saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
 route.edit                        saved assembly route lifecycle: crates/engine/src/cmd/motion_tests.rs
+route.guide                       reads a saved support from a placed edge: crates/engine/src/cmd/motion_tests.rs: a_guide_is_read_off_a_rounded_corner
 route.list                        saved assembly route and anchor diagnostics: crates/engine/src/cmd/motion_tests.rs
 scan.align                        rigid 3-2-1 scan placement; tested in crates/feature-mesh-fit/src/scan_frame.rs, crates/feature-mesh-fit/src/ops/scan_align.rs, crates/engine/src/cmd/scan_align.rs and crates/ui-egui/src/dialogs_scan_align.rs
 select.all                        the selection
@@ -654,6 +669,7 @@ select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
+select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
 selection.delete                  deletes what is selected through the commands that own each kind
@@ -788,6 +804,7 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.hold                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation
@@ -873,6 +890,7 @@ tab.view.move                     reorders the design's views: no geometry, test
 tab.view.move_to_window           moves a view to a design window; no geometry, tested in the engine's tab_views tests and the UI's window tests
 tab.view.open                     opens a view of the design: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.pop_out                  moves a presentation of the same design to another window; no geometry
+tab.view.preview_selection        read-only view of selected bodies, tested by selection_preview_* in crates/ui-egui/src/view_tiles.rs
 tab.view.rename                   renames a view of the design: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.reopen                   brings back the view closed last: no geometry, tested in the engine's tab_views tests and the UI's documents tests
 tab.view.reset_cameras            fits visible view cameras; no geometry, tested in the engine
@@ -887,6 +905,7 @@ tab.window.set_options            changes pop-out presentation settings; no geom
 timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline
+timeline.inspect_pick             where a pick lay at a checkpoint: no new geometry; crates/engine/src/cmd/edit_tests.rs
 timeline.play                     plays the history back in the view: no new geometry
 timeline.rename                   a feature name
 timeline.rename_group             a group name
@@ -895,6 +914,8 @@ timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
+tolerance.study.evaluate          read-only sums and limits of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_study_tests.rs
+tolerance.study.simulate          read-only random draws and counts of given dimensions, no geometry: tested in crates/engine/tests/unit/cmd/tolerance_simulation_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display
@@ -905,6 +926,7 @@ view.ambient_occlusion            the view: camera, layout, display
 view.angle_readout                the view: camera, layout, display
 view.apply                        the view: camera, layout, display
 view.back                         the view: camera, layout, display
+view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)
 view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
 view.delete                       the view: camera, layout, display
@@ -949,6 +971,8 @@ view.reset_home                   the view: crates/engine/src/cmd/browser.rs and
 view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
+view.roll_left                    the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
+view.roll_right                   the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.save                         the view: camera, layout, display
 view.scale_bar                    display-only preference: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/scale_bar.rs
 view.set_compass                  per-view UI visibility, no geometry

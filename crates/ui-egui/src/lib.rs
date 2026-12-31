@@ -78,6 +78,7 @@ pub mod design_tab_prefs;
 pub mod design_view_ui;
 mod dialog_descriptor;
 mod dialog_drag_undo;
+mod dialog_pulled_parameter;
 pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
@@ -148,6 +149,7 @@ mod export_held_tests;
 pub(crate) mod feature_dims;
 mod feature_edit;
 mod finish_field;
+mod follow_sketch;
 #[cfg(test)]
 mod font_literals_tests;
 pub(crate) mod font_preview;
@@ -166,6 +168,7 @@ pub(crate) mod history_rows;
 #[cfg(test)]
 mod hole_direction_ui_tests;
 pub(crate) mod hole_folder;
+pub(crate) mod hole_params;
 pub(crate) mod hole_place;
 #[cfg(test)]
 mod hole_place_ui_tests;
@@ -196,6 +199,7 @@ pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
+mod kept_measurements;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
 #[cfg(test)]
@@ -231,6 +235,7 @@ mod measurement_ui_tests;
 #[cfg(test)]
 mod menu_tests;
 pub(crate) mod mesh_lod;
+pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
@@ -336,6 +341,7 @@ mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
+mod drawing_placed_symbol_tool_panel;
 mod drawing_revision_tag_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
@@ -371,6 +377,7 @@ pub mod open_elsewhere;
 pub(crate) mod open_meshing;
 pub mod operations;
 pub mod panel_runtime;
+mod parameter_hover;
 pub mod params_dialog;
 pub mod parts_gallery;
 pub mod parts_library;
@@ -382,6 +389,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
@@ -528,6 +536,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+mod step_pmi_preview;
 pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
@@ -549,6 +558,7 @@ pub mod timeline_2d;
 mod timeline_fold;
 mod timeline_folders;
 pub mod timeline_left;
+mod timeline_pick;
 mod timeline_scope;
 pub mod titlebar;
 pub mod tool_cursor;
@@ -683,8 +693,10 @@ pub struct UiState {
     pub lasso_select: bool,
     /// What a click on the model picks (#4255, `select.mode`).
     pub pick_mode: solidcraft_engine::PickMode,
-    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges.
+    /// 0: shaded with edges, 1: shaded, 2: wireframe, 3: shaded with hidden edges, 4: shaded with sharp edges, 5: shaded with faint tangents.
     pub visual_style: u8,
+    /// Use the visual styles saved on individual bodies. This switch lasts for the session.
+    pub use_body_styles: bool,
     /// The shading to restore when leaving Wireframe. A view opened in Wireframe
     /// starts with Shaded with edges as its return style.
     #[serde(skip)]
@@ -717,7 +729,7 @@ pub struct UiState {
 impl UiState {
     fn shaded_style(&self) -> u8 {
         match self.visual_style {
-            0 | 1 | 3 => self.visual_style,
+            0 | 1 | 3 | 4 | 5 => self.visual_style,
             _ => self.last_shaded_style,
         }
     }
@@ -788,6 +800,7 @@ impl Default for UiState {
             lasso_select: false,
             pick_mode: Default::default(),
             visual_style: 0,
+            use_body_styles: true,
             last_shaded_style: 0,
             drag_scope: Default::default(),
             forms_cage: false,
@@ -1137,6 +1150,9 @@ pub struct SolveApp {
     /// The agent's `engine.batch` being run, while it runs, when the save it ends with may be
     /// written on the worker (`control::handle_saving_off_thread`).
     batch_save_caller: Option<save_job::BatchCaller>,
+    /// The tab opened for the batch running now, whose first step starts another design over
+    /// unsaved work (`control::batch_beside`).
+    batch_beside: Option<documents::Beside>,
     /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
     /// [`also_export`]).
     also_exports: Vec<also_export::Running>,
@@ -1146,12 +1162,16 @@ pub struct SolveApp {
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
+    /// The kept measurements as the Measure window lists them ([`kept_measurements`]).
+    kept_measurements: kept_measurements::Kept,
     /// The drawing views being drawn on workers (see [`drawing_jobs`]).
     drawing_jobs: Vec<drawing_jobs::Drawing>,
     /// Check Drawing checking beside the window ([`drawing_check_job`]).
     drawing_check: Option<drawing_check_job::Checking>,
     /// A dropped check's worker, still running.
     drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
+    /// What STEP options says the file will leave out ([`step_pmi_preview`]).
+    step_pmi_preview: step_pmi_preview::Preview,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1285,6 +1305,7 @@ pub struct SolveApp {
     /// that starts nothing (refused with a parameter or status error) puts it back (#10540).
     pub(crate) command_tab_before_start: Option<String>,
     pub(crate) timeline_playback: Option<timeline::Playback>,
+    pub(crate) pick_history: Option<timeline_pick::Panel>,
     /// A delete's check of what it takes with it or breaks, computing off the window thread
     /// ([`deferred::DeleteCheck`], #2678).
     pub delete_check: Option<deferred::DeleteCheck>,
@@ -1344,6 +1365,8 @@ pub struct SolveApp {
     pub status_use_rebuilt: bool,
     /// The bodies it names, to switch those alone; empty for every kept one.
     pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The mesh body the status message refuses: the toast offers Convert Mesh on it ([`mesh_refusal`]).
+    pub(crate) status_refused_mesh: Option<String>,
     /// The design (by session and revision) last looked at for an edit a kept body ignores.
     pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
@@ -1371,6 +1394,9 @@ pub struct SolveApp {
     pub disk_prompt: bool,
     /// Update Links, Open Linked Design or Reload from file waiting for a network server to be allowed.
     pub network_prompt: Option<network_prompt::NetworkPrompt>,
+    /// The servers an action needs are being looked up, before the question about them.
+    #[cfg(not(target_arch = "wasm32"))]
+    network_look: network_prompt::Look,
     /// Designs just opened whose out-of-date links are in other folders, asking whether to load
     /// them: one question per design, shown while its tab is.
     pub link_folders_prompt: Vec<link_folders_prompt::LinkFoldersPrompt>,
@@ -1498,7 +1524,8 @@ pub struct SolveApp {
     pub(crate) scripted_input: bool,
     /// The modifiers of the synthetic press in progress (a Ctrl-drag keeps Ctrl while it moves).
     pub synthetic_mods: egui::Modifiers,
-    /// A click that came in the same frame as typing before it, held for the next frame.
+    /// A click that came in the same frame as typing before it, or what came after Esc or the end of
+    /// a size arrow's pull there, held for the next frame.
     held_click: Vec<egui::Event>,
     control_click: control_click::ControlClick,
     /// The platform's pointers with their source kept (mouse, pen, eraser, touch), followed from
@@ -1787,14 +1814,17 @@ impl SolveApp {
             import_report: None,
             saving: None,
             batch_save_caller: None,
+            batch_beside: None,
             also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
             thickness_measuring: None,
+            kept_measurements: Default::default(),
             drawing_jobs: Vec::new(),
             drawing_check: None,
             drawing_check_dropped: None,
+            step_pmi_preview: Default::default(),
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1862,6 +1892,7 @@ impl SolveApp {
             start_after_roll: None,
             command_tab_before_start: None,
             timeline_playback: None,
+            pick_history: None,
             delete_check: None,
             apply_off_thread: None,
             read_answers: None,
@@ -1887,6 +1918,7 @@ impl SolveApp {
             status_save_sc: false,
             status_use_rebuilt: false,
             status_rebuilt_bodies: Vec::new(),
+            status_refused_mesh: None,
             kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
@@ -1899,6 +1931,8 @@ impl SolveApp {
             writable_check: None,
             disk_prompt: false,
             network_prompt: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            network_look: Default::default(),
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
@@ -2156,6 +2190,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // The temporary card has no source geometry left once its upload is consumed.
+        self.docs.selection_preview = None;
         // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
         self.mesh_pictures = None;
         documents::forget_view_uploads(self);
@@ -2399,7 +2435,7 @@ impl SolveApp {
             self.autosave_minutes = m.clamp(0.0, 600.0);
         }
         if let Some(s) = v.get("visual_style").and_then(Value::as_u64) {
-            self.ui.set_visual_style(u8::try_from(s.min(3)).unwrap_or(0));
+            self.ui.set_visual_style(u8::try_from(s.min(navigation_slots::VISUAL_STYLES.len() as u64 - 1)).unwrap_or(0));
         }
         // Browser folders the user opened or closed.
         (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
@@ -2838,7 +2874,7 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
@@ -3131,7 +3167,9 @@ impl SolveApp {
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
                 "view.level" => crate::navigation::level(self),
+                "view.roll_left" | "view.roll_right" => crate::navigation::roll(self, id == "view.roll_right", crate::navigation::ROLL_STEP_DEGREES),
                 "sketch.snap.next" | "sketch.snap.previous" => crate::snap_cycle::step(self, if id == "sketch.snap.next" { 1 } else { -1 }),
+                crate::snap_cycle::HOLD => crate::snap_cycle::hold(self),
                 "view.tool" => {
                     self.viewport.nav = match v.get("tool").and_then(Value::as_str) {
                         Some("orbit") => Some(viewport::NavMode::Orbit),
@@ -3173,6 +3211,11 @@ impl SolveApp {
                     let active = self.ui.visual_style == wire;
                     if v.get("on").and_then(Value::as_bool).unwrap_or(!active) != active {
                         self.ui.set_visual_style(if active { self.ui.last_shaded_style } else { wire });
+                    }
+                }
+                "view.body_styles" => {
+                    if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                        self.ui.use_body_styles = enabled;
                     }
                 }
                 // The command and the preference are one setting.
@@ -3753,7 +3796,7 @@ impl SolveApp {
     /// ([`linked_source::insert_design_options`]).
     pub(crate) fn insert_design_async(&mut self, path: &str, note: Option<String>, options: &[(&str, bool)]) {
         let mut request = file_load::Request::new(path, file_load::Kind::InsertDesign);
-        request.allow_hosts = solidcraft_engine::io::vfs::network_host(path).into_iter().collect();
+        request.picked = true;
         request.note = note;
         request.choose_configuration = true;
         request.tab = Some(self.docs.active_tab());
@@ -4057,19 +4100,15 @@ impl SolveApp {
         // The Dependents button of INSPECT ▸ HISTORY asks for the dependents of ONE
         // feature, so it needs a target. With nothing selected it used to run the
         // command with no feature and the engine answered "Feature Dependents:
-        // `feature` must be an id or name". It reports the dependents of what is
-        // selected, one command call per selected feature.
+        // `feature` must be an id or name". The status line names the features
+        // that use what is selected.
         if id == "timeline.dependents" {
             let selected = timeline::selected_feature_ids(self);
             if selected.is_empty() {
                 self.set_status(tr!(self, "ui.dependents_select_first"), false);
                 return;
             }
-            for feature_id in selected {
-                if let Err(why) = self.run("timeline.dependents", json!({ "feature": feature_id })) {
-                    self.set_status(why, true);
-                }
-            }
+            timeline::show_dependents(self, &selected);
             return;
         }
         // Toggle Driven Dimension and Toggle Radius / Diameter take the dimension to act on as
@@ -4200,6 +4239,10 @@ impl SolveApp {
             }
             _ => {}
         }
+        if id == "view.body_styles" {
+            let _ = self.run(id, json!({"enabled": !self.ui.use_body_styles}));
+            return;
+        }
         // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
         // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
         // Programmatic `view.set_home` still takes an explicit camera.
@@ -4214,6 +4257,8 @@ impl SolveApp {
             id,
             "view.fit"
                 | "view.home"
+                | "view.roll_left"
+                | "view.roll_right"
                 | "select.dimensions_on_click"
                 | "view.tool.zoom"
                 | "view.pan_mode"
@@ -4234,7 +4279,9 @@ impl SolveApp {
                 | "sketch.line.segment_kind"
                 | "sketch.snap.next"
                 | "sketch.snap.previous"
+                | crate::snap_cycle::HOLD
                 | "tab.view.open"
+                | "tab.view.preview_selection"
                 | "tab.view.reopen"
                 | "browser.expand_all"
                 | "browser.expand_visible"
@@ -5627,7 +5674,9 @@ impl SolveApp {
                 }
             }
         }
-        if let Some(d) = &self.dialog {
+        if let Some(lit) = kept_measurements::lit(self) {
+            v.extend(lit.iter().cloned());
+        } else if let Some(d) = &self.dialog {
             v.extend(d.highlighted(&self.session));
         }
         v.extend(agent_chat::hovered_chip(self).iter().cloned());
@@ -5697,12 +5746,13 @@ impl SolveApp {
     /// through the model, so one can be picked in the view rather than only in the browser, as
     /// the origin planes are for a plane (#28555).
     pub fn picking_axis(&self) -> bool {
-        self.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & selection::AXES != 0)
+        self.tree.redefine_draft.as_ref().is_some_and(|d| d.attachment_pick == Some(1))
+            || self.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & selection::AXES != 0)
     }
 
     /// Is Create Sketch open, waiting for its plane?
     pub fn picking_sketch_plane(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Sketch))
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::Sketch) && d.active == 0)
     }
 
     /// Is a dialog waiting for a plane: Create Sketch, or a dialog whose active input takes origin
@@ -5710,17 +5760,17 @@ impl SolveApp {
     /// shown for it, so they can be picked in the view rather than only in the browser (#2581).
     pub fn picking_plane(&self) -> bool {
         self.picking_sketch_plane()
-            || self.tree.redefine.is_some()
+            || (self.tree.redefine.is_some() && self.tree.redefine_draft.as_ref().is_none_or(|d| d.attachment_pick.is_none()))
             || self.dialog.as_ref().is_some_and(|d| d.inputs.get(d.active).is_some_and(|i| i.accept & selection::PLANES != 0))
     }
 
-    /// Is the Sketch Project dialog open, picking its geometry? Its pick takes origin planes,
-    /// but Project must not bring hidden origin planes back (#10778): every line a plane
-    /// projects, an origin axis already gives, so the planes only add noise over the geometry
-    /// being picked. Other dialogs that pick a plane keep the reveal ([`Self::picking_plane`],
-    /// #2581).
+    /// Is the Sketch Project or Intersect dialog open, picking its geometry? Their picks take
+    /// origin planes, but they must not bring hidden origin planes back (#10778, #40752): every
+    /// line a plane gives, an origin axis already gives, so the planes only add noise over the
+    /// geometry being picked. Other dialogs that pick a plane keep the reveal
+    /// ([`Self::picking_plane`], #2581).
     pub fn picking_project_geometry(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. }))
+        self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::SketchProject { .. } | dialogs::Kind::SketchIntersect { .. }))
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
@@ -5741,8 +5791,9 @@ impl SolveApp {
     /// open (always orthographic) or when the #2682 mode is on: then the view is orthographic
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
-        // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        // A preview always navigates in its own orthographic projection. Other tiles
+        // keep their projection even while a sketch is open in the editing view.
+        if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {
@@ -5768,7 +5819,10 @@ impl SolveApp {
     }
 
     pub fn set_status(&mut self, s: impl Into<String>, error: bool) {
-        self.set_localized_status(i18n::tr_diagnostic(&s.into()), error);
+        let text = s.into();
+        let mesh = if error { mesh_refusal::refused(self, &text) } else { None };
+        self.set_localized_status(i18n::tr_diagnostic(&text), error);
+        self.status_refused_mesh = mesh;
     }
 
     /// Show text exactly as built. A status that carries a file path or a name the user chose
@@ -5787,6 +5841,7 @@ impl SolveApp {
         self.status_save_sc = false;
         self.status_use_rebuilt = false;
         self.status_rebuilt_bodies.clear();
+        self.status_refused_mesh = None;
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5813,6 +5868,13 @@ impl SolveApp {
     /// one, so it is not offered over another tab's design (#39411).
     pub(crate) fn offers_save_sc(&self) -> bool {
         self.status_save_sc && self.notice_frame.status_history.0 == self.session.uid
+    }
+
+    /// The mesh body the status message offers Convert Mesh on now: only while the design it is
+    /// about is the one open and the body in it is still a mesh.
+    pub(crate) fn offers_convert_mesh(&self) -> Option<&str> {
+        let body = self.status_refused_mesh.as_deref()?;
+        (self.notice_frame.status_history.0 == self.session.uid && mesh_refusal::offered(self, body)).then_some(body)
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -6730,6 +6792,11 @@ impl SolveApp {
             }
         }
         self.follow_view_request(true);
+        // A second pick sets the top of the view (#38905). Turning to the other side, the view keeps
+        // it up all the way: from straight above to straight below it would tip over on the way.
+        if self.session.selection.len() > 1 {
+            self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
+        }
         self.home.open = false;
     }
 
@@ -6811,6 +6878,7 @@ impl SolveApp {
             self.hovered_sketch_plane = None;
         }
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         self.control_click.keeps = value_step::control_click_steps(ctx);
@@ -6856,12 +6924,16 @@ impl SolveApp {
         render_workspace::tick(self, ctx);
         parts_library::tick(self, ctx);
         file_load::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        network_prompt::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        kept_measurements::tick(self);
         drawing_check_job::tick(self, ctx);
+        step_pmi_preview::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_last_edited(self);
@@ -6956,7 +7028,7 @@ impl SolveApp {
             }
             // The Endplate Connector sketch's keys, while the pointer is over it.
             end_plate_canvas::claim_keys(self, ctx);
-            if !self.embedded {
+            if !self.embedded && self.pick_history.is_none() {
                 toolbar::shortcuts(self, ctx);
             }
         } else if !fresh_input {
@@ -7003,6 +7075,7 @@ impl SolveApp {
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
         // The Keep level key is read in the window that has the keyboard (#29141).
         prefs::level_key::track(self, ctx);
+        prefs::axis_orbit::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
@@ -7136,6 +7209,7 @@ impl SolveApp {
         finite_input(raw);
         self.hold_click_after_typing(raw);
         self.hold_second_primary_gesture(raw);
+        self.hold_after_pull_or_escape(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -7196,6 +7270,21 @@ impl SolveApp {
         });
         if let Some(i) = second {
             self.held_click = raw.events.split_off(i);
+        }
+    }
+
+    /// While a size arrow is held, letting go of it and Esc in one frame (a slow frame) are taken
+    /// one a frame, in their order. The keys are read before the view and a window's own after it,
+    /// so in one frame Esc would take back a pull that had ended, or close the window over one
+    /// that had not (#41203 review).
+    fn hold_after_pull_or_escape(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.dialog.as_ref().is_some_and(|d| d.drag_undo.pulled()) {
+            return;
+        }
+        let let_go = |e: &egui::Event| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. });
+        let escape = |e: &egui::Event| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. });
+        if let (Some(let_go), Some(escape)) = (raw.events.iter().position(let_go), raw.events.iter().position(escape)) {
+            self.held_click = raw.events.split_off(let_go.max(escape));
         }
     }
 
@@ -7454,6 +7543,7 @@ impl SolveApp {
                 dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            network_prompt::show(self, ui.ctx());
             // Quitting waits for an export, then for its answer, clean view or not. The operations
             // panel is in the clean view too; the card is there for when it can't show the export.
             if self.quit_waits_for_export() {
@@ -7578,6 +7668,7 @@ impl SolveApp {
         plugin_install::show(self, ui.ctx());
         workshop::show(self, ui.ctx());
         import_report::show(self, ui.ctx());
+        timeline_pick::show(self, ui.ctx());
         linked_source::show_copies(self, ui.ctx());
         joint_handles::show_warning(self, ui.ctx());
         toolbar::command_search(self, ui.ctx());
@@ -7602,6 +7693,7 @@ impl SolveApp {
         }
         crate::sketch_view::show_notice(self, ui);
         view_tiles::placement_overlay(self, ui.ctx());
+        view_tiles::show_selection_preview(self, ui.ctx());
         self.resolve_fit(ui.ctx());
         panel_runtime::finish_app_host(self, ui);
         if view_tiles::focus_pressed(self) {
@@ -8505,6 +8597,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "timeline.redefine",
     "view.ambient_occlusion",
     "view.angle_readout",
+    "view.body_styles",
     "view.layout",
     "view.origin_axes_across_view",
     "view.perspective",

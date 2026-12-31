@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Pridať priečinok…",
   "ai.prefs.allowed_folders_clear": "Vymazať všetko",
   "ai.prefs.allowed_folders_none": "Nie sú pridané žiadne ďalšie priečinky.",
-  "ai.prefs.allowed_folders_note": "Ďalšie priečinky okrem priečinka otvoreného návrhu, v ktorých môže asistent otvárať a ukladať návrhy a čítať prepojené návrhy. Aby sa zmeny prejavili aj v nástrojoch príkazového riadka, znova sa pripojte alebo začnite nový chat.",
+  "ai.prefs.allowed_folders_note": "Priečinky, v ktorých môže model používaný cez API otvárať a ukladať návrhy a čítať prepojené návrhy, okrem priečinka otvoreného návrhu. Agenti nainštalovaní v tomto počítači môžu otvárať a ukladať návrhy v každom priečinku, ku ktorému máte prístup; tu uvedené priečinky môže Claude Code čítať aj vlastnými nástrojmi.",
   "ai.prefs.allowed_folders_remove": "Odobrať priečinok",
   "ai.prefs.availability": "Dostupnosť",
   "ai.prefs.background_commands": "Spúšťať pomalé príkazy na pozadí",

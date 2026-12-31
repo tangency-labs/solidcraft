@@ -1,0 +1,1 @@
+blend: chamfers overlapping on a narrow strip now run past a second narrow convex strip onto a flat face beyond it instead of being refused
