@@ -208,6 +208,28 @@ fn deep_recursion_and_huge_allocations_are_limits_not_crashes() {
     assert_eq!(value(&r, "1 + 1"), json!(2));
 }
 
+/// Small objects fill the heap to its last bytes. The engine then has no room for its "out of memory"
+/// error and throws null in its place, which is no mistake of the script (#40535).
+#[test]
+fn a_heap_full_of_small_objects_is_the_memory_limit() {
+    let r = plain();
+    for src in [
+        "let p: any = null; for (;;) p = { p }",
+        // What a function held is free again when its error is read.
+        "function fill() { let p: any = null; for (;;) p = { p } } fill()",
+        "let p: any = null; for (let i = 0; ; i++) { if (i < 0) throw new Error('negative'); p = { p } }",
+    ] {
+        assert_eq!(limit_of(error(&r, src)), Limit::Memory, "{src}");
+    }
+    // A null the script throws itself stays one.
+    for src in ["throw null", "const nothing: any = null; if (nothing === null) throw nothing"] {
+        match error(&r, src) {
+            ScriptError::Runtime { message, .. } => assert!(message.contains("uncaught thrown value null"), "{src}: {message}"),
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+}
+
 #[test]
 fn stop_and_the_wall_time_cancel() {
     let r = plain();

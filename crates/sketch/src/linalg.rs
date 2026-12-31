@@ -393,6 +393,113 @@ impl Reduced {
         }
         out
     }
+
+    /// One basis vector (length `cols`) per free column of the reduced matrix.
+    pub fn null_basis(&self) -> Vec<Vec<f64>> {
+        let mut row_of = vec![None; self.a.cols];
+        for (r, c) in self.pivots.iter().enumerate() {
+            if let Some(slot) = row_of.get_mut(*c) {
+                *slot = Some(r);
+            }
+        }
+        let mut out = Vec::new();
+        for f in (0..self.a.cols).filter(|c| row_of.get(*c).is_some_and(Option::is_none)) {
+            let mut v = vec![0.0; self.a.cols];
+            if let Some(slot) = v.get_mut(f) {
+                *slot = 1.0;
+            }
+            for (r, pc) in self.pivots.iter().enumerate() {
+                if let Some(slot) = v.get_mut(*pc) {
+                    *slot = -self.a.get(r, f);
+                }
+            }
+            out.push(v);
+        }
+        out
+    }
+}
+
+/// Cyclic Jacobi eigendecomposition of a small symmetric `n × n` matrix (`n <= 32`).
+/// Returns `(eigenvalues, eigenvectors)` with column `j` of `eigenvectors` matching
+/// `eigenvalues[j]`, or `None` when the matrix is non-square, larger than 32, or non-finite.
+pub fn symmetric_eigen(a: &Mat) -> Option<(Vec<f64>, Mat)> {
+    let n = a.rows;
+    if a.cols != n || n > 32 || a.data.len() != n * n || a.data.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut m = a.clone();
+    for i in 0..n {
+        for j in i + 1..n {
+            let avg = 0.5 * (m.get(i, j) + m.get(j, i));
+            m.set(i, j, avg);
+            m.set(j, i, avg);
+        }
+    }
+    let mut v = Mat::zeros(n, n);
+    for i in 0..n {
+        v.set(i, i, 1.0);
+    }
+    if n <= 1 {
+        let evals = if n == 1 { vec![m.get(0, 0)] } else { Vec::new() };
+        return Some((evals, v));
+    }
+    for _sweep in 0..64 {
+        let mut max_diag = 0.0_f64;
+        let mut max_off = 0.0_f64;
+        for i in 0..n {
+            max_diag = max_diag.max(m.get(i, i).abs());
+            for j in i + 1..n {
+                max_off = max_off.max(m.get(i, j).abs());
+            }
+        }
+        if max_off <= 1e-15 * max_diag.max(1e-30) {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = m.get(p, q);
+                if apq.abs() <= 1e-15 * max_diag.max(1e-30) {
+                    continue;
+                }
+                let app = m.get(p, p);
+                let aqq = m.get(q, q);
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = if tau >= 0.0 { 1.0 / (tau + (1.0 + tau * tau).sqrt()) } else { -1.0 / (-tau + (1.0 + tau * tau).sqrt()) };
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = t * c;
+                let h = s / (1.0 + c);
+
+                m.set(p, q, 0.0);
+                m.set(q, p, 0.0);
+                m.set(p, p, app - t * apq);
+                m.set(q, q, aqq + t * apq);
+                for r in 0..n {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let arp = m.get(r, p);
+                    let arq = m.get(r, q);
+                    let nrp = arp - s * (arq + h * arp);
+                    let nrq = arq + s * (arp - h * arq);
+                    m.set(r, p, nrp);
+                    m.set(p, r, nrp);
+                    m.set(r, q, nrq);
+                    m.set(q, r, nrq);
+                }
+                for r in 0..n {
+                    let vrp = v.get(r, p);
+                    let vrq = v.get(r, q);
+                    v.set(r, p, vrp - s * (vrq + h * vrp));
+                    v.set(r, q, vrq + s * (vrp - h * vrq));
+                }
+            }
+        }
+    }
+    let evals: Vec<f64> = (0..n).map(|i| m.get(i, i)).collect();
+    if !evals.iter().all(|x| x.is_finite()) || !v.data.iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some((evals, v))
 }
 
 /// One vector of `j`'s null space that mixes all of it: the sum of the null-space basis vectors
@@ -716,5 +823,69 @@ mod tests {
             let (new, old) = assert_reduces_as_dense(&a, 1e-7, f64::INFINITY, true);
             println!("| {name} | {old} | {new} | {:.1}x |", old as f64 / new.max(1) as f64);
         }
+    }
+
+    #[test]
+    fn null_basis_spans_free_columns() {
+        let mut j = Mat::zeros(2, 4);
+        j.set(0, 0, 1.0);
+        j.set(0, 1, 2.0);
+        j.set(1, 2, 1.0);
+        j.set(1, 3, -3.0);
+        let basis = Reduced::of(&j, 1e-7).null_basis();
+        assert_eq!(basis.len(), 2);
+        for v in &basis {
+            for r in 0..j.rows {
+                let s: f64 = (0..j.cols).map(|c| j.get(r, c) * v[c]).sum();
+                assert!(s.abs() < 1e-12, "not in null space: {v:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn symmetric_eigen_handles_small_and_hostile_matrices() {
+        assert_eq!(symmetric_eigen(&Mat::zeros(0, 0)).unwrap().0, Vec::<f64>::new());
+        let mut m1 = Mat::zeros(1, 1);
+        m1.set(0, 0, -3.5);
+        let (e1, v1) = symmetric_eigen(&m1).unwrap();
+        assert_eq!(e1, vec![-3.5]);
+        assert_eq!(v1.get(0, 0), 1.0);
+
+        let mut m2 = Mat::zeros(2, 2);
+        m2.set(0, 0, 2.0);
+        m2.set(0, 1, 1.0);
+        m2.set(1, 0, 1.0);
+        m2.set(1, 1, 2.0);
+        let (mut e2, v2) = symmetric_eigen(&m2).unwrap();
+        e2.sort_by(f64::total_cmp);
+        assert!((e2[0] - 1.0).abs() < 1e-12 && (e2[1] - 3.0).abs() < 1e-12);
+        let (evals2, _) = symmetric_eigen(&m2).unwrap();
+        for (col, &eval) in evals2.iter().enumerate() {
+            for r in 0..2 {
+                let prod = (0..2).map(|c| m2.get(r, c) * v2.get(c, col)).sum::<f64>();
+                assert!((prod - eval * v2.get(r, col)).abs() < 1e-12);
+            }
+        }
+
+        // 4x4 repeated eigenvalues and indefinite eigenvalues.
+        let mut m4 = Mat::zeros(4, 4);
+        for i in 0..4 {
+            m4.set(i, i, if i < 2 { 5.0 } else { -2.0 });
+        }
+        m4.set(0, 1, 0.0);
+        m4.set(2, 3, 1.0);
+        m4.set(3, 2, 1.0);
+        let (mut e4, _) = symmetric_eigen(&m4).unwrap();
+        e4.sort_by(f64::total_cmp);
+        assert!((e4[0] + 3.0).abs() < 1e-12);
+        assert!((e4[1] + 1.0).abs() < 1e-12);
+        assert!((e4[2] - 5.0).abs() < 1e-12);
+        assert!((e4[3] - 5.0).abs() < 1e-12);
+
+        assert!(symmetric_eigen(&Mat::zeros(2, 3)).is_none());
+        assert!(symmetric_eigen(&Mat::zeros(33, 33)).is_none());
+        let mut nan_m = Mat::zeros(2, 2);
+        nan_m.set(0, 0, f64::NAN);
+        assert!(symmetric_eigen(&nan_m).is_none());
     }
 }

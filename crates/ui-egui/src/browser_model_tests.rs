@@ -209,6 +209,46 @@ fn a_face_picked_in_the_viewport_opens_the_browser_to_its_placements_body() {
     );
 }
 
+/// #42105: with "Open rows to what is picked in the view" off in the Browser's ⋯ menu, a face or a
+/// component picked in the view leaves every row as it was, closed or open, and nothing scrolls. The
+/// closed placement that holds the pick is marked, and Find in Browser still opens it.
+#[test]
+fn a_pick_in_the_viewport_leaves_the_rows_when_the_option_is_off() {
+    let (mut h, _, occurrence) = fixture();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence":occurrence,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let second = super::model_placement(&mut h.app, &[copy]).unwrap().bodies[0].world.clone();
+    h.app.ui.show_browser = true;
+    let (one, two) = (super::occurrence_key(&[occurrence]), super::occurrence_key(&[copy]));
+    super::set_open(&mut h.app, &one, true, true);
+    super::set_open(&mut h.app, &two, true, false);
+    let toggle = |h: &Harness| super::menu_toggles(&h.app).into_iter().find(|(id, ..)| *id == "open-to-pick").unwrap();
+    assert_eq!(toggle(&h), ("open-to-pick", "prefs.browser_open_to_pick", true), "on by default, as before");
+    super::menu_action(&mut h.app, "open-to-pick").unwrap();
+    assert!(!toggle(&h).2 && !h.app.preferences.browser_open_to_pick, "a click turns it off");
+    h.frames(2);
+    let drawn = |h: &Harness| h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone();
+    let rows = drawn(&h);
+    assert!(!rows.contains(&format!("b:{second}")), "the second placement is closed");
+
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
+    for pick in [face, Sel::Occurrence { path: vec![copy] }] {
+        crate::viewport::select(&mut h.app, Some(pick.clone()), false, false);
+        assert_eq!(h.app.session.selection, std::slice::from_ref(&pick), "picked all the same");
+        assert!(h.app.tree.reveal.is_none() && h.app.tree.reveal_occurrence.is_none(), "nothing to scroll to: {pick:?}");
+        h.frames(3);
+        assert_eq!(drawn(&h), rows, "the rows stay as they were: {pick:?}");
+    }
+    // The row that holds a picked face's body is marked, closed as it is.
+    let face = Sel::Face { body: second.clone(), index: 0, point: cad_values::Vec3::new(55.0, 5.0, 10.0) };
+    crate::viewport::select(&mut h.app, Some(face), false, false);
+    h.frames(2);
+    assert!(super::Lit::of(&mut h.app).paths.contains(&vec![copy]), "the closed placement is marked");
+
+    super::reveal_body(&mut h.app, &second);
+    h.frames(3);
+    assert!(drawn(&h).contains(&format!("b:{second}")), "Find in Browser opens it");
+}
+
 /// #8768: by default the Browser's folders start open, as before, and placements as "Components
 /// start open" says (#9274): with it on, a placement lists its body at once. Browser rows start
 /// closed (Preferences › Layout) closes the rows nobody opened, placements too whatever
@@ -1488,4 +1528,51 @@ fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     assert_eq!(super::Lit::of(&mut h.app).paths, std::slice::from_ref(&path));
     h.frames(2);
     assert!(h.app.tree.reveal_occurrence.is_none());
+}
+
+/// A right-click on a row outside the selection acts on that row alone: the design row, picked
+/// before, lets go, so a body's Move/Copy and V, on its row or on a part's, do not reach every
+/// body of the design.
+#[test]
+fn a_right_click_on_an_unpicked_row_lets_go_of_the_picked_design_row() {
+    use crate::context_menu::{Target, entries, run_item};
+    for (part, hide) in [(false, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        two_bodies(&mut h);
+        let row = if part {
+            h.app.run("component.from_bodies", json!({"bodies": ["Left"]})).unwrap();
+            format!("row:occurrence:{}", h.app.session.doc.occurrences.last().unwrap().id)
+        } else {
+            "row:Left".into()
+        };
+        h.frames(3);
+        click(&mut h, "row:Untitled");
+        assert_eq!(h.app.tree.picked_components, vec![0]);
+        let at = crate::scenario::handle_at(&row).unwrap_or_else(|| panic!("{row} is not drawn"));
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            h.frame_with(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        h.frames(4);
+        assert_eq!(h.app.session.selection.len(), 1, "{row}: the right-click selects the row");
+        if hide {
+            crate::context_menu::close(&mut h.app);
+            h.frames(2);
+            crate::keymap::press(&mut h.app, "V", false);
+            h.frames(2);
+            let right = h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Right");
+            assert!(!right, "{row}: V leaves the body that was not clicked: {:?}", h.app.session.visibility.hidden_bodies);
+        } else {
+            let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+            run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+            assert_eq!(move_bodies(&h.app), ["Left"], "Move/Copy takes the right-clicked body only");
+        }
+    }
 }
