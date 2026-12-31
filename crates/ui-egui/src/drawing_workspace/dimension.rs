@@ -36,10 +36,12 @@ use solidcraft_engine::drawing_scene::{CentreHit, CentreObject};
 use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{
+        Document,
         drawing::{
             dimension::{EdgePick, RoundFace},
             flat_ref::FlatRef,
         },
+        expr::Kind,
         ids,
     },
     geom::{PlaneGeom, Seg2Geom, Vec2Geom, Vec3Geom},
@@ -47,11 +49,10 @@ use solidcraft_engine::{
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use super::edge_pick::{
-    Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered, hovered_with_flat, paint_pick, pick, pick_with_flat, with_outline, with_traced,
-};
+use super::edge_pick::{Of, Picked, RELAYOUT_PX, Shape, at_scale, hovered_with_flat, paint_pick, pick_with_flat, with_outline, with_traced};
 use crate::{
     SolveApp,
+    dim_view::DimensionOrientation,
     drawing_sheet_page::{OnScreen, text_snap::TextSnap},
     ui_kit::{self, Button},
 };
@@ -192,8 +193,8 @@ impl CentreDraft {
     /// What `drawing.dimension.add` takes for the picks with the pointer at `at`, or none while
     /// they make nothing yet. A pitch circle alone: its PCD, the text where the pointer is, its
     /// leader turned to it, as a radius's is. Two ends: the distance between them, its line through
-    /// the pointer; square to a line, or between two points horizontal, vertical or aligned by where
-    /// the pointer is ([`linear_axis`]), on the view's own axes.
+    /// the pointer; square to a line, or between two points the way the tool's [`Lock`] says, on the
+    /// view's own axes.
     fn params(&self, app: &SolveApp, at: Vec2) -> Option<Value> {
         let view = ids::encode(self.view);
         let Some(second) = &self.second else {
@@ -225,8 +226,8 @@ impl CentreDraft {
         }
         let (a, b) = (self.first.end(app, self.view)?, second.end(app, self.view)?);
         let direction = match (self.first.point_on_view(), second.point_on_view()) {
-            (Some(p), Some(q)) => axis_name(linear_axis(p, q, turn.back(at))),
-            _ => "aligned",
+            (Some(p), Some(q)) => lock(app).direction(&app.session.doc, p, q, turn.back(at))?,
+            _ => json!("aligned"),
         };
         Some(json!({"view": view, "kind": {"centres": {"a": a, "b": b, "direction": direction}}, "line_through_mm": [at.x, at.y]}))
     }
@@ -310,9 +311,10 @@ pub(crate) fn cycle_pick(app: &mut SolveApp) -> bool {
 
 /// The second end a click at `point` takes for `draft`, on its view: a centre annotation, nearer
 /// than the model line there or as near ([`centre_at`]), other than the first; else the model line,
-/// when it makes an end ([`CentrePicked::end`]).
+/// when it makes an end ([`CentrePicked::end`]). The line is the one the tool's other picks take, so
+/// the covered one with "Prefer hidden lines" ticked ([`pick_with_flat`]).
 fn second_end(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draft: &CentreDraft) -> Option<CentrePicked> {
-    let line = match pick(app, sheet, point, band, true) {
+    let line = match pick_with_flat(app, sheet, point, band, true) {
         Ok(line) => line,
         Err(error) => {
             app.set_status(error, true);
@@ -356,13 +358,17 @@ fn on_centre(
                         return None;
                     }
                 }
+                None if draft.second.is_some() => app.set_status(tr!("ui.drawing_dimension_tool.measures_nothing"), true),
                 None => app.set_status(tr!("ui.drawing_dimension_tool.second"), true),
             },
         }
     }
     if draft.second.is_none() {
-        let line = hovered(app, at, sheet, point, band, true).filter(|(view, _)| *view == draft.view);
-        match hovered_centre(app, at, sheet, point, band, line.as_ref().map(|(_, edge)| edge.stroke.as_slice())) {
+        let line = hovered_with_flat(app, at, sheet, point, band, true).filter(|(view, _)| *view == draft.view);
+        let stroke = line.as_ref().map(|(_, edge)| edge.stroke.as_slice());
+        // Pick edge takes only an edge.
+        let centre = if lock(app).picking_edge { None } else { hovered_centre(app, at, sheet, point, band, stroke) };
+        match centre {
             Some(hit) if hit.view == draft.view => paint_pick(painter, at, Shape::Other, &hit.path),
             _ => {
                 if let Some((_, edge)) = line {
@@ -673,6 +679,112 @@ fn across_axis(dir: Vec2) -> (Value, Vec2) {
     }
 }
 
+/// Which way the tool's linear dimensions measure, kept from one dimension to the next until it is
+/// changed, as the sketch's Dimension tool keeps its choice (#32740). It applies where Auto would
+/// read the pointer: an edge's length, and the distance between two centres or two circles' sides.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Lock {
+    /// The sketch tool's choice, the same rule ([`DimensionOrientation::axis`]); unused while
+    /// `rotated`.
+    orientation: DimensionOrientation,
+    /// Along a way on the view of the user's: the typed `angle`, or the edge picked for it.
+    rotated: bool,
+    /// The angle from the view's horizontal, anticlockwise: a number in degrees, a parameter or a
+    /// formula.
+    angle: String,
+    /// The run of the edge "Pick edge" took, on the view's own axes; typing an angle drops it.
+    along: Option<Vec2>,
+    /// The next click on a straight edge sets the way along it, instead of picking it.
+    picking_edge: bool,
+}
+
+impl Lock {
+    /// The `direction` a linear dimension between `a` and `b` takes with its text at `at`, all on the
+    /// view's own axes: Auto reads the pointer as the sketch tool does; Rotated runs along its way.
+    fn direction(&self, doc: &Document, a: Vec2, b: Vec2, at: Vec2) -> Option<Value> {
+        self.direction_by(doc, || linear_axis(a, b, at))
+    }
+
+    /// [`Lock::direction`] with Auto's axis from `auto`.
+    fn direction_by(&self, doc: &Document, auto: impl FnOnce() -> LinearAxis) -> Option<Value> {
+        if self.rotated {
+            let way = self.rotation(doc)?;
+            return Some(json!({"along": [way.x, way.y]}));
+        }
+        Some(json!(axis_name(self.orientation.axis(auto))))
+    }
+
+    /// The `direction` between two circles of centres `a` and `b` that ends on their sides, with the
+    /// unit way it runs along on the view's own axes: [`Lock::direction`], but an outermost point
+    /// needs a way of its own, so aligned is given as the way from `a` to `b`.
+    fn way(&self, doc: &Document, a: Vec2, b: Vec2, at: Vec2) -> Option<(Value, Vec2)> {
+        let way = if self.rotated {
+            line_direction(Vec2::ZERO, self.rotation(doc)?)?
+        } else {
+            match self.orientation.axis(|| linear_axis(a, b, at)) {
+                LinearAxis::Horizontal => return Some((json!("horizontal"), Vec2::new(1.0, 0.0))),
+                LinearAxis::Vertical => return Some((json!("vertical"), Vec2::new(0.0, 1.0))),
+                LinearAxis::Aligned => line_direction(a, b)?,
+            }
+        };
+        Some((json!({"along": [way.x, way.y]}), way))
+    }
+
+    /// Rotated's way on the view: the picked edge's run, else the unit way at the typed angle, which
+    /// is 0 while the field is empty; `None` when what is typed isn't an angle.
+    fn rotation(&self, doc: &Document) -> Option<Vec2> {
+        if self.along.is_some() {
+            return self.along;
+        }
+        // The field keeps no expression, so `name = value` defines nothing here (#4071).
+        crate::length_input::no_definition(&self.angle, "").ok()?;
+        crate::length_input::eval_or_zero(doc, &self.angle, Kind::Angle).ok().map(Vec2::from_angle)
+    }
+}
+
+/// The open drawing tool's lock, for the card and the tests.
+pub(crate) fn lock(app: &SolveApp) -> &Lock {
+    &app.drawing_workspace.dimension_lock
+}
+
+/// Changes the lock and lays the open dimension's preview out again at once.
+fn set_lock(app: &mut SolveApp, lock: Lock) {
+    if app.drawing_workspace.dimension_lock != lock {
+        app.drawing_workspace.dimension_lock = lock;
+        if let Some(draft) = app.drawing_workspace.dimension.as_mut() {
+            draft.preview = None;
+        }
+        if let Some(draft) = app.drawing_workspace.dimension_centre.as_mut() {
+            draft.preview = None;
+        }
+    }
+}
+
+/// Ends Pick edge, as putting the tool away does: the next time the tool starts, a click picks. The
+/// way it measures stays.
+pub(super) fn stop_picking_edge(app: &mut SolveApp) {
+    app.drawing_workspace.dimension_lock.picking_edge = false;
+}
+
+/// Locks the tool to `orientation`, as its card's choice does.
+pub(crate) fn set_orientation(app: &mut SolveApp, orientation: DimensionOrientation) {
+    let lock = Lock { orientation, rotated: false, picking_edge: false, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
+/// Locks the tool to Rotated at `angle`, as the card's choice and its Angle field do.
+pub(crate) fn set_rotated(app: &mut SolveApp, angle: &str) {
+    let lock = Lock { rotated: true, angle: angle.into(), along: None, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
+/// The card's Rotated choice: the angle typed before, or 0 the first time, so the field never opens
+/// empty.
+pub(crate) fn choose_rotated(app: &mut SolveApp) {
+    let angle = lock(app).angle.trim().to_owned();
+    set_rotated(app, if angle.is_empty() { "0" } else { &angle });
+}
+
 fn axis_name(axis: LinearAxis) -> &'static str {
     match axis {
         LinearAxis::Aligned => "aligned",
@@ -707,18 +819,20 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 ///
 /// `at` is on the sheet, as the picks of view `view` are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
+/// A length or a distance between centres measures as the tool's [`Lock`] says.
 pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
+    let lock = &app.drawing_workspace.dimension_lock;
     if picks.iter().any(Picked::is_outline) {
         return outline_kind(picks, at);
     }
     if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
-        return flat_kind(picks, at);
+        return flat_kind(&app.session.doc, lock, picks, at);
     }
     Some(match picks {
         [one] => match one.on_view() {
-            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
+            Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": lock.direction(&app.session.doc, a, b, at)?}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
             Shape::Ellipse(_) | Shape::Other => return None,
         },
@@ -741,11 +855,12 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                 json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
             (a, b) if is_round(a) && is_round(b) && first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
-                let direction = match (paper_centre(a), paper_centre(b)) {
-                    (Some(c), Some(d)) => axis_name(linear_axis(c, d, at)),
-                    _ => "aligned",
+                // Auto needs both centres on paper to read the pointer; a chosen direction needs none.
+                let auto = || match (paper_centre(a), paper_centre(b)) {
+                    (Some(c), Some(d)) => linear_axis(c, d, at),
+                    _ => LinearAxis::Aligned,
                 };
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": direction}})
+                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": lock.direction_by(&app.session.doc, auto)?}})
             }
             _ => return None,
         },
@@ -851,14 +966,7 @@ fn side_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, far: bool) -
         (Shape::Round(c), Shape::Straight(on)) => from_line(second, on, first, c),
         (Shape::Round(c), Shape::Round(d)) => {
             let at = first.turn.back(at);
-            let (direction, axis) = match linear_axis(c, d, at) {
-                LinearAxis::Horizontal => (json!("horizontal"), Vec2::new(1.0, 0.0)),
-                LinearAxis::Vertical => (json!("vertical"), Vec2::new(0.0, 1.0)),
-                LinearAxis::Aligned => {
-                    let n = line_direction(c, d)?;
-                    (json!({"along": [n.x, n.y]}), n)
-                }
-            };
+            let (direction, axis) = lock(app).way(&app.session.doc, c, d, at)?;
             let ahead = along(d - c, axis) >= 0.0;
             let a = first.extreme(app, view, axis, ahead != far)?;
             let b = second.extreme(app, view, axis, ahead == far)?;
@@ -923,24 +1031,77 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
+/// The card's direction lock (#32740): the sketch tool's four choices, in its words and order, then
+/// Rotated with its Angle field and Pick edge button. A change shows in the preview at once.
+fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let current = lock(app).clone();
+    let mut options: Vec<&str> = DimensionOrientation::ALL.iter().map(|choice| app.tr_by_id(choice.label_id())).collect();
+    options.push(tr!("ui.drawing_dimension_tool.rotated"));
+    let mut selected = if current.rotated {
+        DimensionOrientation::ALL.len()
+    } else {
+        DimensionOrientation::ALL.iter().position(|choice| *choice == current.orientation).unwrap_or(0)
+    };
+    let mut changed = false;
+    ui_kit::row(ui, app.tr_by_id("sketch.dimension_orientation"), |ui| {
+        changed = ui_kit::dropdown(ui, "drawing_dimension_orientation", &mut selected, &options).changed();
+    });
+    if changed {
+        match DimensionOrientation::ALL.get(selected) {
+            Some(choice) => set_orientation(app, *choice),
+            None => choose_rotated(app),
+        }
+    }
+    if !lock(app).rotated {
+        return;
+    }
+    let (mut angle, picking) = (lock(app).angle.clone(), lock(app).picking_edge);
+    let typed = angle.clone();
+    ui_kit::row(ui, tr!("ui.drawing_dimension_tool.angle"), |ui| {
+        ui_kit::field(ui, &mut angle);
+    });
+    if angle != typed {
+        set_rotated(app, &angle);
+    }
+    let style = if picking { Button::SmallSelected } else { Button::Small };
+    if ui_kit::button(ui, tr!("ui.drawing_dimension_tool.pick_edge"), style).clicked() {
+        let lock = Lock { picking_edge: !picking, ..lock(app).clone() };
+        set_lock(app, lock);
+    }
+    if lock(app).picking_edge {
+        ui_kit::text(ui, tr!("ui.drawing_dimension_tool.pick_edge_hint"), ui_kit::Text::Note("ui.drawing_dimension_tool.pick_edge_hint"));
+    } else if lock(app).rotation(&app.session.doc).is_none() {
+        ui_kit::text(ui, tr!("ui.drawing_dimension_tool.not_an_angle"), ui_kit::Text::Error("ui.drawing_dimension_tool.not_an_angle"));
+    }
+}
+
+/// Rotated along `run`, a picked edge's run on the view's own axes, exactly; the Angle field shows
+/// its angle in degrees.
+fn take_edge(app: &mut SolveApp, run: Vec2) {
+    let degrees = run.angle().to_degrees();
+    let lock = Lock { rotated: true, angle: format!("{degrees:.4}"), along: Some(run), picking_edge: false, ..lock(app).clone() };
+    set_lock(app, lock);
+}
+
 /// The `kind` picks on a flat pattern view make (#19754), with the pointer at `at` on the view's own
 /// axes: one straight edge or bend line is its length, one round cut-out its diameter; two places
 /// the distance between them: across two parallel lines, square to a line from a hole, or between
-/// two holes along the axis the pointer is off them. Two lines at an angle measure nothing.
-fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
+/// two holes. A length and the distance between two holes run as `lock` says, as on any view; with
+/// Auto, along the axis the pointer is off them. Two lines at an angle measure nothing.
+fn flat_kind(doc: &Document, lock: &Lock, picks: &[Picked], at: Vec2) -> Option<Value> {
     match picks {
         [one] => match (&one.of, one.on_view()) {
             (Of::Flat(FlatRef::Hole { .. }), _) => Some(json!({"flat_radial": {"hole": one.flat_place()?}})),
             (Of::Flat(_), Shape::Straight([a, b])) => {
-                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": axis_name(linear_axis(a, b, at))}}))
+                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": lock.direction(doc, a, b, at)?}}))
             }
             _ => None,
         },
         [first, second] => {
             let direction = match (first.on_view(), second.on_view()) {
-                (Shape::Round(c), Shape::Round(d)) => axis_name(linear_axis(c, d, at)),
+                (Shape::Round(c), Shape::Round(d)) => lock.direction(doc, c, d, at)?,
                 (Shape::Straight(a), Shape::Straight(b)) if smaller_angle(a, b).is_some() => return None,
-                _ => "aligned",
+                _ => json!("aligned"),
             };
             Some(json!({"flat_distance": {"a": first.flat_place()?, "b": second.flat_place()?, "direction": direction}}))
         }
@@ -973,6 +1134,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.drawing_workspace.dimension.as_ref().filter(|draft| !(slots && slot_centres) && draft.offers_round_end(app)).map(|draft| draft.round_end);
     let close = super::inset(ui, |ui| {
         ui_kit::text(ui, &text, ui_kit::Text::Note(key));
+        lock_rows(app, ui);
         ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.prefer_hidden"), &mut app.drawing_workspace.prefer_hidden_dimension);
         if straight && ui_kit::checkbox(ui, tr!("ui.drawing_dimension_tool.overall"), &mut overall).changed() {
             set_overall(app, overall);
@@ -1100,7 +1262,7 @@ impl Draft {
 fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
     let Some(params) = params_for(app, draft, at) else {
         // A side an arc doesn't reach is said before the click, as the engine's refusals are.
-        if draft.round_end == RoundEnd::Centre {
+        if !misses_side(app, draft, at) {
             return None;
         }
         return Some(Preview { at, marks: None, refused: Some(tr!("ui.drawing_dimension_tool.side_missing").to_string()) });
@@ -1117,13 +1279,28 @@ fn laid_out(app: &SolveApp, params: &Value, at: Vec2) -> Preview {
     }
 }
 
+/// Whether the draft makes nothing because an arc doesn't reach the side chosen: from the centre the
+/// same picks make a dimension. An angle the lock can't read isn't that; the card says so itself.
+fn misses_side(app: &SolveApp, draft: &Draft, at: Vec2) -> bool {
+    draft.round_end != RoundEnd::Centre && made_kind(app, draft.view, &draft.picks, at, RoundEnd::Centre).is_some()
+}
+
+/// [`dimensionable`], whichever way the lock has it measure: a Rotated angle that can't be read yet
+/// doesn't refuse a second pick.
+fn dimensionable_either_way(app: &mut SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Vec<Picked>> {
+    let lock = std::mem::take(&mut app.drawing_workspace.dimension_lock);
+    let picks = dimensionable(app, view, picks, at);
+    app.drawing_workspace.dimension_lock = lock;
+    picks
+}
+
 /// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the
 /// status bar says why and the picks stay. Whether it was added.
 fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
     let Some(params) = params_for(app, draft, at) else {
         let why = if draft.waits_for_second() {
             tr!("ui.drawing_dimension_tool.second")
-        } else if draft.round_end != RoundEnd::Centre {
+        } else if misses_side(app, draft, at) {
             tr!("ui.drawing_dimension_tool.side_missing")
         } else {
             tr!("ui.drawing_dimension_tool.measures_nothing")
@@ -1165,6 +1342,21 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let Clicks { clicked, .. } = clicks;
     let free = painter.ctx().input(|input| input.modifiers.alt);
     let revision = app.session.revision;
+    // With Pick edge on, the click sets the Rotated way along a straight edge instead of picking it,
+    // whatever is picked so far.
+    let picking = lock(app).picking_edge;
+    if clicked && picking {
+        match pick_with_flat(app, sheet, point, band, true) {
+            Ok(Some((_, edge))) => match edge.on_view() {
+                Shape::Straight([a, b]) if a != b => take_edge(app, b - a),
+                _ => app.set_status(tr!("ui.drawing_dimension_tool.not_straight"), true),
+            },
+            Ok(None) => {}
+            Err(error) => app.set_status(error, true),
+        }
+        painter.ctx().request_repaint();
+        return;
+    }
     if let Some(centre) = app.drawing_workspace.dimension_centre.take().filter(|centre| centre.sheet == sheet && centre.revision == revision) {
         app.drawing_workspace.dimension_centre = on_centre(app, painter, at, (sheet, point, band), clicked, centre);
         return;
@@ -1272,7 +1464,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
                 picks.push(picked);
-                if let Some(picks) = dimensionable(app, d.view, &picks, point) {
+                if let Some(picks) = dimensionable_either_way(app, d.view, &picks, point) {
                     d.picks = picks;
                     d.preview = None;
                 } else {
@@ -1294,8 +1486,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let more = draft.as_ref().is_none_or(|draft| draft.picks.len() < 2);
     let line = hovered_with_flat(app, at, sheet, point, band, more);
     // Before the first pick, or with one line picked, a centre annotation of its view a click would
-    // take instead is shaded instead.
-    let lone = draft.as_ref().is_none_or(|d| d.picks.len() == 1);
+    // take instead is shaded instead; Pick edge takes only an edge.
+    let lone = !picking && draft.as_ref().is_none_or(|d| d.picks.len() == 1);
     let centre = if lone { hovered_centre(app, at, sheet, point, band, line.as_ref().map(|(_, edge)| edge.stroke.as_slice())) } else { None };
     if let Some(hit) = centre.filter(|hit| draft.as_ref().is_none_or(|d| d.view == hit.view)) {
         paint_pick(painter, at, Shape::Other, &hit.path);
@@ -1353,6 +1545,12 @@ pub(crate) fn picked_centres(app: &SolveApp) -> Vec<Option<CentreObject>> {
         CentrePicked::Model(_) => None,
     };
     std::iter::once(&draft.first).chain(&draft.second).map(of).collect()
+}
+
+/// Sets the tool panel's "Prefer hidden lines", for tests.
+#[cfg(test)]
+pub(crate) fn set_prefer_hidden(app: &mut SolveApp, on: bool) {
+    app.drawing_workspace.prefer_hidden_dimension = on;
 }
 
 /// The picks so far, for tests: their shapes on paper.
@@ -1811,6 +2009,158 @@ mod tests {
         }
     }
 
+    /// The card's lock between two tilted circles, one of them an arc on paper whose centre can't be
+    /// read there (#33120): Horizontal, Vertical and Rotated measure the way they say, and Auto the
+    /// aligned distance, though the pointer is where it reads two centres on paper as level.
+    #[test]
+    fn the_lock_applies_to_a_circle_whose_centre_cannot_be_read_on_paper() {
+        let mut s = solidcraft_engine_app::session();
+        let (low, high) = (Vec3::new(30.0, 20.0, 10.0), Vec3::new(50.0, 20.0, 30.0));
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 10, "base": [30, 20, 0], "axis": "Z", "body_name": "Low"})).unwrap();
+        let above = json!({"radius": 8, "height": 10, "base": [50, 20, 30], "axis": "Z", "body_name": "High", "operation": "new"});
+        s.execute("solid.cylinder", &above).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let at = json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [200, 150]});
+        s.execute("drawing.view.base", &at).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let d = &app.session.doc.drawings[0];
+        let (sheet, id) = (d.sheets[0].id, d.views[0].id);
+        let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+        let seen = d.resolve_view(id).unwrap();
+        let frame = solidcraft_engine::drawing_view::view_frame(&seen, &on.extents, d.view_centre(id).unwrap(), "test").unwrap();
+        // The lower body's top rim and the upper one's bottom rim, each picked at its place nearest the viewer.
+        let sight = seen.basis.normal();
+        let near_side = Vec3::new(sight.x, sight.y, 0.0) * (8.0 / sight.x.det_hypot(sight.y));
+        let mut rim = |centre: Vec3| {
+            let picked = pick(&mut app, sheet, frame.to_paper(centre + near_side), 0.5, true).unwrap().unwrap().1;
+            let shape = centre_round(&app, &picked).unwrap_or_else(|| panic!("a tilted circle: {picked:?}"));
+            Picked { shape, ..picked }
+        };
+        let picks = vec![rim(low), rim(high)];
+        assert_eq!(picks[1].shape, Shape::Ellipse(None), "the upper rim is an arc on paper");
+        let apart = frame.to_paper(high) - frame.to_paper(low);
+        let pointer = frame.to_paper(low) + apart * 0.5 + Vec2::new(0.0, 60.0);
+        let revision = app.session.revision;
+        let draft =
+            Draft { sheet, revision, view: id, picks, overall: false, slot_centres: false, round_end: RoundEnd::Centre, preview: None, snap: None };
+        let measures = |app: &SolveApp, direction: Value, want: f64| {
+            let params = params_for(app, &draft, pointer).unwrap_or_else(|| panic!("no dimension for {direction}"));
+            assert_eq!(params["kind"]["linear"]["direction"], direction);
+            let value = app.session.scratch().execute(COMMAND, &params).unwrap()["value"].as_f64().unwrap();
+            assert!((value.abs() - want.abs()).abs() < 1e-6, "{direction}: got {value}, expected {want}");
+        };
+        measures(&app, json!("aligned"), det::hypot(apart.x, apart.y));
+        set_orientation(&mut app, DimensionOrientation::Horizontal);
+        measures(&app, json!("horizontal"), apart.x);
+        set_orientation(&mut app, DimensionOrientation::Vertical);
+        measures(&app, json!("vertical"), apart.y);
+        set_rotated(&mut app, "30");
+        let way = lock(&app).rotation(&app.session.doc).unwrap();
+        measures(&app, json!({"along": [way.x, way.y]}), along(apart, way));
+    }
+
+    /// The card's lock (#32740), between two holes' centres 30 apart across and 20 up, with the
+    /// pointer where Auto gives the aligned distance:
+    /// - Horizontal gives 30, Vertical 20;
+    /// - Rotated at 30 deg runs along 30 deg;
+    /// - Rotated along the picked chamfer runs along it.
+    ///
+    /// To the holes' far sides, each way reads both radii more (#35223).
+    ///
+    /// The lock outlives a placed dimension and Esc, and Auto follows the pointer again.
+    #[test]
+    fn the_lock_measures_the_way_it_says_and_stays_for_the_next_dimension() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+        for (x, z) in [(20, 10), (50, 30)] {
+            let hole = json!({"radius": 3, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+            s.execute("solid.cylinder", &hole).unwrap();
+        }
+        s.execute("solid.chamfer", &json!({"body": "Plate", "edges": [[80, 5, 40]], "distance": 15})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let at = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        s.execute("drawing.view.base", &at).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        let d = &app.session.doc.drawings[0];
+        let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
+        let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+        let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
+        let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
+        let picks: Vec<Picked> =
+            [(17.0, 10.0), (47.0, 30.0)].iter().map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap().1).collect();
+        let revision = app.session.revision;
+        let ending = |picks: Vec<Picked>, round_end| Draft {
+            sheet,
+            revision,
+            view: id,
+            picks,
+            overall: false,
+            slot_centres: false,
+            round_end,
+            preview: None,
+            snap: None,
+        };
+        let (draft, far) = (ending(picks.clone(), RoundEnd::Centre), ending(picks, RoundEnd::Far));
+        let pointer = paper((30.0, 28.0));
+        let read = |app: &SolveApp, draft: &Draft| {
+            let params = params_for(app, draft, pointer).expect("the holes make a dimension");
+            let value = app.session.scratch().execute(COMMAND, &params).unwrap()["value"].as_f64().unwrap();
+            (params["kind"]["linear"]["direction"].clone(), value.abs())
+        };
+        let measured = |app: &SolveApp| read(app, &draft);
+        let near = |got: f64, want: f64| (got - want).abs() < 1e-6;
+
+        let (direction, value) = measured(&app);
+        assert!(direction == "aligned" && near(value, det::hypot(30.0, 20.0)), "Auto: {direction} {value}");
+        for (choice, name, want) in [(DimensionOrientation::Horizontal, "horizontal", 30.0), (DimensionOrientation::Vertical, "vertical", 20.0)] {
+            set_orientation(&mut app, choice);
+            let (direction, value) = measured(&app);
+            assert!(direction == name && near(value, want), "{name}: {direction} {value}");
+            let (direction, value) = read(&app, &far);
+            assert!(direction == name && near(value, want + 6.0), "{name}, far sides: {direction} {value}");
+        }
+        choose_rotated(&mut app);
+        assert_eq!(lock(&app).angle, "0", "Rotated opens at 0 the first time");
+        set_rotated(&mut app, "");
+        assert!(lock(&app).rotation(&app.session.doc).is_some(), "an emptied field is 0, not an error");
+        assert!(near(measured(&app).1, 30.0), "and measures level");
+        set_rotated(&mut app, "30");
+        choose_rotated(&mut app);
+        assert_eq!(lock(&app).angle, "30", "choosing Rotated again keeps the typed angle");
+        let (direction, value) = measured(&app);
+        let way = (direction["along"][0].as_f64().unwrap(), direction["along"][1].as_f64().unwrap());
+        let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
+        assert!(near(way.0, cos) && near(way.1, sin), "Rotated 30: along {direction}");
+        assert!(near(value, 30.0 * cos + 20.0 * sin), "Rotated 30: {value}");
+        assert!(near(read(&app, &far).1, value + 6.0), "Rotated 30, far sides: {:?}", read(&app, &far));
+        set_rotated(&mut app, "thirty");
+        assert!(params_for(&app, &draft, pointer).is_none(), "an angle that isn't one places nothing");
+        assert!(lock(&app).rotation(&app.session.doc).is_none(), "and the card says so");
+        assert!(preview(&mut app, &far, pointer).is_none(), "which is no arc that stops short of its side");
+        assert!(dimensionable_either_way(&mut app, id, &draft.picks, pointer).is_some(), "a second pick is still taken");
+        assert_eq!(lock(&app).angle, "thirty", "and the typed angle stays to be put right");
+
+        let chamfer = pick(&mut app, sheet, paper((72.0, 33.0)), 1.0, true).unwrap().unwrap().1;
+        let Shape::Straight([a, b]) = chamfer.on_view() else { panic!("the chamfer is straight: {:?}", chamfer.shape) };
+        take_edge(&mut app, b - a);
+        let (direction, value) = measured(&app);
+        assert!(near(value, 10.0 / f64::sqrt(2.0)), "along the chamfer: {direction} {value}");
+        assert!(near(read(&app, &far).1, value + 6.0), "along the chamfer, far sides: {:?}", read(&app, &far));
+        let shown: f64 = lock(&app).angle.parse().unwrap();
+        assert!([45.0, 135.0].iter().any(|want| (shown.abs() - want).abs() < 1e-3), "the field shows the edge's angle: {shown}");
+
+        assert!(place(&mut app, &draft, pointer), "the dimension is placed");
+        clear_picks(&mut app);
+        assert!(lock(&app).rotated && lock(&app).along.is_some(), "the lock stays for the next dimension and after Esc");
+        app.drawing_workspace.dimension_lock.picking_edge = true;
+        super::super::close_panel(&mut app);
+        assert!(!lock(&app).picking_edge, "Pick edge ends with the tool: the next click picks");
+        assert!(lock(&app).rotated && lock(&app).along.is_some(), "and the way it measures stays");
+        set_orientation(&mut app, DimensionOrientation::Auto);
+        assert_eq!(measured(&app).0, "aligned", "Auto follows the pointer again");
+    }
+
     /// The Sample Plate's front view draws its two end lines as the outlines of its rounded corners
     /// (fillets, each a quarter of a cylinder). One alone has no Ø and waits for a second line; the
     /// two give the plate's 80 mm width between them (#27328). A corner's outline with the boss's,
@@ -1963,6 +2313,38 @@ mod tests {
                 let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
                 let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
                 assert!((value - want).abs() < 1e-6, "coped {coped}: got {value}, expected {want}: {kind}");
+            }
+        }
+    }
+
+    /// A post of radius 8 at x = 15 on a 60 x 10 block: it overhangs the block, which splits its
+    /// lower rim. Its sides at x = 7 and 23 are 7 and 23 from the block's left end at x = 0, and 53
+    /// and 37 from its right end at x = 60, whichever is picked first (#33143).
+    #[test]
+    fn an_overhanging_cylinders_outline_measures_with_an_edge_on_either_side() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 30, "base": [15, 5, 10], "operation": "join"})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let (sheet, id) = (app.session.doc.drawings[0].sheets[0].id, app.session.doc.drawings[0].views[0].id);
+        // At 1:1 the part's box (x 0..60, z 0..40) is centred on (200, 150).
+        let place = |x: f64, z: f64| Vec2::new(200.0 + x - 30.0, 150.0 + z - 20.0);
+        let mut picked = |x: f64, z: f64| {
+            let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
+            with_outline(&app, picked_view, picked)
+        };
+        let (near, far, left, right) = (picked(7.0, 25.0), picked(23.0, 25.0), picked(0.0, 5.0), picked(60.0, 5.0));
+        assert!(near.is_outline() && far.is_outline() && !left.is_outline() && !right.is_outline());
+        for (side, edge, want) in [(&near, &left, 7.0), (&far, &left, 23.0), (&near, &right, 53.0), (&far, &right, 37.0)] {
+            for picks in [[side.clone(), edge.clone()], [edge.clone(), side.clone()]] {
+                let kind = made_kind(&app, id, &picks, place(30.0, 60.0), RoundEnd::Centre);
+                let kind = kind.unwrap_or_else(|| panic!("no kind for {want}: {picks:?}"));
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
             }
         }
     }

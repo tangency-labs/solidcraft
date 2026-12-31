@@ -827,23 +827,6 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
-/// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
-/// the other way where the check refuses the result.
-fn settled(
-    a: &Body,
-    b: &Body,
-    op: solidcore_ops::boolean::BooleanOp,
-) -> solidcore_ops::Result<Option<Body>> {
-    solidcore_ops::session::settling_contacts(
-        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
-        |made| match made {
-            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
-            Ok(None) => true,
-            Err(_) => false,
-        },
-    )
-}
-
 /// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
 /// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
 /// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
@@ -883,7 +866,7 @@ fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
             let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
             let case =
                 format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
-            let made = settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let made = common::settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
             let Some(made) = made else {
                 assert_eq!(want, 0.0, "{case}: nothing left");
                 continue;
@@ -939,7 +922,9 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
         let section = [circle([0.0, middle, 1.0], Z, [1.0, 0.0, 0.0], wire)];
         let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
         let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
-        let made = settled(&rod, &coil, BooleanOp::Subtract).unwrap().unwrap();
+        let made = common::settled(&rod, &coil, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let report = made.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{turns} turns: {}", report.text);
         let want = PI * (radius * radius * height - wire * wire * pitch * turns);
@@ -1109,7 +1094,7 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
                     made.map(|b| b.map_or(0.0, |b| b.volume(1e-9).unwrap()))
                 };
                 let general = volume(boolean(rod.copy().unwrap(), coil.copy().unwrap(), op));
-                let got = volume(settled(&rod, &coil, op));
+                let got = volume(common::settled(&rod, &coil, op));
                 assert_eq!(
                     got.as_ref().ok(),
                     general.as_ref().ok(),
@@ -8289,6 +8274,41 @@ fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
     assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
 }
 
+/// A profile edge parallel to the axis at r = 1e-3 leaves a bore of that radius. #31024 reported
+/// that such a body fails its check without opt-in fixes. It has the closed volume and passes
+/// the check, with trims fitted again as well as with the face's own sides.
+#[test]
+fn a_bore_a_thousandth_wide_revolves_without_opt_in_fixes() {
+    use solidcore_ops::session;
+
+    session::set_thread_fixes([]).unwrap();
+    for r in [1e-2, 1e-3, 1e-4] {
+        let p = [
+            [r, 0.0, -90.0],
+            [95.0, 0.0, -20.0],
+            [120.0, 0.0, 0.0],
+            [r, 0.0, 0.0],
+        ];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect();
+        let body = revolve(&profile, [0.0; 3], Z, TAU, true).unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "r={r:e}: {check}");
+        assert!(body.is_manifold_solid().unwrap(), "r={r:e}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r:e}");
+        // two frustums, 70 and 20 high, less the bore, 90 long
+        let want = (PI * 70.0 / 3.0) * (r * r + 95.0 * r + 95.0 * 95.0)
+            + (PI * 20.0 / 3.0) * (95.0 * 95.0 + 95.0 * 120.0 + 120.0 * 120.0)
+            - PI * r * r * 90.0;
+        let volume = body.volume(1e-7).unwrap();
+        assert!(rel(volume, want) < 1e-6, "r={r:e}: {volume} != {want}");
+    }
+}
+
 #[test]
 fn revolve_near_axis_profile_stays_valid_solid() {
     use solidcore_ops::session;
@@ -8370,9 +8390,7 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
     }
 
-    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes
-    // (larger near-axis radii such as r = 1e-3 without `keep_exact_pcurves` are tracked
-    // separately in #31024).
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes.
     session::set_thread_fixes([]).unwrap();
     for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
         let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)

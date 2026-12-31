@@ -33,6 +33,7 @@ pub mod edge_turn;
 )]
 pub mod exact;
 pub mod face;
+pub mod face_ball;
 pub mod face_chart;
 pub mod face_normal_angle;
 mod face_surface;
