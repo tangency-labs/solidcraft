@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_doc::expr::without_formula_marker;
 use solidcraft_geom::Aabb2;
 use solidcraft_sketch::{Analysis, ConstraintKind, CopiedOffsets, CurveKind, LinkKind, LinkSource, Sketch};
 
@@ -82,6 +83,10 @@ pub struct ClipCurve {
 pub struct ClipConstraint {
     pub kind: ConstraintKind,
     pub param: Option<(String, String)>,
+    /// A marked taper's self-contained angle expression, for pasting without the source design's parameters.
+    pub diametral_taper: Option<String>,
+    /// The original constraint of an angle linked to a name in this design.
+    pub named_angle: Option<String>,
     pub driven: bool,
     pub text: Option<Vec2>,
     /// Its tolerance, role and count (RFC 0025), pasted with it.
@@ -92,7 +97,8 @@ pub struct ClipConstraint {
 
 /// An `Equal` constraint between a clipboard curve and an uncopied curve left behind in
 /// [`SketchClip::source_sketch`]. Re-attached on paste back into that sketch while the external
-/// curve still exists by id; dropped on paste into another sketch or design.
+/// curve still exists by id. A line–arc relation is dropped if the pair no longer fits.
+/// Ordinary Equal still rejects incompatible replacements.
 #[derive(Clone, Debug)]
 pub struct ClipExternalEqual {
     /// Index into [`SketchClip::curves`] for the copied curve.
@@ -101,6 +107,8 @@ pub struct ClipExternalEqual {
     pub external_id: String,
     /// `true` when the external curve was `a` in `Equal { a, b }`, `false` when it was `b`.
     pub external_first: bool,
+    /// Keep length along an arc distinct from ordinary Equal even if the external curve changes.
+    pub line_arc: bool,
 }
 
 /// A group whose members were all copied: a paste makes a new group of their copies.
@@ -112,6 +120,8 @@ pub struct ClipGroup {
     pub texts: Vec<usize>,
     /// Its axis, when that was copied too.
     pub axis: Option<usize>,
+    /// Its axis origin and angle when the axis curve itself was not copied.
+    pub pose: Option<(Vec2, f64)>,
     pub scale: solidcraft_sketch::GroupScale,
     pub name: Option<String>,
     /// The constraints it holds, as indices into [`SketchClip::constraints`].
@@ -161,6 +171,29 @@ pub struct SketchClip {
 const ORIGIN: &str = "origin";
 
 impl SketchClip {
+    /// A shared angle can become a taper (or the reverse) between Copy and Paste.
+    /// Follow the source dimension only while it still uses the copied name.
+    fn changed_tapers(&self, doc: &Document) -> BTreeMap<&str, bool> {
+        let mut changed = BTreeMap::new();
+        let Some(source) = self.source_sketch.and_then(|id| sketch_store::read(doc, id).ok()) else { return changed };
+        let named: BTreeMap<_, _> = self.constraints.iter().filter_map(|c| Some((c.named_angle.as_deref()?, c))).collect();
+        if named.is_empty() {
+            return changed;
+        }
+        for c in &source.constraints {
+            let Some((&id, copied)) = named.get_key_value(c.id.as_str()) else { continue };
+            let taper = source.diametral_tapers.contains(id);
+            if taper != copied.diametral_taper.is_some()
+                && let Some((expr, _)) = &copied.param
+                && let Some(current) = c.param.as_deref().and_then(|name| doc.param(name))
+                && without_formula_marker(&current.expr).trim() == without_formula_marker(expr).trim()
+            {
+                changed.insert(id, taper);
+            }
+        }
+        changed
+    }
+
     /// This clipboard as another design pastes it (#9258): at the same sketch coordinates (its
     /// sketch ids mean nothing there), and with nothing that names the copied design's
     /// parameters. A dimension whose expression names a parameter keeps its value, in its unit
@@ -174,6 +207,10 @@ impl SketchClip {
         clip.pastes = 0;
         for c in &mut clip.constraints {
             let Some((expr, unit)) = c.param.as_mut() else { continue };
+            if let Some(taper) = &c.diametral_taper {
+                expr.clone_from(taper);
+                continue;
+            }
             if solidcraft_doc::expr::references(expr).is_empty() {
                 continue;
             }
@@ -269,14 +306,19 @@ fn shown(s: &Session, id: u64) -> Result<Cow<'_, Sketch>> {
     Ok(if solved && !same_curves { Cow::Owned(sk) } else { Cow::Borrowed(stored) })
 }
 
-fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, a: usize, b: usize) -> Option<ClipExternalEqual> {
+fn external_equal(cmap: &BTreeMap<usize, usize>, sk: &Sketch, kind: &ConstraintKind) -> Option<ClipExternalEqual> {
+    let (a, b, line_arc) = match *kind {
+        ConstraintKind::Equal { a, b } => (a, b, false),
+        ConstraintKind::EqualLineArc { a, b } => (a, b, true),
+        _ => return None,
+    };
     let (copied, ext_idx, external_first) = match (cmap.get(&a).copied(), cmap.get(&b).copied()) {
         (Some(copied), None) => (copied, b, false),
         (None, Some(copied)) => (copied, a, true),
         _ => return None,
     };
     let external_id = sk.curves.get(ext_idx)?.id.clone();
-    Some(ClipExternalEqual { copied, external_id, external_first })
+    Some(ClipExternalEqual { copied, external_id, external_first, line_arc })
 }
 
 /// The clipboard copy of the entities `ids` of sketch `id` (`sk`, in `doc`), and what it holds.
@@ -388,12 +430,14 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         }
         if complete && (!group_curves.is_empty() || !group_texts.is_empty()) {
             let axis = sk.curve_index(&b.axis).and_then(|i| cmap.get(&i).copied());
+            let pose = axis.is_none().then(|| sk.group_axis_pose(&b.axis)).flatten();
             whole_groups.push((
                 b,
                 ClipGroup {
                     curves: group_curves,
                     texts: group_texts,
                     axis,
+                    pose,
                     scale: b.scale,
                     name: b.name.clone(),
                     held: Vec::new(),
@@ -441,10 +485,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
                     return Err(bad(cmd, format!("cannot copy a group holding constraint `{}` on a text outline", c.id)));
                 }
             }
-            if !whole
-                && let ConstraintKind::Equal { a, b } = c.kind
-                && let Some(eq) = external_equal(&cmap, sk, a, b)
-            {
+            if !whole && let Some(eq) = external_equal(&cmap, sk, &c.kind) {
                 clip.external_equals.push(eq);
             }
             continue;
@@ -453,10 +494,22 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             Some(x) => (x.expr.clone(), x.unit.clone()),
             None => (format!("{}", kind.value().unwrap_or_default()), if kind.is_angle() { "rad".into() } else { "mm".into() }),
         });
+        let diametral_taper = param.as_ref().filter(|_| sk.diametral_tapers.contains(&c.id)).and_then(|(text, _)| {
+            let source = without_formula_marker(text).trim();
+            let expression = doc.param(source).map_or(source, |p| p.expr.as_str());
+            solidcraft_doc::expr::diametral_taper_ratio(expression).map(|_| expression.to_owned())
+        });
+        let named_angle = if matches!(kind, ConstraintKind::Angle { .. }) && !c.driven && !whole {
+            param.as_ref().filter(|(text, _)| doc.param(without_formula_marker(text).trim()).is_some()).map(|_| c.id.clone())
+        } else {
+            None
+        };
         copied.insert(c.id.as_str(), clip.constraints.len());
         clip.constraints.push(ClipConstraint {
             kind,
             param,
+            diametral_taper,
+            named_angle,
             driven: c.driven,
             text: c.text,
             tolerance: c.tolerance.clone(),
@@ -522,6 +575,11 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("sketch.cut", "params must be an object"));
     }
     let entities = chosen(s, p, "sketch.cut")?;
+    // Said by Cut's own name: its scissors are taken for Trim's (#38965), and the copy this is
+    // built on would answer as `sketch.copy`.
+    if entities.is_empty() {
+        return Err(crate::EngineError::Other("Cut: select sketch curves or points first. To shorten a curve at a crossing, use Trim".into()));
+    }
     let mut q = if p.is_null() { json!({}) } else { p.clone() };
     q["entities"] = json!(entities);
     let out = copy(s, &q)?;
@@ -683,6 +741,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         fresh.points.retain(|q| q.id == ORIGIN);
         fresh.curves.clear();
         fresh.constraints.clear();
+        fresh.diametral_tapers.clear();
         fresh.patterns.clear();
         fresh.groups.clear();
         fresh.links.clear();
@@ -790,6 +849,7 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     }
     // Before the constraints: an offset's dimension is refused without the offset.
     sk.add_copied_offsets(&clip.offsets, &mut ids)?;
+    let changed = clip.changed_tapers(doc);
     let mut cons = Vec::new();
     // Each clipboard constraint's id in the sketch, once pasted.
     let mut pasted: Vec<Option<String>> = Vec::with_capacity(clip.constraints.len());
@@ -805,9 +865,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         {
             output.clone_from(copy);
         }
+        let taper = c.named_angle.as_deref().and_then(|id| changed.get(id)).copied().unwrap_or(c.diametral_taper.is_some());
+        if taper
+            && c.diametral_taper.is_none()
+            && let ConstraintKind::Angle { a, b, .. } = kind
+        {
+            kind = super::sketch::taper_angle(sk, a, b)?.0;
+        }
         // Each pasted dimension gets its own parameter, with the same expression.
         let param = c.param.as_ref().map(|(e, u)| doc.new_model_param(e, u)).transpose()?;
         let id = sk.add_constraint(kind, param)?;
+        if taper {
+            sk.diametral_tapers.insert(id.clone());
+        }
         if let Some(nc) = sk.constraints.last_mut() {
             nc.driven = c.driven;
             nc.text = c.text;
@@ -823,7 +893,12 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             let Some(&copied_idx) = made.get(eq.copied) else { continue };
             let Some(ext_idx) = sk.curve_index(&eq.external_id) else { continue };
             let (a, b) = if eq.external_first { (ext_idx, copied_idx) } else { (copied_idx, ext_idx) };
-            cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
+            let kind = if eq.line_arc { ConstraintKind::EqualLineArc { a, b } } else { ConstraintKind::Equal { a, b } };
+            // A rebuilt projection can keep an arc's id when it becomes a full circle.
+            match sk.add_constraint(kind, None) {
+                Err(solidcraft_sketch::SketchError::WrongKind(..)) if eq.line_arc => continue,
+                result => cons.push(result?),
+            }
         }
     }
     let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
@@ -839,7 +914,14 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         // The copy sits where it was pasted: its place no longer follows the original's expressions.
         exprs.x = None;
         exprs.y = None;
-        let geom = sk.text_source_geometry(&src)?;
+        let frame = clip.groups.iter().find(|b| b.texts.contains(&text_index)).and_then(|b| {
+            b.axis
+                .and_then(|k| made.get(k))
+                .and_then(|i| sk.curves.get(*i))
+                .and_then(|c| sk.group_axis_pose(&c.id))
+                .or_else(|| b.pose.map(|(origin, angle)| (origin + t, angle)))
+        });
+        let geom = sk.text_source_geometry_in_frame(&src, frame)?;
         let link = sk.add_link(LinkKind::Text, src, &geom)?;
         if let Some(flags) = clip.text_construction.get(text_index) {
             for (index, construction) in sk.link_curves(&link).into_iter().zip(flags) {
@@ -860,9 +942,10 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
                 members.extend(tids.iter().cloned());
             }
         }
-        let group = match b.axis.as_ref().and_then(id_of) {
-            Some(axis) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
-            None => sk.make_group(&members, b.scale, None, b.name.clone())?,
+        let group = match (b.axis.as_ref().and_then(id_of), b.pose) {
+            (Some(axis), _) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
+            (None, Some((origin, angle))) => sk.make_group_at(&members, b.scale, origin + t, angle, b.name.clone())?,
+            (None, None) => sk.make_group(&members, b.scale, None, b.name.clone())?,
         };
         let held: Vec<String> = b.held.iter().filter_map(|k| pasted.get(*k).cloned().flatten()).collect();
         sk.set_group_held(&group.group, &held);
