@@ -15482,11 +15482,11 @@ fn uv_piece_in_domain(piece: &BSplineCurve, domain: &Extent2d) -> Result<PieceIn
 }
 
 /// The point of the curve `handle`, trimmed to `trim`, that is measured from the middle of
-/// `edgeuse`'s old edge, and how far it lies from it: the rule by which the curves of an intersection are ranked as the edge's offset, and by which
-/// one left out is compared with the one chosen (`mate_edges`). The middle of the trimmed
-/// interval is measured; for a standalone closed edge ([`is_standalone_closed_edge`], its seam
-/// phase unpinned) and a trim closed within `tol`, the trimmed curve's nearest point, the middle
-/// where that point is not found.
+/// `edgeuse`'s old edge, and how far it lies from it: the rule by which the curves of an
+/// intersection are ranked as the edge's offset, and by which one left out is compared with the
+/// one chosen (`mate_edges`). The middle of the trimmed interval is measured; for a standalone
+/// closed edge ([`is_standalone_closed_edge`], its seam phase unpinned) and a trim closed within
+/// `tol`, the trimmed curve's nearest point, the middle where that point is not found.
 ///
 /// # Errors
 ///
