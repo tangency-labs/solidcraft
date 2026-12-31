@@ -1,6 +1,7 @@
 //! Shelled blocks where a wall with a slot through it also has a leg or strip thinner than two
 //! walls (tangency-labs/solidcraft#37404): that wall's inset crosses itself beside its hole, and
-//! the hollow behind it is made as well. Every volume is by hand: the bodies are boxes less
+//! the hollow behind it is made as well. The rebuilt wall is held to its thickness, also where the
+//! face opened beside it is nearer than that. Every volume is by hand: the bodies are boxes less
 //! boxes, whose sharp inset is the box moved in by the wall, less each cut moved out by it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
@@ -166,5 +167,205 @@ fn a_piece_of_the_hollow_lost_behind_far_corners_is_not_left_solid() {
                 "{size:?}: {got} not {want}"
             );
         }
+    }
+}
+
+/// A lid, and a point on the inner side of its rim, which stands 0.8 behind the side of a window.
+/// The lid is a plate 60 x 50 x 10, a rim 52 x 42 on it round a pocket
+/// 38 x 34, 14 high, and a window 33.2 x 20 through the plate. `rib` puts a block 4.8 x 8 x 24 on
+/// the plate, flush with the window's side and through the rim's: it parts the rim's side in two,
+/// and only the further one is open. `slot` cuts 20 x 4 through the plate behind the window.
+/// `size` scales it all, and `moved` turns and moves it.
+fn lid(rib: bool, slot: bool, size: f64, moved: bool) -> (Body, [f64; 3]) {
+    let block = |from: [f64; 3], to: [f64; 3]| {
+        let lengths = [0, 1, 2].map(|i| (to[i] - from[i]) * size);
+        make_box(from.map(|x| x * size), lengths).unwrap()
+    };
+    let mut b = block([0.0; 3], [60.0, 50.0, 10.0]);
+    let mut change = |tool: Body, how: BooleanOp| {
+        let old = std::mem::replace(&mut b, block([0.0; 3], [1.0; 3]));
+        b = boolean(old, tool, how).unwrap().unwrap();
+    };
+    change(
+        block([4.0, 4.0, 10.0], [56.0, 46.0, 24.0]),
+        BooleanOp::Union,
+    );
+    let pocket = block([8.0, 8.0, 10.0], [46.0, 42.0, 24.0]);
+    change(pocket, BooleanOp::Subtract);
+    let window = block([12.0, 12.0, -5.0], [45.2, 32.0, 30.0]);
+    change(window, BooleanOp::Subtract);
+    if rib {
+        change(
+            block([45.2, 16.0, 10.0], [50.0, 24.0, 34.0]),
+            BooleanOp::Union,
+        );
+    }
+    if slot {
+        let through = block([16.0, 35.0, -5.0], [36.0, 39.0, 30.0]);
+        change(through, BooleanOp::Subtract);
+    }
+    let mut at = [46.0, 40.0, 20.0].map(|x| x * size);
+    if moved {
+        // the turn with a third of 2, 1, 2; -2, 2, 1; -1, -2, 2 as its columns, then a move
+        let to = [500.0, -300.0, 150.0];
+        let turn =
+            [[2.0, 1.0, 2.0], [-2.0, 2.0, 1.0], [-1.0, -2.0, 2.0]].map(|c| c.map(|x| x / 3.0));
+        at = [0, 1, 2].map(|i| to[i] + (0..3).map(|j| turn[j][i] * at[j]).sum::<f64>());
+        b.transform(&[0, 1, 2, 3].map(|j| {
+            [0, 1, 2, 3].map(|i| match (i, j) {
+                (3, 3) => 1.0,
+                (3, _) => 0.0,
+                (_, 3) => to[i],
+                _ => turn[j][i],
+            })
+        }))
+        .unwrap();
+    }
+    (b, at)
+}
+
+/// The volume left of that lid shelled by `wall` through the rim's inner side, as at size 1.
+fn lid_left(wall: f64, rib: bool, slot: bool, size: f64, moved: bool) -> Result<f64, String> {
+    let (b, at) = lid(rib, slot, size, moved);
+    let order = b.to_record().unwrap().1;
+    let open = b.face_at(&order, at, 1e-3).unwrap().expect("the rim");
+    shell(&b, &order, &[open], -wall * size).map_err(|e| e.to_string())?;
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    Ok(b.volume(1e-10).unwrap() / (size * size * size))
+}
+
+/// What is left of that lid by hand, for a wall `t` over 0.8. Less the lid itself, the hollow is
+/// - the plate moved in by `t`, less the window and the slot moved out by it;
+/// - 14 high, the rim moved in, from the pocket's side at 46 on;
+/// - less the strip over the window's side: the hollow starts at 45.2 + `t`, up to the plate's top;
+/// - with the rib, the rib moved in, over the rim's hollow, less the wall behind the rim's nearer
+///   side (`t` thick, 8 + 2 `t` long), and less the window's side carried up behind the rib.
+fn lid_by_hand(t: f64, rib: bool, slot: bool) -> f64 {
+    let past = t - 0.8;
+    let mut lid = 60.0 * 50.0 * 10.0 + (52.0 * 42.0 - 38.0 * 34.0) * 14.0 - 33.2 * 20.0 * 10.0;
+    let thin = 10.0 - 2.0 * t;
+    let mut hollow = (60.0 - 2.0 * t) * (50.0 - 2.0 * t) * thin
+        - (33.2 + 2.0 * t) * (20.0 + 2.0 * t) * thin
+        + ((52.0 - 2.0 * t) * (42.0 - 2.0 * t) - (38.0 + t) * (34.0 + 2.0 * t)) * 14.0
+        - past * (20.0 + 2.0 * t) * t;
+    if rib {
+        lid += 0.8 * 8.0 * 14.0 + 4.8 * 8.0 * 10.0;
+        hollow += (4.8 - 2.0 * t) * (8.0 - 2.0 * t) * 10.0
+            - t * (8.0 + 2.0 * t) * 14.0
+            - past * ((8.0 - t) * (14.0 - t) - (4.0 + 2.0 * t) * t);
+    }
+    if slot {
+        lid -= 20.0 * 4.0 * 10.0;
+        hollow -= (20.0 + 2.0 * t) * (4.0 + 2.0 * t) * thin;
+    }
+    lid - hollow
+}
+
+/// A lid whose rim is opened beside a window (tangency-labs/solidcraft#41714). From the rim's side
+/// to the window's it is 0.8, less than the wall. With the rib and the slot it was refused. Without
+/// one of them it came out with the wall over that ledge as thin as the ledge: 11427.2 for 11431.6
+/// at a wall of 1.
+#[test]
+fn a_lid_opened_beside_a_window_keeps_its_wall_over_the_ledge_between_them() {
+    let mut failed = Vec::new();
+    for wall in [0.9, 1.0, 1.4] {
+        for (rib, slot) in [(false, false), (true, false), (false, true), (true, true)] {
+            let want = lid_by_hand(wall, rib, slot);
+            for (size, moved) in [(1.0, false), (1.0, true), (20.0, false), (0.1, true)] {
+                match lid_left(wall, rib, slot, size, moved) {
+                    Ok(got) if (got - want).abs() < 1e-6 * want => {}
+                    got => failed.push(format!(
+                        "wall {wall} rib {rib} slot {slot} size {size} moved {moved}: {got:?} not {want}"
+                    )),
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The hollow's end over that ledge is new, and carries what the ledge does: the lid's faces, edges
+/// and corners are each marked with an attribute, and the shell's faces beside the opening, the line
+/// they meet in and its ends carry the marks of the pocket's floor, of the window's side, of their
+/// edge and of its corners.
+#[test]
+fn the_hollows_end_over_the_ledge_carries_the_ledges_attributes() {
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
+    use solidcore::topology::{edge, vertex, Brep, EdgeId};
+    use solidcore::EntityRef;
+    const MARK: u64 = ids::USER_1 + 41;
+    let marks = |b: &Brep, e: EntityRef| -> Vec<i64> {
+        let of = b.entity_attributes(e).into_iter().map(|(_, a)| a);
+        of.filter(|a| a.attribute_id() == MARK)
+            .filter_map(Attribute::long_value)
+            .collect()
+    };
+    // the marks of the edge between two points, and of its ends in that order
+    let along = |b: &Brep, from: [f64; 3], to: [f64; 3]| {
+        let ends = |e: EdgeId| {
+            let ends = [edge::start_vertex(b, e), edge::end_vertex(b, e)];
+            ends.map(|v| v.unwrap().unwrap())
+        };
+        let near = |v, p: [f64; 3]| {
+            let at = vertex::point(b, v).unwrap();
+            let gaps = [at.x - p[0], at.y - p[1], at.z - p[2]];
+            gaps.iter().all(|gap| gap.abs() < 1e-6)
+        };
+        let mut found = Vec::new();
+        for &e in b.edge_list() {
+            let [a, z] = ends(e);
+            for [a, z] in [[a, z], [z, a]] {
+                if near(a, from) && near(z, to) {
+                    let of = [
+                        EntityRef::Edge(e),
+                        EntityRef::Vertex(a),
+                        EntityRef::Vertex(z),
+                    ];
+                    found.push(of.map(|e| marks(b, e)));
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "one edge from {from:?} to {to:?}");
+        found.remove(0)
+    };
+    for (rib, slot) in [(false, false), (false, true)] {
+        let (b, at) = lid(rib, slot, 1.0, false);
+        let order = b.to_record().unwrap().1;
+        let on = |b: &Body, order: &solidcore_ops::Order, p| {
+            let f = b.face_at(order, p, 1e-6).unwrap().expect("a face there");
+            order.faces[f]
+        };
+        let (floor, side) = (
+            on(&b, &order, [10.0, 10.0, 10.0]),
+            on(&b, &order, [45.2, 22.0, 5.0]),
+        );
+        let (floor, side, line) = {
+            let mut g = b.lock();
+            let faces = order.faces.iter().map(|&f| EntityRef::Face(f));
+            let edges = order.edges.iter().map(|&e| EntityRef::Edge(e));
+            let corners: Vec<_> = g.vertices().ids().map(EntityRef::Vertex).collect();
+            for (mark, e) in (0..).zip(faces.chain(edges).chain(corners)) {
+                g.add_attribute(e, Attribute::long(MARK, mark, Behavior::Copy))
+                    .unwrap();
+            }
+            (
+                marks(&g, EntityRef::Face(floor)),
+                marks(&g, EntityRef::Face(side)),
+                along(&g, [45.2, 12.0, 10.0], [45.2, 32.0, 10.0]),
+            )
+        };
+        let open = b.face_at(&order, at, 1e-3).unwrap().expect("the rim");
+        shell(&b, &order, &[open], -1.0).unwrap();
+        let order = b.to_record().unwrap().1;
+        let (end, inset) = (
+            on(&b, &order, [46.1, 22.0, 10.0]),
+            on(&b, &order, [46.2, 22.0, 9.5]),
+        );
+        let g = b.lock();
+        assert_eq!(marks(&g, EntityRef::Face(end)), floor, "slot {slot}");
+        assert_eq!(marks(&g, EntityRef::Face(inset)), side, "slot {slot}");
+        let got = along(&g, [46.2, 11.0, 10.0], [46.2, 33.0, 10.0]);
+        assert_eq!(got, line, "slot {slot}");
     }
 }
