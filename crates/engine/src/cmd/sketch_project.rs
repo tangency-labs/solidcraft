@@ -1095,6 +1095,54 @@ fn sketch_frame(s: &Session, doc: &Document, id: u64) -> Option<(u64, solidcraft
     }
 }
 
+/// Whether body `body` is shown elsewhere beside sketch `id` than the design has it: a part moved
+/// and not captured yet, or a sketch drawn in a placement that is not its component's first. `doc`
+/// is the design and `placed` the design as it is shown ([`placed_candidate`]). The sketch is drawn
+/// on what is shown and built on what the design has.
+fn shown_apart(s: &Session, doc: &Document, placed: &Document, id: u64, body: &str) -> bool {
+    let raw = s.model.state_before(id);
+    let comp = doc.sketch_component(id);
+    let anchor = attachment(doc, id);
+    let beside = |doc: &Document, frame: &solidcraft_doc::Mat| {
+        let inverse = solidcraft_doc::mat_inverse(frame)?;
+        let Some(own) = raw.body(body) else {
+            // A further placement of a body, by its name in the world.
+            let (.., at) = doc.body_frames_with_source(&raw).into_iter().find(|(world, ..)| world == body)?;
+            return Some(solidcraft_doc::mat_mul(&inverse, &at));
+        };
+        match anchor {
+            Some(anchor) if doc.anchored_body(&raw, &anchor.target).is_some_and(|on| on.name == own.name) => {
+                anchor.source_to_author(doc, comp, own).ok()
+            }
+            _ => Some(solidcraft_doc::body_frame_in(doc, comp, frame, &inverse, &[], own)),
+        }
+    };
+    let built = match anchor {
+        Some(anchor) => anchor.author_frame(doc, comp).ok(),
+        None => Some(doc.component_transform(comp)),
+    };
+    let drawn = sketch_frame(s, placed, id).map(|(_, frame)| frame);
+    let (Some(built), Some(drawn)) = (built, drawn) else { return false };
+    beside(doc, &built).zip(beside(placed, &drawn)).is_some_and(|(built, drawn)| !super::sketch::face::same_place(&built, &drawn))
+}
+
+/// The name of the face a curve made on one face lies on, for its link to keep
+/// ([`solidcraft_doc::project::resolved_curve_face_name`]). None on a body that is not where the
+/// design has it ([`shown_apart`]): by the name the curve would be made again there, away from where
+/// it was drawn. It goes by its point then, and gets the name when the sketch is edited with the
+/// body where the design has it.
+fn curve_face_name(
+    s: &Session,
+    doc: &Document,
+    placed: &Document,
+    st: &solidcraft_doc::ModelState,
+    id: u64,
+    r: &solidcraft_doc::project::Resolved,
+) -> Option<String> {
+    let (body, _) = r.source.on_one_face()?;
+    if shown_apart(s, doc, placed, id, body) { None } else { solidcraft_doc::project::resolved_curve_face_name(placed, st, r) }
+}
+
 /// Re-resolve the links of a sketch being edited (`sk`, a copy of the stored sketch `id`)
 /// against the model before it, so edits see current reference geometry. Returns warnings.
 ///
@@ -1164,7 +1212,24 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
     let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
+    // A curve on a face of a body that is not where the design has it is read where it is shown, and
+    // built where the design has it: it keeps the face it was made on, with the point it had there,
+    // and gets no name for one it was drawn on without ([`curve_face_name`]).
+    let apart: Vec<solidcraft_sketch::Link> = sk
+        .links
+        .iter()
+        .filter(|l| !l.frozen && l.source.on_one_face().is_some_and(|(body, _)| shown_apart(s, captured, &doc, id, body)))
+        .cloned()
+        .collect();
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
+    for was in apart {
+        let Some(l) = sk.links.iter_mut().find(|l| l.id == was.id) else { continue };
+        if was.kept_face().is_some() {
+            (l.source, l.face_name, l.face_name_at) = (was.source, was.face_name, was.face_name_at);
+        } else {
+            l.keep_face(None);
+        }
+    }
     if let Some(saved) = saved {
         // The reading drops a dimension on an edge that is another kind of curve now, as the rim of a
         // hole with a slot cut into it. By the name of its edge it is still found.
@@ -1424,6 +1489,7 @@ fn add_link_unless_present(
         }
         return Ok(Added::Link(link, r.cut_at_edge));
     }
+    let captured = doc;
     let doc = placed_candidate(s, doc);
     let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
         doc.evaluation_values()
@@ -1473,7 +1539,7 @@ fn add_link_unless_present(
         None
     };
     // The link is the face, edge or vertex that was picked, not whichever is nearest the picked point later.
-    let curve_face = solidcraft_doc::project::resolved_curve_face_name(&doc, &st, &r);
+    let curve_face = curve_face_name(s, captured, &doc, &st, id, &r);
     let edge_name = solidcraft_doc::project::resolved_edge_name(&st, &r);
     let vertex_name = solidcraft_doc::project::resolved_vertex_name(&st, &r);
     let sketch_placements = match frame {
@@ -1929,7 +1995,7 @@ pub(super) fn relink<T>(
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         let before: Vec<String> = sk.link_wires(link).iter().filter_map(|w| sk.wires.get(*w).map(|w| w.id.clone())).collect();
-        let curve_face = solidcraft_doc::project::resolved_curve_face_name(&doc, &st, &r);
+        let curve_face = curve_face_name(s, captured, &doc, &st, id, &r);
         sk.set_link_source(link, r.source);
         if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
             // The face picked now, not the one the curve was on.
