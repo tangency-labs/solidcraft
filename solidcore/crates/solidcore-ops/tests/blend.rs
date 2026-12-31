@@ -47899,8 +47899,11 @@ mod round_into_wall {
 
     /// A round hub beside one picked edge is not planned because a wall leans over the face of
     /// another: with the edge of [`block_with_an_overhang`] refused for no room in the same pick,
-    /// the arm's chamfer takes what it takes alone, `20 c^2 / 2`, and the block's its own,
-    /// `t^2 40^3 / 6 + 20 c^2 / 2`.
+    /// the arm's chamfer takes what it takes alone, and the block's its own, `t^2 40^3 / 6 + 20 c^2 / 2`.
+    /// The arm's stops on the hub: of its wedge, `20 c^2 / 2`, what lies under the hub's top stays. At
+    /// the depth where the wedge reaches `u` into the arm, that is the hub's part over x > 0 between
+    /// y = 6.3 - u and 6.3, `F(6.3) - F(6.3 - u)`, F the integral of `sqrt(7^2 - y^2)`, for u from 0 to
+    /// `c - step`: 0.015593, 0.063671 and 1.816747 stay.
     #[test]
     fn a_chamfer_beside_a_round_hub_is_the_same_picked_with_one_under_an_overhang() {
         all_fixes();
@@ -47925,9 +47928,24 @@ mod round_into_wall {
                 edge_at(&b, [12.0, 66.3, 8.5 + step]),
                 edge_at(&b, [30.0, 0.0, 0.0]),
             ];
-            let one = 10.0 * c * c;
+            let wedge = 10.0 * c * c;
+            let area = |y: f64| (y * (49.0 - y * y).sqrt() + 49.0 * (y / 7.0).asin()) / 2.0;
+            // the integral over u by Simpson's rule
+            let (n, deep) = (2_000_u32, c - step);
+            let mut stays = 0.0;
+            for i in 0..=n {
+                let weight = match i {
+                    0 => 1.0,
+                    i if i == n => 1.0,
+                    i if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                let u = deep * f64::from(i) / f64::from(n);
+                stays += weight * (area(6.3) - area(6.3 - u));
+            }
+            let one = wedge - stays * deep / f64::from(n) / 3.0;
             let under = t * t * 40.0_f64.powi(3) / 6.0;
-            for (pick, expect) in [(&edges[..1], one), (&edges[..], 2.0 * one + under)] {
+            for (pick, expect) in [(&edges[..1], one), (&edges[..], one + wedge + under)] {
                 let b = b.copy().unwrap();
                 let sizes = vec![c; pick.len()];
                 blend(&b, Blend::Chamfer, pick, &sizes, &[], Corners::Filled)
