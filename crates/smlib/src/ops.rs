@@ -1038,21 +1038,20 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        self.shell_faces_with_walls(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
+        self.shell_faces_noted(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
     }
 
-    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
-    /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
+    /// [`Brep::shell_faces`], with what the shell made otherwise than asked: nothing for most
+    /// shells. The offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
     /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
-        let mut walls = Vec::new();
-        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
-            walls = thick;
+    pub fn shell_faces_noted(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, crate::ShellNotes)> {
+        let mut notes = crate::ShellNotes::default();
+        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, said)| {
+            notes = said;
             Brep::made_core(made)
         });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
-        r.map(|made| (made, walls))
+        r.map(|made| (made, notes))
     }
 
     /// Whether four faces or more meet at a corner of this body, one of them curved: only then can

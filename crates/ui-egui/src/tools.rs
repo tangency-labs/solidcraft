@@ -161,6 +161,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.spline.rebuild",
+            reason: "it has no window: the spline and its counts come with the call",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "timeline.inspect_pick",
             reason: "it only reads a checkpoint, called with its parameters; its window is a report",
         })

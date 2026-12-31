@@ -6146,6 +6146,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once, with the features after them: their cached sheets keep those edges in a
         // list beside the joints, which this build does not read.
         "sheet-rips-keep-their-edge-34192".hash(&mut h);
+        // Re-read interrupted tangent seams that were cut open as rings (#42998).
+        "sheet-interrupted-roll-seams-42998".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -6165,6 +6167,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#20684) rebuild once, with the features after them: sheet kinds have no kernel result
         // number to say so.
         "sheet-cut-under-bend-20684".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetContour { .. }) {
+        // Saved contour flanges predating an arc drawn between two lines, short of `ROLL_FROM`
+        // thicknesses inside, bending at the rule's radius rather than rolling (#34077) rebuild
+        // once, with the features after them, so a design that comes out differently says so.
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::SheetCornerJoin { corner, .. } if corner.kind != crate::CornerJoinKind::Butt) {
         // Saved corners with an overlap predating a cut in the metal the overlap runs on past its
@@ -6276,6 +6284,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // A plane split saved before #33859 can have bevelled walls on a sheet. Rebuild once
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
         "sheet-square-split-33859".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved flanges predating a wall that runs on over the end of a flange standing far off its
+        // own angle, a 90° one beside a 45° one (#34869), rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-corner-wall-covers-34869".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
@@ -7758,9 +7772,11 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     if let Some(next) = staged {
         *stored = next;
     }
+    let labels = solidcraft_sketch::angle_labels(stored);
     for (p, q) in stored.points.iter_mut().zip(&solved.points) {
         p.pos = q.pos;
     }
+    solidcraft_sketch::keep_angle_labels(stored, &labels);
     for (c, d) in stored.curves.iter_mut().zip(&solved.curves) {
         match (&mut c.kind, &d.kind) {
             (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
@@ -14803,7 +14819,7 @@ impl Model {
                 failed = s.failed;
                 rolled_results = s.rolled_results;
                 if let Some(stepper) = stepper.as_mut() {
-                    stepper.restore(start, s.occurrence_transforms, s.joint_states, s.joints_dirty, s.all_joints_resolved);
+                    stepper.restore(start, s.occurrence_transforms, s.stood, s.joint_states, s.joints_dirty, s.all_joints_resolved);
                 }
                 resolved_joints = s.resolved_joints;
                 checks.refuse(refused.index, refused.failure);
@@ -15205,6 +15221,7 @@ impl Model {
                                 failed: failed.clone(),
                                 rolled_results: rolled_results.clone(),
                                 occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
+                                stood: stepper.as_ref().and_then(CaptureStepper::stood),
                                 joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
                                 joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
                                 all_joints_resolved: stepper.as_ref().is_some_and(CaptureStepper::all_joints_resolved),
@@ -15628,6 +15645,7 @@ impl Model {
                                     failed: failed.clone(),
                                     rolled_results: rolled_results.clone(),
                                     occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
+                                    stood: stepper.as_ref().and_then(CaptureStepper::stood),
                                     joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
                                     joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
                                     all_joints_resolved: stepper.as_ref().is_some_and(CaptureStepper::all_joints_resolved),
@@ -16089,8 +16107,19 @@ fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
         || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
-fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints: bool, moved_occs: &std::collections::BTreeSet<u64>) -> bool {
+/// `stood`: in a design with welds, where the joints last had every occurrence, kept up to date.
+fn solve_step_joints_with(
+    d: &mut Document,
+    state: &ModelState,
+    has_base_joints: bool,
+    moved_occs: &std::collections::BTreeSet<u64>,
+    stood: &mut Option<BTreeMap<u64, Mat>>,
+) -> bool {
     if !d.assembly.joints.iter().any(|j| !j.suppressed) {
+        // No joint to put a part back: every move so far is kept.
+        if let Some(stood) = stood {
+            *stood = crate::joints::worlds_by_id(d);
+        }
         return true;
     }
     #[cfg(test)]
@@ -16098,8 +16127,16 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
     // The states a capture step solves on are the evaluation's own, held shared: an origin that
     // could not be found on one is not looked for again on it by the next evaluation.
     let _failures = crate::joints::keep_failures();
-    let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
+    let mut sol = match stood {
+        Some(stood) => crate::joints::solve_after_moves(d, stood, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
+        None => crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
+    };
     let all_resolved = sol.errors.is_empty();
+    // Before the captured moves below are kept: a part they keep where its joints do not have it
+    // is still put back in the next solve, and must not take what is welded to it along then.
+    if let Some(stood) = stood {
+        *stood = crate::joints::worlds_by_id(d.with_joint_solution(&sol).as_ref().unwrap_or(d));
+    }
     if !has_base_joints {
         // A captured move keeps a part where it was moved to, unless its joints tie it to a fixed
         // part: then the joints place it, as the session shows it after the capture (#29883).
@@ -16311,6 +16348,9 @@ fn late_joints(doc: &Document) -> Vec<(u64, usize, Vec<u64>)> {
 /// active joint references.
 pub(super) struct CaptureStepper {
     doc: Document,
+    /// In a design with welds and joints, where the joints last had every occurrence
+    /// ([`crate::joints::solve_after_moves`]).
+    stood: Option<BTreeMap<u64, Mat>>,
     has_active_joints: bool,
     has_base_joints: bool,
     has_joint_loops: bool,
@@ -16556,8 +16596,10 @@ impl CaptureStepper {
                     j.suppressed = true;
                 }
             }
+            let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::worlds_by_id(&d));
             CaptureStepper {
                 doc: d,
+                stood,
                 has_active_joints,
                 has_base_joints,
                 has_joint_loops,
@@ -16596,7 +16638,7 @@ impl CaptureStepper {
             return;
         }
         self.joints_dirty = false;
-        self.all_joints_resolved = solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs);
+        self.all_joints_resolved = solve_step_joints_with(&mut self.doc, state, self.has_base_joints, &self.moved_occs, &mut self.stood);
     }
 
     pub(super) fn flush_for_feature(&mut self, f: &Feature, state: &ModelState) {
@@ -16617,7 +16659,6 @@ impl CaptureStepper {
             // `apply_capture_position_step` composes deltas onto `doc.occurrences`, so any
             // pending joint solve from earlier geometry must land before applying the capture.
             self.flush(before);
-            self.start_late_joints(f.id);
             let _ = self.doc.apply_capture_position_step(vals, moves);
             for cj in joints {
                 let resolved = crate::assembly::eval_captured_joint(&self.doc, vals, cj).unwrap_or_else(|_| cj.clone());
@@ -16638,6 +16679,13 @@ impl CaptureStepper {
             if self.has_active_joints {
                 self.joints_dirty = true;
             }
+            // The joints this marker starts place the parts from where its moves leave them, and
+            // what is welded to them goes along: only a joint there before can put a move back.
+            if self.stood.is_some() && self.late.iter().any(|(marker, ..)| *marker == f.id) {
+                self.flush(state);
+                self.joints_dirty = true;
+            }
+            self.start_late_joints(f.id);
         } else if self.has_active_joints {
             match self.joint_inputs_change(before, state) {
                 JointInputChange::None => {}
@@ -16669,6 +16717,10 @@ impl CaptureStepper {
         self.doc.occurrences.iter().map(|o| o.transform).collect()
     }
 
+    fn stood(&self) -> Option<BTreeMap<u64, Mat>> {
+        self.stood.clone()
+    }
+
     fn joint_states(&self) -> Vec<(Vec<f64>, Vec<Option<String>>)> {
         self.doc.assembly.joints.iter().map(|j| (j.values.clone(), j.exprs.values.clone())).collect()
     }
@@ -16685,6 +16737,7 @@ impl CaptureStepper {
         &mut self,
         start: usize,
         occurrence_transforms: Option<Vec<Mat>>,
+        stood: Option<BTreeMap<u64, Mat>>,
         joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
         joints_dirty: bool,
         all_joints_resolved: bool,
@@ -16706,6 +16759,7 @@ impl CaptureStepper {
                 j.exprs.values = exprs;
             }
         }
+        self.stood = stood;
         self.joints_dirty = joints_dirty;
         self.all_joints_resolved = all_joints_resolved;
     }
@@ -17564,13 +17618,12 @@ fn loft_sections_to_point(
     for sec in profiles {
         let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
         let ss = sketch_in_feature_frame(doc, ss, f.component)?;
-        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
-        let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
-        refuse_loft_holes(r)?;
+        let r = loft_section_region(&ss, &sec.profiles)?;
+        refuse_loft_holes(&r)?;
         joins.extend(surface::section_joins(&ss, &r.outer.segs));
         secs.push((ss.plane, r.outer.clone()));
         if base.is_none() {
-            base = Some((ss.clone(), r.clone()));
+            base = Some((ss, r));
         }
     }
     let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
@@ -17587,6 +17640,41 @@ fn loft_sections_to_point(
         Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
     })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+}
+
+/// The one region a loft section's pick `sel` comes to in its sketch `ss`, its profiles merged.
+fn loft_section_region(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Region2> {
+    let mut regions = solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?).into_iter();
+    match (regions.next(), regions.next()) {
+        (Some(region), None) => Ok(region),
+        _ => Err(DocError::Invalid("each loft section must be one profile".into())),
+    }
+}
+
+/// Whether lofts `a` and `b` in `component` (two versions of one) go through the same sections in
+/// the same order: each pair picked in the same words, or picks of one sketch that come to the
+/// same outline there, read from `st`, the model before the loft, as the loft reads them. A whole
+/// sketch, its profile by index and that profile's curves are then one section. A pick that can't
+/// be read is only the same as itself.
+pub fn same_loft_sections(doc: &Document, st: &ModelState, component: u64, a: &FeatureKind, b: &FeatureKind) -> bool {
+    match (a, b) {
+        (FeatureKind::Loft { sections: a, .. }, FeatureKind::Loft { sections: b, .. }) => {
+            let outline = |sec: &crate::LoftSection| {
+                let ss = require_sketch(doc, st, sec.sketch.0, "sketch").ok()?;
+                loft_section_region(ss, &sec.profiles).ok()
+            };
+            let same = |a: &crate::LoftSection, b: &crate::LoftSection| {
+                let profiles = a.sketch == b.sketch && a.point.is_none() && b.point.is_none();
+                a == b || (profiles && outline(a).is_some_and(|r| outline(b) == Some(r)))
+            };
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (
+            FeatureKind::SurfaceLoft { sections: a, omit_construction: omit_a, .. },
+            FeatureKind::SurfaceLoft { sections: b, omit_construction: omit_b, .. },
+        ) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| surface::same_sheet_section(doc, st, component, (a, *omit_a), (b, *omit_b))),
+        _ => false,
+    }
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
@@ -22742,6 +22830,10 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
+    // Each named pick that finds one edge: the edge its name finds, and the edge taken. They differ
+    // where the pick decided against the name's number.
+    let mut named_and_taken: Vec<(usize, usize)> = Vec::new();
+    let mut only_by_place = 0usize;
     let picked_alone = matches!(&f.kind, FeatureKind::Fillet { tangent_chain: false, .. } | FeatureKind::Chamfer { tangent_chain: false, .. });
     for &i in idx {
         let p = pick(i);
@@ -22804,6 +22896,7 @@ pub(crate) fn blend_edges_on(
                 // of the faces told apart by it meets the edge's other face; the pick then lies on
                 // the edge it is, clear of its ends.
                 if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
+                    only_by_place += 1;
                     out.push((i, p));
                     continue;
                 }
@@ -22846,12 +22939,14 @@ pub(crate) fn blend_edges_on(
         };
         // A pick off the named edge, on one named alike but for its faces' tie numbers (#22230),
         // or by other numbers of its faces (#26833).
+        let by_name = hit.edge;
         let hit = match hit.on_point {
             false if unmoved => {
                 at_pick(stored, Some(hit.edge)).map_or(hit, |edge| crate::name_lookup::EdgeHit { edge, point: p, verified: false, on_point: true })
             }
             _ => hit,
         };
+        named_and_taken.push((by_name, hit.edge));
         if let Some(note) = hit.note(stored) {
             notes.push(note);
         }
@@ -22860,6 +22955,12 @@ pub(crate) fn blend_edges_on(
         // at the end of its edge, where the edges that meet there are as near.
         out.push((i, off_the_ends(mb, hit.edge, hit.point)));
     }
+    if other_edges_by_name(&f.kind, &named_and_taken) {
+        notes.push(other_edge_by_name_note(&f.kind, edges.len()));
+    }
+    if only_by_place > 0 {
+        notes.push(only_by_place_note(&f.kind, edges.len()));
+    }
     if out.is_empty() && suppressed_count == 0 && !collect_lost {
         let why = if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) };
         return Err(DocError::Invalid(format!("none of the selected edges exist any more{why}")));
@@ -22867,6 +22968,60 @@ pub(crate) fn blend_edges_on(
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
     Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
+}
+
+/// Whether blend `kind` would take other edges by its picks' names than it takes now, of each pick
+/// (the edge its name finds, the edge taken). Names that only trade edges among the blend's own
+/// picks give the same edges, so they matter only where something belongs to one pick: a radius of
+/// its own, or a corner set back, which is found by the picks that met there ([`setback_corners`]).
+fn other_edges_by_name(kind: &FeatureKind, picks: &[(usize, usize)]) -> bool {
+    if picks.iter().all(|(named, taken)| named == taken) {
+        return false;
+    }
+    let per_pick = matches!(kind, FeatureKind::Fillet { edge_radii, setbacks, .. } if !edge_radii.is_empty() || !setbacks.is_empty());
+    let named: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.0).collect();
+    let taken: std::collections::BTreeSet<usize> = picks.iter().map(|p| p.1).collect();
+    per_pick || named != taken
+}
+
+/// What blend `kind` is called in its own messages.
+fn blend_word(kind: &FeatureKind) -> &'static str {
+    match kind {
+        FeatureKind::Chamfer { .. } => "chamfer",
+        FeatureKind::Dogbone { .. } => "dogbone",
+        _ => "fillet",
+    }
+}
+
+/// What blend `kind` with `picks` picked edges says when an edge is taken where it was picked and
+/// its saved name finds another one ([`crate::name_lookup::retied_edge`]). The pick decides only
+/// while the body is as it was picked on, so the next size change goes by the name.
+fn other_edge_by_name_note(kind: &FeatureKind, picks: usize) -> String {
+    let blend = blend_word(kind);
+    if picks == 1 {
+        format!(
+            "This {blend} is at the place where its edge was picked, but the edge's saved name now finds another edge. At the next size change it can move there. Edit the {blend} and pick the edge again."
+        )
+    } else {
+        format!(
+            "This {blend} is at the places where its edges were picked, but the saved name of at least one of them now finds another edge. At the next size change it can move there. Edit the {blend} and pick its edges again."
+        )
+    }
+}
+
+/// What blend `kind` with `picks` picked edges says when an edge is taken where it was picked and
+/// its saved name finds none (#22418): after the next size change nothing may find it.
+fn only_by_place_note(kind: &FeatureKind, picks: usize) -> String {
+    let blend = blend_word(kind);
+    if picks == 1 {
+        format!(
+            "The edge of this {blend} is found only by the place where it was picked: its saved name finds no edge now. At the next size change the {blend} can fail. Edit the {blend} and pick the edge again."
+        )
+    } else {
+        format!(
+            "At least one edge of this {blend} is found only by the place where it was picked: its saved name finds no edge now. At the next size change the {blend} can fail. Edit the {blend} and pick its edges again."
+        )
+    }
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -29485,12 +29640,11 @@ fn feature_tools_with_constructor(
                     loop_ids.push(Some(ids));
                     continue;
                 }
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
-                let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                let r = loft_section_region(ss, &sec.profiles)?;
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
                     joins.extend(surface::section_joins(ss, &lp.segs));
                 }
-                secs.push((ss.plane, r.clone()));
+                secs.push((ss.plane, r));
                 sketches.push(ss);
                 loop_ids.push(None);
             }
@@ -43152,16 +43306,17 @@ fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3
 }
 
 /// Whether Repair mesh would close this mesh: the refusal of an open mesh names the option only
-/// when following that advice converts it (a lone flat sheet stays open after the repair).
+/// when following that advice converts it (a lone flat sheet stays open after the repair). Asked
+/// with a small part of the repair's work limit: `None` where a mesh needs more to tell.
 #[cfg(feature = "mesh-convert")]
-fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
-    repair_mesh(positions, triangles).is_ok_and(|repair| repair.report.closed())
+fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> Option<bool> {
+    solidcraft_feature_mesh_fit::ops::mesh::repair_closes(positions, triangles).unwrap_or(Some(false))
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
-fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
-    false
+fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> Option<bool> {
+    Some(false)
 }
 
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
@@ -44804,15 +44959,15 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and what to say of its walls:
-            // left thicker than asked, or running out thin.
+            // The shell, the operands of the operation that made it, and what to say of it: a wall left
+            // thicker than asked or running out thin, an inside corner left sharp.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick.iter().map(ToString::to_string).collect::<Vec<_>>())
+                        let (made, notes) = kernel::shell_noted(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], notes.said())
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -44968,9 +45123,9 @@ fn eval_feature_kind(
                             let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
                             let (made, operands) = if inn > 0.0 {
                                 let grown = Traced::step(grown, &[&input, &inner]);
-                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let (sunk, under) = kernel::shell_noted(&mb.body, &open, inn)?;
                                 let sunk = Traced::step(sunk, &[&input]);
-                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.walls.into_iter().map(|w| w.grown_by(out))).collect();
                                 let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
                                 (both, vec![grown, sunk])
                             } else {
@@ -45046,9 +45201,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
-            for wall in said {
-                append_warning(warning, wall);
+            // a wall left thicker than asked (#36479) or running out thin (#42230), an inside corner left
+            // sharp (#30027): never silently
+            for note in said {
+                append_warning(warning, note);
             }
             Ok(())
         }
@@ -46959,12 +47115,18 @@ fn eval_feature_kind(
                 // The repair is shown to close the mesh (`repair_closes`); whether the closed mesh then
                 // converts is not promised, so the hint names only what the repair does.
                 const HINT: &str = "; Repair mesh first (under Options) closes this mesh, filling its holes and dropping repeated facets: turn it on and convert again";
+                // Where finding out would take most of the repair's own work, nothing is promised.
+                const MAYBE: &str = "; Repair mesh first (under Options) may close this mesh: turn it on and convert again";
                 let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
-                let closes = || repair_closes(positions, triangles);
+                let hint = || match repair_closes(positions, triangles) {
+                    Some(true) => HINT,
+                    Some(false) => "",
+                    None => MAYBE,
+                };
                 match error {
-                    DocError::Invalid(why) if about_edges(&why) && closes() => DocError::Invalid(why + HINT),
-                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) && closes() => {
-                        DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
+                    DocError::Invalid(why) if about_edges(&why) => DocError::Invalid(why + hint()),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) => {
+                        DocError::Kernel(kernel::KernelError::Invalid(why + hint()))
                     }
                     other => other,
                 }

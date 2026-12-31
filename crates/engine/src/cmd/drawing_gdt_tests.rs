@@ -4775,6 +4775,29 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// #36559: notes that are part of the requirements are not written either yet, and the reply counts
+/// them apart from the personal ones.
+#[test]
+fn step_export_with_pmi_counts_requirement_notes_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-requirement-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    let left_out = |s: &mut Session| {
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+        reply["pmi"]["not_written"].clone()
+    };
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10], "requirement": true}));
+    assert_eq!(left_out(&mut s), json!(["1 requirement note: requirement notes are not written to STEP"]));
+    run(&mut s, "note.add", json!({"text": "Ask about the finish", "anchor": [0, 0, 10]}));
+    run(&mut s, "note.add", json!({"text": "Break sharp edges", "anchor": [0, 5, 10], "requirement": true}));
+    let both = left_out(&mut s);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(both, json!(["2 requirement notes: requirement notes are not written to STEP", "1 note: notes are not written to STEP"]));
+}
+
 /// The distance between the edges of `body` at `ends`, on `plane`, with a position frame on it: the
 /// frame has no size a STEP file can hold yet, the dimension is written.
 fn frame_on_a_width(s: &mut Session, plane: &Value, body: &str, ends: [[i32; 3]; 2], datums: Value) {
@@ -5133,7 +5156,7 @@ fn pmi_of(text: &str, file: &str) -> (Session, Value) {
 
 /// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
 /// same letter on its component, and so is the datum. The feature #9214 of the second A names no
-/// face, as a plain or a complex instance and tied to its datum either way round, or is a datum
+/// face, tied to its datum either way round, is a group with no members, or is a datum
 /// target or a plain shape aspect; the sample's own A comes in. Without the fix F2 and F4 named that one.
 #[test]
 fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
@@ -5144,12 +5167,13 @@ fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
     let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
     let other_way = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9216,#9214);";
     let no_face = "datum A: #9214 names no face, edge or vertex";
+    let no_members = "datum A: #9214 is a group with no members";
     let a_target = "datum target A1 (#9214): datum targets are not brought in yet";
     let not_a_feature = "datum A: #9214, a SHAPE_ASPECT, is not read as its feature";
     for (feature, tie, why) in [
         (plain, tied, no_face),
         (plain, other_way, no_face),
-        (complex, tied, no_face),
+        (complex, tied, no_members),
         (target, tied, a_target),
         (target, other_way, a_target),
         (aspect, tied, not_a_feature),

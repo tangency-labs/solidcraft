@@ -1916,6 +1916,11 @@ enum DragProof {
     Captured,
 }
 
+/// Whether `a` and `b` have the same occurrences in the same places in their parents.
+fn same_placements(a: &Document, b: &Document) -> bool {
+    a.occurrences.iter().map(|o| (o.id, o.transform)).eq(b.occurrences.iter().map(|o| (o.id, o.transform)))
+}
+
 #[derive(Clone)]
 struct SettledJoints {
     doc: Arc<Document>,
@@ -2267,6 +2272,10 @@ pub struct Session {
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
     joints_settled: Option<SettledJoints>,
+    /// While a command runs on a design with welds and joints: the design as the command found it,
+    /// then as each solve in it left it, for where the parts stood before the command moved them
+    /// ([`solidcraft_doc::joints::solve_after_moves`]).
+    stood: Option<Arc<Document>>,
     /// The design and model state at which cam link tables were last refreshed.
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
@@ -2349,6 +2358,14 @@ pub struct Session {
     contact_clear: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ClearPairs>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
+    /// The joint graph the last `joint.reach` laid out, carried on to the next one with the model
+    /// state it was laid out on ([`solidcraft_doc::joints::SharedLayout::carry`]), and the
+    /// document as that reach left it: the steps of a drag lay their design out once. Taken up
+    /// only on that very document: while a weak handle to it is held, every write through
+    /// [`Session::doc`] puts the document at another address, one that does not go through
+    /// [`Session::doc_mut`] too. Dropped by every other command, by a command that fails and by
+    /// every change made with `doc_mut`; never copied, saved or put in an undo step.
+    pub(crate) carried_layout: Option<(std::sync::Weak<Document>, solidcraft_doc::joints::CarriedLayout)>,
     /// Successful undo and redo steps, including steps that only change visibility.
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
@@ -3691,6 +3708,7 @@ impl Session {
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
             joint_issues_known: false,
@@ -3723,6 +3741,7 @@ impl Session {
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
             doc_generation: 0,
+            carried_layout: None,
             history_traversals: 0,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
@@ -3784,6 +3803,7 @@ impl Session {
             count_usage: false,
         };
         session.keep_uncaptured_drives_on_open();
+        session.stood = session.placed_by_welds_and_joints();
         // A design saved with a joint driven away from its captured value opens with its parts
         // there. Put back, they are where the timeline starts from: evaluated again, the model is
         // the design's, and its cache can be saved (#32931).
@@ -3791,6 +3811,12 @@ impl Session {
             session.model.evaluate_shared(&session.doc);
             session.sync_capture_position_state();
         }
+        // Opening solves nothing, but where that replayed a captured move of a part its joints put
+        // back, they do so now: later on, where the parts welded to it belong is no longer known.
+        if session.stood.as_ref().is_some_and(|stood| !same_placements(stood, &session.doc)) {
+            session.solve_joints();
+        }
+        session.stood = None;
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
@@ -4334,6 +4360,7 @@ impl Session {
     /// outlives it.
     fn forget_document_caches(&mut self) {
         self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.carried_layout = None;
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
@@ -5531,6 +5558,11 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // Outside a command the design is as its joints left it, until its captured moves are replayed.
+        let outside = self.stood.is_none();
+        if outside {
+            self.stood = self.placed_by_welds_and_joints();
+        }
         // A part whose joint was deleted, or that was grounded, stays where it is shown.
         let done = self.doc.starts_no_longer_needed();
         if !done.is_empty() {
@@ -5656,6 +5688,9 @@ impl Session {
                 solidcraft_doc::kernel::heals_tolerance_defects(),
             )
         });
+        if outside {
+            self.stood = None;
+        }
         solved
     }
 
@@ -5739,6 +5774,12 @@ impl Session {
         }
     }
 
+    /// The design as it is, for [`Session::stood`], when it has welds and joints; `None` in any
+    /// other, where no solve needs it.
+    fn placed_by_welds_and_joints(&self) -> Option<Arc<Document>> {
+        (!self.doc.welds.is_empty() && !self.doc.assembly.joints.is_empty()).then(|| self.doc.clone())
+    }
+
     /// Solve the joints, unless nothing they read changed since this session last solved them:
     /// the model is the one that solve read and the design is as the solve left it, including
     /// which component patterns are active. A command that refreshes on
@@ -5767,7 +5808,12 @@ impl Session {
             return None;
         }
         let generation = self.doc_generation;
-        let solved = cmd::joints::place(self);
+        // Read only where a part moved since: most solves follow an edit that moves none.
+        let stood = self.stood.as_ref().filter(|stood| !same_placements(stood, &self.doc)).map(|stood| solidcraft_doc::joints::worlds_by_id(stood));
+        let solved = cmd::joints::place(self, stood);
+        if self.stood.is_some() {
+            self.stood = Some(self.doc.clone());
+        }
         self.record_joints_placed(&solved);
         if self.doc_generation == generation
             && self.joint_issues.is_empty()
@@ -5863,6 +5909,8 @@ impl Session {
         // A deferred edit leaves the design for the last edit of its run to evaluate.
         if !self.already_refreshed() && !self.deferred_dirty {
             if visibility_restored {
+                // Brought back as it was, not moved from where this command found it.
+                self.stood = None;
                 self.refresh_as_designed();
             } else {
                 self.hold_sheet_sketches_for_edit();
@@ -7393,7 +7441,11 @@ impl Session {
         if self.command_starts_edit(spec, params) {
             self.edit_entry_depth = depth.saturating_add(1);
         }
+        let outer = self.stood.take();
+        self.stood = self.placed_by_welds_and_joints();
         let result = self.execute_command(spec.id, params);
+        // A command that ran this one goes on from the design as it is now.
+        self.stood = outer.map(|_| self.doc.clone());
         self.edit_source_sketch = source;
         self.edit_entry_depth = depth;
         result.map(|value| edit_start::finished_reply(value, event.as_ref()))
@@ -7408,6 +7460,10 @@ impl Session {
     }
 
     fn execute_spec(&mut self, spec: &cmd::CommandSpec, params: &Value) -> Result<Value> {
+        // A joint graph laid out by one reach serves only the next reach, with nothing in between.
+        if spec.id != "joint.reach" {
+            self.carried_layout = None;
+        }
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
@@ -7427,6 +7483,9 @@ impl Session {
             );
         let editing = std::mem::replace(&mut self.editing, edits);
         let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
+        if result.is_err() {
+            self.carried_layout = None;
+        }
         self.editing = editing;
         if result.is_err()
             && let Some(panels) = plugin_panels_before
@@ -8621,6 +8680,7 @@ impl Session {
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
+            stood: self.stood.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
             joint_issues_known: self.joint_issues_known,
@@ -8655,6 +8715,7 @@ impl Session {
             contact_meshes: self.contact_meshes.clone(),
             contact_clear: self.contact_clear.clone(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             copied_profiles: self.copied_profiles.clone(),
@@ -8939,6 +9000,7 @@ impl Session {
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
             joint_issues_known: false,
@@ -8971,6 +9033,7 @@ impl Session {
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
