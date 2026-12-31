@@ -1,1 +1,0 @@
-sketch: a sketch attached to a flat face finds that face and its plane from the face's exact geometry, not the display mesh, so a saved sketch the mesh put on a neighbouring face or a rounded offset re-resolves once (#33027)

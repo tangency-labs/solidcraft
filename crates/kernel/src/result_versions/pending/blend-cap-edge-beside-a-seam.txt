@@ -1,1 +1,0 @@
-blend: a round or chamfer beside a cylinder's seam keeps the rest of the body (#36165)
