@@ -3,7 +3,7 @@
 //! of a point or the regions points pick; and Mutual Trim: two surfaces cut by each other, each
 //! keeping its picked side, extended to meet first when one stops short of the other.
 
-use cad_geom::plane_geom::{WallFace, WallPlanes};
+use cad_geom::plane_geom::{DirectedWall, WallFace, WallPlanes};
 use solidcore_ops::beside::points_beside;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -632,29 +632,46 @@ pub fn cut_to_next(prism: &Body, bodies: &[&Body], along: Vec3) -> Result<ToNext
     })
 }
 
-/// A straight wall run To Next: the solid between the planes of `wall`, cut where each part of it
-/// first meets the material of `bodies` ([`extrude_to_next`]). With `draft`, a neutral plane, a pull
-/// and an angle, its two long sides lean first, as [`crate::draft_faces`] leans them; sides that meet
+/// A straight wall ([`straight_wall`]): the solid, what each of its faces is, and where it starts and
+/// ends, by its record's faces and edges.
+pub(crate) struct StraightWall {
+    /// The wall.
+    pub body: Body,
+    /// What each of its faces is, in face order.
+    pub faces: Vec<WallFace>,
+    /// Where it starts and ends.
+    pub ends: solidcore_ops::stop::PrismEnds,
+}
+
+/// The solid `wall` describes, run on by `travel` and `thickness` across. With `draft`, a pull and an
+/// angle, its two long sides lean about the plane through the middle of the wall's line, square to
+/// the pull ([`DirectedWall::draft_section`]), as [`crate::draft_faces`] leans them; sides that meet
 /// before the travel ends close the wall in an edge there.
 ///
-/// Where the wall starts and ends is handed on as its planes say, never told by an angle: its start
-/// may be oblique to the travel, and a drafted side is no end ([`solidcore_ops::stop::prism_to_next`]).
-///
-/// Returns the wall before it is cut, what each of its faces is, and what it found.
-///
 /// # Errors
-/// A draft the kernel cannot lean the sides by, or one that closes the wall on the segment it
-/// starts from; those of [`extrude_to_next`].
-pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodies: &[&Body]) -> Result<(Body, Vec<WallFace>, ToNextEnd)> {
-    const NAME: &str = "the wall To Next";
-    let _span = solidcraft_profile::span("kernel", "wall_to_next");
+/// A pull without a direction, a draft the kernel cannot lean the sides by, or one that closes the
+/// wall on the segment it starts from.
+pub(crate) fn straight_wall(wall: &DirectedWall, travel: f64, thickness: f64, draft: Option<(Vec3, f64)>) -> Result<StraightWall> {
+    let neutral = |(pull, angle): (Vec3, f64)| {
+        let (neutral, pull) = wall
+            .draft_section()
+            .draft_plane(&wall.plane, Some(pull))
+            .ok_or_else(|| KernelError::Invalid("the draft needs a pull direction".into()))?;
+        Ok::<_, KernelError>((neutral, pull, angle))
+    };
+    let draft = draft.map(neutral).transpose()?;
+    wall_between(&wall.planes(travel, thickness), draft.as_ref().map(|(neutral, pull, angle)| (neutral, *pull, *angle)))
+}
+
+/// [`straight_wall`] between its planes, `draft` a neutral plane, a pull and an angle.
+fn wall_between(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>) -> Result<StraightWall> {
     let [(_, [origin, _]), ..] = wall.planes;
     let arr = |v: Vec3| [v.x, v.y, v.z];
     let sides = wall.planes.iter().map(|&(face, plane)| {
         let [at, out] = match (face, draft) {
             (WallFace::Below | WallFace::Above, Some((neutral, pull, angle))) => {
                 let neutral = [neutral.origin, neutral.normal()].map(arr);
-                stopped(NAME, || solidcore_ops::offset::drafted_plane(plane.map(arr), neutral, arr(pull), angle))?
+                stopped(WALL, || solidcore_ops::offset::drafted_plane(plane.map(arr), neutral, arr(pull), angle))?
             }
             _ => plane.map(arr),
         };
@@ -666,7 +683,7 @@ pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodie
         .iter()
         .map(|&side| wall.planes.get(side).map(|(face, _)| *face))
         .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| KernelError::Internal(format!("{NAME}: a face on none of its planes")))?;
+        .ok_or_else(|| KernelError::Internal(format!("{WALL}: a face on none of its planes")))?;
     let all = |of: WallFace| faces.iter().enumerate().filter(|(_, f)| **f == of).map(|(i, _)| i).collect::<Vec<_>>();
     // What each edge lies between.
     let between: Vec<Vec<WallFace>> =
@@ -681,9 +698,60 @@ pub fn wall_to_next(wall: &WallPlanes, draft: Option<(&Plane, Vec3, f64)>, bodie
         far: all(WallFace::Far),
         tip: between.iter().enumerate().filter(|(_, of)| tip(of)).map(|(i, _)| i).collect(),
     };
-    let along = [wall.along.x, wall.along.y, wall.along.z];
-    let end = to_next(NAME, &prism, bodies, |(prism, order), bodies| solidcore_ops::stop::prism_to_next(prism, order, &ends, bodies, along))?;
-    Ok((prism, faces, end))
+    Ok(StraightWall { body: prism, faces, ends })
+}
+
+/// What a refusal of a straight wall To Next names it as.
+const WALL: &str = "the wall To Next";
+
+/// A straight wall run To Next: the wall ([`straight_wall`]), cut where each part of it first meets
+/// the material of `bodies` ([`extrude_to_next`]).
+///
+/// Where the wall starts and ends is handed on as its planes say, never told by an angle: its start
+/// may be oblique to the travel, and a drafted side is no end ([`solidcore_ops::stop::prism_to_next`]).
+///
+/// Returns the wall before it is cut, what each of its faces is, and what it found.
+///
+/// # Errors
+/// Those of [`straight_wall`] and [`extrude_to_next`].
+pub fn wall_to_next(
+    wall: &DirectedWall,
+    travel: f64,
+    thickness: f64,
+    draft: Option<(Vec3, f64)>,
+    bodies: &[&Body],
+) -> Result<(Body, Vec<WallFace>, ToNextEnd)> {
+    let _span = solidcraft_profile::span("kernel", "wall_to_next");
+    let made = straight_wall(wall, travel, thickness, draft)?;
+    let end = with_ends(&made.body, &made.ends, bodies, wall.along())?;
+    Ok((made.body, made.faces, end))
+}
+
+/// [`extrude_to_next`] of a prism whose ends are given.
+fn with_ends(prism: &Body, ends: &solidcore_ops::stop::PrismEnds, bodies: &[&Body], along: Vec3) -> Result<ToNextEnd> {
+    let along = [along.x, along.y, along.z];
+    to_next(WALL, prism, bodies, |(prism, order), bodies| solidcore_ops::stop::prism_to_next(prism, order, ends, bodies, along))
+}
+
+/// [`extrude_to_next`], [`cut_to_next`] (`keep_inside`) or a prism whose ends are given (`ends`), as
+/// [`solidcraft_kernel_api::HeldKernel::prism_to_next`] asks for them.
+///
+/// # Errors
+/// Those of [`extrude_to_next`]; given ends together with `keep_inside`, which no operation asks for.
+#[cfg(feature = "backend-loopback")]
+pub(crate) fn prism_to_next(
+    prism: &Body,
+    ends: Option<&solidcore_ops::stop::PrismEnds>,
+    bodies: &[&Body],
+    along: Vec3,
+    keep_inside: bool,
+) -> Result<ToNextEnd> {
+    match (ends, keep_inside) {
+        (None, false) => extrude_to_next(prism, bodies, along),
+        (None, true) => cut_to_next(prism, bodies, along),
+        (Some(ends), false) => with_ends(prism, ends, bodies, along),
+        (Some(_), true) => Err(KernelError::Invalid("a cut To Next takes a straight prism, without given ends".into())),
+    }
 }
 
 /// A solidcore form of a body: the body and its record's order.
@@ -4154,15 +4222,15 @@ mod tests {
     fn a_drafted_wall_to_next_ends_at_the_first_body_however_far_it_would_run() {
         let line = [Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0)];
         let wall = cad_geom::plane_geom::DirectedWall::new(line, Vec3::new(3.0, 4.0, 0.0), false).unwrap();
-        let (neutral, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
+        let (_, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
         let slab = |y: f64| crate::box_solid(Vec3::new(-20.0, y, -5.0), Vec3::new(60.0, y + 2.0, 5.0)).unwrap();
         let (near, behind) = (slab(10.0), slab(13.0));
         for (degrees, travel, ends) in
             [(2.0_f64, 60.0, [1, 0]), (-2.0, 20.0, [1, 0]), (-2.0, 28.6, [1, 1]), (-2.0, 60.0, [0, 1]), (0.0, 60.0, [1, 0])]
         {
             let angle = degrees.to_radians();
-            let lean = (angle != 0.0).then_some((&neutral, pull, angle));
-            let (prism, faces, end) = wall_to_next(&wall.planes(travel, 2.0), lean, &[&near, &behind]).unwrap();
+            let lean = (angle != 0.0).then_some((pull, angle));
+            let (prism, faces, end) = wall_to_next(&wall, travel, 2.0, lean, &[&near, &behind]).unwrap();
             let far = faces.iter().filter(|f| **f == WallFace::Far).count();
             let sides = |f: &u32| matches!(faces[*f as usize], WallFace::Below | WallFace::Above);
             let tips = prism.record().edges.iter().filter(|e| e.uses.iter().all(|u| sides(&u.face))).count();
@@ -4183,19 +4251,55 @@ mod tests {
     fn a_drafted_wall_that_closes_before_a_body_or_at_its_start_is_no_wall_to_next() {
         let line = [Vec3::ZERO, Vec3::new(20.0, 0.0, 0.0)];
         let wall = cad_geom::plane_geom::DirectedWall::new(line, Vec3::new(3.0, 4.0, 0.0), false).unwrap();
-        let (neutral, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
+        let (_, pull) = wall.draft_section().draft_plane(&wall.plane, None).unwrap();
         let slab = |y: f64| crate::box_solid(Vec3::new(-20.0, y, -5.0), Vec3::new(80.0, y + 2.0, 5.0)).unwrap();
         let beyond = slab(40.0);
         let beside = crate::box_solid(Vec3::new(-20.0, 1.0, -0.1), Vec3::new(3.0, 3.0, 0.1)).unwrap();
-        let lean = |degrees: f64| Some((&neutral, pull, degrees.to_radians()));
-        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond]).unwrap();
+        let lean = |degrees: f64| Some((pull, degrees.to_radians()));
+        let (_, _, end) = wall_to_next(&wall, 60.0, 2.0, lean(-2.0), &[&beyond]).unwrap();
         assert!(matches!(end, ToNextEnd::NoBody | ToNextEnd::Missed { .. }), "{end:?}");
-        let (_, _, end) = wall_to_next(&wall.planes(60.0, 2.0), lean(-2.0), &[&beyond, &beside]).unwrap();
+        let (_, _, end) = wall_to_next(&wall, 60.0, 2.0, lean(-2.0), &[&beyond, &beside]).unwrap();
         assert!(matches!(end, ToNextEnd::Missed { .. }), "{end:?}");
         for degrees in [12.0, -12.0] {
-            let e = wall_to_next(&wall.planes(60.0, 2.0), lean(degrees), &[&slab(10.0)]).unwrap_err();
+            let e = wall_to_next(&wall, 60.0, 2.0, lean(degrees), &[&slab(10.0)]).unwrap_err();
             assert!(e.to_string().contains("closes the wall"), "{degrees}: {e}");
         }
+    }
+
+    /// The wall works out its planes and its neutral plane itself, exactly as its caller did before:
+    /// the same wall, faces and end, to the last bit. Without a draft, with the pull a rib has by
+    /// itself and with a picked one, along a slanted travel either way, and with sides that meet
+    /// before the far end.
+    #[test]
+    fn a_wall_to_next_is_the_one_its_callers_planes_gave() {
+        let line = [Vec3::new(1.0, 0.5, 0.25), Vec3::new(20.0, 3.0, 0.75)];
+        let slab = |y: f64| crate::box_solid(Vec3::new(-40.0, y, -9.0), Vec3::new(80.0, y + 2.0, 9.0)).unwrap();
+        let (above, below) = (slab(17.0), slab(-15.0));
+        let picked = Some(Vec3::new(0.1, 1.0, 0.2));
+        let mut ends = Vec::new();
+        for flip in [false, true] {
+            let wall = DirectedWall::new(line, Vec3::new(3.0, 4.0, 0.5), flip).unwrap();
+            for (pull, degrees, travel) in [(None, 0.0_f64, 60.0), (None, 1.5, 60.0), (None, -2.0, 60.0), (picked, 1.5, 60.0), (picked, -1.5, 35.0)] {
+                let angle = degrees.to_radians();
+                let (neutral, pull) = wall.draft_section().draft_plane(&wall.plane, pull).unwrap();
+                let bodies = [&above, &below];
+                let before = {
+                    let made = wall_between(&wall.planes(travel, 2.0), (angle != 0.0).then_some((&neutral, pull, angle))).unwrap();
+                    let end = with_ends(&made.body, &made.ends, &bodies, wall.planes(travel, 2.0).along).unwrap();
+                    (made.body, made.faces, end)
+                };
+                let after = wall_to_next(&wall, travel, 2.0, (angle != 0.0).then_some((pull, angle)), &bodies).unwrap();
+                let what = format!("{flip} {degrees} {travel}");
+                assert_eq!((before.0.record(), &before.1), (after.0.record(), &after.1), "{what}");
+                let (ToNextEnd::Stopped { body: b, hit: bh, inside: bi }, ToNextEnd::Stopped { body: a, hit: ah, inside: ai }) = (before.2, after.2)
+                else {
+                    panic!("{what}: not stopped")
+                };
+                assert_eq!((b.record(), b.history(), bh, bi), (a.record(), a.history(), ah, ai), "{what}");
+                ends.push(after.1.contains(&WallFace::Far));
+            }
+        }
+        assert!(ends.contains(&true) && ends.contains(&false), "sides that meet before the far end are among them: {ends:?}");
     }
 
     /// The normal of each face of `b`, from its display triangles' winding (each face is flat).
