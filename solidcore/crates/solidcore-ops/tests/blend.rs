@@ -58259,51 +58259,140 @@ fn two_touching_round_rims_on_a_sphere_keep_their_exact_volume() {
         );
     }
 
-    // 6. Safety / refusal cases: hole inside the fillet ring, oversize radius, and chamfer-then-round.
+    // 6. Safety / refusal cases: hole inside the fillet ring (normal and tiny), oversize radius,
+    //    and a protruding toroidal bead around the sphere axis (must not be silently sliced off).
     {
         let c1 = make_box([-30.0, 10.0, -30.0], [60.0, 30.0, 60.0]).unwrap();
         let c2 = make_box([-30.0, -30.0, 10.0], [60.0, 60.0, 30.0]).unwrap();
         let base = cut(cut(make_sphere([0.0; 3], r_ball).unwrap(), c1), c2);
 
-        // Hole drilled through z = 10 right inside rim 2's r = 1 fillet band (rho = 9.75).
-        let hole = make_cylinder([0.0, -9.75, 5.0], 0.15, 10.0).unwrap();
-        let with_hole = cut(base.copy().unwrap(), hole);
-        let before = volume(&with_hole);
-        let e1 = edge_at(&with_hole, [0.0, 10.0, -10.0]);
-        let e2 = edge_at(&with_hole, [10.0, 0.0, 10.0]);
-        let ch = tangent_chain(&with_hole, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
-        let res = blend(
-            &with_hole,
-            Blend::Round,
-            &ch.members,
-            &[1.0],
-            &[],
-            Corners::Filled,
-        );
-        assert!(
-            res.is_err(),
-            "hole inside fillet band must be refused, got vol {:.6}",
-            volume(&with_hole)
-        );
-        assert!(
-            (volume(&with_hole) - before).abs() < 1e-9,
-            "body must stay untouched on refusal"
-        );
+        // Hole drilled through z = 10 right inside rim 2's r = 1 fillet band (rho = 9.75),
+        // tested at both normal radius (0.15) and tiny radius (0.005, area < 1e-4 mm^2).
+        let rim1_pick = [
+            10.0 * std::f64::consts::FRAC_1_SQRT_2,
+            10.0,
+            -10.0 * std::f64::consts::FRAC_1_SQRT_2,
+        ];
+        let rim2_pick = [
+            10.0 * std::f64::consts::FRAC_1_SQRT_2,
+            -10.0 * std::f64::consts::FRAC_1_SQRT_2,
+            10.0,
+        ];
+        for hole_r in [0.15_f64, 0.005] {
+            let hole = make_cylinder([0.0, -9.75, 5.0], hole_r, 10.0).unwrap();
+            let with_hole = cut(base.copy().unwrap(), hole);
+            let before = volume(&with_hole);
+            let e1 = edge_at(&with_hole, rim1_pick);
+            let e2 = edge_at(&with_hole, rim2_pick);
+            let ch = tangent_chain(&with_hole, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+            let err = blend(
+                &with_hole,
+                Blend::Round,
+                &ch.members,
+                &[1.0],
+                &[],
+                Corners::Filled,
+            )
+            .expect_err("hole inside fillet band must be refused");
+            assert!(
+                matches!(err, Error::CornerUnsupported { why: Some(_), .. }),
+                "hole_r={hole_r}: expected typed CornerUnsupported refusal with reason, got {err:?}"
+            );
+            assert!(
+                (volume(&with_hole) - before).abs() < 1e-9,
+                "hole_r={hole_r}: body must stay untouched on refusal"
+            );
+        }
 
-        // Oversize radius (r = 12.5 > (R + h) / 2 = 12.071) must be refused cleanly.
+        // Oversize radius (r = 12.5 > (R + h) / 2 = 12.071) must be refused with a typed geometric
+        // refusal (never bare Error::Exception).
         let oversize = base.copy().unwrap();
         let before = volume(&oversize);
-        let e1 = edge_at(&oversize, [0.0, 10.0, -10.0]);
+        let e1 = edge_at(&oversize, rim1_pick);
         let ch = tangent_chain(&oversize, None, &[e1], &[], 2.0_f64.to_radians()).unwrap();
-        assert!(blend(
+        let err = blend(
             &oversize,
             Blend::Round,
             &ch.members,
             &[12.5],
             &[],
-            Corners::Filled
+            Corners::Filled,
         )
-        .is_err());
+        .expect_err("oversize radius must be refused");
+        assert!(
+            matches!(
+                err,
+                Error::FaceClosesToPoint { at: Some(p), .. }
+                    if p[0].abs() < 1e-3 && (p[1] - 10.0).abs() < 1e-3 && (p[2] - 10.0).abs() < 1e-3
+            ),
+            "oversize: expected typed FaceClosesToPoint refusal at touch point (0, 10, 10), got {err:?}"
+        );
         assert!((volume(&oversize) - before).abs() < 1e-9);
+
+        // Protruding toroidal bead around the sphere's X axis at x = -12 (clear of both flats
+        // y = 10 and z = 10, bordering only the sphere along two circles so every vertex lies on
+        // the sphere while the outer toroidal band protrudes outside `R`): must NEVER be silently
+        // removed by the touching-sphere-rims intersection.
+        let bead_r = (r_ball * r_ball - 144.0_f64).sqrt();
+        let bead_profile = [
+            Curve::Arc {
+                center: [-12.0, 0.0, -bead_r],
+                axis: [0.0, 1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 1.5,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Arc {
+                center: [-12.0, 0.0, -bead_r],
+                axis: [0.0, 1.0, 0.0],
+                reference: [0.0, 0.0, 1.0],
+                radius: 1.5,
+                start: 0.0,
+                end: PI,
+            },
+        ];
+        let bead = solidcore_ops::sweep::revolve(
+            &bead_profile,
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            std::f64::consts::TAU,
+            true,
+        )
+        .unwrap();
+        let with_bead = boolean(base.copy().unwrap(), bead, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let base_vol = volume(&base);
+        let bead_extra = volume(&with_bead) - base_vol;
+        assert!(bead_extra > 10.0, "bead must protrude beyond the sphere");
+        let before = volume(&with_bead);
+        let e1 = edge_at(&with_bead, rim1_pick);
+        let e2 = edge_at(&with_bead, rim2_pick);
+        let ch = tangent_chain(&with_bead, None, &[e1, e2], &[], 2.0_f64.to_radians()).unwrap();
+        match blend(
+            &with_bead,
+            Blend::Round,
+            &ch.members,
+            &[1.0],
+            &[],
+            Corners::Filled,
+        ) {
+            Ok(_) => {
+                // If the general blend succeeds, the bead's extra volume must still be present.
+                let expected_with_bead = 10_469.137_914 + bead_extra;
+                assert!(
+                    (volume(&with_bead) - expected_with_bead).abs() < 0.5,
+                    "bead was silently clipped: got {:.4}, want ~{expected_with_bead:.4}",
+                    volume(&with_bead)
+                );
+            }
+            Err(_) => {
+                assert!(
+                    (volume(&with_bead) - before).abs() < 1e-9,
+                    "body with protruding bead must stay untouched on refusal"
+                );
+            }
+        }
     }
 }

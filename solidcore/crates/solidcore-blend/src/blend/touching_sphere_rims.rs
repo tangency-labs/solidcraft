@@ -22,6 +22,7 @@ use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::evaluate_surface_normal;
+use crate::query::face::p1::point_within_face_outline;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::face::p2::{outer_faceuse, surface};
@@ -29,9 +30,6 @@ use crate::topology::face::p4 as face4;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::touching_sphere_rims::plan";
-
-/// Two unit directions whose dot product exceeds this are treated as identical.
-const SAME_DIRECTION_DOT: f64 = 1.0 - 1e-9;
 
 /// Minimum `sin(angle)` between two distinct planes' normals (avoids parallel planes).
 const MIN_PLANE_SIN: f64 = 1e-6;
@@ -152,9 +150,97 @@ fn plane_data(k: &Kernel, b: &Brep, face: FaceId, center: Point3) -> Result<Opti
     Ok(Some(PlaneData { normal, height }))
 }
 
-/// Whether two outward planes are the same geometric plane within `tol`.
-fn same_plane(a: PlaneData, b: PlaneData, tol: f64) -> bool {
-    a.normal.dot(b.normal) >= SAME_DIRECTION_DOT && (a.height - b.height).abs() <= tol
+/// Whether two outward planes coincide within `tol` everywhere on the closed ball of radius
+/// `sphere_radius`: by the triangle inequality, any point `p` with `|p - O| <= R` has plane
+/// separation bounded by `|h_a - h_b| + R * |n_a - n_b|`.
+fn same_plane(a: PlaneData, b: PlaneData, sphere_radius: f64, tol: f64) -> bool {
+    if a.normal.dot(b.normal) <= 0.0 {
+        return false;
+    }
+    let sep = (a.height - b.height).abs() + sphere_radius * (a.normal - b.normal).length();
+    sep.is_finite() && sep <= tol
+}
+
+/// Whether `point` lies inside `sphere` and every plane half-space in `planes` within `tol`.
+fn point_within_bounds(
+    point: Point3,
+    sphere: ConvexSphere,
+    planes: &[PlaneData],
+    tol: f64,
+) -> bool {
+    let d = point - sphere.center;
+    if !d.length().is_finite() || d.length() > sphere.radius + tol {
+        return false;
+    }
+    for pl in planes {
+        if d.dot(pl.normal) > pl.height + tol {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `face` stays inside `sphere` and every plane half-space in `planes` within `tol`,
+/// checking both its boundary edges (quarter/mid points) and interior UV samples verified to lie
+/// on `face`.
+fn face_within_bounds(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    sphere: ConvexSphere,
+    planes: &[PlaneData],
+    tol: f64,
+) -> Result<bool> {
+    // 1. Check edge midpoints and quarter points (guaranteed on the face boundary).
+    for e in face4::edges(b, face, None, false, None)? {
+        if let Some(c) = edge::curve(b, e)? {
+            let ivl = edge::interval(b, e)?;
+            let (t0, t1) = (ivl.min(), ivl.max());
+            for frac in [0.25_f64, 0.5, 0.75] {
+                let t = t0 + (t1 - t0) * frac;
+                if let Ok(p) = c.evaluate_point(k, t) {
+                    if !point_within_bounds(p, sphere, planes, tol) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    // 2. Sample a 7x7 interior grid over the surface's natural UV domain; only invoke
+    //    `point_within_face_outline` (on a rollback copy) when a sample actually violates bounds.
+    let Some(s) = surface(b, face)? else {
+        return Ok(true);
+    };
+    let dom = s.natural_uv_domain_with_nurb(k)?;
+    let mut outside_candidates = Vec::new();
+    for iu in 0..7_u32 {
+        let u = (2.0 * f64::from(iu) + 1.0) / 14.0;
+        for iv in 0..7_u32 {
+            let v = (2.0 * f64::from(iv) + 1.0) / 14.0;
+            let uv = dom.evaluate(u, v);
+            if let Ok(p) = s.evaluate_point(k, uv) {
+                if !point_within_bounds(p, sphere, planes, tol) {
+                    outside_candidates.push(p);
+                }
+            }
+        }
+    }
+    if outside_candidates.is_empty() {
+        return Ok(true);
+    }
+    let tol_check = tol.max(b.tolerance() * 10.0);
+    let any_on_face = b.with_rollback_untouched(
+        |copy| {
+            for &p in &outside_candidates {
+                if point_within_face_outline(k, copy, face, p, tol_check)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+        |_| false,
+    )?;
+    Ok(!any_on_face)
 }
 
 /// Whether the line `(origin, axis)` passes through `point` within `tol`.
@@ -190,10 +276,11 @@ fn borders_sphere(
 }
 
 /// Whether `face` is a round face (torus / surface of revolution / procedural blend, NEVER a
-/// cone/chamfer) belonging to an earlier round of `sphere`.
+/// cone/chamfer or protruding bead) belonging to an earlier round of `sphere` and lying wholly
+/// within `sphere`.
 fn is_earlier_sphere_round(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     face: FaceId,
     sphere: ConvexSphere,
     tol: f64,
@@ -201,39 +288,45 @@ fn is_earlier_sphere_round(
     let Some(s) = surface(b, face)? else {
         return Ok(false);
     };
-    match s.kind() {
+    let kind_ok = match s.kind() {
         SurfaceKind::SurfOfRevolution(sr) => {
-            if !line_passes_through(
+            line_passes_through(
                 sr.position.origin(),
                 sr.position.z_axis(),
                 sphere.center,
                 tol,
-            ) {
-                return Ok(false);
-            }
-            // Reject planes, spheres, and cones (chamfers) represented as revolutions.
-            if matches!(
+            ) && !matches!(
                 AnalyticSupport::of(s).map(|a| a.implicit()),
                 Some(Implicit::Plane { .. } | Implicit::Sphere { .. } | Implicit::Cone { .. })
-            ) {
+            )
+        }
+        SurfaceKind::Torus(_) => {
+            let Some(Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            }) = AnalyticSupport::of(s).map(|a| a.implicit())
+            else {
+                return Ok(false);
+            };
+            if !line_passes_through(centre, axis, sphere.center, tol) {
                 return Ok(false);
             }
-            borders_sphere(k, b, face, sphere, tol)
-        }
-        SurfaceKind::Torus(t) => {
-            if !line_passes_through(
-                t.base.position.origin(),
-                t.base.position.z_axis(),
-                sphere.center,
-                tol,
-            ) {
+            let axial = (centre - sphere.center).dot(axis);
+            let max_radius = det::hypot(axial, major) + minor;
+            if !max_radius.is_finite() || max_radius > sphere.radius + tol {
                 return Ok(false);
             }
-            borders_sphere(k, b, face, sphere, tol)
+            true
         }
-        SurfaceKind::ProceduralBlend(_) => borders_sphere(k, b, face, sphere, tol),
-        _ => Ok(false),
+        SurfaceKind::ProceduralBlend(_) => true,
+        _ => false,
+    };
+    if !kind_ok || !borders_sphere(k, b, face, sphere, tol)? {
+        return Ok(false);
     }
+    face_within_bounds(k, b, face, sphere, &[], tol)
 }
 
 /// Maximum of `other.normal · (p - O)` over the circle of `plane` on `sphere`, and over the
@@ -372,11 +465,11 @@ fn build_rim(
     })
 }
 
-/// Whether a protected face's post-cut area still matches its pre-cut area within relative
+/// Whether a protected face's post-cut area still matches its pre-cut area within tight relative
 /// tolerance (no trim or partial clip).
 #[must_use]
 pub fn protected_face_area_matches(before: f64, after: f64) -> bool {
-    before.is_finite() && after.is_finite() && (after - before).abs() <= 1e-4 * before.max(1.0)
+    before.is_finite() && after.is_finite() && (after - before).abs() <= 1e-6 * before.max(1.0)
 }
 
 /// Whether `face` on the revolved rounded-sphere solid for `rim` is the fillet torus face (neither
@@ -400,7 +493,7 @@ pub fn is_rim_round_face(k: &Kernel, b: &Brep, face: FaceId, rim: &SphereRim) ->
         height: rim.height,
     };
     if let Some(pl) = plane_data(k, b, face, rim.center)? {
-        if same_plane(pl, plane, tol) {
+        if same_plane(pl, plane, rim.sphere_radius, tol) {
             return Ok(false);
         }
     }
@@ -488,7 +581,7 @@ pub fn plan(
         }
         if let Some(g) = groups
             .iter_mut()
-            .find(|g| same_plane(g.plane, pd, geom_tol))
+            .find(|g| same_plane(g.plane, pd, sp.radius, geom_tol))
         {
             if (g.radius - r).abs() > geom_tol {
                 return Ok(None);
@@ -531,7 +624,10 @@ pub fn plan(
         let Some(pd) = matched else {
             return Ok(None);
         };
-        let Some(g) = groups.iter().find(|g| same_plane(g.plane, pd, geom_tol)) else {
+        let Some(g) = groups
+            .iter()
+            .find(|g| same_plane(g.plane, pd, sphere.radius, geom_tol))
+        else {
             return Ok(None);
         };
         if (g.radius - r).abs() > geom_tol {
@@ -582,7 +678,7 @@ pub fn plan(
     // Collect any additional coplanar faces for each picked group.
     for g in &mut groups {
         for (&f, &pd) in &plane_faces_map {
-            if same_plane(g.plane, pd, geom_tol) {
+            if same_plane(g.plane, pd, sphere.radius, geom_tol) {
                 g.plane_faces.insert(f);
             }
         }
@@ -638,7 +734,7 @@ pub fn plan(
         }
         if let Some((_, list)) = sphere_planes
             .iter_mut()
-            .find(|(existing, _)| same_plane(*existing, pd, geom_tol))
+            .find(|(existing, _)| same_plane(*existing, pd, sphere.radius, geom_tol))
         {
             list.push(f);
         } else {
@@ -710,7 +806,7 @@ pub fn plan(
 
         // Check against all other planes on `sphere`.
         for (other_pd, other_faces) in &sphere_planes {
-            if same_plane(g.plane, *other_pd, geom_tol) {
+            if same_plane(g.plane, *other_pd, sphere.radius, geom_tol) {
                 continue;
             }
             let Some((circle_max, rail_max)) =
@@ -739,9 +835,9 @@ pub fn plan(
         return Ok(None);
     }
 
-    // 7. Containment pre-check: every vertex of `b` must lie within `sphere` and every picked
-    //    plane's half-space so intersecting with the revolved rounded sphere cannot clip a boss
-    //    extending outside the ball.
+    // 7. Containment pre-check: every vertex and every curved face of `b` must lie within `sphere`
+    //    and every picked plane's half-space so intersecting with the revolved rounded sphere
+    //    cannot clip a boss or protruding bead extending outside the ball.
     for &v in b.vertex_list() {
         let p = vertex::point(b, v)?;
         let d = p - sphere.center;
@@ -754,6 +850,15 @@ pub fn plan(
             }
         }
     }
+    let picked_planes: Vec<PlaneData> = groups.iter().map(|g| g.plane).collect();
+    for &f in &all_faces {
+        if sphere_faces.contains(&f) || plane_faces_map.contains_key(&f) {
+            continue;
+        }
+        if !face_within_bounds(k, b, f, sphere, &picked_planes, touch_tol)? {
+            return Ok(None);
+        }
+    }
 
     // 8. Build the exact meridional profile for each picked rim, orienting each revolve seam
     //    away from all other planes on `sphere`.
@@ -761,7 +866,7 @@ pub fn plan(
     for g in &groups {
         let avoid: Vec<Vec3> = sphere_planes
             .iter()
-            .filter(|(pd, _)| !same_plane(*pd, g.plane, geom_tol))
+            .filter(|(pd, _)| !same_plane(*pd, g.plane, sphere.radius, geom_tol))
             .map(|(pd, _)| pd.normal)
             .collect();
         let Some(rim) = build_rim(sphere, g.plane, g.radius, &avoid, geom_tol) else {

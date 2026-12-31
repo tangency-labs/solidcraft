@@ -6,7 +6,7 @@
 //! No geometry maths lives here: the kernel plans the rims, places each revolve seam maximally
 //! away from touch points, and lists any unrelated faces that must remain untouched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore::blend::touching_sphere_rims::{
     is_rim_round_face, plan, protected_face_area_matches, SphereRim,
@@ -14,6 +14,7 @@ use solidcore::blend::touching_sphere_rims::{
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::mass::integrator::properties::face_area;
 use solidcore::topology::face::p4 as face4;
+use solidcore::topology::{edge, vertex, FaceId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -186,7 +187,7 @@ pub(super) fn round_touching_sphere_rims(
                 let Some(&f) = native.get(face_idx) else {
                     return Ok(Err(Error::Exception));
                 };
-                let area = face_area(k, b, f, 1e-5)?;
+                let area = face_area(k, b, f, 1e-6)?;
                 let edge_count = face4::edges(b, f, None, false, None)?.len();
                 b.add_attribute(
                     EntityRef::Face(f),
@@ -202,30 +203,81 @@ pub(super) fn round_touching_sphere_rims(
         })??
     };
 
+    let not_built = |rim: &SphereRim, reason: &str, cause: Option<&Error>| {
+        let mut why = String::from(reason);
+        if let Some(cause) = cause {
+            why.push_str(" (");
+            why.push_str(&cause.to_string());
+            why.push(')');
+        }
+        Error::CornerUnsupported {
+            why: Some(why),
+            at: Some(xyz(rim.plane_contact)),
+        }
+    };
+    let Some(first_rim) = rims.first() else {
+        return Ok(None);
+    };
+
     for rim in &rims {
         let revolved = match build_rounded_sphere(rim) {
             Ok(r) => r,
             Err(e) if stop(&e) => return Err(e),
-            Err(_) => return Ok(None),
+            Err(e) => {
+                return Err(not_built(
+                    rim,
+                    "a touching circular rim on the sphere could not be revolved",
+                    Some(&e),
+                ));
+            }
         };
         let next = match boolean(out, revolved, BooleanOp::Intersect) {
             Ok(Some(b)) => b,
+            Ok(None) => {
+                return Err(not_built(
+                    rim,
+                    "rounding a touching circular rim left no material on the sphere",
+                    None,
+                ));
+            }
             Err(e) if stop(&e) => return Err(e),
-            Ok(None) | Err(_) => return Ok(None),
+            Err(e) => {
+                return Err(not_built(
+                    rim,
+                    "rounding a touching circular rim on the sphere failed to intersect",
+                    Some(&e),
+                ));
+            }
         };
         out = next;
     }
 
     if solids_and_shells(&out)? != before_topology {
-        return Ok(None);
+        return Err(not_built(
+            first_rim,
+            "rounding the touching circular rims changed the body's shells",
+            None,
+        ));
     }
 
     let made = with_body("touching_sphere_rims", &out, |k, b| {
+        let face_list = b.face_list().to_vec();
+        let made_faces: BTreeSet<FaceId> = face_list
+            .iter()
+            .copied()
+            .filter(|&f| {
+                b.entity_attributes(EntityRef::Face(f))
+                    .iter()
+                    .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+            })
+            .collect();
+
         // Verify every protected face survived intact with identical area and edge count and no
-        // contact with any newly made fillet face.
+        // edge or vertex contact with any newly made fillet face.
         if !protected_before.is_empty() {
             let mut seen_protected: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
-            for f in b.face_list().to_vec() {
+            let mut protected_ids: Vec<FaceId> = Vec::new();
+            for &f in &face_list {
                 let tag = b
                     .entity_attributes(EntityRef::Face(f))
                     .iter()
@@ -235,23 +287,68 @@ pub(super) fn round_touching_sphere_rims(
                             .flatten()
                     });
                 let Some(tag_idx) = tag else { continue };
-                // A protected face split into two faces is a modification -> decline.
+                // A protected face split into two faces is a modification -> refuse.
                 if seen_protected.contains_key(&tag_idx) {
-                    return Ok(Ok(None));
+                    return Ok(Err(not_built(
+                        first_rim,
+                        "a round on a touching rim of the sphere split another face of the body",
+                        None,
+                    )));
                 }
-                let area = face_area(k, b, f, 1e-5)?;
+                let area = face_area(k, b, f, 1e-6)?;
                 let edge_count = face4::edges(b, f, None, false, None)?.len();
                 seen_protected.insert(tag_idx, (area, edge_count));
+                protected_ids.push(f);
             }
             if seen_protected.len() != protected_before.len() {
-                return Ok(Ok(None));
+                return Ok(Err(not_built(
+                    first_rim,
+                    "a round on a touching rim of the sphere removed another face of the body",
+                    None,
+                )));
             }
             for (tag_idx, &(want_area, want_edges)) in protected_before.iter().enumerate() {
                 let Some(&(got_area, got_edges)) = seen_protected.get(&tag_idx) else {
-                    return Ok(Ok(None));
+                    return Ok(Err(not_built(
+                        first_rim,
+                        "a round on a touching rim of the sphere lost another face of the body",
+                        None,
+                    )));
                 };
                 if got_edges != want_edges || !protected_face_area_matches(want_area, got_area) {
-                    return Ok(Ok(None));
+                    return Ok(Err(not_built(
+                        first_rim,
+                        "a round on a touching rim of the sphere trimmed another face of the body",
+                        None,
+                    )));
+                }
+            }
+            // Refuse if any newly made fillet face contacts a protected face at an edge or vertex.
+            for &pf in &protected_ids {
+                for e in face4::edges(b, pf, None, false, None)? {
+                    if edge::faces(b, e, None)?
+                        .into_iter()
+                        .any(|of| made_faces.contains(&of))
+                    {
+                        return Ok(Err(not_built(
+                            first_rim,
+                            "a round on a touching rim of the sphere meets another face of the body",
+                            None,
+                        )));
+                    }
+                    let (sv, ev) = edge::start_end_vertices(b, e)?;
+                    for v in sv.into_iter().chain(ev) {
+                        if vertex::faces(b, v)?
+                            .into_iter()
+                            .any(|of| made_faces.contains(&of))
+                        {
+                            return Ok(Err(not_built(
+                                first_rim,
+                                "a round on a touching rim of the sphere meets another face of the body",
+                                None,
+                            )));
+                        }
+                    }
                 }
             }
         }
@@ -261,21 +358,22 @@ pub(super) fn round_touching_sphere_rims(
         }
 
         let mut made = Vec::new();
-        for (i, &f) in b.face_list().iter().enumerate() {
-            if b.entity_attributes(EntityRef::Face(f))
-                .iter()
-                .any(|(_, a)| a.attribute_id() == TURN_MADE_ID)
-            {
+        for (i, &f) in face_list.iter().enumerate() {
+            if made_faces.contains(&f) {
                 made.push(i);
             }
         }
         strip_marks(b)?;
-        Ok(Ok::<_, Error>(Some(made)))
+        Ok(Ok::<_, Error>(made))
     })??;
 
-    let Some(made) = made.filter(|m| !m.is_empty()) else {
-        return Ok(None);
-    };
+    if made.is_empty() {
+        return Err(not_built(
+            first_rim,
+            "rounding the touching circular rims produced no fillet face",
+            None,
+        ));
+    }
 
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
