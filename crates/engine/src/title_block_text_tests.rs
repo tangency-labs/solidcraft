@@ -2190,6 +2190,7 @@ fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
 /// it is set smaller to fit, whole, and noted, until a narrow GOST font comes.
 #[test]
 fn a_gost_drawing_sets_its_russian_captions() {
+    crate::paper_words::install_test_catalogs();
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
     let made = run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
