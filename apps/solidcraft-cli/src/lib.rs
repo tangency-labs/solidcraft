@@ -956,9 +956,6 @@ fn read_input(
         let said = opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         return Ok((s, None, said));
     }
-    if let Some(why) = solidcraft_engine::io::step_package::unread_kind(path) {
-        return Err(format!("{path}: {why}"));
-    }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
         // Only this command's profiling request disables reuse. A kernel case running
@@ -3457,8 +3454,9 @@ mod tests {
         loading.join().unwrap();
     }
 
-    /// A packed STEP file is an input as the file inside it is, and a kind of STEP package that is
-    /// not read says so, instead of failing as a damaged design or a script that is no JSON.
+    /// A packed STEP file is an input as the file inside it is, and so is an archive of STEP files:
+    /// one with two main files says so, instead of failing as a damaged design or a script that is
+    /// no JSON.
     #[test]
     fn a_packed_step_file_is_an_input() {
         solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
@@ -3472,12 +3470,14 @@ mod tests {
         let s = super::load(&packed.0.to_string_lossy()).unwrap();
         let volume = solidcraft_engine::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
         assert!((volume - 6000.0).abs() < 1e-6, "{volume}");
-        for (ending, reason) in [("stpA", "holds several STEP files"), ("stpxZ", "holds STEP data as XML")] {
-            let unread = file(ending);
-            std::fs::write(&unread.0, &archive).unwrap();
-            let said = super::load(&unread.0.to_string_lossy()).err().unwrap();
-            assert!(said.contains(reason), "{said}");
-        }
+        let several = file("stpA");
+        std::fs::write(&several.0, &archive).unwrap();
+        let s = super::load(&several.0.to_string_lossy()).unwrap();
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let part = std::fs::read(&plain.0).unwrap();
+        std::fs::write(&several.0, solidcraft_engine::io::safe_zip::write(&[("a.stp", &part), ("b.stp", &part)]).unwrap()).unwrap();
+        let said = super::load(&several.0.to_string_lossy()).err().unwrap();
+        assert!(said.contains("could be the main one (a.stp, b.stp)"), "{said}");
     }
 
     /// `eval` measures a STEP file's bodies while SMLib's check of its parts runs, as 0.52 did

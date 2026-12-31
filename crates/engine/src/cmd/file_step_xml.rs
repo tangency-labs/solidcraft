@@ -16,8 +16,9 @@ use serde_json::Value;
 use solidcraft_doc::joints::placement_moved;
 use solidcraft_doc::{IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat};
 use solidcraft_io::safe_zip::{MAX_PATH_BYTES, MAX_PATH_PARTS, checked_path};
+use solidcraft_io::step_files::{Files, Refused};
 use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure, shown_path};
-use solidcraft_io::{StepFeature, vfs};
+use solidcraft_io::{StepFeature, step_anchors};
 
 use super::import::{self, Place, Plan, Slot, Tree};
 use super::{DesignSnapshot, StepOptions, bad};
@@ -70,9 +71,10 @@ type Unread = (Why, String, Option<String>);
 
 /// The part files of an assembly.
 struct PartFiles<'a> {
-    /// The STEP XML file, and its folder.
-    xml: &'a str,
-    folder: &'a Path,
+    /// Where the files beside the STEP XML file are.
+    from: Files<'a>,
+    /// What the user is told of the links in them.
+    said: Vec<String>,
     options: &'a StepOptions,
     /// [`Layout::apart`].
     apart: &'a HashSet<(usize, usize)>,
@@ -109,44 +111,36 @@ impl PartFiles<'_> {
         }
     }
 
-    fn read_file(&self, below: &str) -> std::result::Result<StepFeature, (Why, Option<String>)> {
-        let path = self.folder.join(below);
-        let named = path.to_string_lossy();
-        let failed = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::NotFound => (Why::Missing, None),
-            _ => (Why::Broken, Some(e.to_string())),
+    fn read_file(&mut self, below: &str) -> std::result::Result<StepFeature, (Why, Option<String>)> {
+        // The names in a STEP XML file start at its own folder, in an archive too.
+        let path = match self.from {
+            Files::Packed(package) => package.root.rsplit_once('/').map_or_else(|| below.to_owned(), |(folder, _)| format!("{folder}/{below}")),
+            Files::Beside(_) | Files::None => below.to_owned(),
         };
-        // As any other path a file names, and what an agent may not read stays refused.
-        vfs::check_design_path(&named, Some(self.xml)).map_err(failed)?;
-        // A link in the folder can lead out of it. The file the links lead to now is the one that is
-        // read, so a link changed after this check changes nothing.
-        #[cfg(not(target_arch = "wasm32"))]
-        let found = {
-            let folder = vfs::canonicalize(&self.folder.to_string_lossy()).map_err(failed)?;
-            let found = vfs::canonicalize(&named).map_err(failed)?;
-            if !found.starts_with(folder) {
-                return Err((Why::Outside, Some("a link to a file outside the folder".into())));
-            }
-            found
-        };
-        #[cfg(target_arch = "wasm32")]
-        let found = &path;
-        let Some(found) = found.to_str() else {
-            return Err((Why::Broken, Some("its path is not Unicode text".into())));
-        };
-        let bytes = solidcraft_io::limits::read(found, solidcraft_io::limits::Kind::Step).map_err(failed)?;
+        let bytes = self.from.read(&path).map_err(|(why, detail)| {
+            let why = match why {
+                Refused::Missing => Why::Missing,
+                Refused::Outside => Why::Outside,
+                Refused::Broken => Why::Broken,
+            };
+            (why, detail)
+        })?;
         if step_xml::is_xml(&bytes) {
             return Err((Why::Nested, None));
         }
+        let broken = |e: solidcraft_io::IoError| (Why::Broken, Some(e.to_string()));
+        // A part file can take instances from others in turn.
+        let resolved = step_anchors::resolve(&bytes, self.from, &path).map_err(broken)?;
+        self.said.extend(resolved.warnings.into_iter().map(|warning| format!("`{}`: {warning}", shown_path(below))));
         solidcraft_io::step_import_feature_selection(
-            &bytes,
-            &named,
+            &resolved.bytes,
+            below,
             self.options.names,
             self.options.reader,
             None,
             solidcraft_kernel::StepReadMode::default(),
         )
-        .map_err(|e| (Why::Broken, Some(e.to_string())))
+        .map_err(broken)
     }
 
     /// Read `files`, those one shape of the part `index` is in: the keys of the ones that could be
@@ -433,6 +427,7 @@ pub(super) fn add(
     name: Option<&str>,
     options: &StepOptions,
     bytes: &[u8],
+    from: Files<'_>,
     profiled: Option<solidcraft_profile::Mark>,
 ) -> Result<Value> {
     let cmd = "file.insert_step";
@@ -447,9 +442,15 @@ pub(super) fn add(
     if layout.plan.slots.len() > import::MAX_COMPONENTS {
         return Err(failed(format!("the assembly has more than {} different parts", import::MAX_COMPONENTS)));
     }
-    let folder = Path::new(path).parent().filter(|f| !f.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut files =
-        PartFiles { xml: path, folder, options, apart: &layout.apart, read: HashMap::new(), unread: BTreeMap::new(), replaced: Named::default() };
+    let mut files = PartFiles {
+        from,
+        said: Vec::new(),
+        options,
+        apart: &layout.apart,
+        read: HashMap::new(),
+        unread: BTreeMap::new(),
+        replaced: Named::default(),
+    };
     let stop = s.stop_token();
     let mut contents: Vec<(Option<usize>, Vec<String>)> = Vec::new();
     for (part, slot) in &layout.parts {
@@ -458,9 +459,12 @@ pub(super) fn add(
         }
         contents.push((*slot, files.of_part(&structure, *part)));
     }
+    if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
+        return Err(failed("the import was cancelled".into()));
+    }
     let unread = files.unread();
     if contents.iter().all(|(_, keys)| keys.is_empty()) {
-        return Err(failed(nothing_read(&unread)));
+        return Err(failed(nothing_read(&unread, matches!(from, Files::Packed(_)))));
     }
     // A file read to see whether a shape is whole there is in no part when another shape was taken.
     let used: HashSet<&String> = contents.iter().flat_map(|(_, keys)| keys).collect();
@@ -480,6 +484,7 @@ pub(super) fn add(
         said.push(format!("{parts} left out because the position is scaled, sheared, mirrored or too far away: {}", layout.refused));
     }
     said.extend(unread);
+    said.append(&mut files.said);
     if files.replaced.count > 0 {
         said.push(format!(
             "{}: {}",
@@ -516,12 +521,15 @@ pub(super) fn add(
 }
 
 /// Why a file none of whose part files could be read is not opened.
-fn nothing_read(unread: &[String]) -> String {
+fn nothing_read(unread: &[String], packed: bool) -> String {
     let own = "a STEP XML file holds no geometry of its own, only the names of the files its parts are in";
     if unread.is_empty() {
         return format!("{own}, and this one names none");
     }
     let unread = unread.join("; ");
+    if packed {
+        return format!("{own}, and none of them could be read from the archive: {unread}");
+    }
     if cfg!(target_arch = "wasm32") {
         return format!("{own}, and the browser gives SolidCraft only the file you pick: open it in the desktop app instead ({unread})");
     }
@@ -799,8 +807,8 @@ mod tests {
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
         let apart = HashSet::new();
         let mut files = PartFiles {
-            xml: &xml,
-            folder: dir.path(),
+            from: Files::Beside(&xml),
+            said: Vec::new(),
             options: &options,
             apart: &apart,
             read: HashMap::new(),
@@ -821,12 +829,11 @@ mod tests {
     /// Where the shape a part names first is of another format, the same shape as STEP stands in.
     #[test]
     fn an_alternative_stands_in_for_a_file_that_is_not_read() {
-        let folder = Path::new("nowhere");
         let options = super::super::step_options(&solidcraft_derive::json!({}), "doc.open").unwrap();
         let apart = HashSet::new();
         let mut files = PartFiles {
-            xml: "nowhere/a.stpx",
-            folder,
+            from: Files::Beside("nowhere/a.stpx"),
+            said: Vec::new(),
             options: &options,
             apart: &apart,
             read: HashMap::new(),

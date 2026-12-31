@@ -161,8 +161,8 @@ enum EnvelopeParam {
 pub struct InsertStepKeys {
     // Optional in the type and required in the schema (`insert_step_schema`): left out, the
     // handler refuses the call with its own message.
-    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file), `.stpx`
-    /// (STEP XML), `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096
+    /// The file to insert: `.step`, `.stp`, `.stpz` or `.step.gz` (a packed STEP file),
+    /// `.stpa` (an archive of several), `.stpx` or `.stpxz` (STEP XML), `.igs`, `.iges`, `.fcstd` or `.3dm` (any case), not blank and fewer than 4096
     /// UTF-8 bytes; also accepts files an installed importer reads.
     #[serde(default, deserialize_with = "path_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -230,6 +230,12 @@ pub struct InsertStepKeys {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For an archive of STEP files (`.stpA`, `.stpZ`, `.stpxZ`; refused for any other file): the
+    /// one to read, by its path in the archive with `/` between folders. Default: the one the
+    /// archive names as its main file, else its only STEP file, else the only one that no other file
+    /// in it names. When several are left the call is refused with their names.
+    #[serde(default)]
+    pub root: Option<String>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
     /// new annotation plane of each component whose bodies have some), as `file.export_step` with
@@ -303,6 +309,7 @@ fn leave_unread(value: &mut Value) {
             "envelope",
             "link",
             "body_index",
+            "root",
             "pmi",
             "split_to_files",
             "split_folder",

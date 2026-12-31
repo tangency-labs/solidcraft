@@ -1869,6 +1869,12 @@ pub struct OpenParams {
     /// past the last, or a file or reader that cannot select, is refused. Default: every body.
     #[serde(default)]
     pub body_index: Option<usize>,
+    /// For an archive of STEP files (`.stpA`, `.stpZ`, `.stpxZ`; refused for any other file): the
+    /// one to read, by its path in the archive with `/` between folders. Default: the one the
+    /// archive names as its main file, else its only STEP file, else the only one that no other file
+    /// in it names. When several are left the call is refused with their names.
+    #[serde(default)]
+    pub root: Option<String>,
     /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader (ignored for other files):
     /// true brings in its semantic PMI, datums and geometric tolerances, as model annotations on a
     /// new annotation plane, as `file.insert_step` does. Default: false.

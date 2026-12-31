@@ -1,0 +1,42 @@
+{
+  "en": {
+    "step_archive.root_label": "Main file",
+    "step_archive.root_question": "{file} holds several STEP files, and nothing in it says which one is the main file. Choose the file to open; parts it refers to are read from the others.",
+    "step_archive.root_title": "Choose the main file"
+  },
+  "de": {
+    "step_archive.root_label": "Hauptdatei",
+    "step_archive.root_question": "{file} enthält mehrere STEP-Dateien, und nichts darin gibt an, welche die Hauptdatei ist. Wählen Sie die Datei, die geöffnet werden soll; Teile, auf die sie verweist, werden aus den anderen gelesen.",
+    "step_archive.root_title": "Hauptdatei wählen"
+  },
+  "ja": {
+    "step_archive.root_label": "メインファイル",
+    "step_archive.root_question": "{file} には複数の STEP ファイルがあり、どれがメインファイルかは示されていません。開くファイルを選択してください。参照先の部品はほかのファイルから読み込まれます。",
+    "step_archive.root_title": "メインファイルの選択"
+  },
+  "zh": {
+    "step_archive.root_label": "主文件",
+    "step_archive.root_question": "{file} 包含多个 STEP 文件，但其中没有说明哪个是主文件。请选择要打开的文件；它引用的零件将从其他文件中读取。",
+    "step_archive.root_title": "选择主文件"
+  },
+  "ar": {
+    "step_archive.root_label": "الملف الرئيسي",
+    "step_archive.root_question": "يحتوي {file} على عدة ملفات STEP، ولا يوجد فيه ما يحدد الملف الرئيسي. اختر الملف المراد فتحه؛ وتُقرأ الأجزاء التي يشير إليها من الملفات الأخرى.",
+    "step_archive.root_title": "اختيار الملف الرئيسي"
+  },
+  "he": {
+    "step_archive.root_label": "קובץ ראשי",
+    "step_archive.root_question": "{file} מכיל כמה קובצי STEP, ואין בו ציון מהו הקובץ הראשי. בחרו את הקובץ לפתיחה; החלקים שהוא מפנה אליהם ייקראו מהקבצים האחרים.",
+    "step_archive.root_title": "בחירת הקובץ הראשי"
+  },
+  "vi": {
+    "step_archive.root_label": "Tệp chính",
+    "step_archive.root_question": "{file} chứa nhiều tệp STEP và không có thông tin nào cho biết tệp nào là tệp chính. Hãy chọn tệp cần mở; các chi tiết mà tệp đó tham chiếu được đọc từ những tệp còn lại.",
+    "step_archive.root_title": "Chọn tệp chính"
+  },
+  "ko": {
+    "step_archive.root_label": "기본 파일",
+    "step_archive.root_question": "{file}에 STEP 파일이 여러 개 있지만 어느 것이 기본 파일인지 표시되어 있지 않습니다. 열 파일을 선택하세요. 참조하는 부품은 나머지 파일에서 읽어 옵니다.",
+    "step_archive.root_title": "기본 파일 선택"
+  }
+}

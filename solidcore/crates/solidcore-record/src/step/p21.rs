@@ -27,8 +27,8 @@
 //! Progress counts repeated instances too, so duplicate identifiers cannot suppress cancellation.
 //!
 //! Limit: ANCHOR, REFERENCE and SIGNATURE sections (edition 3) are skipped without resolving
-//! references or interpreting metadata. The section terminator must be outside quoted data,
-//! resource identifiers and comments.
+//! references or interpreting metadata; [`links`] reads the first two and joins the files. The
+//! section terminator must be outside quoted data, resource identifiers and comments.
 
 use std::cell::Cell;
 use std::collections::btree_map::Entry;
@@ -36,6 +36,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::IntErrorKind;
 
 use super::short_names::SHORT_NAMES;
+
+pub mod links;
 
 /// Largest STEP text [`parse`] and [`parse_with`] read. A caller whose user raised the limit
 /// passes its own to [`parse_with_max_bytes`] (SolidCraft's Preferences › General › Largest file
@@ -380,6 +382,9 @@ struct Lexer<'a> {
     counted: Cell<(usize, usize)>,
     // Depth and part limits have historically been Syntax errors. Never recover them.
     limit_hit: bool,
+    /// The entity references met, when [`links`] asks for them: where each is in the text, and
+    /// its id.
+    refs: Option<Vec<(std::ops::Range<usize>, u64)>>,
 }
 
 /// Why a text was refused. Its message is the one `parse` returned as a string before it had
@@ -726,9 +731,13 @@ impl Lexer<'_> {
                     self.i += 1;
                 }
                 let t = std::str::from_utf8(self.s.get(st..self.i).unwrap_or(&[])).unwrap_or("");
-                t.parse::<u64>()
-                    .map(Param::Ref)
-                    .or_else(|_| self.fail("bad entity reference"))
+                let Ok(id) = t.parse::<u64>() else {
+                    return self.fail("bad entity reference");
+                };
+                if let Some(refs) = &mut self.refs {
+                    refs.push((st - 1..self.i, id));
+                }
+                Ok(Param::Ref(id))
             }
             b'.' if self
                 .s
@@ -1185,6 +1194,7 @@ fn read_counted(
         max_records: limits.records,
         counted: Cell::new((0, 0)),
         limit_hit: false,
+        refs: None,
     };
     let magic = lx.keyword()?;
     if magic != "ISO-10303-21" {

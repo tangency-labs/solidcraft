@@ -1512,6 +1512,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "path",
             "pmi",
             "reader",
+            "root",
             "split_folder",
             "split_to_files",
             "structure",

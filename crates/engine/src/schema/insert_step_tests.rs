@@ -34,6 +34,7 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "pmi",
             "reader",
+            "root",
             "split_folder",
             "split_to_files",
             "structure",

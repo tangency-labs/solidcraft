@@ -1249,6 +1249,11 @@ fn case_variants(exts: &[&str]) -> Vec<String> {
         if let Some(step @ ("stp" | "step")) = e.strip_suffix('z') {
             forms.push(format!("{step}Z"));
         }
+        match e.to_ascii_lowercase().as_str() {
+            "stpa" => forms.push("stpA".into()),
+            "stpxz" => forms.push("stpxZ".into()),
+            _ => {}
+        }
         for v in forms {
             if !all.contains(&v) {
                 all.push(v);

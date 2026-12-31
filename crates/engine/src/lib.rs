@@ -177,6 +177,9 @@ pub enum EngineError {
         "{0}: the file was changed by another program or computer since it was opened or last saved; save to another file with file.save_as, or pass `overwrite: true` to replace it"
     )]
     FileChangedOnDisk(String),
+    /// Nothing in an archive of STEP files says which of `roots` is its main file.
+    #[error("{path}: {}", solidcraft_io::step_package::Error::SeveralRoots(.roots.clone()))]
+    SeveralRoots { path: String, roots: Vec<String> },
     /// A component link would depend on itself, directly or through other files.
     #[error("component link cycle (a design can't be linked into itself): {}", .paths.join(" → "))]
     LinkCycle { paths: Vec<String> },

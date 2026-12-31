@@ -6359,6 +6359,7 @@ impl SolveApp {
             || !self.import_options_waiting.is_empty()
             || !self.plugin_menu.dialogs.is_empty()
             || self.file_load.has_refusal()
+            || self.file_load.asks_for_root()
             || self.plugin_install.ask.is_some()
             || self.network_prompt.is_some()
             || self.docs.save_prompt_busy()

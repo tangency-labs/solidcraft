@@ -24,6 +24,8 @@ use std::io::Cursor;
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
 use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
+use solidcraft_io::step_files::Files;
+use solidcraft_io::step_package::Opened;
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyOptions, StepAssemblyRoot};
 
 use super::CommandSpec;
@@ -92,7 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<OpenReply>)
         .params(concat!(
-            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.stpZ/.step.gz/.stpx/.igs/.fcstd/.3dm/.prt/.asm/.3mf/.stl/.obj/.osd/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP, STEP XML (an AP242 Edition 3 assembly: its part files are read from its folder), IGES, FreeCAD, Rhino, Creo (also a versioned part.prt.3; an assembly's parts are read from its folder), 3MF, STL, OBJ, SprutCAM OSD, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
+            "path: .sc design, a .scprt part or .scasm assembly (the same design file under another name; or a .solidcraft design from an earlier release), a .scdwg drawing file (opens the design it draws with the drawing open, as drawing.open_file; the reply's drawing_file names it), .dxf/.svg drawing (opens as a new, unsaved design with an XY sketch, using sketch.insert_dxf/sketch.insert_svg units and defaults), or a .step/.stp/.stpZ/.step.gz/.stpA/.stpx/.stpxZ/.igs/.fcstd/.3dm/.prt/.asm/.3mf/.stl/.obj/.osd/.glb/.gltf/.kicad_pro/.kicad_pcb file (STEP (an archive of several files, or a file that names entities of other files: see root and file.insert_step), STEP XML (an AP242 Edition 3 assembly: its part files are read from its folder, or from the archive it is in), IGES, FreeCAD, Rhino, Creo (also a versioned part.prt.3; an assembly's parts are read from its folder), 3MF, STL, OBJ, SprutCAM OSD, glTF or KiCad PCB; opens as a new design holding the file as a component named after it, as file.insert_step and file.insert_mesh make), or a .ply/.pcd/.e57/.xyz/.pts/.asc point cloud (opens as a new design holding it, as pointcloud.insert makes; its `units` and `max_points` as there); ",
             "svg_placement?: {at?, scale?, angle?, align?, dpi?, simplify?, flip_x?, flip_y?} for SolidCraft's SVG reader (see sketch.insert_svg); ",
             "new_tab?: bool (true opens the file in a tab of its own after the active one and shows it, even when the active design is empty, so the design that was open stays open; default false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced; a design already open in a tab is shown instead; a person in the middle of a dialog or tool at the window gets the tab behind the active one, so check document.list; sent by the in-app Assistant while Follow tabs opened by the Assistant is off, the design opens behind the one shown and the reply adds background: true and a note: the turn goes on with it there; the desktop window only); ",
             "tab?: whole number (the desktop app: open it as a design in a new tab at this place among the tabs, 0 the first, past the last at the end, never in place of the design shown; a design already open shows its tab instead; given with `new_tab`, the place wins; elsewhere ignored); ",
@@ -110,6 +112,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
+            "root?: the main file of an archive of STEP files, by its path in it (see file.insert_step); ",
             "body_index?: zero-based body occurrence of a .step/.stp file, in the reader's order (SolidCraft reader only; see file.insert_step); ",
             "geometry?: meshes|exact for an OpenUSD file (see file.insert_mesh); ",
             "for a KiCad PCB: thickness?: board thickness in mm (default from the board); ",
@@ -146,7 +149,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_STEP_CONTRACT)
         .output(output_schema_for::<crate::schema::insert_step::InsertPartResult>)
         .params(concat!(
-            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, holding one STEP file), STEP XML .stpx (AP242 Edition 3: an assembly whose .stp/.step part files are read from its folder and below; one component per part, features_added: every Import feature, a part file that is missing or not read is a warning; no link is kept, and flatten, body_index, split_to_files and pmi do not apply), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_tasks?: work instructions with file-local references (AP242 Edition 4 text files), step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid), representations?: [{part, name?, kind: exact|tessellated, status: used|left_out}] every shape of each part that a STEP file gives several shapes of, naming all but one as alternatives (the bodies come from one of them, exact geometry before a mesh; omitted when the file names none)); ",
+            "path: STEP (.step/.stp, or packed: .stpZ or .step.gz, or an archive of an assembly and its part files: .stpA; a file that names entities of other files (ISO 10303-21 edition 3 ANCHOR and REFERENCE sections) takes them from its folder and below, or from its archive: the design keeps a copy, no link is kept, and a file or name that is not found is a warning), STEP XML .stpx or packed .stpxZ (AP242 Edition 3: an assembly whose .stp/.step part files are read from its folder and below; one component per part, features_added: every Import feature, a part file that is missing or not read is a warning; no link is kept, and flatten, body_index, split_to_files and pmi do not apply), IGES, FreeCAD .FCStd, Rhino .3dm or Creo .prt/.asm file (also a versioned part.prt.3; an assembly's parts are read from its folder), or a file an installed, enabled importer plugin reads (routed to component.insert_design with format?, options?, name?, parent?, translate?, matrix?, tolerance?, axis?, angle?, origin?; importer files require a link and refuse STEP-only options). Built-in files (its bodies join the design as an Import base feature in a new component named after the file, placed in the active component; an assembly's products become nested components, a repeated part one component with an occurrence per placement, all held as one rigid group until component.unlock → path, feature: the Import feature's id, name: its name (a FreeCAD file with only sketches: feature is its first sketch's id, name is the component's name, and history is \"sketches\"), bodies: the bodies it made, by name (created_bodies: the same names), warnings: what the file reader noticed and put right, then each part SMLib's check of the parts finds needs repair (a script's, the CLI's or an agent's call waits for that check; a window's own insert does not), system: the program the file's header names, content_sha256: the SHA-256 of the file's exact bytes, exporter? and exporter_up?: the exporter and which way up its files are, only when the file's header names a program whose up direction is known (SolidCraft's own files: z), transform?: with `matrix` or `translate` and without `split_to_files`, the placement as the design stores it, step_tasks?: work instructions with file-local references (AP242 Edition 4 text files), step_import?: the STEP header (a STEP file read by SolidCraft's own reader), pmi?: with `pmi: true`, what of the file's semantic PMI came in, profile?: while the profiler records, component, component_name, occurrence, subcomponents?, rigid_members?: the occurrences its rigid group holds, group?: the folder, surface_bodies?: [{name, reason?}] the bodies that came in as open surfaces because no closed solid could be made of them (no volume, so clearance and interference checks cannot see them; the reason says why, and the warnings name any face left out; omitted when every body is a solid), representations?: [{part, name?, kind: exact|tessellated, status: used|left_out}] every shape of each part that a STEP file gives several shapes of, naming all but one as alternatives (the bodies come from one of them, exact geometry before a mesh; omitted when the file names none)); ",
             "folder?: bool (default false; true: an assembly's import, which has subcomponents, goes into a new history folder named `Group #N`); ",
             "flatten?: bool (default false; true: every solid comes in as a body of the import's own component, with no subcomponents, occurrences, joints or rigid group: a part placed several times is one body per placement where the file places it, and, as no component says which part a body belongs to, its name is prefixed with the outermost named part holding it (`R63: Terminal`), a placeholder name (empty, a bare number, or an exporter's `… STEP translator …`) giving way to its nearest named product's); refused with `split_to_files`); ",
             "split_to_files?: bool (default false; a STEP `.step`/`.stp` file: true writes each leaf product once as a `.sc` and each assembly node as a `.sc` that links its children, under `split_folder`, then insert the top assembly; mutually exclusive with `flatten` → split_root, split_files); ",
@@ -158,6 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "names?: auto|solid|product|instance (default auto: keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's); ",
             "history?: features|solids for a FreeCAD file (default features: its sketches and the Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitive features that use them are rebuilt as features in the new component, when every one can be and they build what the file holds → features_added, history: \"features\"; else, or with solids, the file's solids come in as an Import feature, and a warning says why the history was not rebuilt; with features, the file's sketches then come in beside the solids as editable sketches → features_added, history: \"sketches\"; a file with no solid or surface, only sketches, brings its sketches alone in the new component, with no bodies and a warning that it has no solids → features_added, history: \"sketches\"; with solids, such a file is refused, saying so); ",
             "reader?: solidcraft|cadmpeg for a .step/.stp, .igs/.iges, FreeCAD or Rhino file (default solidcraft: SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file restated as STEP), a FreeCAD or Rhino file's solids restated as STEP by cadmpeg's STEP writer first; cadmpeg: cadmpeg's model read straight into B-rep records, with no STEP text in between, a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder, to compare the two; `flatten` works with either); ",
+            "root?: the file of an archive (.stpA, .stpZ, .stpxZ) to open, by its path in it, such as assembly/main.stp; default: the one the archive names as its main file (stpa.ini, or ISO-10303.p21), else the only STEP file, else the only one no other file in it names; when several are left the call is refused with their names; ",
             "body_index?: zero-based STEP body occurrence in the reader's order, counting a body that cannot be read and each placement of a repeated part (.step/.stp, SolidCraft reader only); only that body is converted, with its placement and product names, and the design keeps the choice; an index past the last body, or a file or reader that cannot select, is refused; default: every body; ",
             "translate?: [x, y, z] in mm (numeric, or {\"x\", \"y\", \"z\"}; moves the new component's occurrence in the active component, after `up`, as component.insert_design takes it, including with `split_to_files`; not with `matrix`); ",
             "matrix?: [12 or 16 numbers] (where the new component's occurrence sits in the active component, after `up`: a rigid row-major 3x4 rotation-and-translation or 4x4 matrix, flat or as rows, as occurrence.move takes it, its translation column (entries 4, 8 and 12) numbers or length expressions: one that names a parameter is kept, and the import follows the parameter when it changes (a grounded one stays); a scale, shear or mirror is refused before the file is read); ",
@@ -619,13 +623,25 @@ fn path_arg<'a>(p: &'a Value, cmd: &str) -> Result<&'a str> {
     str_(p, "path").filter(|x| usable_path(x)).ok_or_else(|| bad(cmd, "`path` is required"))
 }
 
-/// Refuses a STEP export to a `.stpx` path: that ending names STEP's XML encoding (ISO 10303-28),
-/// and SolidCraft writes the text one (Part 21), which the name would misdescribe (#37706).
-fn refuse_step_xml_path(path: &str, cmd: &str) -> Result<()> {
-    if std::path::Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("stpx")) {
-        return Err(bad(cmd, "`.stpx` is for STEP written as XML, which SolidCraft does not write yet: name the file `.step` or `.stp`"));
-    }
-    Ok(())
+/// What an exported file calls the design: the name of the file, without its ending or, packed
+/// (`part.step.gz`), both.
+fn export_name(s: &Session, path: &str) -> String {
+    let path = std::path::Path::new(solidcraft_io::step_package::unpacked_name(path));
+    path.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone())
+}
+
+/// Refuses a STEP export to a path whose ending names what SolidCraft does not write, which the
+/// text one (Part 21) would misdescribe (#37706): `.stpx` and `.stpxZ`, STEP's XML encoding (ISO
+/// 10303-28), and `.stpA`, an archive of several files.
+fn refuse_unwritten_step_path(path: &str, cmd: &str) -> Result<()> {
+    let ending = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let why = match ending.as_str() {
+        "stpx" => "`.stpx` is for STEP written as XML, which SolidCraft does not write yet: name the file `.step` or `.stp`",
+        "stpxz" => "`.stpxZ` is for packed STEP written as XML, which SolidCraft does not write yet: name the file `.stpZ`",
+        "stpa" => "`.stpA` is for an archive of several STEP files, and SolidCraft writes the whole design as one: name the file `.stpZ`",
+        _ => return Ok(()),
+    };
+    Err(bad(cmd, why))
 }
 
 /// Whether `path` is one a command takes: not blank, under 4096 bytes.
@@ -697,6 +713,8 @@ pub(super) struct StepOptions {
     reader: solidcraft_io::StepReader,
     /// `body_index`: read only this zero-based body occurrence of a STEP file (SolidCraft reader).
     body_index: Option<usize>,
+    /// `root`: which file of an archive of STEP files is the one to read, by its path in it.
+    root: Option<String>,
     /// Write each leaf product and each assembly node as its own `.sc` under `split_folder`.
     split_to_files: bool,
     /// Destination folder for `split_to_files` (default: the STEP file's directory).
@@ -751,6 +769,10 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         None | Some(Value::Null) => solidcraft_io::StepReader::default(),
         Some(v) => v.as_str().and_then(solidcraft_io::StepReader::parse).ok_or_else(|| bad(cmd, READER_MESSAGE))?,
     };
+    let root = match p.get("root") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_str().filter(|root| !root.is_empty()).ok_or_else(|| bad(cmd, ROOT_MESSAGE))?.to_owned()),
+    };
     let body_index = match p.get("body_index") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, BODY_INDEX_NUMBER_MESSAGE))?),
@@ -771,6 +793,7 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
         flatten: false,
         reader,
         body_index,
+        root,
         split_to_files: false,
         split_folder: None,
         split_name: None,
@@ -780,6 +803,8 @@ fn step_options(p: &Value, cmd: &str) -> Result<StepOptions> {
     })
 }
 
+const ROOT_MESSAGE: &str = "`root` must be the path of a STEP file in the archive, such as \"assembly/main.stp\"";
+const ROOT_FILE_MESSAGE: &str = "`root` picks a file out of an archive of STEP files (.stpA, .stpZ or .stpxZ)";
 const BODY_INDEX_NUMBER_MESSAGE: &str = "`body_index` must be a whole number, 0 or more";
 const BODY_INDEX_FILE_MESSAGE: &str = "`body_index` selects a body of a STEP file read by SolidCraft's own reader";
 
@@ -788,9 +813,12 @@ pub fn staged_step_body_index(p: &Value, cmd: &str) -> Result<Option<usize>> {
     Ok(step_options(p, cmd)?.body_index)
 }
 
-fn check_step_body_index(path: &str, options: &StepOptions, cmd: &str) -> Result<()> {
+fn check_step_choice(path: &str, options: &StepOptions, cmd: &str) -> Result<()> {
     if options.body_index.is_some() && !options.reader.supports_body_selection(path) {
         return Err(bad(cmd, BODY_INDEX_FILE_MESSAGE));
+    }
+    if options.root.is_some() && !(solidcraft_io::is_step_file_path(path) || solidcraft_io::is_step_xml_path(path)) {
+        return Err(bad(cmd, ROOT_FILE_MESSAGE));
     }
     Ok(())
 }
@@ -884,8 +912,10 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
     let mut file_names = None;
     let reply = add_step_bytes(s, path, name, options, &bytes, profiled, &mut file_names)?;
-    // STEP XML has no link, and neither has a packed file under a plain name: links hold plain files only.
-    if keep_link && !solidcraft_io::step_xml::is_xml(&bytes) && !solidcraft_io::step_package::is_packed(&bytes) {
+    // STEP XML has no link, and neither has a packed file under a plain name or a file that takes parts
+    // from others: a link holds one plain file, and would not see the others change.
+    let alone = !solidcraft_io::step_package::is_packed(&bytes) && !solidcraft_io::step_anchors::has_links(&bytes);
+    if keep_link && alone && !solidcraft_io::step_xml::is_xml(&bytes) {
         let (Some(component), Some(feature)) = (reply["component"].as_u64(), reply["feature"].as_u64()) else {
             return Err(EngineError::Other(format!("{path}: the import has no component to link")));
         };
@@ -911,9 +941,43 @@ pub(super) fn add_step(s: &mut Session, path: &str, name: Option<&str>, options:
     Ok(with_memory_warning(reply, warning))
 }
 
+/// The main file of `bytes`, unpacked where they are a packed STEP file; other files as they are.
+fn opened_step<'a>(path: &str, options: &StepOptions, bytes: &'a [u8]) -> Result<Opened<'a>> {
+    if !(solidcraft_io::is_step_file_path(path) || solidcraft_io::is_step_xml_path(path)) {
+        return Ok(Opened { bytes: bytes.into(), package: None });
+    }
+    solidcraft_io::step_package::open(bytes, options.root.as_deref()).map_err(|e| match e {
+        solidcraft_io::step_package::Error::SeveralRoots(roots) => EngineError::SeveralRoots { path: path.to_owned(), roots },
+        e => EngineError::Other(format!("{path}: {e}")),
+    })
+}
+
+/// The files `opened`, read from `bytes` at `path`, may take its parts from: an unpacked file from its
+/// folder, a packed one from its archive.
+fn files_of<'a>(opened: &'a Opened<'_>, path: &'a str, bytes: &[u8]) -> Files<'a> {
+    match &opened.package {
+        Some(package) => Files::Packed(package),
+        None if solidcraft_io::step_package::is_packed(bytes) => Files::None,
+        None => Files::Beside(path),
+    }
+}
+
+/// The text an open or insert of the STEP file `bytes` reads, for a reading in steps before it
+/// (`p` are the command's parameters). `None` for STEP XML, whose solids are in other files.
+pub fn staged_step_text(path: &str, bytes: &[u8], p: &Value, cmd: &str) -> Result<Option<String>> {
+    let opened = opened_step(path, &step_options(p, cmd)?, bytes)?;
+    if solidcraft_io::step_xml::is_xml(&opened.bytes) {
+        return Ok(None);
+    }
+    let files = files_of(&opened, path, bytes);
+    let resolved = solidcraft_io::step_anchors::resolve(&opened.bytes, files, &files.main_file());
+    resolved.map(|read| Some(solidcraft_io::step_text(&read.bytes))).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+}
+
 /// Add a STEP, IGES or native CAD file's `bytes`. A FreeCAD file's sketches and features come in
 /// when they can all be rebuilt and build what the file holds; else its solids, saying why. XML is
-/// told by its bytes, whatever the file is called.
+/// told by its bytes, whatever the file is called. A packed STEP file is unpacked, and the links a
+/// STEP file has to others are followed, first.
 /// `file_names` is set to the names a link finds the bodies by, where they are not the bodies'
 /// names ([`super::component_link::file_names`]).
 fn add_step_bytes(
@@ -925,9 +989,14 @@ fn add_step_bytes(
     profiled: Option<solidcraft_profile::Mark>,
     file_names: &mut Option<Vec<String>>,
 ) -> Result<Value> {
-    if solidcraft_io::step_xml::is_xml(bytes) {
-        return step_xml::add(s, path, name, options, bytes, profiled);
+    let failed = |e: String| EngineError::Other(format!("{path}: {e}"));
+    let opened = opened_step(path, options, bytes)?;
+    let files = files_of(&opened, path, bytes);
+    if solidcraft_io::step_xml::is_xml(&opened.bytes) {
+        return step_xml::add(s, path, name, options, &opened.bytes, files, profiled);
     }
+    let resolved = solidcraft_io::step_anchors::resolve(&opened.bytes, files, &files.main_file()).map_err(|e| failed(e.to_string()))?;
+    let (source, bytes) = (bytes, &*resolved.bytes);
     let (mut not_rebuilt, mut sketches) = (None, None);
     if options.history && solidcraft_io::is_freecad_path(path) {
         let mut history = solidcraft_io::native_cad_history(bytes, path);
@@ -962,15 +1031,21 @@ fn add_step_bytes(
             };
             return match alone {
                 Some(sketches) => add_sketches_alone(s, path, name, options, sketches, bytes),
-                None => Err(EngineError::Other(format!("{path}: {e}"))),
+                // What was missing can be why nothing is left to import.
+                None => Err(failed([vec![e.to_string()], resolved.warnings].concat().join(". "))),
             };
         }
     };
-    sf.warnings.splice(0..0, not_rebuilt);
+    sf.warnings.splice(0..0, not_rebuilt.into_iter().chain(resolved.warnings));
     *file_names = super::component_link::file_names(&sf.import, options.names, options.flatten);
-    let mut reply = add_read_step(s, path, name, options, sf, bytes, profiled)?;
+    let mut reply = add_read_step(s, path, name, options, sf, source, profiled)?;
     if let Some(sketches) = sketches {
         add_freecad_sketches(s, sketches.read, &mut reply);
+    }
+    if let Some(copied) = resolved.copied
+        && let Some(warnings) = reply["warnings"].as_array_mut()
+    {
+        warnings.push(json!(copied));
     }
     Ok(reply)
 }
@@ -1149,6 +1224,9 @@ fn import_key_options(options: &StepOptions) -> Value {
     if let Some(index) = options.body_index {
         key["body_index"] = json!(index);
     }
+    if let Some(root) = &options.root {
+        key["root"] = json!(root);
+    }
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
     }
@@ -1170,7 +1248,7 @@ fn open_step(
 ) -> Result<(Session, Value)> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let options = step_options(p, "doc.open")?;
-    check_step_body_index(path, &options, "doc.open")?;
+    check_step_choice(path, &options, "doc.open")?;
     let reuse = match p.get("reuse_import") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(reuse)) => *reuse,
@@ -1181,8 +1259,9 @@ fn open_step(
     let bytes =
         solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
     let warning = warning.or_else(|| packed_memory_warning(path, &bytes));
-    // STEP XML is its part files too, which the cache does not know of.
-    let cache = cache.filter(|_| !solidcraft_io::step_xml::is_xml(&bytes));
+    // STEP XML is its part files too, and so is STEP that links to others; the cache does not know of
+    // them. An archive holds its own.
+    let cache = cache.filter(|_| !solidcraft_io::step_xml::is_xml(&bytes) && !solidcraft_io::step_anchors::has_links(&bytes));
     // Every `doc.open` option that changes the imported design is in the key: a reused import is
     // the one this open asks for. The tolerance heal preference too, named only when it is off
     // (the default on keeps the keys written before it).
@@ -1523,6 +1602,7 @@ fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<b
         flatten: false,
         reader: solidcraft_io::StepReader::Cadmpeg,
         body_index: None,
+        root: None,
         split_to_files: false,
         split_folder: None,
         split_name: None,
@@ -1746,12 +1826,12 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
             return super::component_link::insert_design(s, &Value::Object(mapped));
         }
         let design = solidcraft_io::is_design_path(path);
-        let message = "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .stpZ, .step.gz, .stpx, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
+        let message = "only STEP, IGES, FreeCAD, Rhino and Creo files (.step, .stp, .stpZ, .step.gz, .stpA, .stpx, .stpxZ, .igs, .iges, .fcstd, .3dm, .prt, .asm) can be inserted";
         return Err(bad(
             cmd,
             if design {
                 message.to_string()
-            } else if let Some(why) = solidcraft_io::step_package::unread_kind(path).or_else(|| tiff_advice(path)) {
+            } else if let Some(why) = tiff_advice(path) {
                 format!("{path}: {why}")
             } else {
                 match std::path::Path::new(path).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()) {
@@ -1764,7 +1844,7 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     let mut options = step_options(p, cmd)?;
-    check_step_body_index(path, &options, cmd)?;
+    check_step_choice(path, &options, cmd)?;
     // The translation column may be length expressions that name parameters (#8192): the
     // occurrence keeps them and follows them.
     let mut kept = [None, None, None];
@@ -2785,6 +2865,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("tab").is_some_and(|v| !v.is_null() && v.as_u64().is_none()) {
         return Err(bad("doc.open", "`tab` must be a whole number, 0 or more"));
     }
+    if p.get("root").is_some_and(|v| !v.is_null())
+        && (!(solidcraft_io::is_step_file_path(path) || solidcraft_io::is_step_xml_path(path)) || str_(p, "format").is_some())
+    {
+        return Err(bad("doc.open", ROOT_FILE_MESSAGE));
+    }
     let units = design_units(s, p, path)?;
     // A file SolidCraft does not read itself opens with the installed importer that claims its
     // extension; `format` picks an importer even for a file SolidCraft reads.
@@ -2798,9 +2883,6 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(importer) = crate::plugin::importer_for(s, path, format)? {
             let options = p.get("options").filter(|o| !o.is_null()).cloned().unwrap_or_else(|| json!({}));
             return reply(OpenResult::Imported(crate::plugin::import_file(s, &importer, path, &options)?));
-        }
-        if let Some(why) = solidcraft_io::step_package::unread_kind(path) {
-            return Err(bad("doc.open", format!("{path}: {why}")));
         }
     } else if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`options` applies to files an importer plugin opens"));
@@ -5883,7 +5965,7 @@ fn export_step_assembly(
     options: StepAssemblyOptions,
     curves: Option<&export_curves::Request>,
 ) -> Result<Value> {
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     let proof_notes = prove_for_export(s, &[])?;
     let painted = solidcraft_profile::scope("export", "painted", || s.doc.painted(&s.model.state()));
     let mut said = Vec::new();
@@ -5919,7 +6001,7 @@ fn export_chosen_step(
     options: StepAssemblyOptions,
     curves: Option<&export_curves::Request>,
 ) -> Result<Value> {
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     let proof_notes = prove_for_export(s, bodies)?;
     let posed;
     let doc: &solidcraft_doc::Document = if s.pending_poses.is_some() {
@@ -5983,7 +6065,7 @@ fn export_to_stamped(
         }
         return export_step_assembly(s, cmd, path, delivery, StepAssemblyRoot::Design, options, written.curves.as_ref());
     }
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     // What meshing the bodies reported (STL and 3MF): each face the mesh path left short of the
     // smallest angle or the chord tolerance, as the reply's warnings.
     let mut warnings = Vec::new();
@@ -6031,6 +6113,12 @@ fn write_export_reply(
     proof_notes: Vec<String>,
     stamp: Option<crate::schema::export_stamp::StampReport>,
 ) -> Result<Value> {
+    let packed = if format == Format::STEP {
+        solidcraft_io::step_package::pack(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?
+    } else {
+        std::borrow::Cow::Borrowed(bytes)
+    };
+    let bytes = &*packed;
     write_export_file(path, bytes)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
@@ -6292,7 +6380,7 @@ fn write_laid(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
 ) -> Result<(usize, print_face::Laid)> {
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = print_face::lay_on_print_faces(s, &mut state, bodies, parts);
     let thumbnail = export_thumbnail(s, format, bodies);
@@ -6591,7 +6679,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let format = native_format(named, path, cmd)?;
     if format == Format::STEP {
-        refuse_step_xml_path(path, cmd)?;
+        refuse_unwritten_step_path(path, cmd)?;
     }
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
@@ -6835,7 +6923,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
-    refuse_step_xml_path(path, cmd)?;
+    refuse_unwritten_step_path(path, cmd)?;
     let sketch_curves = crate::schema::file::sketch_curves(p.get("sketch_curves"), Format::STEP, None).map_err(|e| bad(cmd, e))?;
     let shown = shown_bodies(s, cmd, p)?;
     // With no body shown, the curves asked for are the file, unless something else asked for needs
@@ -6914,7 +7002,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         if !selections && bodies.is_empty() && !s.doc.occurrences.is_empty() && !visible_only(p, cmd)? {
             return Err(bad(cmd, "supply bodies to export PMI in a flat STEP file for an assembly"));
         }
-        let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+        let name = export_name(s, path);
         let proof_notes = prove_for_export(s, &bodies)?;
         let WrittenState { state, sets, warnings: said } = written.world(s, cmd)?;
         // The planes as the model is now (RFC 0025: worked out when read), so each dimension
@@ -6986,7 +7074,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             ),
         ));
     }
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
     let (bytes, mut warnings) = if products {
         solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, edition)?
@@ -7160,7 +7248,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, glb: GlbTree) -> Result<Value> {
     // As a destination whose folder may be missing: `write_export_file` makes it.
     solidcraft_io::vfs::check_new(path).map_err(|e| EngineError::Other(solidcraft_io::vfs::named(path, &e)))?;
-    let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let name = export_name(s, path);
     let world = s.world_state()?;
     let textured = super::render::textured_bodies(s, cmd)?;
     for b in world.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name)) {
@@ -7850,7 +7938,7 @@ fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`tendons` must be true, false or a list of route names")),
     };
     let options = solidcraft_io::MjcfOptions { robot: robot_options(s, cmd, p)?, tendons };
-    let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
+    let stem = export_name(s, path);
     let st = s.model.state();
     let (doc, held) = jointed_document(s);
     let mut pkg = solidcraft_io::mjcf_with(&doc, &doc.painted(&st), &stem, &options)?;

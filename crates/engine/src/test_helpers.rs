@@ -260,3 +260,67 @@ pub(crate) fn retagged_but(path: &std::path::Path, dir: &std::path::Path, kept: 
     out.finish().unwrap();
     to
 }
+
+/// A STEP XML file written by hand: each part by its name, with the file it is in (none: "") and
+/// the parts placed in it, each as (part, occurrence, what is in its `Placement`). `unit` is the
+/// name of the file's unit of length, `more` what else is in it.
+pub(crate) fn step_xml(unit: &str, parts: &[(&str, &str, &[(&str, &str, String)])], more: &str) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <n0:Uos xmlns:n0=\"http://standards.iso.org/iso/ts/10303/-4442/ed-3/tech/xml-schema/domain_model\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\n\
+         <Header><Name>by hand</Name><OriginatingSystem>a test</OriginatingSystem></Header><DataContainer xsi:type=\"n0:AP242DataContainer\">\n",
+    );
+    let (prefix, name) = unit.split_once(' ').unwrap_or(("", unit));
+    let prefix = if prefix.is_empty() { String::new() } else { format!("<Prefix><ClassString>{prefix}</ClassString></Prefix>") };
+    out += &format!(
+        "<Unit uid=\"unit\"><Name><ClassString>{name}</ClassString></Name>{prefix}<Quantity><ClassString>length</ClassString></Quantity></Unit>\
+         <ExchangeContext uid=\"context\"><DefaultUnit uidRef=\"unit\"/></ExchangeContext>\n"
+    );
+    for (i, (part, file, placed)) in parts.iter().enumerate() {
+        out += &format!(
+            "<Part uid=\"p{i}\"><Id id=\"{part}-01\"/><Name><CharacterString>{part}</CharacterString></Name>\
+             <Versions><PartVersion uid=\"pv{i}\"><Id id=\"1\"/><Views><PartView uid=\"v{i}\" xsi:type=\"n0:AssemblyDefinition\">"
+        );
+        if !file.is_empty() {
+            out += &format!("<DefiningGeometry uidRef=\"m{i}\"/>");
+        }
+        for (_, occurrence, _) in parts.iter().flat_map(|(.., placed)| *placed).filter(|(of, ..)| of == part) {
+            out += &format!("<Occurrence uid=\"o-{occurrence}\" xsi:type=\"n0:SingleOccurrence\"><Id id=\"{occurrence}\"/></Occurrence>");
+        }
+        for (_, occurrence, placement) in *placed {
+            out += &format!(
+                "<ViewOccurrenceRelationship uid=\"u-{occurrence}\" xsi:type=\"n0:NextAssemblyOccurrenceUsage\"><Related uidRef=\"o-{occurrence}\"/>\
+                 <Placement>{placement}</Placement></ViewOccurrenceRelationship>"
+            );
+        }
+        out += "</PartView></Views></PartVersion></Versions></Part>\n";
+        if !file.is_empty() {
+            let (folder, name) = file.rsplit_once('/').unwrap_or(("", file));
+            let folder = if folder.is_empty() { String::new() } else { format!("<Source id=\"{folder}\"/>") };
+            out += &format!(
+                "<RepresentationContext uid=\"c{i}\"><Representations><Representation uid=\"m{i}\" xsi:type=\"n0:ExternalGeometricModel\"><ExternalFile uidRef=\"f{i}\"/>\
+                 </Representation></Representations></RepresentationContext>\
+                 <File uid=\"f{i}\" xsi:type=\"n0:DigitalFile\"><Locations><ExternalItem uid=\"e{i}\"><Id id=\"{name}\"/>{folder}</ExternalItem></Locations></File>\n"
+            );
+        }
+    }
+    out + more + "</DataContainer></n0:Uos>\n"
+}
+
+/// A box from the origin, as the STEP file `file` in `dir`.
+pub(crate) fn box_file(dir: &std::path::Path, file: &str, size: [f64; 3]) {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    let body = box_solid(Vec3::ZERO, Vec3::new(size[0], size[1], size[2])).unwrap();
+    let name = std::path::Path::new(file).file_stem().unwrap().to_string_lossy().to_string();
+    let product = ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.clone(),
+        bodies: vec![ExportBody { name, body: &body, color: None }],
+        children: Vec::new(),
+    };
+    let path = dir.join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, step_export_products(&[product], 0, &StepHeader::default()).unwrap()).unwrap();
+}

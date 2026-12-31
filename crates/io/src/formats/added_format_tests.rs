@@ -179,7 +179,7 @@ fn a_name_means_one_kind_of_file() {
             "Rhino: 3dm",
             "Scad: scad",
             "Sdf: sdf",
-            "Step: step stp",
+            "Step: step step.gz stepz stp stp.gz stpz",
             "StlAscii: stl-ascii stla",
             "StlBinary: stl",
             "ThreeMf: 3mf",

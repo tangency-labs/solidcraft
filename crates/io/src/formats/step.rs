@@ -5,12 +5,12 @@ use super::{
     BrepRead, ExportScope, ExportSpec, FormatReader, FormatSpec, FormatWriter, ImportSpec, ImportTarget, Imported, ReadOptions, Role, STEP_IMPORT,
     SourceFile, WriteKind, WriteRequest, write::Cadmpeg,
 };
-use crate::{IoError, Result, StepReader, step_package};
+use crate::{IoError, Result, StepReader, step_anchors, step_files::Files, step_package};
 
 pub static FORMAT: FormatSpec = FormatSpec {
     id: "step",
     label: "STEP",
-    extensions: &["step", "stp", "stpz", "stepz", "step.gz", "stp.gz"],
+    extensions: &["step", "stp", "stpz", "stepz", "stpa", "step.gz", "stp.gz"],
     role: Role::Artifact,
     writes: &[&KIND],
     import: Some(ImportSpec {
@@ -25,7 +25,7 @@ pub static FORMAT: FormatSpec = FormatSpec {
 };
 
 pub(super) static KIND: WriteKind = WriteKind {
-    names: &["step", "stp"],
+    names: &["step", "stp", "stpz", "stepz", "step.gz", "stp.gz"],
     reply: "Step",
     label: "STEP",
     extension: "step",
@@ -39,14 +39,19 @@ struct Reader;
 
 impl FormatReader for Reader {
     fn read(&self, file: &mut SourceFile<'_>, _want: ImportTarget, options: &ReadOptions) -> Result<Imported> {
-        let text = step_package::step_file(file.bytes).map_err(|e| IoError::Invalid(e.to_string()))?;
+        let opened = step_package::open(file.bytes, None).map_err(|e| IoError::Invalid(e.to_string()))?;
+        // The path may be only a name here: a caller that has the file on the disk follows its links
+        // to other files itself, before it comes here.
+        let files = opened.package.as_ref().map_or(Files::None, Files::Packed);
+        let step_anchors::Resolved { bytes: text, warnings, .. } = step_anchors::resolve(&opened.bytes, files, &files.main_file())?;
         let name = step_package::unpacked_name(file.path);
-        let feature = if options.reader == StepReader::Cadmpeg {
+        let mut feature = if options.reader == StepReader::Cadmpeg {
             let records = crate::cadmpeg_step_records(&text, name).map_err(IoError::Invalid)?;
             crate::records_import_feature(records, name, options.names)?
         } else {
             crate::step_text_import_feature(&text, name, options.names, options.body_index, options.step_mode)?
         };
+        feature.warnings.splice(0..0, warnings);
         Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
     }
 }

@@ -16,8 +16,9 @@ design · **3** Save · **4** Export: meshes, STEP, a DXF of the view, URDF, JSO
 | `.scdwg` drawing file (a drawing beside the design it draws) | yes | yes |
 | `.json` (self-contained plain JSON design) | yes | yes |
 | STEP (AP203, AP214, AP242) | solids, assemblies, units, names, colours, layers (as body folders) | AP242 with names, colours, the component tree and body folders (as layers); the curves of sketches when asked for |
-| Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the one STEP file inside, packed with ZIP or GZip | |
-| STEP XML `.stpx` (AP242 Edition 3) | the assembly: parts, names and positions, with the solids of the STEP files it names in its folder (desktop app and command line) | |
+| Packed STEP (`.stpZ`, `.step.gz`) | as STEP: the STEP file inside, packed with ZIP or GZip | the STEP file, packed |
+| STEP package `.stpA` | as STEP: the main file, with the parts it takes from the others in the package | |
+| STEP XML `.stpx`, `.stpxZ` (AP242 Edition 3) | the assembly: parts, names and positions, with the solids of the STEP files it names in its folder (desktop app and command line) or in its archive | |
 | IGES 5.3 | manifold solids, or trimmed surfaces sewn into solids | manifold solids with names and colours; the curves of sketches when asked for |
 | FreeCAD `.FCStd` | sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer, primitives, Mirrored, patterns, a body's BaseFeature as its solid), else solids and sketches, through cadmpeg | |
 | Rhino `.3dm` | solids, through cadmpeg | Rhino 8, through cadmpeg: bodies with flat faces and straight edges exact, others as meshes; names and colours (desktop only) |
@@ -201,13 +202,26 @@ measure, move and export, but solid features need B-rep bodies.
 A **packed STEP file** (`.stpZ`, `.stepZ`, `.step.gz` or `.stp.gz`) opens and inserts like the
 STEP file inside it, with the same bodies, names, colours and PMI. SolidCraft tells ZIP, GZip and
 plain STEP text apart by the file's first bytes, so a file with the wrong one of these endings, or a
-packed file named `.step`, opens too. A ZIP archive must hold exactly one STEP file. One with
-several is refused with their names: unpack it and open the one you need. An archive with a password,
-or with a path that leads out of its folder, is refused as well. The file is unpacked in memory and
+packed file named `.step`, opens too. An archive with a password,
+or with a path that leads out of its folder, is refused. The file is unpacked in memory and
 never changed, and nothing keeps a link to it. As with any STEP file, opening it makes a new,
 unsaved design, and inserting it adds its bodies to the current design. With **Save as separate
 files**, the parts are written as `.sc` designs, and the top one of these is opened or inserted.
-STEP packages (`.stpA`) and packed STEP XML (`.stpxZ`) are not read.
+
+A **STEP package** (`.stpA`) and a **packed STEP XML file** (`.stpxZ`) hold several files: one main file
+and the parts it needs. SolidCraft opens the file that the package's `stpa.ini` names, or the only one
+that no other file in the package refers to. When several files could be the main one, SolidCraft asks
+which to open (from a command, name it with `root`). Everything is read from the package itself,
+nothing beside it.
+
+A STEP file can take **parts from other STEP files** by reference (ISO 10303-21:2016). Keep those files
+in its folder or the folders below it, or in the same package. They are read together, and the design
+keeps their geometry, so it no longer needs them. If a file or the name it is asked for is missing, the
+rest opens and a warning says what is missing and why. SolidCraft never opens a web address or a file
+outside the folder. In the browser, which hands over only the file you pick, use a package.
+
+To **write a packed STEP file**, export to a name that ends in `.stpZ`, `.stepZ`, `.step.gz` or
+`.stp.gz`. The same design gives the same bytes each time. STEP packages and STEP XML are not written.
 
 A FreeCAD or Rhino object whose shape lists loose edges or points beside its faces (a compound
 made from a vendor STEP often holds the solids' own edges a second time) comes in as its solids:
@@ -227,7 +241,7 @@ folder (the latest version when several are saved, `bracket.prt.3` over `bracket
 component whose file is not there is left out with a warning naming the file. Placing a part
 twice brings it in once, placed twice. Creo files are not written.
 
-A STEP XML file (`.stpx`) holds no shapes. It says which parts an assembly has and where they go,
+A STEP XML file (`.stpx`, packed `.stpxZ`) holds no shapes. It says which parts an assembly has and where they go,
 and names the STEP file each part's shape is in. SolidCraft reads AP242 Edition 3 and opens the
 `.stp` and `.step` files from the folder of the STEP XML file and the folders below it, so keep
 them together. Each part becomes a component named after it, placed as often as the file says, and
@@ -238,8 +252,8 @@ assembly can name a STEP file of its own beside its parts, and both are read. A 
 because its bodies may be there twice if that file holds the whole assembly. What else the file
 holds, such as properties and documents, is not read, and a warning says how much of each kind there
 was. A file of another edition is refused with its edition named. So is a file with none of its part
-files beside it, as in the browser, which hands over only the file you pick. STEP XML files are not
-written, and an assembly opened from one keeps no link to it.
+files beside it or in its archive, as when you pick a plain `.stpx` in the browser, which hands over only
+that file. STEP XML files are not written, and an assembly opened from one keeps no link to it.
 
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 

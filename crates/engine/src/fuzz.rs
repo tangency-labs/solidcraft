@@ -89,6 +89,7 @@ fn classify(e: &EngineError) -> Outcome {
         | EngineError::Refused { .. }
         | EngineError::Cancelled(_)
         | EngineError::UnknownCommand(_)
+        | EngineError::SeveralRoots { .. }
         | EngineError::LinkCycle { .. } => Outcome::new("rejected", msg),
         // A failed boolean is a failure even when it says "not supported": those are the cases
         // to fix. Features the kernel doesn't do yet are limitations.

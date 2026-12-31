@@ -113,12 +113,20 @@ impl Format {
     /// Named so that `file.export` can say why it is not written yet.
     pub const FREECAD: Format = Format(&super::freecad::KIND);
 
-    /// From a file name or extension (`part.stl`, `step`, `stp`…).
+    /// From a file name or extension (`part.stl`, `step`, `stp`…). A STEP file packed with GZip has
+    /// both its endings (`part.step.gz`).
     ///
     /// # Errors
     /// No format is written under that name.
     pub fn from_name(name: &str) -> Result<Format> {
-        let ext = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        let both = name.strip_suffix(".gz").map_or(&*name, |rest| if rest.contains('.') { rest } else { &name });
+        let last = both.rsplit('.').next().unwrap_or(both);
+        let ext = if both.len() < name.len() && matches!(last, "step" | "stp") {
+            format!("{last}.gz")
+        } else {
+            name.rsplit('.').next().unwrap_or(&name).to_owned()
+        };
         super::rows().flat_map(|f| f.writes).find(|k| k.names.contains(&ext.as_str())).map(|k| Format(k)).ok_or(IoError::Format(ext))
     }
 

@@ -359,11 +359,13 @@ struct LoadFailure {
     refusal: Option<Box<solidcraft_engine::plugin::PluginFailure>>,
     /// Completed sheet-export replies only; a failed batch must not imply a complete export.
     partial_result: Option<Value>,
+    /// The files of a STEP archive that can each be its main file, which nothing in it names.
+    roots: Vec<String>,
 }
 
 impl From<String> for LoadFailure {
     fn from(text: String) -> Self {
-        Self { text, refusal: None, partial_result: None }
+        Self { text, refusal: None, partial_result: None, roots: Vec::new() }
     }
 }
 
@@ -377,8 +379,12 @@ impl From<solidcraft_engine::EngineError> for LoadFailure {
     fn from(error: solidcraft_engine::EngineError) -> Self {
         // Format here, within the worker's language scope, as before.
         let text = error.to_string();
-        let refusal = if let solidcraft_engine::EngineError::PluginFailed(failure) = error { Some(failure) } else { None };
-        Self { text, refusal, partial_result: None }
+        let (refusal, roots) = match error {
+            solidcraft_engine::EngineError::PluginFailed(failure) => (Some(failure), Vec::new()),
+            solidcraft_engine::EngineError::SeveralRoots { roots, .. } => (None, roots),
+            _ => (None, Vec::new()),
+        };
+        Self { text, refusal, partial_result: None, roots }
     }
 }
 
@@ -580,6 +586,7 @@ pub struct FileLoad {
     pub(crate) home_at_start: bool,
     /// Interactive importer failures, each kept until the person acknowledges it.
     refusals: VecDeque<solidcraft_engine::plugin::PluginFailure>,
+    root_questions: VecDeque<RootQuestion>,
     pub(crate) queued: VecDeque<Request>,
     running: Option<Running>,
     /// Results that are in and wait to land: their design's tab is not shown, or the person is in
@@ -613,6 +620,7 @@ impl Default for FileLoad {
             cancelled_preview: None,
             home_at_start: false,
             refusals: VecDeque::new(),
+            root_questions: VecDeque::new(),
             queued: VecDeque::new(),
             running: None,
             waiting: Vec::new(),
@@ -746,6 +754,10 @@ impl FileLoad {
     /// An importer's refusal waits to be acknowledged in its window.
     pub(crate) fn has_refusal(&self) -> bool {
         !self.refusals.is_empty()
+    }
+    /// A STEP archive waits for the person to say which of its files is the main one.
+    pub(crate) fn asks_for_root(&self) -> bool {
+        !self.root_questions.is_empty()
     }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
@@ -1976,6 +1988,35 @@ fn start_staged(app: &mut SolveApp) {
     });
 }
 
+impl Staged {
+    /// Hand the result over as a worker does, with nothing left to do.
+    fn finish(&mut self, job: Job) {
+        let _ = self.tx.send(job);
+        self.session = None;
+        self.reading = None;
+        self.opening = None;
+        self.held = None;
+    }
+}
+
+/// Run a staged import's command in one frame, without a reading before it.
+fn run_whole(staged: &mut Staged, progress: &Arc<Progress>, phase: &AtomicU8, scope: Option<solidcraft_engine::io::vfs::PathScope>) {
+    let Some(mut session) = staged.session.take() else { return };
+    let (command, params) = (staged.command, staged.params.clone());
+    let result =
+        solidcraft_engine::io::vfs::scoped(scope, || solidcraft_engine::doc::progress::watch(progress.clone(), || session.execute(command, &params)));
+    match result {
+        _ if progress.is_cancelled() => staged.finish(Err("file operation cancelled".into())),
+        Ok(result) => {
+            // Next frames: the meshes ("Preparing the view").
+            phase.store(1, Ordering::Relaxed);
+            staged.session = Some(session);
+            staged.ran = Some(result);
+        }
+        Err(e) => staged.finish(Err(e.into())),
+    }
+}
+
 /// One frame of a staged STEP import: parse the file, or convert solids for a frame's worth of
 /// time, or, once every solid is in, run the command (which finds the file read) and hand its
 /// result to [`tick`] as a worker would. A file cadmpeg reads runs its command in one frame
@@ -1985,13 +2026,7 @@ fn step_staged(running: &mut Running) {
     let progress = running.progress.clone();
     let scope = running.request.scope.clone();
     let path = running.request.path.clone();
-    let send = |staged: &mut Staged, job: Job| {
-        let _ = staged.tx.send(job);
-        staged.session = None;
-        staged.reading = None;
-        staged.opening = None;
-        staged.held = None;
-    };
+    let send = Staged::finish;
     if staged.session.is_none() {
         return;
     }
@@ -2044,21 +2079,7 @@ fn step_staged(running: &mut Running) {
         return;
     }
     if cadmpeg_reads(&running.request) {
-        let Some(mut session) = staged.session.take() else { return };
-        let (command, params) = (staged.command, staged.params.clone());
-        let result = solidcraft_engine::io::vfs::scoped(scope, || {
-            solidcraft_engine::doc::progress::watch(progress.clone(), || session.execute(command, &params))
-        });
-        match result {
-            _ if progress.is_cancelled() => send(staged, Err("file operation cancelled".into())),
-            Ok(result) => {
-                // Next frames: the meshes ("Preparing the view").
-                running.phase.store(1, Ordering::Relaxed);
-                staged.session = Some(session);
-                staged.ran = Some(result);
-            }
-            Err(e) => send(staged, Err(e.to_string().into())),
-        }
+        run_whole(staged, &progress, &running.phase, scope);
         return;
     }
     // The body the command selects (`body_index`), read and held as the command will read it. A
@@ -2070,17 +2091,22 @@ fn step_staged(running: &mut Running) {
     let Some(reading) = staged.reading.as_mut() else {
         // Parse and walk the file. The reading keeps the watch: its steps report progress and
         // stop on Cancel.
-        let read = solidcraft_engine::io::vfs::scoped(scope, || {
-            let bytes = solidcraft_engine::io::limits::read(&path, solidcraft_engine::io::limits::Kind::Step).map_err(|e| format!("{path}: {e}"))?;
+        let read = solidcraft_engine::io::vfs::scoped(scope.clone(), || {
+            let bytes = solidcraft_engine::io::limits::read(&path, solidcraft_engine::io::limits::Kind::Step)
+                .map_err(|e| LoadFailure::from(format!("{path}: {e}")))?;
             // The same text the import command makes of the bytes, so it finds this reading.
-            let bytes = solidcraft_engine::io::step_package::step_file(&bytes).map_err(|e| format!("{path}: {e}"))?;
-            let text = solidcraft_engine::io::step_text(&bytes);
-            solidcraft_engine::doc::progress::watch(progress.clone(), || solidcraft_engine::kernel::StepReading::new_selection(&text, body_index))
-                .map_err(|e| format!("{path}: {e}"))
+            solidcraft_engine::doc::progress::watch(progress.clone(), || {
+                let text = solidcraft_engine::cmd::staged_step_text(&path, &bytes, &staged.params, staged.command).map_err(LoadFailure::from)?;
+                text.map(|text| solidcraft_engine::kernel::StepReading::new_selection(&text, body_index))
+                    .transpose()
+                    .map_err(|e| format!("{path}: {e}").into())
+            })
         });
         match read {
-            Ok(reading) => staged.reading = Some(reading),
-            Err(e) => send(staged, Err(e.into())),
+            Ok(Some(reading)) => staged.reading = Some(reading),
+            // STEP XML in an archive: nothing to read in steps.
+            Ok(None) => run_whole(staged, &progress, &running.phase, scope),
+            Err(e) => send(staged, Err(e)),
         }
         return;
     };
@@ -2791,6 +2817,7 @@ fn provisional_tab(app: &SolveApp, r: &Running) -> Option<u64> {
 /// The app's shared message card, with plugin-controlled content rendered as plain text.
 pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     show_import_question(app, ctx);
+    show_root_question(app, ctx);
 
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
     let title = if matches!(refusal.error, solidcraft_engine::plugin::HostError::Unsupported { .. }) {
@@ -2809,6 +2836,51 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
+    }
+}
+
+/// A STEP archive a person opened or inserted, in which several files can be the main one.
+struct RootQuestion {
+    /// The request, to run again with the file chosen.
+    request: Request,
+    roots: Vec<String>,
+    chosen: usize,
+}
+
+/// Whether a person waits for `request` and can be asked; a program gets the files in the error.
+fn can_ask_for_root(request: &Request) -> bool {
+    matches!(request.kind, Kind::Open | Kind::Insert) && request.reply.is_none() && request.scope.is_none() && request.chat_turn.is_none()
+}
+
+/// Ask which file of a STEP archive to read, then read the archive again with the answer.
+fn show_root_question(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(question) = app.file_load.root_questions.front_mut() else { return };
+    let language = &app.preferences.language;
+    let text = solidcraft_ui_text::Locale::for_language(language);
+    let path = question.request.linked_name.as_deref().unwrap_or(&question.request.path);
+    let name = std::path::Path::new(path).file_name().map_or_else(|| path.to_owned(), |name| name.to_string_lossy().into_owned());
+    let message = text.format("step_archive.root_question", &[("file", &name)]);
+    let mut chosen = question.chosen;
+    let options: Vec<&str> = question.roots.iter().map(String::as_str).collect();
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_step_archive_root"), "help", text.text("step_archive.root_title"))
+        .actions(text.text("ui.open"), text.text("plugin_import.folder_cancel"), None)
+        .show(ctx, true, |ui| {
+            ui_kit::text(ui, &message, ui_kit::Text::Report("message", false));
+            ui_kit::choice_row(ui, text.text("step_archive.root_label"), "step_archive_root", &mut chosen, &options);
+        });
+    question.chosen = chosen;
+    app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
+    if !closed && action != ui_kit::Action::Ok && action != ui_kit::Action::Cancel {
+        return;
+    }
+    let Some(mut question) = app.file_load.root_questions.pop_front() else { return };
+    if action == ui_kit::Action::Ok
+        && let Some(root) = question.roots.get(question.chosen)
+    {
+        question.request.options.insert("root".into(), json!(root));
+        question.request.serial = crate::operations::serial();
+        // A full queue says so on the status line.
+        let _ = queue(app, question.request);
     }
 }
 
@@ -3205,6 +3277,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
         crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
         let request = std::mem::replace(&mut running.request, Request::new("", Kind::Open));
         crate::insert_design_options::offer(app, request, rows);
+        return;
+    }
+    if !running.cancelled()
+        && can_ask_for_root(&running.request)
+        && let Err(failure) = &mut job
+        && !failure.roots.is_empty()
+    {
+        let roots = std::mem::take(&mut failure.roots);
+        close_provisional(app, running.provisional.tab);
+        crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Done);
+        let request = std::mem::replace(&mut running.request, Request::new("", Kind::Open));
+        app.file_load.root_questions.push_back(RootQuestion { request, roots, chosen: 0 });
         return;
     }
     // Opened while the person kept working: it lands, whatever they changed in the design shown.
@@ -3902,6 +3986,65 @@ mod tests {
             refusal.error,
             solidcraft_engine::plugin::HostError::InvalidInput { ref field, .. } if field == "file"
         ));
+    }
+
+    /// A STEP archive in which two files can be the main one: a person is asked which, the file
+    /// chosen comes in alone, and Cancel leaves the design as it was. A program is not asked.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_step_archive_with_two_main_files_asks_which_to_read() {
+        let mut h = crate::scenario::Harness::new();
+        let mut files = Vec::new();
+        for (name, size) in [("left/part.stp", 2), ("right/part.stp", 3)] {
+            let path = h.dir.join("one.stp").to_string_lossy().into_owned();
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": size, "width": size, "height": size})).unwrap();
+            part.execute("file.export", &json!({"path": path})).unwrap();
+            files.push((name, std::fs::read(&path).unwrap()));
+        }
+        let path = h.dir.join("two.stpA").to_string_lossy().into_owned();
+        let entries: Vec<(&str, &[u8])> = files.iter().map(|(name, text)| (*name, text.as_slice())).collect();
+        std::fs::write(&path, solidcraft_engine::io::safe_zip::write(&entries).unwrap()).unwrap();
+        let land = |h: &mut crate::scenario::Harness| {
+            for _ in 0..6000 {
+                h.frame();
+                if !h.app.file_load.busy() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(!h.app.file_load.busy(), "the archive was read");
+            h.frames(2);
+        };
+        let volumes = |h: &crate::scenario::Harness| -> Vec<f64> {
+            h.app.session.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume.round()).collect()
+        };
+
+        queue(&mut h.app, Request::new(&path, Kind::Insert)).unwrap();
+        land(&mut h);
+        let question = h.app.file_load.root_questions.front().expect("the window asks");
+        assert_eq!(question.roots, ["left/part.stp", "right/part.stp"]);
+        assert!(volumes(&h).is_empty(), "nothing is read before the answer");
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+        h.frames(2);
+        assert!(!h.app.file_load.asks_for_root() && !h.app.file_load.busy() && volumes(&h).is_empty());
+
+        queue(&mut h.app, Request::new(&path, Kind::Insert)).unwrap();
+        land(&mut h);
+        h.app.file_load.root_questions.front_mut().unwrap().chosen = 1;
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        land(&mut h);
+        assert!(!h.app.file_load.asks_for_root(), "{:?}", h.app.status);
+        assert_eq!(volumes(&h), [27.0], "the file chosen, and no other: {:?}", h.app.status);
+
+        let (reply, answer) = std::sync::mpsc::channel();
+        let mut asked = Request::new(&path, Kind::Insert);
+        asked.reply = Some(reply);
+        queue(&mut h.app, asked).unwrap();
+        land(&mut h);
+        assert!(!h.app.file_load.asks_for_root(), "a program is not asked");
+        let answer = format!("{:?}", answer.try_recv().expect("the program is answered"));
+        assert!(answer.contains("left/part.stp, right/part.stp") && answer.contains("`root`"), "{answer}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

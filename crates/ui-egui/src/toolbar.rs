@@ -1347,6 +1347,9 @@ fn step_pmi_default(app: &SolveApp) -> bool {
     STEP_PMI_BY_DEFAULT && app.session.doc.has_pmi()
 }
 
+/// The endings a STEP file is offered to be saved under: plain, and packed.
+const STEP_EXTS: [&str; 2] = ["step", "stpz"];
+
 /// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
 const STEP_EDITIONS: [u8; 4] = [1, 2, 3, 4];
 
@@ -1370,7 +1373,7 @@ pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool,
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
-    app.pick_save(&name, &["step"], move |app, path| {
+    app.pick_save(&name, &STEP_EXTS, move |app, path| {
         if let Some(path) = path {
             let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
             if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
@@ -1428,7 +1431,11 @@ fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curve
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
     // (`.usdz`).
-    let exts: &[&str] = if solidcraft_engine::io::is_usd_path(&name) { &solidcraft_engine::io::USD_EXTS } else { std::slice::from_ref(&ext) };
+    let exts: &[&str] = match ext {
+        "step" => &STEP_EXTS,
+        _ if solidcraft_engine::io::is_usd_path(&name) => &solidcraft_engine::io::USD_EXTS,
+        _ => std::slice::from_ref(&ext),
+    };
     app.pick_save(&name, exts, move |app, path| {
         let Some(path) = path else { return };
         let mut params = json!({"path": path});

@@ -145,6 +145,7 @@ fn schemas_and_the_key_check_agree() {
             "reader",
             "representation",
             "reuse_import",
+            "root",
             "silkscreen",
             "solder_mask",
             "split_folder",

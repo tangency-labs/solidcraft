@@ -47,7 +47,8 @@ fn spend(left: &mut usize, amount: usize, resource: &str) -> Result<()> {
     Ok(())
 }
 
-struct Progress;
+/// Reports to the watch over this thread's work, and stops with it.
+pub(crate) struct Progress;
 
 impl p21::Progress for Progress {
     fn cancelled(&self) -> bool {

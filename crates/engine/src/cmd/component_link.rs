@@ -2908,8 +2908,13 @@ fn source_bodies(
     let parsed_names = solidcraft_io::StepNames::parse(names).ok_or_else(|| EngineError::Other("invalid linked STEP naming policy".into()))?;
     let shown = file.to_string_lossy();
     let reader = if mode.cadmpeg { solidcraft_io::StepReader::Cadmpeg } else { solidcraft_io::StepReader::SolidCraft };
-    let mut feature = solidcraft_io::step_import_feature_selection(bytes, &shown, parsed_names, reader, mode.body_index, read_mode)
-        .map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    let failed = |e: solidcraft_io::IoError| EngineError::Other(format!("{shown}: {e}"));
+    // No new link is made to a file that takes parts from others, but a design may hold one.
+    let files = solidcraft_io::step_files::Files::Beside(&shown);
+    let resolved = solidcraft_io::step_anchors::resolve(bytes, files, &files.main_file()).map_err(failed)?;
+    let mut feature =
+        solidcraft_io::step_import_feature_selection(&resolved.bytes, &shown, parsed_names, reader, mode.body_index, read_mode).map_err(failed)?;
+    feature.warnings.splice(0..0, resolved.warnings);
     // Assembly body slots and offsets are retained by the Import feature, like body names.
     // Repeated placements must remain skipped rather than being imported a second time, where
     // components below the link's show them; a flattened import has none, and builds them all.

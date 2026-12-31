@@ -2575,8 +2575,9 @@ fn refused_model(error: &crate::step_package::Error) -> &'static str {
         Error::Zip(Zip::EntryTooLarge { .. } | Zip::TooLarge { .. }) | Error::TooLarge { .. } => "the model file is too large",
         Error::GZip(_) => "the GZip data is damaged or cut short",
         Error::Empty => "the archive is empty",
-        Error::NoStepFile(_) => "the archive holds no STEP file",
-        Error::SeveralStepFiles { .. } => "the archive holds several STEP files",
+        Error::NoStepFile(_) | Error::NoSuchRoot { .. } | Error::NoArchive | Error::IndexNamesNone { .. } => "the archive holds no STEP file",
+        Error::SeveralStepFiles(_) | Error::SeveralRoots(_) => "the archive holds several STEP files",
+        Error::Cancelled | Error::Zip(Zip::Cancelled) => "it was cancelled",
         Error::Nested => "the packed file holds another packed file",
     }
 }

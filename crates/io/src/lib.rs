@@ -178,6 +178,8 @@ pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
 mod sketch2d;
+pub mod step_anchors;
+pub mod step_files;
 pub mod step_links;
 pub mod step_package;
 mod step_pmi;

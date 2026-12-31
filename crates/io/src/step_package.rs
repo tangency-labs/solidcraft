@@ -1,20 +1,32 @@
 //! STEP files packed to save space. The CAx Implementor Forum's recommended practice "STEP File
 //! Compression" 1.3 defines `.stpZ`: a ZIP archive holding one STEP file, never encrypted. It asks
-//! an importer to read GZip too, which many programs write under the same name.
+//! an importer to read GZip too, which many programs write under the same name. `.stpxZ` is the
+//! same for one STEP XML file, and `.stpA` an archive of several files that belong together.
 //!
-//! [`unpack`] runs before a STEP reader and hands it the plain text, so any reader, whatever its
-//! kernel, reads a packed file as it reads the same file unpacked. The first bytes say what a file
-//! is, never its name: `part.stp` may hold a ZIP archive and `part.stpZ` plain text. Packed files
-//! are untrusted: sizes are counted as the bytes inflate, and nothing is written to the disk.
+//! [`open`] runs before a STEP reader and hands it the plain text of the main file, so any reader,
+//! whatever its kernel, reads a packed file as it reads the same file unpacked, and keeps the other
+//! files for what the main one names. The first bytes say what a file is, never its name:
+//! `part.stp` may hold a ZIP archive and `part.stpZ` plain text. Packed files are untrusted: sizes
+//! are counted as the bytes inflate, and nothing is written to the disk.
 
 use std::borrow::Cow;
-use std::io::{Cursor, Read as _};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Write as _};
 
-use crate::{limits, safe_zip};
+use crate::{limits, safe_zip, step_anchors, step_xml};
 
 /// Most entries a packed STEP file's archive may have: one STEP file, and what a program or an
 /// operating system adds beside it.
 const MAX_ENTRIES: usize = 256;
+
+/// Most entries of an archive that holds an assembly and its parts.
+const MAX_PACKAGE_ENTRIES: usize = 4096;
+
+/// The file in an archive's top folder that names its main files.
+const INDEX: &str = "stpa.ini";
+
+/// The main file of an exchange archive, as ISO 10303-21:2016 names it.
+const MAIN_FILE: &str = "ISO-10303.p21";
 
 /// Most file names an error lists.
 const MAX_NAMES: usize = 8;
@@ -30,8 +42,19 @@ pub enum Error {
     Empty,
     #[error("the archive holds no STEP file (.step or .stp), only {0}")]
     NoStepFile(String),
-    #[error("the archive holds {count} STEP files ({names}), and a packed STEP file holds only one; unpack it and open the one you need")]
-    SeveralStepFiles { count: usize, names: String },
+    #[error("the archive holds {} STEP files ({}), and a packed STEP file holds only one; unpack it and open the one you need", .0.len(), listed(.0))]
+    SeveralStepFiles(Vec<String>),
+    /// Several files could be the main one, and nothing in the archive says which.
+    #[error("the archive holds {} files that could be the main one ({}); name the one to open with `root`", .0.len(), listed(.0))]
+    SeveralRoots(Vec<String>),
+    #[error("`root` names `{}`, and the archive holds no such STEP file; it holds {}", step_xml::shown_path(.root), listed(.files))]
+    NoSuchRoot { root: String, files: Vec<String> },
+    #[error("`root` picks a file out of an archive, and this file is not one")]
+    NoArchive,
+    #[error("the archive's stpa.ini names {}, and the archive holds no such STEP file; it holds {}. Name the one to open with `root`", listed(.named), listed(.files))]
+    IndexNamesNone { named: Vec<String>, files: Vec<String> },
+    #[error("unpacking was cancelled")]
+    Cancelled,
     #[error("the packed file holds another packed file; unpack it first")]
     Nested,
     #[error("{}", too_large(.limit))]
@@ -67,8 +90,34 @@ pub fn is_packed(bytes: &[u8]) -> bool {
     Packing::of(bytes).is_some()
 }
 
+/// The files of an archive beside its main one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Package {
+    /// The path of the main file in the archive.
+    pub root: String,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Package {
+    /// The file at `path`, with `/` between folders. The main file is not here: it is
+    /// [`Opened::bytes`].
+    pub fn file(&self, path: &str) -> Option<&[u8]> {
+        self.files.get(path).map(Vec::as_slice)
+    }
+}
+
+/// A STEP file, unpacked ([`open`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened<'a> {
+    /// The main file: STEP text, or STEP XML.
+    pub bytes: Cow<'a, [u8]>,
+    /// The other files, of a ZIP archive.
+    pub package: Option<Package>,
+}
+
 /// The STEP text of `bytes`: of a ZIP archive its one STEP file, of GZip data what it inflates to,
-/// and anything else as it is. `limit` is the most bytes the file may unpack to.
+/// and anything else as it is. `limit` is the most bytes the file may unpack to. For a file that
+/// is one part; [`open`] reads an archive of several.
 ///
 /// # Errors
 /// The archive holds no STEP file or several, is encrypted, has an entry whose path is unsafe, is
@@ -76,43 +125,149 @@ pub fn is_packed(bytes: &[u8]) -> bool {
 pub fn unpack(bytes: &[u8], limit: u64) -> Result<Cow<'_, [u8]>, Error> {
     let text = match Packing::of(bytes) {
         None => return Ok(Cow::Borrowed(bytes)),
-        Some(Packing::Zip) => unzip(bytes, limit)?,
+        Some(Packing::Zip) => {
+            let (mut step, other) = unzip(bytes, limit, MAX_ENTRIES)?.into_iter().partition::<Vec<_>, _>(is_step_entry);
+            match (step.pop(), step.as_slice()) {
+                (Some(only), []) => only.bytes,
+                (Some(last), rest) => return Err(Error::SeveralStepFiles(rest.iter().chain([&last]).map(|f| f.path.clone()).collect())),
+                (None, _) => return Err(no_step_file(&other)),
+            }
+        }
         Some(Packing::GZip) => gunzip(bytes, limit)?,
     };
     if is_packed(&text) { Err(Error::Nested) } else { Ok(Cow::Owned(text)) }
 }
 
-/// [`unpack`] with the limit in force for STEP files, for a file about to be read.
+/// Unpack `bytes` and find the main file: the one `root` names by its path in the archive, else the
+/// one the archive says it is (its `stpa.ini`, or the name ISO 10303-21 gives it), else the only
+/// STEP or STEP XML file, else the only one that no other file of the archive names. When that
+/// leaves several, none is taken: the order in an archive means nothing. Anything that is not
+/// packed is handed on as it is. The limit is the one in force for STEP files, for all the files
+/// together.
 ///
 /// # Errors
-/// As [`unpack`].
-pub fn step_file(bytes: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
-    unpack(bytes, limits::max_step_bytes() as u64)
+/// As [`unpack`], and [`Error::SeveralRoots`] with the files to choose from.
+pub fn open<'a>(bytes: &'a [u8], root: Option<&str>) -> Result<Opened<'a>, Error> {
+    let limit = limits::max_step_bytes() as u64;
+    let packing = Packing::of(bytes);
+    if root.is_some() && packing != Some(Packing::Zip) {
+        return Err(Error::NoArchive);
+    }
+    let opened = match packing {
+        None => return Ok(Opened { bytes: Cow::Borrowed(bytes), package: None }),
+        Some(Packing::GZip) => Opened { bytes: Cow::Owned(gunzip(bytes, limit)?), package: None },
+        Some(Packing::Zip) => {
+            let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+            let (mut step, mut other) = (Vec::new(), Vec::new());
+            for file in unzip(bytes, limit, MAX_PACKAGE_ENTRIES)? {
+                if is_step_entry(&file) || is_xml_entry(&file) {
+                    step.push(file.path.clone());
+                    files.insert(file.path, file.bytes);
+                } else {
+                    other.push(file);
+                }
+            }
+            if step.is_empty() {
+                return Err(no_step_file(&other));
+            }
+            let index = other.iter().find(|f| f.path.eq_ignore_ascii_case(INDEX)).map(|f| f.bytes.as_slice());
+            let root = match root {
+                Some(root) if files.contains_key(root) => root.to_owned(),
+                Some(root) => return Err(Error::NoSuchRoot { root: root.to_owned(), files: step }),
+                None => main_file(&step, &files, index)?,
+            };
+            let bytes = files.remove(&root).unwrap_or_default();
+            Opened { bytes: Cow::Owned(bytes), package: Some(Package { root, files }) }
+        }
+    };
+    if is_packed(&opened.bytes) { Err(Error::Nested) } else { Ok(opened) }
 }
 
-fn unzip(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
-    let limits = safe_zip::Limits { max_entries: MAX_ENTRIES, max_entry_bytes: limit, max_total_bytes: limit };
-    let files = safe_zip::read(bytes, limits).map_err(|e| match e {
+/// Which of the STEP files `step`, in the archive's order, is the main one: see [`open`].
+fn main_file(step: &[String], files: &BTreeMap<String, Vec<u8>>, index: Option<&[u8]>) -> Result<String, Error> {
+    let named = index.map(root_names).unwrap_or_default();
+    if !named.is_empty() {
+        let mut held: Vec<String> = named.iter().filter(|name| files.contains_key(*name)).cloned().collect();
+        return match (held.pop(), held.is_empty()) {
+            (Some(only), true) => Ok(only),
+            (Some(last), false) => Err(Error::SeveralRoots(held.into_iter().chain([last]).collect())),
+            (None, _) => Err(Error::IndexNamesNone { named, files: step.to_vec() }),
+        };
+    }
+    if files.contains_key(MAIN_FILE) {
+        return Ok(MAIN_FILE.to_owned());
+    }
+    if let [only] = step {
+        return Ok(only.clone());
+    }
+    let mut used = BTreeSet::new();
+    for (path, bytes) in files {
+        if solidcraft_kernel::watch::cancelled() {
+            return Err(Error::Cancelled);
+        }
+        used.extend(step_anchors::named_files(path, bytes).into_iter().filter(|other| other != path));
+    }
+    let free: Vec<&String> = step.iter().filter(|path| !used.contains(*path)).collect();
+    match free.as_slice() {
+        [only] => Ok((*only).clone()),
+        // Every file is named by another one.
+        [] => Err(Error::SeveralRoots(step.to_vec())),
+        several => Err(Error::SeveralRoots(several.iter().map(|path| (*path).clone()).collect())),
+    }
+}
+
+/// The main files an archive's `stpa.ini` names, each once: `Names = "a.stpx" "sub/b.stpx"` under
+/// `[root files]`, with `;` before a comment.
+fn root_names(index: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(index);
+    let (mut here, mut names) = (false, Vec::new());
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[') {
+            here = section.split(']').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("root files"));
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| here)
+            && key.trim().eq_ignore_ascii_case("names")
+        {
+            // Every second piece is between quotes; a name without them is taken too.
+            let pieces = value.split('"').enumerate();
+            let given: Vec<&str> = if value.contains('"') {
+                pieces.filter(|(i, _)| i % 2 == 1).map(|(_, name)| name.trim()).collect()
+            } else {
+                value.split(';').next().unwrap_or_default().split_whitespace().collect()
+            };
+            for name in given.into_iter().filter(|name| !name.is_empty()) {
+                let name = name.replace('\\', "/");
+                let name = name.strip_prefix("./").unwrap_or(&name).to_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn no_step_file(other: &[safe_zip::File]) -> Error {
+    if other.is_empty() { Error::Empty } else { Error::NoStepFile(listed(&other.iter().map(|f| f.path.clone()).collect::<Vec<_>>())) }
+}
+
+/// Every file of a ZIP archive but what an operating system adds.
+fn unzip(bytes: &[u8], limit: u64, max_entries: usize) -> Result<Vec<safe_zip::File>, Error> {
+    let limits = safe_zip::Limits { max_entries, max_entry_bytes: limit, max_total_bytes: limit };
+    let mut files = safe_zip::read(bytes, limits).map_err(|e| match e {
         safe_zip::Error::EntryTooLarge { .. } | safe_zip::Error::TooLarge { .. } => Error::TooLarge { limit },
+        safe_zip::Error::Cancelled => Error::Cancelled,
         e => Error::Zip(e),
     })?;
-    let (mut step, other): (Vec<_>, Vec<_>) = files.into_iter().filter(|f| !is_system_file(&f.path)).partition(is_step_entry);
-    match (step.pop(), step.as_slice()) {
-        (Some(only), []) => Ok(only.bytes),
-        (Some(last), rest) => {
-            let names = listed(rest.iter().chain([&last]));
-            Err(Error::SeveralStepFiles { count: rest.len() + 1, names })
-        }
-        (None, _) if other.is_empty() => Err(Error::Empty),
-        (None, _) => Err(Error::NoStepFile(listed(other.iter()))),
-    }
+    files.retain(|f| !is_system_file(&f.path));
+    Ok(files)
 }
 
 fn gunzip(bytes: &[u8], limit: u64) -> Result<Vec<u8>, Error> {
     let mut text = Vec::new();
     // One more byte than allowed tells a file over the limit from one that just fits.
-    let read = flate2::bufread::MultiGzDecoder::new(bytes).take(limit.saturating_add(1)).read_to_end(&mut text);
-    read.map_err(|e| Error::GZip(e.to_string()))?;
+    safe_zip::inflate(&mut flate2::bufread::MultiGzDecoder::new(bytes), limit, &mut text)
+        .map_err(|e| Error::GZip(e.to_string()))?
+        .ok_or(Error::Cancelled)?;
     if text.len() as u64 > limit { Err(Error::TooLarge { limit }) } else { Ok(text) }
 }
 
@@ -127,6 +282,11 @@ fn is_step_entry(file: &safe_zip::File) -> bool {
     named || starts_step(&file.bytes)
 }
 
+/// An entry is a STEP XML file by its name; other XML in an archive is not.
+fn is_xml_entry(file: &safe_zip::File) -> bool {
+    file.path.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case("stpx"))
+}
+
 /// Whether `bytes` start as a STEP file does: `ISO-10303-21`, after a byte order mark, white space
 /// and comments, all of which the readers skip.
 pub(crate) fn starts_step(bytes: &[u8]) -> bool {
@@ -139,9 +299,8 @@ pub(crate) fn starts_step(bytes: &[u8]) -> bool {
     rest.get(..MAGIC.len()).is_some_and(|start| start.eq_ignore_ascii_case(MAGIC))
 }
 
-/// The names of `files` for a message: the first few, then how many more there are.
-fn listed<'a>(files: impl Iterator<Item = &'a safe_zip::File>) -> String {
-    let names: Vec<&str> = files.map(|f| f.path.as_str()).collect();
+/// `names` for a message: the first few, then how many more there are.
+fn listed(names: &[String]) -> String {
     let mut shown: Vec<String> = names.iter().take(MAX_NAMES).map(|name| name.chars().take(100).collect()).collect();
     if names.len() > MAX_NAMES {
         shown.push(format!("{} more", names.len() - MAX_NAMES));
@@ -155,41 +314,52 @@ pub(crate) fn stated_size(bytes: &[u8]) -> Option<u64> {
     match Packing::of(bytes)? {
         Packing::Zip => {
             let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
-            let sizes = (0..archive.len().min(MAX_ENTRIES)).map(|index| archive.by_index_raw(index).map_or(0, |entry| entry.size()));
+            let sizes = (0..archive.len().min(MAX_PACKAGE_ENTRIES)).map(|index| archive.by_index_raw(index).map_or(0, |entry| entry.size()));
             Some(sizes.fold(0, u64::saturating_add))
         }
         Packing::GZip => bytes.last_chunk::<4>().map(|size| u64::from(u32::from_le_bytes(*size))),
     }
 }
 
-/// `path` as the file is named unpacked: `part.stpZ` is `part.stp`, `part.step.gz` is `part.step`,
-/// and any other name is itself. An import keeps this name: it holds the unpacked text.
+/// `path` as the file is named unpacked: `part.stpZ` and `part.stpA` are `part.stp`, `part.step.gz`
+/// is `part.step`, `part.stpxZ` is `part.stpx`, and any other name is itself. An import keeps this
+/// name: it holds the unpacked text.
 pub fn unpacked_name(path: &str) -> &str {
     let packing = match crate::cad_extension(path).as_deref() {
-        Some("stpz" | "stepz") => "z".len(),
+        Some("stpz" | "stepz" | "stpa" | "stpxz") => "z".len(),
         Some("step.gz" | "stp.gz") => ".gz".len(),
         _ => 0,
     };
     path.get(..path.len().saturating_sub(packing)).unwrap_or(path)
 }
 
-/// Why SolidCraft does not read the STEP package or packed STEP XML file named `path`, by its
-/// extension; `None` for any other file.
-pub fn unread_kind(path: &str) -> Option<&'static str> {
-    match crate::cad_extension(path)?.as_str() {
-        "stpa" => Some(
-            "a .stpA archive holds several STEP files that belong together, and SolidCraft does not read it yet; unpack it and open the STEP file you need",
-        ),
-        "stpxz" => Some("a .stpxZ file holds STEP data as XML, packed, and SolidCraft does not read it yet; unpack it and open the .stpx file in it"),
-        _ => None,
+/// `text`, a STEP file, packed as the name `path` says: a ZIP archive of one file for `.stpZ` and
+/// `.stepZ`, GZip data for `.step.gz` and `.stp.gz`, and as it is for any other name. Nothing of
+/// when or where it was packed goes in, so the same text gives the same bytes.
+///
+/// # Errors
+/// The archive could not be written.
+pub fn pack<'a>(path: &str, text: &'a [u8]) -> std::io::Result<Cow<'a, [u8]>> {
+    let ending = crate::cad_extension(path);
+    match ending.as_deref() {
+        Some(ending @ ("stpz" | "stepz")) => {
+            let name = std::path::Path::new(unpacked_name(path)).file_name().map(|name| name.to_string_lossy().into_owned());
+            // A name some systems have no file by would be refused when the archive is read.
+            let name = name.filter(|name| safe_zip::checked_path(name).is_ok());
+            safe_zip::write(&[(&name.unwrap_or_else(|| format!("part.{}", ending.trim_end_matches('z'))), text)]).map(Cow::Owned)
+        }
+        Some("step.gz" | "stp.gz") => {
+            let mut packed = flate2::GzBuilder::new().write(Vec::new(), flate2::Compression::default());
+            packed.write_all(text)?;
+            packed.finish().map(Cow::Owned)
+        }
+        _ => Ok(Cow::Borrowed(text)),
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
 
     const STEP: &[u8] = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n";
@@ -239,7 +409,7 @@ mod tests {
         assert_eq!(error(&[("folder/", b"")]), Error::Empty);
         assert_eq!(error(&[("part.stpx", b"<xml/>"), ("readme.txt", b"")]), Error::NoStepFile("part.stpx, readme.txt".into()));
         let several = error(&[("a.stp", STEP), ("readme.txt", b""), ("sub/b.step", STEP), ("c", STEP)]);
-        assert_eq!(several, Error::SeveralStepFiles { count: 3, names: "a.stp, sub/b.step, c".into() });
+        assert_eq!(several, Error::SeveralStepFiles(vec!["a.stp".into(), "sub/b.step".into(), "c".into()]));
         let many: Vec<String> = (0..12).map(|i| format!("p{i}.stp")).collect();
         let many: Vec<(&str, &[u8])> = many.iter().map(|name| (name.as_str(), STEP)).collect();
         let said = error(&many).to_string();
@@ -330,6 +500,8 @@ mod tests {
             ("part.stepz", "part.step"),
             ("part.v2.step.gz", "part.v2.step"),
             ("part.STP.GZ", "part.STP"),
+            ("Assembly.stpA", "Assembly.stp"),
+            ("Assembly.stpxZ", "Assembly.stpx"),
             ("part.step", "part.step"),
             ("part.igs.gz", "part.igs.gz"),
             ("part.gz", "part.gz"),
@@ -337,7 +509,110 @@ mod tests {
         ] {
             assert_eq!(unpacked_name(path), name);
         }
-        assert!(unread_kind("a.stpA").is_some_and(|why| why.contains(".stpA")));
-        assert!(unread_kind("a.STPXZ").is_some() && unread_kind("a.stpx").is_none() && unread_kind("a.stpZ").is_none());
+    }
+
+    /// `open`'s main file of an archive of `files`.
+    fn main_of(files: &[(&str, &[u8])], root: Option<&str>) -> Result<String, Error> {
+        open(&zipped(files), root).map(|opened| {
+            let package = opened.package.unwrap();
+            assert!(package.file(&package.root).is_none());
+            package.root
+        })
+    }
+
+    fn step_with(section: &str) -> Vec<u8> {
+        format!("ISO-10303-21;\nHEADER;\nENDSEC;\n{section}DATA;\nENDSEC;\nEND-ISO-10303-21;\n").into_bytes()
+    }
+
+    /// What the archive says of itself goes before what can be found out, and neither is the order.
+    #[test]
+    fn the_main_file_of_an_archive_is_found_without_a_guess() {
+        let top = step_with("REFERENCE;\n#2=<../parts/a%20b.stp#pin>;\nENDSEC;\n");
+        let part: &[u8] = &step_with("ANCHOR;\n<pin>=<deep/c.stp#pin>;\nENDSEC;\n");
+        let files: [(&str, &[u8]); 3] = [("parts/a b.stp", part), ("top/top.stp", &top), ("parts/deep/c.stp", STEP)];
+        let mut other_order = files;
+        other_order.reverse();
+        for files in [files, other_order] {
+            assert_eq!(main_of(&files, None).unwrap(), "top/top.stp", "the one no other names");
+            assert_eq!(main_of(&files, Some("parts/a b.stp")).unwrap(), "parts/a b.stp", "the one asked for");
+        }
+        let two: [(&str, &[u8]); 2] = [("a.stp", STEP), ("sub/b.step", STEP)];
+        assert_eq!(main_of(&two, None).unwrap_err(), Error::SeveralRoots(vec!["a.stp".into(), "sub/b.step".into()]));
+        let marked = [two.as_slice(), &[("ISO-10303.p21", STEP)]].concat();
+        assert_eq!(main_of(&marked, None).unwrap(), "ISO-10303.p21");
+        let index = b"; made by hand\r\n[scenegraph]\r\nNames = \"a.stp\"\r\n[Root Files]\r\nnames = \"sub\\b.step\"\r\n".as_slice();
+        assert_eq!(main_of(&[marked.as_slice(), &[("stpa.ini", index)]].concat(), None).unwrap(), "sub/b.step", "the index goes first");
+        // Each names the other.
+        let circle = [step_with("REFERENCE;\n#2=<b.stp#x>;\nENDSEC;\n"), step_with("REFERENCE;\n#2=<a.stp#x>;\nENDSEC;\n")];
+        let error = main_of(&[("a.stp", &circle[0]), ("b.stp", &circle[1])], None).unwrap_err();
+        assert_eq!(error, Error::SeveralRoots(vec!["a.stp".into(), "b.stp".into()]));
+    }
+
+    #[test]
+    fn a_main_file_that_is_not_there_is_refused_by_name() {
+        let two: [(&str, &[u8]); 2] = [("a.stp", STEP), ("b.stp", STEP)];
+        let names = || vec!["a.stp".to_owned(), "b.stp".to_owned()];
+        assert_eq!(main_of(&two, Some("c.stp")).unwrap_err(), Error::NoSuchRoot { root: "c.stp".into(), files: names() });
+        let index = |text: &'static str| main_of(&[two.as_slice(), &[("stpa.ini", text.as_bytes())]].concat(), None);
+        assert_eq!(index("[root files]\nNames = \"c.stp\"\n").unwrap_err(), Error::IndexNamesNone { named: vec!["c.stp".into()], files: names() });
+        assert_eq!(index("[root files]\nNames = \"b.stp\" \"a.stp\"").unwrap_err(), Error::SeveralRoots(vec!["b.stp".into(), "a.stp".into()]));
+        assert_eq!(index("[root files]\nNames = b.stp ; the lid").unwrap(), "b.stp");
+        assert_eq!(index("[root files]\nNames =").unwrap_err(), Error::SeveralRoots(names()), "an index that names nothing");
+        assert_eq!(open(STEP, Some("a.stp")).unwrap_err(), Error::NoArchive);
+        assert_eq!(open(&gz(STEP), Some("a.stp")).unwrap_err(), Error::NoArchive);
+    }
+
+    /// A watch that asks to stop at its `after`th look.
+    struct StopAt {
+        after: usize,
+        looks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl solidcraft_kernel::watch::Watch for StopAt {
+        fn cancelled(&self) -> bool {
+            self.looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= self.after
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    /// 8 MB that pack to a few KB stop on the way, not when they are all there.
+    #[test]
+    fn unpacking_stops_when_it_is_cancelled() {
+        let long = [STEP, &vec![b' '; 8 << 20]].concat();
+        for packed in [gz(&long), zipped(&[("part.stp", &long)])] {
+            assert_eq!(open(&packed, None).unwrap().bytes.len(), long.len());
+            for after in [0, 3] {
+                let watch = std::sync::Arc::new(StopAt { after, looks: Default::default() });
+                let opened = solidcraft_kernel::watch::watching(watch.clone(), || open(&packed, None));
+                assert_eq!(opened.unwrap_err(), Error::Cancelled);
+                assert_eq!(watch.looks.load(std::sync::atomic::Ordering::Relaxed), after + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_packed_export_holds_the_file_under_its_own_name() {
+        let entries = |packed: &[u8]| {
+            let mut archive = zip::ZipArchive::new(Cursor::new(packed)).unwrap();
+            let names: Vec<String> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
+            let mut text = Vec::new();
+            std::io::Read::read_to_end(&mut archive.by_index(0).unwrap(), &mut text).unwrap();
+            (names, text)
+        };
+        for (path, name) in [("/out/Part 1.stpZ", "Part 1.stp"), ("a.v2.STEPZ", "a.v2.STEP"), ("con.stpz", "part.stp")] {
+            let packed = pack(path, STEP).unwrap();
+            assert_eq!(entries(&packed), (vec![name.to_owned()], STEP.to_vec()), "{path}");
+            assert_eq!(packed, pack(path, STEP).unwrap(), "the same bytes each time");
+            assert_eq!(unpack(&packed, LIMIT).unwrap(), STEP);
+        }
+        for path in ["part.step.gz", "PART.STP.GZ"] {
+            let packed = pack(path, STEP).unwrap();
+            // RFC 1952: no flags, so no name, and no time.
+            assert_eq!(packed[..8], [0x1f, 0x8b, 8, 0, 0, 0, 0, 0], "{path}");
+            assert_eq!(unpack(&packed, LIMIT).unwrap(), STEP);
+        }
+        for path in ["part.step", "part.stp", "part.gz", "part.txt", "part"] {
+            assert!(matches!(pack(path, STEP).unwrap(), Cow::Borrowed(text) if text == STEP), "{path}");
+        }
     }
 }

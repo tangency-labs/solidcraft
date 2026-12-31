@@ -37,6 +37,28 @@ pub enum Error {
     EntryTooLarge { entry: String, limit: u64 },
     #[error("the .zip unpacks to more than {limit} bytes")]
     TooLarge { limit: u64 },
+    #[error("unpacking was cancelled")]
+    Cancelled,
+}
+
+/// How much is unpacked between two looks at whether to stop.
+const STEP: u64 = 1 << 20;
+
+/// At most `room` bytes of `packed`, and one more when there are more. `None` when the watch over
+/// this thread's work ([`solidcraft_kernel::watch`]) asked it to stop.
+pub(crate) fn inflate(packed: &mut dyn std::io::Read, room: u64, bytes: &mut Vec<u8>) -> std::io::Result<Option<()>> {
+    let mut left = room.saturating_add(1);
+    while left > 0 {
+        if solidcraft_kernel::watch::cancelled() {
+            return Ok(None);
+        }
+        let read = (&mut *packed).take(left.min(STEP)).read_to_end(bytes)? as u64;
+        if read == 0 {
+            break;
+        }
+        left -= read;
+    }
+    Ok(Some(()))
 }
 
 /// Longest path [`checked_path`] takes, in bytes.
@@ -181,7 +203,7 @@ pub fn read(zip: &[u8], limits: Limits) -> Result<Vec<File>, Error> {
         }
         let room = if directory { 0 } else { limits.max_entry_bytes.min(limits.max_total_bytes - total) };
         let mut bytes = Vec::with_capacity(entry.size().min(room) as usize);
-        (&mut entry).take(room.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| Error::NotAZip(format!("{shown}: {e}")))?;
+        inflate(&mut entry, room, &mut bytes).map_err(|e| Error::NotAZip(format!("{shown}: {e}")))?.ok_or(Error::Cancelled)?;
         let len = bytes.len() as u64;
         if len > limits.max_entry_bytes {
             return Err(Error::EntryTooLarge { entry: shown, limit: limits.max_entry_bytes });

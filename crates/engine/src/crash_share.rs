@@ -441,7 +441,9 @@ fn path_ext(text: &str) -> &'static str {
         "stp" => "stp",
         "stpz" => "stpz",
         "stepz" => "stepz",
+        "stpa" => "stpa",
         "stpx" => "stpx",
+        "stpxz" => "stpxz",
         // `.gz` alone may end a folder's name, and the path would seem to stop there. Only a
         // packed STEP file is a file for sure.
         "gz" => match name.get(..dot).and_then(|stem| stem.rsplit_once('.')) {
