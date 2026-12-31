@@ -220,6 +220,11 @@ const NO_READ_BACK: &[&str] = &[];
 /// the edge's tolerance stays the file's 2e-5 mm. Worked out from the exported text alone,
 /// at 20,001 equal parameters, the circle was up to 9.68e-5 mm from its face with 65 points and is
 /// up to 9.66e-6 mm from it with 201 (4.14e-2 mm with the row's plain straight line).
+///
+/// Three of them move again with #37028, whose bound is tighter where a trim crosses a knot of its
+/// face and rounds less. Measured as the exports' text of the two builds, only line #8 differs:
+/// `thin_plate_spline_round.step` by -6.2e-13, `thread_crest_band.step` by -1.7e-13 and
+/// `torus_ring_flat_one_loop.step` by -2.3e-14.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/closed-spline-cylinder.step", "5d02991369dbe395"),
@@ -278,6 +283,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "59b990ca76b7ea8a"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "ac641b8da17808d7"),
     ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
+    ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4dfddae543204a57"),
@@ -315,13 +321,13 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
-    ("tests/step-regressions/thin_plate_spline_round.step", "8f7ffe4587cb8e08"),
-    ("tests/step-regressions/thread_crest_band.step", "fe8fe9e144ab809b"),
+    ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
+    ("tests/step-regressions/thread_crest_band.step", "2e476b36b89a477d"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "e5d0198ee2d623fa"),
     ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
-    ("tests/step-regressions/torus_ring_flat_one_loop.step", "e7a684cd3fda086b"),
+    ("tests/step-regressions/torus_ring_flat_one_loop.step", "0edcf9f6c0c414bd"),
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "7849cb9448066ed5"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "755d089ebdf2a70c"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
@@ -421,7 +427,7 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
     // `2f95767146353f33`, while `DIGESTS` pins the live Linux digest, which the importer's changes since then moved.
     if name == "tests/step-regressions/thread_crest_band.step" {
         assert_eq!(digest(&bytes), "2f95767146353f33", "{name}: fixed input export changed");
-        return Some("fe8fe9e144ab809b".to_string());
+        return Some("2e476b36b89a477d".to_string());
     }
     Some(digest(&bytes))
 }

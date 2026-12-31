@@ -524,6 +524,43 @@ fn extrude_recall_keeps_a_from_object_offset_visible_without_reusing_its_pick() 
     }
 }
 
+/// Editing a saved feature shows that feature's own options, not the ones last applied.
+#[test]
+fn editing_a_feature_does_not_take_remembered_options() {
+    let cases = [
+        ("solid.shell", json!({"faces": [[20, 15, 20]], "thickness": 2}), json!({"direction": "outside", "tangent_chain": false})),
+        ("solid.hole", json!({"position": [10, 10, 20], "diameter": 8, "depth": 8}), json!({"all_points": true, "flip": true})),
+        ("solid.pattern.rectangular", json!({"bodies": ["Body1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}), json!({"join": true})),
+        ("solid.pattern.circular", json!({"bodies": ["Body1"], "axis": "Z", "count": 3}), json!({"join": true})),
+        ("solid.revolve", json!({"sketch": "Sketch1", "axis": "X", "angle": "90 deg"}), json!({"angle2": "30 deg", "direction": "symmetric"})),
+        ("solid.coil", json!({"diameter": 20, "section_size": 1, "pitch": 8, "revolutions": 2}), json!({"section": "square", "clockwise": true})),
+    ];
+    let mut wrong = Vec::new();
+    for (command, params, last) in cases {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        if command == "solid.revolve" {
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 40], "p1": [10, 50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+        }
+        h.app.run(command, params).unwrap();
+        let feature = h.app.session.doc.features.last().unwrap().id;
+        let saved = for_feature(&h.app, feature, None).unwrap();
+
+        h.app.preferences.remember_dialog_values = true;
+        let mut applied = Dialog::for_command(&h.app, command).unwrap();
+        applied.extra.extend(last.as_object().unwrap().clone());
+        remember(&mut h.app, &applied);
+        let edit = for_feature(&h.app, feature, None).unwrap();
+
+        if edit.extra != saved.extra || format!("{:?}", edit.kind) != format!("{:?}", saved.kind) {
+            wrong.push(format!("{command}: {:?} instead of {:?}", edit.extra, saved.extra));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The next component mirror starts with the Copy As and Keep Mirrored of the one applied before.
 #[test]
 fn component_mirror_dialog_remembers_its_options() {
@@ -1030,7 +1067,12 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
         d.op_auto.manual = true;
         super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, 1);
     };
-    let cases: [(&str, &str, &str, Set); 17] = [
+    let square_to_faces: Set = |d| {
+        if let Kind::Sweep { opts, .. } | Kind::Surface(Surf::Sweep(opts)) = &mut d.kind {
+            opts.orientation = crate::dialogs_sweep::SQUARE_TO_FACES;
+        }
+    };
+    let cases: [(&str, &str, &str, Set); 19] = [
         ("solid.extrude", "dialog:row:Extent Type", TO_OBJECT, to_object),
         ("solid.extrude", "dialog:row:ui.extrude_extent_type_2", TO_OBJECT2, |d| {
             if let Kind::Extrude { direction, .. } = &mut d.kind {
@@ -1085,6 +1127,8 @@ fn pick_boxes_open_under_the_control_that_shows_them() {
             }
         }),
         ("solid.pattern.rectangular", "dialog:row:ui.pattern_distance_type", "ui.pattern_reference_1", |d| set_pattern_reference(d, 0, true)),
+        ("solid.sweep", "dialog:row:Orientation", crate::dialogs_sweep::PATH_FACES, square_to_faces),
+        ("surface.sweep", "dialog:row:Orientation", crate::dialogs_sweep::PATH_FACES, square_to_faces),
     ];
     for (command, control, pick, set) in cases {
         let mut h = fixture();
@@ -1791,6 +1835,30 @@ fn a_size_typed_for_a_scale_stays_when_a_picked_body_has_it() {
     assert_eq!(shown("C", None), ["100 mm", "30 mm", "10 mm"]);
     let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(sent[0].1["size"], json!(["100 mm", null, null]), "{sent:?}");
+}
+
+/// The sizes shown follow the design while the window is open: the box grown from 40 to 80 by its
+/// parameter shows 80, so 40 typed then is sent and not taken for the size it has.
+#[test]
+fn scale_to_size_follows_a_change_of_the_body() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name": "w", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "w", "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.scale").unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "B".into() }];
+    let Kind::Scale { by, .. } = &mut d.kind else { panic!("not the Scale dialog") };
+    *by = SCALE_TO_SIZE;
+    h.app.dialog = Some(d);
+    h.frames(3);
+    h.app.run("parameters.change", json!({"name": "w", "expression": "80 mm"})).unwrap();
+    h.frames(3);
+    let Some(Kind::Scale { size, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Scale") };
+    assert_eq!(*size, ["80 mm", "20 mm", "10 mm"]);
+    size[0] = "40 mm".into();
+    h.frames(3);
+    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(sent[0].1["size"], json!(["40 mm", null, null]), "{sent:?}");
 }
 
 /// A Scale by the factor (100 mm) / (40 mm) = 2.5 whose box has grown from 40 to 80 opens with that
