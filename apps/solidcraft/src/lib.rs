@@ -891,6 +891,12 @@ impl App {
     /// unsaved changes for recovery as a forced quit does (the window can't ask about them), and
     /// start again once closed ([`device_lost::restart`]).
     fn watch_device(&mut self) {
+        // Its window buffers can't be filled any more, though wgpu keeps it (#42766).
+        if let Some(gpu) = &self.gpu
+            && self.recovery.reset.as_ref().is_some_and(|reset| reset.take_unusable())
+        {
+            gpu.lost.mark(device_lost::unusable(self.up));
+        }
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.lost_at.is_none() && g.lost.is_lost()) else { return };
         let reason = gpu.lost.reason().unwrap_or_default();
         let oom = device_lost::is_out_of_memory(Some(&reason));
@@ -2625,7 +2631,7 @@ pub fn run() -> eframe::Result {
         // now, so the answer is there when a file is opened (#10159).
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
-        let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
+        let mut app = SolveApp::new(Session::new_design("Untitled"), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL when the child surface host could not attach: fall back to the system title bar (#22530, #2063).
         #[cfg(target_os = "windows")]

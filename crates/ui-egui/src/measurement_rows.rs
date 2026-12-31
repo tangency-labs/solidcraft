@@ -31,7 +31,7 @@ impl Row {
         let keeps = match key {
             "distance" | "distance_mm" => Some("distance"),
             "max" => Some("max_distance"),
-            "center_distance" | "angle" | "diameter" | "radius" | "length" | "area" => Some(key),
+            "center_distance" | "angle" | "diameter" | "radius" | "length" | "area" | "volume" => Some(key),
             _ => None,
         };
         Row { key, name: name.to_owned(), value, shows: None, keeps }
@@ -203,7 +203,7 @@ fn spacing(sp: &Value) -> Vec<Row> {
 
 /// One measured item: the diameter, radius and length of a round one (its circumference, or an arc's
 /// length and angle), a slot's sizes, a straight edge's length, a face's area and perimeter, a
-/// point's position.
+/// point's position, a closed body's volume.
 pub(crate) fn item(it: &Value) -> Vec<Row> {
     let mm = |v: &Value| Quantity::Mm(v.as_f64().unwrap_or(0.0), 1);
     let place = |v: &Value| vec3_of(v).map(|v| [v.x, v.y, v.z]);
@@ -249,6 +249,10 @@ pub(crate) fn item(it: &Value) -> Vec<Row> {
         Some("axis") => {
             rows.extend(position(&it["origin"]));
             rows.extend(place(&it["direction"]).map(|along| Row::new("direction", "Direction", Quantity::Direction(along))));
+        }
+        // An open surface has none.
+        Some("body") => {
+            rows.extend(it["volume_mm3"].as_f64().map(|v| Row::new("volume", solidcraft_ui_text::tr_by_id("Volume"), Quantity::Mm(v, 3))))
         }
         _ => {}
     }

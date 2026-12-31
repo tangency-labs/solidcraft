@@ -84,6 +84,7 @@ browser.name_order                display order only, tested in crates/ui-egui/s
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
+browser.see_through               display only: crates/engine/src/cmd/browser.rs tests
 browser.show_all                  visibility only: crates/engine/src/cmd/browser.rs tests
 browser.show_hidden_at            visibility only: crates/engine/src/cmd/browser.rs tests
 browser.swap_visibility           visibility only: crates/engine/src/cmd/browser.rs tests (swap_visibility_*)
@@ -196,6 +197,7 @@ drawing.create                    a drawing: its tests in crates/engine/src/cmd/
 drawing.delete                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.add             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.attach          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.dimension.compare         read-only comparison of native dimensions tested in crates/engine/src/cmd/drawing_dimension_tests.rs
 drawing.dimension.edit            a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.from_model      a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
@@ -430,6 +432,7 @@ inspect.machinability             read-only query: tested in crates/engine/tests
 inspect.overhang                  display analysis: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.overhang.report           read-only query: tested in crates/engine/tests/unit/schema/surface_analysis_tests.rs
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
+inspect.section.curves            exact read query: crates/engine/src/cmd/section_curves_tests.rs closed-form areas, frames, sampling and bad inputs
 inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
@@ -668,6 +671,7 @@ select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
 select.same_look                  the selection
+select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
 selection.delete                  deletes what is selected through the commands that own each kind
@@ -969,6 +973,8 @@ view.reset_home                   the view: crates/engine/src/cmd/browser.rs and
 view.review                       the view: crates/ui-egui/src/review_pins_tests.rs
 view.ribbon_tabs_only             the view: camera, layout, display
 view.right                        the view: camera, layout, display
+view.roll_left                    the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
+view.roll_right                   the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.save                         the view: camera, layout, display
 view.scale_bar                    display-only preference: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/scale_bar.rs
 view.set_compass                  per-view UI visibility, no geometry

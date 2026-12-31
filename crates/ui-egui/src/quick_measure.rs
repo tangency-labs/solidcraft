@@ -3,13 +3,13 @@
 //! for the same picks ([`measurement_rows::quick`]): one item's size; two items' distance and angle,
 //! two edges' or sketch curves' total length as well (#6560); how several holes are spaced; several other
 //! edges' or faces' count and total length or area; the area inside edges that make a closed flat loop
-//! (#37717).
+//! (#37717). A whole body, which the panel doesn't pick, gives its volume or its distance.
 //! Computed off the window thread from a copy of the session ([`measurement_rows::measure`]) whenever
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
 //! nothing to measure. With the Measure tool open it shows what the panel measured, and asks for a pick
 //! while there is none. A click copies the readout; on the distance between two points or centres it
-//! copies their X, Y and Z distances and opens or closes them (#24308), the Measure tool's ΔX, ΔY and ΔZ, drawn in the view as the
-//! Measure tool draws them.
+//! copies their X, Y and Z distances and opens or closes them (#24308), the Measure tool's ΔX, ΔY and
+//! ΔZ, drawn in the view as the Measure tool draws them.
 
 use std::borrow::Cow;
 
@@ -110,7 +110,8 @@ fn nothing_picked(app: &SolveApp) -> bool {
 
 /// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown, and
 /// so are origin and construction planes, axes and points, which the Measure tool measures too: a
-/// point and a plane give the distance square to the plane.
+/// point and a plane give the distance square to the plane. A whole body, picked in the Browser or
+/// the view, gives its volume alone and its distance to another item.
 fn measurable(sel: &Sel) -> bool {
     matches!(
         sel,
@@ -128,6 +129,7 @@ fn measurable(sel: &Sel) -> bool {
             | Sel::Plane { .. }
             | Sel::Axis { .. }
             | Sel::ConstructionPoint { .. }
+            | Sel::Body { .. }
     )
 }
 
