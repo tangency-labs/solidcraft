@@ -122,6 +122,7 @@ pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                     options,
                     custom: None,
                     pending: None,
+                    font_preview: None,
                     chosen: &mut chosen,
                 },
             )
@@ -290,7 +291,10 @@ pub(super) fn bead(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let own_selected = !items.iter().any(|swatch| swatch.selected);
     let (mut texture, mut chosen) = (!state.plain_texture, None);
     let rows = vec![
-        Field::accessory("bead_swatches", Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" }),
+        Field::accessory(
+            "bead_swatches",
+            Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: tr!("ui.weld.bead.custom_color_help") },
+        ),
         Field::toggle("bead_texture", "Process texture", &mut texture),
     ];
     host.show([Field::section("bead_look", "Bead look", true, rows)]);
@@ -336,7 +340,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     let rows = vec![
         Field::accessory(
             "symbol_swatches",
-            Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: "Other colour" },
+            Accessory::ColourGrid { items, chosen: &mut chosen, own: &mut rgb, own_selected, own_tip: tr!("ui.weld.symbol.custom_color_help") },
         ),
         Field::control(
             "symbol_font",
@@ -348,6 +352,7 @@ pub(super) fn symbol(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 options: fonts,
                 custom: None,
                 pending: families.is_none().then(|| tr!("sketch_text.loading_fonts")),
+                font_preview: Some(solidcraft_ui_intent::form::FontPreview::Weld),
                 chosen: &mut chosen_font,
             },
         ),

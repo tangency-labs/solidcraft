@@ -182,3 +182,40 @@ fn a_switch_draws_the_choice_that_which_choice_names() {
         assert!(triangles(huge).is_err(), "{huge}: a choice far past the last draws nothing, not the first");
     }
 }
+
+/// A `ROUTE` (three words), an `EXTERNPROTO` (which has no body) and a `PROTO` (whose interface may
+/// hold a node of its own) draw nothing, and leave the shape after them as it is. A comma between
+/// their parts is white space.
+#[test]
+fn a_route_or_a_prototype_leaves_the_shape_after_it() {
+    let shape = "Shape { geometry Box { size 2 2 2 } }\n";
+    for before in [
+        "ROUTE clock.fraction_changed TO turn.set_fraction\n",
+        "EXTERNPROTO Bolt [ field SFFloat length ] \"bolt.wrl\"\n",
+        "EXTERNPROTO Bolt [ ] [ \"bolt.wrl\" \"http://example.com/bolt.wrl\" ]\n",
+        "ROUTE clock.fraction_changed, TO, turn.set_fraction,\n",
+        "EXTERNPROTO, Bolt, [ ], \"bolt.wrl\",\n",
+        "PROTO Bolt, [ ], { Shape { geometry Box { size 3 3 3 } } }\n",
+        "PROTO Bolt [ field SFNode head Sphere { } field SFFloat length 3 ] { Group { children [ Shape { geometry Sphere { } } ] } }\n",
+    ] {
+        let mesh = read_vrml(format!("#VRML V2.0 utf8\n{before}{shape}").as_bytes(), "part.wrl").unwrap();
+        assert_eq!(mesh.triangles.len(), 12, "{before}");
+        let both = read_vrml(format!("#VRML V2.0 utf8\n{shape}{before}{shape}").as_bytes(), "part.wrl").unwrap();
+        assert_eq!(both.triangles.len(), 24, "{before}");
+    }
+}
+
+#[test]
+fn utf8_bom_is_ignored_in_vrml_header_and_root_nodes() {
+    let v1 = b"\xEF\xBB\xBF#VRML V1.0 ascii\nSeparator { Cube {} }\n";
+    let err = read_vrml(v1, "old.wrl").unwrap_err().to_string();
+    assert!(err.contains("VRML 1.0 models are not supported"), "{err}");
+
+    let plain = b"Shape { geometry Box { size 2 2 2 } }\n";
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(plain);
+    let a = read_vrml(plain, "box.wrl").unwrap();
+    let b = read_vrml(&with_bom, "box.wrl").unwrap();
+    assert_eq!(a.positions, b.positions);
+    assert_eq!(a.triangles, b.triangles);
+}

@@ -39,11 +39,11 @@ mod knot_span;
 pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};
 
 pub mod clamped;
-pub mod crown_rise;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
 pub mod layout;
+pub mod loop_bulge;
 pub mod loop_dome;
 pub mod net;
 pub mod ordered_solve;
@@ -63,6 +63,8 @@ pub mod spline;
 // solidcraft-geom's one-surface fill of a closed loop, on those spline types, moved the same way.
 #[rustfmt::skip]
 pub mod fill;
+#[rustfmt::skip]
+pub mod fill_general;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
