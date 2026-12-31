@@ -14,7 +14,7 @@
 
 use solidcore::math::det;
 use solidcore_ops::curve_fit::{
-    closed_cv_curve, curve_distance, ep_curve, ep_curve_with_ends, rebuild_within,
+    closed_cv_curve, curve_distance, ep_curve, ep_curve_with_ends, rebuild_spline, rebuild_within,
 };
 use solidcore_ops::Error;
 use solidcore_record::brep::{Curve, Natural, MAX_SPLINE_DEGREE};
@@ -335,4 +335,423 @@ fn curve_distance_between_two_rebuilds_is_within_their_tolerances() {
         curve_distance(&coarse, &line),
         Err(Error::Argument)
     ));
+}
+
+/// The 201 points of two sine periods (50 mm long, amplitude 5) of #34065, through which the
+/// interpolating cubic is the dense spline to rebuild.
+fn dense_sine() -> Curve {
+    let pts: Vec<[f64; 3]> = (0..=200)
+        .map(|i| {
+            let t = f64::from(i) / 200.0;
+            [
+                50.0 * t,
+                5.0 * det::sin(4.0 * std::f64::consts::PI * t),
+                0.0,
+            ]
+        })
+        .collect();
+    ep_curve(&pts, 3).unwrap().0
+}
+
+/// The unit direction of `c`'s first leg (`end` false) or last leg.
+fn end_leg(c: &Curve, end: bool) -> [f64; 3] {
+    let (_, p) = spline(c);
+    let (a, b) = if end {
+        (p[p.len() - 2], p[p.len() - 1])
+    } else {
+        (p[0], p[1])
+    };
+    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    [d[0] / l, d[1] / l, d[2] / l]
+}
+
+/// #34065: the 201-point spline rebuilt to a cubic within 0.01 mm takes 27 control points,
+/// well under the issue's 40. The search adds one span a round and stops at the first fit
+/// within the tolerance, so 27 is pinned by the one-smaller count, 26, reaching a bound past
+/// 0.01 mm (checked below on the same search). Its ends are the source's, its end legs run
+/// along the source's end tangents, and the bound is the certificate's.
+#[test]
+fn a_dense_spline_is_rebuilt_with_few_points_ends_and_end_tangents_kept() {
+    let source = dense_sine();
+    let (rebuilt, bound) = rebuild_spline(&source, 3, Some(0.01), 500).unwrap();
+    clamped_on_unit(&rebuilt, 3);
+    let (_, p) = spline(&rebuilt);
+    assert_eq!(p.len(), 27);
+    let (_, fewer) = rebuild_spline(&source, 3, None, 26).unwrap();
+    assert!(fewer > 0.01, "26 control points reach {fewer}");
+    assert!(bound <= 0.01, "{bound}");
+    assert_eq!(p[0], [0.0, 0.0, 0.0]);
+    assert!(
+        (p[p.len() - 1][0] - 50.0).abs() < 1e-12 && p[p.len() - 1][1].abs() < 1e-12,
+        "{:?}",
+        p[p.len() - 1]
+    );
+    // held to the source's own end tangents (its end legs: a clamped spline leaves along its
+    // first leg), within the kernel's angle zero, a ten-thousandth of a degree (1.75e-6 rad)
+    for end in [false, true] {
+        let (got, want) = (end_leg(&rebuilt, end), end_leg(&source, end));
+        assert!(
+            (got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6,
+            "{got:?} {want:?}"
+        );
+    }
+}
+
+/// A count alone gives that many control points and reports the bound; a count with a
+/// tolerance it cannot reach is refused with the bound reached, the same search's.
+#[test]
+fn a_count_gives_its_points_and_a_count_too_small_for_the_tolerance_is_refused_with_its_bound() {
+    let source = dense_sine();
+    let (rebuilt, bound) = rebuild_spline(&source, 3, None, 8).unwrap();
+    assert_eq!(spline(&rebuilt).1.len(), 8);
+    // 5 spans over two periods: h = 10 mm, past the 3.72 mm that 0.01 mm needs (above)
+    assert!(bound > 0.01, "{bound}");
+    match rebuild_spline(&source, 3, Some(0.01), 8) {
+        Err(Error::PastTolerance { bound: reached }) => assert_eq!(reached, bound),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A closed curve tangent-continuous at its seam (an ellipse 20 by 10 through 24 points from
+/// the angle 0.3, both ends held to the ellipse's tangent there, (-20 sin 0.3, 10 cos 0.3):
+/// the interpolant's two end curvatures differ) is rebuilt closed and tangent at its seam:
+/// both end legs run along that tangent. A periodic record (unclamped knots) is refused;
+/// degree 1 holds no direction.
+#[test]
+fn a_closed_spline_is_rebuilt_closed_and_tangent_at_its_seam() {
+    let t0 = 0.3;
+    let mut ring: Vec<[f64; 3]> = (0..24)
+        .map(|i| {
+            let t = t0 + f64::from(i) / 24.0 * 2.0 * std::f64::consts::PI;
+            [20.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
+        })
+        .collect();
+    ring.push(ring[0]);
+    let along = [-20.0 * det::sin(t0), 10.0 * det::cos(t0), 0.0];
+    let l = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let unit = [along[0] / l, along[1] / l];
+    let source = ep_curve_with_ends(&ring, 3, Some(along), Some(along))
+        .unwrap()
+        .0;
+    let (rebuilt, bound) = rebuild_spline(&source, 3, Some(1e-3), 500).unwrap();
+    assert!(bound <= 1e-3, "{bound}");
+    let (_, p) = spline(&rebuilt);
+    assert_eq!(p[0], p[p.len() - 1], "closed");
+    for end in [false, true] {
+        let d = end_leg(&rebuilt, end);
+        assert!(
+            (d[0] - unit[0]).abs() < 1e-9 && (d[1] - unit[1]).abs() < 1e-9,
+            "{d:?} {unit:?}"
+        );
+    }
+    let periodic = closed_cv_curve(&arc_points(), 3).unwrap();
+    assert!(rebuild_spline(&periodic, 3, Some(1e-3), 500).is_err());
+    let (linear, _) = rebuild_spline(&source, 1, Some(0.05), 500).unwrap();
+    clamped_on_unit(&linear, 1);
+}
+
+/// Hostile requests are refused, never a panic: degree 0 or past the most, a tolerance not
+/// positive or not finite, a count past 4096 or below the first fit's, a rational spline.
+#[test]
+fn rebuild_spline_refuses_what_it_cannot_do() {
+    let source = dense_sine();
+    for (degree, tol, most) in [
+        (0, Some(0.01), 500),
+        (MAX_SPLINE_DEGREE + 1, Some(0.01), 500),
+        (3, Some(0.0), 500),
+        (3, Some(f64::NAN), 500),
+        (3, None, 5000),
+        (3, None, 3),
+    ] {
+        assert!(
+            rebuild_spline(&source, degree, tol, most).is_err(),
+            "{degree} {tol:?} {most}"
+        );
+    }
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = Curve::RationalSpline {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0 * w, 10.0 * w, 0.0, w],
+            [0.0, 10.0, 0.0, 1.0],
+        ],
+    };
+    assert!(matches!(
+        rebuild_spline(&quarter, 3, Some(0.01), 500),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+/// A closed clamped curve curvature-continuous at its seam is refused rather than lowered to
+/// tangent-continuous: two cubic spans (0,0) (1,0) (2,1) (3,2) and (3,2) (-2,1) (-1,0) (0,0)
+/// meet at the seam (0,0) with first derivatives 3 (P1 - P0) = 3 (P6 - P5) = (3, 0) and second
+/// derivatives 6 (P2 - 2 P1 + P0) = 6 (P6 - 2 P5 + P4) = (0, 6). Raising P4 to (-2, 2) makes the
+/// end's second derivative (0, 12): the seam is then only tangent, and it is rebuilt.
+#[test]
+fn a_closed_curve_curvature_continuous_at_its_seam_is_refused() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let seam_c2 = Curve::Spline {
+        knots: knots.clone(),
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [-2.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+    };
+    match rebuild_spline(&seam_c2, 3, Some(0.1), 500) {
+        Err(Error::Unsupported(why)) => assert!(why.contains("curvature-continuous"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let seam_g1 = Curve::Spline {
+        knots,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+    };
+    assert!(!matches!(
+        rebuild_spline(&seam_g1, 3, None, 12),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+/// An end whose first derivative vanishes keeps its limiting direction: the Bézier (0,0)
+/// (0,0) (1,0) (1,1) has no first derivative at its start, its second, 6 (P2 - 2 P1 + P0) =
+/// (6, 0), leaves along +x; its end arrives along 3 (P3 - P2) = (0, 3), +y. Rebuilt as a
+/// quadratic of four control points, its first leg runs along +x and its last along +y.
+#[test]
+fn a_stationary_end_keeps_its_limiting_direction() {
+    let bezier = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ],
+    };
+    let (rebuilt, _) = rebuild_spline(&bezier, 2, None, 4).unwrap();
+    let (first, last) = (end_leg(&rebuilt, false), end_leg(&rebuilt, true));
+    assert!(
+        (first[0] - 1.0).abs() < 2e-6 && first[1].abs() < 2e-6,
+        "{first:?}"
+    );
+    assert!(
+        last[0].abs() < 2e-6 && (last[1] - 1.0).abs() < 2e-6,
+        "{last:?}"
+    );
+}
+
+/// A count the search cannot reach is refused, not given as fewer points: a line on the
+/// parameters 2^20 to eight floats past it has no room to split into two spans of samples.
+#[test]
+fn a_count_the_search_cannot_reach_is_refused() {
+    let a = 1_048_576.0_f64;
+    let mut b = a;
+    for _ in 0..8 {
+        b = f64::from_bits(b.to_bits() + 1);
+    }
+    let line = Curve::Spline {
+        knots: vec![a, a, b, b],
+        points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    };
+    assert!(rebuild_spline(&line, 1, None, 3).is_err());
+}
+
+/// The ten control points of the 5-Degree Control Point Spline in the #34994 review.
+const REVIEW_TEN: [[f64; 3]; 10] = [
+    [0.0, 0.0, 0.0],
+    [2.0, 2.3, 0.0],
+    [4.0, 4.3, 0.0],
+    [6.0, 5.6, 0.0],
+    [8.0, 6.0, 0.0],
+    [10.0, 5.5, 0.0],
+    [12.0, 4.1, 0.0],
+    [14.0, 2.0, 0.0],
+    [16.0, -0.4, 0.0],
+    [18.0, -2.7, 0.0],
+];
+
+/// The clamped spline of `degree` on uniform knots over `points`.
+fn clamped_uniform_spline(points: &[[f64; 3]], degree: usize) -> Curve {
+    let spans = u32::try_from(points.len() - degree).unwrap();
+    let knots = std::iter::repeat_n(0.0, degree)
+        .chain((0..=spans).map(|i| f64::from(i) / f64::from(spans)))
+        .chain(std::iter::repeat_n(1.0, degree))
+        .collect();
+    Curve::Spline {
+        knots,
+        points: points.to_vec(),
+    }
+}
+
+/// The unit vector along `d`.
+fn unit(d: [f64; 2]) -> [f64; 2] {
+    let l = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    [d[0] / l, d[1] / l]
+}
+
+/// #34994 review: every source degree from 5 to 9 is rebuilt (the kernel evaluates no
+/// derivative past its fourth, so the ends' directions must not ask for the curve's own
+/// degree). The review's ten control points on clamped uniform knots of degree 5 to 9: a
+/// clamped spline's first derivative at its start is `p / (u_(p+1) - u_1) (P_1 - P_0)`, so it
+/// leaves along `P_1 - P_0` = (2, 2.3) and arrives along `P_9 - P_8` = (2, -2.3). Rebuilt to a
+/// tolerance at its own degree and as a cubic, and to a count, each is clamped on [0, 1], ends
+/// on the source's end points, holds both end tangents (within the kernel's angle zero, 1.75e-6
+/// rad) and is within its bound; a count gives that many control points.
+#[test]
+fn sources_of_degree_five_to_nine_are_rebuilt() {
+    let (lead, tail) = (unit([2.0, 2.3]), unit([2.0, -2.3]));
+    for source_degree in 5..=9 {
+        let source = clamped_uniform_spline(&REVIEW_TEN, source_degree);
+        for (degree, tolerance, most) in [
+            (source_degree, Some(0.05), 500),
+            (3, Some(0.05), 500),
+            (3, None, 6),
+            (source_degree, None, source_degree + 1),
+        ] {
+            let at = format!("source {source_degree} to {degree} {tolerance:?} {most}");
+            let (rebuilt, bound) = rebuild_spline(&source, degree, tolerance, most)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            clamped_on_unit(&rebuilt, degree);
+            let (_, p) = spline(&rebuilt);
+            assert!(bound <= tolerance.unwrap_or(f64::INFINITY), "{at}: {bound}");
+            if tolerance.is_none() {
+                assert_eq!(p.len(), most, "{at}");
+            }
+            assert_eq!(p[0], REVIEW_TEN[0], "{at}");
+            assert_eq!(p[p.len() - 1], REVIEW_TEN[9], "{at}");
+            for (end, want) in [(false, lead), (true, tail)] {
+                let got = end_leg(&rebuilt, end);
+                assert!(
+                    (got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6,
+                    "{at}: {got:?} {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// An end stationary past the fourth derivative takes the direction to its first control point
+/// that differs from it. Degree 6 over (0,0) five times, (10,10), (30,10), (40,0) five times:
+/// with `P_0 = ... = P_(k-1)`, the k-th derivative at a clamped start is a positive multiple of
+/// `P_k - P_0` (each derivative's control points are positive multiples of the previous ones'
+/// differences), so derivatives 1 to 4 vanish at each end and the curve leaves along
+/// `P_5 - P_0` = (10, 10) and arrives along `P_11 - P_6` = (10, -10). At (40,0) the vanishing
+/// derivatives evaluate to rounding along x, which must not be taken for the direction.
+/// Rebuilt as a cubic within 0.01 mm, its first leg runs along (1, 1) and its last along
+/// (1, -1).
+#[test]
+fn an_end_stationary_past_the_fourth_derivative_leaves_toward_its_first_other_point() {
+    let mut points = vec![[0.0, 0.0, 0.0]; 5];
+    points.extend([[10.0, 10.0, 0.0], [30.0, 10.0, 0.0]]);
+    points.extend([[40.0, 0.0, 0.0]; 5]);
+    let source = clamped_uniform_spline(&points, 6);
+    let (rebuilt, bound) = rebuild_spline(&source, 3, Some(0.01), 500).unwrap();
+    assert!(bound <= 0.01, "{bound}");
+    for (end, want) in [(false, unit([1.0, 1.0])), (true, unit([1.0, -1.0]))] {
+        let got = end_leg(&rebuilt, end);
+        assert!(
+            (got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6,
+            "{got:?} {want:?}"
+        );
+    }
+}
+
+/// The reported bound is the returned curve's, the rounding of its knots onto `[0, 1]` included.
+/// The polyline is on `[0, 49]`: along x to (1, 0, 0) at 24.5, up a leg of 1 within `49 * 2^-30`,
+/// and along x again. All its knots are halvings of the domain, so 32 control points (the 30
+/// halvings down to that span) give the polyline itself, within its rounding on its own domain.
+/// Mapped, 24.5 becomes `1/2 - 2^-54` (1/49 is rounded down), so at 1/2, where the polyline is
+/// still at y = 0, the returned curve is `2^-54 / 2^-30 = 2^-24` up the leg: 6e-8 mm, which the
+/// bound must hold. It counts four roundings a knot, `4 * 2^-53 / 2^-30 = 2^-21`. A tolerance between the two bounds is not met.
+#[test]
+fn the_bound_counts_the_rounding_of_the_knots_onto_zero_to_one() {
+    let w = 49.0;
+    let near = 0.5 + det::powi(2.0_f64, -30);
+    let source = Curve::Spline {
+        knots: vec![0.0, 0.0, w * 0.5, w * near, w, w],
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ],
+    };
+    let (c, bound) = rebuild_spline(&source, 1, None, 32).unwrap();
+    clamped_on_unit(&c, 1);
+    let (knots, points) = spline(&c);
+    let at = points
+        .iter()
+        .zip(&knots[1..])
+        .rposition(|(_, &k)| k <= 0.5)
+        .unwrap();
+    let (from, to) = (knots[at + 1], knots[at + 2]);
+    let up = points[at][1] + (0.5 - from) / (to - from) * (points[at + 1][1] - points[at][1]);
+    assert!(up > 5e-8, "the case's own rounding: {up}");
+    assert!(up <= bound, "{up} at 1/2 past the bound {bound}");
+    assert!(bound < 5e-7, "{bound}");
+    // The rounding alone is past this tolerance, so the search ends there: no finer fit is tried.
+    match rebuild_spline(&source, 1, Some(1e-9), 500) {
+        Err(Error::PastTolerance { bound }) => assert!(bound >= up && bound < 5e-7, "{bound}"),
+        other => panic!("{other:?}"),
+    }
+    let (_, within) = rebuild_spline(&source, 1, Some(1e-6), 500).unwrap();
+    assert!(up <= within && within <= 1e-6, "{within}");
+}
+
+/// A fit within the tolerance only before its knots are mapped onto `[0, 1]` does not end the
+/// search: the next one is tried. The polyline runs through the points (x, x³) at x = 0, 1/16 to 1
+/// over the first half of the domain, up a leg of 1 within `2^-30` of it, and along x. On `[0, 1]`
+/// the mapping changes nothing, and on `[0, 49]` it adds what the rounding of the knots beside that
+/// leg can move the curve (up to `2^-21`, as above). With 33 control points the leg is met and the
+/// curved half is not yet, and no smaller count is as near. A tolerance halfway between its two
+/// bounds is one it holds on its own domain and not on `[0, 1]`; the 34th control point halves a
+/// span of the curved half and comes well within it.
+#[test]
+fn the_search_goes_on_past_a_fit_the_rounding_of_its_knots_takes_out_of_the_tolerance() {
+    let near = 0.5 + det::powi(2.0_f64, -30);
+    let source = |w: f64| {
+        let curved = (0..=16_u32).map(|i| f64::from(i) / 16.0);
+        let at = curved.clone().map(|x| w * x / 2.0).chain([w * near, w]);
+        Curve::Spline {
+            knots: std::iter::once(0.0).chain(at).chain([w]).collect(),
+            points: curved
+                .map(|x| [x, x * x * x, 0.0])
+                .chain([[1.0, 2.0, 0.0], [2.0, 2.0, 0.0]])
+                .collect(),
+        }
+    };
+    let (own, mapped) = (source(1.0), source(49.0));
+    let bound_of = |c: &Curve, count: usize| rebuild_spline(c, 1, None, count).unwrap().1;
+    let (before, after) = (bound_of(&own, 33), bound_of(&mapped, 33));
+    let tolerance = (before + after) / 2.0;
+    assert!(
+        before < tolerance && tolerance < after,
+        "{before} {tolerance} {after}"
+    );
+    assert!((2..33).all(|count| bound_of(&own, count) > 2.0 * tolerance));
+    let next = bound_of(&mapped, 34);
+    assert!(next < tolerance / 2.0, "{next}");
+
+    let (c, bound) = rebuild_spline(&mapped, 1, Some(tolerance), 500).unwrap();
+    clamped_on_unit(&c, 1);
+    assert_eq!(spline(&c).1.len(), 34);
+    assert_eq!(bound.to_bits(), next.to_bits());
+    // With no room for the 34th, the refusal gives the bound on `[0, 1]`.
+    match rebuild_spline(&mapped, 1, Some(tolerance), 33) {
+        Err(Error::PastTolerance { bound }) => assert_eq!(bound.to_bits(), after.to_bits()),
+        other => panic!("{other:?}"),
+    }
 }
