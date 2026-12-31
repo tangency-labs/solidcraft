@@ -19,6 +19,7 @@ use serde_json::Value;
 use solidcraft_geom::Aabb3;
 #[cfg(test)]
 use solidcraft_kernel::WHOLE_BODY_PROBE_FACES;
+use solidcraft_kernel::api::FacePlay;
 use solidcraft_kernel::profile::KernelTimes;
 use solidcraft_kernel::{Body, KernelFormMask, overlap_out_of_bounds, whole_body_overlap_contradicted};
 
@@ -1110,6 +1111,11 @@ fn cached_mass(cache: &[MassSlot], idx: usize, body: &Body) -> Option<(f64, Aabb
     }
 }
 
+/// How far a shared part of `a` and `b`, measured as `m`, may stand proud of them.
+fn face_play(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &Body) -> FacePlay {
+    FacePlay::new(m.area, [a.tolerance(), b.tolerance()])
+}
+
 /// [`impossible_overlap`] reusing per-body [`solidcraft_kernel::measure_mass`] results in `masses`.
 pub(crate) fn impossible_overlap_cached(
     m: &solidcraft_kernel::MassMeasure,
@@ -1119,20 +1125,21 @@ pub(crate) fn impossible_overlap_cached(
 ) -> Option<String> {
     let (va, ba) = cached_mass(masses, a_idx, a)?;
     let (vb, bb) = cached_mass(masses, b_idx, b)?;
-    overlap_out_of_bounds(m.volume, &m.bbox, (va, &ba), (vb, &bb)).or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (va, vb), a, b))
+    overlap_out_of_bounds(m.volume, &m.bbox, (va, &ba), (vb, &bb), face_play(m, a, b))
+        .or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (va, vb), a, b))
 }
 
 /// Why a shared part of `a` and `b` measured as `m` can't be theirs: a part shared by two bodies
-/// is no bigger than the smaller one, lies inside both of their boxes, and — when it claims to
-/// equal the entire smaller body — cannot have every sampled interior point of that body classify
-/// strictly outside the other body, unless its centre lies in what the part leaves out. A boolean
+/// is no bigger than the smaller one and lies inside both of their boxes, both to within the
+/// bodies' own tolerance ([`FacePlay`]), and — when it claims to equal the entire smaller body —
+/// cannot have every sampled interior point of that body classify strictly outside the other body, unless its centre lies in what the part leaves out. A boolean
 /// that misreads a pin seated in its bore or a disk seated in a pocket can hand back a whole body
 /// (#21553); that is reported as not checked, never as an overlap. `None`: the part fits (or a
 /// body can't be measured, and the overlap stands as measured).
 #[allow(dead_code)]
 pub(crate) fn impossible_overlap(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &Body) -> Option<String> {
     let (ma, mb) = (solidcraft_kernel::measure_mass(a).ok()?, solidcraft_kernel::measure_mass(b).ok()?);
-    overlap_out_of_bounds(m.volume, &m.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox))
+    overlap_out_of_bounds(m.volume, &m.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox), face_play(m, a, b))
         .or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (ma.volume, mb.volume), a, b))
 }
 
@@ -1144,12 +1151,17 @@ fn unchecked_overlap_invalid(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &B
     let (Ok(ma), Ok(mb)) = (solidcraft_kernel::measure_mass(a), solidcraft_kernel::measure_mass(b)) else {
         return Some("could not measure operands to verify unchecked overlap".into());
     };
-    unchecked_overlap_out_of_bounds(m, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox))
+    unchecked_overlap_out_of_bounds(m, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox), face_play(m, a, b))
         .or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (ma.volume, mb.volume), a, b))
 }
 
 /// [`unchecked_overlap_invalid`] on the measured numbers.
-fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
+fn unchecked_overlap_out_of_bounds(
+    m: &solidcraft_kernel::MassMeasure,
+    (va, ba): (f64, &Aabb3),
+    (vb, bb): (f64, &Aabb3),
+    play: FacePlay,
+) -> Option<String> {
     if !m.volume.is_finite() || m.volume <= 0.0 {
         return Some("unchecked overlap has non-positive or non-finite volume".into());
     }
@@ -1172,14 +1184,16 @@ fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba):
     // diagonal, so a small body paired with a large one cannot pass a corrupted volume or box.
     let volume = m.volume;
     let min_vol = va.min(vb);
-    if volume > min_vol * (1.0 + 1e-6) + 1e-12 {
+    if volume > min_vol + (1e-6 * min_vol + 1e-12).max(play.volume(min_vol)) {
         return Some(format!(
             "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {min_vol:.3} mm³; the boolean misread this pair"
         ));
     }
     let inter_box = ba.intersection(bb);
     let inter_tol = inter_box.diagonal() * 1e-6 + 1e-9;
-    let allowed_box = inter_box.inflated(inter_tol);
+    let shared = inter_box.size();
+    let slack = cad_values::Vec3::new(play.along(shared.x).max(inter_tol), play.along(shared.y).max(inter_tol), play.along(shared.z).max(inter_tol));
+    let allowed_box = Aabb3 { min: inter_box.min - slack, max: inter_box.max + slack };
     if inter_box.is_empty() || !allowed_box.contains(m.bbox.min) || !allowed_box.contains(m.bbox.max) {
         return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
     }

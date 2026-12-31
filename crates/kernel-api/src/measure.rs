@@ -60,6 +60,41 @@ pub struct MassMeasure {
     pub notes: Vec<String>,
 }
 
+/// How far a part shared by two bodies may stand proud of either of them and still be theirs.
+///
+/// Two faces closer to each other than their bodies' tolerance are one face to a boolean, and the
+/// part it makes keeps the one or the other. So a part that is right reaches past a body's box, or
+/// is larger than the smaller body, by as much as its faces lie apart: up to 0.005 mm for a STEP
+/// file that states an accuracy of 0.01 mm (#26678). Never by more than [`FacePlay::MOST`] of what
+/// it is compared with, so a loose body's tolerance does not excuse a part that is not theirs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FacePlay {
+    tolerance: f64,
+    area: f64,
+}
+
+impl FacePlay {
+    /// The largest share of a length, or of a volume, that is taken for play.
+    pub const MOST: f64 = 0.1;
+
+    /// Of a shared part with `area` of skin (mm²), between bodies of these `tolerances` (mm). A
+    /// value that is no finite number above zero gives no play.
+    pub fn new(area: f64, tolerances: [f64; 2]) -> FacePlay {
+        let sound = |x: f64| if x.is_finite() { x.max(0.0) } else { 0.0 };
+        FacePlay { tolerance: tolerances.map(sound).into_iter().fold(0.0, f64::max), area: sound(area) }
+    }
+
+    /// How far past an end of the `length` (mm) the two bodies' boxes share.
+    pub fn along(self, length: f64) -> f64 {
+        self.tolerance.min(Self::MOST * length).max(0.0)
+    }
+
+    /// How much more than the `smaller` body's volume (mm³).
+    pub fn volume(self, smaller: f64) -> f64 {
+        (self.tolerance * self.area).min(Self::MOST * smaller).max(0.0)
+    }
+}
+
 /// The measurements of one kernel's bodies ([`crate::OpKind::Measure`]).
 pub trait Measures: Backend {
     /// `body`'s volume, area, centre, box and topology counts.

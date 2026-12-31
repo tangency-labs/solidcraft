@@ -2406,7 +2406,13 @@ pub fn pieces_overlap(_body: &Body, _tol: f64) -> Result<bool> {
 
 /// Why a shared part of this volume and box can't be that of two bodies of these volumes and
 /// boxes: always given in the stub build, which measures no body.
-pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {
+pub fn overlap_out_of_bounds(
+    _volume: f64,
+    _bbox: &cad_geom::Aabb3,
+    _a: (f64, &cad_geom::Aabb3),
+    _b: (f64, &cad_geom::Aabb3),
+    _play: solidcraft_kernel_api::FacePlay,
+) -> Option<String> {
     Some(NO_KERNEL.into())
 }
 

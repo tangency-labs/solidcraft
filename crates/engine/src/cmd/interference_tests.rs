@@ -8,6 +8,7 @@ use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::FacePlay;
 use solidcraft_kernel::profile::KernelTimes;
 
 use super::{
@@ -398,13 +399,90 @@ fn a_shared_part_bigger_than_the_smaller_body_is_not_an_overlap() {
     let plate_box = bounds([0.0, 0.0, 0.0], [200.0, 100.0, 30.0]);
     let pin_box = bounds([96.0, 46.0, 10.0], [104.0, 54.0, 30.0]);
     let (plate, pin) = ((599_000.0, &plate_box), (1005.3, &pin_box));
-    let whole = super::overlap_out_of_bounds(599_000.0, &plate_box, plate, pin).unwrap_or_default();
+    let whole = super::overlap_out_of_bounds(599_000.0, &plate_box, plate, pin, FacePlay::default()).unwrap_or_default();
     assert!(whole.contains("more than the smaller body"), "{whole}");
-    let outside = super::overlap_out_of_bounds(500.0, &bounds([90.0, 46.0, 10.0], [104.0, 54.0, 30.0]), plate, pin).unwrap_or_default();
+    let outside =
+        super::overlap_out_of_bounds(500.0, &bounds([90.0, 46.0, 10.0], [104.0, 54.0, 30.0]), plate, pin, FacePlay::default()).unwrap_or_default();
     assert!(outside.contains("reaches outside"), "{outside}");
-    assert_eq!(super::overlap_out_of_bounds(200.0, &bounds([96.0, 46.0, 25.0], [104.0, 54.0, 30.0]), plate, pin), None);
+    assert_eq!(super::overlap_out_of_bounds(200.0, &bounds([96.0, 46.0, 25.0], [104.0, 54.0, 30.0]), plate, pin, FacePlay::default()), None);
     // The pin entirely inside the plate shares all of itself: that is the smaller body, not more.
-    assert_eq!(super::overlap_out_of_bounds(1005.3, &pin_box, plate, pin), None);
+    assert_eq!(super::overlap_out_of_bounds(1005.3, &pin_box, plate, pin, FacePlay::default()), None);
+}
+
+/// `[length, width, height, corner]` of a block, as a STEP file that states an accuracy of 0.01 mm
+/// gives it: written by the app and read back, only the accuracy in the text changed.
+fn insert_block_accurate_to_a_hundredth(s: &mut Session, dir: &std::path::Path, name: &str, (size, corner): ([f64; 3], [f64; 3])) {
+    let path = dir.join(format!("{name}.step"));
+    let mut made = Session::default();
+    let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name});
+    run(&mut made, "solid.box", block);
+    run(&mut made, "file.export_step", json!({"path": path.to_str().unwrap()}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (before, rest) = text.split_once("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(").unwrap();
+    let (_, after) = rest.split_once(')').unwrap();
+    std::fs::write(&path, format!("{before}UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.01){after}")).unwrap();
+    run(s, "file.insert_step", json!({"path": path.to_str().unwrap(), "flatten": true, "link": false}));
+}
+
+/// Two faces closer together than the bodies' tolerance are one to the boolean, which keeps the one
+/// or the other (#26678). Blocks 0.1 mm into each other whose ends lie 0.0004 mm apart, and a
+/// plate that ends 0.0004 mm inside a block, from files accurate to 0.01 mm: what they share stands
+/// that much proud of a body's box, or is that much larger than the plate, and is still theirs.
+#[test]
+fn blocks_whose_faces_lie_within_their_files_accuracy_are_checked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-interference-accuracy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let block = ([5.0, 20.0, 5.0], [-5.0, 0.0, 0.0]);
+    let apart = 0.0004;
+    let beside = ([3.0, 20.0, 5.0], [-0.1, -apart, 0.0]);
+    let within = ([0.1, 20.0 - 2.0 * apart, 5.0 - 2.0 * apart], [-1.0, apart, apart]);
+    for other in [beside, within] {
+        for order in [["Block", "Other"], ["Other", "Block"]] {
+            let mut s = Session::default();
+            for name in order {
+                insert_block_accurate_to_a_hundredth(&mut s, &dir, name, if name == "Block" { block } else { other });
+            }
+            let i = run(&mut s, "inspect.interference", json!({}));
+            assert_eq!(i["unchecked"], json!([]), "{other:?} {order:?}: {i}");
+            assert_eq!(i["count"], 1, "{other:?} {order:?}: {i}");
+            // 0.1 x 20 x 5 mm, less at most the 0.0004 mm on each of four sides.
+            let got = f(&i["interferences"][0]["volume_mm3"]);
+            assert!((got - 10.0).abs() < 0.1 * 50.0 * apart + 1e-9, "{other:?} {order:?}: {got}");
+
+            // What can't be theirs is still said to be a misreading, whatever the files' accuracy.
+            let st = s.world_state().unwrap();
+            let (a, b) = (&st.body(order[0]).unwrap().body, &st.body(order[1]).unwrap().body);
+            assert!(a.tolerance().max(b.tolerance()) >= apart, "the files' accuracy is not read: {} {}", a.tolerance(), b.tolerance());
+            let whole = solidcraft_kernel::measure_mass(&st.body("Block").unwrap().body).unwrap();
+            let why = super::impossible_overlap(&whole, a, b).unwrap_or_default();
+            assert!(why.contains("the boolean misread this pair"), "{other:?} {order:?}: {why}");
+            let mut past = solidcraft_kernel::measure_mass(&st.body("Other").unwrap().body).unwrap();
+            past.volume = 5.0;
+            past.bbox = a.exact_bounds().unwrap().intersection(&b.exact_bounds().unwrap());
+            assert_eq!(super::impossible_overlap(&past, a, b), None);
+            past.bbox.max.y += 0.03;
+            for why in [super::impossible_overlap(&past, a, b), super::unchecked_overlap_invalid(&past, a, b)] {
+                assert!(why.as_deref().is_some_and(|w| w.contains("reaches outside")), "{other:?} {order:?}: {why:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A body so loose that its tolerance is as large as the overlap does not excuse a part that is not
+/// theirs: at most a tenth of what the bodies share is taken for play, and none without a tolerance.
+#[test]
+fn a_loose_body_excuses_no_more_than_a_tenth_of_the_overlap() {
+    use solidcraft_kernel::api::record::Vec3;
+    let bounds = |x: f64| Aabb3 { min: Vec3::new(0.0, 0.0, 0.0), max: Vec3::new(x, 10.0, 10.0) };
+    let (block, pin) = ((1000.0, &bounds(10.0)), (100.0, &bounds(1.0)));
+    let refused = |volume: f64, x: f64, play: FacePlay| super::overlap_out_of_bounds(volume, &bounds(x), block, pin, play).is_some();
+    let loose = FacePlay::new(220.0, [1.0, 0.00008]);
+    assert!(!refused(100.0, 1.09, loose) && !refused(109.0, 1.0, loose));
+    assert!(refused(100.0, 1.11, loose) && refused(111.0, 1.0, loose));
+    for none in [FacePlay::new(220.0, [f64::NAN, f64::INFINITY]), FacePlay::new(220.0, [0.0, -1.0]), FacePlay::default()] {
+        assert!(refused(100.0, 1.001, none) && refused(100.1, 1.0, none) && !refused(100.0, 1.0, none));
+    }
 }
 
 /// Per-body `OnceLock` mass caching in `impossible_overlap_cached` matches `impossible_overlap`
@@ -488,7 +566,7 @@ fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_result
 
     // Valid overlap inside both operands and inside its own 10 x 10 x 10 = 1000 mm³ box.
     let good = meas(650.0, 420.0, [85.0, 15.0, 15.0], shared_box);
-    assert_eq!(super::unchecked_overlap_out_of_bounds(&good, op_a, op_b), None);
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&good, op_a, op_b, FacePlay::default()), None);
 
     // Corrupted / inverted / non-finite / out-of-bounds results are all rejected.
     let bad_cases = [
@@ -504,32 +582,33 @@ fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_result
         ("volume exceeds smaller operand", meas(1_500_000.0, 420.0, [90.0, 50.0, 50.0], bounds([80.0, 0.0, 0.0], [100.0, 100.0, 100.0]))),
     ];
     for (label, m) in bad_cases {
-        assert!(super::unchecked_overlap_out_of_bounds(&m, op_a, op_b).is_some(), "{label} must be rejected");
+        assert!(super::unchecked_overlap_out_of_bounds(&m, op_a, op_b, FacePlay::default()).is_some(), "{label} must be rejected");
     }
 
     // Invalid operand measurements also reject the unchecked overlap.
-    assert!(super::unchecked_overlap_out_of_bounds(&good, (0.0, &box_a), op_b).is_some());
-    assert!(super::unchecked_overlap_out_of_bounds(&good, op_a, (-10.0, &box_b)).is_some());
-    assert!(super::unchecked_overlap_out_of_bounds(&good, (1_000_000.0, &Aabb3::EMPTY), op_b).is_some());
+    assert!(super::unchecked_overlap_out_of_bounds(&good, (0.0, &box_a), op_b, FacePlay::default()).is_some());
+    assert!(super::unchecked_overlap_out_of_bounds(&good, op_a, (-10.0, &box_b), FacePlay::default()).is_some());
+    assert!(super::unchecked_overlap_out_of_bounds(&good, (1_000_000.0, &Aabb3::EMPTY), op_b, FacePlay::default()).is_some());
 
     // A small operand paired with a huge operand must scale volume, AABB, and centroid slack to
     // the small operand / overlap box rather than the huge operand's diagonal.
     let huge_box = bounds([0.0, 0.0, 0.0], [1_000.0, 1_000.0, 1_000.0]);
     let tiny_box = bounds([500.0, 500.0, 500.0], [501.0, 501.0, 501.0]);
     let (huge, tiny) = ((1_000_000_000.0, &huge_box), (1.0, &tiny_box));
-    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny), None);
-    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(1.0, 6.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny), None);
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny, FacePlay::default()), None);
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(1.0, 6.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny, FacePlay::default()), None);
     for (label, m) in [
         ("2 mm³ against 1 mm³ tiny operand", meas(2.0, 6.0, [500.5, 500.5, 500.5], tiny_box)),
         ("0.5 mm³ inside 0.125 mm³ overlap box", meas(0.5, 1.5, [500.25, 500.25, 500.25], bounds([500.0, 500.0, 500.0], [500.5, 500.5, 500.5]))),
         ("bbox 0.001 mm outside tiny overlap", meas(0.5, 4.0, [500.5, 500.5, 500.5], bounds([499.999, 500.0, 500.0], [501.0, 501.0, 501.0]))),
         ("centroid 0.001 mm outside tiny overlap box", meas(0.5, 4.0, [501.001, 500.5, 500.5], tiny_box)),
     ] {
-        assert!(super::unchecked_overlap_out_of_bounds(&m, huge, tiny).is_some(), "{label} must be rejected");
+        assert!(super::unchecked_overlap_out_of_bounds(&m, huge, tiny, FacePlay::default()).is_some(), "{label} must be rejected");
     }
     let far_box = bounds([2_000.0, 0.0, 0.0], [2_001.0, 1.0, 1.0]);
     assert!(
-        super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, (1.0, &far_box)).is_some(),
+        super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, (1.0, &far_box), FacePlay::default())
+            .is_some(),
         "disjoint operand boxes must be rejected"
     );
 }

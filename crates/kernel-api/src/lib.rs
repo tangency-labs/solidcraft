@@ -138,7 +138,7 @@ pub use import::{
 pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
-pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
+pub use measure::{BodyMeasure, FacePlay, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
     Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace, FurtherSide, Modelling,

@@ -37,6 +37,7 @@ use solidcraft_geom::mesh_distance::{MeshClosest, TriangleSet};
 use solidcraft_geom::{Aabb3, Mesh};
 
 use crate::api::BackendError;
+use crate::api::FacePlay;
 use crate::api::body_values::{BodyGap, Penetration};
 use crate::body::{Body, PointClass};
 use crate::surface_kind::{FaceSurface, surface_of};
@@ -1298,7 +1299,8 @@ fn misread(part: &crate::MassMeasure, shared: &Body, a: &Body, b: &Body) -> Opti
     let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else {
         return Some("not checked: one of the two solids could not be measured".into());
     };
-    if let Some(why) = overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox)) {
+    let play = FacePlay::new(part.area, [a.tolerance(), b.tolerance()]);
+    if let Some(why) = overlap_out_of_bounds(part.volume, &part.bbox, (ma.volume, &ma.bbox), (mb.volume, &mb.bbox), play) {
         return Some(why);
     }
     let whole = part.volume >= ma.volume.abs().min(mb.volume.abs()) * WHOLE_BODY_SHARE;
@@ -1324,11 +1326,12 @@ fn material_in_both(shared: &Body, a: &Body, b: &Body) -> Option<bool> {
 
 /// Why a shared part of this volume and box can't be that of two bodies of these volumes and
 /// boxes: it is no bigger than the smaller body and lies inside both boxes. A boolean that
-/// misreads a pair can hand back a whole body (#21553). `None`: the part fits.
-pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
+/// misreads a pair can hand back a whole body (#21553). `play` is how far the two bodies' own
+/// tolerance lets it stand proud of them. `None`: the part fits.
+pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3), play: FacePlay) -> Option<String> {
     let smaller = va.abs().min(vb.abs());
     let size = ba.diagonal().max(bb.diagonal()).max(1.0);
-    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
+    if volume > smaller + (1e-6 * smaller + 1e-9 * size.det_powi(3)).max(play.volume(smaller)) {
         return Some(format!(
             "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
         ));
@@ -1339,7 +1342,11 @@ pub fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3),
         (bbox.min.y, bbox.max.y, ba.min.y.max(bb.min.y), ba.max.y.min(bb.max.y)),
         (bbox.min.z, bbox.max.z, ba.min.z.max(bb.min.z), ba.max.z.min(bb.max.z)),
     ];
-    if !axes.iter().all(|&(min, max, low, high)| min >= low - tol && max <= high + tol) {
+    let inside = |&(min, max, low, high): &(f64, f64, f64, f64)| {
+        let tol = tol.max(play.along(high - low));
+        min >= low - tol && max <= high + tol
+    };
+    if !axes.iter().all(inside) {
         return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
     }
     None
