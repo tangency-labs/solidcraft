@@ -599,6 +599,12 @@ fn redundant_constraints(ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<Sel> 
         .collect()
 }
 
+#[derive(Clone, Default)]
+struct NameDraft {
+    source: String,
+    text: String,
+}
+
 pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
@@ -715,6 +721,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The middle for new dimension values (#26661), beside it: saved, unlike it.
     let dim_centred = app.preferences.dimension_values_centred;
     let mut dim_centred_clicked = false;
+    // The Dimension tool's readable names for driven dimensions (#37434): a mode of that tool, so
+    // it is here and not in Preferences; kept for the next time the tool runs.
+    let dimension_tool = app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension);
+    let (driven_names, driven_prefix) = (app.preferences.driven_dimension_auto_names, app.preferences.driven_dimension_name_prefix);
+    let (mut driven_names_clicked, mut driven_prefix_clicked) = (false, false);
+    let mut naming_rows = None;
     // Project to Surface's direction (#6994): along this sketch's normal or along that of the
     // sketch each curve is drawn in. A mode of the tool, kept for the next time it runs.
     let surface_along = app.tool.as_ref().filter(|t| t.cmd == "sketch.project_to_surface").map(|_| crate::sketch_tools::surface_along_curves());
@@ -763,6 +775,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     };
     let mut plane_hovered = false;
     let mut plane_clicked = false;
+    let mut rename_to: Option<(u64, String)> = None;
     let draw_body = |ui: &mut egui::Ui| {
         let t = Tokens::get();
         if let Some((name, _)) = &open_group {
@@ -791,6 +804,32 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::panel_runtime::register_content_focus(ui.ctx(), &button);
             crate::scenario::publish_handle("sketch_palette:select_redundant", button.rect.center());
             select_redundant = button.clicked();
+        }
+        if let Some(id) = app.session.active_sketch
+            && let Some(feature) = app.session.doc.feature(id)
+        {
+            let draft_id = egui::Id::unique(("sketch_palette_name", id));
+            let mut draft = ui.ctx().data(|d| d.get_temp::<NameDraft>(draft_id)).unwrap_or_default();
+            if draft.source != feature.name {
+                draft.source = feature.name.clone();
+                draft.text = feature.name.clone();
+            }
+            let escaped = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let (enter, response) =
+                crate::ui_kit::row(ui, app.tr_label("Name"), |ui| crate::ui_kit::text_field_reserving(ui, &mut draft.text, "", 0.0));
+            crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+            crate::scenario::publish_target("sketch_palette:name", response.rect.intersect(ui.clip_rect()));
+            if !enter && escaped && (response.has_focus() || response.lost_focus()) {
+                draft.text = draft.source.clone();
+            } else if enter || response.lost_focus() {
+                let next = draft.text.trim().to_string();
+                if next.is_empty() {
+                    draft.text = draft.source.clone();
+                } else if next != feature.name {
+                    rename_to = Some((id, next));
+                }
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(draft_id, draft));
         }
         if let Some(feature) = app.session.active_sketch.and_then(|id| app.session.doc.feature(id))
             && let solidcraft_engine::doc::FeatureKind::Sketch { plane, .. } = &feature.kind
@@ -947,6 +986,33 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             section_alias("sketch_palette:feature_fold", "Feature Options");
             ui.add_space(t.space_6);
         }
+        if dimension_tool {
+            let top = ui.next_widget_position().y;
+            crate::ui_kit::section(ui, "feature", "Feature Options", true, |ui| {
+                driven_names_clicked = crate::ui_kit::checkbox_row_with_help(
+                    ui,
+                    "driven_dimension_auto_names",
+                    tr!("ui.palette_driven_auto_names"),
+                    driven_names,
+                    tr!("ui.palette_driven_auto_names_tip"),
+                );
+                if driven_names {
+                    driven_prefix_clicked = crate::ui_kit::checkbox_row_with_help(
+                        ui,
+                        "driven_dimension_name_prefix",
+                        tr!("ui.palette_driven_name_prefix"),
+                        driven_prefix,
+                        tr!("ui.palette_driven_name_prefix_tip"),
+                    );
+                }
+            });
+            section_alias("sketch_palette:feature_fold", "Feature Options");
+            // A click on them leaves a value being typed open, as the orientation row does; only
+            // their visible part, as the palette scrolls.
+            let rows = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+            naming_rows = Some(rows.intersect(ui.clip_rect()));
+            ui.add_space(t.space_6);
+        }
         crate::ui_kit::row(ui, "Line Type", |ui| {
             // Normal, Construction, Centerline and the Infinite line, as icons. With a
             // selection a click converts it; without, it picks the mode new curves use.
@@ -1063,7 +1129,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         // between them (Construction mode), where a value being typed must not stay open.
         crate::dim_view::set_palette_orientation_rects(
             dim_controls.filter(|r| r.is_positive()),
-            [auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
+            [auto_row, naming_rows, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).collect(),
         );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
@@ -1238,6 +1304,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preferences.dimension_values_centred = !dim_centred;
         crate::dim_view::restore_edit_focus(&ctx);
     }
+    if driven_names_clicked || driven_prefix_clicked {
+        app.preferences.driven_dimension_auto_names ^= driven_names_clicked;
+        app.preferences.driven_dimension_name_prefix ^= driven_prefix_clicked;
+        crate::dim_view::restore_edit_focus(&ctx);
+    }
     if let Some(choice) = chosen_dim_orientation {
         crate::dim_view::set_dimension_orientation(app, choice);
         crate::dim_view::restore_edit_focus(&ctx);
@@ -1278,6 +1349,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::viewport::refresh_layout(app, &ctx);
         }
         crate::dialogs::look_at_sketch_again(app);
+    }
+    if let Some((id, name)) = rename_to
+        && let Err(error) = app.run("timeline.rename", json!({"feature": id, "name": name}))
+    {
+        app.set_status(error, true);
+        let draft_id = egui::Id::unique(("sketch_palette_name", id));
+        ctx.data_mut(|d| d.remove_temp::<NameDraft>(draft_id));
     }
     if finish_tool {
         crate::toolbar::finish_tool(app);
@@ -2527,5 +2605,29 @@ mod tests {
         let expected_x = t.space_12 - t.space_4;
         assert!(header.left() - options.left() >= expected_x - 0.5, "body left inset matches footer/dialog padding");
         assert!(header.top() - options.top() >= t.space_6 - 0.5, "body top inset gives breathing room below header");
+    }
+
+    #[test]
+    fn sketch_palette_renames_active_2d_and_3d_sketch() {
+        for (cmd, renamed) in [("sketch.create", "Profile"), ("sketch.create3d", "Path3D")] {
+            let mut h = crate::scenario::Harness::new();
+            let params = if cmd == "sketch.create" { json!({"plane": "XY"}) } else { json!({}) };
+            let sid = h.app.run(cmd, params).unwrap()["sketch"].as_u64().unwrap();
+            h.settle();
+            let field = crate::scenario::rect_of("sketch_palette:name").expect("Name field in Sketch Palette").center();
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": renamed})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "{cmd} renamed from Sketch Palette");
+            // Escape reverts an in-progress edit without renaming the sketch.
+            h.call("ui.click", json!({"x": field.x, "y": field.y}));
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": "Reverted"})).unwrap();
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.settle();
+            assert_eq!(h.app.session.doc.feature(sid).unwrap().name, renamed, "Escape keeps the previous name");
+        }
     }
 }
