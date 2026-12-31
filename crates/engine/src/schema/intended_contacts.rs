@@ -40,7 +40,7 @@ pub struct IntendedContactRemoveParams {
 pub struct IntendedContactListParams {}
 
 /// One side of a saved pair.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ContactSideInfo {
     /// The body, by its name in the design, when the side is a body.
     #[serde(default, skip_serializing_if = "Option::is_none")]

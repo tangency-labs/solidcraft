@@ -317,9 +317,10 @@ fn solve(m: Vec<Vec<f64>>, b: Vec<Vec3>) -> Option<Vec<Vec3>> {
 
 /// A column's curves with more control points for a warp to move, refined together: the first
 /// curve decides for all of them whether a straight line (two control points, unit weights)
-/// becomes a cubic, and which knots are inserted to give `spans` even spans, so curves that pair
-/// still pair after it (each curve's own knots, within the pairing's tolerance, would otherwise
-/// decide differently). The points and parameters are unchanged.
+/// becomes a cubic. Knots are inserted together towards `spans` even spans, skipping a knot
+/// already present in any curve, so curves that pair still pair after it (each curve's own
+/// knots, within the pairing's tolerance, would otherwise decide differently). The points and
+/// parameters are unchanged.
 #[allow(clippy::cast_precision_loss)] // at most WARP_SPANS
 pub(super) fn refine_column(column: &[Plain], spans: usize) -> Result<Vec<Plain>> {
     let Some(first) = column.first() else {
@@ -347,11 +348,15 @@ pub(super) fn refine_column(column: &[Plain], spans: usize) -> Result<Vec<Plain>
     let mut new_knots: Vec<f64> = Vec::new();
     for i in 1..spans {
         let u = t0 + (t1 - t0) * i as f64 / spans as f64;
-        if lead
-            .knots
-            .iter()
-            .any(|k| (k - u).abs() <= 1e-12 * (1.0 + u.abs()))
-        {
+        // A follower may already have this knot even when the leader's nearby knot
+        // differs within the pairing tolerance. Inserting it again can exceed the
+        // degree's interior multiplicity. Skip it for the whole column so counts
+        // still agree, without moving any existing knot or changing any curve.
+        if plains.iter().any(|p| {
+            p.knots
+                .iter()
+                .any(|k| (k - u).abs() <= 1e-12 * (1.0 + u.abs()))
+        }) {
             continue;
         }
         new_knots.push(u);
