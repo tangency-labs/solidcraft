@@ -120,7 +120,8 @@ pub(super) fn preview_pieces(cells: Vec<Cell>) -> Result<(Vec<Traced>, Vec<Plane
 }
 
 /// The piece of `source` that Split Body `f` keeps, and what to store of it for later rebuilds. Of several
-/// pieces on the chosen sides it is the one picked by the saved point ([`crate::lineage::split_pick`]).
+/// pieces on the chosen sides it is the one picked by the saved point ([`crate::lineage::split_pick`]). Where
+/// nothing tells which one that is, the split fails: the others are cut away, so none is taken in its place.
 pub(super) fn retain(
     cells: Vec<Cell>,
     looks: Vec<Vec3>,
@@ -134,7 +135,7 @@ pub(super) fn retain(
     let (index, record) = match piece.at {
         Some(at) => {
             let cut = SplitCut::by_planes(cell.parts.iter().map(|_| piece.sides.as_slice()), looks);
-            split_pick(&cell.parts, &cut, source, before, f, |parts| unique_piece_at(parts, at.0)?.ok_or_else(lost))?
+            split_pick(&cell.parts, &cut, source, before, f, |_| unique_piece_at(&cell.parts, at.0)?.ok_or_else(lost))?
         }
         None if cell.parts.len() == 1 => (0, None),
         None => return Err(lost()),

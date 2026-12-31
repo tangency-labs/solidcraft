@@ -474,6 +474,72 @@ fn a_picked_side_that_falls_apart_goes_by_the_point() {
     }
 }
 
+/// The front of the fork is in one piece while the plane is at y = 25 and in two prongs at y = 10, which come before
+/// the back in the list. The back stays the picked piece, and of the prongs the one at the point is it. A point
+/// at y = 22 is across the plane then: a prong still has the name, and not the back, where the point is.
+#[test]
+fn a_side_that_falls_into_two_does_not_give_the_name_across_the_plane() {
+    let across = json!({"origin": [0, "Y", 0], "normal": [0, -1, 0]});
+    for (tool, by) in [("trim_planes", json!([across])), ("plane", across.clone())] {
+        for (at, whole, apart, left) in
+            [([32, 28, 5], 2000.0, 7600.0, Some(0.0)), ([32, 5, 5], 9200.0, 1800.0, Some(22.0)), ([32, 22, 5], 9200.0, 1800.0, None)]
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "Y", "expression": "25 mm"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+            let gap = json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
+            run(&mut s, "solid.box", gap);
+            run(&mut s, "solid.split_body", json!({"body": "Fork", tool: by, "keep_name_at": at, "name": "Split"}));
+            for (y, volume, x) in [(25.0, whole, Some(0.0)), (10.0, apart, left), (25.0, whole, Some(0.0)), (10.0, apart, left)] {
+                set(&mut s, "Y", y);
+                for (when, s) in [("live", &s), ("reopened", &from_text(&s))] {
+                    let named = bodies(s).remove(0);
+                    let there = x.is_none_or(|x: f64| (named.1[1] - x).abs() < 1e-6);
+                    assert!(named.0 == "Fork" && (named.1[0] - volume).abs() < 1e-6 && there, "{tool}, {at:?}, y = {y}, {when}: {named:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The one piece a trim keeps, picked at y = 22: with the plane at y = 10 the point is in neither prong. No prong is taken
+/// in its place, since the other would be cut away: the split fails, as in 0.78.0, until the plane is back.
+#[test]
+fn a_kept_side_that_falls_into_two_fails_without_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Y", "expression": "25 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+    let gap = json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
+    run(&mut s, "solid.box", gap);
+    let across = json!([{"origin": [0, "Y", 0], "normal": [0, -1, 0]}]);
+    let kept = json!({"sides": [true], "at": [32, 22, 5]});
+    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": across, "trim_piece": kept, "name": "Split"}));
+    for _ in 0..2 {
+        has(&s, "at y = 25", &[("Fork", [9200.0, 0.0, 0.0])]);
+        set(&mut s, "Y", 10.0);
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.len() == 1 && failed[0].contains("can no longer be identified"), "{failed:?}");
+        set(&mut s, "Y", 25.0);
+    }
+}
+
+/// Before the first edit of a design from 0.78.0 its split alone is evaluated. What is before the split has its results
+/// from the session.
+#[test]
+fn an_older_design_is_evaluated_from_its_split_on() {
+    for (file, split) in [("split-name-picked-0.78.0.sc", 1), ("split-piece-kept-0.78.0.sc", 2)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let model = crate::cmd::split_picks::evaluated_between(&s, split, split);
+        // None where opening had evaluated the split already.
+        assert!(model.last_recomputed <= 1, "{file}: {}", model.last_recomputed);
+        let result = &model.results[split];
+        let record = result.state.name_kept_by(result.id).unwrap();
+        assert!(result.name == "Split" && record.iter().any(|(_, entry)| entry == "picked"), "{file}: {record:?}");
+    }
+}
+
 /// A second gap takes the end off the picked prong. The faces that told the prong are on two pieces then, and the
 /// point decides: the name doesn't go with the end face.
 #[test]

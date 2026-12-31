@@ -15,8 +15,8 @@ use crate::Session;
 
 /// Store the sides the design leaves open. It is no unsaved change and no undo step, and no body
 /// changes. The model a file keeps doesn't say which side of its tool a piece was on: for one from a file the
-/// design is evaluated here, up to the last such split and once. A split that is suppressed, rolled back or
-/// fails stays open.
+/// design is evaluated here, once, from the first such split to the last. A split that is suppressed, rolled back
+/// or fails stays open.
 pub(crate) fn settle(s: &mut Session) {
     // In a run of edits that is evaluated at its end, the model is the one from before the run: it has the
     // piece of a pick the run has edited since. What was open before the run is stored by now.
@@ -46,13 +46,8 @@ pub(crate) fn settle(s: &mut Session) {
             None => unread.push((at, id)),
         }
     }
-    if let Some((last, _)) = unread.last() {
-        let mut doc = (*s.doc).clone();
-        doc.marker = Some(last + 1);
-        let mut model = solidcraft_doc::Model::new();
-        model.set_validation(s.validation());
-        model.take_last_imports(&s.model);
-        model.evaluate(&doc);
+    if let (Some((first, _)), Some((last, _))) = (unread.first(), unread.last()) {
+        let model = evaluated_between(s, *first, *last);
         if solidcraft_doc::progress::cancelled() {
             return;
         }
@@ -84,6 +79,21 @@ pub(crate) fn settle(s: &mut Session) {
         s.saved = s.doc.clone();
         s.forget_dirty_answer();
     }
+}
+
+/// The design evaluated up to its feature number `last`, from number `first` on anew. The features before that keep the
+/// results the session has, unless its model only shows what another build made: nothing can be built on that.
+pub(crate) fn evaluated_between(s: &Session, first: usize, last: usize) -> solidcraft_doc::Model {
+    let mut doc = (*s.doc).clone();
+    doc.marker = Some(last + 1);
+    let mut model = if s.model.is_shown_only() { solidcraft_doc::Model::new() } else { s.model.clone() };
+    model.results.truncate(first);
+    model.set_background_checks(false);
+    model.set_validation(s.validation());
+    // A linked file that can't be read now keeps the shape it has.
+    model.take_last_imports(&s.model);
+    model.evaluate(&doc);
+    model
 }
 
 /// The splits [`settle`] looked at and couldn't tell the piece of.
