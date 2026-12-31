@@ -9326,6 +9326,12 @@ fn later_steps_stay_on_their_body_when_other_profiles_are_picked() {
     let (at, failed, note) = moved(&json!({"body_name": "Foot"}), &[40]);
     assert_eq!((at, failed), (vec![(40, 50)], false));
     assert!(note.starts_with("later steps that name `Foot` act on"), "{note}");
+    // So does a pipe along an edge of the body, which names it as its path alone.
+    let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Foot", "path_edges": [[10, 0, 10]], "diameter": 1, "operation": "new", "body_name": "Tube"}));
+    let reply = edit_feet(&mut s, &[40], json!({"body_name": "Foot"}));
+    let note = reply["note"].as_str().unwrap_or_default();
+    assert!(note.contains("later steps that name `Foot` act on"), "{reply}");
 }
 
 /// #42755: where an edit doesn't tell which body is which, none takes another's material, and the

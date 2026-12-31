@@ -5034,6 +5034,8 @@ pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
     let renames = BTreeMap::from([(name.to_string(), String::new())]);
     s.doc.features.iter().skip(at + 1).any(|f| {
         f.participants.iter().any(|b| b.as_str() == name)
+            // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+            || f.kind.input_bodies().iter().any(|b| b == name)
             || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
     })
 }
