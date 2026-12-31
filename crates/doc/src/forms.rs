@@ -1708,7 +1708,7 @@ mod tests {
             let fit = profile.fit(&state, &edited, &Placement::default(), 0.01).unwrap();
             assert!(fit.patch.face_count() > 1, "the actual circular fill must exercise multiple native charts");
             assert!(!fit.solid.is_surface() && fit.solid.shell_count() == 1 && fit.solid.validity().is_empty());
-            assert!(fit.report.gap <= 0.01 && fit.report.point_gap <= 0.01);
+            assert!(fit.farthest <= 0.01);
             let faces: Vec<_> = (0..fit.patch.face_count()).map(|face| crate::kernel::face_geometry(&fit.patch, face).unwrap()).collect();
             for &i in &interior {
                 assert!(

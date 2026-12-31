@@ -1423,6 +1423,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 wall,
                 wall_side,
                 wall2,
+                wall_ends,
                 ..
             } = &mut d.kind
             else {
@@ -1440,6 +1441,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
             let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
             let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let ends_tip = extrude_tip("ui.extrude_close_ends", tr!("ui.extrude_close_ends_tip"));
             let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
                 options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
@@ -1452,6 +1454,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if second_wall {
                     options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
+                options.push(Field::choice("ex_wall_ends", "ui.extrude_close_ends", wall_ends, &WALL_END_LABELS).with_help(&ends_tip));
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));
@@ -2329,8 +2332,8 @@ fn scale_type_switched(kind: &mut Kind, was: usize) {
     }
 }
 
-/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
-/// changed becomes the new bodies', one that was typed stays.
+/// Scale's To size opens at the size the picked bodies have, and follows the picks and the design: a
+/// size nobody changed becomes the one the bodies have now, one that was typed stays.
 fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
     // A field left empty follows the picks again.
@@ -2338,7 +2341,8 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         *typed = !size.trim().is_empty() && (*typed || size != present);
     }
     let picks = selection::items(&d.inputs, 0);
-    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+    let revision = app.session.revision;
+    if d.mode_drafts.scale_measured.as_ref().is_some_and(|(at, of)| *at == revision && of == picks) {
         return;
     }
     // Bodies that can't be sized together show no size here; the command says why.
@@ -2352,7 +2356,7 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         }
         *present = now;
     }
-    d.mode_drafts.scale_picks = Some(picks.to_vec());
+    d.mode_drafts.scale_measured = Some((revision, picks.to_vec()));
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
@@ -2991,7 +2995,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, .. } => {
+        Kind::Measure { result, of, show, dual_units, part_axes, spacing, enclosed, labels, at, .. } => {
             let mut quick = app.preferences.quick_measure;
             render(
                 host,
@@ -3003,7 +3007,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
             let drawn = labels.hovered_axis;
+            let options = (*spacing, *enclosed);
             let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, part_axes), (spacing, enclosed), &mut labels.hovered_axis);
+            // The same open chain gives a length or a refusal, depending on the request.
+            if options != (*spacing, *enclosed) {
+                *at = None;
+                host.request_repaint();
+            }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -3345,7 +3355,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]); for a circle alone,
 /// its size ([`measure_circle_rows`]); for the edges of a closed flat loop, the area inside and the
-/// perimeter. `picks`: what `r` measured.
+/// perimeter; for an open chain, its total length. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
     app: &SolveApp,
@@ -3405,9 +3415,20 @@ fn measure_rows(
     let secondary_mm = |value: &Value| (*dual).then(|| value.as_f64().map(|value| crate::prefs::show_measure_secondary(app, value, 1))).flatten();
     let copy_mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
+    if let Some(total) = r.get("total_length_mm").filter(|v| v.is_number()) {
+        rows.push((
+            "total_length".to_owned(),
+            tr!("measure.total_length").to_owned(),
+            primary_mm(total),
+            secondary_mm(total),
+            copy_mm(total),
+            None,
+            true,
+        ));
+    }
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
-    let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
+    let mut kept = if items_last || items.is_empty() { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
     area_moment_rows(app, host, &r["area_moments"], *dual);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
