@@ -1713,6 +1713,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("text", "dialog:report:gallery", Some("dialog:report:gallery"), |ui, _| {
         text(ui, "Validation report with retained units: 10 mm", Text::Report("gallery", false));
     }),
+    element!("line_picker", "dialog:list:gallery", Some("dialog:list:gallery"), |ui, _| {
+        // Its fill reaches into the margin a card has around its lines.
+        egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| line_picker(ui, "gallery", "R  2.00 mm", true));
+    }),
     element!("shell_search_field", |ui, s| {
         shell_search_field(ui, ui.scope_id().with("shell_search"), &mut s.value, "Search");
     }),
@@ -2466,6 +2470,20 @@ fn picked_item_remove_and_paired_values_have_independent_targets() {
     super::test_support::frame(&ctx, vec![egui::Event::Text("25".into())], &mut draw);
     assert_eq!(x, "");
     assert_eq!(y, "25");
+}
+
+/// A word before the second value only ("X 20 to 40") does not make its editor narrower.
+#[test]
+fn a_pair_with_one_caption_has_editors_of_one_width() {
+    let ctx = super::test_support::context();
+    let (mut from, mut to) = ("20 mm".to_owned(), "40 mm".to_owned());
+    super::test_support::frame(&ctx, vec![], |ui| {
+        value_pair(ui, "X", [&mut from, &mut to], ["", "to"], Some(["X from", "X to"]));
+    });
+    let row = solidcraft_ui_registry::rect_of("dialog:row:X").unwrap();
+    let editors = ["X from", "X to"].map(|name| solidcraft_ui_registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+    assert!((editors[0].width() - editors[1].width()).abs() < 1.5, "{editors:?}");
+    assert!(editors[1].left() > editors[0].right() + Tokens::get().space_8 && row.contains_rect(editors[1]), "{editors:?} in {row:?}");
 }
 
 #[test]

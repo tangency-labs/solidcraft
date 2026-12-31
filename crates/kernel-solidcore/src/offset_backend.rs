@@ -1034,6 +1034,8 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
 /// numbering, and `at` the points that picked the faces, where points did.
 fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
+    // A surface body that closes has no free edge: its faces move as a solid's do, and always did.
+    let sheet = b.is_surface() && b.open_edge_count()? > 0;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
     let apart = solidcore_ops::boolean::kept_so_far();
@@ -1046,6 +1048,8 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (an open surface body sweeps no space to take from it or add to it)
+        Err(e) if sheet => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => {
             let moved = match crate::swept_face::instead(NAME, b, &picked.input, distance)? {
@@ -1068,13 +1072,36 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+    if sheet {
+        sheet_crosses_nothing(b, &picked.input, &moved)?;
+    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
+}
+
+/// Refuses `moved`, the open surface body `b` with its faces `faces` moved, where one of them, or a
+/// face up to two away from one (a round beside it, and the face the round runs into, extended or
+/// trimmed to meet it), now crosses another face or ends on it along an edge. Two faces that only
+/// touch at one point do not pass through each other, and are not looked for. A solid's moved faces are read
+/// against the space they swept ([`crate::swept_face::settled`]); a surface body encloses none.
+///
+/// # Errors
+/// The crossing; a face that could not be read against another.
+fn sheet_crosses_nothing(b: &Body, faces: &[usize], moved: &Body) -> Result<()> {
+    let mut changed: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    for _ in 0..2 {
+        let beside = b.record().edges.iter().map(crate::history::faces_of).filter(|on| on.iter().any(|f| changed.contains(f)));
+        let beside: Vec<usize> = beside.flatten().collect();
+        changed.extend(beside);
+    }
+    match crate::surface_extend::face_crossed(moved, &changed)? {
+        Some(_) => Err(KernelError::Invalid("offset faces: the surface would pass through itself; try a smaller distance".into())),
+        None => Ok(()),
+    }
 }
 
 /// `r` with `history`, the picked faces recorded as moved (Modified).

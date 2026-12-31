@@ -815,7 +815,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     trace_rows(ui, &mut m, trace_height);
                     let wheel_enabled = app.preferences.trace_tolerance_wheel;
                     if ui_kit::checkbox_row(ui, "trace_tolerance_wheel", tr!("browser.trace_tolerance_wheel_option"), wheel_enabled) {
-                        app.preferences.trace_tolerance_wheel = !wheel_enabled;
+                        crate::prefs::remember_send_choice(app, |p| p.trace_tolerance_wheel = !wheel_enabled);
                         reset_wheel(&mut m);
                     }
                     if ui_kit::checkbox_row(ui, "trace_independent", tr!("browser.trace_independent"), m.trace_state.independent_tolerances) {
