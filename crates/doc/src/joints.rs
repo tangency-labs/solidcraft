@@ -385,7 +385,7 @@ impl XRef {
         }
     }
 
-    fn geometry_names(&self) -> Vec<&String> {
+    pub(crate) fn geometry_names(&self) -> Vec<&String> {
         match self {
             Self::Face { face, .. }
             | Self::Planar { planar_face: face, .. }
@@ -1069,9 +1069,18 @@ pub struct Joint {
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
+    /// A revolute joint turns B the other way round for the same value (#33564). Off by default:
+    /// a larger value turns B anticlockwise seen against A's z. Read through [`Joint::turns_back`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reverse: bool,
 }
 
 impl Joint {
+    /// Whether larger values turn B clockwise about A's z: a revolute joint with `reverse`.
+    pub fn turns_back(&self) -> bool {
+        self.reverse && self.kind == JointKind::Revolute
+    }
+
     /// The placement whose assembly holds this joint: the deepest occurrence both its sides are
     /// inside, or 0 for the design itself. A joint between two parts inside a subassembly is the
     /// subassembly's; one from the design to a part inside it is the design's.
@@ -1129,7 +1138,7 @@ impl Joint {
 
     /// A's attachment frame with its lateral offsets, in the frame's coordinate space.
     /// Applying the offset here keeps its origin fixed while a revolute joint turns.
-    pub fn offset_frame_a(&self, frame: Mat) -> Mat {
+    pub fn lateral_frame_a(&self, frame: Mat) -> Mat {
         if self.offset_xy == [0.0; 2] {
             return frame;
         }
@@ -1137,6 +1146,15 @@ impl Joint {
         offset[3][0] = self.offset_xy[0];
         offset[3][1] = self.offset_xy[1];
         mat_mul(&frame, &offset)
+    }
+
+    /// The frame the joint's values turn and move B about and along: [`Joint::lateral_frame_a`],
+    /// turned over ([`half_turn_x`]) for a joint that turns the other way. [`flip_of`] turns it back
+    /// before the offset, the angle and the mate, so whatever reads the two together (the solve,
+    /// drags, motion, exports) has the direction, and at 0 B is where it is without it.
+    pub fn offset_frame_a(&self, frame: Mat) -> Mat {
+        let frame = self.lateral_frame_a(frame);
+        if self.turns_back() { cad_geom::affine::concat(&half_turn_x(), &frame) } else { frame }
     }
 }
 
@@ -2074,6 +2092,39 @@ fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).ok_or_else(|| DocError::Unknown(format!("occurrence {occ}")))
 }
 
+impl Document {
+    /// Can a different occurrence move without changing any of these solved origins?
+    /// This checks the frame on each part. The caller must also keep the parts' own
+    /// placements and the model geometry fixed.
+    pub fn joint_origins_are_local(&self, st: &ModelState) -> bool {
+        let owners = LazyCell::new(|| self.occurrences.iter().map(|o| (o.id, o.component)).chain([(0, 0)]).collect::<HashMap<_, _>>());
+        let groups = LazyCell::new(|| bodies_by_component(self, st));
+        let bodies = |comp| groups.get(&comp).into_iter().flatten().copied();
+        let mut checked = HashSet::new();
+        self.assembly.joints.iter().flat_map(|j| [&j.a, &j.b]).all(|o| {
+            if !o.inside.is_empty() {
+                return false;
+            }
+            match &o.snap {
+                Snap::Point { .. } | Snap::Frame { .. } | Snap::Edge { .. } => true,
+                Snap::SketchPoint { x, .. } => !matches!(x, Some(XRef::Face { .. })) && !o.snap.helper_alignment(),
+                Snap::FaceCenter { face: None, x: None | Some(XRef::Dir(_)), .. }
+                | Snap::CircleCenter { face: None, x: None | Some(XRef::Dir(_)), .. } => true,
+                Snap::FaceCenter { .. } | Snap::CircleCenter { .. } => {
+                    // A named face (including an alignment face) can be found on another
+                    // part. Only a hit under the component's own bodies rules that out.
+                    // A missing, evicted or whole-model entry cannot prove independence.
+                    let Some(&comp) = owners.get(&o.occurrence) else { return false };
+                    !checked.insert((comp, format!("{:?}", o.snap)))
+                        || local_origin_key(self, comp, o, &bodies)
+                            .is_some_and(|(key, kept)| matches!(st.origin_frames.get(&key, &kept), Some(Ok(_))))
+                }
+                _ => false,
+            }
+        })
+    }
+}
+
 /// A snap's pick point moved onto its named face of `component` (an error when the face is gone:
 /// a joint must not quietly attach elsewhere).
 fn named_pick(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: Option<&str>) -> Result<Vec3> {
@@ -2384,11 +2435,19 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+    local_origin_key(doc, component_of(doc, o.part()).ok()?, o, bodies_for)
+}
+
+fn local_origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    comp: u64,
+    o: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
     use std::hash::{Hash, Hasher};
     if o.snap.helper_alignment() {
         return None;
     }
-    let comp = component_of(doc, o.part()).ok()?;
     let (mut bodies, mut kept) = (Vec::new(), Vec::new());
     for b in bodies_for(comp) {
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2966,7 +3025,12 @@ fn joint_values_storing(asm: &Assembly, stored: &Values) -> Values {
     vals
 }
 
-/// The turn and offset from A's joint frame to B's: mated (B's z against A's, as faces meet)
+/// The half turn about x, which turns a frame's z over: y and z the other way, exactly.
+fn half_turn_x() -> Mat {
+    cad_geom::affine::scaling([0.0; 3], [1.0, -1.0, -1.0], None)
+}
+
+/// The turn and offset from A's joint frame ([`Joint::offset_frame_a`]) to B's: mated (B's z against A's, as faces meet)
 /// unless flipped. Two datum references (a plane or an axis on each side) both point along the
 /// geometry's own normal rather than out of a body, so they mate aligned - each part keeps its
 /// side of the datum - and `flip` asks for the mated relation.
@@ -2976,7 +3040,8 @@ pub fn flip_of(j: &Joint) -> Mat {
     let mut m = rot_z(turn);
     m[3][2] = j.offset;
     let datums = matches!(j.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(j.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
-    if datums == j.flip { mat_mul(&m, &[[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]) } else { m }
+    let m = if datums == j.flip { mat_mul(&m, &half_turn_x()) } else { m };
+    if j.turns_back() { cad_geom::affine::concat(&m, &half_turn_x()) } else { m }
 }
 
 /// Component-space frames stay fixed throughout one solve. Cache their inverses without
@@ -5029,7 +5094,7 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
     // A design with flexible occurrences of linked subassemblies is solved with their own copies
     // of their parts as occurrences ([`placed`]); any other design as it is.
-    match placed::expand(doc, st) {
+    let mut sol = match placed::expand(doc, st) {
         Some(expanded) => {
             // It is solved with copies as occurrences: which of the design's own stay is not told for it.
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
@@ -5040,7 +5105,20 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             let asm = carried.as_ref().unwrap_or(&doc.assembly);
             placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
         }
+    };
+    // A placement alone is asked for in every drag, and shows no why.
+    if analysis != Analysis::Placement
+        && held.is_empty()
+        && let Some(hint) = flip_that_fits(doc, st, &sol)
+    {
+        for (_, _, why) in &mut sol.conflicts {
+            why.push_str(&hint);
+        }
+        for detail in &mut sol.conflict_details {
+            detail.message.push_str(&hint);
+        }
     }
+    sol
 }
 
 /// [`solve_holding_with_analysis`] for the joints and motion links of `asm`, as it has them:
@@ -5115,6 +5193,25 @@ fn solve_as_given_on(
         collapsed.fold(&mut sol, analysis);
     }
     sol
+}
+
+/// Where turning over the Flip of the one joint in conflict makes all joints fit, what to add to
+/// its why. Two faces that look the same way are mated by turning one part over, which the joints
+/// made before may not allow, and the gap the solver left then names an angle and not Flip
+/// (#15317). The joints are solved again with that Flip the other way, so it is said only where
+/// it is so, and only for `sol`, a solve of `doc` with nothing held.
+pub fn flip_that_fits(doc: &Document, st: &ModelState, sol: &Solution) -> Option<String> {
+    let [(id, _, why)] = sol.conflicts.as_slice() else { return None };
+    // The why may name Flip already: a revolute joint's hint ([`unclosable_hint`]), or this one.
+    if !sol.errors.is_empty() || why.contains("Flip") {
+        return None;
+    }
+    let mut turned = doc.active_assembly().into_owned();
+    let joint = turned.assembly.joints.iter_mut().find(|j| j.id == *id)?;
+    joint.flip = !joint.flip;
+    let to = if joint.flip { "on" } else { "off" };
+    let fits = solve_holding_with_analysis(&turned, st, &Held::new(), Analysis::Placement);
+    (fits.conflicts.is_empty() && fits.errors.is_empty()).then(|| format!("; the joints fit with this joint's Flip turned {to}"))
 }
 
 /// What [`build`] laid out that the solve on it reads and does not change.
@@ -6746,9 +6843,7 @@ pub fn keep_in_place_params(
         }
         Ok(())
     };
-    let flip_mat = |flip: bool| -> Mat {
-        if datums == flip { [[1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]] } else { IDENTITY }
-    };
+    let flip_mat = |flip: bool| -> Mat { if datums == flip { half_turn_x() } else { IDENTITY } };
     let zyz_from_rot = |r: &Mat| -> [f64; 3] {
         let pitch = r[2][2].clamp(-1.0, 1.0).det_acos();
         if pitch.det_sin().abs() > 1e-9 {
@@ -6787,7 +6882,8 @@ pub fn keep_in_place_params(
         JointKind::Revolute => {
             require_parallel("axes")?;
             let q0 = q(0);
-            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - q0)), vec![q0])
+            let turned = if j.turns_back() { -q0 } else { q0 };
+            (aligned_flip, [snap_zero(p.x), snap_zero(p.y)], snap_zero(p.z), snap_zero(wrap_pi(theta - turned)), vec![q0])
         }
         JointKind::Slider => {
             require_parallel("axes")?;
@@ -7254,6 +7350,32 @@ mod tests {
         }
     }
 
+    /// A joint with `reverse` puts B, for each value, where it is for minus the value without it:
+    /// flipped or not, with its offsets and its angle, from either side (#33564). Only a revolute
+    /// joint takes it.
+    #[test]
+    fn a_reversed_revolute_joint_is_the_joint_at_minus_its_value() {
+        let fa = mat_mul(&shift(3.0, -7.0, 11.0), &rot_y(0.3));
+        let fb = mat_mul(&shift(-2.0, 5.0, 13.0), &rot_x(-0.2));
+        let t = mat_mul(&shift(17.0, 19.0, -23.0), &rot_z(0.7));
+        let mut joint = chain(1, 0.0).joints.remove(0);
+        (joint.offset, joint.offset_xy, joint.angle) = (2.7, [4.0, -6.0], -0.41);
+        let place = |j: &Joint, q: f64, from_a: bool| through(j, &(j.offset_frame_a(fa), fb), &[q], from_a, &t).unwrap();
+        for flip in [false, true] {
+            for from_a in [false, true] {
+                let ahead = Joint { kind: JointKind::Revolute, flip, ..joint.clone() };
+                let back = Joint { reverse: true, ..ahead.clone() };
+                for q in [0.0, 0.4, -1.3, std::f64::consts::PI] {
+                    let (dt, da) = mismatch(&place(&back, q, from_a), &place(&ahead, -q, from_a));
+                    assert!(dt < 1e-12 && da < 1e-7, "flip {flip}, from a {from_a}, {q}: {dt} mm, {da} rad");
+                }
+                let slide = Joint { kind: JointKind::Slider, ..ahead };
+                let marked = Joint { reverse: true, ..slide.clone() };
+                assert_eq!(place(&marked, 1.5, from_a), place(&slide, 1.5, from_a), "a slider has no such mark");
+            }
+        }
+    }
+
     /// A joint's values as another type has them: by name on one axis, else in place where the unit
     /// stays; 0 for what the old type had not, but nothing past the last for a relation.
     #[test]
@@ -7554,6 +7676,7 @@ mod tests {
                 constraint: None,
                 center_faces: false,
                 dynamics: Vec::new(),
+                reverse: false,
             })
             .collect();
         let links = (1..n)
