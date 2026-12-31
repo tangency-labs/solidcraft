@@ -9765,6 +9765,27 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
         }
     }
+    // A plane seen edge-on is a line with no area to hit. The tools that take that line, the one
+    // where the plane cuts the sketch, pick it within an axis's reach (#7705).
+    if active_tool.is_some_and(crate::tools::takes_plane_line) && crate::sketch_view::active_sketch(app).is_some() {
+        let quads = origin_planes(app).into_iter().map(|(name, n, q)| (name.to_string(), None, n, q)).chain(construction_quads_in(&shown_session));
+        for (name, feature, normal, q) in quads {
+            if !edge_on(normal, d) {
+                continue;
+            }
+            let sides = (0..4).filter_map(|i| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                if seg_dist(pos, proj.to_screen(a)?, proj.to_screen(b)?) >= 5.0 {
+                    return None;
+                }
+                let point = cad_geom::vec_geom::axis_line_nearest_ray((a + b) * 0.5, b - a, o, d, 1.0 - 1e-9, a.dist(b) * 0.5)?;
+                Some((point.dist(o), point))
+            });
+            if let Some((t, point)) = sides.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                planes.push((t, Hit::Plane { name, point, feature }));
+            }
+        }
+    }
     planes.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Planes give way to a face or profile at the same depth (a floor on the XZ plane). While a
     // dialog waits for a plane they are drawn over the bodies, so when the nearest face hides the
@@ -14169,6 +14190,11 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
+/// Whether a plane with the unit normal `normal` shows as a line along the view ray `d`.
+pub(crate) fn edge_on(normal: Vec3, d: Vec3) -> bool {
+    cad_geom::axis_geom::is_square_to(normal, d, 1e-2 * d.len())
+}
+
 /// Raw point on the active sketch plane under screen `pos` without snapping.
 pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec2> {
     let sid = app.session.active_sketch?;
@@ -14605,6 +14631,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         || app.cam_anim.is_some();
     let joint_handle_pointer = hover.is_some_and(|p| inside && crate::joint_handles::owns_pointer(app, &proj, p));
     let canvas_handle_pointer = hover.is_some_and(|p| inside && crate::browser_canvas::owns_pointer(app, &proj, p));
+    // The box of the frame or datum open in its tool covers what is behind it.
+    let annotation_pointer = hover.is_some_and(|p| inside && crate::model_gdt::owns_pointer(app, &proj, p));
     // Calibration, straighten, and trace markers keep their own click path. Only Edit Canvas grips block a click here.
     let canvas_grip_pointer = (canvas_handle_pointer || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some()))
         && !app.tree.canvas_panel.as_ref().is_some_and(|panel| panel.picks_points() || panel.trace);
@@ -14636,6 +14664,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !canvas_handle_pointer
+            && !annotation_pointer
             && !navigating
             && !dragging_layer
             // A part dragged in from the parts library lands in the design, not on a face.
@@ -15529,7 +15558,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
-            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p) {
+            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p, resp.double_clicked()) {
                 // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
                 // placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
@@ -16596,6 +16625,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
+            && !crate::model_gdt::owns_pointer(app, &proj, a)
         {
             // The lasso (#4376) follows the pointer from the press; the rectangle spans it.
             let lasso_mode = app.ui.lasso_select;

@@ -18,6 +18,7 @@ pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub mod placement_order;
 pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
@@ -292,6 +293,7 @@ pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation
 pub use components::Components;
 pub use document::*;
 pub use eval::BodyStep;
+pub use eval::BoundarySide;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
