@@ -175,9 +175,9 @@ enum Strip {
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
 ///   flat faces): its other end must be clear, unless it has the same wall beyond;
 /// - another piece of the tangent edge ([`rim_pieces`]) bounds the strip of its own piece only,
-///   whether it meets `e` or not: a rim in four pieces (the seams of the wall and of the open
-///   face, and a split's two ends) has one across from each that does not. An edge on that wall
-///   past a notch is no such piece, and is still in the way.
+///   whether it meets `e` or not: a whole rim in four pieces (the seams of the wall and of the
+///   open face, and a split's two ends) has one across from each that does not. In a rim that a
+///   notch breaks, a piece that does not meet `e` is still in the way.
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
@@ -243,8 +243,8 @@ fn holds(
             }
             if !clear_of_it {
                 // another piece of the tangent edge itself is no edge in the way: one that meets
-                // `e` with the same wall beyond, or one the rim leads to. One on the wall
-                // elsewhere, past a notch, still is.
+                // `e` with the same wall beyond, or one of a rim that goes all the way round.
+                // One on the wall elsewhere, past a notch, still is.
                 let meets = beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1));
                 if meets || rim.contains(&g) {
                     continue;
@@ -263,11 +263,13 @@ fn holds(
     })
 }
 
-/// The edge `e` between the open face `face`, of face use `faceuse`, and the wall `wall`, with
-/// every other piece of the same rim: the edges between `face` and that wall, or another face on
-/// the wall's surface, that `e` leads to from vertex to vertex. A vertex leads on only where every
-/// edge at it lies between those faces, as where a seam or a split of the wall or the open face
-/// cuts the rim; one where another face comes in (a notch, the next open face) ends it.
+/// The pieces of the rim that the edge `e` between the open face `face`, of face use `faceuse`,
+/// and the wall `wall` is one of, where that rim goes all the way round: the edges between `face`
+/// and that wall, or another face on the wall's surface, that `e` leads to from vertex to vertex.
+/// Every edge at each of those vertices lies between those faces, as where a seam or a split of
+/// the wall or the open face cuts the rim. None where another face comes in at one of them (a
+/// notch, a flat, the next open face): the rim ends there, and the pieces past it would be
+/// reached the long way round.
 ///
 /// Bounds: no recursion; each round takes an edge of the face or is the last.
 ///
@@ -315,7 +317,7 @@ fn rim_pieces(
                     .all(|f| *f == face || walls.contains(f));
             }
             if !leads_on {
-                continue;
+                return Ok(BTreeSet::new());
             }
             for x in at {
                 if beside.contains(&x) && pieces.insert(x) {
