@@ -5982,6 +5982,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Rib { normal: false, growth: None, .. }) {
+        // Saved ribs in the sketch plane that stand with one face against a face of the part could
+        // stop half their thickness from their line: they rebuild once.
+        "rib-against-a-face".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
