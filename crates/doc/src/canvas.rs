@@ -387,7 +387,7 @@ impl crate::Document {
     /// plane resolves it, by its exact attachment ([`Document::anchored_face_indices`], every
     /// piece of it) or, on an older design, by its name at the picked point. `None` for a canvas
     /// on any other plane, or when the face is gone.
-    fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
+    pub fn canvas_face<'a>(&self, c: &Canvas, state: &'a crate::ModelState) -> Option<(&'a crate::ModelBody, Vec<usize>, crate::Mat)> {
         if !c.on_face() {
             return None;
         }
