@@ -1153,6 +1153,13 @@ impl FilletSession<'_> {
             (Ok(()), Ok(())) => self.cut_end_ribs_at_knees(k),
             (_, split) => split,
         };
+        // (not upstream) a smooth edge end on a newly built `ProceduralBlend` face that turns too
+        // sharply for `Test #13/#14` as one edge is split cleanly, keeping exact geometry and zero
+        // tolerance growth
+        let split = match (&status, split) {
+            (Ok(()), Ok(())) => self.cut_sharp_blend_edge_ends(k),
+            (_, split) => split,
+        };
         // (not upstream, WR-661) an open result kept in place of the orientation's
         // failure must be valid once finished
         let status = match (status, &split) {

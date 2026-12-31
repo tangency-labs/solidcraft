@@ -19080,9 +19080,12 @@ fn slot_section(x: f64, z: f64) -> Vec<Curve> {
 /// rulings rise atan(40 / 98.67) from the top. Square to its rulings the wall is a half ellipse,
 /// whose tip radius is 4.5 sin^2 of that slope, 4.5 * 1600 / (1600 + 98.67^2) = 0.635158. The
 /// top arc's dihedral runs from 22 to 158 degrees along it, so the ball's contact crosses that
-/// tip and no ball wider than it fits. Asked above it, the refusal must name it less the fit
-/// margin of 0.01, and that size builds. On main every size asked named another size just
-/// below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off its station.
+/// tip and no ball wider than it fits. Asked above it, the refusal names either the grid step
+/// under `tip` when it builds (0.635 for r >= 1.0, 0.000158 mm below `tip`) or `tip` less the fit
+/// margin of 0.01 (0.625158 for r < 1.0, where the finer 0.0001 grid step 0.6351 sits 58 nm from
+/// the singularity), and each size named builds. On main every size asked named
+/// another size just below it (2 -> 1.943, 0.8 -> 0.79), from a section the ball check judged off
+/// its station.
 #[test]
 fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     all_fixes();
@@ -19095,6 +19098,7 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
     let b = loft();
     let before = volume(&b);
     let arc = edge_at(&b, [lean, 14.5, 40.0]);
+    let mut named: Vec<f64> = Vec::new();
     for r in [2.0, 1.5, 1.2, 0.8, 0.7] {
         let refused = blend(&b, Blend::Round, &[arc], &[r], &[], Corners::Filled);
         let Err(Error::TooLarge {
@@ -19105,22 +19109,25 @@ fn a_round_on_a_leaning_slot_s_end_arc_names_the_wall_s_tip_radius() {
         else {
             panic!("r {r}: {refused:?}");
         };
-        assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        if r >= 1.0 {
+            assert!(size < tip && (tip - size) < 1e-3, "r {r}: named {size}");
+        } else {
+            assert!((size - (tip - 0.01)).abs() < 1e-3, "r {r}: named {size}");
+        }
         assert!(rel(volume(&b), before) < 1e-12, "r {r}");
+        if !named.contains(&size) {
+            named.push(size);
+        }
     }
-    let b = loft();
-    let made = blend(
-        &b,
-        Blend::Round,
-        &[arc],
-        &[tip - 0.01],
-        &[],
-        Corners::Filled,
-    )
-    .unwrap();
-    assert_eq!(made.dropped, vec![false]);
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
-    assert!(volume(&b) < before);
+    // each size named builds
+    for size in named {
+        let b = loft();
+        let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {size}: {e:?}"));
+        assert_eq!(made.dropped, vec![false], "r {size}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {size}");
+        assert!(volume(&b) < before, "r {size}");
+    }
 }
 
 /// The plate of [`shallow_corner_plate`] drafted `draft` degrees in (its walls meet the cap at
@@ -52516,6 +52523,170 @@ fn an_equal_chamfer_round_the_end_of_a_slope_between_two_rounds_builds_up_to_the
         );
         assert_eq!(volume(&body).to_bits(), part.to_bits());
     }
+}
+
+/// #40839: just below the fold limit `round * tan(22.5 deg)` (1.24264 for R=3, 0.82843 for R=2)
+/// on [`slope_end_part`], an equal chamfer of the five slope-end edges either failed in
+/// `ball_regular` with a clamped-UV offset across the round's closed-turn extension or built a
+/// closed solid whose slope-side rails failed level-2 validation (`Test #15 Bad Repeated CPts`
+/// and `Test #13/#14 Bad CurveCusp`), surfacing as `NotSolid`. Near-fold sizes must build to the
+/// closed-form volume of [`slope_end_chamfer_volume`] with exact topology counts and pass
+/// `CheckLevel::All`, and sizes whose Hermite blend net doubles back or exceeds its halving budget
+/// must refuse cleanly as `NoRoom` or `BlendNotCertified` instead of `NotSolid`.
+#[test]
+fn an_equal_chamfer_round_a_slope_end_just_below_the_fold_limit_builds_or_refuses_cleanly() {
+    use solidcore::math::Point3;
+    use solidcore::query::curve_surface_gap::point_face_gap_bound;
+    use solidcore::surface::procedural_blend::NetScope;
+    all_fixes();
+    for (round, d, want_counts) in [
+        (3.0, 1.235, (14, 32, 20, 1)),
+        (3.0, 1.238, (14, 34, 22, 1)),
+        (3.0, 1.24, (14, 34, 22, 1)),
+        (2.0, 0.827, (14, 34, 22, 1)),
+    ] {
+        let case = format!("round {round}, chamfer {d}");
+        let (body, edges) = slope_end_part(round);
+        let part = volume(&body);
+        assert!(
+            rel(part, slope_end_part_volume(round)) < 1e-8,
+            "{case}: {part}"
+        );
+        blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report:?}");
+        let (k, made) = kernel_copy(&body);
+        assert_eq!(
+            (
+                made.face_list().len(),
+                made.edge_list().len(),
+                made.vertex_list().len(),
+                body.to_record().unwrap().0.shells.len(),
+            ),
+            want_counts,
+            "{case}"
+        );
+        let (mut planes, mut defined) = (0, 0);
+        for &f in made.face_list() {
+            let face_rec = made.face(f).unwrap();
+            let surface = face_rec.surface.as_ref().unwrap();
+            planes += usize::from(matches!(surface.kind(), SurfaceKind::Plane(_)));
+            if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+                defined += usize::from(matches!(
+                    surface.procedural_blend(),
+                    Some(BlendRef::Procedural(_))
+                ));
+                // `point_face_gap_bound` must keep `pb.def.bound` both outside and inside a
+                // `NetScope` (never dropping the net-to-definition bound to zero).
+                let dom = face_rec.uv_domain;
+                let mid_uv = Point2::new(
+                    0.5 * (dom.u_interval().min() + dom.u_interval().max()),
+                    0.5 * (dom.v_interval().min() + dom.v_interval().max()),
+                );
+                let pt = surface.evaluate_point(&k, mid_uv).unwrap();
+                let outside = point_face_gap_bound(&k, &made, f, pt, mid_uv)
+                    .unwrap()
+                    .expect("certified procedural blend bound outside NetScope");
+                let inside = {
+                    let _scope = NetScope::within(&k, 1.0);
+                    point_face_gap_bound(&k, &made, f, pt, mid_uv)
+                        .unwrap()
+                        .expect("certified procedural blend bound inside NetScope")
+                };
+                // `point_face_gap_bound` returns `|pt - B(uv)| + pb.def.bound`; since `pt = S(uv)`
+                // lies within `pb.def.bound` of `B(uv)`, the bound lies in `[pb.def.bound, 2 * pb.def.bound]`
+                // (plus rounding) and must stay identical outside and inside a `NetScope`.
+                let max_bound = 2.0 * pb.def.bound + 1e-9;
+                assert!(
+                    outside >= pb.def.bound
+                        && outside <= max_bound
+                        && inside >= pb.def.bound
+                        && inside <= max_bound
+                        && (outside - inside).abs() <= 1e-15,
+                    "{case}: gap bound out of range for pb.def.bound ({:e}): out={outside:e} in={inside:e}",
+                    pb.def.bound
+                );
+                assert!(
+                    point_face_gap_bound(&k, &made, f, Point3::new(f64::NAN, 0.0, 0.0), mid_uv)
+                        .unwrap()
+                        .is_none(),
+                    "{case}: NaN point must return None"
+                );
+            }
+        }
+        assert_eq!((planes, defined), (10, 2), "{case}");
+        let want = slope_end_part_volume(round) - slope_end_chamfer_volume(round, d);
+        let got = volume(&body);
+        assert!(rel(got, want) < 1e-8, "{case}: {got}, not {want}");
+    }
+    // Under a micrometre below the fold limit for R=3 (1.24264) and R=2 (0.82843): when the
+    // blend net folds back (R=3, d=1.242) it refuses as `NoRoom` (triggering the host fit search),
+    // and when the certificate exceeds its halving budget (R=2, d=0.828) it refuses as
+    // `BlendNotCertified`, never `NotSolid`, leaving the body unchanged.
+    for (round, d, want_no_room) in [(3.0, 1.242, true), (2.0, 0.828, false)] {
+        let case = format!("round {round}, chamfer {d}");
+        let (body, edges) = slope_end_part(round);
+        let part = volume(&body);
+        let Err(err) = blend(&body, Blend::Chamfer, &edges, &[d], &[], Corners::Filled) else {
+            panic!("{case}: expected clean refusal");
+        };
+        if want_no_room {
+            assert!(
+                matches!(err, Error::NoRoom),
+                "{case}: expected NoRoom, got {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, Error::BlendNotCertified { .. }),
+                "{case}: expected BlendNotCertified, got {err:?}"
+            );
+        }
+        assert_eq!(volume(&body).to_bits(), part.to_bits(), "{case}");
+    }
+}
+
+/// #40839: [`slope_end_part`]'s slope meets a round at the ball's widest wedge, 135 degrees, on the
+/// ruling x = 20, so an equal chamfer has room up to `round tan 22.5 degrees`. The kernel gives
+/// that size, and refuses one next past it for want of room, as it does one far past it, with the
+/// part as it was: the scan found no section beside that ruling, the certificate halved there for a
+/// minute, and the refusal was a failed step or a surface not certified. A chamfer of the slope's
+/// long edges alone, and one of a box, are not bounded so.
+#[test]
+fn an_equal_chamfer_past_the_room_of_a_slope_end_is_refused_for_room_at_once() {
+    all_fixes();
+    let (body, edges) = slope_end_part(3.0);
+    let part = volume(&body);
+    let limit = 3.0 * (std::f64::consts::SQRT_2 - 1.0);
+    let room = |body: &Body, edges: &[usize]| {
+        solidcore_ops::chamfer_room(body, &body.own_order(), edges).unwrap()
+    };
+    assert!((room(&body, &edges).unwrap() - limit).abs() < 1e-9);
+    assert_eq!(room(&body, &[edges[0], edges[2], edges[4]]), None);
+    for past in [1.0001, 1.0004, 1.004, 1.1] {
+        let refused = blend(
+            &body,
+            Blend::Chamfer,
+            &edges,
+            &[limit * past],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    kind: FitKind::Distance,
+                    why: solidcore_ops::RoomReason::OffsetFolds,
+                    ..
+                })
+            ),
+            "{past} times the room: {refused:?}"
+        );
+        assert_eq!(volume(&body).to_bits(), part.to_bits(), "{past}");
+    }
+    let block = make_box([0.0; 3], [1.0; 3]).unwrap();
+    assert_eq!(room(&block, &[0]), None);
 }
 
 /// tangency-labs/solidcore#3794: a rail 60 x 10 x 20 (x from -30, y from 0) with a post 12 wide

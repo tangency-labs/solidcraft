@@ -170,6 +170,105 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
     Ok(Some(rim))
 }
 
+/// What the distances `on_plane` along a plane and `on_wall` along a boss's wall of `radius` are
+/// both multiplied by for the point the chamfer is measured from to come to the boss's axis where
+/// the wedge between the two faces is widest ([`RimRound::has_room`]); `up` the cosine between the
+/// boss's axis and the plane's normal.
+fn room_scale(radius: f64, up: f64, [on_plane, on_wall]: [f64; 2]) -> f64 {
+    let sharpest = det::sqrt((1.0 - up * up).max(0.0));
+    radius * up / (on_plane + on_wall * sharpest)
+}
+
+/// How large an equal chamfer of one edge can be ([`equal_chamfer_room`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqualRoom {
+    /// The distance along both faces at which the chamfer's ball is as wide as the wall.
+    pub distance: f64,
+    /// The wall's radius, the ball's there.
+    pub radius: f64,
+}
+
+/// The room of an equal chamfer held along the convex edge `e`, where a slanted plane cuts a boss
+/// or a round (tangency-labs/solidcraft#40839). A chamfer of `d` along both faces has the ball of
+/// radius `d tan(w / 2)` for the wedge `w` between them, which is widest where the wall's outward
+/// normal leans with the plane's: there the ball touches the wall along a ruling, `d` from the
+/// edge, and is as wide as the wall at the distance given. Past it no ball fits the wall there and
+/// the chamfer's line on the wall turns back. `None` where the edge does not reach that place, for
+/// a hole's wall, and for a plane square to the axis or along it, whose wedge is one all along.
+///
+/// # Errors
+/// The kernel's errors reading the edge and its faces.
+pub fn equal_chamfer_room(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<EqualRoom>> {
+    let faces = edge::faces(b, e, None)?;
+    let &[f0, f1] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let (Some(s0), Some(s1)) = (side(k, b, f0)?, side(k, b, f1)?) else {
+        return Ok(None);
+    };
+    let ((Side::Plane(_, normal), Side::Wall(origin, axis, radius, false))
+    | (Side::Wall(origin, axis, radius, false), Side::Plane(_, normal))) = (s0, s1)
+    else {
+        return Ok(None);
+    };
+    let up = axis.dot(normal);
+    let lean = normal - axis * up;
+    if !(up.abs() > SAME_DIRECTION && lean.length() > SAME_DIRECTION && radius > 0.0) {
+        return Ok(None);
+    }
+    let widest = Ruling {
+        origin,
+        axis,
+        towards: lean.unitize()? * radius,
+    };
+    if !widest.reached(k, b, e)? || is_concave_edge(k, b, e)? {
+        return Ok(None);
+    }
+    Ok(Some(EqualRoom {
+        distance: room_scale(radius, up.abs(), [1.0, 1.0]),
+        radius,
+    }))
+}
+
+/// A ruling of a cylinder: the axis, and the way out from it to the ruling.
+struct Ruling {
+    origin: Point3,
+    axis: Vec3,
+    towards: Vec3,
+}
+
+impl Ruling {
+    /// Whether edge `e` of `b`, on the cylinder, meets the ruling: ends on it to within the
+    /// edge's tolerance, or crosses it.
+    ///
+    /// # Errors
+    /// The kernel's errors evaluating the edge.
+    fn reached(&self, k: &Kernel, b: &Brep, e: EdgeId) -> Result<bool> {
+        let Some(curve) = edge::evaluation_curve(b, e)? else {
+            return Ok(false);
+        };
+        let interval = b.edge(e)?.interval;
+        let near = edge::tolerance(b, e)?.max(b.tolerance());
+        let mut before: Option<f64> = None;
+        for i in 0..=16 {
+            let from =
+                curve.evaluate_point(k, interval.evaluate(f64::from(i) / 16.0))? - self.origin;
+            let across = from - self.axis * from.dot(self.axis);
+            if across.distance(self.towards) <= near {
+                return Ok(true);
+            }
+            // which side of the ruling, on its half of the cylinder
+            let turned = self.towards.cross(across).dot(self.axis);
+            let here = (across.dot(self.towards) > 0.0).then_some(turned);
+            if before.zip(here).is_some_and(|(a, b)| a * b < 0.0) {
+                return Ok(true);
+            }
+            before = here;
+        }
+        Ok(false)
+    }
+}
+
 impl RimRound {
     /// Which of the rim's surfaces face `f` of `b` lies on, and whether its material is on the
     /// rim's side of it.
@@ -318,9 +417,7 @@ impl RimRound {
     /// that goes round. `None` for a hole's rim.
     #[must_use]
     pub fn widest_scales(&self, [on_plane, on_wall]: [f64; 2]) -> Option<[f64; 2]> {
-        let up = self.axis.dot(self.normal);
-        let sharpest = det::sqrt((1.0 - up * up).max(0.0));
-        let all = self.radius * up / (on_plane + on_wall * sharpest);
+        let all = room_scale(self.radius, self.axis.dot(self.normal), [on_plane, on_wall]);
         (!self.hole).then_some([Self::ENDED_ROOM * all, Self::ROOM * all])
     }
 

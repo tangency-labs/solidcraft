@@ -2504,9 +2504,18 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
         let blend = |d| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(d));
         // no size named: where the faces say about where the largest lies, the search starts there (#38239)
         let near = if hint.is_none() { chamfer_estimate(body, edges) } else { None };
-        attempts::run("app.fit.chamfer_max", || match near {
-            Some(near) => largest_that_measures_near(body, distance, near, blend),
-            None => largest_that_measures(body, distance, hint, blend),
+        attempts::run("app.fit.chamfer_max", || {
+            if let Some(near) = near {
+                return largest_that_measures_near(body, distance, near, blend);
+            }
+            // where the faces say how large a chamfer they have room for, no search (#40839)
+            let room = if hint.is_none() { chamfer_room(body, edges) } else { None };
+            if let Some(room) = room
+                && let Some(made) = largest_in_the_room(body, distance, room, blend)?
+            {
+                return Ok(made);
+            }
+            largest_that_measures(body, distance, hint, blend)
         })
     };
     // On a post's rim the largest size is known from the rim: it is built at once, without a search
@@ -2608,6 +2617,39 @@ fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     let form = body.ops_body()?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
+}
+
+/// The largest equal chamfer the faces of these edges have room for, where a slanted flat face cuts
+/// a round or a boss at one of them ([`solidcore_ops::chamfer_room`]).
+fn chamfer_room(body: &Body, edges: &[Vec3]) -> Option<f64> {
+    let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
+    picked.sort_unstable();
+    picked.dedup();
+    let form = body.ops_body()?;
+    let (ops, order) = &*form;
+    solidcore_ops::chamfer_room(ops, order, &picked).ok().flatten()
+}
+
+/// The shares of the faces' room [`largest_in_the_room`] builds a chamfer at. Next under the room
+/// the chamfer's line on the round turns ever tighter: on a round of 3 its proof halves 98 spans at
+/// 0.998 of it, 643 at 0.9995, where the chamfer is then refused.
+const ROOM_SHARES: [f64; 2] = [0.998, 0.99];
+
+/// The chamfer next under the room `room` its faces have, on the search's grid below `size`: known
+/// from the faces, it is built at once, as a rim's is ([`largest_on_a_rim`]). Halving from `size`
+/// built ten, the last ones next to the room and the longest. `None` where neither share builds a
+/// body that [`measures`]: something else bounds the chamfer.
+fn largest_in_the_room(body: &Body, size: f64, room: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Option<FitSearch>> {
+    for (tried, share) in (1..).zip(ROOM_SHARES) {
+        let Some(at) = solidcore_ops::candidate_under(share * room, size, 0.0) else { continue };
+        match solidcore_ops::with_estimated_sizes(|| fit_candidate(at, &blend)) {
+            Ok(made) if measures(body, &made)? => return Ok(Some(FitSearch { found: Some((at, made)), smallest_refused: None, tried })),
+            Ok(_) => {}
+            Err(_) if crate::watch::cancelled() => return Err(search_cancelled()),
+            Err(_) => {}
+        }
+    }
+    Ok(None)
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -2783,7 +2825,7 @@ pub type FitSearch = solidcraft_kernel_api::op_values::FitSearch<Body, KernelErr
 /// A candidate refused as too large or failing as an operation (its check refusing the result,
 /// say) narrows the search, a refusal as too large leading it to the size it names
 /// ([`named_fit`]; `hint` for the request's own refusal); bad input and the kernel's own faults
-/// are errors. Each candidate is checked as it is built whatever the evaluation's validation
+/// are errors, but a refusal as bad input after a size built narrows it too: the input was good. Each candidate is checked as it is built whatever the evaluation's validation
 /// mode, and its refusal is read only for where to look next: solidcore's estimate, not a size it
 /// builds again for each candidate. A cancelled evaluation stops the search with an error,
 /// before its next candidate or as the candidate it stopped returns.
@@ -2873,6 +2915,8 @@ fn searched(
 ) -> Result<FitSearch> {
     // Set when a candidate returns the cancel: that stops the search, whatever its words.
     let stopped = std::cell::Cell::new(false);
+    // Set when a candidate built: the edges are ones the blend takes.
+    let built = std::cell::Cell::new(false);
     let cancelled = || {
         stopped.set(true);
         search_cancelled()
@@ -2884,6 +2928,7 @@ fn searched(
             return Err(cancelled());
         }
         let outcome = fit_candidate(at, &blend);
+        built.set(built.get() || outcome.is_ok());
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());
@@ -2894,6 +2939,10 @@ fn searched(
         _ if stopped.get() => solidcore_ops::FitRefusal::Stop,
         KernelError::TooLarge(why) => solidcore_ops::FitRefusal::TooLarge { named: named_fit(why) },
         KernelError::Failed(_) | KernelError::Wrapper { .. } => solidcore_ops::FitRefusal::Failed,
+        // The same edges built at another size, so it is this size they do not take, whatever the
+        // refusal blames: past the largest round of an edge that runs on smoothly, solidcore says
+        // the round cannot end there (#40839).
+        KernelError::Invalid(_) if built.get() => solidcore_ops::FitRefusal::Failed,
         // Not a size the blend could not take: bad input, or the kernel's own fault.
         _ => solidcore_ops::FitRefusal::Stop,
     };
@@ -7416,6 +7465,9 @@ mod tests {
             }
         }
         assert!(!KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_operation_failed());
+        // a blend the kernel gave up proving names no size either: a caller looks for one (#40839)
+        let unproved = solidcraft_smlib::Error::Refused(solidcore_ops::Error::BlendNotCertified { halvings: 3520, stations: 4179 });
+        assert!(crate::smlib_error(CALL, unproved).wrapper_operation_failed());
     }
 
     /// The integral of `f` over `[0, b]` (Simpson).
@@ -8152,6 +8204,18 @@ mod tests {
         assert!((0.949..=0.95).contains(&at), "{at}");
     }
 
+    /// #40839: a candidate refused as bad input after a smaller one built narrows the search: the
+    /// same edges were good, so it is the size. Where nothing built, it is the input, an error.
+    #[test]
+    fn a_candidate_refused_as_bad_input_after_one_built_narrows_the_search() {
+        let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let bad = || Err(KernelError::Invalid("the fillet cannot end on the edge".into()));
+        let search = largest_that_fits(1.0, Some(0.5), |r| if r <= 0.635 { Ok(body.clone()) } else { bad() }).unwrap();
+        let (at, _) = search.found.expect("built");
+        assert!((0.634..=0.635).contains(&at), "{at}");
+        assert!(matches!(largest_that_fits(1.0, Some(0.5), |_| bad()), Err(KernelError::Invalid(_))));
+    }
+
     /// A refusal that names an estimate within a step of the largest size that fits settles the
     /// search in two blends (the estimate builds, the next step up is refused) where the ordinary
     /// search takes more, and finds the same size. Work counter: `FitSearch::tried`.
@@ -8250,6 +8314,30 @@ mod tests {
         // no estimate for an edge between other faces
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         assert_eq!(chamfer_estimate(&block, &[Vec3::new(0.5, 0.0, 1.0)]), None);
+    }
+
+    /// #40839: a plate whose end slopes at 45 degrees between two rounds of 3, that end's five edges
+    /// chamfered. The faces have room for `3 tan 22.5 degrees` = 1.24264: whatever is asked past it,
+    /// the size named is within three thousandths of that and built at once, where halving from the
+    /// size asked built ten. No other edge of the plate has such room.
+    #[test]
+    fn the_largest_chamfer_of_a_slope_end_is_built_at_once() {
+        let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 7.0, 33.0)).unwrap();
+        let sloped = super::chamfer(&block, &[Vec3::new(20.0, 3.5, 33.0)], 13.0).unwrap();
+        let body = fillet(&sloped, &[Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 7.0, 10.0)], 3.0).unwrap();
+        let s = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+        let (x, z) = (20.0 - s, 20.0 + s);
+        let edges =
+            [Vec3::new(12.0, 0.0, 28.0), Vec3::new(x, s, z), Vec3::new(20.0, 3.5, 20.0), Vec3::new(x, 7.0 - s, z), Vec3::new(12.0, 7.0, 28.0)];
+        let limit = 3.0 * (2.0_f64.sqrt() - 1.0);
+        let room = chamfer_room(&body, &edges).expect("a slope between two rounds");
+        assert!((room - limit).abs() < 1e-9, "{room}");
+        let search = chamfer_max_why(&body, &edges, 1.3 * limit, None).unwrap();
+        let (size, made) = search.found.unwrap();
+        assert!(size < limit && size > 0.997 * limit, "{size}");
+        assert_eq!(search.tried, 1);
+        crate::validation::check_kept(&made).unwrap();
+        assert_eq!(chamfer_room(&block, &[Vec3::new(20.0, 3.5, 33.0)]), None);
     }
 
     /// #2695: a 32 x 22 pocket 16 deep in a block 20 high, one long edge of its floor chamfered. Past

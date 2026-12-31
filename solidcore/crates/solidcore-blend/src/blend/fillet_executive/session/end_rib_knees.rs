@@ -27,16 +27,21 @@
 //! | Rust | Upstream |
 //! |------|----------|
 //! | `FilletSession::cut_end_ribs_at_knees` (crate) | none |
+//! | `FilletSession::cut_sharp_blend_edge_ends` (crate) | none |
 
 use super::trim_at_creases::{drop_on, with_target_env_of};
 use super::FilletSession;
 use crate::blend::fillet_geom::p1::EndRibKnee;
 use crate::curve::curve::CurveKind;
-use crate::error::Result;
-use crate::heal::curve_cusps::split_sharp_edge_at;
+use crate::error::{EntityRef, Result};
+use crate::geom::attribute::ids;
+use crate::heal::curve_cusps::{edge_reads_sharp, split_sharp_edge_at, split_sharp_edge_ends};
 use crate::kernel::Kernel;
+use crate::surface::procedural_blend::NetScope;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::{p1, p3};
-use crate::topology::{edge, vertex, Brep, EdgeId};
+use crate::topology::{edge, face, vertex, Brep, EdgeId};
+use std::collections::BTreeSet;
 
 /// The edge of `b` along the rib of `knee`, with the parameter of the knee's end on it:
 /// among the edges on a B-spline curve with an end vertex at the rib's tangent end (within
@@ -107,8 +112,103 @@ impl FilletSession<'_> {
         }
     }
 
+    /// Splits each B-spline edge of a newly built `ProceduralBlend` face whose smooth end turns
+    /// too tightly for the check's tests 13 and 14 as one edge ([`split_sharp_edge_ends`]); its
+    /// geometry and every tolerance stay as they are. Faces the target came in with, and their
+    /// pieces, carry `ids::FILLET_TARGET_FACE` and are left alone.
+    ///
+    /// As [`Self::cut_end_ribs_at_knees`], the cut only improves a blend that is already built:
+    /// where it fails for any reason but cancellation the target is put back as it came in, and
+    /// the result's check reads the edges as they stand.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation (and a spent work budget); the target's snapshot.
+    pub(super) fn cut_sharp_blend_edge_ends(&mut self, k: &mut Kernel) -> Result<()> {
+        let sharp = match self.sharp_blend_edges(k) {
+            Err(e) if !e.is_cancelled() => return Ok(()),
+            sharp => sharp?,
+        };
+        if sharp.is_empty() {
+            return Ok(());
+        }
+        crate::profile::profile_scope!(k, "blend::session::cut_sharp_blend_edge_ends");
+        let saved = self.objects.target.snapshot()?;
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        // certified against the definitions, as the result's check reads them
+        let cut = NetScope::within_mut(k, 0.0, |k| {
+            self.cut_and_rename(k, |session, k| {
+                for &e in &sharp {
+                    k.check_cancelled("blend::session::cut_sharp_blend_edge_ends")?;
+                    with_target_env_of(&mut session.objects, k, |k, b, env, _| {
+                        split_sharp_edge_ends(k, b, e, env)
+                    })?;
+                }
+                Ok(())
+            })
+        });
+        match cut {
+            Err(e) if !e.is_cancelled() => {
+                self.objects.target.restore(saved);
+                self.objects.notification_records = records;
+                self.objects.attributes = attributes;
+                Ok(())
+            }
+            cut => cut,
+        }
+    }
+
+    /// The edges [`Self::cut_sharp_blend_edge_ends`] cuts, read in the session's own `NetScope`
+    /// (the certified nets), so that an edge that passes costs no solve of a definition.
+    fn sharp_blend_edges(&mut self, k: &Kernel) -> Result<Vec<EdgeId>> {
+        const OP: &str = "blend::session::sharp_blend_edges";
+        let mut candidates: BTreeSet<EdgeId> = BTreeSet::new();
+        for f in p1::faces(self.objects.target, None)? {
+            k.check_cancelled(OP)?;
+            let key = self.target_identity(EntityRef::Face(f)).key;
+            let attributes = &self.objects.attributes;
+            if attributes
+                .find_attribute(key, ids::FILLET_TARGET_FACE)
+                .is_some()
+            {
+                continue;
+            }
+            let blend = face::p2::surface(self.objects.target, f)?
+                .is_some_and(|s| matches!(s.kind(), SurfaceKind::ProceduralBlend(_)));
+            if !blend {
+                continue;
+            }
+            for e in face::p4::edges(self.objects.target, f, None, false, None)? {
+                if edge::curve(self.objects.target, e)?
+                    .is_some_and(|c| matches!(c.kind(), CurveKind::BSpline(_)))
+                {
+                    candidates.insert(e);
+                }
+            }
+        }
+        let mut sharp = Vec::new();
+        for e in candidates {
+            k.check_cancelled(OP)?;
+            if edge_reads_sharp(k, self.objects.target, e)? {
+                sharp.push(e);
+            }
+        }
+        Ok(sharp)
+    }
+
     /// [`Self::cut_end_ribs_at_knees`] with any error passed up.
     fn cut_knees_and_rename(&mut self, k: &mut Kernel, knees: &[EndRibKnee]) -> Result<()> {
+        self.cut_and_rename(k, |session, k| session.cut_noted_ribs(k, knees))
+    }
+
+    /// `cut`, which splits edges of the target, with the target's editing on and the new
+    /// edges' owners named as the target's.
+    fn cut_and_rename(
+        &mut self,
+        k: &mut Kernel,
+        cut: impl FnOnce(&mut Self, &mut Kernel) -> Result<()>,
+    ) -> Result<()> {
         // the split's new edge curves are named by the session's identity, as the merge's
         // are, and rebound to the target's naming after it, also after an error (as
         // `split_fillet_faces_at_radius_corners` does)
@@ -117,7 +217,7 @@ impl FilletSession<'_> {
         // other edits of it do)
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
-        let result = self.cut_noted_ribs(k, knees);
+        let result = cut(self, k);
         self.objects.target.set_editing_enabled(editing);
         let naming = self.objects.target.naming();
         let serial = self.objects.target_serial;

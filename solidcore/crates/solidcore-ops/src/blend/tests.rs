@@ -1183,6 +1183,31 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
     assert_eq!(body.edits_now(), before + 1, "only the other edit was kept");
 }
 
+/// #40839: a blend whose result fails the validity check because its net doubles back is refused
+/// for want of room only once the try at a looser tolerance is refused too; where that try
+/// builds, it stands. An invalid result of any other cause keeps its own refusal.
+#[test]
+fn a_folded_net_is_refused_for_room_only_after_the_looser_try() {
+    use crate::SolidTest::{BlendNetFolds, Invalid};
+    for (test, looser_builds, want) in [
+        (BlendNetFolds, true, Ok(())),
+        (BlendNetFolds, false, Err(Error::NoRoom)),
+        (Invalid, false, Err(Error::NotSolidBecause(Invalid))),
+    ] {
+        let tries = std::cell::Cell::new(0);
+        let made = or_at_a_looser_tolerance(|| {
+            tries.set(tries.get() + 1);
+            if in_looser_try() && looser_builds {
+                Ok(())
+            } else {
+                Err(Error::NotSolidBecause(test))
+            }
+        });
+        assert_eq!(or_no_room_where_a_net_folds(made), want, "{test:?}");
+        assert_eq!(tries.get(), 2, "{test:?}");
+    }
+}
+
 /// If another edit mutates `body` while `crossing_in_turns` is building its turns on a copy,
 /// `crossing_in_turns` must return `Error::ChangedMeanwhile` and keep the concurrent edit
 /// instead of clobbering it with `body.take_from(&out)`.

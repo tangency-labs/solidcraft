@@ -137,7 +137,8 @@ use solidcore::{Brep, EntityRef, Kernel, SolidError, Vec3};
 use solidcore_convert::brep::{to_kernel_unchecked, to_record, Unsupported};
 
 use crate::body::{
-    finish, finish_under, judged_between_calls, Body, Contract, Expect, FinishJudge, Proof,
+    finish, finish_under, finish_under_or_keep, judged_between_calls, Body, Contract, Expect,
+    FinishJudge, Proof,
 };
 use crate::error::{reads_alike, status};
 use crate::session::{answer, measure_body, measure_body_taken, read_body, read_held, with_body};
@@ -169,7 +170,7 @@ mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
-pub use bore_cone::chamfer_size_estimate;
+pub use bore_cone::{chamfer_room, chamfer_size_estimate};
 pub use carry_on::{
     blend_over_holes, carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps,
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
@@ -5922,6 +5923,7 @@ fn blend_impl_tried(
         }
         made => made,
     };
+    let made = or_no_room_where_a_net_folds(made);
     let Err(Error::TooLarge {
         size: estimate,
         kind: fit,
@@ -7318,7 +7320,11 @@ fn apart_at_a_corner(e: &Error) -> bool {
             class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
             ..
         } | Error::NotSolid
-            | Error::NotSolidBecause(crate::SolidTest::PointersInvalid | crate::SolidTest::Invalid)
+            | Error::NotSolidBecause(
+                crate::SolidTest::PointersInvalid
+                    | crate::SolidTest::Invalid
+                    | crate::SolidTest::BlendNetFolds
+            )
     )
 }
 
@@ -14150,13 +14156,55 @@ fn done(
     contract: Contract,
 ) -> solidcore::Result<Result<()>> {
     let made = std::mem::take(b);
-    Ok(match finish_under(k, made, expect, contract)? {
+    Ok(match finish_under_or_keep(k, made, expect, contract)? {
         Ok((r, _)) => {
             *b = r;
             Ok(())
         }
-        Err(e) => Err(e),
+        Err((e, refused)) => {
+            let invalid = matches!(e, Error::NotSolidBecause(crate::SolidTest::Invalid));
+            Err(if invalid && blend_net_folds(k, &refused)? {
+                Error::NotSolidBecause(crate::SolidTest::BlendNetFolds)
+            } else {
+                e
+            })
+        }
     })
+}
+
+/// (tangency-labs/solidcraft#40839) Whether `refused`, a blend's result that failed the validity
+/// check of an input that passed it, has a blend whose net doubles back
+/// ([`crate::SolidTest::BlendNetFolds`]). The input passed, so such a face is one the blend made.
+///
+/// # Errors
+/// A stop the caller asked for.
+fn blend_net_folds(k: &Kernel, refused: &Brep) -> solidcore::Result<bool> {
+    use solidcore::surface::surface::assert_valid::fails_net_fold_test;
+    for &f in refused.face_list() {
+        k.check_cancelled("ops.blend.net_folds")?;
+        let Some(surface) = refused.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        if !matches!(surface.kind(), SurfaceKind::ProceduralBlend(_)) {
+            continue;
+        }
+        match fails_net_fold_test(k, surface) {
+            Ok(true) => return Ok(true),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
+/// `made`, what everything a blend tries made. A net that doubles back is for want of room, not a
+/// fault of the part, so that refusal is given as one a caller that fits the size reads. Only here,
+/// where all is refused, so each retry of an invalid result still runs.
+fn or_no_room_where_a_net_folds<T>(made: Result<T>) -> Result<T> {
+    match made {
+        Err(Error::NotSolidBecause(crate::SolidTest::BlendNetFolds)) => Err(Error::NoRoom),
+        made => made,
+    }
 }
 
 /// What a Roll-over's result must be to be taken: proved a solid as the untouched `input` is,

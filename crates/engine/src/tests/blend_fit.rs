@@ -114,6 +114,49 @@ fn an_equal_chamfer_wider_than_its_wall_is_refused_naming_the_largest_that_fits(
     run(&mut s, "solid.chamfer", json!({"edges": edge, "distance": fits}));
 }
 
+/// #40839: a block 28 mm long whose end slopes at 45 degrees between two rounds of 3.0941520243478253,
+/// that end's five edges chamfered just past the room there, `round tan 22.5 degrees` = 1.28164.
+/// Asked 1.2868, the certificate ran out of its work and the refusal said so, naming no size, where
+/// every larger one asked was told how much fits. Each is refused naming a size next under the room,
+/// which builds.
+#[test]
+#[cfg(feature = "solidcore")]
+fn a_chamfer_just_past_the_room_of_a_slope_end_names_the_largest_that_fits() {
+    let mut s = Session::default();
+    let (x, z, top) = (27.775154570459964, 18.100762688540662, 32.26546249104667);
+    let (width, round) = (7.769260606196605, 3.0941520243478253);
+    run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [x, 0], [x, z], [13.610454767953955, top], [0, top]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": width, "direction": "negative", "operation": "new_body", "body_name": "B"}));
+    let uprights = json!([[x, 0, 9.050381344270331], [x, width, 9.050381344270331]]);
+    run(&mut s, "solid.fillet", json!({"body": "B", "edges": uprights, "radius": round}));
+    let before = volume(&mut s);
+    let edges = json!([
+        [19.27633468895636, 0, 26.599582570044262],
+        [19.27633468895636, width, 26.599582570044262],
+        [26.86889842455057, 0.9062561459093944, 19.007018834450058],
+        [26.86889842455057, 6.86300446028721, 19.007018834450058],
+        [x, 3.8846303030983025, z]
+    ]);
+    let chamfer = |d: f64| json!({"body": "B", "edges": edges.clone(), "tangent_chain": false, "distance": d});
+    let room = round * (2.0_f64.sqrt() - 1.0);
+    let mut fits = 0.0;
+    for asked in [1.2867662914591524, 2.0 * room] {
+        let e = s.execute("solid.chamfer", &chamfer(asked)).unwrap_err().to_string();
+        let named: f64 = e
+            .split_once("the largest distance that fits is ")
+            .and_then(|(_, rest)| rest.split_once(" mm"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{asked}: no distance named: {e}"));
+        assert!(named > 0.995 * room && named < room, "{asked}: {named}, room for {room}: {e}");
+        assert_eq!(volume(&mut s).to_bits(), before.to_bits(), "{asked}: the part stays as it was");
+        fits = named;
+    }
+    run(&mut s, "solid.chamfer", chamfer(fits));
+    assert!(volume(&mut s) < before, "the chamfer of {fits} takes from the block");
+}
+
 /// #2695: a 32 by 22 pocket 16 deep, one long edge of its floor chamfered. A chamfer higher than
 /// the pocket is cut off at the part's top, up to 22 mm, where it meets the wall across. A larger one
 /// is refused naming those 22 mm, not the 16 mm of the largest one that ends on the wall.
@@ -1872,6 +1915,39 @@ fn a_reduced_foot_round_saved_by_0_70_0_builds_at_another_radius_and_height() {
     run(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"height": "12"}}));
     assert_eq!(errors(&s), Vec::<String>::new(), "a taller boss at 1.6");
     has_volume(&mut s, whole + 200.0 * PI, "a taller boss at 1.6");
+}
+
+/// `slot-end-round-reduce-0.74.0.sc`, saved by SolidCraft 0.74.0 (`solidcraft-cli run --save`): the
+/// leaning slot of [`leaning_slot_round_reports_its_curvature_limit_through_commands`], its end arc
+/// asked for 0.65 with fit reduce, which gave 0.635. No ball wider than the end wall's tip radius,
+/// 4.5 * 40^2 / (40^2 + 98.67^2) = 0.635158, fits. This version builds 0.635 too (#40839), so the
+/// saved round keeps its size, comes back to it, and is no larger than the tip allows when it is
+/// made new. The volume is the exact one, integrated from the ball's path between the top and the
+/// wall apart from the kernel. It is held to 1e-6 of itself: at the accuracy the app measures at,
+/// the volume comes out 0.0016 mm³ low; asked for finer, it is the exact one to 1e-8.
+#[test]
+fn a_reduced_slot_end_round_saved_by_0_74_0_keeps_its_size() {
+    let (tip, exact) = (4.5 * 1600.0 / (1600.0 + 98.67 * 98.67), 9738.30735126);
+    let (mut s, said) = opened_as_saved("slot-end-round-reduce-0.74.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    let as_saved = |s: &mut Session, when: &str| {
+        let warned = warning(s, "End round");
+        assert_eq!(radii(s, "End round"), Some(vec![0.635]), "{when}: {warned}");
+        assert!(warned.contains("as it was saved"), "{when}: {warned}");
+        assert!(rel(volume(s), exact) < 1e-6, "{when}: {} vs {exact}", volume(s));
+    };
+    as_saved(&mut s, "opened");
+    let mut again = read_again(&s);
+    as_saved(&mut again, "saved and read again");
+
+    // Another size, then the one it asked for: solved for again, past the largest that builds.
+    for (asked, reduced) in [("0.3", false), ("0.65", true)] {
+        run(&mut s, "timeline.edit", json!({"feature": "End round", "set": {"radius": asked}}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{asked}: {:?}", s.model.results);
+        let used = radii(&s, "End round");
+        assert_eq!(used.is_some(), reduced, "{asked}: {used:?}");
+        assert!(used.iter().flatten().all(|r| (0.634..tip).contains(r)), "{asked}: {used:?}, under {tip}");
+    }
 }
 
 /// `three-boss-foot-round-reduce-0.70.0.sc`, saved by SolidCraft 0.70.0: a big boss on a plate with

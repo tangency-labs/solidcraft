@@ -1,0 +1,1 @@
+blend: equal chamfers and rounds just below a rolling-ball fold limit build cleanly where they previously failed or fell back to a smaller reduced size (#40839)

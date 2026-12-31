@@ -904,7 +904,7 @@ fn net_doubles_back(k: &Kernel, s: &Surface, part: &BSplineSurface, tol: f64) ->
 /// # Errors
 ///
 /// Those of the NURB's making, the degeneracy tests and [`net_doubles_back`].
-pub(crate) fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
+pub fn fails_net_fold_test(k: &Kernel, s: &Surface) -> Result<bool> {
     let Some(part) = make_nurb(k, s)? else {
         return Ok(false);
     };

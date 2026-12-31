@@ -48,6 +48,7 @@ use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
 };
+use crate::blend::rim_round::equal_chamfer_room;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
@@ -599,25 +600,23 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
     let on = on?;
     let c = on[0];
 
-    // each face's surface as its offset evaluates it there: the base, or past the base's
-    // domain its extension
+    // each face's surface as its offset evaluates it there, at the parameters it evaluates at
+    // (a turn off the solver's where it runs past a closed face's seam): the base, or past the
+    // base's domain its extension; for a face the ball rolls on an edge of, the base. A round
+    // under a radius law is read at the solver's own parameters: its size refusals before the
+    // solve (#32976) rest on that reading
     let mut jets: [Option<FaceJet>; 2] = [None, None];
     let mut offsets = [0.0_f64; 2];
     for rail in 0..2 {
         let slot = ops.solver().surface(rail)?.ok_or_else(surfaces_checked)?;
         let offset: &OffsetSurface = &slot.surface.surface;
         let uv = uvs.get(rail).copied().unwrap_or(Point2::UNDEF);
+        let at = if on_edge {
+            uv
+        } else {
+            offset.evaluated_uv(k, uv)?
+        };
         let base = offset.base_surface();
-        let mut acting = base;
-        if let Some(extended) = offset.extended_base_surface() {
-            if !base.natural_uv_domain_with_nurb(k)?.contains_point(uv, 0.0)
-                && extended
-                    .natural_uv_domain_with_nurb(k)?
-                    .contains_point(uv, 0.0)
-            {
-                acting = extended;
-            }
-        }
         // a ball's centre is the first face's offset point, for both faces
         let own = if ball {
             c
@@ -631,7 +630,20 @@ pub fn judge_ball_at(k: &Kernel, solver: &mut SolverObject, pnt: &TsectPnt) -> R
             .copied()
             .flatten()
             .is_some();
-        let Some(jet) = support_jet(k, acting, uv, own, onto_edge)? else {
+        let Some(jet) = offset.with_extended_base_surface(|extended| {
+            let acting = match extended {
+                Some(ext)
+                    if !onto_edge
+                        && !base.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0)
+                        && ext.natural_uv_domain_with_nurb(k)?.contains_point(at, 0.0) =>
+                {
+                    ext
+                }
+                _ => base,
+            };
+            support_jet(k, acting, at, own, onto_edge)
+        })?
+        else {
             return Ok(station);
         };
         // a ball's radius is the solver's there (the law's, or its constant), for both faces
@@ -2135,6 +2147,9 @@ pub fn ball_is_regular(
     target: &mut Brep,
     solver: &mut SolverObject,
 ) -> Result<BallStation> {
+    if let Some(past) = held_chamfer_past_its_room(k, target, solver)? {
+        return Ok(past);
+    }
     let first = ball_is_regular_scan(k, target, solver)?;
     let (rolls, on_edge) = rolls_a_ball(solver);
     if !rolls
@@ -2148,6 +2163,41 @@ pub fn ball_is_regular(
         return Ok(first);
     }
     dip_pass(k, target, solver, first)
+}
+
+/// Not the fork's (tangency-labs/solidcraft#40839): the station of an equal chamfer held along its
+/// edge whose ball is wider than the round or boss it touches where the wedge is widest
+/// ([`equal_chamfer_room`]); `None` for one with room, and for any other solver. That place is
+/// often the edge's own end, where the round runs into a wall: a little past the room no section is
+/// found at the stations beside it, which proves nothing to the scan, and the certificate then
+/// halves for a minute at the turn before it fails.
+///
+/// # Errors
+///
+/// Those of the edge's and its faces' evaluations.
+fn held_chamfer_past_its_room(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+) -> Result<Option<BallStation>> {
+    let base = solver.base();
+    let (Some([d, other]), Some(edgeuse)) = (base.station_setbacks(), base.edgeuse(0)?) else {
+        return Ok(None);
+    };
+    let (true, Some(edge)) = (d == other, eu::edge(target, edgeuse)?) else {
+        return Ok(None);
+    };
+    // the slack a station's own judgement leaves ([`judge_ball_at`]'s focal station)
+    Ok(equal_chamfer_room(k, target, edge)?
+        .filter(|room| d > room.distance * (1.0 + 1.0e-6))
+        .map(|room| BallStation {
+            check: BallCheck::NotEnclosed,
+            radius: room.radius * d / room.distance,
+            works: room.radius,
+            fits: room.radius,
+            ball: false,
+            ..BallStation::default()
+        }))
 }
 
 /// The solver's edge (its first edge use's): its evaluation curve, interval and whether it is
