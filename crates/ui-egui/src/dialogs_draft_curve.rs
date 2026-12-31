@@ -159,7 +159,8 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Draf
     let frame = solidcraft_engine::frames::sketch_frame(&app.session);
     let pull = apply_vector(&frame, *pull);
     // (within rounding: a turn takes an axis to one whose zeros are not quite 0)
-    let axis = [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| (*a - pull).len().min((*a + pull).len()) < 1e-12);
+    let same = |a: Vec3| (a - pull).len() < 1e-12;
+    let axis = [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find_map(|(name, a)| (same(a) || same(-a)).then_some((name, same(-a))));
     let mut ins = inputs();
     if let Some(input) = ins.get_mut(PICKED_FACES) {
         input.items = faces.iter().filter_map(|at| crate::dialogs::face_sel_on(&app.session, only, apply_point(&frame, *at))).collect();
@@ -169,7 +170,7 @@ pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(Draf
     }
     let o = DraftCurveOpts {
         angle: format!("{angle} deg"),
-        flip: axis.is_some_and(|(_, a)| a.dot(pull) < 0.0),
+        flip: axis.is_some_and(|(_, flip)| flip),
         pull: axis.is_none().then_some(pull),
         link: Some(link.to_string()),
     };
