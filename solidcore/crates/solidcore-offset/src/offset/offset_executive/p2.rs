@@ -357,6 +357,7 @@ fn thread_round_trims_in_domain(
 
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
+use crate::offset::offset_faces::SharpInside;
 use crate::offset::offset_geometry_creation::{is_faces_apart, make_edges_on_analytics_exact};
 use crate::offset::screw_reach;
 use crate::offset::shell_seams::SeamReport;
@@ -485,6 +486,9 @@ pub struct ShellOutcome {
     pub result: Result<Brep>,
     /// Input still owned separately by the caller, including on early errors.
     pub retained_input: Option<Brep>,
+    /// The outer rounds whose inside corner the result has sharp for want of a round big enough
+    /// to build (not upstream, solidcraft#30027); none with an error.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 impl ShellOutcome {
@@ -2207,6 +2211,7 @@ impl OffsetExecutive {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
         let mut input: Option<Brep> = None;
+        let mut sharp_inside = Vec::new();
         // (not upstream) the Boolean difference leaves `doing_boolean` set on its error
         // exits (SmMerge.cpp:2551, 3114, 4148); a refused shell hands the kernel back as
         // it came, as `with_doing_boolean` does, so a reused kernel carries no stale flag.
@@ -2266,8 +2271,9 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
+            let (mut shell, sharp) =
                 run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            sharp_inside = sharp;
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -2282,6 +2288,8 @@ impl OffsetExecutive {
                     shell_cutting_necks(kernel, source, options, faces, notifications)?
                 {
                     shell = again;
+                    // that cavity is made without taking a round off
+                    sharp_inside.clear();
                 }
             }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
@@ -2472,9 +2480,13 @@ impl OffsetExecutive {
             shell.refresh_cached_topology();
             Ok(shell)
         });
+        if result.is_err() {
+            sharp_inside.clear();
+        }
         ShellOutcome {
             result,
             retained_input: input,
+            sharp_inside,
         }
     }
 
@@ -5916,9 +5928,11 @@ pub fn api_shell_brep_full(
         notifications,
         OpenSplits::Joined,
     )
+    .map(|(shell, _)| shell)
 }
 
-/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says.
+/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says, and
+/// the shell's [`ShellOutcome::sharp_inside`].
 fn api_shell_brep_full_as(
     kernel: &mut Kernel,
     original: Option<BrepRef<'_, BrepId>>,
@@ -5927,7 +5941,7 @@ fn api_shell_brep_full_as(
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
     validate_shell_faces(original, faces)?;
@@ -6014,7 +6028,7 @@ fn api_shell_brep_full_as(
     // (not upstream, #2136 / #2372: a cancel a status-ignoring helper absorbed still
     // ends the shell as `Cancelled`, never `Ok`)
     kernel.check_cancelled(OP_API_SHELL)?;
-    Ok(result)
+    Ok((result, outcome.sharp_inside))
 }
 
 /// Full-offset API: guard native null with 1007, then call the static executive.
@@ -6399,9 +6413,9 @@ pub(crate) fn copy_local_sweep_attributes(
     attributes::write_back_attributes(target, &attributes::result_key, &store)
 }
 
-/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report of the seam
-/// turns that failed: such a turn moves no point of the body (`shell_seams`), so a caller
-/// that only takes the body loses nothing of it.
+/// (not upstream) [`shell_brep_simple_reporting`]'s body, without its report: a seam turn that
+/// failed moves no point of the body (`shell_seams`), and a caller that has inside corners to
+/// speak of ([`SimpleShell::sharp_inside`]) asks for the report.
 ///
 /// # Errors
 ///
@@ -6415,7 +6429,8 @@ pub fn shell_brep_simple(
     shell_brep_simple_reporting(kernel, original, options, faces).map(|made| made.shell)
 }
 
-/// A shell of [`shell_brep_simple_reporting`]: the body, and the seam turns that failed.
+/// A shell of [`shell_brep_simple_reporting`]: the body, the seam turns that failed, and the
+/// inside corners left sharp.
 #[derive(Debug)]
 pub struct SimpleShell {
     /// The shell.
@@ -6423,6 +6438,9 @@ pub struct SimpleShell {
     /// The faces whose seam was not turned clear of their holes before the shell, or not
     /// turned back after it, each with its cause ([`SeamReport`]).
     pub seams: SeamReport,
+    /// The outer rounds whose inside corner this very body has sharp, for want of a round big
+    /// enough to build (solidcraft#30027): of the attempt that made it, not of a refused one.
+    pub sharp_inside: Vec<SharpInside>,
 }
 
 /// (not upstream) [`api_shell_brep_full`] with notification identities of its own,
@@ -6467,6 +6485,12 @@ pub struct SimpleShell {
 /// thinner than asked
 /// ([`crate::offset::wall_room::wall_kept`]), which is what taking the short wall out is for.
 ///
+/// (not upstream, solidcraft#38534) An inward shell that kept such a wall because a wall beside
+/// it goes first is held to the thin wall check and to
+/// [`crate::offset::wall_room::opening_partly_lost`]. Where it is refused or fails one, the shell
+/// is made again with that wall taken out all the same, as it was made before, and held to the
+/// same two checks. Where that is refused too its refusal stands.
+///
 /// (not upstream, solidcraft#35983) An inward shell refused after a face through the end of a
 /// ball's zone was taken as only touching it is made again with that face cut
 /// ([`crate::kernel::ZoneCrossings`]), and kept on the same two terms.
@@ -6507,18 +6531,25 @@ fn shell_completed(
     faces: &[FaceId],
     refused: SolidError,
 ) -> Result<SimpleShell> {
+    use crate::offset::wall_room;
     let wall = -options.offset.distance;
     let closed = super::closed_short::staying_closed(kernel, original, faces, wall)?;
     if closed.is_empty() {
         return Err(refused);
     }
     kernel.inset_crossings.set_cut(true);
+    kernel.short_walls.take_stayed();
     let made = shell_trying_clearances(kernel, original, options, faces, OpenSplits::Completed);
     kernel.inset_crossings.set_cut(false);
+    let stayed = kernel.short_walls.take_stayed();
     let kept = made.and_then(|made| {
         let shell = &made.shell;
-        let lost =
-            crate::offset::wall_room::opening_lost(kernel, original, shell, faces, &closed, wall)?;
+        // (a short wall kept because a wall beside it goes first is judged as in
+        // `shell_judging_short_walls`)
+        let lost = wall_room::opening_lost(kernel, original, shell, faces, &closed, wall)?
+            || stayed
+                && (wall_room::opening_partly_lost(kernel, original, shell, faces, &closed, wall)?
+                    || !wall_room::wall_kept(kernel, original, shell, faces, wall)?);
         Ok((!lost).then_some(made))
     });
     match kept {
@@ -6537,17 +6568,21 @@ fn shell_as_it_stands(
 ) -> Result<SimpleShell> {
     kernel.closed_ledges.leave_out(false);
     if options.offset.extend_convex_edges {
-        let mut seams = SeamReport::default();
+        let (mut seams, mut sharp_inside) = (SeamReport::default(), Vec::new());
         let mitred =
             with_foot_corners(kernel, original, options.offset.distance, faces, |k, b| {
                 let made = shell_rounding_parted_edges(k, b, options, faces)?;
-                seams = made.seams;
+                (seams, sharp_inside) = (made.seams, made.sharp_inside);
                 Ok(made.shell)
             })?;
         if let Some(shell) = mitred {
             // (the faces of the result are numbered afresh)
             seams.not_restored.clear();
-            return Ok(SimpleShell { shell, seams });
+            return Ok(SimpleShell {
+                shell,
+                seams,
+                sharp_inside,
+            });
         }
     }
     kernel.closed_ledges.leave_out(false);
@@ -6579,6 +6614,7 @@ fn shell_rounding_parted_edges(
         r => return r,
     };
     kernel.parted_edges.set_rounded(true);
+    kernel.short_walls.take_stayed();
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.parted_edges.set_rounded(false);
     whole_or_refused(kernel, original, options, faces, again, refused)
@@ -6593,20 +6629,21 @@ fn shell_cutting_zone_ends(
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
     kernel.zone_crossings.set_cut(false);
-    let first = shell_leaving_short_walls(kernel, original, options, faces);
+    let first = shell_judging_short_walls(kernel, original, options, faces);
     let met = kernel.zone_crossings.set_cut(false);
     let refused = match first {
         Err(e) if met && !e.is_cancelled() => e,
         r => return r,
     };
     kernel.zone_crossings.set_cut(true);
-    let again = shell_leaving_short_walls(kernel, original, options, faces);
+    let again = shell_judging_short_walls(kernel, original, options, faces);
     kernel.zone_crossings.set_cut(false);
     whole_or_refused(kernel, original, options, faces, again, refused)
 }
 
 /// The shell `again`, a second try at one that was `refused`, where it lost no hollow and its
-/// wall is nowhere thinner than asked; else that refusal.
+/// wall is nowhere thinner than asked; else that refusal. One that kept a short wall because a
+/// wall beside it goes first (solidcraft#38534) is to have lost no part of a hollow either.
 ///
 /// # Errors
 ///
@@ -6621,10 +6658,13 @@ fn whole_or_refused(
 ) -> Result<SimpleShell> {
     use crate::offset::wall_room;
     let wall = -options.offset.distance;
+    let stayed = kernel.short_walls.take_stayed();
     let kept = again.and_then(|made| {
         let shell = &made.shell;
-        let whole = !wall_room::opening_lost(kernel, original, shell, faces, &[], wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+        let lost = wall_room::opening_lost(kernel, original, shell, faces, &[], wall)?
+            || (stayed
+                && wall_room::opening_partly_lost(kernel, original, shell, faces, &[], wall)?);
+        let whole = !lost && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
         Ok(whole.then_some(made))
     });
     match kept {
@@ -6636,19 +6676,82 @@ fn whole_or_refused(
 
 /// [`shell_brep_simple_reporting`]'s inward shell, with the faces through the end of a ball's zone
 /// taken as the kernel says: with the short walls of its inset taken out, then left alone.
-fn shell_leaving_short_walls(
+fn shell_judging_short_walls(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
-    kernel.short_walls.leave_alone(false);
-    let first = shell_cutting_again(kernel, original, options, faces);
-    let met = kernel.short_walls.leave_alone(false);
-    let refused = match first {
-        Err(e) if met && !e.is_cancelled() => e,
-        r => return r,
+    use crate::offset::wall_room;
+    let wall = -options.offset.distance;
+    kernel.short_walls.take_stayed();
+    let (first, met) = shell_taking_short_walls(kernel, original, options, faces);
+    if !kernel.short_walls.take_stayed() {
+        return match first {
+            Err(e) if met && !e.is_cancelled() => {
+                shell_leaving_short_walls(kernel, original, options, faces, e)
+            }
+            r => r,
+        };
+    }
+    match first {
+        Ok(made) => {
+            let shell = &made.shell;
+            if !wall_room::opening_partly_lost(kernel, original, shell, faces, &[], wall)?
+                && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            {
+                return Ok(made);
+            }
+        }
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => {}
+    }
+    kernel.short_walls.set_none_stay(true);
+    let (before, met) = shell_taking_short_walls(kernel, original, options, faces);
+    let before = match before {
+        Err(e) if met && !e.is_cancelled() => {
+            shell_leaving_short_walls(kernel, original, options, faces, e)
+        }
+        r => r,
     };
+    kernel.short_walls.set_none_stay(false);
+    let made = before?;
+    let shell = &made.shell;
+    if !wall_room::opening_partly_lost(kernel, original, shell, faces, &[], wall)?
+        && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+    {
+        return Ok(made);
+    }
+    // not a refusal for a thin feature: nothing is taken off the part to try again
+    Err(SolidError::offset(
+        OP_EXTENDED,
+        OffsetFailure::ShellHollowNotKept {
+            distance: options.offset.distance,
+        },
+    ))
+}
+
+/// [`shell_cutting_again`] with the short walls of the inset taken out, and whether one was.
+fn shell_taking_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> (Result<SimpleShell>, bool) {
+    kernel.short_walls.leave_alone(false);
+    let made = shell_cutting_again(kernel, original, options, faces);
+    (made, kernel.short_walls.leave_alone(false))
+}
+
+/// The shell made again with the short walls left to the merge, after `refused`: kept only where
+/// it lost no hollow and keeps the wall, else `refused` stands.
+fn shell_leaving_short_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    refused: SolidError,
+) -> Result<SimpleShell> {
     kernel.short_walls.leave_alone(true);
     let again = shell_trying_splits(kernel, original, options, faces);
     kernel.short_walls.leave_alone(false);
@@ -6722,6 +6825,8 @@ fn shell_trying_splits(
             return Ok(SimpleShell {
                 shell,
                 seams: SeamReport::default(),
+                // (one sheet thickened: it has no rounds to take off)
+                sharp_inside: Vec::new(),
             });
         }
     }
@@ -6938,7 +7043,7 @@ fn shell_of_cleared(
         merge_identities: Some(&attributes::SimpleIdentities),
     };
     let selections: Vec<Option<FaceKey>> = faces.iter().map(|&f| Some((source_id, f))).collect();
-    let mut shell = api_shell_brep_full_as(
+    let (mut shell, sharp_inside) = api_shell_brep_full_as(
         kernel,
         Some(BrepRef {
             brep: source,
@@ -6961,6 +7066,7 @@ fn shell_of_cleared(
             not_cleared: core::mem::take(&mut cleared.not_cleared),
             not_restored,
         },
+        sharp_inside,
     })
 }
 
@@ -7178,6 +7284,7 @@ fn shell_cutting_necks(
 /// ([`LoopGaps::PastTolerance`]). Where that does not make a solid, the first refusal stands.
 /// When that is, the kernel says ([`GapClosing`]): a caller with other ways to make the shell has
 /// them come first, as each run is a whole offset.
+/// With it, the outer rounds whose inside corner it has sharp ([`SharpInside`]).
 ///
 /// # Errors
 ///
@@ -7189,7 +7296,7 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
     let mut run = |kernel: &mut Kernel, original: &mut Brep, gaps| {
         run_shell_offset_closing(
             kernel,
@@ -7205,7 +7312,7 @@ fn run_shell_offset(
     let closing = kernel.narrow_gaps.closing();
     if closing == GapClosing::First && sharp_inward && brep_is_manifold_solid(original)? {
         let made = run(kernel, original, LoopGaps::PastTolerance)?;
-        if brep_is_manifold_solid(&made)? {
+        if brep_is_manifold_solid(&made.0)? {
             return Ok(made);
         }
         let what = crate::error::offset::Unsoundness::NotManifoldSolid;
@@ -7229,7 +7336,7 @@ fn run_shell_offset(
         return Err(refused);
     }
     match run(kernel, original, LoopGaps::PastTolerance) {
-        Ok(made) if brep_is_manifold_solid(&made)? => Ok(made),
+        Ok(made) if brep_is_manifold_solid(&made.0)? => Ok(made),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Err(refused),
     }
@@ -7244,7 +7351,8 @@ fn run_shell_offset_closing(
     notifications: &mut OffsetNotifications<'_>,
     splits: OpenSplits,
     gaps: LoopGaps,
-) -> Result<Brep> {
+) -> Result<(Brep, Vec<SharpInside>)> {
+    let mut corners = Vec::new();
     // Both a consumed protrusion and a chart seam crossed by an expanding bore
     // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
@@ -7263,21 +7371,21 @@ fn run_shell_offset_closing(
         if let Some(cavity) =
             super::past_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
-            return Ok(cavity);
+            return Ok((cavity, corners));
         }
         // (not upstream, solidcraft#40880) an open rim that the wall covers: its two outlines pass
         // each other as they move
         if let Some(cavity) =
             super::covered_opening::cavity(kernel, &attributed, faces, options, notifications)?
         {
-            return Ok(cavity);
+            return Ok((cavity, corners));
         }
         // (not upstream, solidcraft#13704) a hollow that closes before it reaches an opening
         if splits == OpenSplits::Completed {
             if let Some(cavity) =
                 super::closed_short::cavity(kernel, &attributed, faces, options, notifications)?
             {
-                return Ok(cavity);
+                return Ok((cavity, corners));
             }
         }
         // (not upstream, solidcraft#29672) a rod whose modelled thread the wall consumes: its
@@ -7305,6 +7413,7 @@ fn run_shell_offset_closing(
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
         })?;
+        corners = sharpened.corners;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         // A closed shell needs the planes too: offset as a net, a flat triangle drawn to a
         // point gives a wall that is too thin beside that point.
@@ -7321,10 +7430,16 @@ fn run_shell_offset_closing(
             if let Some(cavity) =
                 super::lost_bores::cavity(kernel, &source, &open, options, rim_triangles, gaps)?
             {
-                return super::isolated::adopt(cavity, notifications);
+                return Ok((super::isolated::adopt(cavity, notifications)?, corners));
             }
         }
-        (was_clipped || joined || trims.is_some() || sharpened || seams || triangles || again)
+        (was_clipped
+            || joined
+            || trims.is_some()
+            || sharpened.changed
+            || seams
+            || triangles
+            || again)
             .then_some((source, open, rim_triangles, trims))
     } else {
         None
@@ -7343,12 +7458,13 @@ fn run_shell_offset_closing(
             executive.set_approximation_tol_3d(coarse);
         }
         executive.use_creator_tangency_tol(kernel);
-        return executive.do_solid_offset(
+        let shell = executive.do_solid_offset(
             kernel,
             Some(original),
             SolidOffsetOptions::default(),
             notifications,
-        );
+        )?;
+        return Ok((shell, corners));
     };
     let cavity =
         super::isolated::private_cavity(kernel, &mut source, options, &open, triangles, gaps)?;
@@ -7356,7 +7472,7 @@ fn run_shell_offset_closing(
         Some(trims) => trims.apply(kernel, cavity)?,
         None => cavity,
     };
-    super::isolated::adopt(cavity, notifications)
+    Ok((super::isolated::adopt(cavity, notifications)?, corners))
 }
 
 fn shell_difference(
