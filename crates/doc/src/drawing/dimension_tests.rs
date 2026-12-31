@@ -969,16 +969,82 @@ fn a_spheres_label_is_sr_or_s_diameter() {
 }
 
 /// A length reads its sign, with a hyphen-minus as the drawing's other numbers (#15539), but one
-/// that reads zero at its decimals reads 0, never -0: -0, and a hair below zero, in millimetres and
-/// in inches.
+/// that reads zero reads 0, never -0: -0, and a hair below zero, in millimetres and in inches. Past a
+/// hair it keeps its sign and takes the decimals that show it.
 #[test]
 fn a_length_that_reads_zero_has_no_sign() {
     assert_eq!(reading_label(LabelKind::Length, -20.0, "mm", 2), "-20.00");
     assert_eq!(reading_label(LabelKind::Length, -0.006, "mm", 2), "-0.01", "rounds away from zero");
-    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.004, "mm", 2, "0.00"), (-0.4, "mm", 0, "0"), (-1e-6, "in", 2, "0.00")] {
+    for (value, units, decimals, zero) in [(-0.0, "mm", 2, "0.00"), (-0.00004, "mm", 2, "0.00"), (-0.00004, "m", 0, "0"), (-1e-6, "in", 2, "0.00")] {
         assert_eq!(reading_label(LabelKind::Length, value, units, decimals), zero, "{value} {units}");
+        assert_eq!(reading_label(LabelKind::Length, -value, units, decimals), zero, "{} {units}", -value);
     }
-    assert_eq!(reading_label(LabelKind::Length, 0.004, "mm", 2), "0.00");
+    assert_eq!(reading_label(LabelKind::Length, -0.004, "mm", 2), "-0.004");
+    assert_eq!(reading_label(LabelKind::Length, -4.0, "m", 2), "-0.004");
+}
+
+/// A length that would read 0 at its decimals takes the ones that show its first digit, in the
+/// drawing's number style, as a hole callout's does (#43636). One that shows a digit already keeps
+/// its text, and so do an angle, a fraction, and a length 6 decimals can't show.
+#[test]
+fn a_small_length_takes_the_decimals_that_show_it() {
+    use crate::display_units::DecimalMarker;
+
+    for (kind, mm, units, decimals, text) in [
+        (LabelKind::Diameter, 4.0, "m", 2, "⌀0.004"),
+        (LabelKind::Radius, 2.0, "m", 2, "R0.002"),
+        (LabelKind::Length, 0.1, "in", 2, "0.004"),
+        (LabelKind::Length, 0.004, "mm", 2, "0.004"),
+        (LabelKind::Length, 0.4, "mm", 0, "0.4"),
+        // Half-way, which rounds to an even 0; and a first digit at the last decimal but one.
+        (LabelKind::Length, 5.0, "m", 2, "0.005"),
+        (LabelKind::Length, 0.5, "mm", 0, "0.5"),
+        (LabelKind::Length, 1.0, "m", 2, "0.001"),
+        (LabelKind::Length, 0.0995, "mm", 0, "0.10"),
+        (LabelKind::Length, 0.01, "m", 2, "0.00001"),
+        // As they were.
+        (LabelKind::Length, 6.0, "m", 2, "0.01"),
+        (LabelKind::Length, 0.6, "mm", 0, "1"),
+        (LabelKind::Length, 60.0, "m", 2, "0.06"),
+        (LabelKind::Length, 0.0004, "m", 2, "0.00"),
+        (LabelKind::Angle, 1e-5, "mm", 2, "0.00°"),
+    ] {
+        assert_eq!(reading_label(kind, mm, units, decimals), text, "{mm} mm in {units} at {decimals}");
+    }
+    let sixteenths = LengthFormat::FractionalInch { denominator: 16 };
+    assert_eq!(reading_label_in(LabelKind::Length, 0.1, "in", 2, sixteenths), "0", "a fraction");
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let styled = |mm: f64| profiled_label(LabelKind::Length, mm, "m", 2, LengthFormat::Decimal, number);
+    assert_eq!((styled(4.0).as_str(), styled(0.0)), ("0,004", styled(0.000_01)));
+}
+
+/// The tolerance beside a small length has at least its decimals, and what the paper allows is read
+/// from the number it shows, not from the 0 it would have shown (#43636). Limits have their own.
+#[test]
+fn a_small_lengths_tolerance_is_written_beside_the_number_it_shows() {
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let point = NumberFormat::default();
+    let text = |d: &Dimension, mm: f64| {
+        let shown = profiled_label(LabelKind::Length, mm, "m", d.decimals, LengthFormat::Decimal, point);
+        let measured = Measured { value: mm, foreshortened: false };
+        let (text, _, warnings) =
+            resolve_display(d, d.tolerance.as_ref(), Some(measured), Some(LabelKind::Length), Some(&shown), "", "m", LengthFormat::Decimal);
+        (text.unwrap(), warnings)
+    };
+    let allowed = |d: &Dimension, mm: f64| limits_shown_mm(d, d.tolerance.as_ref(), mm, "m", LengthFormat::Decimal, &point).unwrap();
+    let is = |(low, high): (f64, f64), (lower, upper): (f64, f64)| (low - lower).abs() < 1e-9 && (high - upper).abs() < 1e-9;
+    d.decimals = 2;
+    d.tolerance = Some(DimensionTolerance::PlusMinus { plus: 1.0, minus: 1.0 });
+    // The measurement is inside 0.004 ±0.001, so there is nothing to warn of.
+    assert_eq!(text(&d, 4.0), ("0.004 ±0.001".into(), Vec::new()));
+    assert!(is(allowed(&d, 4.0), (3.0, 5.0)), "{:?}", allowed(&d, 4.0));
+    d.tolerance = Some(DimensionTolerance::PlusMinus { plus: 10.0, minus: 10.0 });
+    assert_eq!(text(&d, 4.0).0, "0.004 ±0.010", "as many as the number");
+    assert_eq!(text(&d, 40.0).0, "0.04 ±0.01", "one that showed a digit is as it was");
+    d.tolerance = Some(DimensionTolerance::Limits { upper: 40.0, lower: 0.0 });
+    assert_eq!(text(&d, 4.0).0, "0.04/0.00", "a limit of nothing stays 0");
+    assert!(is(allowed(&d, 4.0), (0.0, 40.0)), "{:?}", allowed(&d, 4.0));
 }
 
 /// A dimension between two cylinders' silhouettes saves each one's face and side, and its
@@ -2318,6 +2384,9 @@ fn a_second_unit_writes_the_length_again_after_or_under_it() {
     let comma = NumberFormat { marker: DecimalMarker::Comma, ..point };
     assert_eq!(second(25.0, "mm", &inch(Brackets), &comma).as_deref(), Some("0,984"), "the drawing's decimal mark");
     assert_eq!(second(-0.0001, "mm", &inch(Brackets), &point).as_deref(), Some("0.000"), "at the origin, not -0");
+    assert_eq!(second(0.0, "mm", &inch(Brackets), &point).as_deref(), Some("0.000"), "at the origin");
+    assert_eq!(second(0.01, "mm", &inch(Brackets), &point).as_deref(), Some("0.0004"), "a small one shows its first digit (#43636)");
+    assert_eq!(second(-0.01, "mm", &inch(Brackets), &point).as_deref(), Some("\u{2212}0.0004"), "before it");
     assert!(second(-25.4, "mm", &inch(Brackets), &point).is_some_and(|text| text.ends_with("1.000") && text != "1.000"), "before it");
     for value in [f64::NAN, f64::INFINITY] {
         assert_eq!(second(value, "mm", &inch(Brackets), &point), None, "{value}");
@@ -2422,7 +2491,8 @@ fn a_printed_length_reads_back_as_it_was_rounded() {
     near(decimal(25.44, "mm", 1), 25.4);
     near(decimal(25.44, "mm", 2), 25.44);
     near(decimal(25.44, "in", 2), 25.4);
-    near(decimal(-0.04, "mm", 1), 0.0);
+    near(decimal(-0.00004, "mm", 1), 0.0);
+    near(decimal(-0.04, "mm", 1), -0.04);
     near(length_shown_mm(25.9, "in", 3, LengthFormat::FractionalInch { denominator: 16 }, &point), 25.4);
     assert!(decimal(f64::NAN, "mm", 1).is_nan());
 }
