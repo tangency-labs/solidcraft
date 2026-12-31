@@ -96,6 +96,11 @@ pub(crate) fn switched_off_destinations(doc: &Document) -> impl Iterator<Item = 
     at.into_values()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TRANSFER_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Moves the bodies in `st`, which the evaluator discards when this fails (so it is changed in
 /// place rather than copied: a copy of every body for each moved one was most of the cost). A body
 /// whose maker before `feature` is suppressed is left out with a warning, as Combine leaves out
@@ -105,6 +110,7 @@ pub(crate) fn evaluate(
     st: &mut ModelState,
     feature: &crate::Feature,
     bodies: &[String],
+    read_slots: &[usize],
     from: u64,
     to: u64,
     transform: Mat,
@@ -112,8 +118,15 @@ pub(crate) fn evaluate(
 ) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
     let mut moved = Vec::with_capacity(bodies.len());
-    for name in bodies {
-        let Some((slot, old)) = st.bodies.iter().enumerate().find(|(_, b)| b.name == *name) else {
+    for (index, name) in bodies.iter().enumerate() {
+        // Feature::reads accepts only unique names and start_from preserves body order.
+        // Without that proof (including duplicate names), keep the first matching body.
+        let known = read_slots.get(index).and_then(|&i| st.bodies.get(i).filter(|b| b.name == *name).map(|b| (i, b)));
+        let Some((slot, old)) = known.or_else(|| {
+            #[cfg(test)]
+            TRANSFER_SEARCHES.with(|n| n.set(n.get() + 1));
+            st.bodies.iter().enumerate().find(|(_, b)| b.name == *name)
+        }) else {
             if crate::eval::body_made_by_suppressed_feature(doc, feature, name) {
                 crate::eval::append_warning(warning, format!("`{name}` is left out: the feature that makes it is suppressed"));
                 continue;
@@ -148,6 +161,30 @@ pub(crate) fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_uses_resolved_slots_in_request_order_and_falls_back_to_names() {
+        use cad_values::Vec3;
+
+        let mut doc = Document::new("transfer by slot");
+        let to = doc.add_component(Some("Destination"), 0).unwrap();
+        let kind = crate::FeatureKind::BodyTransfer { bodies: vec!["C".into(), "A".into()], from: 0, to, transform: crate::IDENTITY };
+        let id = doc.add_feature(kind, None).unwrap();
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 2., 3.)).unwrap();
+        let names = ["C".to_string(), "A".to_string()];
+        for slots in [&[2, 0][..], &[], &[1, usize::MAX]] {
+            let mut state = ModelState::default();
+            for name in ["A", "B", "C"] {
+                state.bodies.push(ModelBody::new(name.into(), block.clone(), 0));
+            }
+            let mut warning = None;
+            evaluate(&doc, &mut state, doc.feature(id).unwrap(), &names, slots, 0, to, crate::IDENTITY, &mut warning).unwrap();
+            assert!(warning.is_none());
+            let actual: Vec<_> = state.bodies.iter().map(|b| (b.name.as_str(), b.component, b.transferred)).collect();
+            assert_eq!(actual, [("A", to, true), ("B", 0, false), ("C", to, true)]);
+            assert!(state.bodies.iter().all(|b| b.body.same(&block)));
+        }
+    }
 
     #[test]
     fn a_transferred_coil_keeps_its_recorded_profile_frame() {
