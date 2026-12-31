@@ -671,6 +671,7 @@ fn editing_a_hole_picked_on_a_moved_lid_it_does_not_cut_keeps_it_there() {
     let hole = h.app.run("solid.hole", hole).unwrap()["feature"].as_u64().unwrap();
     h.settle();
     let (_, saved) = last_hole(&h);
+    assert!(saved.dist(Vec3::new(20.0, 15.0, 10.0)) < 1e-6, "placed where it enters the Block: {saved:?}");
     h.step(&json!({"call": "ui.editFeature", "params": {"feature": hole}})).unwrap();
     h.frames(3);
     let seeded = &h.app.dialog.as_ref().unwrap().inputs[0].items;

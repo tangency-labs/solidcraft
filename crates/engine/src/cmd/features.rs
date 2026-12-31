@@ -9419,8 +9419,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             Some((_, true)) if hardware.is_none() && !given("measure_from") && (given("depth") || given("cb_depth")) => {
                 (position, solidcraft_doc::HoleMeasure::Position)
             }
-            // Over another part's opening: placed on the face it enters.
-            Some((start, on_face)) if !given("measure_from") && (!on_face || hardware.is_some()) => {
+            // Over another part's opening, or with no depth to count: placed on the face it enters,
+            // where Edit Hole shows it.
+            Some((start, _)) if !given("measure_from") => {
                 crate::frames::move_pick(position, start);
                 (start, measure_from)
             }
