@@ -125,6 +125,9 @@ pub(super) const MOST_WORKERS: usize = 32;
 pub(super) fn workers() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        if crate::par::is_alone() {
+            return 1;
+        }
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
     }
     #[cfg(target_arch = "wasm32")]

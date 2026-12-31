@@ -3334,13 +3334,14 @@ fn overlap_or_past_rails(
 
 /// Whether a second thread can take the growth's first trial beside the named fill
 /// ([`build_setback_fill`]): not on wasm, with at least two threads, and without a token
-/// that counts or observes polls (an unjoined speculative trial would otherwise race on the
+/// that counts or observes polls, nor where the work is kept to one thread (an unjoined speculative trial would otherwise race on the
 /// shared fuel or poll total). Either way the result is the same.
 fn beside_threads(k: &Kernel) -> bool {
     !cfg!(target_arch = "wasm32")
         && !k
             .cancel_token()
             .is_some_and(crate::kernel::CancelToken::counts_polls)
+        && !solidcore_kernel::is_alone()
         && std::thread::available_parallelism().map_or(1, usize::from) >= 2
 }
 

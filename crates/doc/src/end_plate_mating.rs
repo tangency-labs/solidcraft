@@ -979,6 +979,9 @@ fn scan_threads() -> usize {
     if SERIAL_SCANS.get() {
         return 1;
     }
+    if kernel::is_alone() {
+        return 1;
+    }
     std::thread::available_parallelism().map_or(1, usize::from).clamp(1, SCAN_THREADS)
 }
 

@@ -1746,6 +1746,7 @@ fn judged_apart(
     certify: bool,
 ) -> Option<bool> {
     let fuel = crate::fuel::current();
+    let alone = solidcore::is_alone();
     std::thread::scope(|s| {
         // A thread the system refuses (the browser build has none) is a judge that cannot say:
         // the result goes to the level-2 check, as before there was a judge.
@@ -1758,10 +1759,10 @@ fn judged_apart(
                         })
                     })
                 };
-                match &stop {
+                solidcore::alone_if(alone, || match &stop {
                     Some(token) => crate::cancel::within(token, run),
                     None => run(),
-                }
+                })
             })
             .ok()?
             .join()

@@ -293,7 +293,7 @@ const MAX_OVERLAP_CHECKS: usize = 7;
 
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
-        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let cores = if kernel::is_alone() { 1 } else { std::thread::available_parallelism().map_or(1, usize::from) };
         #[cfg(test)]
         let cores = FORCED_CORES.get().unwrap_or(cores);
         let most = cores.saturating_sub(1).clamp(1, MAX_OVERLAP_CHECKS);
@@ -630,8 +630,12 @@ impl Pending {
 
     /// The second try of a feature its check refused, `made` on a thread of its own: it runs, is
     /// cancelled and is settled as a batch of one check. Cancelled, it leaves the results from
-    /// `from` on to be evaluated again. `None` when no thread could start.
+    /// `from` on to be evaluated again. `None` when no thread could start, or none is to
+    /// ([`kernel::is_alone`]).
     pub fn retry(from: usize, made: impl FnOnce() -> super::Primed + Send + 'static) -> Option<Arc<Pending>> {
+        if kernel::is_alone() {
+            return None;
+        }
         let cancel = Arc::new(CheckCancel::new());
         cancel.check_started();
         let pending =

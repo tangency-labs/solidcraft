@@ -139,6 +139,9 @@ pub struct DocumentWeld {
 /// How many welds are built at a time: half of the cores and at most 8, as a curved weld shares out
 /// its own joints, the rest left to the window.
 pub fn weld_workers() -> usize {
+    if solidcraft_kernel::is_alone() {
+        return 1;
+    }
     std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 8))
 }
 

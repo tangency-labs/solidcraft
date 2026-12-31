@@ -25,6 +25,9 @@ pub fn is_alone() -> bool {
 
 /// `f` on one thread, for work beside what a person does ([`solidcore_par::alone`]); what asks rayon
 /// for threads finds one. A kernel that starts threads of its own is not held to it.
+///
+/// `f` runs on another thread than the caller's: the caller's kernels, stop, watch and validation mode
+/// don't come along. `f` sets those it needs.
 pub fn alone<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     let f = || solidcore_par::alone(f);
     #[cfg(not(target_arch = "wasm32"))]
@@ -74,7 +77,8 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
             let watch = crate::watch::current();
             let held_heal = crate::tolerance_heal::held_current();
             let rigor = crate::rigor::rigor();
-            pool.install(|| {
+            let alone = is_alone();
+            let run = || {
                 kernels.within(|| {
                     crate::rigor::with_rigor(rigor, || {
                         crate::tolerance_heal::within_held(held_heal, || {
@@ -86,7 +90,8 @@ pub fn map_with_local_pools<T: Sync, R: Send>(items: &[T], max_threads: usize, f
                         })
                     })
                 })
-            })
+            };
+            pool.install(|| solidcore_par::alone_if(alone, run))
         })
     };
     #[cfg(target_arch = "wasm32")]
@@ -279,6 +284,8 @@ mod tests {
             on == Some(std::thread::current().id())
         });
         assert!(beside);
+        let on = alone(|| map_with_local_pools(&items, 8, |_| Ok((is_alone(), solidcore_par::threads()))));
+        assert!(on.iter().all(|got| matches!(got, Ok((true, 1)))), "a pool of an item's own is kept to one thread too");
         assert!(!is_alone());
     }
 

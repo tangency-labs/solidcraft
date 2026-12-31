@@ -1410,8 +1410,17 @@ fn most_idle() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+/// The most threads a call shares its items over: one within `solidcore_par::alone`.
+fn most_at_once() -> usize {
+    if solidcore::is_alone() {
+        1
+    } else {
+        most_idle()
+    }
+}
+
 /// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
-/// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
+/// on up to [`most_at_once`] threads, each running its calls as this thread's run (its fixes, its
 /// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
 /// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
 /// the system refuses a thread, the items run here in turn. On an error the items not yet
@@ -1428,7 +1437,7 @@ where
 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let n = items.len();
-    let workers = n.min(most_idle());
+    let workers = n.min(most_at_once());
     #[cfg(feature = "profile")]
     let force_serial = PROFILES.with(|p| p.borrow().is_some());
     #[cfg(not(feature = "profile"))]
@@ -1598,7 +1607,7 @@ where
         }
 
         let n = items.len();
-        let workers = n.min(most_idle());
+        let workers = n.min(most_at_once());
         #[cfg(feature = "profile")]
         let force_serial = PROFILES.with(|p| p.borrow().is_some());
         #[cfg(not(feature = "profile"))]

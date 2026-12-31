@@ -17,7 +17,7 @@ use solidcraft_doc::progress::{Progress, watch};
 use solidcraft_doc::{Document, Model, ModelState};
 use solidcraft_kernel::held_kernel::WorkKernel;
 
-use super::kernel_answers;
+use super::kernel_answers::{Asked, Built};
 use super::open_on_kernel::instead_of_moving;
 use super::open_saved_model::{edited, taken_ahead};
 use crate::Session;
@@ -29,9 +29,10 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct KernelTrial {
     kernel: WorkKernel,
     opened: Arc<Document>,
-    /// What it had when it was last found to be the design that was opened; `None` once a change
-    /// altered a shape.
-    shapes: Option<Arc<ModelState>>,
+    /// What solidcore builds of it.
+    shapes: Arc<ModelState>,
+    /// A change altered a shape since.
+    altered: bool,
     /// The design as last looked at, and since when it is as it is.
     seen: Arc<Document>,
     since: web_time::Instant,
@@ -75,8 +76,8 @@ impl Drop for Build {
 
 impl KernelTrial {
     pub(super) fn on(kernel: WorkKernel, s: &Session) -> KernelTrial {
-        let (opened, shapes) = (s.doc.clone(), Some(s.model.state()));
-        KernelTrial { kernel, seen: opened.clone(), opened, shapes, since: web_time::Instant::now(), build: None }
+        let (opened, shapes) = (s.doc.clone(), s.model.state());
+        KernelTrial { kernel, seen: opened.clone(), opened, shapes, altered: false, since: web_time::Instant::now(), build: None }
     }
 
     /// Whether the person altered a shape since the design was opened: a body more or less, or another
@@ -89,25 +90,23 @@ impl KernelTrial {
             }
             self.seen = doc.clone();
         }
-        let Some(before) = &self.shapes else { return true };
-        if Arc::ptr_eq(before, now) {
-            return false;
+        let before = &self.shapes;
+        if self.altered || Arc::ptr_eq(before, now) {
+            return self.altered;
         }
         if !edited(&self.opened, doc) {
             // Rebuilt by this version of the program, not changed.
-            self.shapes = Some(now.clone());
+            self.shapes = now.clone();
             return false;
         }
         let same = before.bodies.len() == now.bodies.len() && before.bodies.iter().zip(&now.bodies).all(|(a, b)| a.body.same_shape(&b.body));
-        if !same {
-            self.shapes = None;
-        }
-        !same
+        self.altered = !same;
+        self.altered
     }
 }
 
 impl Build {
-    fn start(kernel: &WorkKernel, opened: &Arc<Document>, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
+    fn start(trial: &KernelTrial, s: &Session, quality: DisplayQuality, wake: Wake) -> Option<Build> {
         /// Wakes the window once the outcome is there, or the build fell over.
         struct AtEnd(Arc<AtomicBool>, Wake);
         impl Drop for AtEnd {
@@ -118,8 +117,8 @@ impl Build {
         }
         let (progress, over) = (Arc::new(Progress::default()), Arc::new(AtomicBool::new(false)));
         let (send, outcome) = std::sync::mpsc::channel();
-        let (watched, kernel, of, here, validation) = (progress.clone(), kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
-        let opened = opened.clone();
+        let (watched, kernel, of, here, validation) = (progress.clone(), trial.kernel.clone(), s.doc.clone(), s.model.clone(), s.validation());
+        let (opened, shapes) = (trial.opened.clone(), trial.shapes.clone());
         let at_end = AtEnd(over.clone(), wake);
         let build = move || {
             // Dropped last: what the window finds then is final.
@@ -129,7 +128,7 @@ impl Build {
                 return;
             }
             let running = watched.clone();
-            let end = watch(running, || outcome_of(&kernel, &opened, &of, &here, validation, quality, &watched));
+            let end = watch(running, || outcome_of(&kernel, Built(&opened, &shapes), &of, &here, validation, quality, &watched));
             if let Some(end) = end.filter(|_| !watched.is_cancelled()) {
                 // The window let the build go: nobody asks.
                 let _ = send.send(end);
@@ -195,14 +194,16 @@ fn beside(job: Job) -> Result<(), String> {
 /// it was stopped. What an earlier build found of the design as it was `opened` is not found again.
 fn outcome_of(
     kernel: &WorkKernel,
-    opened: &Document,
+    opened: Built<'_>,
     of: &Document,
     here: &Model,
     validation: solidcraft_kernel::Validation,
     quality: DisplayQuality,
     watched: &Progress,
 ) -> Option<Outcome> {
-    if let Some(instead) = kernel_answers::of(kernel, opened, of) {
+    let state = here.state();
+    let asked = Asked { kernel, validation, opened, now: Built(of, &state) };
+    if let Some(instead) = asked.known() {
         return Some(Outcome::Stays(RunsOn::solidcore_instead(instead)));
     }
     let on = RunsOn::only(kernel.clone());
@@ -225,7 +226,7 @@ fn outcome_of(
     if let Some(Outcome::Stays(stays)) = &end
         && let Some(instead) = stays.instead_of()
     {
-        kernel_answers::keep(kernel, opened, of, instead);
+        asked.keep(instead);
     }
     end
 }
@@ -233,13 +234,21 @@ fn outcome_of(
 impl Session {
     /// Whether the design is still to be built on the designs' own kernel beside the window.
     pub fn kernel_trial_pending(&self) -> bool {
-        self.kernel_trial.is_some()
+        self.kernel_trial.is_some() || self.back_on_solidcore().is_some()
+    }
+
+    /// The kernel the design moved to, where Undo or Redo went to a step solidcore built. Nothing says
+    /// that it comes out on that kernel: it stays on solidcore, and is built there again beside the window.
+    fn back_on_solidcore(&self) -> Option<&WorkKernel> {
+        let on = &self.doc.runs_on;
+        self.moved_to.as_ref().filter(|_| on.name() == Some(WorkKernel::solidcore().name()) && on.instead_of().is_none())
     }
 
     /// Lets that build go, whether it runs or not: the design stays on solidcore until it is opened
     /// again, which tries again.
     pub fn cancel_kernel_trial(&mut self) {
         self.kernel_trial = None;
+        self.moved_to = None;
     }
 
     /// How far that build is, while it runs.
@@ -250,8 +259,13 @@ impl Session {
     /// For each of the window's frames: stops that build where the design was edited since it began, or
     /// while it runs and the person has something else built (`busy`). It begins again once the window
     /// is idle.
+    ///
+    /// Where Redo went to a step the designs' kernel built, there is nothing left to build.
     pub fn rest_kernel_trial(&mut self, busy: bool) {
         let doc = &self.doc;
+        if self.kernel_trial.as_ref().is_some_and(|trial| doc.runs_on.name() == Some(trial.kernel.name())) {
+            self.kernel_trial = None;
+        }
         if let Some(trial) = &mut self.kernel_trial
             && let Some(build) = &mut trial.build
         {
@@ -272,7 +286,12 @@ impl Session {
     pub fn tick_kernel_trial(&mut self, quality: DisplayQuality, pause: std::time::Duration, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
         self.settle_kernel_trial(false);
         if self.kernel_trial_held() {
-            return self.kernel_trial.as_ref().is_some_and(|trial| trial.shapes.is_none());
+            return self.kernel_trial.as_ref().is_some_and(|trial| trial.altered);
+        }
+        if self.kernel_trial.is_none()
+            && let Some(kernel) = self.back_on_solidcore().cloned()
+        {
+            self.kernel_trial = Some(KernelTrial { altered: true, ..KernelTrial::on(kernel, self) });
         }
         let Some(mut trial) = self.kernel_trial.take() else { return false };
         let altered = trial.altered(&self.doc, &self.model.state());
@@ -282,7 +301,7 @@ impl Session {
             return altered;
         }
         if trial.build.is_none() {
-            trial.build = Build::start(&trial.kernel, &trial.opened, self, quality, wake);
+            trial.build = Build::start(&trial, self, quality, wake);
             if trial.build.is_none() {
                 return false;
             }
@@ -304,26 +323,38 @@ impl Session {
         let Some(trial) = self.kernel_trial.as_ref() else { return };
         let Some(build) = trial.build.as_ref() else { return };
         let Ok(end) = build.ended(wait) else { return };
-        let on = RunsOn::only(trial.kernel.clone());
+        let kernel = trial.kernel.clone();
         self.kernel_trial = None;
         match end {
-            None => log::info!("the design stays on solidcore: its build on {} did not end", on.name().unwrap_or_default()),
-            Some(Outcome::Stays(runs_on)) => self.runs_from_now_on(&runs_on),
+            None => {
+                log::info!("the design stays on solidcore: its build on {} did not end", kernel.name());
+                self.moved_to = None;
+            }
+            Some(Outcome::Stays(runs_on)) => {
+                let was = self.doc.clone();
+                self.opened_on(runs_on);
+                self.steps_as_the_design(&was, false);
+            }
             Some(Outcome::Moves(moved)) => {
                 // It is no change of the user's: rows checked before stay checked.
                 let _ = self.keeping_row_checks(false, |s| {
-                    s.move_to_its_kernel(&on, *moved);
+                    s.move_to_its_kernel(kernel, *moved);
                     Ok(())
                 });
             }
         }
     }
 
-    fn move_to_its_kernel(&mut self, on: &RunsOn, moved: Moved) {
+    /// The design moves to `kernel`, as it is now: only that was built there. The undo and redo steps stay
+    /// on the kernel that built them, with what it built: Undo and Redo give back every body they gave before.
+    /// One of them that solidcore built is built on `kernel` once the design is back there
+    /// ([`Session::back_on_solidcore`]).
+    fn move_to_its_kernel(&mut self, kernel: WorkKernel, moved: Moved) {
         let clean = !self.document_differs();
-        self.runs_from_now_on(on);
-        // The steps' results are solidcore's bodies: taking a step evaluates it.
-        self.forget_step_evaluations();
+        let was = self.doc.clone();
+        let on = RunsOn::only(kernel.clone());
+        self.opened_on(on.clone());
+        self.moved_to = Some(kernel);
         if let Some(mut doc) = moved.doc {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
@@ -333,26 +364,17 @@ impl Session {
                 self.saved = self.doc.clone();
             }
         }
+        self.steps_as_the_design(&was, true);
         on.run(|| self.take_model(moved.model, moved.ahead.as_ref()));
     }
 
-    /// The design runs on `on` from now on, and so do its undo and redo steps and what it is compared
-    /// with to tell whether it is saved: it is no change of the design.
-    fn runs_from_now_on(&mut self, on: &RunsOn) {
-        // Steps share a design they did not change, by its address: they still do after.
-        let mut now = std::collections::HashMap::from([(Arc::as_ptr(&self.doc) as usize, None)]);
-        self.opened_on(on.clone());
-        let design = self.doc.clone();
-        now.insert(Arc::as_ptr(&design) as usize, None);
-        let steps = self.undo.iter_mut().chain(&mut self.redo).map(|step| &mut step.doc);
-        for doc in steps.chain(std::iter::once(&mut self.saved)) {
-            match now.get(&(Arc::as_ptr(doc) as usize)) {
-                Some(shared) => *doc = shared.clone().unwrap_or_else(|| design.clone()),
-                None => {
-                    let was = Arc::as_ptr(doc) as usize;
-                    Arc::make_mut(doc).runs_on = on.clone();
-                    now.insert(was, Some(doc.clone()));
-                }
+    /// The undo and redo steps that hold the design itself (a body hidden or shown), which `was` until
+    /// now, go with it; what they had built of it too, unless it is `built_anew`.
+    fn steps_as_the_design(&mut self, was: &Arc<Document>, built_anew: bool) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| Arc::ptr_eq(&step.doc, was)) {
+            step.doc = self.doc.clone();
+            if built_anew {
+                step.evaluated = None;
             }
         }
     }

@@ -1358,6 +1358,8 @@ fn context<'a>(
         freeform: opts.freeform,
         workers: match opts.threads {
             #[cfg(not(target_arch = "wasm32"))]
+            0 if solidcore_kernel::is_alone() => 1,
+            #[cfg(not(target_arch = "wasm32"))]
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             n => n,
         }

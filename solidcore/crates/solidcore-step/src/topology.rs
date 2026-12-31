@@ -299,7 +299,7 @@ fn readers() -> usize {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls()) {
+        if solidcore::is_alone() || solidcore_ops::cancel::current().is_some_and(|t| t.counts_polls()) {
             return 1;
         }
         std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_READERS))

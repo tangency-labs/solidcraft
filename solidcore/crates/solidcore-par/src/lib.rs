@@ -65,6 +65,15 @@ pub fn alone<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// `f` within [`alone`] where `alone` says so: for a thread that works for one that is.
+pub fn alone_if<R>(alone: bool, f: impl FnOnce() -> R) -> R {
+    if alone {
+        self::alone(f)
+    } else {
+        f()
+    }
+}
+
 /// Whether this thread is within [`alone`].
 #[must_use]
 pub fn is_alone() -> bool {
@@ -260,6 +269,10 @@ mod tests {
             assert_eq!(map("alone", &[0u8; 4], 4, |_| on()), [Some(here); 4]);
         });
         assert_eq!(*seen.lock().unwrap(), [here; 5]);
+        assert_eq!(
+            [true, false].map(|on| alone_if(on, is_alone)),
+            [true, false]
+        );
         assert!(!is_alone());
     }
     use std::sync::atomic::AtomicU32;
