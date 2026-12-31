@@ -214,11 +214,19 @@ fn a_part_stays_put_when_a_joined_body_leaves_and_nothing_geometry_changes() {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": "h", "body_name": "Post", "name": "FPost", "operation": "new"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}),
+    );
     run(&mut s, "component.from_bodies", json!({"bodies": ["Cap"]}));
     run(&mut s, "occurrence.ground", json!({"occurrence": "Cap:1", "grounded": false}));
     run(&mut s, "component.activate", json!({"component": "Cap"}));
-    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}),
+    );
     run(&mut s, "component.activate", json!({"component": 0}));
     run(
         &mut s,
@@ -243,11 +251,19 @@ fn a_part_stays_put_when_a_joined_body_leaves_and_nothing_geometry_changes() {
 fn a_part_stays_put_when_the_step_that_made_it_is_deleted() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Post", "name": "FPost", "operation": "new"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}),
+    );
     run(&mut s, "component.from_bodies", json!({"bodies": ["Cap"]}));
     run(&mut s, "occurrence.ground", json!({"occurrence": "Cap:1", "grounded": false}));
     run(&mut s, "component.activate", json!({"component": "Cap"}));
-    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}),
+    );
     run(&mut s, "component.activate", json!({"component": 0}));
     run(
         &mut s,
@@ -271,11 +287,19 @@ fn a_part_stays_put_when_the_step_that_made_it_is_deleted() {
 fn a_part_returns_after_body_transfer_is_switched_off_and_on_again() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Post", "name": "FPost", "operation": "new"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Cap", "name": "FCap", "operation": "new"}),
+    );
     run(&mut s, "component.from_bodies", json!({"bodies": ["Cap"]}));
     run(&mut s, "occurrence.ground", json!({"occurrence": "Cap:1", "grounded": false}));
     run(&mut s, "component.activate", json!({"component": "Cap"}));
-    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4, "width": 4, "height": 6, "corner": [42, 2, 10], "body_name": "Knob", "name": "FKnob", "operation": "new"}),
+    );
     run(&mut s, "component.activate", json!({"component": 0}));
     run(
         &mut s,

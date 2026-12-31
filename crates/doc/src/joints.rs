@@ -5584,6 +5584,85 @@ fn find_kept_still(doc: &Document, st: &ModelState) -> BTreeSet<u64> {
         .collect()
 }
 
+/// Whether `side`'s named face is found on a body that is no longer in the side's own component.
+fn face_left_its_part<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    side: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> bool {
+    let Ok(comp) = component_of(doc, side.occurrence) else { return false };
+    face::owner(doc, st, comp, side, bodies_for).is_some_and(|owner| owner != comp)
+}
+
+/// Whether a solve can still move `occ`.
+fn occurrence_can_move(doc: &Document, occ: u64) -> bool {
+    occ != 0 && doc.occurrences.iter().any(|o| o.id == occ && !o.grounded)
+}
+
+/// Frames that keep a joint where it is when one moving side's face has left that part, or
+/// `None` when both sides still read a face that moves with them.
+fn held_away_frames<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    st: &ModelState,
+    j: &Joint,
+    fa: Mat,
+    fb: Mat,
+    q: &[f64],
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<JointFrames> {
+    let a_away = occurrence_can_move(doc, j.a.occurrence) && face_left_its_part(doc, st, &j.a, bodies_for);
+    let b_away = occurrence_can_move(doc, j.b.occurrence) && face_left_its_part(doc, st, &j.b, bodies_for);
+    if !a_away && !b_away {
+        return None;
+    }
+    let link = link_of(j, q);
+    let world_a = occurrence_world(doc, j.a.occurrence);
+    let world_b = occurrence_world(doc, j.b.occurrence);
+    let stored_a = j.offset_frame_a(fa);
+    if a_away && b_away {
+        let held = mat_inverse(&world_a).map(|inv| mat_mul(&inv, &world_b)).and_then(|held| mat_inverse(&link).map(|inv| mat_mul(&held, &inv)))?;
+        return Some(JointFrames::new(held, IDENTITY));
+    }
+    if a_away {
+        let key = held_away_key(doc, j, &j.a, bodies_for)?;
+        if let Some(Ok(found)) = st.origin_frames.get(&key.0, &key.1) {
+            return Some(JointFrames::new(found, fb));
+        }
+        // B * fb = A * stored_a * link  =>  stored_a = inv(A) * B * fb * inv(link)
+        let stored = mat_inverse(&world_a)
+            .map(|inv| mat_mul(&inv, &world_b))
+            .map(|rel| mat_mul(&rel, &fb))
+            .and_then(|at| mat_inverse(&link).map(|inv| mat_mul(&at, &inv)))?;
+        st.origin_frames.put(key.0, Ok(stored), key.1);
+        return Some(JointFrames::new(stored, fb));
+    }
+    let key = held_away_key(doc, j, &j.b, bodies_for)?;
+    if let Some(Ok(found)) = st.origin_frames.get(&key.0, &key.1) {
+        return Some(JointFrames::new(stored_a, found));
+    }
+    // stored_b = inv(B) * A * stored_a * link
+    let stored = mat_inverse(&world_b).map(|inv| mat_mul(&inv, &world_a)).map(|rel| mat_mul(&rel, &stored_a)).map(|at| mat_mul(&at, &link))?;
+    st.origin_frames.put(key.0, Ok(stored), key.1);
+    Some(JointFrames::new(stored_a, stored))
+}
+
+fn held_away_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
+    doc: &Document,
+    j: &Joint,
+    side: &JointOrigin,
+    bodies_for: &impl Fn(u64) -> B,
+) -> Option<((String, u64, Vec<u64>), Vec<solidcraft_kernel::Body>)> {
+    let comp = component_of(doc, side.occurrence).ok()?;
+    let mut bodies = Vec::new();
+    let mut kept = Vec::new();
+    for b in bodies_for(comp) {
+        bodies.push(b.geometry_key().unwrap_or(0));
+        kept.push(b.body.clone());
+    }
+    Some(((format!("held-away:{}:{:?}", j.id, side.snap), side.occurrence, bodies), kept))
+}
+
 /// Lay out the joint graph: the spanning tree out from the fixed occurrences (the root, grounded
 /// ones; with neither involved, the first joint's A side or the joined part it sits in) and the
 /// joints left over, which close loops. Joints whose origins can't be resolved go to `sol.errors`;
@@ -5653,7 +5732,12 @@ fn build<'a>(
         }
         match (resolve(&j.a), resolve(&j.b)) {
             (Ok(fa), Ok(fb)) => {
-                frames.insert(j.id, JointFrames::new(j.offset_frame_a(fa), fb));
+                // A face that left a part the joint can still move is no longer fixed on that
+                // part. Reading it again in the part's new place slides the part by the same
+                // gap on every solve (#45205). Keep the frame that holds the pose the part
+                // already has, and let the other side's face still move it.
+                let held = held_away_frames(doc, st, j, fa, fb, vals.get(&j.id).map(Vec::as_slice).unwrap_or(&[]), &bodies_for);
+                frames.insert(j.id, held.unwrap_or_else(|| JointFrames::new(j.offset_frame_a(fa), fb)));
             }
             (Err(e), _) | (_, Err(e)) => {
                 sol.errors.push((j.id, j.name.clone(), e.to_string()));
