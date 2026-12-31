@@ -27,7 +27,7 @@ crates/solidcore-kernel/src/error/blend/removal.rs	blend::fillet_exact::class	1
 crates/solidcore-kernel/src/error/intersect.rs	intersect::surface_intersector::sphere_span	4
 crates/solidcore-kernel/src/error/nurbs.rs	geom::geom_utility::p2	1
 crates/solidcore-kernel/src/error/nurbs.rs	nurbs::b_spline_surface::p1	1
-crates/solidcore-kernel/src/eval/pcurve.rs	mass::loop_area	2
+crates/solidcore-kernel/src/eval/pcurve.rs	mass::loop_area	1
 crates/solidcore-kernel/src/geom/a_object.rs	curve::curve::p5	1
 crates/solidcore-kernel/src/geom/a_object.rs	nurbs::math	3
 crates/solidcore-kernel/src/geom/a_object.rs	surface::surface::p1	1
@@ -229,7 +229,7 @@ crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology	1
 crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology::face::p2	1
 crates/solidcore-kernel/src/surface/surface_cache/face_context.rs	topology::face::p4	1
 crates/solidcore-kernel/src/sweep/section_blend.rs	query::api_queries	2
-crates/solidcore-kernel/src/sweep/section_blend.rs	topology	6
+crates/solidcore-kernel/src/sweep/section_blend.rs	topology	3
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edge	2
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edgeuse	1
 crates/solidcore-kernel/src/sweep/section_blend.rs	topology::edgeuse::p1	1

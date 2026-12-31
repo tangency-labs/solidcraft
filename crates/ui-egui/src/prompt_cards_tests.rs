@@ -636,7 +636,7 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
 /// Enter, not the Browser, which would open (activate) the row it last had the keyboard on
 /// (#26051). Returns the harness once Enter is in, for the caller's checks.
 fn delete_row_with_keys(mut h: Harness, row: &str) -> Harness {
-    assert!(h.app.preferences.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
+    assert!(h.app.preferences.navigation.browser_arrow_keys, "the Browser takes the arrow keys and Enter by default");
     h.frames(3);
     assert!(scenario::handle_at(row).is_some(), "no {row}");
     h.step(&json!({"click": {"handle": row}})).unwrap();
