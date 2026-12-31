@@ -2392,7 +2392,50 @@ pub fn find_profiles(sk: &Sketch) -> Vec<Profile> {
 /// [`find_profiles`] with the drawn curves alone: no construction line or centerline is tried as a
 /// missing side.
 pub fn find_profiles_without_closing_lines(sk: &Sketch) -> Vec<Profile> {
-    search_without_closing_lines(sk, MAX_EDGES, true, true).profiles
+    search_without_closing_lines(sk, MAX_EDGES, true, true, shown_area).profiles
+}
+
+/// How far apart two areas may be that only rounding told apart when areas were summed about the origin:
+/// this share of the area, and [`FAR_ROUNDING`] of the square of its distance from there.
+const SAME_AREA: f64 = 1e-9;
+const FAR_ROUNDING: f64 = 1e-14;
+
+/// The runs of `profiles`, the list of [`find_profiles`] for `sk`, with the same first curve and the same
+/// area up to rounding: only within one can [`profile_numbers_up_to_0_61`] move a profile.
+pub fn runs_of_one_size(sk: &Sketch, profiles: &[Profile]) -> Vec<std::ops::Range<usize>> {
+    let first_curve = first_outer_curve(sk);
+    let rounding = |p: &Profile| {
+        let b = p.region.bounds();
+        let far = if b.is_empty() { 0.0 } else { b.min.x.abs().max(b.max.x.abs()).max(b.min.y.abs()).max(b.max.y.abs()) };
+        SAME_AREA * p.area.abs() + FAR_ROUNDING * far * far
+    };
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, pair) in profiles.windows(2).enumerate() {
+        let [p, q] = pair else { continue };
+        if first_curve(p) != first_curve(q) || (p.area - q.area).abs() > rounding(p).max(rounding(q)) {
+            continue;
+        }
+        match runs.last_mut().filter(|run| run.end == i + 1) {
+            Some(run) => run.end = i + 2,
+            None => runs.push(i..i + 2),
+        }
+    }
+    runs
+}
+
+/// For each number a profile had in the list up to 0.61, its number in the list of
+/// [`find_profiles`], for the numbers an older design saved. Profiles on the same first curve are
+/// listed largest first, and of equal ones, as a circle's halves on a line through its centre, only
+/// the rounding of their areas said which came first: the areas were summed about the sketch's
+/// origin then, and [`Profile::area`] is summed about the loop's own start (#16276).
+pub fn profile_numbers_up_to_0_61(sk: &Sketch) -> Vec<usize> {
+    let now = find_profiles(sk);
+    let then = search_listed_by(sk, MAX_EDGES, true, true, area_about_origin).profiles;
+    let same = |a: &Profile, b: &Profile| a.area.to_bits() == b.area.to_bits() && a.outer_curves == b.outer_curves && a.region == b.region;
+    then.iter()
+        .enumerate()
+        .map(|(n, old)| if now.get(n).is_some_and(|p| same(p, old)) { n } else { now.iter().position(|p| same(p, old)).unwrap_or(n) })
+        .collect()
 }
 
 /// The profiles of a sketch, and whether some were possibly left out.
@@ -2499,8 +2542,26 @@ fn closing_line_candidates(sk: &Sketch) -> Vec<usize> {
     candidates.into_iter().filter(|(_, (a, b))| meets_loose_end(*a) && meets_loose_end(*b)).map(|(i, _)| i).collect()
 }
 
+/// The area profiles on the same first curve are listed by, largest first.
+type ListingArea = fn(&Profile) -> f64;
+
+fn shown_area(p: &Profile) -> f64 {
+    p.area
+}
+
+/// The area as it was summed up to 0.61, about the sketch's origin: only its rounding differs from
+/// [`Profile::area`], and the order of the sum is part of that.
+fn area_about_origin(p: &Profile) -> f64 {
+    let about_origin = |l: &Loop2| l.segs.iter().map(Seg2::area_term).sum::<f64>().abs();
+    about_origin(&p.region.outer) - p.region.holes.iter().map(about_origin).sum::<f64>()
+}
+
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
-    let first = search_without_closing_lines(sk, max_edges, split, cached);
+    search_listed_by(sk, max_edges, split, cached, shown_area)
+}
+
+fn search_listed_by(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+    let first = search_without_closing_lines(sk, max_edges, split, cached, listing);
     if !first.profiles.is_empty() {
         return first;
     }
@@ -2518,7 +2579,7 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
             c.centerline = false;
         }
     }
-    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached);
+    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached, listing);
     let candidate_ids: std::collections::HashSet<&str> = candidates.iter().filter_map(|&ci| sk.curves.get(ci).map(|c| c.id.as_str())).collect();
     let profiles: Vec<Profile> = retry
         .profiles
@@ -2528,14 +2589,14 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
     ProfileSearch { incomplete: first.incomplete || retry.incomplete, profiles }
 }
 
-fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
-    let (found, touched, crowded) = search_touching(sk, max_edges, split, cached, true);
+fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea) -> ProfileSearch {
+    let (found, touched, crowded) = search_touching(sk, max_edges, split, cached, listing, true);
     if !touched {
         return found;
     }
     // The whole sketch again, not only the curves beside the touch: with one area left out and another
     // kept, an extrusion of all of them would leave the one out without a message.
-    let (crossing, ..) = search_touching(sk, max_edges, split, cached, false);
+    let (crossing, ..) = search_touching(sk, max_edges, split, cached, listing, false);
     let clear = !crowded && found.profiles.iter().all(|p| corners_fit(&p.region)) && nothing_lost(&found.profiles, &crossing.profiles);
     if clear { found } else { crossing }
 }
@@ -2611,7 +2672,7 @@ fn corners_fit(region: &Region2) -> bool {
 /// beside the end of a chord ([`touch_same_way`]). Without it such a touch is taken for a crossing, and the
 /// areas beside it are left out. Also says whether there was such a touch, and whether two were too near
 /// each other to be told apart ([`Island::crowded`]).
-fn search_touching(sk: &Sketch, max_edges: usize, split: bool, cached: bool, touching: bool) -> (ProfileSearch, bool, bool) {
+fn search_touching(sk: &Sketch, max_edges: usize, split: bool, cached: bool, listing: ListingArea, touching: bool) -> (ProfileSearch, bool, bool) {
     /// Puts the setting back, also when the search panics.
     struct Before(bool);
     impl Drop for Before {
@@ -2641,7 +2702,7 @@ fn search_touching(sk: &Sketch, max_edges: usize, split: bool, cached: bool, tou
             island
         })
         .collect();
-    let search = ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found) };
+    let search = ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), profiles: assemble(sk, &found, listing) };
     (search, found.iter().any(|i| i.touched), found.iter().any(|i| i.crowded))
 }
 
@@ -4699,7 +4760,7 @@ fn polyline_through(seg: &Seg2, ends: &[Vec2], tol: f64) -> (Vec<Vec2>, Vec<f64>
 
 /// Nest the loops of every island into profiles: a loop inside a loop of another connected
 /// component (from any island) becomes a hole of the innermost one containing it.
-fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
+fn assemble(sk: &Sketch, islands: &[Arc<Island>], listing: ListingArea) -> Vec<Profile> {
     // The loops in the order one search over the whole sketch finds them, so ties in nesting and
     // ordering go the same way: whole circles in sketch order, then the traced faces in the order
     // of their first edge (edges follow the curves in sketch order).
@@ -4848,12 +4909,17 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
             }
         })
         .collect();
-    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
-    let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
-    let mut keyed: Vec<(usize, Profile)> = out.into_iter().map(|p| (first_curve(&p), p)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.area.total_cmp(&a.1.area)));
+    let first_curve = first_outer_curve(sk);
+    let mut keyed: Vec<((usize, f64), Profile)> = out.into_iter().map(|p| ((first_curve(&p), listing(&p)), p)).collect();
+    keyed.sort_by(|(a, _), (b, _)| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
     let out: Vec<Profile> = keyed.into_iter().map(|x| x.1).collect();
     out
+}
+
+/// The first of a profile's outer curves in sketch order, which its place goes by before its area.
+fn first_outer_curve(sk: &Sketch) -> impl Fn(&Profile) -> usize {
+    let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+    move |p| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]
@@ -7596,7 +7662,7 @@ mod tests {
         let tie_second_id = push_loop(&mut sk, rect_loop(430.0, 0.0, 460.0, 20.0), 1, 0);
         let tie_child_id = push_loop(&mut sk, rect_loop(438.0, 8.0, 442.0, 12.0), 1, 0);
 
-        let got = assemble(&sk, &islands);
+        let got = assemble(&sk, &islands, shown_area);
         let want = assemble_naive(&sk, &islands);
         assert_same(&got, &want);
 
@@ -7622,7 +7688,7 @@ mod tests {
             touch_points: Vec::new(),
             crowded: false,
         }));
-        assert_same(&assemble(&sk, &with_nan), &assemble_naive(&sk, &with_nan));
+        assert_same(&assemble(&sk, &with_nan, shown_area), &assemble_naive(&sk, &with_nan));
     }
 
     /// `merge_regions()` and `without_repeats()` match their naive O(N^2)/O(S^2) references
@@ -7699,6 +7765,68 @@ mod tests {
         // circular hole), and merged 10x5 rectangle.
         assert_eq!(got_mixed.len(), 4);
         assert_eq!(got_mixed.iter().filter(|r| r.holes.len() == 1).count(), 3);
+    }
+
+    /// A circle on the middle of a face's lower side makes two halves of the same size there, inside
+    /// the face and below it. Number 1 of a design saved before 0.62 is the half inside the face
+    /// (#16276), whose slot it cuts; the list itself starts with the half below.
+    #[test]
+    fn numbers_of_equal_halves_up_to_0_61_are_found_again() {
+        let sk: Sketch = serde_json::from_str(r#"{"constraints":[],"counters":{"c":1,"j":1,"k":3,"l":4,"p":5},"curves":[{"a":1,"b":2,"construction":false,"id":"l1","type":"line"},{"a":1,"b":3,"construction":false,"id":"l2","type":"line"},{"a":2,"b":4,"construction":false,"id":"l3","type":"line"},{"a":3,"b":4,"construction":false,"id":"l4","type":"line"},{"c":6,"construction":false,"id":"c1","r":1.25,"type":"circle"}],"points":[{"fixed":true,"id":"origin","pos":[0.0,0.0]},{"fixed":true,"id":"p1","pos":[7.100000000000528,2.0]},{"fixed":true,"id":"p2","pos":[7.100000000000528,10.0]},{"fixed":true,"id":"p3","pos":[-6.949999999996385,2.0]},{"fixed":true,"id":"p4","pos":[-6.949999999996385,10.0]},{"fixed":false,"id":"p5","pos":[0.07500000000207141,2.0]},{"fixed":false,"id":"c1.center","pos":[0.07500000000207141,2.0]}]}"#).unwrap();
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 3);
+        let half = 0.5 * PI * 1.25 * 1.25;
+        assert!(profiles[1..].iter().all(|p| (p.area - half).abs() < 1e-9 && p.outer_curves == ["l2", "c1"]));
+        let up = 4.0 * 1.25 / (3.0 * PI);
+        assert!((profiles[1].centroid.y - (2.0 - up)).abs() < 1e-3, "{:?}", profiles[1].centroid);
+        assert!((profiles[2].centroid.y - (2.0 + up)).abs() < 1e-3, "{:?}", profiles[2].centroid);
+        assert_eq!(profile_numbers_up_to_0_61(&sk), [0, 2, 1]);
+    }
+
+    /// Equal circles in a row on one line are listed in the order they were drawn, one side of the
+    /// line after the other (#16276). Up to 0.61 the rounding of areas summed about the origin gave
+    /// them another order.
+    #[test]
+    fn equal_circles_on_a_line_are_listed_as_drawn() {
+        let centres = [0.0, 27.5, 55.0, 82.5, 110.0];
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(-20.0, -40.0), Vec2::new(130.0, -40.0), None, None, Some("l1")).unwrap();
+        for x in centres {
+            sk.add_circle(Vec2::new(x, -40.0), 10.0, None, None).unwrap();
+        }
+        let row = |profiles: &[Profile]| profiles.iter().map(|p| (p.centroid.x * 2.0).round() / 2.0).collect::<Vec<f64>>();
+        let now = find_profiles(&sk);
+        // The halves on one side of the line first, then those on the other.
+        let drawn = [centres, centres].concat();
+        assert_eq!(row(&now), drawn);
+        let old = profile_numbers_up_to_0_61(&sk);
+        let mut every = old.clone();
+        every.sort_unstable();
+        assert_eq!(every, (0..10).collect::<Vec<usize>>());
+        let then: Vec<Profile> = old.iter().map(|n| now[*n].clone()).collect();
+        assert_ne!(row(&then), drawn);
+    }
+
+    /// The numbers older designs saved are looked up among the areas the list has now, also where a
+    /// circle touches the ellipse it is drawn in (#43948): the list by the old areas keeps the same ones.
+    #[test]
+    fn numbers_up_to_0_61_are_of_the_same_areas_beside_a_touch() {
+        for k in 0..40 {
+            let (sin, cos) = cad_geom::det::sin_cos(0.2 + 0.0005 * f64::from(k));
+            let at = Vec2::new(25.0 * cos, 15.0 * sin);
+            let inward = Vec2::new(-15.0 * cos, -25.0 * sin).normalized().unwrap();
+            let mut sk = Sketch::new();
+            let (c, m) = (sk.add_point(Vec2::ZERO, None).unwrap(), sk.add_point(Vec2::new(25.0, 0.0), None).unwrap());
+            sk.add_curve(CurveKind::Ellipse { c, m, r: 15.0 }, None).unwrap();
+            sk.add_circle(at + inward * 5.0, 5.0, None, None).unwrap();
+            let now = find_profiles(&sk);
+            let then = search_listed_by(&sk, MAX_EDGES, true, true, area_about_origin).profiles;
+            assert_eq!((now.len(), then.len()), (2, 2), "touch {k}");
+            let numbers = profile_numbers_up_to_0_61(&sk);
+            for (old, number) in then.iter().zip(&numbers) {
+                assert_eq!((old.area.to_bits(), &old.region), (now[*number].area.to_bits(), &now[*number].region), "touch {k}: {numbers:?}");
+            }
+        }
     }
 
     /// A circle drawn twice at one place is one region far from the origin too (#5543): the two
@@ -8642,7 +8770,7 @@ mod tests {
                     island
                 })
                 .collect();
-            assemble(sk, &found)
+            assemble(sk, &found, shown_area)
         }
 
         /// Whether `cache` has `key`, checking that it answers `island`; puts it when not.

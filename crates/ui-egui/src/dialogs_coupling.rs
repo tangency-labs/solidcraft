@@ -160,7 +160,7 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
     let joint_b = Field::choice("cp_b", role_b, &mut pos_b, &labels_b);
     let radius_row = |host: &mut H, i, id, label, value: &mut String| {
         if let Some(radius) = picked_radius(s, inputs, i) {
-            let text = format!("{} mm  ({})", trim(radius), solidcraft_ui_text::tr_label("picked"));
+            let text = picked_text(s, radius);
             host.show([Field::value(id, label, &text)])
         } else if pick(inputs, i).is_some() {
             host.show([Field::value(id, label, solidcraft_ui_text::tr_label("not a round face"))])
@@ -214,6 +214,13 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
 }
 
 /// A number without trailing zeros.
+/// A radius read off a picked face (mm), as its row shows it: in the design's unit, as the row
+/// takes one typed.
+pub(crate) fn picked_text(s: &Session, radius: f64) -> String {
+    let radius = crate::length_input::shown(&s.doc, (radius * 1e4).round() / 1e4);
+    format!("{radius}  ({})", solidcraft_ui_text::tr_label("picked"))
+}
+
 pub(crate) fn trim(v: f64) -> String {
     let s = format!("{v:.4}");
     let s = s.trim_end_matches('0').trim_end_matches('.');

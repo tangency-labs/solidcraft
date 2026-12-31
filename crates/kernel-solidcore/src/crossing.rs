@@ -64,7 +64,7 @@ pub(crate) fn record_of(cell: &HeldCell) -> Result<Option<(Brep, Vec<NotKept>)>>
 
 /// A kernel's failure to write or read a body, a stop kept as one: it says nothing of the body.
 pub(crate) fn failed(e: BackendError) -> KernelError {
-    match e {
+    match e.into_kind() {
         e @ BackendError::Cancelled(_) => KernelError::Stopped(e.to_string()),
         e => e.into(),
     }

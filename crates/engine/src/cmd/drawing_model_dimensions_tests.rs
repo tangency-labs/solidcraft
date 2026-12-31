@@ -435,6 +435,35 @@ fn a_body_the_view_leaves_out_is_skipped_as_not_drawn() {
     assert!(why.contains("doesn't draw that part: its source draws only the occurrences it chose"), "{why}");
 }
 
+/// A part whose occurrence the view hides brings in none of its sizes (#44553): the features of both
+/// boxes are the design's own, so nothing but the view tells them apart. A view that chooses the
+/// visible part instead of hiding the other brings in the same two.
+#[test]
+fn a_part_hidden_in_the_view_brings_in_no_dimensions() {
+    let path = |s: &Session, body: &str| s.doc.first_path(s.doc.model_body_component(s.model.state().body(body).unwrap()));
+    for hides in [true, false] {
+        // Its own drawing each time: a dimension it already shows isn't brought in again.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Visible"}));
+        run(&mut s, "solid.box", json!({"length": 90, "width": 20, "height": 70, "corner": [5, -25, 5], "operation": "new", "body_name": "Hidden"}));
+        run(&mut s, "component.from_bodies", json!({"bodies": ["Visible", "Hidden"]}));
+        let (visible, hidden) = (path(&s, "Visible"), path(&s, "Hidden"));
+        let set = if hides { json!({"hide": [hidden]}) } else { json!({"source": {"occurrences": [visible]}}) };
+        let front = view(&mut s, json!("front"), [150.0, 150.0]);
+        run(&mut s, "drawing.view.edit", json!({"view": front, "set": set}));
+        let reply = brought(&mut s, &front, json!({}));
+        let mut read = added(&mut s, &reply);
+        read.sort_by(|a, b| a.0.cmp(&b.0));
+        assert!(
+            matches!(read.as_slice(), [(h, high), (l, long)] if h == "Height" && l == "Length" && near(*high, 80.0) && near(*long, 100.0)),
+            "{set}: {reply}"
+        );
+        let mut left = skipped_for(&reply, "not_drawn");
+        left.sort();
+        assert_eq!(left, ["Height", "Length", "Width"], "{set}: {reply}");
+    }
+}
+
 /// Whether `reply` brought in the plate's sketch's two dimensions, `width` reading 100 and `height` 60,
 /// as a top view of the plate reads them.
 fn brought_the_plates_two(s: &mut Session, reply: &Value, [width, height]: &[String; 2]) -> bool {
@@ -720,6 +749,132 @@ fn a_circle_built_off_its_sketchs_plane_and_a_centre_distance_come_in() {
     // Again: each is shown already, so nothing comes in twice.
     let again = brought(&mut s, &top, json!({"sketch": "Flange"}));
     assert!(added(&mut s, &again).is_empty() && skipped_for(&again, "already_shown").len() == want.len(), "{again}");
+}
+
+/// A slot's overall length and width dimensioned on sketch `name` at height `z`, `length` over all
+/// and `width` across, about the origin: the ids of the two dimensions.
+fn dimensioned_slot(s: &mut Session, name: &str, z: f64, length: f64, width: f64) -> [String; 2] {
+    run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+    let slot = run(s, "sketch.slot.overall", json!({"p0": [-length / 2.0, 0], "p1": [length / 2.0, 0], "width": width}))["curves"].clone();
+    let (sides, ends) = ([slot[0].clone(), slot[2].clone()], [slot[1].clone(), slot[3].clone()]);
+    run(s, "sketch.dimension", json!({"entities": ends, "far": ends}));
+    run(s, "sketch.dimension", json!({"entities": sides}));
+    run(s, "sketch.finish", json!({}));
+    dimensions_of(s, name).try_into().unwrap()
+}
+
+/// #39050: a sleeve lofted from a slot 51 by 44 to one 66 by 10 at 103, with a bore lofted from 45
+/// by 38 to 60 by 4. In the top view each of the four slots shows as it is printed: its overall
+/// length, between the outermost points of its two round ends, and its width. The front view, which
+/// sees the slots edge-on, takes none of them.
+#[test]
+fn a_lofted_slots_overall_length_and_width_come_in() {
+    let mut s = Session::default();
+    let mut want = Vec::new();
+    for (names, sizes, operation) in
+        [(["OuterBottom", "OuterTop"], [(51.0, 44.0), (66.0, 10.0)], "new"), (["InnerBottom", "InnerTop"], [(45.0, 38.0), (60.0, 4.0)], "cut")]
+    {
+        for ((name, (length, width)), z) in names.into_iter().zip(sizes).zip([0.0, 103.0]) {
+            let [overall, across] = dimensioned_slot(&mut s, name, z, length, width);
+            want.extend([(overall, length), (across, width)]);
+        }
+        run(&mut s, "solid.loft", json!({"sections": names.map(|name| json!({"sketch": name})), "operation": operation}));
+    }
+    let front = view(&mut s, json!("front"), [300.0, 180.0]);
+    let reply = brought(&mut s, &front, json!({}));
+    assert_eq!((reply["added"].clone(), skipped_for(&reply, "not_face_on").len()), (json!([]), want.len()), "{reply}");
+
+    let top = view(&mut s, json!("top"), [120.0, 180.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    // In timeline order, then each sketch's own, as the slots were made.
+    let read = added(&mut s, &reply);
+    assert_eq!(read.len(), want.len(), "{read:?} {reply}");
+    assert!(read.iter().zip(&want).all(|(got, want)| got.0 == want.0 && near(got.1, want.1)), "{read:?} {want:?}");
+}
+
+/// A slanted slot's overall length comes in along the slot, from edges a feature made off the
+/// sketch's plane: a slot from (20, 20) to (50, 60), 50 over all along (0.6, 0.8), drawn on the
+/// underside of a plate 10 thick and joined to it as a boss 20 tall, has its round ends' edges at 10
+/// and 20 only.
+#[test]
+fn a_slanted_slot_built_off_its_sketchs_plane_brings_in_its_overall_length() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Slot"}));
+    let slot = run(&mut s, "sketch.slot.overall", json!({"p0": [20, 20], "p1": [50, 60], "width": 10}))["curves"].clone();
+    let ends = [slot[1].clone(), slot[3].clone()];
+    run(&mut s, "sketch.dimension", json!({"entities": ends, "far": ends}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "join", "targets": ["Plate"]}));
+    let [overall]: [String; 1] = dimensions_of(&s, "Slot").try_into().unwrap();
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 1 && read[0].0 == overall && near(read[0].1, 50.0), "{read:?} {reply}");
+}
+
+/// A slot's overall length is read on the slot's own edges only: a body made from another sketch, with
+/// round ends of the same size in line with the slot's, gives none, so the dimension is skipped, and
+/// comes in once the slot itself is built.
+#[test]
+fn a_slot_does_not_take_its_overall_length_from_another_sketchs_body() {
+    let mut s = Session::default();
+    let [overall, across] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    dimensioned_slot(&mut s, "Other", 30.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Other", "distance": 5, "body_name": "Other"}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    assert_eq!((reply["added"].clone(), skipped_for(&reply, "not_found")), (json!([]), vec![overall.clone(), across.clone()]), "{reply}");
+
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 5, "body_name": "Slot"}));
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 2 && read[0].0 == overall && near(read[0].1, 50.0) && read[1].0 == across && near(read[1].1, 10.0), "{read:?} {reply}");
+    let kind = run(&mut s, "drawing.dimension.inspect", json!({"dimension": reply["added"][0]["dimension"]}))["record"]["kind"].clone();
+    assert_eq!([&kind["linear"]["a"]["body"], &kind["linear"]["b"]["body"]], [&json!("Slot"), &json!("Slot")], "{kind}");
+}
+
+/// The edges of a body the view leaves out don't stand in the way of the slot it draws: a slot built
+/// twice, 5 tall and from 0 to 20 with its foot in a plate 10 thick, so its drawn edges are at 10 and
+/// 20 and the left-out body's, at 0 and 5, are nearer the sketch. With both left out it is not drawn.
+/// A block away from the slot stays in the view, which can't leave out everything.
+#[test]
+fn a_slots_overall_length_comes_in_beside_a_body_the_view_leaves_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 200, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
+    let [overall, _] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "operation": "join", "targets": ["Plate"]}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 5, "operation": "new", "body_name": "Low"}));
+    let block = json!({"length": 10, "width": 10, "height": 10, "center": [90, 90, 25], "operation": "new", "body_name": "Block"});
+    run(&mut s, "solid.box", block);
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let hide = |s: &mut Session, bodies: &[&str]| {
+        let bodies: Vec<Value> = bodies.iter().map(|body| json!({"path": [], "body": body})).collect();
+        run(s, "drawing.view.edit", json!({"view": top, "set": {"hide_bodies": bodies}}));
+    };
+    hide(&mut s, &["Low", "Plate"]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    assert!(skipped_for(&reply, "not_drawn").contains(&overall), "{reply}");
+    hide(&mut s, &["Low"]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Slot"}));
+    let read = added(&mut s, &reply);
+    assert!(read.iter().any(|(name, value)| *name == overall && near(*value, 50.0)), "{read:?} {reply}");
+}
+
+/// A section view takes no outermost point of a round end, so a slot's overall length is skipped there
+/// with that reason, though the section sees the sketch face on.
+#[test]
+fn a_section_view_skips_a_slots_overall_length() {
+    let mut s = Session::default();
+    let [overall, _] = dimensioned_slot(&mut s, "Slot", 0.0, 50.0, 10.0);
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "distance": 20, "body_name": "Slot"}));
+    let front = view(&mut s, json!("front"), [100.0, 100.0]);
+    let line = json!({"kind": "full", "points": [[-40, 10], [40, 10]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": front, "line": line, "place": {"at": [100, 180]}}))["view"].clone();
+    let reply = brought(&mut s, &section, json!({"sketch": "Slot"}));
+    assert_eq!(skipped_for(&reply, "not_supported"), [overall], "{reply}");
+    let why = reply["skipped"].as_array().unwrap().iter().find(|k| k["reason"] == "not_supported").unwrap()["why"].as_str().unwrap().to_string();
+    assert!(why.contains("section view"), "{why}");
 }
 
 /// The plate of #39134: 80 x 50 x 12 from the sketch `Plate` on XY with a ⌀20 hole at (40, 25), and a

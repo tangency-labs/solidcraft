@@ -49,8 +49,6 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
-    "Alt+Left",
-    "Alt+Right",
     "Alt+Shift+Left",
     "Alt+Shift+Right",
     "Ctrl+8",
@@ -86,6 +84,8 @@ pub struct Keymap {
     recording_level: bool,
     /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
     pub(crate) level_down: Option<egui::Key>,
+    /// The X, Y and Z keys pressed during an orbit drag (`axis_orbit::track`).
+    pub(crate) axis_keys: crate::prefs::axis_orbit::Keys,
     /// Why that row refused the last key pressed.
     pub(crate) level_error: Option<String>,
 }
@@ -755,6 +755,11 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
         }
         if id == DRAG_ZOOM {
             // The viewport reads the held chord. A key press must not latch Zoom.
+            return;
+        }
+        if crate::navigation::rolls_view(id).is_some() {
+            // `navigation::view_key` has rolled the view already, or left it alone while a menu
+            // or a rendered result is up.
             return;
         }
         // Pressed again while a tool of the same family is out, with Preferences › Sketch asking
