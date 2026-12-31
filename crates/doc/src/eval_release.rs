@@ -89,14 +89,14 @@ impl Noted {
             self.fresh = true;
             for b in &state.bodies {
                 self.note_body(&b.body, Some(&weak));
-                if let Ok(cuts) = b.cuts.try_lock() {
+                if let Ok(cuts) = b.cuts_and_sections.cuts.try_lock() {
                     for cut in cuts.iter() {
                         if let Some(left) = &cut.left {
                             self.note_body(&left.body, None);
                         }
                     }
                 }
-                if let Ok(sections) = b.sections.try_lock() {
+                if let Ok(sections) = b.cuts_and_sections.sections.try_lock() {
                     for (_, section) in sections.iter() {
                         if let Some(sec) = section {
                             self.note_body(&sec.body, None);
@@ -124,14 +124,14 @@ impl Noted {
             self.fresh = true;
             for b in &state.bodies {
                 self.note_body(&b.body, None);
-                if let Ok(cuts) = b.cuts.try_lock() {
+                if let Ok(cuts) = b.cuts_and_sections.cuts.try_lock() {
                     for cut in cuts.iter() {
                         if let Some(left) = &cut.left {
                             self.note_body(&left.body, None);
                         }
                     }
                 }
-                if let Ok(sections) = b.sections.try_lock() {
+                if let Ok(sections) = b.cuts_and_sections.sections.try_lock() {
                     for (_, section) in sections.iter() {
                         if let Some(sec) = section {
                             self.note_body(&sec.body, None);

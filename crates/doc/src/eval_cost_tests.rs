@@ -771,6 +771,30 @@ fn measured_area(body: &ModelBody, tol: f64) -> f64 {
     body.faces_at(tol).unwrap().iter().map(|f| f.area).sum()
 }
 
+#[test]
+fn detached_snapshots_share_measurements_but_isolate_section_results() {
+    let mut doc = Document::new("cached bodies");
+    block(&mut doc, "A", Vec3::ZERO, [1.0, 2.0, 3.0]);
+    block(&mut doc, "B", Vec3::new(10.0, 0.0, 0.0), [2.0, 3.0, 4.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    state.bodies[0].cuts_and_sections.sections.lock().unwrap().push((42, None));
+    let detached = super::detach_state_for_cache(&state);
+    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(detached.bodies.len(), state.bodies.len());
+    for (a, b) in state.bodies.iter().zip(&detached.bodies) {
+        assert_eq!(a.name, b.name);
+        assert!(a.body.same_shape(&b.body));
+        assert_eq!(crate::naming::face_names(a), crate::naming::face_names(b));
+        assert!(Arc::ptr_eq(&a.derived, &b.derived));
+        assert!(Arc::ptr_eq(&a.picks, &b.picks));
+        assert!(!Arc::ptr_eq(&a.cuts_and_sections, &b.cuts_and_sections));
+        assert!(b.cuts_and_sections.sections.lock().unwrap().is_empty());
+    }
+    assert_eq!(state.bodies[0].cuts_and_sections.sections.lock().unwrap().len(), 1);
+}
+
 /// The viewport asks which faces a feature changed at every rebuild of its highlight: a body's
 /// faces are measured once per geometry and tolerance, snapshots share the measurement, and a
 /// replaced body never answers with the old one.
@@ -933,7 +957,7 @@ fn face_measurements_are_bounded_and_take_any_tolerance() {
     for k in 1..=3 * super::FACES_KEPT {
         assert_eq!(body.faces_at(k as f64 * 1e-3).unwrap().len(), 6);
     }
-    assert_eq!(body.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
+    assert_eq!(body.picks.faces.lock().unwrap().len(), super::FACES_KEPT, "the measurements kept are bounded");
     let work = counted(|| {
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
         assert!((measured_area(&body, 1e-3) - 2200.0).abs() < 1e-6);
@@ -1020,7 +1044,7 @@ mod edge_measures {
                     assert_eq!(listed(&model_body, tol), direct, "tolerance {tol}");
                 }
             }
-            assert_eq!(model_body.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
+            assert_eq!(model_body.picks.edge_measures.lock().unwrap().len(), super::super::EDGES_KEPT, "the measurements kept are bounded");
         }
     }
 }
