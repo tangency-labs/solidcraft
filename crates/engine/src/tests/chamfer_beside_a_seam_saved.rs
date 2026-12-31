@@ -66,7 +66,8 @@ fn chamfer_at_the_step(s: &mut Session) {
 /// wall of radius 20 is two faces that meet on a seam under the step. 0.69.0 refused the chamfer of
 /// the two edges that meet at the foot of the step.
 ///
-/// The design opens as saved, the note says Body1 came out differently, and Undo shows the chamfer.
+/// The design opens as saved, the rebuild shows Body1 with the chamfer and says so, and Undo shows it
+/// as it was saved.
 /// The same solid made by cuts, with one face for that wall, takes it too.
 ///
 /// Before the chamfer the half ring is (pi / 4) 500 (5 + 10) = 1875 pi. The arc's chamfer takes a
@@ -83,12 +84,12 @@ fn a_chamfer_0_69_0_refused_at_the_foot_of_a_step_on_a_cylinder_builds() {
     run(&mut s, "doc.open", json!({"path": path}));
     assert!((one_body(&mut s) - sharp).abs() < 1e-3, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
-    assert!((one_body(&mut s) - sharp).abs() < 1e-3, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains(" failed when this design was saved") && said.contains("Body1 is shown as rebuilt"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let got = one_body(&mut s);
     assert!(got > sharp - arc - 3.5 && got < sharp - arc - 2.4, "rebuilt: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!((one_body(&mut s) - sharp).abs() < 1e-3, "as it was saved");
 
     let mut cut = Session::default();
     run(&mut cut, "solid.cylinder", json!({"radius": 30, "height": 10, "operation": "new"}));
