@@ -1637,7 +1637,9 @@ fn a_ball_on_a_thin_top_edge_beside_a_hole_or_a_higher_wall_leaves_no_ledge() {
     let before = volume(&mut s);
     let made = s.execute("solid.fillet", &fillet);
     let (added, expected) = (volume(&mut s) - before, if made.is_ok() { whole - 1.75 * 1.5 * PI * 0.16 } else { 0.0 });
-    assert!((added - expected).abs() < 1e-4, "a hole in the wall, {:?}: {added} against {expected}", made.err());
+    let made = made.err().map(|e| e.to_string());
+    assert!((added - expected).abs() < 1e-4, "a hole in the wall, {made:?}: {added} against {expected}");
+    assert!(made.as_ref().is_none_or(|e| e.contains("larger than the faces")), "a hole in the wall: {made:?}");
 
     let mut s = part();
     let slope = 3.5_f64.det_atan2(2.0) - 8.0_f64.to_radians();
@@ -1649,7 +1651,31 @@ fn a_ball_on_a_thin_top_edge_beside_a_hole_or_a_higher_wall_leaves_no_ledge() {
     let before = volume(&mut s);
     let made = s.execute("solid.fillet", &fillet);
     let (added, expected) = (volume(&mut s) - before, if made.is_ok() { whole } else { 0.0 });
-    assert!((added - expected).abs() < 1e-4, "a higher wall past the floor's end, {:?}: {added} against {expected}", made.err());
+    let made = made.err().map(|e| e.to_string());
+    assert!((added - expected).abs() < 1e-4, "a higher wall past the floor's end, {made:?}: {added} against {expected}");
+    assert!(made.as_ref().is_none_or(|e| e.contains("larger than the faces")), "a higher wall past the floor's end: {made:?}");
+
+    // An arm 0.4 thick on a foot 8 from the edge reaches into the round, 0.7 over the floor. The round is
+    // refused for it, on a block of 1 m too, where all of the arm is 1 part in 10⁸ of the body.
+    for block in [None, Some(1000.0)] {
+        let mut s = part();
+        let mut join = |size: [f64; 3], corner: [f64; 3]| {
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "join", "targets": ["P"]}),
+            );
+        };
+        if let Some(b) = block {
+            join([b, b, b], [-0.5 * b, -10.0 - 0.5 * b, -30.0 - b]);
+        }
+        join([5.5, 4.0, 0.4], [3.5, -12.0, 0.7]);
+        join([1.0, 4.0, 1.1], [8.0, -12.0, 0.0]);
+        let before = volume(&mut s);
+        let refused = s.execute("solid.fillet", &fillet).unwrap_err().to_string();
+        assert!(refused.contains("larger than the faces"), "an arm in the way, {block:?}: {refused}");
+        assert!((volume(&mut s) - before).abs() < 1e-4, "an arm in the way, {block:?}");
+    }
 }
 
 /// A rib 3 high on a plate's side, 2.5 beside a slot 4.4 wide that ends `above` its top (#43680).

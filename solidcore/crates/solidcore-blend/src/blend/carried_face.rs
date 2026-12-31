@@ -3038,9 +3038,11 @@ pub fn ledges_past_both_ends(
 }
 
 /// How far the volume a round adds may be from the one worked out for it ([`EndRound::is_added`]), as a
-/// share of that one and of the body's: the first for the round's own measure, the second for that of
-/// the body it is taken from, both far under what a round of another shape adds.
-const SAME_VOLUME: [f64; 2] = [1e-6, 1e-8];
+/// share of that one and of the body's: the first for the round's own measure, the second for the
+/// rounding in the two bodies' measures. Every face the round leaves alone gives both the same, so
+/// their difference is off by about the last bit of the body's volume, and this is some fifty times
+/// that. A share fit for the measure itself would let a round on a large body bury what stands in it.
+const SAME_VOLUME: [f64; 2] = [1e-6, 1e-14];
 
 /// The round of a straight concave edge whose ball touches one of its flat faces and rolls on the
 /// straight sharp edge the other one ends in, as the prism it adds.
