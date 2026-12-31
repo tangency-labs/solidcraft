@@ -1826,7 +1826,7 @@ pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&s
     project_operands_with(s, p, cmd, keys, LinkKind::Project)
 }
 
-/// For Coincident and Symmetry in 3D: a model edge or vertex (#45704) or another sketch's curve
+/// For Coincident, MidPoint and Symmetry in 3D: a model edge or vertex (#45704) or another sketch's curve
 /// picked against 3D geometry keeps its 3D position, as in Include 3D Geometry. Another sketch's
 /// point uses the sketch's linked point projection (#30282).
 pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {

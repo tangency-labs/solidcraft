@@ -757,21 +757,34 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
-/// Route midpoint to the spatial solver when either operand is 3D.
+/// Route midpoint to the spatial solver when either operand is 3D. The other may be a model edge or
+/// vertex, or another sketch's curve or point, taken in as 3D Coincident takes it (#45724).
 pub(super) fn midpoint_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
-    let a = p.get("point").or_else(|| p.get("a")).and_then(Value::as_str);
-    let b = p.get("line").or_else(|| p.get("b")).and_then(Value::as_str);
-    let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+    let pick = |key, or| p.get(key).or_else(|| p.get(or)).filter(|v| v.is_string() || super::sketch_project::model_ref(v));
+    let (Some(a), Some(b)) = (pick("point", "a"), pick("line", "b")) else { return Ok(None) };
     let id = sketch_store::target(s, p, cmd)?;
     let sk = sketch_store::read(&s.doc, id)?;
-    if ![a, b].iter().any(|r| is_3d(sk, r)) {
+    if ![a, b].iter().any(|v| v.as_str().is_some_and(|r| is_3d(sk, r))) {
         return Ok(None);
     }
+    let projected;
+    let (a, b) = match (a.as_str(), b.as_str()) {
+        (Some(a), Some(b)) => (a, b),
+        _ => {
+            let mut pair = p.clone();
+            pair["a"] = a.clone();
+            pair["b"] = b.clone();
+            projected = super::sketch_project::project_3d_coincident_operands(s, &pair, cmd)?;
+            let operand = |key| projected.get(key).and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("`{key}` must be a point or line")));
+            (operand("a")?, operand("b")?)
+        }
+    };
+    let sk = sketch_store::read(&s.doc, id)?;
     let (point, line) = if sk.point_operand(a).is_some() && sk.is_line_operand(b) { (a, b) } else { (b, a) };
-    let point = sk.point_operand(point).ok_or_else(|| bad(cmd, "midpoint needs a point and a straight line"))?;
+    let point = sk.point_operand(point).filter(|_| sk.is_line_operand(line)).ok_or_else(|| bad(cmd, "midpoint needs a point and a straight line"))?;
     let kind = WireConstraintKind::Midpoint { p: point, line: line.to_string() };
     let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
     Ok(Some(json!({"constraint": ids.first(), "sketch": info})))

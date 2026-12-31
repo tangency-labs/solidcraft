@@ -3685,6 +3685,35 @@ fn midpoint_3d_points_endpoints_and_planar_operands_follow_the_line() {
     near((fit(&s, &w, 0) + fit(&s, &w, 1)) * 0.5, Vec3::ZERO);
 }
 
+/// #45724: 3D MidPoint takes a body's edge and vertex where they are in space, and follows them.
+#[test]
+fn midpoint_3d_takes_a_model_edge_and_vertex_in_space() {
+    for named in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+        run(&mut s, "solid.box", json!({"length": 26, "width": 18, "height": "h"}));
+        let sketch = sketch_3d_on_xy(&mut s);
+        let a = run(&mut s, "sketch.line3d", json!({"points": [[40, 3, 4], [55, 9, 12]]}))["curves"][0].as_str().unwrap().to_string();
+        let b = run(&mut s, "sketch.line3d", json!({"points": [[30, 40, 2], [44, 50, 8]]}))["curves"][0].as_str().unwrap().to_string();
+        let (start, edge) = (format!("{a}.start"), json!({"body": "Body1", "edge": [20, 0, 10]}));
+        let corner = json!({"body": "Body1", "vertex": [26, 18, 10]});
+        // The edge's middle, then the corner as the middle of the other line: named, or either way round.
+        if named {
+            run(&mut s, "sketch.constraint.midpoint", json!({"point": start, "line": edge}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"point": corner, "line": b}));
+        } else {
+            run(&mut s, "sketch.constraint.midpoint", json!({"a": edge, "b": start}));
+            run(&mut s, "sketch.constraint.midpoint", json!({"a": b, "b": corner}));
+        }
+        near(fit(&s, &a, 0), Vec3::new(13.0, 0.0, 10.0));
+        near((fit(&s, &b, 0) + fit(&s, &b, 1)) * 0.5, Vec3::new(26.0, 18.0, 10.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "16 mm"}));
+        near(solved_fit(&s, sketch, &a, 0), Vec3::new(13.0, 0.0, 16.0));
+        near((solved_fit(&s, sketch, &b, 0) + solved_fit(&s, sketch, &b, 1)) * 0.5, Vec3::new(26.0, 18.0, 16.0));
+    }
+}
+
 #[test]
 fn midpoint_3d_rejects_own_end_without_collapsing_the_line() {
     let mut s = Session::default();

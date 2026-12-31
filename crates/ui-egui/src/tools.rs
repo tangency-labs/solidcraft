@@ -1412,7 +1412,8 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
 /// to another line (`relation_3d`) for Parallel, Perpendicular, Collinear and Tangent, and holds a
-/// 3D point on one (`coincident_3d`) for Coincident (#30208).
+/// 3D point on one (`coincident_3d`) for Coincident (#30208), or at its middle (`midpoint_3d`) for
+/// MidPoint (#45724).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
     matches!(
         cmd,
@@ -1421,6 +1422,7 @@ pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
             | "sketch.constraint.collinear"
             | "sketch.constraint.tangent"
             | "sketch.constraint.coincident"
+            | "sketch.constraint.midpoint"
     )
 }
 
@@ -1462,7 +1464,7 @@ pub(crate) fn plane_pick_open(app: &SolveApp, tool: &Tool) -> bool {
 /// Whether the constraint tool takes a node of a drawn 3D curve as a point operand.
 /// Other tools see the curve under the node.
 pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.coincident" | "sketch.constraint.perpendicular" | "sketch.constraint.midpoint")
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {

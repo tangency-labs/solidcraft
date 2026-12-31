@@ -1665,6 +1665,37 @@ fn parallel_takes_one_preselected_3d_line_then_a_planar_line() {
     assert!(cross.dist(Vec3::ZERO) <= 1e-6, "{cross:?}");
 }
 
+/// #45724: the MidPoint tool takes a 3D line's end and then a line of the sketch or a body's edge by
+/// clicks, and the constraint shows its mark.
+#[test]
+fn the_midpoint_tool_puts_a_3d_line_end_on_a_line_and_on_a_body_edge() {
+    for (click, middle) in [([6.0, -30.0, 0.0], Vec3::new(10.0, -30.0, 0.0)), ([8.0, 0.0, 10.0], Vec3::new(13.0, 0.0, 10.0))] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":26,"width":18,"height":10,"corner":[0,0,0],"body_name":"Slab"})).unwrap();
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+        h.app.set_origin_shown(false);
+        h.app.run("sketch.line", json!({"points":[[0,-30],[20,-30]]})).unwrap();
+        h.app.run("sketch.line3d", json!({"points":[[40,-30,12],[60,-40,25]]})).unwrap();
+        h.call("ui.view", json!({"view":"home"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.app.start("sketch.constraint.midpoint");
+        h.frames(2);
+        h.step(&json!({"click":{"world":[40,-30,12]}})).unwrap();
+        h.step(&json!({"click":{"world":click}})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(3);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sk = &state.sketch(sketch).unwrap().sketch;
+        let [mark] = sk.wire_constraints.as_slice() else { panic!("one 3D constraint: {:?} / {:?}", sk.wire_constraints, h.app.status) };
+        assert!(matches!(mark.kind, solidcraft_engine::sketch::WireConstraintKind::Midpoint { .. }), "{mark:?}");
+        let drawn = sk.wires.iter().find(|w| w.link.is_none()).unwrap();
+        assert!(drawn.fit[0].dist(middle) < 1e-6, "{:?}, not {middle:?}", drawn.fit);
+        assert!(crate::sketch_tools::glyph_positions().iter().any(|(g, _)| g == &mark.id), "the constraint shows its mark");
+    }
+}
+
 /// A tool that cannot take a 3D line does not keep it as a preselected pick (it is dropped, with
 /// the selection, as for any curve the tool refuses).
 #[test]
@@ -1676,6 +1707,7 @@ fn a_tool_that_refuses_a_3d_line_does_not_keep_it_preselected() {
         ("sketch.constraint.concentric", false),
         ("sketch.constraint.tangent", true),
         ("sketch.constraint.coincident", true),
+        ("sketch.constraint.midpoint", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
     ] {
@@ -1867,6 +1899,7 @@ fn included_3d_wire_from_another_sketch_works_in_constraint_tools() {
         ("sketch.constraint.concentric", false),
         ("sketch.constraint.tangent", true),
         ("sketch.constraint.coincident", true),
+        ("sketch.constraint.midpoint", true),
         ("sketch.constraint.parallel", true),
         ("sketch.constraint.perpendicular", true),
         ("sketch.constraint.collinear", true),
