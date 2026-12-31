@@ -515,6 +515,94 @@ fn asking_whether_bodies_are_shown_builds_nothing_while_no_body_is_hidden() {
     assert!(!s.body_visible(&name(&s, &[second])), "a hidden copy is still hidden");
 }
 
+/// A component pattern puts its copies back where it places them, so a move of one is refused
+/// rather than reported as made; its seed still moves, and the copies with it.
+#[test]
+fn a_pattern_copy_is_not_moved_on_its_own() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let copy = s.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
+    let at = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3]).unwrap();
+    for capture in [true, false] {
+        let params = json!({"occurrence": copy, "translate": [0, 5, 0], "capture": capture});
+        let why = s.execute("occurrence.move", &params).unwrap_err().to_string();
+        assert!(why.contains("is a copy a pattern places: move Pin:1 instead"), "{why}");
+        assert_eq!(at(&s, copy)[1], 0.0);
+    }
+    for (cmd, params) in [
+        ("occurrence.drag", json!({"occurrence": copy, "at": [30, 0, 0], "point": [30, 5, 0]})),
+        ("occurrence.align", json!({"occurrences": [copy], "from": [30, 0, 0], "to": [30, 5, 0]})),
+    ] {
+        let why = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(why.contains("is a copy a pattern places: move Pin:1 instead"), "{cmd}: {why}");
+        assert_eq!(at(&s, copy)[1], 0.0);
+    }
+    // Chosen together with its seed, a copy goes where the seed takes it.
+    run(&mut s, "occurrence.align", json!({"occurrences": [seed, copy], "from": [0, 0, 0], "to": [0, 0, 7]}));
+    assert_eq!((at(&s, seed)[2], at(&s, copy)[2]), (7.0, 7.0));
+    run(&mut s, "occurrence.move", json!({"occurrence": seed, "translate": [0, 5, 0]}));
+    assert_eq!((at(&s, copy)[0], at(&s, copy)[1]), (30.0, 5.0));
+    // A joint holds a copy only while it is not suppressed.
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "name": "Hold", "a": copy, "b": seed}));
+    run(&mut s, "joint.edit", json!({"joint": "Hold", "suppressed": true}));
+    let params = json!({"occurrence": copy, "translate": [0, 5, 0]});
+    let why = s.execute("occurrence.move", &params).unwrap_err().to_string();
+    assert!(why.contains("is a copy a pattern places"), "{why}");
+    run(&mut s, "joint.delete", json!({"joint": "Hold"}));
+    // A placement the pattern didn't make still moves.
+    run(&mut s, "occurrence.copy", json!({"component": "Pin", "translate": [0, 50, 0]}));
+    let own = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": own, "translate": [0, 5, 0]}));
+}
+
+/// In a two-way pattern a copy is placed from another copy: the refusal names the occurrence that
+/// can be moved, and a copy goes along with it though the copies between are not chosen.
+#[test]
+fn a_copy_of_a_pattern_copy_answers_to_the_original() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let two_ways = json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30, "dir2": [0, 1, 0], "count2": 2, "spacing2": 30});
+    run(&mut s, "solid.pattern.rectangular", two_ways);
+    let at = |s: &Session, id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3]).unwrap();
+    let far = s.doc.occurrences.iter().map(|o| o.id).find(|&id| (at(&s, id)[0], at(&s, id)[1]) == (30.0, 30.0)).unwrap();
+    let why = s.execute("occurrence.move", &json!({"occurrence": far, "translate": [0, 0, 5]})).unwrap_err().to_string();
+    assert!(why.contains("move Pin:1 instead"), "{why}");
+    let paths = vec![vec![seed], vec![far]];
+    assert_eq!(s.without_carried_copies(paths), vec![vec![seed]]);
+    assert_eq!(s.without_carried_copies(vec![vec![far]]), vec![vec![far]]);
+    run(&mut s, "occurrence.align", json!({"occurrences": [seed, far], "from": [0, 0, 0], "to": [0, 0, 7]}));
+    assert_eq!((at(&s, seed)[2], at(&s, far)[2]), (7.0, 7.0));
+}
+
+/// A copy welded to its seed is dragged with it, so dragging the copy moves it: not refused.
+#[test]
+fn a_pattern_copy_welded_to_its_seed_drags_with_it() {
+    let mut s = Session::default();
+    let (_, seed) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 4, "corner": [0, 0, 0], "body_name": "Lap"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [3, 0, 4], "count1": 2, "spacing1": 5}));
+    let copy = s.doc.occurrences.iter().find(|o| o.id != seed).unwrap().id;
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let other = world.bodies.iter().find(|b| b.name != "Lap").unwrap().name.clone();
+    let line = [face("Lap", [0.0, 0.0, 1.0], [20.0, 10.0, 4.0]), face(&other, [-1.0, 0.0, 0.0], [3.0, 10.0, 6.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 2}, "picks": {"line": line}}));
+    run(&mut s, "occurrence.drag", json!({"occurrence": copy, "at": [0, 0, 0], "point": [0, 5, 0]}));
+    let at = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform[3][1]).unwrap();
+    assert_eq!((at(seed), at(copy)), (5.0, 5.0));
+}
+
 /// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
 /// under the source is so under the copy (#25107 did the hide only).
 #[test]
@@ -579,6 +667,9 @@ fn body_and_component_renames_keep_hidden_copies_through_history() {
         ("edit.undo", json!({})),
         ("edit.undo", json!({})),
         ("edit.redo", json!({})),
+        ("edit.redo", json!({})),
+        ("occurrence.rename", json!({"occurrence": second, "name": "Spare"})),
+        ("edit.undo", json!({})),
         ("edit.redo", json!({})),
     ] {
         run(&mut s, command, params);
@@ -822,6 +913,72 @@ fn component_rename_carries_into_placement_names() {
     run(&mut s, "component.rename", json!({"component": component, "name": "box"}));
     assert_eq!([name(&s, first), name(&s, second), name(&s, third)], ["box:1", "box:2", "Blockade:3"]);
     assert_eq!(run(&mut s, "component.list", json!({}))["components"][0]["children"][0]["name"], "box:1");
+}
+
+/// #33891: `occurrence.rename` names one placement, as an import can, which `component.rename`
+/// then leaves alone, until it is named after its component again.
+#[test]
+fn occurrence_rename_names_one_placement() {
+    let mut s = Session::default();
+    let (component, first) = created(&mut s, "Block");
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20,0,0]}))["occurrence"].as_u64().unwrap();
+    let names = |s: &Session| [first, second].map(|id| s.doc.occurrences.iter().find(|o| o.id == id).unwrap().name.clone());
+    assert!(!s.occurrence_has_own_name(second));
+    let reply = run(&mut s, "occurrence.rename", json!({"occurrence": "Block:2", "name": "  Left foot "}));
+    assert_eq!((reply["occurrence"].as_u64(), reply["name"].as_str()), (Some(second), Some("Left foot")));
+    assert_eq!(names(&s), ["Block:1", "Left foot"]);
+    assert_eq!(s.doc.components.iter().find(|c| c.id == component).unwrap().name, "Block", "the part keeps its name");
+    assert!(s.occurrence_has_own_name(second) && !s.occurrence_has_own_name(first));
+    run(&mut s, "component.rename", json!({"component": component, "name": "Foot"}));
+    assert_eq!(names(&s), ["Foot:1", "Left foot"]);
+    // A name another placement has would find the wrong one.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Left foot"}))["name"], "Left foot (2)");
+    assert_eq!(
+        run(&mut s, "occurrence.rename", json!({"occurrence": second, "name": "Left foot"}))["name"],
+        "Left foot",
+        "its own name is not taken"
+    );
+    // Named after its component it follows the component again.
+    run(&mut s, "occurrence.rename", json!({"occurrence": second, "name": "Foot:7"}));
+    run(&mut s, "component.rename", json!({"component": component, "name": "Pad"}));
+    assert_eq!(names(&s)[1], "Pad:7");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s)[1], "Left foot");
+    for bad in [
+        json!({"occurrence": second, "name": "  "}),
+        json!({"occurrence": second, "name": "x".repeat(129)}),
+        json!({"occurrence": second}),
+        json!({"name": "A"}),
+    ] {
+        assert!(s.execute("occurrence.rename", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(names(&s)[1], "Left foot");
+}
+
+/// #33891: a new name never takes over what already finds something else: an id, also one given
+/// out later, the design's `root` and `0`, or the name of a component that is placed once.
+#[test]
+fn occurrence_rename_leaves_ids_and_component_names_alone() {
+    let mut s = Session::default();
+    let (plate, first) = created(&mut s, "Plate");
+    let (_, pin) = created(&mut s, "Pin");
+    let find =
+        |s: &mut Session, key: Value| run(s, "occurrence.ground", json!({"occurrence": key, "grounded": false}))["occurrence"].as_u64().unwrap();
+    let next = s.doc.next_id;
+    for name in ["root", "ROOT", "0", "007", &pin.to_string(), &next.to_string()] {
+        let error = s.execute("occurrence.rename", &json!({"occurrence": first, "name": name})).unwrap_err().to_string();
+        assert!(error.contains("commands read it as an id"), "{name}: {error}");
+    }
+    let copy = run(&mut s, "occurrence.copy", json!({"component": plate}))["occurrence"].as_u64().unwrap();
+    assert_eq!(find(&mut s, json!(copy)), copy);
+    // `Pin` finds the only pin, and still does.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": first, "name": "Pin"}))["name"], "Pin (2)");
+    assert_eq!(find(&mut s, json!("Pin")), pin);
+    // Its own component's name is free to use, and a number an import gave may stay.
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": pin, "name": "Pin"}))["name"], "Pin");
+    s.doc_mut().occurrences.iter_mut().find(|o| o.id == copy).unwrap().name = "12345".into();
+    assert_eq!(run(&mut s, "occurrence.rename", json!({"occurrence": copy, "name": "12345"}))["name"], "12345");
 }
 
 /// A component renamed to a name another part has already must not take that part's placement
@@ -1195,6 +1352,70 @@ fn isolate_bodies_hides_other_components_as_components() {
         json!({"visible":true,"items":["Nope"],"isolate":true}),
         json!({"visible":true,"folder":"bodies","isolate":true}),
     ] {
+        assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.visibility, before);
+}
+
+/// #17864: isolating a sketch or a construction item hides the others in that Browser folder of
+/// its component. Bodies, the other folder, other components and origin items stay as they are.
+#[test]
+fn isolate_keeps_to_the_folder_of_a_sketch_or_construction_item() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"}));
+    let draw = |s: &mut Session, part: &str| {
+        for i in 1..=3 {
+            run(s, "sketch.create", json!({"plane":"XY","name":format!("{part} sketch {i}")}));
+            run(s, "sketch.circle.center", json!({"center":[30 * i,0],"radius":5}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "construct.plane.offset", json!({"base":"XY","offset":i,"name":format!("{part} plane {i}")}));
+        }
+    };
+    draw(&mut s, "Root");
+    let (_, _) = created(&mut s, "Part");
+    draw(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component":0}));
+    let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+    let hidden = |s: &Session| -> Vec<String> {
+        let names = ["Root", "Part"]
+            .iter()
+            .flat_map(|part| ["sketch", "plane"].iter().flat_map(move |kind| (1..=3).map(move |i| format!("{part} {kind} {i}"))));
+        names.filter(|n| if n.contains("sketch") { !crate::view::sketch_shown(s, id(s, n)) } else { !s.construction_visible(n) }).collect()
+    };
+    assert!(hidden(&s).is_empty());
+    let start = s.visibility.clone();
+    for (kept, others) in [
+        ("Root sketch 2", ["Root sketch 1", "Root sketch 3"]),
+        ("Part sketch 1", ["Part sketch 2", "Part sketch 3"]),
+        ("Root plane 3", ["Root plane 1", "Root plane 2"]),
+        ("Part plane 2", ["Part plane 1", "Part plane 3"]),
+    ] {
+        for key in [json!(kept), json!(id(&s, kept))] {
+            run(&mut s, "browser.visibility", json!({"items":[key],"visible":true,"isolate":true}));
+            assert_eq!(hidden(&s), others, "{key}");
+            assert!(s.body_visible("Block") && s.visibility.hidden_occurrences.is_empty() && s.visibility.before_isolate.is_none());
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.visibility, start, "one step takes it back");
+        }
+    }
+
+    // Two are kept together, also when they were hidden, with the folder and the group round them.
+    let first = id(&s, "Root sketch 1").to_string();
+    let group = run(&mut s, "browser.group", json!({"folder":"sketches","items":[first],"name":"Held"}));
+    let group = group["group"].as_u64().unwrap();
+    run(&mut s, "browser.visibility", json!({"tree_folders":["c0/sketches",format!("c0/g{group}"),"c0/construction"],"visible":false}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 1"],"visible":false}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 1","Root sketch 3"],"visible":true,"isolate":true}));
+    assert_eq!(hidden(&s), ["Root sketch 2", "Root plane 1", "Root plane 2", "Root plane 3"]);
+
+    // A sketch an extrude uses is not drawn, and is not hidden by its own eye either.
+    run(&mut s, "solid.extrude", json!({"sketch":"Root sketch 1","distance":5,"operation":"new"}));
+    run(&mut s, "browser.visibility", json!({"items":["Root sketch 3"],"visible":true,"isolate":true}));
+    assert!(!s.visibility.hidden_sketches.contains(&id(&s, "Root sketch 1")));
+
+    let before = s.visibility.clone();
+    for items in [json!(["Root sketch 1", "Root plane 1"]), json!(["Root sketch 1", "Block"]), json!(["XY"]), json!([])] {
+        let p = json!({"visible":true,"items":items,"isolate":true});
         assert!(s.execute("browser.visibility", &p).is_err(), "{p}");
     }
     assert_eq!(s.visibility, before);
@@ -1793,6 +2014,9 @@ fn combine_with_tools_of_several_placements_cuts_at_each() {
     assert!(warning.contains("`Bit (Drill:2)` is kept: it is a placement of `Bit`"), "{warning}");
     // Renaming the component renames its placements (`Tool:2`); the combine follows them.
     run(&mut s, "component.rename", json!({"component": "Drill", "name": "Tool"}));
+    near(&json!(volume(&s)), 100_000.0 - 2.0 * 500.0);
+    // So it does when one placement gets a name of its own (#33891).
+    run(&mut s, "occurrence.rename", json!({"occurrence": "Tool:2", "name": "Upper hole"}));
     near(&json!(volume(&s)), 100_000.0 - 2.0 * 500.0);
     run(&mut s, "occurrence.move", json!({"occurrence": "Tool:3", "space": "world", "translate": [100, 0, 0]}));
     run(&mut s, "component.capture_position", json!({}));
@@ -3425,6 +3649,26 @@ fn a_body_copied_in_another_design_pastes_as_an_imported_body() {
     assert!(matches!(&s.doc.find_feature("Import1").unwrap().kind, solidcraft_doc::FeatureKind::Import { file, .. } if file == "Bracket (pasted)"));
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.state().body("Cube (2)").is_none());
+}
+
+#[test]
+fn body_visual_style_follows_a_body_pasted_into_another_design() {
+    let mut source = Session::default();
+    let mut dest = Session::default();
+    let cube = json!({"length":2,"width":2,"height":2,"body_name":"Cube"});
+    run(&mut source, "solid.box", cube.clone());
+    run(&mut source, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[5,0,0],"body_name":"Plain","operation":"new"}));
+    run(&mut source, "body.visual_style", json!({"body":"Cube","style":"wireframe"}));
+    let copy = crate::ForeignCopy::of(&source, vec!["Cube".into(), "Plain".into()], Vec::new()).unwrap();
+    run(&mut source, "body.visual_style", json!({"body":"Cube","style":"inherit"}));
+    run(&mut dest, "solid.box", cube);
+    dest.foreign_copy = Some(std::sync::Arc::new(copy));
+    let result = run(&mut dest, "component.paste_from_design", json!({"component":0}));
+    assert_eq!(result["bodies"], json!(["Cube (2)", "Plain"]));
+    assert_eq!(dest.doc.body_visual_styles.len(), 1);
+    assert_eq!(dest.doc.body_visual_styles["Cube (2)"], solidcraft_doc::BodyVisualStyle::Wireframe);
+    run(&mut dest, "edit.undo", json!({}));
+    assert!(dest.doc.body_visual_styles.is_empty());
 }
 
 /// A body pasted from another design while an exploded view moves the target component is at

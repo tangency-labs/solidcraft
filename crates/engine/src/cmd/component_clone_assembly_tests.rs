@@ -6,7 +6,7 @@ use solidcraft_doc::motion::{ContactSet, ExplodedView, MotionStudy, StudyKey};
 use solidcraft_doc::{IDENTITY, Occurrence};
 
 fn at(occurrence: u64) -> JointOrigin {
-    JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None })
+    JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None })
 }
 
 #[test]
@@ -69,6 +69,7 @@ fn joint(id: u64, a: u64, b: u64) -> Joint {
         constraint: None,
         center_faces: false,
         dynamics: Vec::new(),
+        reverse: false,
     }
 }
 

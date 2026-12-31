@@ -447,13 +447,13 @@ pub struct ThicknessResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Metric {
     pub value: f64,
     pub at: [f64; 3],
     pub edge_fraction: f64,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Smooth,
@@ -461,7 +461,7 @@ pub enum Verdict {
     Sharp,
     Gap,
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct EdgeReport {
     pub edge: usize,
     pub length_mm: f64,
@@ -475,6 +475,21 @@ pub struct EdgeReport {
     /// not meet.
     pub order: Option<String>,
     pub verdict: Verdict,
+}
+impl EdgeReport {
+    /// Moves every place in the report by `placed`.
+    pub(crate) fn place(&mut self, placed: impl Fn(cad_values::Vec3) -> cad_values::Vec3) {
+        for metric in [
+            &mut self.gap_mm,
+            &mut self.normal_angle_deg,
+            &mut self.curvature_jump_per_mm,
+            &mut self.curvature_change_jump_per_mm2,
+            &mut self.curvature_change_rate_jump_per_mm3,
+        ] {
+            let at = placed(metric.at.into());
+            metric.at = [at.x, at.y, at.z];
+        }
+    }
 }
 #[derive(Serialize, JsonSchema)]
 pub struct BodyReport {

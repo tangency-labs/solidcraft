@@ -73,7 +73,8 @@ pub enum Overflow {
     #[default]
     RollPast,
     /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
-    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// across a sharp edge and comes back across it rolls on that edge between the two, or up to
+    /// the point where its face closes at the end of the picked edges
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
     RideEdges,
 }
@@ -1124,6 +1125,26 @@ impl Brep {
         let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
+    }
+
+    /// [`Brep::thicken`], or (`by_joints`) [`Brep::thicken_by_joints`], its offsets made by `rules`;
+    /// [`crate::ShellRules::TouchingWalls`] is for a sheet with
+    /// [`Brep::faces_touch_at_edge_end`] the usual rules gave no wall that stands.
+    pub fn thicken_with(&self, thickness: f64, symmetric: bool, by_joints: bool, rules: crate::ShellRules) -> Result<Brep> {
+        let r = core::offset::thicken_with(self.core(), thickness, symmetric, by_joints, rules).map(Brep::made_core);
+        trace::made(
+            "thicken_with",
+            &[self],
+            &r,
+            || json!({"thickness": thickness, "symmetric": symmetric, "by_joints": by_joints, "touching_walls": rules == crate::ShellRules::TouchingWalls}),
+        );
+        r
+    }
+
+    /// Whether two faces touch at an end of an edge they meet sharply along: only then can
+    /// [`crate::ShellRules::TouchingWalls`] thicken this sheet otherwise than the usual rules.
+    pub fn faces_touch_at_edge_end(&self) -> Result<bool> {
+        core::offset::faces_touch_at_edge_end(self.core())
     }
 
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
