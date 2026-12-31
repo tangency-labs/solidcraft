@@ -1626,6 +1626,8 @@ struct Pass<'a> {
 /// Its sessions also report here whether an Auto turn was built other than as the Mitre
 /// ([`FilletSession::auto_turn_asked`]).
 struct ConcaveTrim {
+    /// Only after the ordinary construction has refused the blend.
+    retry_foot: bool,
     /// The trim is on.
     on: bool,
     /// A session of the blend took the trim (what its sessions reported).
@@ -1644,7 +1646,7 @@ struct ConcaveTrim {
     /// ([`taken_whole::with_taken_edges`]).
     left_without: std::cell::RefCell<Option<LeftWithout>>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
-    keep_edges: std::cell::Cell<bool>,
+    overflow: std::cell::Cell<EdgeOverflow>,
     /// The pieces of the chain taken off the seams between them ([`off_short_seam_pieces`]).
     pieces: PieceLength,
     /// Its sessions build an End across a notch split along the notch's line
@@ -1742,13 +1744,14 @@ impl ConcaveTrim {
     fn with(on: bool) -> Self {
         Self {
             on,
+            retry_foot: false,
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             unmapped_edge: std::cell::Cell::new(false),
             limit: std::cell::Cell::new(PolygonLimit::default()),
             left_without: std::cell::RefCell::new(None),
-            keep_edges: std::cell::Cell::new(true),
+            overflow: std::cell::Cell::new(EdgeOverflow::KeepEdges),
             pieces: PieceLength::Short,
             split_ends: SplitEnds::No,
             ride_edges: false,
@@ -1771,7 +1774,7 @@ impl ConcaveTrim {
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(self, overflow: EdgeOverflow) -> Self {
-        self.keep_edges.set(overflow.keeps_edges());
+        self.overflow.set(overflow);
         self
     }
 
@@ -2921,7 +2924,7 @@ fn pass_at_its_tolerance(
     let done = {
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
-        s.set_keep_edges(p.trim.keep_edges.get());
+        s.set_keep_edges(p.trim.overflow.get().keeps_edges());
         // read as the corners are made: an End split at a notch, only on a round's second try
         // (#34108, [`SplitEnds`])
         s.set_split_ends_at_notches(p.trim.split_ends == SplitEnds::AtNotches);
@@ -3003,6 +3006,9 @@ fn pass_at_its_tolerance(
             .map(|()| Ok(Vec::new()));
         if s.rolled_past_a_wall() {
             note_wall_roll();
+        }
+        if step.is_ok() && p.trim.retry_foot {
+            s.enable_smooth_foot_turns(k, p.section.chamfer())?;
         }
         // a swept turn the corners step refused, with the kernel's reason
         let pass_has_swept =
@@ -9502,7 +9508,7 @@ fn blend_routes(
         }
         other => other,
     };
-    match (blended, under_a_wall) {
+    let blended = match (blended, under_a_wall) {
         // refused as too large, so that a caller that reduces the size looks for one that fits
         (Err(refused), Some(under))
             if !matches!(
@@ -9516,6 +9522,51 @@ fn blend_routes(
             Err(under)
         }
         (blended, _) => blended,
+    };
+    match blended {
+        // Only after the ordinary constructions failed to intersect a
+        // side face. A bridge needs a gap: if there is none, retain the
+        // original mitre's refusal and diagnostic on the untouched body.
+        Err(refused)
+            if side_face_across_seam(&refused)
+                && met_a_turn.get()
+                && in_turn == InTurn::No
+                && edges.len() >= 2 =>
+        {
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            let mut trim = ConcaveTrim::on().overflowing(EdgeOverflow::RollPast);
+            trim.retry_foot = true;
+            match crate::attempts::run("ops.blend.smooth_foot", || {
+                with_body("blend", body, |k, b| {
+                    blend_session_on(
+                        k,
+                        b,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        edge_turns,
+                        setbacks,
+                        corners,
+                        options,
+                        &mut Vec::new(),
+                        &trim,
+                    )
+                })?
+            }) {
+                Ok(made) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
     }
 }
 
@@ -13159,7 +13210,7 @@ fn blend_on_body_inner(
             .as_ref()
             .is_some_and(|d| is_lone_round(d.picks.len()))
         && options.edge_overflow.keeps_edges()
-        && !trim.keep_edges.replace(true)
+        && !trim.overflow.replace(options.edge_overflow).keeps_edges()
     {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }

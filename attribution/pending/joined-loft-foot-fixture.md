@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/joined-loft-foot-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated boss on a plate, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

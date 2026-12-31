@@ -3957,6 +3957,7 @@ mod join_targets_merged_saved;
 mod join_touching_cylinders_saved;
 mod joined_body_made_a_part;
 mod joined_body_used_up;
+mod joined_loft_foot_saved;
 mod joined_pattern_names_saved;
 mod kernel_pool;
 mod kicad_import;

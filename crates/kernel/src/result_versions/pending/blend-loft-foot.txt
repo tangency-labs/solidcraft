@@ -1,0 +1,1 @@
+blend: a round or equal-distance chamfer follows the smooth foot of a loft across creases in its walls

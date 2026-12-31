@@ -1,0 +1,1 @@
+offset: Move or Offset Faces can rebuild a round across a crease at the smooth foot of a loft through the same fillet session
