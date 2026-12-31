@@ -102,12 +102,13 @@ pub fn ellipse_closest(ellipse: &Curve, range: [f64; 2], target: &EllipseTarget)
     }
 }
 
-/// The plane `curves` lie in, for walls to grow from them in it. It faces to the side of `facing`,
+/// The plane `pieces` lie in, curves each over its interval, for walls to grow from them in it. What
+/// a curve does outside its interval does not count. The plane faces to the side of `facing`,
 /// a direction square to the plane asked for, which curves along one line need.
-pub fn growth_plane(curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
+pub fn growth_plane(pieces: &[(Curve, [f64; 2])], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.growth_plane(curves, facing),
+        Which::Solidcore => Solidcore.growth_plane(pieces, facing),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }

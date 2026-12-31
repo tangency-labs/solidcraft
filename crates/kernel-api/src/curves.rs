@@ -168,9 +168,9 @@ pub trait Curves: Backend {
         target: &EllipseTarget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<EllipseClosest, CurveRefused>;
-    /// The plane `curves` lie in, facing to the side of `facing` where that is given, for walls to
+    /// The plane `pieces` lie in, curves each over its interval, facing to the side of `facing` where that is given, for walls to
     /// grow from them in it.
-    fn growth_plane(&self, curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused>;
+    fn growth_plane(&self, pieces: &[(Curve, [f64; 2])], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused>;
     /// The isolated points where `curve` over `interval` crosses `plane`.
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused>;
     /// Where `a` and `b` cross within `tolerance`, in space or as seen `along` a direction.

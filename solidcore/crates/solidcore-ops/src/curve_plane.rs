@@ -6,11 +6,13 @@ use cad_geom::det::DetMath;
 use cad_geom::plane_geom::PlaneGeom;
 use cad_geom::vec_geom::Vec3Geom;
 use solidcore::curve::plane_of::plane_of as kernel_plane_of;
+use solidcore::curve::spline_projection::segment;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore_record::brep::{check_curve, Budget, Curve};
 use solidcore_record::curve_query::CurvesPlane;
 use solidcore_record::{Plane, Vec3};
 
+use crate::eval_curve::ExactCurve;
 use crate::session::run;
 use crate::{Error, Result};
 
@@ -57,14 +59,17 @@ pub fn plane_of(curves: &[Curve]) -> Result<Option<CurvePlane>> {
 /// from the one a direction asks for.
 const SAME_WAY: f64 = 1e-6;
 
-/// The plane `curves` lie in, for walls to grow from them ([`plane_of`]). It faces to the side
+/// The plane `pieces` lie in, curves each over its interval, for walls to grow from them
+/// ([`plane_of`]): what a curve does outside its interval does not count. It faces to the side
 /// of `facing`, a direction square to the plane asked for; without one, along the positive part of
 /// its normal's largest component, so that the order of the curves does not turn it over. Curves
 /// along one line lie in many planes: `facing` picks one, and has to be square to the line.
 ///
 /// # Errors
 /// Those of [`plane_of`], and [`Error::Argument`] for a `facing` with no length.
-pub fn growth_plane(curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane> {
+pub fn growth_plane(pieces: &[(Curve, [f64; 2])], facing: Option<Vec3>) -> Result<CurvesPlane> {
+    let cut: Vec<Curve> = pieces.iter().map(|(c, over)| piece(c, *over)).collect();
+    let curves = cut.as_slice();
     let facing = match facing {
         Some(f) => Some(f.normalized().ok_or(Error::Argument)?),
         None => None,
@@ -105,6 +110,61 @@ pub fn growth_plane(curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlan
         return Ok(CurvesPlane::Tilted(turned));
     }
     faced(origin, facing - along * facing.dot(along))
+}
+
+/// The part of `curve` over the interval `[a, b]`. The whole curve for a circle or an ellipse, whose
+/// arcs lie in one plane whichever they are, and where the interval cannot be cut out of it: a plane
+/// that holds the whole curve holds the piece.
+fn piece(curve: &Curve, [a, b]: [f64; 2]) -> Curve {
+    let (a, b) = (a.min(b), a.max(b));
+    let whole = || curve.clone();
+    let plain = |p: &[f64; 3]| {
+        let [x, y, z] = *p;
+        [x, y, z, 1.0]
+    };
+    let (knots, controls): (Vec<f64>, Vec<[f64; 4]>) = match curve {
+        Curve::Line { .. } => {
+            let ends = ExactCurve::new(curve)
+                .ok()
+                .and_then(|c| c.point(a).zip(c.point(b)));
+            return match ends {
+                Some((p, q)) if (a, b) != (0.0, 1.0) => Curve::Line {
+                    start: [p.x, p.y, p.z],
+                    end: [q.x, q.y, q.z],
+                },
+                _ => whole(),
+            };
+        }
+        Curve::Polyline { points } => {
+            let last = points.len().saturating_sub(1);
+            let knots = std::iter::once(0).chain(0..=last).chain([last]);
+            (
+                knots.map(|i| i as f64).collect(),
+                points.iter().map(plain).collect(),
+            )
+        }
+        Curve::Spline { knots, points } => (knots.clone(), points.iter().map(plain).collect()),
+        Curve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone()),
+        Curve::Circle { .. } | Curve::Ellipse { .. } | Curve::SurfaceIntersection { .. } => {
+            return whole()
+        }
+    };
+    let Some(degree) = knots.len().checked_sub(controls.len() + 1) else {
+        return whole();
+    };
+    if knots.get(degree) == Some(&a) && knots.get(controls.len()) == Some(&b) {
+        return whole();
+    }
+    match segment(degree, &knots, &controls, a, b) {
+        Ok((_, cut)) if matches!(curve, Curve::Polyline { .. }) => Curve::Polyline {
+            points: cut
+                .iter()
+                .map(|[x, y, z, w]| (Vec3::new(*x, *y, *z) / *w).into())
+                .collect(),
+        },
+        Ok((knots, homogeneous)) => Curve::RationalSpline { knots, homogeneous },
+        Err(_) => whole(),
+    }
 }
 
 /// The line `curves` all run along: its first point and unit direction. `None` when a point that
@@ -152,6 +212,12 @@ mod tests {
         Curve::Line { start, end }
     }
 
+    /// [`growth_plane`] of whole curves, all of them over 0 to 1 here.
+    fn grow(curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane> {
+        let pieces: Vec<_> = curves.iter().map(|c| (c.clone(), [0.0, 1.0])).collect();
+        growth_plane(&pieces, facing)
+    }
+
     /// An L in the plane x = 4, whichever leg comes first and whichever way it is drawn, faces +x;
     /// asked to face the other way it does, and asked for the ground plane it is a right angle off.
     #[test]
@@ -159,17 +225,16 @@ mod tests {
         let leg = line([4.0, 0.0, 0.0], [4.0, 9.0, 0.0]);
         let up = line([4.0, 0.0, 7.0], [4.0, 0.0, 0.0]);
         for chain in [[leg.clone(), up.clone()], [up.clone(), leg.clone()]] {
-            let CurvesPlane::In(p) = growth_plane(&chain, None).unwrap() else {
+            let CurvesPlane::In(p) = grow(&chain, None).unwrap() else {
                 panic!("one plane")
             };
             assert_eq!(p.origin.x, 4.0);
             assert!(p.normal().dist(Vec3::X) < 1e-12, "{p:?}");
-            let CurvesPlane::In(p) = growth_plane(&chain, Some(Vec3::new(-2.0, 0.0, 0.0))).unwrap()
-            else {
+            let CurvesPlane::In(p) = grow(&chain, Some(Vec3::new(-2.0, 0.0, 0.0))).unwrap() else {
                 panic!("the same plane from behind")
             };
             assert!(p.normal().dist(-Vec3::X) < 1e-12, "{p:?}");
-            let Ok(CurvesPlane::Tilted(by)) = growth_plane(&chain, Some(Vec3::Z)) else {
+            let Ok(CurvesPlane::Tilted(by)) = grow(&chain, Some(Vec3::Z)) else {
                 panic!("not the ground")
             };
             assert!((by - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{by}");
@@ -184,19 +249,19 @@ mod tests {
             line([0.0, 0.0, 2.0], [3.0, 4.0, 2.0]),
             line([6.0, 8.0, 2.0], [3.0, 4.0, 2.0]),
         ];
-        assert_eq!(growth_plane(&run, None), Ok(CurvesPlane::AlongOneLine));
-        let CurvesPlane::In(p) = growth_plane(&run, Some(Vec3::Z)).unwrap() else {
+        assert_eq!(grow(&run, None), Ok(CurvesPlane::AlongOneLine));
+        let CurvesPlane::In(p) = grow(&run, Some(Vec3::Z)).unwrap() else {
             panic!("the plane facing up")
         };
         assert!(
             p.normal().dist(Vec3::Z) < 1e-12 && p.origin.z == 2.0,
             "{p:?}"
         );
-        let Ok(CurvesPlane::Tilted(by)) = growth_plane(&run, Some(Vec3::X)) else {
+        let Ok(CurvesPlane::Tilted(by)) = grow(&run, Some(Vec3::X)) else {
             panic!("the line leaves the plane")
         };
         assert!((by - 0.6f64.det_asin()).abs() < 1e-12, "{by}");
-        assert!(growth_plane(&run, Some(Vec3::ZERO)).is_err());
+        assert!(grow(&run, Some(Vec3::ZERO)).is_err());
     }
 
     /// Three edges of a box that meet in a corner, and two skew lines, share no plane, whatever is
@@ -213,8 +278,8 @@ mod tests {
             line([0.0, 1.0, 5.0], [0.0, 6.0, 5.0]),
         ];
         for facing in [None, Some(Vec3::Z)] {
-            assert_eq!(growth_plane(&corner, facing), Ok(CurvesPlane::Apart));
-            assert_eq!(growth_plane(&skew, facing), Ok(CurvesPlane::Apart));
+            assert_eq!(grow(&corner, facing), Ok(CurvesPlane::Apart));
+            assert_eq!(grow(&skew, facing), Ok(CurvesPlane::Apart));
         }
     }
 
@@ -277,16 +342,63 @@ mod tests {
             ],
         };
         let chain = [straight];
-        assert_eq!(
-            growth_plane(&chain, None).unwrap(),
-            CurvesPlane::AlongOneLine
-        );
-        let CurvesPlane::In(p) = growth_plane(&chain, Some(Vec3::Y)).unwrap() else {
+        assert_eq!(grow(&chain, None).unwrap(), CurvesPlane::AlongOneLine);
+        let CurvesPlane::In(p) = grow(&chain, Some(Vec3::Y)).unwrap() else {
             panic!("one plane")
         };
         assert!(
             p.origin.y == 3.0 && p.normal().dist(Vec3::Y) < 1e-12,
             "{p:?}"
         );
+    }
+
+    /// Only the picked piece counts. The first span of the spline has its control points at z = 0
+    /// and the second climbs to z = 5; the polyline turns upward after its corner at (4, 3, 0); the
+    /// line is drawn from (0, 0, 7) to (1, 0, 7) and used from x = 2 to 6.
+    #[test]
+    fn a_curve_outside_its_piece_does_not_tilt_the_plane() {
+        let climbs = |second: [f64; 3]| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                second,
+                [6.0, 0.0, 0.0],
+                [9.0, 0.0, 0.0],
+                [12.0, 0.0, 5.0],
+            ],
+        };
+        let bent = climbs([3.0, 4.0, 0.0]);
+        for over in [[0.0, 1.0], [1.0, 0.0], [0.25, 0.5]] {
+            let CurvesPlane::In(p) = growth_plane(&[(bent.clone(), over)], None).unwrap() else {
+                panic!("the ground plane over {over:?}")
+            };
+            assert!(p.normal().dist(Vec3::Z) < 1e-12, "{p:?}");
+        }
+        let whole = [(bent, [0.0, 2.0])];
+        assert_eq!(growth_plane(&whole, None), Ok(CurvesPlane::Apart));
+        let straight = [(climbs([3.0, 0.0, 0.0]), [0.0, 1.0])];
+        assert_eq!(growth_plane(&straight, None), Ok(CurvesPlane::AlongOneLine));
+
+        let corner = Curve::Polyline {
+            points: vec![[0.0; 3], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0], [4.0, 3.0, 9.0]],
+        };
+        let CurvesPlane::In(p) = growth_plane(&[(corner.clone(), [0.5, 2.0])], None).unwrap()
+        else {
+            panic!("the ground plane")
+        };
+        assert!(
+            p.normal().dist(Vec3::Z) < 1e-12 && p.origin.x == 2.0,
+            "{p:?}"
+        );
+        assert_eq!(
+            growth_plane(&[(corner, [0.0, 3.0])], None),
+            Ok(CurvesPlane::Apart)
+        );
+
+        let long = [(line([0.0, 0.0, 7.0], [1.0, 0.0, 7.0]), [2.0, 6.0])];
+        let CurvesPlane::In(p) = growth_plane(&long, Some(Vec3::Y)).unwrap() else {
+            panic!("the plane facing y")
+        };
+        assert_eq!((p.origin.x, p.origin.z), (2.0, 7.0));
     }
 }

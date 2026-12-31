@@ -84,8 +84,8 @@ impl Curves for Solidcore {
         curve::ellipse_closest(ellipse, range, target, cancelled).map_err(refused)
     }
 
-    fn growth_plane(&self, curves: &[Curve], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
-        curve_plane::growth_plane(curves, facing).map_err(refused)
+    fn growth_plane(&self, pieces: &[(Curve, [f64; 2])], facing: Option<Vec3>) -> Result<CurvesPlane, CurveRefused> {
+        curve_plane::growth_plane(pieces, facing).map_err(refused)
     }
 
     fn plane_crossings(&self, curve: &Curve, interval: [f64; 2], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {

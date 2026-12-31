@@ -263,6 +263,12 @@ pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// How far from the origin the farthest of `points` lies; 0 for none.
+#[must_use]
+pub fn reach_from_origin(points: impl IntoIterator<Item = Vec3>) -> f64 {
+    points.into_iter().map(Vec3Geom::len).fold(0.0, f64::max)
+}
+
 /// How far a point set has moved from a polyline: the farthest any of its points lies from
 /// the polyline (one way - the moving set's own extent against where it went).
 #[must_use]

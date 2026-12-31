@@ -2365,7 +2365,7 @@ fn project_sketch_wire(wire: &solidcraft_sketch::Wire, plane: &Plane) -> Result<
     }
     let curves = wire_exact_curves(wire)?;
     if !curves.is_empty() {
-        let size = wire.pts.iter().fold(1.0_f64, |m, p| m.max(p.len()));
+        let size = cad_geom::vec_geom::reach_from_origin(wire.pts.iter().copied()).max(1.0);
         let mut out = Vec::new();
         let mut all_exact = true;
         for piece in &curves {

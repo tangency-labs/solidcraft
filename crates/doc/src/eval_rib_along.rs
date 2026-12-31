@@ -11,7 +11,7 @@ use crate::expr::Value;
 use crate::kernel::api::record::brep::Curve;
 use crate::{DocError, Document, ModelState, ObjectRef, Result, RibAlong, RibCurve, SolvedSketch};
 use cad_geom::plane_geom::PlaneGeom;
-use cad_geom::vec_geom::Vec3Geom;
+use cad_geom::vec_geom::reach_from_origin;
 use cad_values::{Plane, Vec3};
 use std::collections::BTreeMap;
 
@@ -30,7 +30,7 @@ pub(super) fn followed(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mode
     let found = along.curves.iter().map(|c| pieces(doc, st, component, c)).collect::<Result<Vec<_>>>()?;
     let facing = along.plane.as_ref().map(|plane| facing(doc, vals, st, component, plane)).transpose();
     let facing = facing.map_err(|e| DocError::Invalid(format!("the plane the walls grow in: {e}")))?;
-    let all: Vec<Curve> = found.iter().flatten().map(|piece| piece.curve.clone()).collect();
+    let all: Vec<(Curve, [f64; 2])> = found.iter().flatten().map(|piece| (piece.curve.clone(), piece.interval)).collect();
     let plane = match growth_plane(&all, facing).map_err(|e| DocError::Invalid(format!("the curves cannot be followed: {e}")))? {
         CurvesPlane::In(plane) => plane,
         CurvesPlane::AlongOneLine => {
@@ -109,7 +109,7 @@ fn pieces(doc: &Document, st: &ModelState, component: u64, curve: &RibCurve) -> 
 /// `found`, the exact pieces of each of `curves`, as curves of a sketch on `plane`.
 fn laid_in(plane: Plane, curves: &[RibCurve], found: &[Vec<WireCurve>]) -> Result<Followed> {
     let ends = found.iter().flatten().flat_map(|piece| piece.interval.map(|t| curve_point(&piece.curve, t)));
-    let size = ends.flatten().fold(1.0_f64, |m, p| m.max(p.len()));
+    let size = reach_from_origin(ends.flatten()).max(1.0);
     let mut sketch = Sketch::new();
     let mut ids = Vec::new();
     for (curve, pieces) in curves.iter().zip(found) {
