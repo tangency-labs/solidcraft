@@ -2444,8 +2444,9 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
 }
 
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
-/// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
+/// physical material and appearance, so it is still made of what the body was, and whether it adds
+/// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
+/// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
@@ -2464,6 +2465,10 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
+            || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
+                .into_iter()
+                .any(|set| set.contains(from) && !set.contains(piece))
+            || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
         return;
@@ -2482,6 +2487,14 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
+        }
+        for set in [&mut doc.massless_bodies, &mut doc.edgeless_bodies, &mut doc.triangle_edge_bodies] {
+            if set.contains(from) {
+                set.insert(piece.clone());
+            }
+        }
+        if let Some(shape) = doc.collision_shapes.get(from).copied() {
+            doc.collision_shapes.entry(piece.clone()).or_insert(shape);
         }
     }
 }
@@ -9426,7 +9439,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
-/// material and appearance, as the pieces a cut leaves do (#30359).
+/// material, appearance and settings, as the pieces a cut leaves do (#30359, #41593).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
@@ -10815,7 +10828,7 @@ pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolera
 mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();

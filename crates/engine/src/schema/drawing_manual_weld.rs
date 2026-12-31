@@ -12,7 +12,6 @@ use solidcraft_feature_weld::symbol_drawing::Weld;
 
 use super::drawing_dimension::{EdgeParam, FaceParam};
 use super::drawing_view::ViewIdParam;
-use super::weld::SymbolSchema;
 
 /// A weld annotation's id, in lowercase Crockford base32.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +53,6 @@ pub struct ManualWeldAddParams {
     pub controls: ManualWeldControlsParam,
     /// The symbol's elbow, in millimetres of paper from the view's centre.
     pub at: [f64; 2],
-    #[schemars(with = "SymbolSchema")]
     pub weld: Weld,
     /// ISO 2553 system B (default false, system A): drawn only on an ISO-profile drawing — the
     /// drawing's drafting profile otherwise decides the convention (AWS A2.4 on `asme_y14_5`), and
@@ -73,7 +71,6 @@ pub struct ManualWeldAddParams {
 pub struct ManualWeldSet {
     pub controls: Option<ManualWeldControlsParam>,
     pub at: Option<[f64; 2]>,
-    #[schemars(with = "Option<SymbolSchema>")]
     pub weld: Option<Weld>,
     pub system_b: Option<bool>,
 }
