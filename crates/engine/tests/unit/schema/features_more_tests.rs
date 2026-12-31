@@ -120,6 +120,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "operation",
             "participants",
+            "plane",
             "pull",
             "sketch",
             "start_mode",
