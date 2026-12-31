@@ -1,1 +1,0 @@
-make: a result whose face would have two loops touching within the tolerance (an exact tangency of the operands) is refused (FaceLoopsTouch), not returned invalid (#33627) (a sweep along a closed path with holes reaches it through its boolean)

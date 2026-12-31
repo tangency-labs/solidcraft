@@ -4,20 +4,35 @@
 //! Not upstream. Applications must not compute this themselves (solidcore/docs/layers.md
 //! §4); they call [`flush_contact_points`].
 
+use crate::curve::curve::{p8::CurveIntersectOptions, Curve};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::extent3d::Extent3d;
+use crate::geom::solution_array::SolutionType;
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::face_centroid;
-use crate::query::api_queries::{brep_bounding_box, face_normal_at_edge, get_faces};
-use crate::topology::face::{self, p2::outer_faceuse};
-use crate::topology::Brep;
+use crate::query::api_queries::{
+    brep_bounding_box, face_bounding_box, face_normal_at_edge, get_faces,
+};
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
+use crate::surface::surface::p4::NoObject;
+use crate::topology::edge;
+use crate::topology::face::{
+    self,
+    p2::{interior_line_samples, outer_faceuse},
+};
+use crate::topology::{Brep, FaceId};
 use crate::{Point3, Result, Vec3};
 
 /// Back-to-back contacts returned in one call. More than this is left to the caller.
 pub const MAX_CONTACTS: usize = 8;
 
-/// A planar face's outward unit normal and the centroid of its area.
+/// A planar face's topology id, outward unit normal, area centroid, and tight 3D bounding box.
 struct PlanarFace {
+    face: FaceId,
     normal: Vec3,
     centroid: Point3,
+    bbox: Extent3d,
 }
 
 /// Whether `tool` lies back-to-back on `target`: opposite unit normals, and the tool
@@ -86,12 +101,201 @@ fn planar_faces(k: &mut Kernel, body: &mut Brep) -> Result<Vec<PlanarFace>> {
         {
             continue;
         }
-        out.push(PlanarFace { normal, centroid });
+        let Ok(bbox) = face_bounding_box(k, body, f, true) else {
+            continue;
+        };
+        if !bbox.is_defined() {
+            continue;
+        }
+        out.push(PlanarFace {
+            face: f,
+            normal,
+            centroid,
+            bbox,
+        });
     }
     Ok(out)
 }
 
-/// Centroids of `tool`'s planar faces that lie back-to-back on a planar face of
+/// Orthogonal projection of `p` onto the plane through `origin` with unit normal `normal`.
+fn project_to_plane(p: Point3, origin: Point3, normal: Vec3) -> Point3 {
+    p - normal * normal.dot(Vec3::between(origin, p))
+}
+
+/// Whether `p` (projected onto `dst`'s plane) lies strictly in the interior of face `dst`
+/// (`PointClassType::Face`). Boundary edges and vertices return `false`, so edge-only or
+/// corner-only touches do not count as positive-area overlap.
+fn point_strictly_in_face(
+    k: &Kernel,
+    body: &mut Brep,
+    dst: &PlanarFace,
+    p: Point3,
+) -> Result<bool> {
+    let tol = face::tolerance(body, dst.face)?.max(body.tolerance());
+    let projected = project_to_plane(p, dst.centroid, dst.normal);
+    let mut pc = PointClassification::new(tol);
+    pc.set_src_zone_tol_3d(tol);
+    point_3d_classify(
+        k,
+        body,
+        dst.face,
+        projected,
+        tol,
+        true,
+        &mut pc,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(pc.point_class() == PointClassType::Face)
+}
+
+/// One point known to lie strictly inside `pf`: its centroid when that falls in the face,
+/// otherwise the first interior line sample that classifies strictly inside `pf` (handles
+/// concave faces and faces with holes whose centroid sits outside the material).
+fn face_interior_probe(k: &Kernel, body: &mut Brep, pf: &PlanarFace) -> Result<Option<Point3>> {
+    if point_strictly_in_face(k, body, pf, pf.centroid)? {
+        return Ok(Some(pf.centroid));
+    }
+    for sample in interior_line_samples(k, body, pf.face, 0.5)? {
+        if point_strictly_in_face(k, body, pf, sample)? {
+            return Ok(Some(sample));
+        }
+    }
+    Ok(None)
+}
+
+/// Trimmed boundary curves, parameter intervals, and tight 3D boxes of face `f`.
+fn face_edge_curves(
+    k: &Kernel,
+    body: &Brep,
+    f: FaceId,
+) -> Result<Vec<(Curve, Extent1d, Extent3d)>> {
+    let mut out = Vec::new();
+    for e in face::edges(body, f, None, false, None)? {
+        let Some(curve) = edge::curve(body, e)? else {
+            continue;
+        };
+        let ivl = edge::interval(body, e)?;
+        let bbox = curve.calculate_tight_bounding_box(k, &ivl)?;
+        if bbox.is_defined() {
+            out.push((curve.clone(), ivl, bbox));
+        }
+    }
+    Ok(out)
+}
+
+/// Whether any boundary edge of `src_edges` enters the strict interior of `dst_face`: either
+/// an edge endpoint lies strictly inside `dst_face`, or a sub-interval between consecutive
+/// crossings with `dst_edges` has its midpoint strictly inside `dst_face`.
+fn edges_enter_face(
+    k: &Kernel,
+    src_edges: &[(Curve, Extent1d, Extent3d)],
+    dst_edges: &[(Curve, Extent1d, Extent3d)],
+    dst_body: &mut Brep,
+    dst_face: &PlanarFace,
+    plane_tol: f64,
+) -> Result<bool> {
+    let opts = CurveIntersectOptions::<NoObject>::default();
+    for (curve, ivl, ebox) in src_edges {
+        if ebox.min_distance(&dst_face.bbox) > plane_tol {
+            continue;
+        }
+        let t_min = ivl.min();
+        let t_max = ivl.max();
+        let p_start = curve.evaluate_point(k, t_min)?;
+        if point_strictly_in_face(k, dst_body, dst_face, p_start)? {
+            return Ok(true);
+        }
+        let p_end = curve.evaluate_point(k, t_max)?;
+        if point_strictly_in_face(k, dst_body, dst_face, p_end)? {
+            return Ok(true);
+        }
+        let mut params = vec![t_min, t_max];
+        for (other_curve, other_ivl, other_box) in dst_edges {
+            if ebox.min_distance(other_box) > plane_tol {
+                continue;
+            }
+            let roots = curve.global_curve_intersect::<NoObject>(
+                k,
+                ivl,
+                other_curve,
+                other_ivl,
+                plane_tol,
+                &opts,
+            )?;
+            for sol in roots.as_slice() {
+                if let Some(&t) = sol.start.parameters.first() {
+                    if t.is_finite() && t > t_min && t < t_max {
+                        params.push(t);
+                    }
+                }
+                if sol.solution_type == SolutionType::RangeOfValues {
+                    if let Some(&t) = sol.end.parameters.first() {
+                        if t.is_finite() && t > t_min && t < t_max {
+                            params.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        params.sort_by(f64::total_cmp);
+        let span = (t_max - t_min).abs();
+        let eps = 1e-9 * span;
+        for (&a, &b) in params.iter().zip(params.iter().skip(1)) {
+            if b - a <= eps {
+                continue;
+            }
+            let mid = curve.evaluate_point(k, 0.5 * (a + b))?;
+            if point_strictly_in_face(k, dst_body, dst_face, mid)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two coplanar planar faces have positive-area overlap (`int(A) ∩ int(B) ≠ ∅`).
+///
+/// For connected planar faces, `int(A) ∩ int(B) ≠ ∅` holds if and only if either an interior
+/// point of one face lies strictly inside the other (covering containment and identical faces),
+/// or a boundary edge of one face enters the strict interior of the other (covering partial
+/// and crossing overlaps where neither interior probe lands inside the other face).
+fn coplanar_faces_overlap(
+    k: &Kernel,
+    tool: &mut Brep,
+    tool_face: &PlanarFace,
+    target: &mut Brep,
+    target_face: &PlanarFace,
+    plane_tol: f64,
+) -> Result<bool> {
+    if tool_face.bbox.min_distance(&target_face.bbox) > plane_tol {
+        return Ok(false);
+    }
+    if let Some(p) = face_interior_probe(k, tool, tool_face)? {
+        if point_strictly_in_face(k, target, target_face, p)? {
+            return Ok(true);
+        }
+    }
+    if let Some(p) = face_interior_probe(k, target, target_face)? {
+        if point_strictly_in_face(k, tool, tool_face, p)? {
+            return Ok(true);
+        }
+    }
+    let tool_edges = face_edge_curves(k, tool, tool_face.face)?;
+    let target_edges = face_edge_curves(k, target, target_face.face)?;
+    if edges_enter_face(
+        k,
+        &tool_edges,
+        &target_edges,
+        target,
+        target_face,
+        plane_tol,
+    )? {
+        return Ok(true);
+    }
+    edges_enter_face(k, &target_edges, &tool_edges, tool, tool_face, plane_tol)
+}
+
+/// Centroids of `tool`'s planar faces that lie back-to-back on and overlap a planar face of
 /// `target`, at most [`MAX_CONTACTS`]. Empty when either body has no usable size or
 /// no such contact.
 ///
@@ -120,15 +324,20 @@ pub fn flush_contact_points(
         if points.len() >= MAX_CONTACTS {
             break;
         }
-        let meets = target_faces.iter().any(|other| {
-            faces_are_flush_contact(
+        let mut meets = false;
+        for other in &target_faces {
+            if faces_are_flush_contact(
                 tool_face.normal,
                 tool_face.centroid,
                 other.normal,
                 other.centroid,
                 plane_tol,
-            )
-        });
+            ) && coplanar_faces_overlap(k, tool, tool_face, target, other, plane_tol)?
+            {
+                meets = true;
+                break;
+            }
+        }
         if meets {
             points.push(tool_face.centroid);
         }

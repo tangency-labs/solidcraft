@@ -58,12 +58,12 @@ fn fitted_again(
     // Without the Form's placement the fits keep their stitching's history.
     let mut definition = definition.clone();
     let frame = crate::mat_mul(&mb.support_frame(), &std::mem::take(&mut definition.placement).matrix());
-    let own = crate::forms::convert(&definition, tolerance)?.0;
+    let (own, report) = crate::forms::convert(&definition, tolerance)?;
     if !mb.body.is_moved_from(&own, &frame) {
         return Ok(Err("it is not the body the Form finishes as, moved or turned as a whole".into()));
     }
-    let refit = match crate::forms::convert_with(&definition, tolerance, StarFit::SharedTangentPlane) {
-        Ok((refit, _)) => refit,
+    let refit = match crate::forms::convert_with(&definition, report.tolerance_mm, StarFit::SharedTangentPlane) {
+        Ok((refit, ..)) => refit,
         Err(error) if crate::progress::cancelled() => return Err(error),
         Err(error) => return Ok(Err(error.to_string())),
     };
@@ -81,7 +81,8 @@ fn fitted_again(
         let on = again.map(|face| refit.closest_to_point(&[face], &[], (*p).into())).transpose()?.flatten();
         moved.push(on.map_or(*p, |on| on.to.into()));
     }
-    let lineage = Lineage { history, operands: vec![Arc::new(Operand::Body(mb.name.clone()))], cap_pieces: Vec::new(), pieces: None };
+    let lineage =
+        Lineage { history, operands: vec![Arc::new(Operand::Body(mb.name.clone()))], cap_pieces: Vec::new(), pieces: None, placed: Vec::new() };
     Ok(Ok((mb.remade(Traced { body: refit, lineage: Some(lineage), recipe: None }), moved)))
 }
 
@@ -125,6 +126,8 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
+            result: None,
         };
         let form =
             FeatureKind::Form { definition: Box::new(definition), tolerance: "0.02 mm".into(), operation: Operation::NewBody, targets: Vec::new() };
@@ -143,6 +146,7 @@ mod tests {
     fn moved(x: &str, angle: &str) -> FeatureKind {
         FeatureKind::Move {
             bodies: vec!["Body1".into()],
+            body_features: Vec::new(),
             translate: [x.into(), "3".into(), "0".into()],
             rotate_axis: Some(Vec3::new(0.6, 0.0, 0.8).into()),
             rotate_about: None,
@@ -152,6 +156,7 @@ mod tests {
             copy_frames: vec![],
             carry: vec![],
             leave: vec![],
+            follows_bodies: None,
         }
     }
 
@@ -242,10 +247,12 @@ mod tests {
     fn scaled() -> FeatureKind {
         FeatureKind::Scale {
             bodies: vec!["Body1".into()],
+            body_features: Vec::new(),
             origin: Default::default(),
             about: None,
             factor: "1.001".into(),
             factors: None,
+            turn: None,
             keeps_thread_records: false,
         }
     }

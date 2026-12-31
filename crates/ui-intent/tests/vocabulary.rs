@@ -553,7 +553,7 @@ fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
     }
     let field = Field::control(
         "direction",
-        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"] },
+        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"], off: None },
     );
     assert!(validate(&[field]).is_err());
     let mut chosen = None;
@@ -582,6 +582,7 @@ fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
                 selected: &mut corner,
                 labels: &["Butt", "Overlap"],
                 icons: &["butt", "overlap"],
+                off: None,
                 leading: Some(IconAction { icon: "swap", label: "Swap sides", target: "swap", visible: true, clicked: &mut swap }),
             },
         )],
@@ -840,6 +841,24 @@ fn registered_tool_accounts_for_collapsed_fields_and_every_command_input() {
     assert!(audit(["test.depth"], "", &[mislabeled], schema, |_| true).is_err());
 }
 
+/// A new command without a definition is told by name, with the file, and the line to copy where it
+/// opens no tool. A removed command is told where its line stands.
+#[test]
+fn a_command_without_a_definition_says_what_to_add() {
+    let told = form::registration::audit(["test.a", "test.b", "test.old"], "test.old", &[], |_| None, |id| id == "test.b").unwrap_err();
+    let lines: Vec<&str> = told.lines().collect();
+    assert_eq!(lines.len(), 3, "{told}");
+    assert!(lines[0].starts_with("test.a has no definition") && lines[0].contains("REGISTRATIONS in crates/ui-egui/src/tools.rs"), "{told}");
+    assert_eq!(
+        lines[1].trim(),
+        "|| Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: \"test.a\", reason: \"why it never opens a tool\" }),"
+    );
+    assert!(lines[2].starts_with("test.b can open a tool") && lines[2].contains("docs/design/ui-architecture.md"), "{told}");
+
+    let removed = form::registration::audit(["test.a"], "test.gone", &[], |_| None, |_| false).unwrap_err();
+    assert!(removed.starts_with("test.gone is in xtask/viewport-legacy.txt") && removed.contains("Remove its line there."), "{removed}");
+}
+
 #[test]
 fn spatial_panel_omission_needs_a_reason_and_reviewer_per_binding() {
     use form::registration::{Input, Mode, Route};
@@ -1000,6 +1019,7 @@ fn registration_one_resolved_pick_claims_explicit_nested_inputs() {
             expanded: None,
             chain: None,
             listed: None,
+            colour: None,
         };
         let field = Field::accessory("pick_To Object", Accessory::GeometryPick(&pick, &mut outcome));
         Visit::new(id("tool")).resolved_pick(target.clone(), &field).unwrap()

@@ -4,7 +4,8 @@
 //! The 40 x 30 x 20 block's top front edge (y = 0, z = 20) is rounded; the feature, a cylinder of
 //! radius 2 about the upright x = 20, y = 4, stands 2 to 6 in from the front on the top. A round
 //! of radius r takes the band y < r off the top and z > 20 - r off the front, so at r 8 the
-//! footprint lies inside the band, at r 1.9 the band stops short of it.
+//! footprint lies inside the band, at r 1.9 the band stops short of it. Mirrored in z = 10 the
+//! boss hangs under the block and the bottom front edge is rounded.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -15,26 +16,48 @@ use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::gamma;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::{Point3, PI};
+use solidcore::math::{Point3, Vec3, PI};
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::topology::brep::mirror::mirror;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
 use solidcore::topology::{edge, EdgeId};
 use solidcore::{Brep, Kernel, Result};
 
-/// The block with a boss 5 tall on its top, or a hole 5 deep in it.
-fn featured_block(k: &mut Kernel, boss: bool) -> Brep {
+/// Height `z` on the block, or mirrored in z = 10 with `under`.
+fn level(z: f64, under: bool) -> f64 {
+    if under {
+        20.0 - z
+    } else {
+        z
+    }
+}
+
+/// The block with a boss 5 tall on its top, or a hole 5 deep in it; with `under`, mirrored in
+/// z = 10. The kernel's mirror keeps each surface's parameters, so a mirrored plane's normal
+/// points into the block: the bottom face's points up.
+fn featured_block(k: &mut Kernel, boss: bool, under: bool) -> Brep {
     let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 20.0).unwrap();
-    if boss {
+    let mut b = if boss {
         let c = create_cylinder(k, Point3::new(20.0, 4.0, 20.0), 2.0, 5.0).unwrap();
         boolean_union(k, block, c).unwrap()
     } else {
         let c = create_cylinder(k, Point3::new(20.0, 4.0, 15.0), 2.0, 6.0).unwrap();
         boolean_difference(k, block, c).unwrap()
+    };
+    if under {
+        let plane = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        mirror(k, &mut b, &plane).unwrap();
     }
+    b
 }
 
 /// The edge nearest the point, within 0.1.
@@ -87,8 +110,9 @@ fn featured_rounded(boss: bool, r: f64) -> f64 {
 }
 
 /// How far round the feature's axis the edges lying on both its wall and the round r 8's surface
-/// run, in radians: 2 pi where the wall comes down to the round all round its footprint.
-fn wall_on_round(k: &Kernel, b: &Brep) -> f64 {
+/// run, in radians: 2 pi where the wall comes down to the round all round its footprint; with
+/// `under`, mirrored in z = 10.
+fn wall_on_round(k: &Kernel, b: &Brep, under: bool) -> f64 {
     let tol = 100.0 * b.tolerance();
     let mut turned = 0.0;
     for &e in b.edge_list() {
@@ -103,7 +127,7 @@ fn wall_on_round(k: &Kernel, b: &Brep) -> f64 {
                 .evaluate_point(k, ivl.evaluate(f64::from(s) / 256.0))
                 .unwrap();
             on = (det::hypot(p.x - 20.0, p.y - 4.0) - 2.0).abs() < tol
-                && (det::hypot(p.y - 8.0, p.z - 12.0) - 8.0).abs() < tol;
+                && (det::hypot(p.y - 8.0, p.z - level(12.0, under)) - 8.0).abs() < tol;
             if !on {
                 break;
             }
@@ -122,16 +146,24 @@ fn wall_on_round(k: &Kernel, b: &Brep) -> f64 {
 }
 
 /// One sound solid of volume `want` within `rel` with `faces` faces; with `reach`, the wall on
-/// the round all round its footprint.
-fn assert_feature_in_band(boss: bool, r: f64, want: f64, rel: f64, faces: usize, reach: bool) {
+/// the round all round its footprint; with `under`, all mirrored in z = 10.
+fn assert_feature_in_band(
+    boss: bool,
+    under: bool,
+    r: f64,
+    want: f64,
+    rel: f64,
+    faces: usize,
+    reach: bool,
+) {
     let mut k = Kernel::default();
-    let mut b = featured_block(&mut k, boss);
-    let e = pick(&k, &b, Point3::new(20.0, 0.0, 20.0));
+    let mut b = featured_block(&mut k, boss, under);
+    let e = pick(&k, &b, Point3::new(20.0, 0.0, level(20.0, under)));
     fillet_edges(&mut k, &mut b, &[e], r, 1, 1, 1.0).unwrap();
     let v = volume_of(&k, &mut b);
-    let turned = wall_on_round(&k, &b);
+    let turned = wall_on_round(&k, &b, under);
     println!(
-        "boss {boss} r {r}: volume {v:.9}, want {want:.9}; {} faces, want {faces}; wall on the round {turned:.9}",
+        "boss {boss} under {under} r {r}: volume {v:.9}, want {want:.9}; {} faces, want {faces}; wall on the round {turned:.9}",
         b.face_list().len()
     );
     assert!((v - want).abs() <= rel * want, "volume {v}, want {want}");
@@ -157,19 +189,29 @@ fn assert_feature_in_band(boss: bool, r: f64, want: f64, rel: f64, faces: usize,
 #[test]
 fn the_boss_in_the_band_is_kept() {
     let want = featured_rounded(true, 8.0) + column_under_footprint();
-    assert_feature_in_band(true, 8.0, want, 1e-7, 9, true);
+    assert_feature_in_band(true, false, 8.0, want, 1e-7, 9, true);
+}
+
+/// The boss in the band mirrored under the block. The bottom face's plane normal points up,
+/// into the block, so the side the boss stands out to is the face's outward side, not its
+/// plane's normal (tangency-labs/solidcore#3741).
+#[test]
+fn the_boss_under_the_block_in_the_band_is_kept() {
+    let want = featured_rounded(true, 8.0) + column_under_footprint();
+    assert_feature_in_band(true, true, 8.0, want, 1e-7, 9, true);
 }
 
 #[test]
 fn the_hole_in_the_band_is_kept() {
     let want = featured_rounded(false, 8.0) + column_under_footprint();
-    assert_feature_in_band(false, 8.0, want, 1e-7, 9, true);
+    assert_feature_in_band(false, false, 8.0, want, 1e-7, 9, true);
 }
 
 #[test]
 fn a_band_short_of_the_feature_leaves_it() {
     for boss in [true, false] {
-        assert_feature_in_band(boss, 1.9, featured_rounded(boss, 1.9), 1e-9, 9, false);
+        let want = featured_rounded(boss, 1.9);
+        assert_feature_in_band(boss, false, 1.9, want, 1e-9, 9, false);
     }
 }
 
@@ -1009,4 +1051,106 @@ fn a_groove_floor_loop_on_a_cylinder_chamfers_clear_of_its_island() {
         (lo..=hi).contains(&ends),
         "the ends add {ends}, not in [{lo}, {hi}]"
     );
+}
+
+// ---- A row of kept bosses (#28666) ----
+
+/// Four cylinder bosses as `cylinder_boss`'s, at x 8, 16, 24 and 32: each in the round r 8's band.
+fn four_cylinder_bosses(k: &mut Kernel, mut block: Brep) -> Result<Brep> {
+    for x in [8.0, 16.0, 24.0, 32.0] {
+        let c = create_cylinder(k, Point3::new(x, 4.0, 20.0), 2.0, 5.0)?;
+        block = boolean_union(k, block, c)?;
+    }
+    Ok(block)
+}
+
+/// Keep features imprints the kept sheet's lamina edges on the target faces they lie on, leaving
+/// out those along a kept boss's creases or rim: whether an edge lies along them is decided once
+/// per sheet edge, not again for each target face (4868 drops when it was). The part is
+/// unchanged: its volume as before, bit for bit, and its four columns' closed form.
+#[test]
+fn kept_bosses_test_each_sheet_edge_along_their_creases_once() {
+    let (k, mut b) = rounded_body(four_cylinder_bosses, 8.0).unwrap();
+    let drops = k.work_counters.keep_feature_edge_drops();
+    println!(
+        "volume {:.17}; {} faces; {drops} edge drops",
+        volume_of(&k, &mut b),
+        b.face_list().len()
+    );
+    let v = assert_pinned(
+        four_cylinder_bosses,
+        8.0,
+        23760.804078728223,
+        23760.804078728223,
+        15,
+    );
+    let want = featured_rounded(true, 8.0) + 60.0 * PI + 4.0 * column_under_footprint();
+    assert_near_closed_form(v, want);
+    assert_eq!(drops, 864);
+}
+
+// ---- A boss on a curved face that the band only touches ----
+
+/// A tube of bore 35, outer radius 45, 40 tall about z, with a lug in its bore from z 30 to
+/// `top`, its inner face on radius 32 and its sides at x = +-6: about +y, clear of the seams, so
+/// its footprint is an inner loop of the bore. Its bore's top rim blended by 2.5 (a chamfer, or a
+/// round), whose foot is the bore's circle at z = 37.5; the volume, checked valid.
+fn mouth_over_a_lug(top: f64, round: bool) -> Result<f64> {
+    use solidcore::boolean::api_brep::boolean_intersection;
+    let mut k = Kernel {
+        fixes: UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let k = &mut k;
+    let outer = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 45.0, 40.0)?;
+    let bore = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), 35.0, 42.0)?;
+    let tube = boolean_difference(k, outer, bore)?;
+    let within = create_cylinder(k, Point3::new(0.0, 0.0, 30.0), 40.0, top - 30.0)?;
+    let inner = create_cylinder(k, Point3::new(0.0, 0.0, 29.0), 32.0, 12.0)?;
+    let ring = boolean_difference(k, within, inner)?;
+    let sector = create_box(k, Point3::new(-6.0, 20.0, 25.0), 12.0, 25.0, 20.0)?;
+    let lug = boolean_intersection(k, ring, sector)?;
+    let mut b = boolean_union(k, tube, lug)?;
+    let c = 35.0 * 0.5f64.sqrt();
+    let rim = pick(k, &b, Point3::new(-c, -c, 40.0));
+    fillet_edges(k, &mut b, &[rim], 2.5, u32::from(round), 1, 1.0)?;
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&b)?);
+    let lines = check_brep(k, &mut b, CheckLevel::Level2)?.lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    Ok(volume_of(k, &mut b))
+}
+
+/// The lug's top at z = 37.5 meets the bore on the blend's foot along its whole width: the band
+/// ends there and takes nothing under the lug. It was refused as a kept boss on a curved face, though
+/// the same lug across the bore's seam, its footprint then in the bore's outer loop, built.
+///
+/// The tube is 40 pi (45^2 - 35^2). The chamfer takes a triangle of area 2.5^2 / 2 whose centroid is
+/// 2.5 / 3 outside the bore, once round (Pappus). The round takes the 2.5 square, centroid 1.25
+/// outside, less the quarter disc about (37.5, 37.5), centroid 4 (2.5) / (3 pi) inside that. The lug adds
+/// 7.5 times the area between the circles of radius 35 and 32 for |x| < 6, where the area under a
+/// circle of radius R is 6 sqrt(R^2 - 36) + R^2 asin(6 / R).
+#[test]
+fn a_lug_on_the_foot_of_its_bores_blend_is_no_boss_in_the_band() {
+    let under = |r: f64| 6.0 * (r * r - 36.0).sqrt() + r * r * det::asin(6.0 / r);
+    let plain = 40.0 * PI * (45.0 * 45.0 - 35.0 * 35.0);
+    let chamfer = 2.0 * PI * (35.0 + 2.5 / 3.0) * 3.125;
+    let disc = PI * 6.25 / 4.0;
+    let round = 2.0 * PI * (6.25 * 36.25 - disc * (37.5 - 10.0 / (3.0 * PI)));
+    // 37.4 stands clear of the band, 37.5 touches its foot
+    for top in [37.4, 37.5] {
+        let lug = (top - 30.0) * (under(35.0) - under(32.0));
+        for (is_round, takes) in [(false, chamfer), (true, round)] {
+            let v = mouth_over_a_lug(top, is_round).unwrap();
+            let want = plain + lug - takes;
+            assert!(
+                (v - want).abs() <= 1e-6 * want,
+                "top {top}, round {is_round}: {v}, want {want}"
+            );
+        }
+    }
+    // a lug that rises 0.1 into the band is still refused
+    for is_round in [false, true] {
+        let e = mouth_over_a_lug(37.6, is_round);
+        assert!(e.is_err(), "round {is_round}: {e:?}");
+    }
 }

@@ -116,6 +116,10 @@ pub struct Style {
     pub compact: bool,
     /// The eye beside the fold arrow instead of at the row's end.
     pub eye_left: bool,
+    /// Draw faint vertical indentation guide lines under each ancestor's fold arrow (#27671).
+    pub indent_guides: bool,
+    /// Draw a colour-coded vertical tab beside each non-compact Browser row (#27671).
+    pub color_tabs: bool,
 }
 
 /// The card's title band: title, count text, a chevron folding the card, and a search action.
@@ -441,6 +445,31 @@ impl BrowserState {
     pub fn focused(&self) -> bool {
         self.focused
     }
+
+    /// Give the keyboard up, as a press outside the rows does: the host hides the panel.
+    pub fn release_keyboard(&mut self) {
+        self.focused = false;
+    }
+
+    /// Enter opens the row under the keyboard, with [`Browser::enter_opens`] on: the panel has the
+    /// keyboard, no name editor is open, and the row is an item. The host leaves that Enter to it.
+    /// The row is the one this frame's arrows lead to, as when the panel takes the keys.
+    pub fn enter_opens_row(&self, ctx: &egui::Context) -> bool {
+        if !self.focused || self.editor.is_some() {
+            return false;
+        }
+        let pressed = |key| ctx.input(|i| i.key_pressed(key));
+        let step = if pressed(Key::ArrowDown) { Some(true) } else { pressed(Key::ArrowUp).then_some(false) };
+        let at = self.cursor_row();
+        let at = step.and_then(|down| next_stop(&self.keys, at, down)).or(at);
+        let to = at.and_then(|at| sideways_stop(&self.keys, at, pressed(Key::ArrowLeft), pressed(Key::ArrowRight))).or(at);
+        to.and_then(|to| self.keys.get(to)).is_some_and(|row| matches!(row.select, Selectable::Yes(_)))
+    }
+
+    /// The place in the last frame's rows of the row under the keyboard.
+    fn cursor_row(&self) -> Option<usize> {
+        self.cursor.and_then(|c| self.keys.iter().position(|r| r.id == c))
+    }
 }
 
 /// Open and closed rows kept by key, whichever way each starts: a row opened or closed by hand is
@@ -747,7 +776,8 @@ fn inactive(ui: &mut egui::Ui, state: &mut BrowserState, source: Source) -> Outp
 
 /// End what a presentation holds, for one that is hidden or not drawn at all this frame: an eye
 /// drag ends ([`Gesture::End`], the only event), a row drag it began is cancelled and its widget
-/// released, and a held slow click or rename request is dropped.
+/// released, and a held slow click or rename request is dropped. A press while it is hidden is
+/// somewhere else, so it takes the keyboard away, as a press outside the drawn rows does.
 pub fn end_gestures(ctx: &egui::Context, state: &mut BrowserState, source: Source) -> Vec<Event> {
     let mut events = Vec::new();
     if state.eye_gesture {
@@ -765,6 +795,9 @@ pub fn end_gestures(ctx: &egui::Context, state: &mut BrowserState, source: Sourc
     }
     state.pending = None;
     state.rename_request = None;
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        state.release_keyboard();
+    }
     events
 }
 
@@ -903,7 +936,18 @@ impl Rows<'_> {
             self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
         }
         let widget = self.base.with(id);
-        let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
+        let mut out = tree_row(
+            self.ui,
+            widget,
+            &Row {
+                compact: self.style.compact,
+                eye_left: self.style.eye_left,
+                indent_guides: self.style.indent_guides || row.indent_guides,
+                color_tabs: self.style.color_tabs || row.color_tabs,
+                fold: open,
+                ..row
+            },
+        );
         let visible = out.resp.is_some();
         // A row the keys put the keyboard on that is not drawn selected (a folder, or an item its
         // host shows no selection for) gets an outline to show where the keys act.
@@ -1250,17 +1294,28 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
     shown
 }
 
+/// Whether something above the rows takes the keys though the last click was on a row: a modal card
+/// (a delete confirmation, a dialog: Enter is its default button, not Open on the row, #26051), an
+/// open window or menu, or a widget with the focus (command search opened by its key, a value box).
+/// The keys are the rows' again once it is gone.
+pub fn keyboard_elsewhere(ctx: &egui::Context) -> bool {
+    crate::Container::modal_input_blocked(ctx)
+        || crate::Window::holds_keyboard(ctx)
+        || egui::Popup::is_any_open(ctx)
+        || crate::Menu::any_open(ctx)
+        || ctx.memory(|m| m.focused().is_some())
+}
+
 /// The arrow keys, Enter (when `enter_opens`) and F2 while the panel has the keyboard, over the
 /// last frame's rows.
 fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<Event> {
     let mut out = Vec::new();
-    // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
-    // button, not Open on the row the panel last had (#26051).
-    if !state.focused || state.editor.is_some() || crate::Container::modal_input_blocked(ui.ctx()) {
+    if !state.focused || state.editor.is_some() || keyboard_elsewhere(ui.ctx()) {
         return out;
     }
-    let mods = ui.input(|i| i.modifiers);
-    let take = |ui: &mut egui::Ui, key: Key| ui.input_mut(|i| i.consume_key(mods, key));
+    // Each press with the modifiers it was made with: a quick Shift+Down or Ctrl+Enter can be let go
+    // of within the frame, so the modifiers held at its end are not the key's.
+    let take = |ui: &mut egui::Ui, key: Key| ui.input_mut(|i| take_key(&mut i.events, key));
     let selectable: Vec<(NodeId, u32)> = state
         .keys
         .iter()
@@ -1269,50 +1324,32 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
             Selectable::No => None,
         })
         .collect();
-    let step = if take(ui, Key::ArrowDown) {
-        Some(true)
-    } else if take(ui, Key::ArrowUp) {
-        Some(false)
-    } else {
-        None
-    };
-    if let Some(down) = step {
-        let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
-        if let Some(to) = next_stop(&state.keys, at, down) {
-            // Shift takes the items from the anchor, as a Shift click does; a folder is no item.
-            let range = match state.keys.get(to).map(|r| (r.id, r.select)) {
-                Some((id, Selectable::Yes(class))) => state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class)),
-                _ => None,
-            };
-            out.extend(step_to(state, to, range));
-        }
+    let step = take(ui, Key::ArrowDown).map(|mods| (true, mods)).or_else(|| take(ui, Key::ArrowUp).map(|mods| (false, mods)));
+    if let Some((down, mods)) = step
+        && let Some(to) = next_stop(&state.keys, state.cursor_row(), down)
+    {
+        // Shift takes the items from the anchor, as a Shift click does; a folder is no item.
+        let range = match state.keys.get(to).map(|r| (r.id, r.select)) {
+            Some((id, Selectable::Yes(class))) => state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class)),
+            _ => None,
+        };
+        out.extend(step_to(state, to, range));
     }
-    let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
-    if let Some(at) = at
+    if let Some(at) = state.cursor_row()
         && let Some(row) = state.keys.get(at).cloned()
     {
         // As in a file tree: Left closes an open row, else goes out to the row it sits in; Right
         // opens a closed row, else goes in to its first row (#27402).
-        let left = take(ui, Key::ArrowLeft);
+        let left = take(ui, Key::ArrowLeft).is_some();
         if left && row.fold == Some(true) {
             out.push(Event::Fold { id: row.id, open: false });
         }
-        let right = take(ui, Key::ArrowRight);
+        let right = take(ui, Key::ArrowRight).is_some();
         if right && row.fold == Some(false) {
             out.push(Event::Fold { id: row.id, open: true });
         }
-        let to = if left && row.fold != Some(true) {
-            parent_stop(&state.keys, at)
-        } else if right && !left && row.fold != Some(false) {
-            // Not with Left in the same frame: that closes the row, hiding its rows. A row with no
-            // fold that always shows its rows (the Render workspace's Output) is gone into too; a
-            // row with none has no first row to go to.
-            first_stop_inside(&state.keys, at)
-        } else {
-            None
-        };
         // Enter and F2 in the same frame act on the row just moved to.
-        let row = match to {
+        let row = match sideways_stop(&state.keys, at, left, right) {
             Some(to) => {
                 out.extend(step_to(state, to, None));
                 state.keys.get(to).cloned().unwrap_or(row)
@@ -1323,10 +1360,10 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
         // row that is no item they do nothing (Enter acts as a double click, and a folder's click
         // picks its contents).
         let item = matches!(row.select, Selectable::Yes(_));
-        if enter_opens && take(ui, Key::Enter) && item {
+        if enter_opens && take(ui, Key::Enter).is_some() && item {
             out.push(Event::Open(row.id));
         }
-        if take(ui, Key::F2) && item {
+        if take(ui, Key::F2).is_some() && item {
             match row.rename {
                 Rename::Never => {}
                 Rename::Inline => state.editor = Some(Editor::new(row.id, &row.name)),
@@ -1335,6 +1372,19 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, enter_opens: bool) -> Vec<E
         }
     }
     out
+}
+
+/// Take every press of `key` out of `events`: the modifiers of the last one, or `None` with no press.
+fn take_key(events: &mut Vec<egui::Event>, key: Key) -> Option<egui::Modifiers> {
+    let mut held = None;
+    events.retain(|event| match event {
+        egui::Event::Key { key: pressed, pressed: true, modifiers, .. } if *pressed == key => {
+            held = Some(*modifiers);
+            false
+        }
+        _ => true,
+    });
+    held
 }
 
 /// The row of `keys` Up (`down` false) or Down moves to from row `at`: the next row that way. At
@@ -1349,6 +1399,22 @@ fn next_stop(keys: &[KeyRow], at: Option<usize>, down: bool) -> Option<usize> {
         (Some(at), false) => at.checked_sub(1),
     };
     found.or_else(|| at.filter(|at| keys.get(*at).is_some_and(|r| matches!(r.select, Selectable::Yes(_)))))
+}
+
+/// The row of `keys` Left or Right moves to from row `at`; `None` when it stays there, as when the
+/// key closes or opens the row.
+fn sideways_stop(keys: &[KeyRow], at: usize, left: bool, right: bool) -> Option<usize> {
+    let fold = keys.get(at)?.fold;
+    if left && fold != Some(true) {
+        parent_stop(keys, at)
+    } else if right && !left && fold != Some(false) {
+        // Not with Left in the same frame: that closes the row, hiding its rows. A row with no
+        // fold that always shows its rows (the Render workspace's Output) is gone into too; a
+        // row with none has no first row to go to.
+        first_stop_inside(keys, at)
+    } else {
+        None
+    }
 }
 
 /// The row of `keys` that row `at` sits in, for Left: the nearest row above it at a lower depth.

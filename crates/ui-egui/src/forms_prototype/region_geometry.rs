@@ -528,6 +528,13 @@ impl Query {
     }
 }
 
+/// What a box or lasso finds visible of `points`, for the tests.
+#[cfg(test)]
+pub(super) fn snapshot_visible_for_test(app: &SolveApp, proj: &Proj, points: &[solidcraft_kernel::api::Vec3; 2]) -> [bool; 2] {
+    let snapshot = occlusion::Snapshot::capture(app, proj).unwrap();
+    points.map(|p| snapshot.visible(p, &mut 10_000_000).unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -611,6 +618,8 @@ mod tests {
                     matching: None,
                     symmetry: None,
                     hierarchy: None,
+                    frozen: Default::default(),
+                    result: None,
                 };
                 let mut app = SolveApp::new(Default::default(), Default::default());
                 app.session.forms_prototype = Some(Box::new(solidcraft_engine::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));

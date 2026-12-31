@@ -211,6 +211,8 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
+            result: None,
         }
     }
 

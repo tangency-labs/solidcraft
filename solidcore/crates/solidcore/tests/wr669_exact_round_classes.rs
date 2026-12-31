@@ -23,7 +23,9 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
 use solidcore::math::det;
 use solidcore::math::{Point3, PI};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cone, create_cylinder, create_sphere,
+};
 use solidcore::primitive::api_surface_ops::create_offset_surface;
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
@@ -844,4 +846,278 @@ fn a_round_on_a_short_rib_s_cone_reads_back_from_its_record() {
         }
         assert_eq!(rounds, 2, "{sweep} degrees");
     }
+}
+
+/// The r3 boss's r1 concave foot has a circular spine of radius 4. An inward
+/// wall of 3 consumes the cylindrical support, but the foot's ball grows to r4:
+/// its exact parallel surface still exists. At 3.25 the same holds past collapse.
+/// At 2.75 the support survives and the round keeps its definition.
+#[test]
+fn an_analytic_round_offsets_when_its_support_collapses() {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let (k, b) = plate_and_boss_body(true);
+    let (f, _) = exact_rounds(&b)
+        .into_iter()
+        .find(|(_, c)| *c == ExactClass::Circle)
+        .unwrap();
+    let s = face::surface(&b, f).unwrap().unwrap();
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    // The material's outward normal at a concave foot points towards its ball.
+    for wall in [2.75, 3.0, 3.25] {
+        let d = -wall;
+        let off = create_offset_surface(&k, s, d).unwrap();
+        assert_eq!(off.procedural_blend().is_some(), wall < 3.0);
+        for i in 1..8 {
+            for j in 1..8 {
+                let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let e = s.evaluate(&k, uv, 1, 1, EvaluateFlags::default()).unwrap();
+                let n = e[1][0].cross(e[0][1]).unitize().unwrap();
+                let want = e[0][0] + n * d;
+                let got = off.evaluate_point(&k, uv).unwrap();
+                assert!(
+                    got.distance(want) < 1e-11,
+                    "wall {wall}: {got:?} != {want:?}"
+                );
+            }
+        }
+    }
+}
+
+// ---- Tickets #8049: a round about a circle is stored as the torus it is ----
+
+/// The round faces of `b` stored as tori (their definition's net labelled one), with the
+/// (major, minor) radii of the revolved arc.
+fn tori(k: &Kernel, b: &Brep) -> Vec<(solidcore::topology::FaceId, f64, f64)> {
+    use solidcore::surface::procedural_blend::convert::face_definition;
+    use solidcore::surface::procedural_blend::exact::circle_round_torus;
+    use solidcore::surface::procedural_blend::record::{ExactNetKindRecord, FaceDefinition};
+    b.faces()
+        .ids()
+        .filter_map(|f| {
+            let s = face::surface(b, f).unwrap()?;
+            match face_definition(k, s).unwrap()? {
+                FaceDefinition::ExactRound(d) if d.net_kind == ExactNetKindRecord::Torus => {
+                    let (_, _, major, minor) = circle_round_torus(s).unwrap().unwrap();
+                    Some((f, major, minor))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The area of the quarter tube of radius `r` about the circle of radius `big`, from the
+/// tube's angle `from` to `to` (measured from the outward radial direction):
+/// `int 2 pi (big + r cos a) r da`.
+fn tube_area(big: f64, r: f64, from: f64, to: f64) -> f64 {
+    2.0 * PI * r * (big * (to - from) + r * (det::sin(to) - det::sin(from)))
+}
+
+#[test]
+fn a_boss_foot_round_is_a_torus_with_its_closed_form_area() {
+    use solidcore::mass::integrator::properties::face_area;
+    let (k, mut b) = plate_and_boss_body(true);
+    // the r1 ball rolls round the r3 boss on the plate's top (z = 4): its centre circle is
+    // rho = 4 at z = 5, so the round is the torus R 4, r 1, its tube from pi (in, on the
+    // boss) to 3 pi / 2 (down, on the plate)
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the foot's round is a torus");
+    let (f, major, minor) = tori[0];
+    assert!(
+        (major - 4.0).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{major} {minor}"
+    );
+    // it keeps its circle-class definition
+    assert_eq!(
+        exact_rounds(&b)
+            .iter()
+            .find(|(g, _)| *g == f)
+            .map(|(_, c)| *c),
+        Some(ExactClass::Circle)
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(4.0, 1.0, PI, 1.5 * PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
+    // the volume is the closed form's (as `the_line_and_circle_rounds_are_their_definitions`)
+    let foot = 2.0 * PI * (3.5 - (PI - 1.0 / 3.0));
+    let expected = 1600.0 + 54.0 * PI + foot - 20.0 * (1.0 - PI / 4.0);
+    let v = volume(&k, &mut b);
+    assert!((v - expected).abs() < 1e-9 * expected, "{v} != {expected}");
+}
+
+/// Rays meet a boss's foot round where the circle of its section says, and its crossings come in
+/// closed form (`circle_round_crossings`), without a solve: the round of R 4, r 1 about z = 5 is
+/// at `4 - sqrt(1 - (5 - z)^2)` from the axis at height `z`, and at height
+/// `5 - sqrt(1 - (4 - x)^2)` at `x` from the axis.
+#[test]
+fn rays_meet_a_boss_foot_round_where_its_section_says() {
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{face_hits, Ray};
+    use solidcore::surface::procedural_blend::exact::circle_round_crossings;
+    let (k, mut b) = plate_and_boss_body(true);
+    let round = tori(&k, &b)[0].0;
+    let (across, down) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0));
+    for i in 1..=8 {
+        let step = 0.1 * f64::from(i);
+        let from_axis = 4.0 - (1.0 - (1.0 - step) * (1.0 - step)).sqrt();
+        let half = (from_axis * from_axis - 0.49).sqrt();
+        let x = 4.0 - step;
+        let height = 5.0 - (1.0 - step * step).sqrt();
+        for (origin, direction, on_round) in [
+            // across the foot, 0.7 beside the axis: in and out through the round
+            (
+                Point3::new(-30.0, 0.7, 4.0 + step),
+                across,
+                vec![30.0 - half, 30.0 + half],
+            ),
+            // down beside the boss: in through the round, out through the plate's bottom
+            (Point3::new(0.0, x, 20.0), down, vec![20.0 - height]),
+        ] {
+            let surface = face::surface(&b, round).unwrap().unwrap();
+            let crossings = circle_round_crossings(surface, origin, direction, 1e-3)
+                .unwrap()
+                .expect("no solve is needed");
+            let hits = face_hits(&k, &mut b, Ray::new(origin, direction).unwrap()).unwrap();
+            assert_eq!(hits.len(), 2, "{origin:?}: {hits:?}");
+            let met: Vec<f64> = hits
+                .iter()
+                .filter(|h| h.face == round)
+                .map(|h| h.distance)
+                .collect();
+            assert_eq!(met.len(), on_round.len(), "{origin:?}: {hits:?}");
+            for (got, want) in met.iter().zip(&on_round) {
+                assert!((got - want).abs() < 1e-9, "{origin:?}: {got} != {want}");
+                assert!(crossings.iter().any(|c| (c - want).abs() < 1e-9));
+            }
+        }
+    }
+}
+
+/// A little above the foot round of the boss, which ends at z = 5, its torus carried on is still
+/// within a thousandth of the boss's side: `3 + h² / 2` from the axis at the height `h`. A level
+/// ray there meets the side alone, at 3, and goes in and out through it. It runs 0.7 beside the
+/// axis, clear of the seam of the side, where [`solidcore::query::brep::FaceHit::enters`] is not
+/// told.
+#[test]
+fn a_ray_just_past_the_end_of_a_boss_foot_round_meets_the_boss_alone() {
+    use solidcore::math::Vec3;
+    use solidcore::query::brep::{face_hits, Ray};
+    let (k, mut b) = plate_and_boss_body(true);
+    let round = tori(&k, &b)[0].0;
+    let half = (9.0_f64 - 0.49).sqrt();
+    for height in [0.005, 0.01, 0.02, 0.04] {
+        let from = Point3::new(-30.0, 0.7, 5.0 + height);
+        let ray = Ray::new(from, Vec3::new(1.0, 0.0, 0.0)).unwrap();
+        let hits = face_hits(&k, &mut b, ray).unwrap();
+        assert_eq!(hits.len(), 2, "{height}: {hits:?}");
+        for (hit, (want, enters)) in hits.iter().zip([(30.0 - half, true), (30.0 + half, false)]) {
+            assert!(hit.face != round, "{height}: {hits:?}");
+            assert!((hit.distance - want).abs() < 1e-9, "{height}: {hits:?}");
+            assert_eq!(hit.enters, Some(enters), "{height}: {hits:?}");
+        }
+    }
+}
+
+/// A 20 x 20 x 4 plate with a hole of radius `hole` through its middle, tilted `tilt_deg`
+/// about x, the hole's rim on the top rounded r1: the plate, its volume before the round and
+/// the round's result.
+fn plate_with_rounded_hole(tilt_deg: f64, hole: f64) -> (Kernel, Brep, f64, solidcore::Result<()>) {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::Vec3;
+    let mut k = Kernel::default();
+    k.fixes.fillet_exact_round_classes = true;
+    let plate = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 4.0).unwrap();
+    let mut drill = create_cylinder(&mut k, Point3::new(0.0, 0.0, -10.0), hole, 20.0).unwrap();
+    let tilt = tilt_deg.to_radians();
+    let pl = Axis2Placement::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, det::cos(tilt), det::sin(tilt)),
+    );
+    solidcore::topology::brep::p5::transform(&mut k, &mut drill, &pl, None, false).unwrap();
+    let mut b = boolean_difference(&mut k, plate, drill).unwrap();
+    let before = volume(&k, &mut b);
+    let rim = edges_where(&k, &b, |m| {
+        (m.z - 4.0).abs() < 1e-6 && m.x.abs() < 9.0 && m.y.abs() < 9.0
+    });
+    // (one edge, or two where the drill's seam splits a leaning hole's rim)
+    assert!(!rim.is_empty(), "the hole's top rim");
+    let r = fillet_edges(&mut k, &mut b, &rim, 1.0, 1, 1, 1.0);
+    (k, b, before, r)
+}
+
+#[test]
+fn a_hole_rim_round_is_a_torus_with_its_closed_form_area_and_volume() {
+    use solidcore::mass::integrator::properties::face_area;
+    let (k, mut b, before, r) = plate_with_rounded_hole(0.0, 3.0);
+    r.unwrap();
+    // the r1 ball rolls round the r3 hole's rim inside the plate: its centre circle is rho =
+    // 4 at z = 3, the round the torus R 4, r 1, its tube from pi / 2 (up, on the top) to pi
+    // (in, on the hole's wall)
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the rim's round is a torus");
+    let (f, major, minor) = tori[0];
+    assert!(
+        (major - 4.0).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{major} {minor}"
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(4.0, 1.0, 0.5 * PI, PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
+    // Pappus: the spandrel (1 - pi/4) r^2 turned about the axis at its centroid, which is
+    // (5/6 - pi/4) / (1 - pi/4) out from the rim's corner (rho = 3)
+    let spandrel = 1.0 - PI / 4.0;
+    let centroid = 3.0 + (5.0 / 6.0 - PI / 4.0) / spandrel;
+    let removed = 2.0 * PI * centroid * spandrel;
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - (before - removed)).abs() < 1e-9 * v,
+        "{v} != {before} - {removed}"
+    );
+}
+
+#[test]
+fn a_leaning_hole_s_rim_round_is_no_torus() {
+    // the hole leans 20 degrees: its rim on the top is an ellipse, the ball's centre runs on
+    // no circle, and the round is a blend, not a torus
+    let (k, b, _, r) = plate_with_rounded_hole(20.0, 3.0);
+    r.unwrap();
+    assert!(
+        tori(&k, &b).is_empty(),
+        "a leaning hole's rim round is not a torus"
+    );
+}
+
+#[test]
+fn a_cone_foot_round_is_a_torus_with_its_closed_form_area() {
+    use solidcore::mass::integrator::properties::face_area;
+    // a 20 x 20 x 4 plate with a cone from radius 6 at z = 0 to 3 at z = 10 standing on it,
+    // the foot (z = 4) rounded r1: the cone's side is the line rho + 0.3 z = 6, its outward
+    // normal (1, 0.3) / sqrt 1.09 at alpha = atan 0.3 above the radial direction
+    let mut k = Kernel::default();
+    k.fixes.fillet_exact_round_classes = true;
+    let plate = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 20.0, 20.0, 4.0).unwrap();
+    let cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 6.0, 3.0, 10.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, cone).unwrap();
+    let foot = edges_where(&k, &b, |m| {
+        (m.z - 4.0).abs() < 1e-6 && ((m.x * m.x + m.y * m.y).sqrt() - 4.8).abs() < 1e-6
+    });
+    assert!(!foot.is_empty(), "the cone's foot");
+    fillet_edges(&mut k, &mut b, &foot, 1.0, 1, 1, 1.0).unwrap();
+    // the ball's centre is 1 above the plate (z = 5) and 1 off the side:
+    // (rho + 0.3 * 5 - 6) / sqrt 1.09 = 1, so rho = 4.5 + sqrt 1.09; its tube runs from
+    // pi + alpha (on the cone) to 3 pi / 2 (down, on the plate)
+    let major = 4.5 + 1.09f64.sqrt();
+    let alpha = det::atan(0.3);
+    let tori = tori(&k, &b);
+    assert_eq!(tori.len(), 1, "the foot's round is a torus");
+    let (f, got_major, minor) = tori[0];
+    assert!(
+        (got_major - major).abs() < 1e-12 && (minor - 1.0).abs() < 1e-12,
+        "{got_major} {minor}"
+    );
+    let area = face_area(&k, &mut b, f, 1e-12).unwrap();
+    let want = tube_area(major, 1.0, PI + alpha, 1.5 * PI);
+    assert!((area - want).abs() < 1e-9 * want, "{area} != {want}");
 }

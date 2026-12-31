@@ -23,6 +23,33 @@ fn unconverted() -> Vec<&'static str> {
     UNCONVERTED.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
 }
 
+/// `form.prototype.make_circular` takes 2 to 64 sectors (its notes say so) and refuses every other
+/// value, so its input schema says so too: it had `minimum` 0 and no `maximum`. The probes send
+/// one step beyond either end and values that are not a count at all.
+#[test]
+fn make_circular_publishes_the_sector_count_its_handler_takes() {
+    let contract = command_specs()
+        .iter()
+        .find(|c| c.id == "form.prototype.make_circular")
+        .and_then(|c| c.contract)
+        .unwrap_or_else(|| panic!("`form.prototype.make_circular` has no contract"));
+    let schema = contract.input_schema().to_value();
+    let sectors = &schema["properties"]["sectors"];
+    assert_eq!((sectors["minimum"].as_f64(), sectors["maximum"].as_f64()), (Some(2.0), Some(64.0)), "{sectors}");
+
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("form.prototype.create", &json!({"primitive": "box", "dimensions": [40, 40, 40], "segments": [2, 2, 2], "levels": 0})).unwrap();
+    let before = s.execute("form.prototype.inspect", &json!({})).unwrap();
+    for sectors in [json!(0), json!(1), json!(65), json!(1_000_000_000), json!(-2), json!(4.5), json!(1e9), json!("4"), json!(null)] {
+        let e = s.execute("form.prototype.make_circular", &json!({"axis": 2, "sectors": sectors})).unwrap_err().to_string();
+        // None of these gets as far as the layout check that 64 (inside the range) does.
+        assert!(!e.contains("does not repeat"), "sectors {sectors}: {e}");
+    }
+    let e = s.execute("form.prototype.make_circular", &json!({"axis": 2, "sectors": 64})).unwrap_err().to_string();
+    assert!(e.contains("does not repeat 64 times"), "{e}");
+    assert_eq!(s.execute("form.prototype.inspect", &json!({})).unwrap(), before);
+}
+
 #[test]
 fn every_command_has_input_and_output_schemas() {
     let listed: BTreeSet<&str> = unconverted().into_iter().collect();
@@ -243,6 +270,29 @@ fn every_built_command_has_a_description() {
     );
 }
 
+/// A program reads a command's description as it is, so a description is one run of plain text: a
+/// line break, a tab or two spaces in a row there is a joined source line's indentation, not text.
+#[test]
+fn every_built_command_description_holds_no_line_break_tab_or_double_space() {
+    let spaced: Vec<String> = command_specs()
+        .into_iter()
+        .filter(|c| c.planned.is_none())
+        .filter_map(|c| {
+            let breaks = c.params.matches(['\n', '\r']).count();
+            let tabs = c.params.matches('\t').count();
+            let runs = c.params.split(|ch: char| ch != ' ').filter(|run| run.len() > 1).count();
+            (breaks + tabs + runs > 0).then(|| format!("{} ({breaks} line breaks, {tabs} tabs, {runs} runs of spaces)", c.id))
+        })
+        .collect();
+    assert!(
+        spaced.is_empty(),
+        "{} built command description(s) hold a line break, a tab or two spaces in a row: write each `.params(\"…\")` \
+         as one line of text, ending a source line with `\\` and no `\\n`: {}",
+        spaced.len(),
+        spaced.join(", ")
+    );
+}
+
 /// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
 /// another result type describes it there.
 fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {
@@ -252,4 +302,92 @@ fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {
     let Some(object) = schema.as_object() else { return false };
     object.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key))
         || object.values().any(|v| describes_property(v, key, depth + 1))
+}
+
+/// A number a command refuses outside a range publishes that range in its input schema, so a
+/// client that checks a call against the schema (or an agent that reads it) stops before the
+/// command does. Each row is a parameter whose handler refuses everything outside `min..=max`
+/// (the probes below send one step beyond each end); the schema had left it open (a type's whole
+/// range, or `0` with no top).
+#[test]
+fn a_parameter_the_command_bounds_publishes_the_bounds() {
+    const BOUNDED: &[(&str, &str, f64, f64)] = &[
+        ("sketch.spline.control_knots", "degree", 1.0, 9.0),
+        ("gear.insert", "teeth", 6.0, 1000.0),
+        ("gear.insert", "flank_points", 2.0, 64.0),
+        ("gear.insert", "clearance", 0.0, 0.6),
+        ("gear.insert", "helix_angle", -45.0, 45.0),
+        ("gear.edit", "teeth", 6.0, 1000.0),
+        ("gear.edit", "flank_points", 2.0, 64.0),
+        ("gear.edit", "clearance", 0.0, 0.6),
+        ("gear.edit", "helix_angle", -45.0, 45.0),
+        ("sketch.dimension_tolerance", "count", 2.0, 10000.0),
+        ("inspect.zebra", "stripes", 1.0, 200.0),
+        ("form.prototype.smooth", "iterations", 1.0, 100.0),
+    ];
+    let mut wrong = Vec::new();
+    for &(id, key, min, max) in BOUNDED {
+        let Some(contract) = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract) else {
+            wrong.push(format!("`{id}` has no contract"));
+            continue;
+        };
+        let schema = contract.input_schema().to_value();
+        let property = &schema["properties"][key];
+        let got = (property["minimum"].as_f64(), property["maximum"].as_f64());
+        let want = (min.is_finite().then_some(min), Some(max));
+        if got != want {
+            wrong.push(format!("`{id}` `{key}` publishes {got:?}, its handler takes {want:?}: {property}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The handlers refuse one step beyond either end, whatever the check level says.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    for (key, value, why) in [
+        ("teeth", json!(5), "tooth count"),
+        ("teeth", json!(1001), "tooth count"),
+        ("flank_points", json!(1), "flank"),
+        ("flank_points", json!(65), "flank"),
+        ("clearance", json!(-0.01), "clearance"),
+        ("clearance", json!(0.61), "clearance"),
+        ("helix_angle", json!(-46), "helix_angle"),
+        ("helix_angle", json!(46), "helix_angle"),
+    ] {
+        let mut call = json!({"module": 1, "teeth": 12});
+        call[key] = value.clone();
+        let e = s.execute("gear.insert", &call).unwrap_err().to_string();
+        assert!(e.contains(why), "gear.insert {key} {value}: {e}");
+    }
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    for degree in [0, 10] {
+        let call = json!({"points": [[0, 0], [1, 1], [2, 0], [3, 1]], "degree": degree, "knots": [0, 0, 0, 0, 1, 1, 1, 1]});
+        let e = s.execute("sketch.spline.control_knots", &call).unwrap_err().to_string();
+        assert!(e.contains("`degree` must be a whole number from 1 to 9"), "degree {degree}: {e}");
+    }
+}
+
+/// A number that a mode of its command never reads has no bound in the schema, so a client that
+/// checks a call against the schema does not refuse a call the command takes. A helix wound by
+/// `pitch` ignores `turns` (while `input: turns` refuses more than 124), and a continuity call
+/// with `clear` clears the analysis before it reads `samples` (and `gap_tolerance_mm`).
+#[test]
+fn a_number_a_mode_ignores_is_not_bounded_in_the_schema() {
+    for (id, key, bounds) in [
+        ("sketch.helix", "turns", &["maximum"][..]),
+        ("inspect.continuity", "samples", &["minimum", "maximum"]),
+        ("inspect.continuity", "gap_tolerance_mm", &["maximum", "exclusiveMaximum"]),
+    ] {
+        let contract = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract).unwrap_or_else(|| panic!("`{id}` has no contract"));
+        let schema = contract.input_schema().to_value();
+        for bound in bounds {
+            assert!(schema["properties"][key].get(*bound).is_none(), "`{id}` `{key}` publishes `{bound}`: {}", schema["properties"][key]);
+        }
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 20, "base": [0, 0, 0]})).unwrap();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.helix", &json!({"face": [5, 0, 10], "input": "pitch", "pitch": 2, "turns": 125})).unwrap();
+    for call in [json!({"clear": true, "samples": 2}), json!({"clear": true, "gap_tolerance_mm": 1e9})] {
+        s.execute("inspect.continuity", &call).unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
 }

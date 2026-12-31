@@ -1,0 +1,85 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b42": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b42"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b46"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b46"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 21
+            },
+            {
+              "at": [],
+              "index": 22
+            },
+            {
+              "at": [],
+              "index": 25
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          3.0,
+          3.0,
+          3.0
+        ],
+        "turn": "mitre_first"
+      },
+      "outputs": [
+        "b47"
+      ]
+    }
+  ],
+  "case": "25836-round-tangent-chain-after-a-round-across-a-split-face",
+  "expected": {
+    "body_count": 1,
+    "method": "The operand's faces include fitted B-spline rounds, so neither its volume nor the round's has a closed form, and the case asks no volume. blend_dropping rounds every picked edge or refuses, so one closed valid solid, written and read back valid, is the three edges rounded, where the round was refused. body_count 1",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#25836"
+    ],
+    "valid_after_reimport": true,
+    "what": "#25836: an R3 round, tangent chain on, along three edges: the picked edge at x = -272.63 from y = -93.02 to 93.02 and its two tangent continuations out to (-270.15, +-95.42, 453.42). Their ends lie on the edges where an R3 round made just before (fitted B-spline faces) meets a cone, from (-270.15, +-95.42, 453.42) to (-270.75, +-94.54, 457.70). Inserting the new round splits the earlier round's face on each side, and the new round's rail along that edge must go to the piece the edge bounds. The rail's middle point drops onto both pieces, which share one surface, within 3e-11 mm. On +y the ratio of the two drop gaps (2.1e-13 and 3.3e-11 mm, against a face tolerance of 4e-5 mm) sent the rail to the other piece; the edge was left unpaired, the trim leaked across it into the whole body, and the round was refused as a face narrowing to a point. On -y the gaps were equal and the rail went to the right piece."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "25836-round-tangent-chain-after-a-round-across-a-split-face.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b47"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#25836"
+  ],
+  "ungraded": [],
+  "what": "#25836: an R3 round, tangent chain on, along three edges: the picked edge at x = -272.63 from y = -93.02 to 93.02 and its two tangent continuations out to (-270.15, +-95.42, 453.42). Their ends lie on the edges where an R3 round made just before (fitted B-spline faces) meets a cone, from (-270.15, +-95.42, 453.42) to (-270.75, +-94.54, 457.70). Inserting the new round splits the earlier round's face on each side, and the new round's rail along that edge must go to the piece the edge bounds. The rail's middle point drops onto both pieces, which share one surface, within 3e-11 mm. On +y the ratio of the two drop gaps (2.1e-13 and 3.3e-11 mm, against a face tolerance of 4e-5 mm) sent the rail to the other piece; the edge was left unpaired, the trim leaked across it into the whole body, and the round was refused as a face narrowing to a point. On -y the gaps were equal and the rail went to the right piece.",
+  "why_not": []
+}

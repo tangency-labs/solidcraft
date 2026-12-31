@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use solidcore_record::Vec3;
 use solidcraft_geom::Mesh;
 
-use crate::body::Body;
+use crate::body::{Body, FaceInfo};
 use crate::{KernelError, Result};
 
 /// Most triangles in one mesh body: kernel-api's, so every build names it.
@@ -91,6 +91,19 @@ impl TriMesh {
             .map(|(a, b, c)| a.dot(b.cross(*c)))
             .sum()
     }
+}
+
+/// The one face that a mesh body reports, measured on its oriented facets.
+pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceInfo> {
+    let measures = cad_geom::mass::faceted_area_properties(points, triangles, crate::watch::stopped);
+    let (area, centroid, plane_normal) = measures.ok_or_else(|| {
+        if crate::watch::stopped() {
+            KernelError::Stopped("mesh face measurement cancelled".into())
+        } else {
+            KernelError::Invalid("mesh face area or centroid unavailable".into())
+        }
+    })?;
+    Ok(FaceInfo { index: 0, area, centroid, plane_normal })
 }
 
 #[derive(PartialEq, Eq)]
@@ -433,5 +446,50 @@ mod reduction_tests {
             assert_eq!(source.triangle_corner_normals().unwrap(), original_normals);
             assert!(!source.is_closed_mesh());
         }
+    }
+}
+
+#[cfg(test)]
+mod point_inside_tests {
+    use super::*;
+
+    /// A mesh body's face is a facet of its display mesh: the point inside it is the centroid of
+    /// its largest triangle, in the body's own frame, so a placed (moved) copy answers placed.
+    #[test]
+    fn a_mesh_facets_inside_point_is_its_largest_triangles_centroid_where_the_body_is_placed() {
+        // One flat square facet fanned from (1, 2): the triangle (4,0) (4,4) (1,2) is the largest.
+        let points =
+            [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 0.0), Vec3::new(0.0, 4.0, 0.0), Vec3::new(1.0, 2.0, 0.0)];
+        let body = mesh_body(&points, &[[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]]).unwrap();
+        let near = |p: Vec3, q: Vec3| (p - q).len() < 1e-12;
+        let inside = body.point_inside_face(0).unwrap();
+        assert!(near(inside, Vec3::new(3.0, 2.0, 0.0)), "{inside:?}");
+        let shift = Vec3::new(10.0, 0.0, 5.0);
+        let placed = crate::ops::transform(&body, shift, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let moved = placed.point_inside_face(0).unwrap();
+        assert!(near(moved, Vec3::new(13.0, 2.0, 5.0)), "the placed copy's point is placed: {moved:?}");
+        assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
+    }
+}
+
+impl Body {
+    /// An authored vertex on a mesh facet group, avoiding a rounded area centroid
+    /// when choosing the group's attachment plane origin.
+    pub fn mesh_facet_point(&self, face: usize, tol: f64) -> Result<Option<Vec3>> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet point requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::point(&mesh, face))
+    }
+
+    /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
+    /// B-rep callers must use the exact face queries instead.
+    pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(cad_geom::mesh_facet::distance(&mesh, face, at))
     }
 }

@@ -1,1 +1,0 @@
-boolean: certify planar contact separation from trim hulls so nearby disjoint boxes remain separate in multi-target joins.

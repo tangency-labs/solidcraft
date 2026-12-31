@@ -13,7 +13,7 @@
 //! | [`edge_length`], [`face_area`], [`face_centroid`] | `SmApiEdgeComputeLength`, `SmApiFaceComputeArea`, `SmApiFaceComputeCentroid` |
 //! | [`brep_area`], [`brep_volume`], [`brep_mass_properties`] | `SmApiBrepComputeArea`, `SmApiBrepComputeVolume`, `SmApiBrepComputeMassProperties` |
 //! | [`brep_mass_properties_estimated`], [`MassPropertyRequest`], [`EstimatedMassProperties`], [`sheet_face`], [`brep_area_about`], [`estimate_accuracy`] | not upstream: the same computation with sheets' area, a no-material area centroid and centroidal moments (the SolidCraft fork's `smlib_brep_mass_properties`) |
-//! | [`brep_mass_properties_estimated_prepared`], [`brep_area_about_prepared`], [`face_area_prepared`], [`face_centroid_prepared`], [`missing_uv_trim`] | not upstream: the same computations on a B-rep read only, whose UV trim curves exist |
+//! | [`brep_mass_properties_estimated_prepared`], [`brep_area_about_prepared`], [`face_area_prepared`], [`face_centroid_prepared`], [`face_centroids_prepared`], [`missing_uv_trim`] | not upstream: the same computations on a B-rep read only, whose UV trim curves exist |
 //!
 //! Deviations: arena ids replace pointers, results replace output arguments; attribute
 //! storage and object keys are supplied by the caller; the `_default` B-rep wrappers
@@ -79,6 +79,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::matrix::Matrix;
 use crate::geom::tol::are_same;
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -86,7 +87,10 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, PI};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions, LazyBrep};
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::Surface;
+use crate::topology::brep::mirror::transform_matrix;
+use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::transform;
 use crate::topology::face::p2::{
     surface_knots_inside, trim_curve_breaks, OdeIsoCurveLength, PrecisePropertyLayout, PPF_ALL,
@@ -162,6 +166,11 @@ pub struct MassPropertyBehavior {
     pub face_area: u32,
     /// Volume policy: solid regions (0), thickness only (1).
     pub face_volume: u32,
+    /// Not upstream: whether each volume-bounding face is closed onto its edges' curves and
+    /// vertices (#16735), as every measure is. Off only for [`brep_clearly_encloses_volume`],
+    /// which still makes the UV trims the closure would, and then integrates by the 5-point
+    /// rule ([`IsoLine::rough`]).
+    pub close_gaps: bool,
 }
 impl Default for MassPropertyBehavior {
     fn default() -> Self {
@@ -172,6 +181,7 @@ impl Default for MassPropertyBehavior {
             vertex_radius: 0.0,
             face_area: 0,
             face_volume: 0,
+            close_gaps: true,
         }
     }
 }
@@ -654,13 +664,14 @@ pub fn face_properties(
         thickness,
         flags,
         false,
+        false,
     )
 }
 
 /// [`face_properties`], or with `closed` as [`brep_properties`] integrates the faces it
 /// closes (#16735): over the loops closed ([`closed_boundary`]), on the surface continued
 /// past the domain its evaluation clamps to where its trims leave it and the continuation
-/// is certified ([`Unclamped`]).
+/// is certified ([`Unclamped`]). With `rough`, by [`rough_volume`]'s rule.
 #[allow(clippy::too_many_arguments)] // face_properties' inputs and the scope
 fn face_properties_in(
     k: &Kernel,
@@ -673,6 +684,7 @@ fn face_properties_in(
     thickness: f64,
     flags: u64,
     closed: bool,
+    rough: bool,
 ) -> Result<PreciseProperties> {
     valid_flags(flags)?;
     valid_accuracy(accuracy)?;
@@ -696,6 +708,26 @@ fn face_properties_in(
         .surface
         .as_ref()
         .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutSurface))?;
+    let mut domain = b.face(f)?.uv_domain;
+    // a plane whose trims lie far out in its domain: integrated where they are near its
+    // uv origin (#38453)
+    let near = near_plane(surface, &trims)?;
+    let surface = match &near {
+        Some((by, plane)) => {
+            for c in &mut trims {
+                shifted(k, c, by)?;
+            }
+            let o = by.origin();
+            domain = Extent2d::from_bounds(
+                domain.u_min() + o.x,
+                domain.v_min() + o.y,
+                domain.u_max() + o.x,
+                domain.v_max() + o.y,
+            );
+            plane
+        }
+        None => surface,
+    };
     // set for the integration alone (after the face's box, which may fill the surface's
     // caches), and restored when the guard drops, on every path
     let _unclamped = if closed {
@@ -703,11 +735,11 @@ fn face_properties_in(
     } else {
         None
     };
-    boundary_properties(
+    boundary_properties_by(
         k,
         surface,
         &trims,
-        &b.face(f)?.uv_domain,
+        &domain,
         &fbox,
         orientation,
         accuracy,
@@ -715,26 +747,12 @@ fn face_properties_in(
         estimated_area,
         thickness,
         flags,
+        rough,
     )
 }
-/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
-/// surface's knot range along a direction it closes in, where their control points' box lies a
-/// whole period or more off it (a face whose trims a builder left a period round); `None` where
-/// none is needed or none puts them all on it. The surface is the same there, but the integral
-/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
-/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
-/// ([`shifted`]).
-///
-/// The move is the one that puts the box's low end on the range, taken only where it puts the
-/// whole box there (to a billionth of the period): a trim lies within its control points' box
-/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
-/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
-fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
-    use crate::surface::surface::SurfaceKind;
-    let SurfaceKind::BSpline(base) = surface.kind() else {
-        return Ok(None);
-    };
-    let domain = base.natural_uv_domain();
+/// The box `(low, high)` of the control points of `trims`, which holds every trim: `None`
+/// where a trim is not a B-spline or has a weight that is not positive.
+fn trims_control_box(trims: &[Curve]) -> Result<Option<([f64; 2], [f64; 2])>> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for c in trims {
@@ -757,6 +775,30 @@ fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placem
             }
         }
     }
+    Ok(Some((lo, hi)))
+}
+
+/// Not upstream: the move by whole periods that puts a face's `trims` onto its B-spline
+/// surface's knot range along a direction it closes in, where their control points' box lies a
+/// whole period or more off it (a face whose trims a builder left a period round); `None` where
+/// none is needed or none puts them all on it. The surface is the same there, but the integral
+/// over trims off the range is taken on its clamped or continued evaluation, which is not: the
+/// face's integration and its closure ([`gap_closure`]) both run on the trims moved
+/// ([`shifted`]).
+///
+/// The move is the one that puts the box's low end on the range, taken only where it puts the
+/// whole box there (to a billionth of the period): a trim lies within its control points' box
+/// (positive weights), so then every trim does. Trims across the seam, or a box wider than the
+/// range, are left where they are. The direction must close exactly ([`closes_exactly`]).
+fn period_shift(surface: &Surface, trims: &[Curve]) -> Result<Option<Axis2Placement>> {
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::BSpline(base) = surface.kind() else {
+        return Ok(None);
+    };
+    let domain = base.natural_uv_domain();
+    let Some((lo, hi)) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
     let mut shift = Vec3::new(0.0, 0.0, 0.0);
     let ranges = [
         (domain.u_min(), domain.u_max(), SurfParamType::U),
@@ -862,7 +904,80 @@ fn closes_exactly(
     Ok(true)
 }
 
-/// A 2D trim moved by a [`period_shift`].
+/// How far, in multiples of the size of its trims' box, a plane face's trims may lie from
+/// its uv origin before [`face_properties_in`] integrates it on the plane moved to them
+/// ([`near_plane`]): [`FAR_SIZES`], for the reason a body is moved to the world origin there.
+///
+/// A trim point at uv distance `d` from the origin is rounded to about `EPSILON * d`, and so
+/// is the iso-u integral up to it, while the error each piece of the integral along the trim
+/// is held to scales with the face's own size. A disc 3e-5 across in the middle of the
+/// 79322-wide domain of a block's face (#38453) has trim points rounded to 7.3e-12, a
+/// quarter of a millionth of the disc: the integral along its trim is no more exact than
+/// that, a few hundred times what the step control asks of a piece at the finest accuracy
+/// (1e-9), and the pieces are halved until there are too many of them (status 1022),
+/// wherever the body is: moving it to the world origin moves no uv.
+const NEAR_PLANE_SIZES: f64 = FAR_SIZES;
+
+/// Not upstream (#38453): for a plane face whose `trims` lie more than [`NEAR_PLANE_SIZES`] of
+/// their box's size from its uv origin, the move of the trims that puts their box's middle on
+/// it (for [`shifted`]) and the same plane parametrised from there: its origin the point at
+/// that middle, its axes and scales the same (its placement copied), its analytic domain moved
+/// with the trims and its evaluation flags kept. Every trim point and iso-u integral is then as exact, relative to the
+/// face, as on a face near the origin. `None` for any other surface, trims near enough, or a
+/// trim that is not a B-spline with positive weights or does not move by itself
+/// ([`Curve::transforms_by_itself`]).
+///
+/// The box is that of the trims' control points ([`trims_control_box`]). The moved trims are the same curves: their control points lie within a factor of two of
+/// the middle (the box is far narrower than its distance from the origin), so each
+/// subtraction of it is exact. The new origin is rounded once, to the precision of a point
+/// at the middle, as every point of the face was before: the face moves by that rounding as
+/// a whole, not at each sample.
+fn near_plane(surface: &Surface, trims: &[Curve]) -> Result<Option<(Axis2Placement, Surface)>> {
+    use crate::surface::plane::Plane;
+    use crate::surface::surface::SurfaceKind;
+    let SurfaceKind::Plane(plane) = surface.kind() else {
+        return Ok(None);
+    };
+    if trims.is_empty() || !trims.iter().all(Curve::transforms_by_itself) {
+        return Ok(None);
+    }
+    let Some(([u0, v0], [u1, v1])) = trims_control_box(trims)? else {
+        return Ok(None);
+    };
+    let size = (u1 - u0).max(v1 - v0);
+    let (u, v) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    let reach = u.abs().max(v.abs());
+    if !(size.is_finite() && reach.is_finite() && size > 0.0 && reach > NEAR_PLANE_SIZES * size) {
+        return Ok(None);
+    }
+    let base = plane.base();
+    let domain = plane.step_uv_domain();
+    let mut position = *plane.position();
+    position.set_origin(plane.evaluate_point_fast(crate::math::Point2::new(u, v)));
+    let mut moved = Plane::from_stored(
+        position,
+        plane.uv_scale(),
+        Extent2d::from_bounds(
+            domain.u_min() - u,
+            domain.v_min() - v,
+            domain.u_max() - u,
+            domain.v_max() - v,
+        ),
+        crate::nurbs::b_spline_surface::BSplineSurface::new(),
+    );
+    moved.set_out_of_bounds_enabled(base.is_out_of_bounds_enabled());
+    moved
+        .base()
+        .set_continues_past_domain_in_place(base.continues_past_domain());
+    let by = Axis2Placement::new(
+        Point3::new(-u, -v, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    Ok(Some((by, Surface::from(moved))))
+}
+
+/// A 2D trim moved by a [`period_shift`] or a [`near_plane`].
 fn shifted(k: &Kernel, c: &mut Curve, by: &Axis2Placement) -> Result<()> {
     c.transform(k, by, None)?;
     c.convert_to_2d(k)
@@ -928,6 +1043,72 @@ struct IsoLine<'a> {
     /// whether every iso-u integrand is a polynomial of degree 3 at most in v
     /// ([`polynomial_iso_lines`]), integrated by one 3-point Gauss piece ([`gauss3_integrate`])
     polynomial: bool,
+    /// the v range over which every iso-u line is straight between the surface's v knots
+    /// ([`straight_iso_lines`]), each piece then read off its two ends
+    straight_v: Option<(f64, f64)>,
+    /// whether both levels take the 5-point rule ([`rough_volume`]'s, whose accuracy one
+    /// piece of it meets on nearly every span), its estimate held to [`ROUGH_ESTIMATE`]
+    rough: bool,
+}
+
+/// [`kronrod_integrate_with`] by the 5-point rule ([`KRONROD5_NODES`]).
+const KRONROD5: KronrodRule = (&KRONROD5_NODES, &KRONROD5_WEIGHTS, &GAUSS2_WEIGHTS);
+
+impl<'a> IsoLine<'a> {
+    /// The integrand up the iso-u line at `u` over its piece `v0..v1`, which has no v knot
+    /// of the surface inside it.
+    fn piece(&self, k: &'a Kernel, u: f64, v0: f64, v1: f64) -> Result<OdeIsoCurveLength<'a>> {
+        let (surface, layout) = (self.surface, self.layout);
+        let eval = OdeIsoCurveLength::new(k, surface, u, self.origin, self.thickness, layout);
+        match self.straight_v {
+            Some((lo, hi)) if lo <= v0 && v0 < v1 && v1 <= hi => eval.with_straight_piece(v0, v1),
+            _ => Ok(eval),
+        }
+    }
+}
+
+/// Not upstream: the v range over which `surface`'s iso-u lines are straight between its v
+/// knots, as the face integrand evaluates them, `S_u` being linear in v there too; `None`
+/// where that is not known, or the face has a `thickness` (its integrand reads the offset
+/// surfaces).
+///
+/// It is so where the surface's NURB has degree 1 in v and each row of its control net along
+/// v carries one weight (cylinders, cones, extrusions, ruled thread flanks): the rational
+/// form's denominator `sum N_i(u) w_i` is then a function of u alone, and the numerator,
+/// linear in v, stays linear divided by it. The same holds for the u derivative of both.
+///
+/// The evaluation clamps a v outside the natural domain unless the surface is continued
+/// past it ([`Unclamped`]), so the range is that domain, or every v when it is continued.
+fn straight_iso_lines(k: &Kernel, surface: &Surface, thickness: f64) -> Result<Option<(f64, f64)>> {
+    use crate::nurbs::b_spline_surface::BSplineSurfaceForm;
+    use crate::surface::surface::SurfaceKind;
+    // (written so a NaN thickness is not taken as none)
+    if thickness.partial_cmp(&EFF_ZERO) != Some(core::cmp::Ordering::Less) {
+        return Ok(None);
+    }
+    let base = match surface.kind() {
+        SurfaceKind::BSpline(s) => s,
+        SurfaceKind::Cone(_)
+        | SurfaceKind::SurfOfRevolution(_)
+        | SurfaceKind::SurfOfExtrusion(_) => surface.analytic_base_with_nurb(k)?,
+        _ => return Ok(None),
+    };
+    let Some(net) = base.gw_nurb() else {
+        return Ok(None);
+    };
+    let one_weight = |row: &[crate::nurbs::math::CPoint]| {
+        row.first()
+            .is_some_and(|a| row.iter().all(|c| c.w.to_bits() == a.w.to_bits()))
+    };
+    if net.q() != 1 || base.form() == BSplineSurfaceForm::Polynomial || !net.rows().all(one_weight)
+    {
+        return Ok(None);
+    }
+    if base.continues_past_domain() {
+        return Ok(Some((f64::NEG_INFINITY, f64::INFINITY)));
+    }
+    let domain = base.natural_uv_domain();
+    Ok(Some((domain.v_min(), domain.v_max())))
 }
 
 /// Not upstream (tangency-labs/solidcore#3325): whether every iso-u integrand of a face on
@@ -1025,26 +1206,33 @@ fn trim_integrand(
     if lo == hi {
         return Ok(());
     }
-    let eval = OdeIsoCurveLength::new(k, iso.surface, p0.x, iso.origin, iso.thickness, iso.layout);
     let mut v0 = lo;
-    let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
-        eval.evaluate(v, scratch)?;
-        for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
-            *d = *x;
-        }
-        Ok(())
-    };
     // the 15-point rule: an iso-u line up a smooth surface that is no polynomial (a sphere's
     // rational form, a cylinder's quarter turn) takes the 7-point rule's pieces about as
     // often as upstream's Runge-Kutta steps; the 15-point rule, exact to degree 22, a fifth
     // of the evaluations on a sphere at the app's accuracy. A polynomial line of degree 3 at
-    // most (a plane's, `polynomial_iso_lines`) one 3-point Gauss piece, exact to degree 5.
+    // most (a plane's, `polynomial_iso_lines`), or of degree 4 up a cylinder or a cone, one
+    // 3-point Gauss piece, exact to degree 5.
     for v1 in surface_knots_inside(k, iso.surface, SurfParamType::V, lo, hi)?
         .into_iter()
         .chain(core::iter::once(hi))
     {
-        if iso.polynomial {
+        let line = iso.piece(k, p0.x, v0, v1)?;
+        let span = line.knot_span(0.5 * (v0 + v1));
+        let eval = line.with_knot_span(span.as_ref());
+        let mut integrand = |v: f64, g: &mut [f64]| -> Result<()> {
+            eval.evaluate(v, scratch)?;
+            for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
+                *d = *x;
+            }
+            Ok(())
+        };
+        if iso.polynomial || eval.is_polynomial() {
             gauss3_integrate(k, (v0, v1), dy, &mut integrand)?;
+        } else if iso.rough {
+            let ab = (v0, v1);
+            let (accuracy, scale) = (iso.accuracy, iso.scale);
+            kronrod_integrate_with(KRONROD5, k, ab, accuracy, scale, dy, &mut integrand)?;
         } else {
             kronrod15_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, &mut integrand)?;
         }
@@ -1109,6 +1297,17 @@ const GAUSS7_WEIGHTS: [f64; 8] = [
     0.129_484_966_168_869_693_270_611_432_679_082,
     0.0,
 ];
+/// The 5-point Gauss-Kronrod rule on `[-1, 1]` and its embedded 2-point Gauss rule, laid out
+/// as [`KRONROD_NODES`] is: the nodes `0, ±1/sqrt(3), ±sqrt(6/7)` (the Gauss nodes the middle
+/// pair), their Kronrod weights `28/45, 27/55, 98/495`, and the Gauss weights. The Kronrod
+/// rule integrates polynomials of degree 7 exactly, the Gauss rule degree 3.
+const KRONROD5_NODES: [f64; 3] = [
+    0.0,
+    0.577_350_269_189_625_764_509_148_780_501_957,
+    0.925_820_099_772_551_461_566_566_776_583_999,
+];
+const KRONROD5_WEIGHTS: [f64; 3] = [28.0 / 45.0, 27.0 / 55.0, 98.0 / 495.0];
+const GAUSS2_WEIGHTS: [f64; 3] = [0.0, 1.0, 0.0];
 /// A Gauss-Kronrod rule as [`kronrod_integrate_with`] takes it: its nodes on `[0, 1]` (the
 /// first `0`, each other one used at `±x`), their Kronrod weights and their Gauss weights.
 type KronrodRule = (&'static [f64], &'static [f64], &'static [f64]);
@@ -1232,7 +1431,9 @@ where
     use crate::mass::integrator::{OP_INTEGRAND, OP_STEP_CONTROL};
     let mut kronrod = vec![0.0; n];
     let mut gauss = vec![0.0; n];
-    let mut dy = vec![0.0; n];
+    // (the values at `-x` and at `x` of a node)
+    let mut below = vec![0.0; n];
+    let mut above = vec![0.0; n];
     let mut centre = vec![0.0; n];
     // the pieces still to integrate, the leftmost last (depth with each)
     let mut stack = vec![(a, b, 0_u32)];
@@ -1250,31 +1451,27 @@ where
         // (the centre node first, as the weights' order has it)
         centre.fill(0.0);
         integrand(mid, &mut centre)?;
-        if !centre.iter().all(|v| v.is_finite()) {
+        if !all_finite(&centre) {
             return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
         }
+        let mut accepted = true;
         for (i, &x) in nodes.iter().enumerate().skip(1) {
             let wk = kronrod_weights.get(i).copied().unwrap_or(0.0);
             let wg = gauss_weights.get(i).copied().unwrap_or(0.0);
-            for side in [-1.0, 1.0] {
+            for (side, dy) in [(-1.0, &mut below), (1.0, &mut above)] {
                 dy.fill(0.0);
-                integrand(mid + side * x * half, &mut dy)?;
-                if !dy.iter().all(|v| v.is_finite()) {
+                integrand(mid + side * x * half, dy)?;
+                if !all_finite(dy) {
                     return Err(SolidError::mass(OP_INTEGRAND, MassFailure::Integrand));
                 }
-                for (((kv, gv), d), c) in kronrod
-                    .iter_mut()
-                    .zip(gauss.iter_mut())
-                    .zip(&dy)
-                    .zip(&centre)
-                {
-                    let off = *d - *c;
-                    *kv += wk * off;
-                    *gv += wg * off;
-                }
+            }
+            // (values so far apart that their difference overflows meet no accuracy)
+            accepted &= add_node(&mut kronrod, wk, &below, &above, &centre);
+            // (off the Gauss nodes the weight is zero, and adds nothing to a finite sum)
+            if wg != 0.0 {
+                add_node(&mut gauss, wg, &below, &above, &centre);
             }
         }
-        let mut accepted = true;
         for (i, ((kv, gv), c)) in kronrod
             .iter_mut()
             .zip(gauss.iter_mut())
@@ -1304,6 +1501,26 @@ where
     }
     Ok(())
 }
+
+/// Whether every value is finite, without a branch at each.
+fn all_finite(values: &[f64]) -> bool {
+    values.iter().fold(true, |all, v| all & v.is_finite())
+}
+
+/// Adds one node `±x` of a [`kronrod_parts_with`] piece to a rule's `sums`: `weight` times
+/// each component's value about the `centre` node's, first at `-x` (`below`), then at `x`
+/// (`above`). Whether every one of those differences is finite.
+fn add_node(sums: &mut [f64], weight: f64, below: &[f64], above: &[f64], centre: &[f64]) -> bool {
+    let mut finite = true;
+    let nodes = below.iter().zip(above).zip(centre);
+    for (sum, ((b, a), c)) in sums.iter_mut().zip(nodes) {
+        let (b, a) = (*b - *c, *a - *c);
+        finite &= b.is_finite() & a.is_finite();
+        *sum = (*sum + weight * b) + weight * a;
+    }
+    finite
+}
+
 /// Not upstream (tangency-labs/solidcore#3325): the integral of `integrand` (writing `dy` at
 /// `x`) from `a` to `b` added into `y`, by one piece of the 3-point Gauss rule embedded in
 /// [`KRONROD_NODES`] (nodes `0, ±sqrt(3/5)`), exact on polynomials of degree 5: no error
@@ -1385,11 +1602,43 @@ pub fn boundary_properties(
     domain: &Extent2d,
     face_box: &Extent3d,
     orientation: OrientType,
+    accuracy: f64,
+    origin: Point3,
+    estimated_area: f64,
+    thickness: f64,
+    flags: u64,
+) -> Result<PreciseProperties> {
+    boundary_properties_by(
+        k,
+        surface,
+        trims,
+        domain,
+        face_box,
+        orientation,
+        accuracy,
+        origin,
+        estimated_area,
+        thickness,
+        flags,
+        false,
+    )
+}
+
+/// [`boundary_properties`], by [`rough_volume`]'s rule with `rough` ([`IsoLine::rough`]).
+#[allow(clippy::too_many_arguments)] // boundary_properties' inputs and the rule
+fn boundary_properties_by(
+    k: &Kernel,
+    surface: &Surface,
+    trims: &[Curve],
+    domain: &Extent2d,
+    face_box: &Extent3d,
+    orientation: OrientType,
     mut accuracy: f64,
     origin: Point3,
     estimated_area: f64,
     thickness: f64,
     flags: u64,
+    rough: bool,
 ) -> Result<PreciseProperties> {
     // the moment groups' extra length dimensions
     const POWERS: [u32; 8] = [1, 2, 2, 2, 2, 3, 3, 3];
@@ -1482,9 +1731,15 @@ pub fn boundary_properties(
         origin,
         thickness,
         layout: &layout,
-        accuracy: accuracy / 10.0,
+        accuracy: if rough {
+            ROUGH_ESTIMATE
+        } else {
+            accuracy / 10.0
+        },
         scale: &scale,
         polynomial: polynomial_iso_lines(surface, trims, base_v, thickness),
+        straight_v: straight_iso_lines(k, surface, thickness)?,
+        rough,
     };
 
     let bands = Bands {
@@ -1643,6 +1898,9 @@ fn integrate_piece(
                 |t: f64, dy: &mut [f64]| trim_integrand(k, iso, trim, base, t, &mut scratch, dy);
             if iso.polynomial && straight(trim) {
                 gauss3_integrate(k, (a, b), out, &mut integrand)
+            } else if iso.rough {
+                let (accuracy, scale) = (iso.accuracy, iso.scale);
+                kronrod_integrate_with(KRONROD5, k, (a, b), accuracy, scale, out, &mut integrand)
             } else {
                 kronrod_integrate(k, a, b, iso.accuracy, iso.scale, out, &mut integrand)
             }
@@ -1659,24 +1917,24 @@ fn integrate_piece(
             // cell, the 7-point rule 49 (#14460). Its nodes are inside each piece, so neither
             // level reads an integrand on the far side of a knot.
             kronrod_integrate(k, *a, *b, iso.accuracy, iso.scale, out, |u, dy| {
-                let eval = OdeIsoCurveLength::new(
-                    k,
-                    iso.surface,
-                    u,
-                    iso.origin,
-                    iso.thickness,
-                    iso.layout,
-                );
                 // (the band's height, piece by piece between any v knots inside it)
                 let mut v0 = *lo;
                 for v1 in v_knots.iter().copied().chain(core::iter::once(*hi)) {
-                    kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, |v, g| {
+                    let line = iso.piece(k, u, v0, v1)?;
+                    let span = line.knot_span(0.5 * (v0 + v1));
+                    let eval = line.with_knot_span(span.as_ref());
+                    let integrand = |v: f64, g: &mut [f64]| {
                         eval.evaluate(v, &mut scratch)?;
                         for (d, x) in g.iter_mut().zip(scratch.iter().skip(1)) {
                             *d = *x;
                         }
                         Ok(())
-                    })?;
+                    };
+                    if eval.is_polynomial() {
+                        gauss3_integrate(k, (v0, v1), dy, integrand)?;
+                    } else {
+                        kronrod_integrate(k, v0, v1, iso.accuracy, iso.scale, dy, integrand)?;
+                    }
                     v0 = v1;
                 }
                 Ok(())
@@ -1715,7 +1973,13 @@ fn sum_pieces(
         // the integrand itself does. A step's error estimate is the leading term of an
         // expansion that holds only where the integrand is smooth across the step.
         // Also at its crossings of the bands' floors, where its iso-u base changes.
-        let knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
+        let mut knots = trim_curve_breaks(k, trim, iso.surface, v_lines)?;
+        // (a straight trim of a plane is taken by one 3-point Gauss piece between its knots,
+        // `integrate_piece`: exact there, with no estimate that would halve a piece across a
+        // corner, so it keeps every knot)
+        if iso.rough && !banded && !(iso.polynomial && straight(trim)) {
+            knots = fewer_breaks(&knots);
+        }
         let mut u_at = Vec::new();
         if banded {
             for &t in &knots {
@@ -1827,6 +2091,37 @@ fn sum_pieces(
         }
     }
     Ok(y)
+}
+
+/// The estimate, as a share of a piece's value or its error scale, at which [`rough_volume`]
+/// takes a piece. The estimate is the 2-point rule's error, not the 5-point value's: over a
+/// quarter turn of a round (half a period of the cosine) the first is 3e-2 and the second
+/// 1e-4, far within [`ROUGH_ACCURACY`].
+const ROUGH_ESTIMATE: f64 = 5e-2;
+
+/// The most pieces [`rough_volume`] starts a trim with.
+const ROUGH_PIECES: usize = 4;
+
+/// The breaks [`rough_volume`] starts a trim's pieces at, of all its `breaks`: evenly many
+/// between each two, the ends included. Only for a trim whose pieces are halved by their
+/// estimate, never for one a fixed rule takes knot by knot. A fitted trim has a knot every few degrees, across
+/// which it is smooth, and a piece whose estimate is over the accuracy, at a break left out or
+/// anywhere else, is halved as any other.
+fn fewer_breaks(breaks: &[f64]) -> Vec<f64> {
+    let last = breaks.len().saturating_sub(1);
+    // the fewest breaks to a piece that cover them all in `ROUGH_PIECES`
+    let every = (1..=last)
+        .find(|n| n.saturating_mul(ROUGH_PIECES) >= last)
+        .unwrap_or(1);
+    let mut next = 0_usize;
+    let mut few = Vec::new();
+    for (i, &t) in breaks.iter().enumerate() {
+        if i == next || i == last {
+            few.push(t);
+            next = i.saturating_add(every);
+        }
+    }
+    few
 }
 
 /// The fewest pieces [`pieces_beside`] integrates beside each other.
@@ -2944,6 +3239,7 @@ fn face_summands(
             if separating { 0.0 } else { mass.y },
             PPF_ALL,
             true,
+            !behavior.close_gaps,
         )?;
         if !separating {
             summands.push(Summand::All(delta, mass.x));
@@ -2956,8 +3252,10 @@ fn face_summands(
         summands.push(Summand::Selected(delta, mass.x, u.volume, u.area));
         // Not upstream (#16735): the strips and corners closing the face onto its edges,
         // the use's way round as its volume
-        if u.closure {
+        if u.closure && behavior.close_gaps {
             closure = Some(gap_closure(k, b, f, origin, accuracy, estimated)?);
+        } else if u.closure {
+            make_closure_trims(k, b, f)?;
         }
         if let (true, Some(c)) = (u.volume, &closure) {
             let sign = if u.orientation == OrientType::Same {
@@ -2992,7 +3290,6 @@ fn make_trims_in_face_order(
     mass: Vec3,
     behavior: MassPropertyBehavior,
 ) -> Result<()> {
-    use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
     for &f in faces {
         k.check_cancelled(OP)?;
         for u in face_uses(b, f, mass, behavior)?.1 {
@@ -3000,25 +3297,32 @@ fn make_trims_in_face_order(
             if !u.closure {
                 continue;
             }
-            let fu = crate::topology::face::p2::upward_faceuse(b, f)?
-                .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutFaceuse))?;
-            for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
-                if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
-                    continue;
-                }
-                for eu in eu1::loopuse_edgeuses(b, lu)? {
-                    if eu1::uv_trim_curve(b, eu)?.0.is_some() {
-                        continue;
-                    }
-                    if let QueryTopology::Mutable(b) = b {
-                        eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?
-                            .status?;
-                    }
-                }
-            }
-            closed_boundary(k, b, f)?;
+            make_closure_trims(k, b, f)?;
         }
     }
+    Ok(())
+}
+
+/// The UV trims [`gap_closure`] makes of face `f` on a body taken mutably, where they are
+/// missing: its edge uses', then its boundary's.
+fn make_closure_trims(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId) -> Result<()> {
+    use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
+    let fu = crate::topology::face::p2::upward_faceuse(b, f)?
+        .ok_or_else(|| SolidError::mass(OP, MassFailure::FaceWithoutFaceuse))?;
+    for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
+        if crate::topology::loopuse::is_vertex_loopuse(b, lu)? {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(b, lu)? {
+            if eu1::uv_trim_curve(b, eu)?.0.is_some() {
+                continue;
+            }
+            if let QueryTopology::Mutable(b) = b {
+                eu3::get_or_create_uv_trim_curve(k, b.edit()?, eu, false, false, true)?.status?;
+            }
+        }
+    }
+    closed_boundary(k, b, f)?;
     Ok(())
 }
 
@@ -3108,6 +3412,208 @@ fn summands_beside(
 }
 
 /// [`brep_properties_in_box`], recording its summands on `terms` when given.
+/// Not upstream (#33013): how many times the volume the face summands' volumes may add up to,
+/// by magnitude, before [`properties_in_box`] measures the body again turned
+/// ([`cancelling_turn`]). Each summand is integrated to a share of its own size, so a volume
+/// that is a small difference of large summands keeps their error: a body thin along a
+/// direction off z, a ring 0.001 wide and 30000 across turned off its axis, came out 5%
+/// small, and thinner ones negative.
+const CANCELLING: f64 = 100.0;
+
+/// The most the area's least spread may be, against its middle one, for a cancelling body to
+/// be measured turned ([`cancelling_turn`]): the body is thin along that one direction. A
+/// thin ring 30000 across and 0.001 thick has about (0.001 / 30000)^2; a shelled box about 1.
+const THIN_ALONG_ONE: f64 = 1e-2;
+
+/// Not upstream (#33013): a rotation, by its rows, that a body is measured turned by.
+/// Upstream integrates the volume along z (the integrand `z n_z`), whose summands on a body
+/// thin along another direction are its extent times its area, far above its volume, which
+/// is their small difference; along the direction it is thin in they are of the size of the
+/// volume. The body itself is turned, not each point the integrals evaluate: a point of a
+/// body 30000 across carries a rounding of about 3e-12 in every coordinate, which along a
+/// ring 0.001 deep is noise the faces' large Green's-theorem terms magnify a millionfold;
+/// turned control points are one fixed perturbation of the body, which they do not.
+/// Rotations keep the volume and the area; the moments come back by [`Turn::back`].
+#[derive(Debug, Clone, Copy)]
+struct Turn([Vec3; 3]);
+
+impl Turn {
+    /// The world's vector of `v`, a vector of this frame.
+    fn vector_back(self, v: Vec3) -> Vec3 {
+        let [r0, r1, r2] = self.0;
+        r0 * v.x + r1 * v.y + r2 * v.z
+    }
+
+    /// The world's second moments of the frame's, given as their `(xx, yy, zz)` and
+    /// `(yz, zx, xy)`: `R^T T R` for the rows `r_k` of `R`, the sum of `r_k (T r)_k^T`.
+    fn tensor_back(self, diag: Vec3, off: Vec3) -> (Vec3, Vec3) {
+        let [r0, r1, r2] = self.0;
+        let u0 = r0 * diag.x + r1 * off.z + r2 * off.y;
+        let u1 = r0 * off.z + r1 * diag.y + r2 * off.x;
+        let u2 = r0 * off.y + r1 * off.x + r2 * diag.z;
+        let diag = Vec3::new(
+            r0.x * u0.x + r1.x * u1.x + r2.x * u2.x,
+            r0.y * u0.y + r1.y * u1.y + r2.y * u2.y,
+            r0.z * u0.z + r1.z * u1.z + r2.z * u2.z,
+        );
+        let off = Vec3::new(
+            r0.y * u0.z + r1.y * u1.z + r2.y * u2.z,
+            r0.z * u0.x + r1.z * u1.x + r2.z * u2.x,
+            r0.x * u0.y + r1.x * u1.y + r2.x * u2.y,
+        );
+        (diag, off)
+    }
+
+    /// `p`, measured on the body turned about the origin, in the world's frame: its area
+    /// and volume groups' first moments, second moments, products and axial moments
+    /// turned back.
+    fn back(self, p: &PreciseProperties) -> PreciseProperties {
+        let mut out = p.clone();
+        let [m0, m1, m2, m3, m4, m5, m6, m7] = &mut out.moments;
+        for (first, diag, off, axial) in [(m0, m1, m2, m3), (m4, m5, m6, m7)] {
+            *first = self.vector_back(*first);
+            let (d, o) = self.tensor_back(*diag, *off);
+            *diag = d;
+            *off = o;
+            *axial = Vec3::new(d.y + d.z, d.x + d.z, d.x + d.y);
+        }
+        out
+    }
+
+    /// The affine matrix ([`transform_matrix`]'s rows: the images of x, y and z, then the
+    /// translation) of this rotation about `origin`.
+    fn about(self, origin: Point3) -> [[f64; 4]; 4] {
+        let [r0, r1, r2] = self.0;
+        let o = origin - Point3::ZERO;
+        let t = o - Vec3::new(r0.dot(o), r1.dot(o), r2.dot(o));
+        [
+            [r0.x, r1.x, r2.x, 0.0],
+            [r0.y, r1.y, r2.y, 0.0],
+            [r0.z, r1.z, r2.z, 0.0],
+            [t.x, t.y, t.z, 1.0],
+        ]
+    }
+}
+
+/// Not upstream (#33013): the rotation [`properties_in_box`] measures the body again turned
+/// by, for a `total` whose face summands' volumes add up, by magnitude, to `spread`: `None`
+/// unless that is over [`CANCELLING`] times the volume and the body is thin along one
+/// direction ([`THIN_ALONG_ONE`]). It turns to z the direction the
+/// faces' area is least spread along (the smallest principal axis of the area's second
+/// moments about its centroid, which no cancellation spoils), the one a thin body is thin
+/// in, taken as the face direction in `axes` it is closest to where one is within `SNAP`:
+/// the moments, integrated to a share of the box's size, leave that direction off by about
+/// 1e-10 on a ring 30000 across, and its summands turned by it the size of that times its
+/// extent. `None` where that direction is z already, or where it cannot be found.
+fn cancelling_turn(total: &PreciseProperties, spread: f64, axes: &[Vec3]) -> Option<Turn> {
+    // (1 - cos of the angle, about 1.4e-3 rad, within which a face direction is taken)
+    const SNAP: f64 = 1e-6;
+    let cancels = spread > CANCELLING * total.volume.abs();
+    if !cancels || total.area.is_nan() || total.area <= 0.0 {
+        return None;
+    }
+    let [m0, m1, m2, ..] = total.moments;
+    let a = total.area;
+    let c = m0 * (1.0 / a);
+    let (xx, yy, zz) = (
+        m1.x / a - c.x * c.x,
+        m1.y / a - c.y * c.y,
+        m1.z / a - c.z * c.z,
+    );
+    let (yz, zx, xy) = (
+        m2.x / a - c.y * c.z,
+        m2.y / a - c.z * c.x,
+        m2.z / a - c.x * c.y,
+    );
+    let mut spread_of_area =
+        Matrix::from_row_major(3, 3, vec![xx, xy, zx, xy, yy, yz, zx, yz, zz]).ok()?;
+    // (eigenvalues ascending)
+    let ([least_spread, middle_spread, _], [least, ..]) =
+        spread_of_area.compute_3x3_eigen_vectors().ok()?;
+    // Only a body thin along one direction is helped by the turn. One thin in every
+    // direction (a shelled box, sheet metal) cancels as much along any direction, and its
+    // area spreads about as far every way, so it keeps the single pass.
+    // (a NaN spread is not thin)
+    let thin_along_one = least_spread < THIN_ALONG_ONE * middle_spread;
+    if !thin_along_one {
+        return None;
+    }
+    let mut thin = least.unitize().ok()?;
+    if let Some(exact) = axes
+        .iter()
+        .filter_map(|a| a.unitize().ok())
+        .map(|a| if a.dot(thin) < 0.0 { -a } else { a })
+        .max_by(|a, b| a.dot(thin).total_cmp(&b.dot(thin)))
+    {
+        if exact.dot(thin) > 1.0 - SNAP {
+            thin = exact;
+        }
+    }
+    if !(thin.x.is_finite() && thin.y.is_finite() && thin.z.is_finite())
+        || thin.z.abs() > 1.0 - EFF_ZERO
+    {
+        return None;
+    }
+    // (a world axis well off `thin`: the one it has least of)
+    let (ax, ay, az) = (thin.x.abs(), thin.y.abs(), thin.z.abs());
+    let off = if ax <= ay && ax <= az {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else if ay <= az {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let e0 = off.cross(thin).unitize().ok()?;
+    Some(Turn([e0, thin.cross(e0), thin]))
+}
+
+/// The exact directions of the faces' surfaces: planes' normals, and the axes of cones,
+/// cylinders and surfaces of revolution ([`cancelling_turn`]).
+fn face_axes(b: &Brep) -> Result<Vec<Vec3>> {
+    use crate::surface::surface::SurfaceKind;
+    let mut axes = Vec::new();
+    for f in faces(b)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        match surface.kind() {
+            SurfaceKind::Plane(p) => axes.push(p.position().z_axis()),
+            SurfaceKind::Cone(c) => axes.push(c.rev().position().z_axis()),
+            SurfaceKind::SurfOfRevolution(r) => axes.push(r.position().z_axis()),
+            _ => {}
+        }
+    }
+    Ok(axes)
+}
+
+/// Whether `b` can be measured turned ([`turned_pass`]): no face, edge or vertex has a mass
+/// attribute (its copy's entities are new, and the attributes are taken by entity), and no
+/// vertex is a shell vertex (whose ball is taken about the world's origin).
+fn turnable(b: &Brep, attributes: &PropertyAttributes<'_>) -> Result<bool> {
+    for f in faces(b)? {
+        if attributes.has_mass(EntityRef::Face(f)) {
+            return Ok(false);
+        }
+    }
+    for e in edges(b)? {
+        if attributes.has_mass(EntityRef::Edge(e)) {
+            return Ok(false);
+        }
+    }
+    for v in vertices(b)? {
+        if attributes.has_mass(EntityRef::Vertex(v)) || vertex::is_shell_vertex(b, v)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The properties of the body in `bbox` about `origin` ([`brep_properties_in_box`]), its
+/// summands recorded on `terms`. Not upstream (#33013): where its face summands' volumes
+/// cancel ([`cancelling_turn`]), the body is measured on a copy turned so it is thin along z
+/// ([`turned_pass`]), and that measure, turned back, is the body's: the first pass only
+/// decides that the body is measured turned. Where the turned measure fails (other than a
+/// cancel or a spent work budget, which stop the measure), the first pass's is kept.
 #[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
 fn properties_in_box(
     k: &Kernel,
@@ -3117,8 +3623,103 @@ fn properties_in_box(
     behavior: MassPropertyBehavior,
     attributes: &PropertyAttributes<'_>,
     bbox: &Extent3d,
-    mut terms: Option<&mut Vec<PreciseProperties>>,
+    terms: Option<&mut Vec<PreciseProperties>>,
 ) -> Result<PreciseProperties> {
+    let mut first = terms.as_ref().map(|_| Vec::new());
+    let (total, spread) = properties_pass(
+        k,
+        b,
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        first.as_mut(),
+    )?;
+    let turn = if spread > CANCELLING * total.volume.abs() && turnable(b, attributes)? {
+        cancelling_turn(&total, spread, &face_axes(b)?)
+    } else {
+        None
+    };
+    let (total, recorded) = match turn {
+        Some(turn) => {
+            k.work_counters.add_mass_turned_pass();
+            let mut second = terms.as_ref().map(|_| Vec::new());
+            match turned_pass(
+                k,
+                b,
+                turn,
+                accuracy,
+                origin,
+                behavior,
+                attributes,
+                bbox,
+                second.as_mut(),
+            ) {
+                Ok(turned) => (turned, second),
+                // A stop the caller asked for stops the measure; any other failure of the
+                // turned copy leaves the body its first pass's measure, as before the turn.
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => (total, first),
+            }
+        }
+        None => (total, first),
+    };
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded);
+    }
+    Ok(total)
+}
+
+/// [`properties_pass`] on a copy of `b` turned by `turn` about `origin` (on a kernel of its
+/// own, [`Kernel::metadata_view`]), the total and each summand turned back.
+#[allow(clippy::too_many_arguments)] // properties_pass' inputs and the turn
+fn turned_pass(
+    k: &Kernel,
+    b: &Brep,
+    turn: Turn,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<PreciseProperties> {
+    let mut wk = k.metadata_view(&k.context);
+    let mut copy = brep_copy(&mut wk, b)?;
+    transform_matrix(&mut wk, &mut copy, &turn.about(origin), false)?;
+    let mut recorded = terms.as_ref().map(|_| Vec::new());
+    // (the box sets only the error scales, by its size, which the turn keeps)
+    let (total, _) = properties_pass(
+        k,
+        &mut QueryTopology::Mutable((&mut copy).into()),
+        accuracy,
+        origin,
+        behavior,
+        attributes,
+        bbox,
+        recorded.as_mut(),
+    )?;
+    if let (Some(terms), Some(recorded)) = (terms, recorded) {
+        terms.extend(recorded.iter().map(|t| turn.back(t)));
+    }
+    Ok(turn.back(&total))
+}
+
+/// One measure of the body ([`properties_in_box`]): the total and its face summands'
+/// volumes added by magnitude.
+#[allow(clippy::too_many_arguments)] // brep_properties_in_box's inputs and the record
+fn properties_pass(
+    k: &Kernel,
+    b: &mut QueryTopology<'_>,
+    accuracy: f64,
+    origin: Point3,
+    behavior: MassPropertyBehavior,
+    attributes: &PropertyAttributes<'_>,
+    bbox: &Extent3d,
+    mut terms: Option<&mut Vec<PreciseProperties>>,
+) -> Result<(PreciseProperties, f64)> {
+    let mut spread = 0.0;
     let size = bbox.size();
     let estimated = size.z.max(size.x.max(size.y));
     let estimated = estimated * estimated / 100.0;
@@ -3145,6 +3746,9 @@ fn properties_in_box(
             face_summands(k, b, f, mass, behavior, accuracy, origin, estimated)?
         };
         for summand in &summands {
+            let mut alone = PreciseProperties::default();
+            summand.add_to(&mut alone);
+            spread += alone.volume.abs();
             summand.add_to(&mut total);
             record(&mut terms, |t| summand.add_to(t));
         }
@@ -3206,7 +3810,7 @@ fn properties_in_box(
         m7.y += volume * mass.x * (p.x * p.x + p.z * p.z);
         m7.z += volume * mass.x * (p.x * p.x + p.y * p.y);
     }
-    Ok(total)
+    Ok((total, spread))
 }
 /// `SmApiEdgeComputeLength` (the curve's virtual Length). The edge's curve is owned by
 /// the edge, so its zone tolerance (`SmTol::GetZoneTol3d(pCurve)`) is the edge's.
@@ -3260,6 +3864,7 @@ fn face_area_in(k: &Kernel, b: &mut QueryTopology<'_>, f: FaceId, accuracy: f64)
         0.0,
         PPF_AREA,
         false,
+        false,
     )?
     .area
     .abs())
@@ -3286,6 +3891,40 @@ pub fn face_centroid_prepared(
     face_centroid_in(k, &mut QueryTopology::Prepared(b), f, accuracy)
 }
 
+/// [`face_centroid_prepared`] of each of `faces`, in their order: the same answers, bit for
+/// bit, and the same errors, each face's own. The faces are worked out on worker threads
+/// beside each other where that is the same work ([`crate::beside::declines`] says where it
+/// is not), as [`brep_properties`] works out a body's faces, else one after another.
+pub fn face_centroids_prepared(
+    k: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    accuracy: f64,
+) -> Vec<Result<(f64, Point3)>> {
+    let beside = if faces.len() < FACES_BESIDE {
+        None
+    } else {
+        crate::beside::work_beside_nesting(k, faces.len(), |wk, i| {
+            faces
+                .get(i)
+                .map(|&f| face_centroid_prepared(wk, b, f, accuracy))
+        })
+    };
+    match beside {
+        Some(made) => made
+            .into_iter()
+            .filter_map(|(found, counted)| {
+                k.work_counters.add_counted(&counted);
+                found
+            })
+            .collect(),
+        None => faces
+            .iter()
+            .map(|&f| face_centroid_prepared(k, b, f, accuracy))
+            .collect(),
+    }
+}
+
 /// [`face_centroid`] through `b` (one implementation of both forms).
 fn face_centroid_in(
     k: &Kernel,
@@ -3306,6 +3945,7 @@ fn face_centroid_in(
         area_estimate(&bbox),
         0.0,
         PPF_AREA | PPF_AREA_FIRST_MOMENTS,
+        false,
         false,
     )?;
     if p.area.abs() < EFF_ZERO {
@@ -3488,6 +4128,111 @@ pub fn brep_volume(
         attributes,
     )?
     .volume)
+}
+
+/// The accuracy [`rough_volume`] asks for; its faces' pieces are held to [`ROUGH_ESTIMATE`].
+const ROUGH_ACCURACY: f64 = 1e-2;
+
+/// How far [`rough_volume`] lets a round's net be from its surface, as a share of the body's
+/// box's shortest side. The faces then move by that much at most, and the volume by it times
+/// their area: for a body whose faces cover its box's sides a few times over, a share of the
+/// box's volume of about a thousandth, a tenth of what [`CLEARLY_ENCLOSES`] asks.
+const ROUGH_NET: f64 = 1e-4;
+
+/// Not upstream: about how much volume `b` encloses, integrated about the middle of `bbox`. Each
+/// face is integrated to its own trims, not closed onto its edges
+/// ([`MassPropertyBehavior::close_gaps`]): that is most of a measure's work on rounds. What lies
+/// between the faces and their edges is missing, so the error grows with the edges' tolerances
+/// and has no bound here: a value near zero, of either sign, decides nothing.
+///
+/// A round's exact surface solves a section of the round for every line the integration reads
+/// it along, most of the time this took; its spline net, within its certified bound of that
+/// surface, answers instead ([`NetScope`]) where the bound is at most [`ROUGH_NET`] of the
+/// box's shortest side. The body's UV trims are made before that, on the exact surfaces, as
+/// every measure makes them.
+fn rough_volume(k: &Kernel, b: &mut QueryTopology<'_>, bbox: &Extent3d) -> Result<f64> {
+    let store = AttributeStore::default();
+    let behavior = MassPropertyBehavior {
+        close_gaps: false,
+        ..MassPropertyBehavior::default()
+    };
+    let size = bbox.size();
+    let mut nets = ROUGH_NET * size.x.min(size.y).min(size.z);
+    if let QueryTopology::Mutable(_) = b {
+        if !matches!(missing_uv_trim(b, None), Ok(None)) {
+            let mass = Vec3::new(behavior.density, behavior.face_thickness, 0.0);
+            let faces = faces(b)?;
+            if make_trims_in_face_order(k, b, &faces, mass, behavior).is_err() {
+                // (the integration then makes them face by face, and fails where that fails)
+                nets = 0.0;
+            }
+        }
+    }
+    let _nets = NetScope::within(k, nets);
+    let properties = properties_in_box(
+        k,
+        b,
+        ROUGH_ACCURACY,
+        bbox.mid(),
+        behavior,
+        &PropertyAttributes {
+            store: &store,
+            key_of: &|_| ObjectKey(0),
+        },
+        bbox,
+        None,
+    )?;
+    Ok(properties.volume)
+}
+
+/// The share of its box a body's rough volume must pass for [`brep_clearly_encloses_volume`].
+const CLEARLY_ENCLOSES: f64 = 1e-2;
+
+/// [`brep_clearly_encloses_volume`], in the box the kernel's queries take (never smaller than the
+/// body's own).
+fn clearly_encloses(k: &Kernel, b: &mut QueryTopology<'_>) -> Result<bool> {
+    no_unsure_region(b)?;
+    let bbox = match b {
+        QueryTopology::Mutable(b) => {
+            qbrep::calculate_bounding_box(k, b.edit()?, BoundingBoxOptions::default())?
+        }
+        QueryTopology::Prepared(b) | QueryTopology::Requested(b, _) => {
+            qbrep::calculate_bounding_box(k, LazyBrep::Prepared(b), BoundingBoxOptions::default())?
+        }
+    };
+    // A measure integrates a moved copy of such a body and makes nothing on the body itself.
+    if far_from_origin(&bbox) {
+        return Ok(false);
+    }
+    let volume = rough_volume(k, b, &bbox)?;
+    let size = bbox.size();
+    let around = size.x * size.y * size.z;
+    Ok(volume.is_finite() && around > 0.0 && volume > CLEARLY_ENCLOSES * around)
+}
+
+/// Not upstream: whether `b` surely encloses a positive volume, decided cheaply: its volume to
+/// its faces' own trims is more than a hundredth of its box, far more than the gaps between
+/// faces and edges that leaves out. `false` says nothing (a thin shell, a body turned inside
+/// out, one with loose edges or far from the origin): [`brep_mass_properties_estimated`] then
+/// decides. It makes the UV trim curves on `b` that measure makes, so what is built on `b` next
+/// is the same after either.
+///
+/// # Errors
+/// [`SolidError::UnsureRegion`] for a body with a region the kernel is unsure of; those of the
+/// integration.
+pub fn brep_clearly_encloses_volume(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    clearly_encloses(k, &mut QueryTopology::Mutable(b.into()))
+}
+
+/// [`brep_clearly_encloses_volume`] of a B-rep read only, whose UV trim curves exist: the same
+/// answer, and nothing is made on `b`.
+///
+/// # Errors
+/// Those of [`brep_clearly_encloses_volume`]; [`SolidError::PreparationRequired`] where an edge
+/// use of a face has no UV trim curve.
+pub fn brep_clearly_encloses_volume_prepared(k: &Kernel, b: &Brep) -> Result<bool> {
+    require_uv_trims(b, None)?;
+    clearly_encloses(k, &mut QueryTopology::Prepared(b))
 }
 
 /// [`brep_volume`] without per-entity mass attributes. Attributes on `b` are
@@ -4163,6 +4908,7 @@ fn faces_area_about(
             0.0,
             flags,
             false,
+            false,
         )?;
         // |area|, as `SmApiFaceComputeArea` takes it; the first moments flip with it
         area += p.area.abs();
@@ -4404,6 +5150,157 @@ mod tests {
         }
         assert_eq!(caps, 2);
     }
+    /// A surface of degree 2 in u and 1 in v over `[0, 1] x [0, 2]` with a v knot at 1, its
+    /// rulings twisted; `weights` along u, times `end` on the last v row.
+    fn twisted(weights: [f64; 3], end: f64) -> Surface {
+        use crate::nurbs::b_spline_curve::p1::KnotType;
+        use crate::nurbs::b_spline_surface::{
+            BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+        };
+        let mut points = Vec::new();
+        let mut w = Vec::new();
+        for (i, wi) in weights.into_iter().enumerate() {
+            let x = i as f64;
+            for (j, wj) in [1.0, 1.0, end].into_iter().enumerate() {
+                let v = j as f64;
+                points.push(Point3::new(
+                    x + 0.3 * v,
+                    x * x * (1.0 - v),
+                    2.0 * v + 0.4 * x * v * v,
+                ));
+                w.push(wi * wj);
+            }
+        }
+        BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 2,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::default(),
+            u_multiplicities: &[3, 3],
+            v_multiplicities: &[2, 1, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0, 2.0],
+            knot_type: KnotType::default(),
+            weights: Some(&w),
+            uv_domain: None,
+        })
+        .unwrap()
+        .into()
+    }
+
+    /// An iso-u line read off its piece's two ends has the integrand the surface's own
+    /// evaluation gives, to rounding, all along the piece and in every component: on a
+    /// cylinder, a cone and a ruled surface that twists, up to a v knot from below and on
+    /// from it. Lines that are not straight, or run past the domain the evaluation clamps
+    /// to, or belong to a thick face, are not read so.
+    #[test]
+    fn a_straight_iso_line_is_read_off_its_ends() {
+        let mut k = Kernel::default();
+        let mut surfaces = vec![twisted([1.0, 0.6, 1.7], 1.0)];
+        for b in curved_bodies(&mut k) {
+            for f in faces(&b).unwrap() {
+                surfaces.push(
+                    crate::topology::face::p2::surface(&b, f)
+                        .unwrap()
+                        .unwrap()
+                        .clone(),
+                );
+            }
+        }
+        let layout = PrecisePropertyLayout::new(PPF_ALL);
+        let mut straight_surfaces = 0;
+        let mut polynomial_pieces = 0;
+        for surface in &surfaces {
+            let Some((lo, hi)) = straight_iso_lines(&k, surface, 0.0).unwrap() else {
+                continue;
+            };
+            straight_surfaces += 1;
+            assert_eq!(straight_iso_lines(&k, surface, 0.1).unwrap(), None);
+            assert_eq!(straight_iso_lines(&k, surface, f64::NAN).unwrap(), None);
+            let iso = IsoLine {
+                surface,
+                origin: Point3::new(0.2, -0.7, 0.4),
+                thickness: 0.0,
+                layout: &layout,
+                accuracy: 1e-10,
+                scale: &[],
+                polynomial: false,
+                straight_v: Some((lo, hi)),
+                rough: false,
+            };
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let mut breaks = vec![lo];
+            breaks.extend(surface_knots_inside(&k, surface, SurfParamType::V, lo, hi).unwrap());
+            breaks.push(hi);
+            for iu in 0..=8 {
+                let u = domain.u_min() + (domain.u_max() - domain.u_min()) * f64::from(iu) / 8.0;
+                let plain =
+                    OdeIsoCurveLength::new(&k, surface, u, iso.origin, iso.thickness, &layout);
+                for ends in breaks.windows(2) {
+                    let (v0, v1) = (ends[0], ends[1]);
+                    let line = iso.piece(&k, u, v0, v1).unwrap();
+                    if line.is_polynomial() {
+                        polynomial_pieces += 1;
+                        // one 3-point Gauss piece of it is the surface's own integral
+                        let n = layout.num_components;
+                        let mut one = vec![0.0; n];
+                        let mut many = vec![0.0; n];
+                        let mut row = vec![0.0; n + 1];
+                        gauss3_integrate(&k, (v0, v1), &mut one, |v, g| {
+                            line.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let scale = vec![1.0; n];
+                        kronrod15_integrate(&k, v0, v1, 1e-12, &scale, &mut many, |v, g| {
+                            plain.evaluate(v, &mut row)?;
+                            g.copy_from_slice(&row[1..]);
+                            Ok(())
+                        })
+                        .unwrap();
+                        let size = many.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+                        for (a, b) in one.iter().zip(&many) {
+                            assert!((a - b).abs() <= 1e-13 * size, "u {u}: {a} vs {b}");
+                        }
+                    }
+                    for iv in 1..8 {
+                        let v = v0 + (v1 - v0) * f64::from(iv) / 8.0;
+                        let mut want = vec![0.0; layout.num_components + 1];
+                        let mut got = want.clone();
+                        plain.evaluate(v, &mut want).unwrap();
+                        line.evaluate(v, &mut got).unwrap();
+                        let size = want.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+                        for (g, w) in got.iter().zip(&want) {
+                            assert!((g - w).abs() <= 1e-13 * size, "u {u} v {v}: {g} vs {w}");
+                        }
+                    }
+                }
+            }
+            // a piece that leaves the range is evaluated on the surface, clamped
+            let past = iso.piece(&k, domain.u_min(), lo, hi + 1.0).unwrap();
+            let plain = OdeIsoCurveLength::new(
+                &k,
+                surface,
+                domain.u_min(),
+                iso.origin,
+                iso.thickness,
+                &layout,
+            );
+            let mut want = vec![0.0; layout.num_components + 1];
+            let mut got = want.clone();
+            plain.evaluate(hi + 0.5, &mut want).unwrap();
+            past.evaluate(hi + 0.5, &mut got).unwrap();
+            assert_eq!(got, want);
+        }
+        // the ruled surface, the cylinder's wall and the cone's
+        assert_eq!(straight_surfaces, 3);
+        // the last two at each of the nine u, and nowhere on the twisted one
+        assert_eq!(polynomial_pieces, 18);
+        // weights that change along v bend the parameter along the ruling
+        let uneven = twisted([1.0, 0.6, 1.7], 2.0);
+        assert_eq!(straight_iso_lines(&k, &uneven, 0.0).unwrap(), None);
+    }
     /// A strip's correspondence keeps its ends and the points where it bends: a line keeps
     /// only its ends, one kink only it, a curve every point, and a table of no width in the
     /// trim's parameter every point.
@@ -4623,6 +5520,8 @@ mod tests {
             accuracy: 1e-10,
             scale: &scale,
             polynomial: false,
+            straight_v: None,
+            rough: false,
         };
         let trim = Curve::from(crate::curve::line::Line::from_points(
             Point3::new(0.5, f64::NAN, 0.0),
@@ -4686,6 +5585,134 @@ mod tests {
         .unwrap();
         assert_eq!(p.volume, 20_000.0, "{p:?}");
         assert_eq!(p.area, 20_800.0, "{p:?}");
+    }
+
+    /// #33013's turn is only for a body thin along one direction. A box 200 x 400 x 300
+    /// shelled to a 0.5 wall is thin in every direction: about the middle of its box its face
+    /// summands add up, by magnitude, to about 185 times its volume, as a thin ring's do, but
+    /// its area spreads about as far every way. It is measured in one pass, as before the
+    /// turn, both square (its least spread is along x, which the turn would take to z) and
+    /// turned about x by the 3-4-5 rotation, and its volume is `200 400 300 - 199 399 299`.
+    #[test]
+    fn a_shelled_box_is_measured_in_one_pass_square_or_turned() {
+        let exact = 200.0 * 400.0 * 300.0 - 199.0 * 399.0 * 299.0;
+        for turned in [false, true] {
+            let mut k = Kernel::default();
+            let corner = Point3::new(-30.0, -35.0, 10.0);
+            let outer =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 200.0, 400.0, 300.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_box(
+                &mut k,
+                corner + Vec3::new(0.5, 0.5, 0.5),
+                199.0,
+                399.0,
+                299.0,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
+            if turned {
+                let about_x = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.6, -0.8, 0.0],
+                    [0.0, 0.8, 0.6, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ];
+                transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            }
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            )
+            .unwrap();
+            assert_eq!(k.work_counters.mass_turned_passes(), 0, "turned {turned}");
+            assert!(
+                (p.volume - exact).abs() <= 1e-6 * exact,
+                "turned {turned}: volume {} where it is {exact}",
+                p.volume
+            );
+        }
+    }
+
+    /// A tube 2000 across, 10 long and 0.01 thick in its wall, turned about x by the 3-4-5
+    /// rotation: its two side faces' summands cancel about 6e4-fold, and its area spreads least
+    /// along its axis, so it is measured again turned with its axis along z. A work budget spent
+    /// in that second pass stops the measure as out of fuel: only failures other than a stop
+    /// keep the first pass's measure.
+    #[test]
+    fn a_work_budget_spent_in_the_turned_pass_stops_the_measure() {
+        let about_x = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.6, -0.8, 0.0],
+            [0.0, 0.8, 0.6, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let measure = |cancel: crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            let base = Point3::new(5.0, -3.0, 2.0);
+            let outer =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, 1000.0, 10.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                base + Vec3::new(0.0, 0.0, -1.0),
+                999.99,
+                12.0,
+            )
+            .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            k.work_counters.reset();
+            k.cancel = Some(cancel.clone());
+            let p = brep_properties_in_box(
+                &k,
+                &mut b,
+                1e-8,
+                bbox.mid(),
+                MassPropertyBehavior::default(),
+                &attrs,
+                &bbox,
+            );
+            (
+                p,
+                k.work_counters.mass_turned_passes(),
+                cancel.polls().unwrap(),
+            )
+        };
+        let (whole, turned, polls) = measure(crate::kernel::CancelToken::after_polls(u64::MAX));
+        let exact = std::f64::consts::PI * (1000.0 * 1000.0 - 999.99 * 999.99) * 10.0;
+        let whole = whole.unwrap();
+        assert_eq!(turned, 1);
+        assert!(
+            (whole.volume - exact).abs() <= 1e-6 * exact,
+            "volume {} where it is {exact}",
+            whole.volume
+        );
+        // the last poll is the turned pass's
+        let (spent, turned, _) = measure(crate::kernel::CancelToken::with_fuel(polls - 1));
+        assert_eq!(turned, 1);
+        assert!(
+            spent.as_ref().is_err_and(SolidError::is_out_of_fuel),
+            "{spent:?}"
+        );
     }
 
     /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
@@ -4778,6 +5805,82 @@ mod tests {
                 (c.centroid - centre).length() <= 1e-6 * r,
                 "{base:?}: {c:?}"
             );
+        }
+    }
+
+    /// #38455: a trim that rises off `v = 0` by less than `1 / f64::MAX` makes iso-u pieces so
+    /// short that one over their length is not finite: they are measured as any other. A
+    /// cylinder of radius 2 and height 3, turned about x by the 3-4-5 rotation so its side has
+    /// volume moments, its bottom circle's trim on the side drawn from `v = 0` to `v = rise`:
+    /// its volume is still `pi r^2 h` and its area `2 pi r (r + h)`.
+    #[test]
+    fn a_trim_that_rises_by_next_to_nothing_is_measured() {
+        use crate::surface::surface::SurfaceKind;
+        let (r, h) = (2.0, 3.0);
+        for rise in [f64::from_bits(1), 1e-309, 1e-300, 1e-24] {
+            let mut k = Kernel::default();
+            let mut b =
+                crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, r, h)
+                    .unwrap();
+            let about_x = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.6, -0.8, 0.0],
+                [0.0, 0.8, 0.6, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
+            let mut raised = 0;
+            for f in faces(&b).unwrap() {
+                let surface = crate::topology::face::p2::surface(&b, f).unwrap().unwrap();
+                if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+                    continue;
+                }
+                boundary(&k, &mut QueryTopology::Mutable((&mut b).into()), f).unwrap();
+            }
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                let Some(trim) = b.edgeuse(u).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                let ivl = trim.natural_interval();
+                let from = trim.evaluate_point(&k, ivl.min()).unwrap();
+                let to = trim.evaluate_point(&k, ivl.max()).unwrap();
+                let mid = trim
+                    .evaluate_point(&k, 0.5 * (ivl.min() + ivl.max()))
+                    .unwrap();
+                if [from, mid, to].iter().any(|p| p.y != 0.0) {
+                    continue;
+                }
+                let line = crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(
+                    2,
+                    Vec3::new(from.x, 0.0, 0.0),
+                    Vec3::new(to.x, rise, 0.0),
+                )
+                .unwrap();
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = Some(line.into());
+                raised += 1;
+            }
+            assert!(raised > 0, "a trim along v = 0 on the side");
+            let store = no_attributes();
+            let attrs = PropertyAttributes {
+                store: &store,
+                key_of: &|_| ObjectKey(0),
+            };
+            let c = brep_mass_properties_estimated(
+                &k,
+                &mut b,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &attrs,
+            )
+            .unwrap_or_else(|e| panic!("rise {rise:e}: {e}"));
+            let volume = PI * r * r * h;
+            assert!(
+                (c.volume - volume).abs() <= 1e-7 * volume,
+                "rise {rise:e}: {c:?}"
+            );
+            let area = 2.0 * PI * r * (r + h);
+            assert!((c.area - area).abs() <= 1e-7 * area, "rise {rise:e}: {c:?}");
         }
     }
 
@@ -5226,6 +6329,181 @@ mod tests {
         ]
     }
 
+    /// The 5-point rule's one piece is exact to degree 7, and its 2-point rule to degree 3: on
+    /// `x^3` over `[0, 2]` it takes one piece at any accuracy, on `x^7` one at a loose one, and
+    /// it halves where the 2-point rule is off by more than the accuracy.
+    #[test]
+    fn the_five_point_rule_is_exact_to_degree_seven() {
+        let k = Kernel::default();
+        let take = |power: i32, accuracy: f64| {
+            let (mut y, mut reads) = ([0.0], 0);
+            let f = |x: f64, d: &mut [f64]| {
+                reads += 1;
+                d[0] = det::powf(x, f64::from(power));
+                Ok(())
+            };
+            kronrod_integrate_with(KRONROD5, &k, (0.0, 2.0), accuracy, &[1.0], &mut y, f).unwrap();
+            (y[0], reads)
+        };
+        for (power, accuracy) in [(0, 1e-12), (3, 1e-12), (7, 1.0)] {
+            let (value, reads) = take(power, accuracy);
+            let want = f64::from(2 << power) / f64::from(power + 1);
+            assert!((value - want).abs() <= 1e-13 * want, "{power}: {value}");
+            assert_eq!(reads, 5, "{power}");
+        }
+        assert!(take(7, 1e-6).1 > 5);
+        // half a period of the cosine, as over a quarter turn of a round
+        let (mut y, mut reads) = ([0.0], 0);
+        let f = |x: f64, d: &mut [f64]| {
+            reads += 1;
+            d[0] = det::cos(x);
+            Ok(())
+        };
+        let turn = (-0.5 * PI, 0.5 * PI);
+        kronrod_integrate_with(KRONROD5, &k, turn, ROUGH_ESTIMATE, &[0.0], &mut y, f).unwrap();
+        assert_eq!(reads, 5);
+        assert!((y[0] - 2.0).abs() < 2e-4, "{}", y[0]);
+    }
+
+    /// At most four pieces, ends kept, and no break moved or made.
+    #[test]
+    fn a_rough_volume_starts_a_trim_with_few_pieces() {
+        for n in 0..60_usize {
+            let breaks: Vec<f64> = (0..n).map(|i| (i * i) as f64).collect();
+            let few = fewer_breaks(&breaks);
+            assert_eq!((few.first(), few.last()), (breaks.first(), breaks.last()));
+            assert!(few.windows(2).all(|p| p[0] < p[1]) && few.iter().all(|t| breaks.contains(t)));
+            assert!(few.len() <= ROUGH_PIECES + 1, "{n} breaks: {few:?}");
+            if n <= ROUGH_PIECES + 1 {
+                assert_eq!(few, breaks);
+            }
+        }
+    }
+
+    /// A flat face whose one trim, of degree 1, goes round the whole outline: an L of six corners
+    /// and a comb of twenty. By [`rough_volume`]'s rule too, the area is the outline's (the
+    /// shoelace formula's), and so is the volume below the plane `z = 1`: a piece across a
+    /// corner would be read by a rule exact only between two knots (28 for the L's 51).
+    #[test]
+    fn a_rough_volume_keeps_every_corner_of_a_flat_faces_trim() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::plane::p1::Plane;
+        let k = Kernel::default();
+        let mut plane = Plane::from_normal(Point3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+        plane.set_out_of_bounds_enabled(true);
+        let surface = Surface::from(plane);
+        let l = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 3.0),
+            (3.0, 3.0),
+            (3.0, 10.0),
+            (0.0, 10.0),
+        ];
+        let mut comb = vec![(0.0, 0.0), (9.0, 0.0)];
+        for tooth in (0..5).rev() {
+            let x = 2.0 * f64::from(tooth);
+            comb.extend([(x + 1.0, 8.0), (x, 8.0)]);
+            if tooth > 0 {
+                comb.extend([(x, 1.0), (x - 1.0, 1.0)]);
+            }
+        }
+        for (outline, area) in [(l.to_vec(), 51.0), (comb, 44.0)] {
+            let mut points: Vec<Point3> = outline
+                .iter()
+                .map(|&(x, y)| Point3::new(x, y, 0.0))
+                .collect();
+            points.push(points[0]);
+            let shoelace: f64 = points
+                .windows(2)
+                .map(|p| 0.5 * (p[0].x * p[1].y - p[1].x * p[0].y))
+                .sum();
+            assert!((shoelace - area).abs() < 1e-12, "{shoelace}");
+            let knots: Vec<f64> = (0..points.len()).map(|i| i as f64).collect();
+            let mut multiplicities = vec![1; points.len()];
+            multiplicities[0] = 2;
+            multiplicities[points.len() - 1] = 2;
+            let trim = Curve::from(
+                BSplineCurve::create_canonical(&CanonicalData {
+                    dim: 2,
+                    degree: 1,
+                    control_points: &points,
+                    form: BSplineCurveForm::default(),
+                    knot_multiplicities: &multiplicities,
+                    knots: &knots,
+                    knot_type: KnotType::default(),
+                    weights: None,
+                    trim: None,
+                })
+                .unwrap(),
+            );
+            for rough in [false, true] {
+                let m = boundary_properties_by(
+                    &k,
+                    &surface,
+                    std::slice::from_ref(&trim),
+                    &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+                    &Extent3d::from_points(
+                        Point3::new(0.0, 0.0, 1.0),
+                        Point3::new(10.0, 10.0, 1.0),
+                    ),
+                    OrientType::Same,
+                    ROUGH_ACCURACY,
+                    Point3::ZERO,
+                    100.0,
+                    0.0,
+                    PPF_AREA | crate::topology::face::p2::PPF_VOLUME,
+                    rough,
+                )
+                .unwrap();
+                assert!((m.area.abs() - area).abs() < 1e-9, "{rough}: {}", m.area);
+                assert!(
+                    (m.volume.abs() - area).abs() < 1e-9,
+                    "{rough}: {}",
+                    m.volume
+                );
+            }
+        }
+    }
+
+    /// [`rough_volume`] of the primitives, whose faces meet their edges exactly, is their volume
+    /// (box 6, cylinder 12π, cone 7π, ball 32π/3, torus 8π²), more than a hundredth of their box;
+    /// every other measure still closes the faces ([`MassPropertyBehavior`]). On a body without
+    /// UV trims the test makes the trims a measure makes, and then answers the same read only.
+    #[test]
+    fn a_rough_volume_is_near_the_volume_and_makes_a_measures_trims() {
+        use std::f64::consts::PI;
+        assert!(MassPropertyBehavior::default().close_gaps);
+        let mut k = Kernel::default();
+        let volumes = [6.0, 12.0 * PI, 7.0 * PI, 32.0 * PI / 3.0, 8.0 * PI * PI];
+        let bodies = curved_bodies(&mut k);
+        assert_eq!(bodies.len(), volumes.len());
+        let twins = curved_bodies(&mut k);
+        for ((mut b, mut measured), want) in bodies.into_iter().zip(twins).zip(volumes) {
+            brep_mass_properties_estimated(
+                &k,
+                &mut measured,
+                1e-8,
+                &MassPropertyRequest::centroidal(),
+                &PropertyAttributes {
+                    store: &no_attributes(),
+                    key_of: &|_| ObjectKey(0),
+                },
+            )
+            .unwrap();
+            assert!(brep_clearly_encloses_volume(&k, &mut b).unwrap());
+            assert_eq!(trims_and_caches(&b), trims_and_caches(&measured));
+            assert!(brep_clearly_encloses_volume_prepared(&k, &b).unwrap());
+            let bbox =
+                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+            let rough =
+                rough_volume(&k, &mut QueryTopology::Mutable((&mut b).into()), &bbox).unwrap();
+            assert!((rough - want).abs() < 1e-3 * want, "{rough} for {want}");
+        }
+    }
+
     /// A plate with four holes, all of it turned to splines (ten curved faces, curved edges),
     /// a sphere and a torus: what a measure works out beside each other (the box's edges and
     /// faces, a body's faces, a face's pieces within its body's faces or alone:
@@ -5408,6 +6686,16 @@ mod tests {
                 let made = face_centroid(&k, &mut copy, f, 1e-8).unwrap();
                 assert_eq!(format!("{read:?}"), format!("{made:?}"));
             }
+            let all = faces(&b).unwrap();
+            let one_by_one: Vec<_> = all
+                .iter()
+                .map(|&f| face_centroid_prepared(&k, &b, f, 1e-8).unwrap())
+                .collect();
+            let together: Vec<_> = face_centroids_prepared(&k, &b, &all, 1e-8)
+                .into_iter()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(format!("{together:?}"), format!("{one_by_one:?}"));
             assert_eq!(trims_and_caches(&b), before, "the body is unchanged");
         }
     }
@@ -5446,6 +6734,14 @@ mod tests {
                 }
                 assert!(asks(face_area_prepared(&k, &b, f, 1e-8).map(|_| ())));
                 assert!(asks(face_centroid_prepared(&k, &b, f, 1e-8).map(|_| ())));
+            }
+            // asked together, exactly the faces that miss a trim ask for it
+            let all = faces(&b).unwrap();
+            let together = face_centroids_prepared(&k, &b, &all, 1e-8);
+            assert_eq!(together.len(), all.len());
+            for (&f, found) in all.iter().zip(together) {
+                let misses = missing_uv_trim(&b, Some(f)).unwrap().is_some();
+                assert_eq!(asks(found.map(|_| ())), misses);
             }
             assert_eq!(trims_and_caches(&b), before, "nothing is made");
             // the `&mut` form still makes the trim and measures

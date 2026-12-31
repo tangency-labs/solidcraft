@@ -1,1 +1,0 @@
-blend: a sphere moved far from the origin keeps its latitude interval and its generator circle's the same, so it passes the check's parameterization tests (#32859)

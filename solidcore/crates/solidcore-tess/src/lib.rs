@@ -32,6 +32,8 @@
 mod curve;
 pub mod eval;
 #[cfg(test)]
+mod feature_simplify_tests;
+#[cfg(test)]
 mod fixtures;
 // The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
 use cad_geom::hash;
@@ -61,6 +63,7 @@ pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
 pub use mesh::Mesh;
 pub use mesh::MeshBufferLimits;
+pub use mesh::facet_inside;
 pub use mesh::faceted;
 pub use mesh::subdivide_flat_edges;
 pub use mesher::MAX_ANGLE_BOUNDARY;
@@ -69,6 +72,7 @@ pub use mesher::guided::DisplayGuidePoint;
 pub use mesher::guided::GuidedMesh;
 pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
+pub use mesher::plan_finer_in;
 pub use par::guarded;
 pub use plan::FacePlan;
 pub use plan::TessPlan;

@@ -3,13 +3,13 @@
 //! installed ([`crate::capture`]) and written as an animated GIF or a folder of PNG frames. Sampled
 //! on a copy, as a trace is: the design is not changed, nor its placements.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use cad_values::Vec3;
 use serde_json::{Map, Value};
 use solidcraft_doc::Mat;
 
-use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, view_index};
+use super::{Plan, drive_with_contact, explode_moves, exploded_at, motion_plan, sample_count, unmoved_joints, view_index};
 use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
 use crate::params::{bad, str_};
 use crate::schema::motion_analysis::StudyStop;
@@ -17,6 +17,7 @@ use crate::schema::motion_animation::{
     AnimationBackground, AnimationExported, CAMERA_FIELDS, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE,
     OutputFormat, parse_background, parse_camera_keys, parse_output_path,
 };
+use crate::schema::motion_play::UnmovedJoint;
 use crate::view::TrackedOccurrence;
 use crate::{Result, Session};
 use solidcraft_viewport::Camera;
@@ -115,11 +116,12 @@ impl Session {
         let mut staging = self.scratch();
         staging.clear_pending_moves();
         let mut stop = None;
+        let mut unmoved = Vec::new();
         for index in 0..output.end {
             if cancelled() {
                 return Err(crate::EngineError::Cancelled(cmd.into()));
             }
-            advance_frame(&mut staging, &mut motion, index, frames, &mut stop)?;
+            advance_frame(&mut staging, &mut motion, index, frames, &mut stop, &mut unmoved)?;
             if index >= output.start {
                 visit(index, &staging)?;
             }
@@ -181,7 +183,8 @@ pub(super) fn export_with_budget(
         Some(Value::Bool(b)) => Ok(*b),
         Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     };
-    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)? };
+    let ladder = animation_ladder(p).map_err(|e| bad(cmd, e))?;
+    let guides = crate::view::Guides { grid: flag("grid", true)?, axes: flag("axes", true)?, viewport_height_px: height, ladder };
     let background = p.get("background").map(parse_background).transpose().map_err(|e| bad(cmd, e))?;
     if format == OutputFormat::Gif && background == Some(AnimationBackground::Transparent) {
         return Err(bad(cmd, "transparent background requires a PNG directory or .apng file"));
@@ -201,7 +204,7 @@ pub(super) fn export_with_budget(
         }
         Motion::None | Motion::Drive(..) => crate::view::home_camera(s),
     };
-    let cam = camera(s, home, p.get("camera"), cmd)?;
+    let mut cam = camera(s, home, p.get("camera"), cmd)?;
     let camera_keys = p
         .get("camera_keys")
         .map(|v| -> Result<Vec<ResolvedCameraKey>> {
@@ -239,6 +242,24 @@ pub(super) fn export_with_budget(
     solidcraft_io::vfs::check(path).map_err(io)?;
     let frame_path = |k: usize| std::path::Path::new(path).join(format!("frame-{k:04}.png")).to_string_lossy().to_string();
     let cuts = s.section_cuts();
+    if matches!(motion, Motion::Drive(..)) && s.camera.is_none() && p.get("camera").is_none() && camera_keys.is_none() {
+        // The largest excursion need not be at either end or the midpoint. Replay the
+        // export samples in order with a separate plan so model keys and contact history
+        // cannot change the first rendered frame. Fit once to avoid a moving camera.
+        let (_, mut preview) = prepare_motion(s, p, cmd, false)?;
+        let mut staging = frame_session(s);
+        staging.clear_pending_moves();
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        let mut stop = None;
+        let mut unmoved = Vec::new();
+        for k in 0..n {
+            advance_frame(&mut staging, &mut preview, k, n, &mut stop, &mut unmoved)?;
+            bounds = bounds.union(&crate::view::bounds(&staging)?);
+        }
+        if !bounds.is_empty() && !cam.fit_aspect(&solidcraft_render::view_bounds(&bounds), f64::from(width) / f64::from(height)) {
+            return Err(bad(cmd, "motion exceeds the camera framing range"));
+        }
+    }
     let mut ctx = RenderCtx {
         section: &cuts,
         guides,
@@ -257,6 +278,8 @@ pub(super) fn export_with_budget(
     let (mut bytes, mut drawn_by) = (0, "");
     // The frame where the motion stopped short, and what stopped it: a loop, or a contact set.
     let mut stop: Option<MotionStop> = None;
+    // The driven joints that can move nothing, found at the first frame.
+    let mut unmoved = Vec::new();
     let frame_pixels = u64::from(width) * u64::from(height);
     let total_pixels = frame_pixels.saturating_mul(n as u64);
     let fps = match format {
@@ -271,7 +294,7 @@ pub(super) fn export_with_budget(
                     t1.clear_pending_moves();
                     let mut ignored_stop = None;
                     for (k, &sample) in mask.iter().enumerate().take(last_sampled + 1) {
-                        advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop)?;
+                        advance_frame(&mut t1, &mut motion, k, n, &mut ignored_stop, &mut unmoved)?;
                         if sample {
                             let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                             let pic = ctx.render_frame(&t1, &frame_cam)?;
@@ -286,7 +309,7 @@ pub(super) fn export_with_budget(
                 let mut t2 = frame_session(s);
                 t2.clear_pending_moves();
                 for (k, &delay) in delays.iter().enumerate().take(n) {
-                    advance_frame(&mut t2, &mut motion, k, n, &mut stop)?;
+                    advance_frame(&mut t2, &mut motion, k, n, &mut stop, &mut unmoved)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t2, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -298,7 +321,7 @@ pub(super) fn export_with_budget(
                 let mut t = frame_session(s);
                 t.clear_pending_moves();
                 for k in 0..n {
-                    advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
+                    advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
                     let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                     let pic = ctx.render_frame(&t, &frame_cam)?;
                     drawn_by = pic.renderer;
@@ -319,7 +342,7 @@ pub(super) fn export_with_budget(
             let mut t = frame_session(s);
             t.clear_pending_moves();
             for (k, &delay) in delays.iter().enumerate().take(n) {
-                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -335,7 +358,7 @@ pub(super) fn export_with_budget(
             let mut t = frame_session(s);
             t.clear_pending_moves();
             for k in 0..n {
-                advance_frame(&mut t, &mut motion, k, n, &mut stop)?;
+                advance_frame(&mut t, &mut motion, k, n, &mut stop, &mut unmoved)?;
                 let frame_cam = camera_at(&cam, camera_keys.as_deref(), k, n);
                 let pic = ctx.render_frame(&t, &frame_cam)?;
                 drawn_by = pic.renderer;
@@ -377,6 +400,7 @@ pub(super) fn export_with_budget(
             warning: capture::warning(drawn_by),
             stop: StudyStop { stopped_at, stopped_by_loop },
             stopped_by_contact,
+            unmoved,
             param_warnings: Vec::new(),
         },
     )
@@ -458,23 +482,12 @@ fn camera(s: &Session, home: impl FnOnce() -> Result<Camera>, given: Option<&Val
 }
 
 fn compute_slot_motions(s: &Session, tracked: &[TrackedOccurrence]) -> Vec<SlotMotion> {
-    let transforms: HashMap<u64, Mat> =
-        s.doc.occurrences.iter().map(|o| (o.id, s.pending_moves.get(&o.id).copied().unwrap_or(o.transform))).collect();
     let mut out = Vec::new();
     for tr in tracked {
-        let mut world_now = solidcraft_doc::IDENTITY;
-        let mut valid = true;
-        for id in &tr.path {
-            let Some(m) = transforms.get(id) else {
-                valid = false;
-                break;
-            };
-            world_now = solidcraft_doc::mat_mul(&world_now, m);
-        }
-        if !valid {
-            continue;
-        }
-        let delta = solidcraft_doc::mat_mul(&world_now, &tr.inv_base);
+        // Match the shown placement used to upload the base scene, including each flexible
+        // occurrence's own pose and any pending move, rather than its shared definition.
+        let Ok(placement) = s.occurrence_placement(&tr.path) else { continue };
+        let delta = solidcraft_doc::mat_mul(&placement.world, &tr.inv_base);
         if !solidcraft_doc::is_identity(&delta) {
             let rows: [[f32; 4]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| delta[c][r] as f32));
             out.push((tr.slot, rows));
@@ -487,6 +500,19 @@ type ModelStateKey = (Option<String>, Vec<(String, String)>);
 
 fn model_state_key(t: &Session) -> ModelStateKey {
     (t.doc.configs.active.clone(), t.doc.params.iter().map(|p| (p.name.clone(), p.expr.clone())).collect())
+}
+
+/// `grid_base_mm` and `grid_factor`, or the default millimetre ladder when they are left out.
+fn animation_ladder(p: &Value) -> std::result::Result<crate::view::GridLadder, String> {
+    let base = match p.get("grid_base_mm") {
+        None => 1.0,
+        Some(v) => v.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or("`grid_base_mm` must be a positive finite number")?,
+    };
+    let factor = match p.get("grid_factor") {
+        None => 10,
+        Some(v) => v.as_u64().filter(|n| (2..=10_000).contains(n)).map(|n| n as u32).ok_or("`grid_factor` must be 2…10000")?,
+    };
+    Ok(crate::view::GridLadder::sanitized(base, factor))
 }
 
 fn model_state_matches(t: &Session, key: &ModelStateKey) -> bool {
@@ -513,6 +539,8 @@ struct RenderCtx<'a> {
 
 impl RenderCtx<'_> {
     fn capture_scene(&self, scene: &mut solidcraft_viewport::Scene, cam: &Camera) -> Result<capture::Picture> {
+        // Frames of a video are not supersampled, as capture sequences are not: hundreds of them.
+        scene.supersample = Some(1);
         if self.transparent {
             capture::rgba_transparent_with(self.renderer, scene, cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
         } else {
@@ -634,14 +662,35 @@ fn frame_session(s: &Session) -> Session {
     t
 }
 
-fn advance_frame(t: &mut Session, motion: &mut Motion, k: usize, n: usize, stop: &mut Option<MotionStop>) -> Result<()> {
+fn advance_frame(
+    t: &mut Session,
+    motion: &mut Motion,
+    k: usize,
+    n: usize,
+    stop: &mut Option<MotionStop>,
+    unmoved: &mut Vec<UnmovedJoint>,
+) -> Result<()> {
     // Moves only shown (an exploded view, the pose an open Motion Study dialog shows) start cleared
     // before k = 0 so joints solve from assembled placements.
     match motion {
         Motion::None => {}
         Motion::Drive(given, plan) => {
             let want = plan(t, k, n)?;
-            let (r, _) = drive_with_contact(t, &want, given)?;
+            let (r, sol) = drive_with_contact(t, &want, given)?;
+            // As `motion.play` names them: their frames stand still, and the reply says why.
+            // A study's configurations can unsuppress one later: it is listed only while every
+            // frame so far has it standing still.
+            if k == 0 {
+                *unmoved = unmoved_joints(t, &sol, given);
+            } else if !unmoved.is_empty() {
+                let now = unmoved_joints(t, &sol, given);
+                unmoved.retain(|u| now.iter().any(|n| n.joint == u.joint));
+            }
+            // A Cable body is laid by where its anchors stand, which moving its mesh does not do
+            // (#35588): each frame builds the model again, as the motion checks do.
+            if t.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { .. }) && !f.suppressed) {
+                t.evaluate_in_place();
+            }
             if stop.is_none() && (r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object()) {
                 *stop = Some((k, r["stopped_by_loop"].as_object().cloned(), r["stopped_by_contact"].as_object().cloned()));
             }

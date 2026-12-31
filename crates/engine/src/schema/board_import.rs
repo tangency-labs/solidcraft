@@ -81,6 +81,9 @@ pub struct InsertGerberParams {
     /// `mesh` (modelled with thickness); true means mesh, false none.
     #[serde(default)]
     pub copper: Option<Value>,
+    /// A KiCad board only: `none` (default) or `mesh`, front and back solder mask with openings.
+    #[serde(default)]
+    pub solder_mask: Option<String>,
     /// A KiCad board only: the silkscreen shapes and text. Default: true.
     #[serde(default)]
     pub silkscreen: Option<bool>,
@@ -94,6 +97,9 @@ pub struct InsertGerberParams {
     /// A KiCad board only: `brep` (the default: a solid board) or `mesh`.
     #[serde(default)]
     pub representation: Option<String>,
+    /// A KiCad board only: STEP component models as `mesh` (the default) or `solid`.
+    #[serde(default)]
+    pub component_bodies: Option<String>,
 }
 
 /// A board's image layers, each optional: a Gerber file's path (or text, in `layers_text`).

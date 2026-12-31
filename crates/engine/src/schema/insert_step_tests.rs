@@ -81,6 +81,9 @@ fn strict_keeps_todays_errors() {
         ("file.insert_step", json!({"path": "a.step", "matrix": [1, 2, 3], "tolerance": "loose"})),
         ("file.insert_step", json!({"path": "a.step", "matrix": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tolerance": 0})),
         ("file.insert_step", json!({"path": "a.step", "matrix": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "tolerance": 0.01})),
+        ("file.insert_step", json!({"path": "a.step", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [1, 0, 0]})),
+        ("file.insert_step", json!({"path": "a.step", "translate": [1, 2]})),
+        ("file.insert_step", json!({"path": "a.step", "translate": "shift"})),
         ("file.insert_step", json!({"path": "a.step", "link": "yes"})),
         ("file.insert_step", json!({"path": "a.stl", "link": "yes"})),
         // A file that isn't there.
@@ -182,6 +185,11 @@ fn the_check_names_what_is_wrong() {
     assert!(issues(json!({"path": "a.stl", "up": "y", "names": 5, "folder": "x", "matrix": 5})).is_empty());
     assert!(issues(json!({"path": "a.step", "matrix": "turn it", "tolerance": 5})).is_empty(), "no `matrix` given means no `tolerance`");
     assert!(issues(json!({"path": "a.step", "matrix": [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0]})).is_empty());
+    assert_eq!(
+        issues(json!({"path": "a.step", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0], "translate": [1, 0, 0]})),
+        ["give either matrix or translate, not both"]
+    );
+    assert_eq!(issues(json!({"path": "a.step", "translate": [1, 2]})), ["`translate` must be [x, y, z] in mm"]);
 }
 
 /// The published schema: `path` is required and shaped as the handler reads it; `tolerance` has
@@ -270,6 +278,8 @@ fn write_step(dir: &Path, name: &str, products: &[ExportProduct<'_>]) -> String 
 fn block_file(dir: &Path) -> String {
     let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
@@ -284,12 +294,16 @@ fn frame_file(dir: &Path) -> String {
     let post = box_solid(Vec3::ZERO, Vec3::new(4.0, 30.0, 4.0)).unwrap();
     let at = |x: f64, y: f64, z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = [
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![
@@ -353,6 +367,9 @@ fn replies_match_the_output_schema() {
     let quarter = json!([0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 0]);
     let placed = run(json!({"path": frame, "up": "y", "matrix": quarter, "tolerance": 1e-9}));
     assert_eq!(placed["transform"][3][0], json!(100.0), "{placed}");
+    let shifted = run(json!({"path": block, "translate": [10, 0, 0]}));
+    assert_eq!(shifted["transform"][3][0], json!(10.0), "{shifted}");
+    run(json!({"path": block, "translate": null}));
     // With an envelope: a hidden box around the plate and both posts, in the import's component.
     let enveloped = run(json!({"path": frame, "envelope": "box", "matrix": [1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 1, 0]}));
     assert_eq!(enveloped["envelope"], json!(format!("{} Envelope", enveloped["component_name"].as_str().unwrap_or(""))), "{enveloped}");
@@ -399,6 +416,8 @@ fn strict_runs_the_calls_that_work() {
         json!({"path": frame, "flatten": true}),
         json!({"path": frame, "flatten": null}),
         json!({"path": frame, "matrix": [0, -1, 0, 100, 1, 0, 0, 0, 0, 0, 1, 0], "tolerance": 1e-9}),
+        json!({"path": block, "translate": [10, 0, 0]}),
+        json!({"path": block, "translate": null}),
         json!({"path": frame, "envelope": "box"}),
     ] {
         s.execute("file.insert_step", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
@@ -530,4 +549,117 @@ fn surface_bodies_are_listed_only_when_a_body_fell_back_to_surfaces() {
     assert_eq!(split["surface_bodies"].as_array().map(Vec::len), Some(1), "{split}");
     let solids = run(json!({"path": frame, "split_to_files": true, "split_folder": parts.to_string_lossy(), "overwrite": true}));
     assert!(solids.get("surface_bodies").is_none(), "{solids}");
+}
+
+/// Source ids, never the displayed words, join a row to its uses and a deviation to its size.
+/// The two 12 mm sizes have different ids. Only the last has an individual tolerance.
+#[test]
+fn step_table_sources_keep_rows_and_default_and_individual_values_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tables.step");
+    let sample = include_str!("../../../../docs/formats/samples/pmi-block.step");
+    let (body, footer) = sample.rsplit_once("ENDSEC;").unwrap();
+    // In the block #5 is millimetres, #9 its context and #17 its product shape.
+    let records = "#300=TABLE_REPRESENTATION_ITEM('Instructions',LIST_REPRESENTATION_ITEM((#304,#302)));
+#301=DESCRIPTIVE_REPRESENTATION_ITEM('','Inspect');
+#302=ROW_REPRESENTATION_ITEM('',(#301));
+#303=DESCRIPTIVE_REPRESENTATION_ITEM('','Deburr');
+#304=ROW_REPRESENTATION_ITEM('',(#303));
+#305=STRUCTURED_TEXT_REPRESENTATION('Instructions',(#306),#9);
+#306=STRUCTURED_TEXT_COMPOSITION('',LIST_REPRESENTATION_ITEM((#300)));
+#307=PROPERTY_DEFINITION('semantic text','',#17);
+#308=PROPERTY_DEFINITION_REPRESENTATION(#307,#305);
+#309=ITEM_IDENTIFIED_REPRESENTATION_USAGE('front','',#307,#310,#302);
+#310=REPRESENTATION('front',(#302),#9);
+#311=ITEM_IDENTIFIED_REPRESENTATION_USAGE('back','',#307,#312,#302);
+#312=REPRESENTATION('back',(#302),#9);
+#320=DEFAULT_TOLERANCE_TABLE('',(#321,#322),#9);
+#321=DEFAULT_TOLERANCE_TABLE_CELL('A',SET_REPRESENTATION_ITEM((#323,#324,#325)));
+#322=DEFAULT_TOLERANCE_TABLE_CELL('A',SET_REPRESENTATION_ITEM((#326,#327,#328)));
+#323=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(0.),#5);
+#324=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(10.),#5);
+#325=MEASURE_REPRESENTATION_ITEM('plus minus tolerance value',LENGTH_MEASURE(0.1),#5);
+#326=MEASURE_REPRESENTATION_ITEM('lower limit',LENGTH_MEASURE(10.),#5);
+#327=MEASURE_REPRESENTATION_ITEM('upper limit',LENGTH_MEASURE(30.),#5);
+#328=MEASURE_REPRESENTATION_ITEM('plus minus tolerance value',LENGTH_MEASURE(0.2),#5);
+#329=PROPERTY_DEFINITION('','',#17);
+#330=PROPERTY_DEFINITION_REPRESENTATION(#329,#320);
+#331=APPLIED_IDENTIFICATION_ASSIGNMENT('check-B',#332,(#302));
+#332=IDENTIFICATION_ROLE('instruction',$);
+#333=APPLIED_DOCUMENT_REFERENCE(#334,'supplier',(#329));
+#334=DOCUMENT('A','Supplier limits',$,#335);
+#335=DOCUMENT_TYPE('specification');
+#336=REPRESENTATION('default tolerances',(#337),#9);
+#337=DESCRIPTIVE_REPRESENTATION_ITEM('tolerance class','A');
+#338=REPRESENTATION_RELATIONSHIP('general tolerance definition','',#320,#336);
+#339=PROPERTY_DEFINITION_REPRESENTATION(#329,#336);
+#340=DIMENSIONAL_SIZE(#222,'diameter');
+#341=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#340,#342);
+#342=SHAPE_DIMENSION_REPRESENTATION('',(#343),#9);
+#343=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(10.),#5)REPRESENTATION_ITEM('nominal value'));
+#350=DIMENSIONAL_SIZE(#226,'diameter');
+#351=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#350,#352);
+#352=SHAPE_DIMENSION_REPRESENTATION('',(#353),#9);
+#353=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(12.),#5)REPRESENTATION_ITEM('nominal value'));
+#360=DIMENSIONAL_SIZE(#232,'diameter');
+#361=DIMENSIONAL_CHARACTERISTIC_REPRESENTATION(#360,#362);
+#362=SHAPE_DIMENSION_REPRESENTATION('',(#363),#9);
+#363=(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE(12.),#5)REPRESENTATION_ITEM('nominal value'));
+#364=PLUS_MINUS_TOLERANCE(#365,#360);
+#365=TOLERANCE_VALUE(#366,#367);
+#366=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.05),#5);
+#367=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#5);
+";
+    std::fs::write(&path, format!("{body}{records}ENDSEC;{footer}")).unwrap();
+    let path = path.to_str().unwrap();
+    let plain = Session::default().execute("file.insert_step", &json!({"path": path})).unwrap();
+    assert!(plain.get("pmi").is_none());
+    let params = json!({"path": path, "pmi": true});
+    let inserted = Session::default().execute("file.insert_step", &params).unwrap();
+    matches(&inserted);
+    let sources = &inserted["pmi"]["table_sources"];
+    let rows = sources.as_array().unwrap();
+    let at = |id: u64| rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(at(300)["kind"], "TABLE_REPRESENTATION_ITEM");
+    assert_eq!(at(300)["name"], "Instructions");
+    assert_eq!(at(300)["ordered"], true);
+    assert_eq!(at(300)["links"], json!([{"role":"row","target":304},{"role":"row","target":302}]));
+    assert_eq!(at(304)["links"][0]["target"], 303);
+    assert_eq!(at(303)["text"], "Deburr");
+    assert_eq!(at(302)["links"][0]["target"], 301);
+    assert_eq!(at(301)["text"], "Inspect");
+    assert_eq!(at(302)["referenced_by"], json!([300, 309, 311, 331]));
+    assert_eq!(at(309)["links"][1]["target"], 310);
+    assert_eq!(at(311)["links"][1]["target"], 312);
+    assert_eq!(at(320)["kind"], "DEFAULT_TOLERANCE_TABLE");
+    assert_eq!(at(320)["ordered"], false);
+    assert_eq!(at(320)["referenced_by"], json!([330, 338]));
+    assert_eq!(at(338)["links"], json!([{"role":"relating","target":320},{"role":"related","target":336}]));
+    assert_eq!(at(336)["links"][0]["target"], 337);
+    assert_eq!(at(337)["name"], "tolerance class");
+    assert_eq!(at(337)["text"], "A");
+    assert_eq!(at(330)["links"][0]["target"], 329);
+    assert_eq!(at(329)["links"][0]["target"], 17);
+    assert_eq!(at(331)["name"], "check-B");
+    assert_eq!(at(333)["links"], json!([{"role":"document","target":334},{"role":"assigned_to","target":329}]));
+    assert_eq!(at(320)["links"], json!([{"role":"tolerance_cell","target":321},{"role":"tolerance_cell","target":322}]));
+    assert_eq!(at(321)["links"][2]["target"], 325);
+    assert_eq!(at(322)["links"][2]["target"], 328);
+    assert_eq!(at(325)["name"], "plus minus tolerance value");
+    for (id, value) in
+        [(323, 0.), (324, 10.), (325, 0.1), (326, 10.), (327, 30.), (328, 0.2), (343, 10.), (353, 12.), (363, 12.), (366, -0.05), (367, 0.05)]
+    {
+        assert_eq!(at(id)["measure"], json!({"quantity":"LENGTH_MEASURE","value":value,"unit_id":5,"unit":"MILLIMETRE"}));
+    }
+    for (representation, nominal) in [(342, 343), (352, 353), (362, 363)] {
+        assert_eq!(at(representation)["links"][0]["target"], nominal);
+    }
+    assert_eq!(at(351)["links"][0]["target"], 350);
+    assert_eq!(at(361)["links"][0]["target"], 360);
+    assert_eq!(rows.iter().filter(|r| r["kind"] == "PLUS_MINUS_TOLERANCE").count(), 1);
+    assert_eq!(at(364)["links"], json!([{"role":"range","target":365},{"role":"dimension","target":360}]));
+    assert_eq!(at(365)["links"], json!([{"role":"lower","target":366},{"role":"upper","target":367}]));
+    assert_eq!(inserted["pmi"]["tolerances"], 3);
+    let opened = Session::default().execute("doc.open", &params).unwrap();
+    assert_eq!(&opened["pmi"]["table_sources"], sources);
 }

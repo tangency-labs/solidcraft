@@ -373,6 +373,22 @@ pub enum LaidError {
 /// or that sit on their neighbour, join one line. A corner it turns without rounding, or arcs
 /// that do not fit, are refused ([`LaidError`]).
 pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::PathSpan>, LaidError> {
+    laid_path(pose, corners, false).map(|(path, _)| path)
+}
+
+/// Where an anchor lies on a path [`laid_path`] split at its anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnchorPlace {
+    /// At the joint that starts this span (the path's span count: its end).
+    Joint(usize),
+    /// Rounded past along this arc span.
+    Arc(usize),
+}
+
+/// [`laid_arcs`], with `split` a joint at every anchor the route passes straight through, and
+/// where each anchor lies on the path (exact only with `split`; an anchor on its neighbour shares
+/// its joint).
+fn laid_path(pose: &[Vec3], corners: &[(usize, f64)], split: bool) -> Result<(Vec<shape::PathSpan>, Vec<AnchorPlace>), LaidError> {
     if pose.len() < 2 || pose.iter().any(|p| !p.is_finite()) || (!corners.is_empty() && valid_corners(pose.len(), corners).is_none()) {
         return Err(LaidError::Invalid);
     }
@@ -382,6 +398,7 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
     }
     built.resize_with(pose.len(), || None);
     let mut out = Vec::new();
+    let mut places = vec![AnchorPlace::Joint(0)];
     let mut from = pose[0];
     let line_to = |out: &mut Vec<shape::PathSpan>, a: Vec3, b: Vec3| {
         if (b - a).len() > 0.0 {
@@ -393,7 +410,14 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
             line_to(&mut out, from, arc.from);
             // The corner's arc: leaving where it meets the incoming span, along it, to where it meets
             // the outgoing one.
-            out.push(cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to));
+            // A turn too shallow for an arc comes back as a line: the anchor is then a joint, at
+            // the line's start.
+            let span = cad_geom::arc_fit::arc_leaving(arc.from, arc.along, arc.to);
+            places.push(match span {
+                shape::PathSpan::Arc { .. } => AnchorPlace::Arc(out.len()),
+                _ => AnchorPlace::Joint(out.len()),
+            });
+            out.push(span);
             from = arc.to;
             continue;
         }
@@ -402,12 +426,149 @@ pub fn laid_arcs(pose: &[Vec3], corners: &[(usize, f64)]) -> Result<Vec<shape::P
         if turn.is_some_and(|t| t > 1e-9) {
             return Err(LaidError::Sharp { corner: i });
         }
+        if split {
+            line_to(&mut out, from, pose[i]);
+            from = pose[i];
+        }
+        places.push(AnchorPlace::Joint(out.len()));
     }
     line_to(&mut out, from, pose[pose.len() - 1]);
+    places.push(AnchorPlace::Joint(out.len()));
     if out.is_empty() {
         return Err(LaidError::Invalid);
     }
-    Ok(out)
+    Ok((out, places))
+}
+
+/// Why a flat cable cannot be laid along a route's anchors ([`laid_ribbon`]).
+#[derive(Debug)]
+pub enum RibbonLaidError {
+    /// The route itself cannot be laid.
+    Laid(LaidError),
+    /// Nothing holds the ribbon's face: no anchor has a normal, and the route rounds no corner.
+    Unheld,
+    /// Anchor `anchor`'s normal runs along the route there.
+    AlongPath { anchor: usize },
+    /// Anchor `anchor` holds the face another way than a hold at the same place before it.
+    Conflicting { anchor: usize },
+}
+
+/// A flat cable laid along the route through `pose` as [`laid_arcs`] lays it, split at every
+/// anchor: `normals` holds the ribbon's face normal at the anchors that have one, and each
+/// rounded corner holds its arc at one roll, flat on the bend where it has no normal
+/// ([`cad_geom::ribbon`]).
+pub fn laid_ribbon(pose: &[Vec3], corners: &[(usize, f64)], normals: &[Option<Vec3>]) -> Result<LaidRibbon, RibbonLaidError> {
+    use cad_geom::ribbon::{Hold, RibbonRefused, lay};
+    if normals.len() != pose.len() {
+        return Err(RibbonLaidError::Laid(LaidError::Invalid));
+    }
+    let (path, places) = laid_path(pose, corners, true).map_err(RibbonLaidError::Laid)?;
+    let mut holds = Vec::new();
+    let mut anchors = Vec::new();
+    for (i, (place, normal)) in places.iter().zip(normals).enumerate() {
+        let hold = match (*place, *normal) {
+            (AnchorPlace::Arc(span), normal) => Hold::Arc { span, normal },
+            (AnchorPlace::Joint(span), Some(normal)) => Hold::Joint { span, normal },
+            (AnchorPlace::Joint(_), None) => continue,
+        };
+        holds.push(hold);
+        anchors.push(i);
+    }
+    let lay = lay(&path, &holds).map_err(|e| match e {
+        RibbonRefused::Unheld => RibbonLaidError::Unheld,
+        RibbonRefused::AlongPath { hold } => RibbonLaidError::AlongPath { anchor: anchors.get(hold).copied().unwrap_or(0) },
+        RibbonRefused::Conflicting { hold } => RibbonLaidError::Conflicting { anchor: anchors.get(hold).copied().unwrap_or(0) },
+        RibbonRefused::Invalid => RibbonLaidError::Laid(LaidError::Invalid),
+    })?;
+    let arcs = places
+        .iter()
+        .enumerate()
+        .filter_map(|(i, place)| match *place {
+            AnchorPlace::Arc(span) => Some((span, i)),
+            AnchorPlace::Joint(_) => None,
+        })
+        .collect();
+    Ok(LaidRibbon { path, lay, holds: anchors, arcs })
+}
+
+/// A flat cable laid along a route's anchors ([`laid_ribbon`]).
+pub struct LaidRibbon {
+    /// The route's path, split at its anchors.
+    pub path: Vec<shape::PathSpan>,
+    /// The ribbon along it.
+    pub lay: cad_geom::ribbon::Lay,
+    /// The anchor of each hold, in the order the lay's twists name them.
+    pub holds: Vec<usize>,
+    /// Each arc's span and the corner's anchor.
+    pub arcs: Vec<(usize, usize)>,
+}
+
+/// The corners a cable's body rounds along `pose` when it is given a corner radius: the route's
+/// own rounded corners `own` (each its anchor and radius) as they are, and every other interior
+/// anchor the route turns at rounded at `radius`, or smaller where that arc would take more of a
+/// span than it may: the whole of a span whose other end is a hard end or a straight anchor,
+/// what a corner of the route's own leaves of it, and of a span between two such corners what
+/// the other leaves; where both want more than the span holds, the one that wants less than half
+/// keeps it and the other takes the rest, or each takes half. Returns every corner to round, in
+/// the route's order, and those rounded smaller than `radius`, each with the radius it took. A
+/// fold-back, or a span the route's own corners already overfill, keeps `radius`, for
+/// [`laid_arcs`] to refuse with its reason. `None` for a radius that is not finite and above 0.
+#[allow(clippy::type_complexity)]
+pub fn body_corners(pose: &[Vec3], own: &[(usize, f64)], radius: f64) -> Option<(Vec<(usize, f64)>, Vec<(usize, f64)>)> {
+    if !radius.is_finite() || radius <= 0.0 || pose.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    let interior = 1..pose.len().saturating_sub(1);
+    let own_radius = |i: usize| own.iter().find(|&&(c, _)| c == i).map(|&(_, r)| r);
+    // What a rounded corner at interior anchor `i` takes off each span per mm of its radius.
+    let setback_per_radius = |i: usize| cad_geom::arc_fit::corner_setback(pose[i - 1], pose[i], pose[i + 1]);
+    // The corners this rounds, by anchor, with their setback per mm of radius.
+    let added: Vec<(usize, f64)> =
+        interior.clone().filter(|&i| own_radius(i).is_none()).filter_map(|i| setback_per_radius(i).map(|k| (i, k))).collect();
+    let is_added = |i: usize| added.iter().any(|&(c, _)| c == i);
+    // The straight of the span from corner `i` to its neighbour `other`, short of the whole by a
+    // millionth so the arcs' meeting point is never one the span check cannot settle.
+    let room = |i: usize, other: usize| (pose[other] - pose[i]).len() * (1.0 - 1e-6);
+    // What corner `i` wants off its spans: its radius's setback, as far as the spans to a hard
+    // end, a straight anchor or a corner of the route's own hold it.
+    let wanted = |i: usize, k: f64| {
+        [i - 1, i + 1].into_iter().filter(|&other| !is_added(other)).fold(radius * k, |want, other| {
+            let taken = match own_radius(other) {
+                Some(r) if interior.contains(&other) => r * setback_per_radius(other).filter(|k| k.is_finite()).unwrap_or(0.0),
+                _ => 0.0,
+            };
+            want.min(room(i, other) - taken)
+        })
+    };
+    let wants: Vec<f64> = added.iter().map(|&(i, k)| wanted(i, k)).collect();
+    let want_of = |i: usize| added.iter().position(|&(c, _)| c == i).map(|at| wants[at]);
+    let mut corners = own.to_vec();
+    let mut smaller = Vec::new();
+    for (&(i, k), &want) in added.iter().zip(&wants) {
+        // A span shared with another such corner: what that one leaves of it.
+        let setback = [i - 1, i + 1].into_iter().fold(want, |setback, other| match want_of(other) {
+            Some(theirs) => {
+                let room = room(i, other);
+                let share = if want + theirs <= room || want <= room / 2.0 {
+                    want
+                } else if theirs <= room / 2.0 {
+                    room - theirs
+                } else {
+                    room / 2.0
+                };
+                setback.min(share)
+            }
+            None => setback,
+        });
+        let fit = setback / k;
+        let r = if fit > 0.0 && fit < radius { fit } else { radius };
+        if r < radius {
+            smaller.push((i, r));
+        }
+        corners.push((i, r));
+    }
+    corners.sort_by_key(|&(i, _)| i);
+    Some((corners, smaller))
 }
 /// The depth of a circular arc with chord `d` and arc length `length`. With a vanishing chord
 /// the arc tends to a circle, and its depth tends to the diameter.
@@ -796,6 +957,65 @@ mod tests {
         let tight = [Vec3::ZERO, Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
         assert!(matches!(laid_arcs(&tight, &[(1, 10.0)]), Err(LaidError::Rounding(RoundedOutcome::Short { .. }))));
         assert!(matches!(laid_arcs(&[Vec3::ZERO], &[]), Err(LaidError::Invalid)));
+    }
+
+    /// A body's corner radius rounds every corner the route leaves sharp, at the radius where it
+    /// fits and smaller where it does not: a right angle's arc takes its radius off each span
+    /// (tan 45° = 1), so two right angles 4 mm apart take 2 mm each of that span, and a corner
+    /// beside one the route rounds at R3 takes the 7 mm that leaves of a 10 mm span. Anchors the
+    /// route passes straight through are not corners; a fold-back keeps the radius, for the
+    /// laying to refuse.
+    #[test]
+    fn a_body_corner_radius_rounds_the_sharp_corners_to_fit() {
+        use super::{LaidError, body_corners, laid_arcs};
+        let zigzag = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 4.0, 0.0), Vec3::new(20.0, 4.0, 0.0)];
+        let (corners, smaller) = body_corners(&zigzag, &[], 5.0).unwrap();
+        assert_eq!(corners.iter().map(|&(i, _)| i).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(smaller, corners);
+        assert!(corners.iter().all(|&(_, r)| (r - 2.0).abs() < 1e-5 && r < 2.0), "{corners:?}");
+        assert!(laid_arcs(&zigzag, &corners).is_ok());
+        // Wide enough everywhere: every corner at the radius, none smaller.
+        let (corners, smaller) = body_corners(&zigzag, &[], 1.5).unwrap();
+        assert_eq!((corners, smaller.len()), (vec![(1, 1.5), (2, 1.5)], 0));
+        // Beside a corner the route rounds itself, which keeps its radius.
+        let step = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+        let (corners, smaller) = body_corners(&step, &[(1, 3.0)], 8.0).unwrap();
+        assert_eq!(corners[0], (1, 3.0));
+        assert!(corners[1].0 == 2 && (corners[1].1 - 7.0).abs() < 1e-4, "{corners:?}");
+        assert_eq!(smaller, vec![corners[1]]);
+        assert!(laid_arcs(&step, &corners).is_ok());
+        // A corner held to 2 mm by its 2 mm outer span leaves the rest of the 10 mm span to its
+        // neighbour, which keeps R7 instead of half the span; at R8 the two would meet with no
+        // straight between, so that one takes what the first leaves, just under 8 mm.
+        let hook = [Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 10.0, 0.0), Vec3::new(24.0, 10.0, 0.0)];
+        let (corners, smaller) = body_corners(&hook, &[], 7.0).unwrap();
+        assert!(corners[0].0 == 1 && (corners[0].1 - 2.0).abs() < 1e-4, "{corners:?}");
+        assert_eq!(corners[1], (2, 7.0));
+        assert_eq!(smaller, vec![corners[0]]);
+        assert!(laid_arcs(&hook, &corners).is_ok());
+        let (corners, smaller) = body_corners(&hook, &[], 8.0).unwrap();
+        assert!(corners[1].0 == 2 && corners[1].1 < 8.0 && corners[1].1 > 8.0 - 1e-4, "{corners:?}");
+        assert_eq!(smaller.len(), 2);
+        assert!(laid_arcs(&hook, &corners).is_ok());
+        // A straight anchor is passed through; a fold-back is refused when laid.
+        let straight = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0)];
+        assert_eq!(body_corners(&straight, &[], 5.0).unwrap().0, vec![]);
+        let fold = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)];
+        let (corners, _) = body_corners(&fold, &[], 5.0).unwrap();
+        assert_eq!(corners, vec![(1, 5.0)]);
+        assert!(matches!(laid_arcs(&fold, &corners), Err(LaidError::Rounding(RoundedOutcome::Unrounded { reason: Unrounded::FoldBack, .. }))));
+        assert!(body_corners(&zigzag, &[], 0.0).is_none() && body_corners(&zigzag, &[], f64::NAN).is_none());
+    }
+
+    /// A rounded corner turned too little for an arc is laid as a line, and a flat cable across it
+    /// holds its face at that joint instead of refusing an arc hold on a line.
+    #[test]
+    fn a_ribbon_lays_across_a_corner_too_shallow_for_an_arc() {
+        let pose = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 1e-8, 0.0)];
+        let z = Some(Vec3::new(0.0, 0.0, 1.0));
+        let laid = super::laid_ribbon(&pose, &[(1, 1000.0)], &[z, None, z]).unwrap();
+        assert!(laid.arcs.is_empty() && laid.lay.bends.is_empty(), "{:?}", laid.path);
+        assert!(!laid.lay.twisted());
     }
 
     #[test]

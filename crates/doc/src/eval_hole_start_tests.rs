@@ -574,3 +574,191 @@ fn one_run_on_column_finds_the_nearest_overhang_across_bodies() {
     assert!((top - 0.4).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
+
+#[test]
+fn face_decisions_use_the_cylinder_instead_of_its_display_facets() {
+    let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let mut state = ModelState::default();
+    let p = Vec3::new(10.0, 0.0, 10.0);
+    for chord in [1.0, 0.01] {
+        let b = ModelBody::new("Cylinder".into(), body.clone(), 0);
+        state.bodies = vec![b.with_reference_mesh_for_test(body.mesh(&kernel::MeshTolerance::chord(chord)).unwrap())];
+        // The point is at radius 10; the cylinder radius is 5, so the wall is exactly 5 away.
+        // Both caps are 10 away. At the seam, the inscribed facets have normals tilted
+        // away from X by half their angular span. Changing the chord changes those
+        // normals, whereas the exact closest point (5, 0, 10) always has normal X.
+        let near = faces_near(&state, p, 5.0, &[]);
+        assert_eq!(near.len(), 1);
+        // Both are worked out in floating point at sizes of about 20: 1e-12 is far above their
+        // rounding and far below the tilt of a display facet (about 0.6 rad at chord 1).
+        assert!((near[0].0 - 5.0).abs() < 1e-12, "{}", near[0].0);
+        assert!(near[0].3.dist(Vec3::X) < 1e-12, "{:?}", near[0].3);
+        let b = &state.bodies[0];
+        // Analytically sqrt(5² + 0²) - 5 = 0. The closest-point surface
+        // evaluation and subtraction are floating point, so bit-exact zero is
+        // not required. Allow 16 machine epsilons at the largest coordinate
+        // scale (20 mm): 7.11e-14 mm, far below the pick tolerance.
+        let (distance, face) = nearest_object_face(b, Vec3::new(5.0, 0.0, 10.0), None).unwrap();
+        assert_eq!(face, near[0].2 as usize);
+        assert!((0.0..=16.0 * f64::EPSILON * 20.0).contains(&distance), "distance {distance}");
+        // Starting on the top cap, the ray passes that cap and reaches the bottom
+        // exactly 20 below it, even when solid ray firing refuses the boundary start.
+        let hit = ray_face(b, Vec3::new(0.0, 0.0, 20.0), -Vec3::Z).unwrap();
+        assert!((hit.0 - 20.0).abs() < 1e-12, "{}", hit.0);
+    }
+}
+
+#[test]
+fn hole_reference_frame_ignores_display_tessellation() {
+    let mut doc = Document::new("exact reference frame");
+    doc.add_feature(feature(serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "16", "height": "10"})), Some("Plate"))
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut state = (*model.state()).clone();
+    let at = Vec3::new(4.0, 6.0, 10.0);
+    let references = [(Vec3::new(10.0, 0.0, 10.0), None), (Vec3::new(0.0, 8.0, 10.0), None)];
+    // The top is z = 10; the two reference lines are y = 0 and x = 0, with
+    // material in their positive half-planes. Thus (4, 6, 10) has distances
+    // exactly [6, 4], and distances [3, 2] place the centre at (2, 3, 10).
+    // An empty display tessellation has no edge polylines or triangles: the old
+    // mesh search fails, whereas the exact frame must equal the ordinary one.
+    let ordinary = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
+    for body in &mut state.bodies {
+        *body = body.clone().with_reference_mesh_for_test(Mesh::default());
+    }
+    let exact = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &references, true).unwrap();
+    assert_eq!(exact, ordinary);
+    assert_eq!(exact.normal, Vec3::Z);
+    assert_eq!(exact.distances(at), vec![6.0, 4.0]);
+    assert_eq!(exact.place(at, &[3.0, 2.0]).unwrap(), Vec3::new(2.0, 3.0, 10.0));
+}
+
+// The loft is built by the shipped kernel, which the kernel stub build leaves out.
+#[cfg(feature = "solidcore")]
+#[test]
+fn hole_reference_frame_straight_spline_on_loft() {
+    let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 16.0), Vec2::new(0.0, 16.0)]);
+    let top = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
+    let body = crate::kernel::loft(&[(Plane::XY, outline.clone()), (top, outline)]).unwrap();
+    let pick = Vec3::new(0.0, 0.0, 5.0);
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Loft".into(), body, 1));
+    // The loft joins the corners with straight splines, which count as straight edges.
+    // On x=0 the vertical reference is y=0, so the distance is 6 mm.
+    let at = Vec3::new(0.0, 6.0, 5.0);
+    let frame = crate::hole_reference::reference_frame(&state, at, Vec3::X, &[(pick, None)], false).unwrap();
+    assert_eq!(frame.distances(at), vec![6.0]);
+    assert_eq!(frame.place(at, &[3.0]).unwrap(), Vec3::new(0.0, 3.0, 5.0));
+}
+
+#[test]
+fn hole_reference_frame_d_plate_stored_pick() {
+    use crate::kernel::profiles::{ProfileCurve, extrude_curves};
+    let body = extrude_curves(
+        &[
+            ProfileCurve::Line { start: [-10.0, 0.0, 0.0], end: [10.0, 0.0, 0.0] },
+            ProfileCurve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: 0.0,
+                end: std::f64::consts::PI,
+            },
+        ],
+        [0.0, 0.0, 1.0],
+        1.0,
+        true,
+    )
+    .unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Plate".into(), body, 1));
+    // At y=4.989 the diameter is 4.989 mm away, the arc 5.011 mm.
+    // The diameter must win; placing 3 mm from it keeps x=0 and z=1.
+    let at = Vec3::new(0.0, 4.989, 1.0);
+    let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(at, None)], false).unwrap();
+    assert_eq!(frame.distances(at), vec![4.989]);
+    let placed = frame.place(at, &[3.0]).unwrap();
+    assert!(placed.dist(Vec3::new(0.0, 3.0, 1.0)) < 1e-12, "{placed:?}");
+}
+
+/// A design of `n` plates 10 × 10 × 4, one every 30 mm along x from the origin, inside the box of
+/// one large block that is first in the model.
+fn plates_in_a_block(n: u32) -> ModelState {
+    let mut state = ModelState::default();
+    let block = kernel::box_solid(Vec3::new(-2000.0, -2000.0, -2000.0), Vec3::new(2000.0, 2000.0, 2000.0)).unwrap();
+    state.bodies.push(ModelBody::new("Block".into(), block, 0));
+    for k in 0..n {
+        let x = 30.0 * f64::from(k);
+        let plate = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 4.0)).unwrap();
+        state.bodies.push(ModelBody::new(format!("Plate {k}"), plate, 0));
+    }
+    state
+}
+
+#[test]
+fn hole_reference_frame_measures_only_the_faces_at_the_hole() {
+    // The hole is 3 from the edge x = 90 and 6 from the edge y = 0, on the top of the fourth
+    // plate. Three questions ask for the nearest face there (which body is it, does another
+    // tie with it, which of its faces), and the top alone answers each, whatever else the
+    // design holds. Every face of every body was measured before (#39304): 6 × 21 + 6 and
+    // 6 × 41 + 6 here.
+    let at = Vec3::new(93.0, 6.0, 4.0);
+    let edges = [(Vec3::new(90.0, 5.0, 4.0), None), (Vec3::new(95.0, 0.0, 4.0), None)];
+    for n in [20, 40] {
+        let state = plates_in_a_block(n);
+        let mut frame = None;
+        let work = cost_tests::counted(|| frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &edges, true).ok());
+        let frame = frame.unwrap();
+        assert_eq!(frame.body, "Plate 3");
+        assert_eq!(frame.normal, Vec3::Z);
+        let d = frame.distances(at);
+        assert!(d.len() == 2 && (d[0] - 3.0).abs() < 1e-9 && (d[1] - 6.0).abs() < 1e-9, "{d:?}");
+        assert_eq!(work.faces_alone, 3, "{n} plates");
+    }
+}
+
+#[test]
+fn hole_reference_frame_off_every_surface_takes_the_nearest_body() {
+    // 1 above the top of the fourth plate, and more than 1900 inside every face of the block.
+    let state = plates_in_a_block(6);
+    let at = Vec3::new(93.0, 6.0, 5.0);
+    let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(Vec3::new(90.0, 5.0, 4.0), None)], true).unwrap();
+    assert_eq!(frame.body, "Plate 3");
+    let d = frame.distances(at);
+    assert!(d.len() == 1 && (d[0] - 3.0).abs() < 1e-9, "{d:?}");
+}
+
+#[test]
+fn hole_reference_frame_on_touching_parts_takes_the_one_with_the_edge() {
+    // Two plates with flush tops touch at x = 10, and the hole is on that line: both are 0 away.
+    // The edge x = 20 is the second one's alone, the edge x = 0 the first one's.
+    let mut state = ModelState::default();
+    for (name, x) in [("Left", 0.0), ("Right", 10.0)] {
+        let plate = kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 10.0, 10.0, 4.0)).unwrap();
+        state.bodies.push(ModelBody::new(name.into(), plate, 0));
+    }
+    let at = Vec3::new(10.0, 6.0, 4.0);
+    for (x, body) in [(20.0, "Right"), (0.0, "Left")] {
+        let frame = crate::hole_reference::reference_frame(&state, at, -Vec3::Z, &[(Vec3::new(x, 5.0, 4.0), None)], true).unwrap();
+        assert_eq!(frame.body, body);
+        let d = frame.distances(at);
+        assert!(d.len() == 1 && (d[0] - 10.0).abs() < 1e-9, "{d:?}");
+    }
+}
+
+#[test]
+fn hole_reference_frame_preserves_stop() {
+    let mut doc = Document::new("stopped reference frame");
+    doc.add_feature(feature(serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "20", "width": "16", "height": "10"})), Some("Plate"))
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let stop = crate::kernel::Stop::new();
+    stop.stop();
+    let result = stop.within(|| {
+        crate::hole_reference::reference_frame(&model.state(), Vec3::new(4.0, 6.0, 10.0), -Vec3::Z, &[(Vec3::new(10.0, 0.0, 10.0), None)], true)
+    });
+    assert!(matches!(result, Err(crate::DocError::Kernel(crate::kernel::KernelError::Stopped(_)))));
+}

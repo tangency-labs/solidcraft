@@ -146,3 +146,18 @@ pub enum GussetFailure<E> {
     /// The kernel's own error.
     Kernel(E),
 }
+
+/// A joint plate's joint or layout refused with the kernel's reason, or the kernel's own error.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum JointPlateFailure<E> {
+    /// The members' lines don't meet at one point, or one doesn't reach it, in the kernel's words:
+    /// after a frame edit, the joint is gone.
+    #[error("{0}")]
+    Unmet(String),
+    /// Refused, with why in the kernel's words.
+    #[error("{0}")]
+    Refused(String),
+    /// The kernel's own error.
+    #[error("{0}")]
+    Kernel(E),
+}

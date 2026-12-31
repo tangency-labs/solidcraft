@@ -2555,9 +2555,34 @@ fn decode_render_image_filtered(
     Ok(egui::ColorImage::from_rgba_unmultiplied([display_size.0 as usize, display_size.1 as usize], image.as_raw()))
 }
 
+/// The same display image as [`decode_render_image`], from the raw straight-alpha RGBA8 a live
+/// GPU preview publishes instead of a PNG.
+fn raw_render_image(rgba: &[u8], width: u32, height: u32, budget: RenderLimits, max_texture_side: usize) -> Result<egui::ColorImage, String> {
+    let size = (u64::from(width), u64::from(height));
+    if budget.fit(size.0, size.1, None) != Some(size) {
+        return Err(tr!("render.error_image_profile").into());
+    }
+    let display_size = display_dimensions(width, height, max_texture_side)?;
+    if size.0.checked_mul(size.1).and_then(|n| n.checked_mul(4)) != Some(rgba.len() as u64) {
+        return Err(tr!("render.error_image_dimensions").into());
+    }
+    if display_size == (width, height) {
+        let size = [width as usize, height as usize];
+        // An opaque image needs no premultiplication: the common case copies the bytes.
+        return Ok(if rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255) {
+            egui::ColorImage::from_rgba_premultiplied(size, rgba)
+        } else {
+            egui::ColorImage::from_rgba_unmultiplied(size, rgba)
+        });
+    }
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or(tr!("render.error_image_dimensions"))?;
+    let image = image::imageops::resize(&image, display_size.0, display_size.1, image::imageops::FilterType::Triangle);
+    Ok(egui::ColorImage::from_rgba_unmultiplied([display_size.0 as usize, display_size.1 as usize], image.as_raw()))
+}
+
 fn reduced_display(app: &SolveApp) -> bool {
     displayed_image(app)
-        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.size() != display.sensor_size.map(|size| size as usize)))
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.resolution() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
@@ -3974,11 +3999,14 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         let eye = camera.eye();
         let highlight_key = crate::viewport::highlight_key(app);
         if highlight_key != app.viewport.hl_key {
-            let overlay = crate::viewport::build_highlight(app);
+            let follows_view = app.viewport.highlight_follows_view();
+            let overlay = crate::viewport::rebuild_highlight(app);
             if let Ok(mut slot) = app.viewport.hl_slot.lock() {
                 *slot = Some(overlay);
             }
-            app.viewport.hl_key = highlight_key;
+            // The key hashes the view only while the highlight follows it (`rebuild_highlight`).
+            let same = follows_view == app.viewport.highlight_follows_view();
+            app.viewport.hl_key = if same { highlight_key } else { crate::viewport::highlight_key(app) };
         }
         // Live plugin screens show in the Render preview as in the 3D view.
         let screens = crate::plugin_screens::gpu_images(app);
@@ -3993,6 +4021,8 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             slot: slot.clone(),
             sketch_key: 0,
             sketch_slot: slot.clone(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: app.viewport.hl_key,
             hl_slot: app.viewport.hl_slot.clone(),
             pv_key: 0,
@@ -4031,15 +4061,15 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             motions: Default::default(),
             ground: None,
         };
-        match (feedback, app.viewport.scene_slot()) {
+        match (feedback, crate::view_tiles::paint_slot(app)) {
             (true, tile) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::ProductHighlightCallback(frame, tile)));
             }
             (false, Some(slot)) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, solidcraft_viewport_egui::TileCallback(slot, frame)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, solidcraft_viewport_egui::TileCallback(slot, frame)));
             }
             (false, None) => {
-                ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, ViewportCallback(frame)));
+                ui.painter().add(solidcraft_viewport_egui::paint_callback(rect, ViewportCallback(frame)));
             }
         }
         Ok(())

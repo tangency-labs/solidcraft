@@ -40,10 +40,272 @@ use crate::boolean::topology_intersector::p1::Relations;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
-use crate::math::Point3;
+use crate::intersect::api_intersectors::curve_crossings;
+use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::api_queries::{edge_bounding_box, face_bounding_box};
+use crate::query::face::p1::point_inside_face;
+use crate::query::faces_continue::outward_orientation;
+use crate::query::same_surface::{same_surface, Analytic};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::face::p2::{
+    calculate_an_internal_point_snapshot, tolerance as face_tolerance,
+};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+
+/// Certified surface coincidence of two analytic faces (planes via [`same_surface`], quadrics via
+/// `same_analytic_surface`). Unlike [`crate::boolean::merge::p1::faces_coincide`], returns `false`
+/// when either surface is missing, their kinds differ, or the comparison is undecided.
+pub(crate) fn same_analytic_faces_coincide(
+    k: &crate::Kernel,
+    brep_a: &Brep,
+    fa: FaceId,
+    brep_b: &Brep,
+    fb: FaceId,
+) -> Result<bool> {
+    let (Some(sa), Some(sb)) = (
+        brep_a.face(fa)?.surface.as_ref(),
+        brep_b.face(fb)?.surface.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    let (tol, region) =
+        crate::query::face::p1::surface_comparison_extent(k, brep_a, fa, brep_b, fb)?;
+    let reach = region.size().length();
+    if !(tol.is_finite() && tol >= 0.0 && reach.is_finite() && reach > 0.0) {
+        return Ok(false);
+    }
+    match (sa.kind(), sb.kind()) {
+        (SurfaceKind::Plane(p), SurfaceKind::Plane(q)) => {
+            let (pp, qp) = (p.position(), q.position());
+            let np = pp.x_axis().cross(pp.y_axis());
+            let nq = qp.x_axis().cross(qp.y_axis());
+            match same_surface(
+                &Analytic::Plane {
+                    point: pp.origin(),
+                    normal: np,
+                },
+                &Analytic::Plane {
+                    point: qp.origin(),
+                    normal: nq,
+                },
+                tol,
+                &region,
+            ) {
+                Ok(yes) => Ok(yes),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        }
+        _ => Ok(sa.same_analytic_surface(sb, tol, &region) == Some(true)),
+    }
+}
+
+/// Whether `fa` and `fb` in one B-rep are distinct coincident planar faces whose outward normals
+/// point in opposite directions, wherever on the plane they lie ([`faces_are_slit_sides`] asks
+/// that too).
+pub(crate) fn faces_back_to_back_coincident(
+    k: &crate::Kernel,
+    b: &Brep,
+    fa: FaceId,
+    fb: FaceId,
+) -> Result<bool> {
+    if fa == fb || !same_analytic_faces_coincide(k, b, fa, b, fb)? {
+        return Ok(false);
+    }
+    let (Some(sa), Some(sb)) = (b.face(fa)?.surface.as_ref(), b.face(fb)?.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let (SurfaceKind::Plane(p), SurfaceKind::Plane(q)) = (sa.kind(), sb.kind()) else {
+        return Ok(false);
+    };
+    let (pp, qp) = (p.position(), q.position());
+    let np = pp.x_axis().cross(pp.y_axis());
+    let nq = qp.x_axis().cross(qp.y_axis());
+    let sign = |o: Option<OrientType>| match o {
+        Some(OrientType::Same) => Some(1.0),
+        Some(OrientType::Opposite) => Some(-1.0),
+        _ => None,
+    };
+    Ok(
+        match (
+            sign(outward_orientation(b, fa)?),
+            sign(outward_orientation(b, fb)?),
+        ) {
+            (Some(a), Some(c)) => np.dot(nq) * a * c < 0.0,
+            _ => false,
+        },
+    )
+}
+
+/// Whether two faces of `b` on one plane share some area: an edge of one crosses an edge of the
+/// other, or a point of one, inside it or at the middle of one of its edges, lies inside the
+/// other. Two faces that only meet along an edge, or lie apart on the plane, do not; most pairs
+/// are told apart by their boxes. A point that cannot be read decides nothing; with none that
+/// could be, they count as sharing area. `scratch` is a copy of `b` for the points' caches, made
+/// where one is first tried and kept for the next pair.
+fn faces_share_area(
+    k: &crate::Kernel,
+    b: &Brep,
+    fa: FaceId,
+    fb: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<bool> {
+    let tol = face_tolerance(b, fa)?.max(face_tolerance(b, fb)?);
+    let boxes = (
+        face_bounding_box(k, b, fa, false),
+        face_bounding_box(k, b, fb, false),
+    );
+    match boxes {
+        (Ok(x), Ok(y)) if x.are_disjoint(&y, tol) => return Ok(false),
+        (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+        _ => {}
+    }
+    if edges_cross(k, b, fa, fb, tol)? {
+        return Ok(true);
+    }
+    let scratch = scratch.get_or_insert_with(|| b.clone_sharing_surface_caches());
+    let mut read = false;
+    for (of, on) in [(fa, fb), (fb, fa)] {
+        let mut points = Vec::new();
+        match calculate_an_internal_point_snapshot(k, b, of) {
+            Ok(p) => points.push(p),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+        for e in face_edges(b, of)? {
+            let rec = b.edge(e)?;
+            if let Some(curve) = rec.curve.as_ref() {
+                points.push(curve.evaluate_point(k, rec.interval.evaluate(0.5))?);
+            }
+        }
+        for p in points {
+            match point_inside_face(k, scratch, on, p, tol) {
+                Ok(true) => return Ok(true),
+                Ok(false) => read = true,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(!read)
+}
+
+/// Whether an edge of `fa` crosses one of `fb`, two faces of `b` on one plane: they meet further
+/// than `tol` from the ends of both, at an angle of more than a thousandth. Then the faces have
+/// area in common beside the crossing, though no middle of an edge need lie in the other face
+/// (two strips that cross like a plus sign, off centre). Edges that run along one another do not
+/// cross. A pair the curve intersection fails on decides nothing.
+fn edges_cross(k: &crate::Kernel, b: &Brep, fa: FaceId, fb: FaceId, tol: f64) -> Result<bool> {
+    let others = face_edges(b, fb)?;
+    for ea in face_edges(b, fa)? {
+        let (ra, box_a) = (b.edge(ea)?, edge_bounding_box(k, b, ea, false));
+        let Some(ca) = ra.curve.as_ref() else {
+            continue;
+        };
+        for &eb in &others {
+            let rb = b.edge(eb)?;
+            let Some(cb) = rb.curve.as_ref() else {
+                continue;
+            };
+            if eb == ea {
+                continue;
+            }
+            if let (Ok(x), Ok(y)) = (&box_a, edge_bounding_box(k, b, eb, false)) {
+                if x.are_disjoint(&y, tol) {
+                    continue;
+                }
+            }
+            let met = match curve_crossings(k, ca, &ra.interval, cb, &rb.interval, None, tol) {
+                Ok(met) => met,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            for (ta, tb) in met {
+                if inside_ends(k, ca, &ra.interval, ta, tol)?
+                    && inside_ends(k, cb, &rb.interval, tb, tol)?
+                {
+                    let along = |c: &Curve, t| -> Result<Option<Vec3>> {
+                        Ok(c.evaluate(k, t, 1, false, true)?.get(1).copied())
+                    };
+                    let (Some(u), Some(v)) = (along(ca, ta)?, along(cb, tb)?) else {
+                        continue;
+                    };
+                    if u.cross(v).length() > 1e-3 * u.length() * v.length() {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the point of `c` at `t` is further than `tol` from both ends of `on`.
+fn inside_ends(k: &crate::Kernel, c: &Curve, on: &Extent1d, t: f64, tol: f64) -> Result<bool> {
+    let p = c.evaluate_point(k, t)?;
+    for end in [0.0, 1.0] {
+        if (c.evaluate_point(k, on.evaluate(end))? - p).length() <= tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `fa` and `fb` of `b` are the two sides of a zero-width slit: back to back
+/// ([`faces_back_to_back_coincident`]) and one over the other. A flat and the foot of a post
+/// that stands out over the flat's rim are back to back on one plane too, but side by side, with
+/// no slit between them (#39350). `scratch` starts as `None` and is kept from pair to pair of `b`.
+pub(crate) fn faces_are_slit_sides(
+    k: &crate::Kernel,
+    b: &Brep,
+    fa: FaceId,
+    fb: FaceId,
+    scratch: &mut Option<Brep>,
+) -> Result<bool> {
+    Ok(faces_back_to_back_coincident(k, b, fa, fb)? && faces_share_area(k, b, fa, fb, scratch)?)
+}
+
+/// Whether `face` in `b` is one side of a zero-width slit in `b` ([`faces_are_slit_sides`]).
+pub(crate) fn face_has_back_to_back_sibling(
+    k: &crate::Kernel,
+    b: &Brep,
+    face: FaceId,
+) -> Result<bool> {
+    if !matches!(
+        b.face(face)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    let mut scratch = None;
+    for &other in b.face_list() {
+        if other != face
+            && matches!(
+                b.face(other)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::Plane(_))
+            )
+            && faces_are_slit_sides(k, b, face, other, &mut scratch)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `face` or `other_face` is one side of a zero-width slit in its own B-rep.
+fn beside_slit(
+    k: &crate::Kernel,
+    primary: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    Ok(face_has_back_to_back_sibling(k, primary, face)?
+        || face_has_back_to_back_sibling(k, other, other_face)?)
+}
 
 /// The two end vertices of an edge, `None` for an edge without both or a closed edge.
 fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
@@ -67,6 +329,30 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 ///
 /// Those of the topology walks and of [`Relations::relate_edges`].
 pub fn relate_coincident_edges(
+    primary: &mut Brep,
+    other: &mut Brep,
+    face: FaceId,
+    other_face: FaceId,
+    relations: &mut Relations,
+) -> Result<usize> {
+    relate_coincident_edges_with_kernel(
+        &crate::Kernel::default(),
+        primary,
+        other,
+        face,
+        other_face,
+        relations,
+    )
+}
+
+/// [`relate_coincident_edges`] using the caller's [`crate::Kernel`] settings for surface
+/// coincidence checks.
+///
+/// # Errors
+///
+/// Those of [`relate_coincident_edges`].
+pub(crate) fn relate_coincident_edges_with_kernel(
+    k: &crate::Kernel,
     primary: &mut Brep,
     other: &mut Brep,
     face: FaceId,
@@ -98,6 +384,20 @@ pub fn relate_coincident_edges(
             if other_edges.binary_search(&mate).is_ok() || !joins(ends(other, mate)?, (oa, oz)) {
                 continue;
             }
+            // Do not steal a mate that already borders a face of `other` coincident with `face`
+            // (e.g. two back-to-back slit faces sharing the same geometric edge).
+            let mut mate_coincident = false;
+            for mf in edge::faces(other, mate, None)? {
+                if same_analytic_faces_coincide(k, primary, face, other, mf)?
+                    && beside_slit(k, primary, face, other, other_face)?
+                {
+                    mate_coincident = true;
+                    break;
+                }
+            }
+            if mate_coincident {
+                continue;
+            }
         }
         let mut found = None;
         let mut count = 0;
@@ -113,6 +413,20 @@ pub fn relate_coincident_edges(
                     || !joins(ends(primary, mate)?, (a, z))
                     || !within(primary, pe, other, oe, (oa, oz))?
                 {
+                    continue;
+                }
+                // Do not steal `oe` from an edge `mate` whose own face is already coincident with
+                // `other_face` (prevents ping-pong across back-to-back slit faces).
+                let mut mate_coincident = false;
+                for mf in edge::faces(primary, mate, None)? {
+                    if same_analytic_faces_coincide(k, primary, mf, other, other_face)?
+                        && beside_slit(k, primary, face, other, other_face)?
+                    {
+                        mate_coincident = true;
+                        break;
+                    }
+                }
+                if mate_coincident {
                     continue;
                 }
             }
@@ -254,6 +568,44 @@ mod tests {
 
     fn whole(c: &Curve) -> Extent1d {
         c.natural_interval()
+    }
+
+    /// (#39350) Two faces on one plane share area where they cross like a plus sign off centre,
+    /// though no middle of an edge of either lies in the other, and where one lies in the other;
+    /// not where they meet along an edge, whole or in part, or lie apart.
+    #[test]
+    fn faces_on_one_plane_share_area_only_where_they_overlap() {
+        use crate::primitive::api_primitives::create_plane;
+        let mut k = crate::Kernel::default();
+        // the strip x 0..40, y 0..2 and another rectangle: its corner, its size
+        for (what, at, size, share) in [
+            ("a plus off centre", (9.0, -9.0), (2.0, 40.0), true),
+            ("inside", (3.0, 0.5), (1.0, 1.0), true),
+            ("beside it, a whole edge", (0.0, 2.0), (40.0, 2.0), false),
+            (
+                "beside it, part of an edge",
+                (30.0, 2.0),
+                (40.0, 2.0),
+                false,
+            ),
+            ("at a corner", (40.0, 2.0), (5.0, 5.0), false),
+            ("apart", (0.0, 7.0), (40.0, 2.0), false),
+        ] {
+            let mut b = create_plane(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 2.0).unwrap();
+            let other = create_plane(&mut k, Point3::new(at.0, at.1, 0.0), size.0, size.1).unwrap();
+            crate::boolean::merge::p3::combine_brep(&mut k, &mut b, &other, None, None, true)
+                .unwrap();
+            let &[fa, fb] = b.face_list() else {
+                panic!("{what}: {} faces", b.face_list().len());
+            };
+            for (x, y) in [(fa, fb), (fb, fa)] {
+                assert_eq!(
+                    faces_share_area(&k, &b, x, y, &mut None).unwrap(),
+                    share,
+                    "{what}"
+                );
+            }
+        }
     }
 
     /// The grazing arc of #16640 against the line piece that joins its ends: within a micron.

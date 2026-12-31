@@ -200,7 +200,10 @@ The registry test compares each mode with the input schema, including
 Supply an explicit inventory only if the schema is absent. A finite top-level
 `mode` enumerates required modes. Check other mode lists during review.
 When migrating a legacy tool, remove its ID from `xtask/viewport-legacy.txt`
-and register the whole command. The exemption list can only shrink.
+and register the whole command. The exemption list can only shrink. So can
+`xtask/viewport-tools-in-review.txt` and `xtask/viewport-commands-in-review.txt`,
+the tools and the commands without a tool that were in review before
+definitions were required.
 
 **Editing a version 1 set.** The payload of `Act::Canvas` follows
 `manipulation_edit_schema()`. Begin (Live) names the operation and capture

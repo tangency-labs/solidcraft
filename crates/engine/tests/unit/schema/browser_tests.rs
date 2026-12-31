@@ -43,7 +43,14 @@ fn units_schemas_and_the_key_check_agree() {
 
 #[test]
 fn units_strict_keeps_todays_errors() {
-    assert_strict_keeps_todays_errors(&[("document.units", json!({})), ("document.units", json!({"units": "furlong"}))]);
+    assert_strict_keeps_todays_errors(&[
+        ("document.units", json!({})),
+        ("document.units", json!({"units": "furlong"})),
+        ("document.units", json!({"units": "MM"})),
+        ("document.units", json!({"units": null})),
+        ("document.units", json!({"units": 5})),
+        ("document.units", json!({"units": ["in"]})),
+    ]);
 }
 
 /// A change that keeps a parameter's value with the old unit, one that keeps none, and the same
@@ -171,10 +178,11 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserUngroupParams>(), &["group"]);
     assert_keys(input_schema_for::<BrowserRenameGroupParams>(), &["group", "name"]);
     assert_keys(input_schema_for::<BrowserMoveParams>(), &["before", "component", "folder", "group", "items"]);
+    assert_keys(input_schema_for::<super::BrowserNameOrderParams>(), &["direction", "path"]);
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
-        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "tree_folders", "unisolate", "visible"],
+        &["contents", "features", "folder", "isolate", "items", "joints", "path", "paths", "routes", "tree_folders", "unisolate", "visible"],
     );
     assert_keys(input_schema_for::<BrowserFoldParams>(), &["component", "folder", "group", "path"]);
 }
@@ -193,7 +201,7 @@ fn browser_strict_keeps_todays_errors() {
         ("body.rename", json!({"bodies": ["Box", 5], "name": "X"})),
         ("body.rename", json!({"bodies": "Box", "name": "X"})),
         ("browser.group", json!({})),
-        ("browser.group", json!({"folder": "components"})),
+        ("browser.group", json!({"folder": "origin"})),
         ("browser.group", json!({"folder": null})),
         ("browser.group", json!({"folder": "bodies", "parent": "x"})),
         ("browser.group", json!({"folder": "bodies", "name": long})),
@@ -220,6 +228,8 @@ fn browser_strict_keeps_todays_errors() {
         ("browser.move", json!({"folder": "bodies", "items": ["A"], "group": "g"})),
         ("browser.move", json!({"folder": "bodies", "items": ["A"], "before": true})),
         ("browser.move", json!({"folder": "origin", "items": ["A"]})),
+        ("browser.name_order", json!({"path": deep, "direction":"ascending"})),
+        ("browser.name_order", json!({"path": [], "direction":"unknown"})),
         ("browser.order", json!({})),
         ("browser.order", json!({"folder": "origin"})),
         ("browser.order", json!({"folder": "bodies", "order": null})),
@@ -239,6 +249,8 @@ fn browser_strict_keeps_todays_errors() {
         ("browser.visibility", json!({"visible": true, "unisolate": true, "items": ["A"]})),
         ("browser.visibility", json!({"visible": true, "joints": []})),
         ("browser.visibility", json!({"visible": true, "joints": [true]})),
+        ("browser.visibility", json!({"visible": true, "joints": [{"origin": 5}]})),
+        ("browser.visibility", json!({"visible": true, "joints": [{"origin": "Plate", "extra": true}]})),
         ("browser.visibility", json!({"visible": true, "folder": "nowhere"})),
         ("browser.visibility", json!({"visible": true, "items": "A"})),
         ("browser.visibility", json!({"visible": true, "items": null})),
@@ -255,6 +267,8 @@ fn browser_strict_keeps_todays_errors() {
         ("browser.collapse_all", json!({"path": deep})),
         ("browser.expand_all", json!({"folder": "origin"})),
         ("browser.expand_all", json!({"folder": null})),
+        ("browser.expand_visible", json!({"path": []})),
+        ("browser.expand_visible", json!({"folder": "origin"})),
         ("browser.collapse_all", json!({"group": "g1"})),
         ("browser.collapse_all", json!({"group": -1})),
         ("browser.collapse_all", json!({"group": null})),
@@ -339,8 +353,13 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_occurrences: vec![vec![1, 2]],
         hidden_origin: vec!["X".into()],
         hidden_sketches: vec![4],
+        hidden_sketch_copies: [(5, [vec![3, 4]].into())].into(),
+        placement_orders: Default::default(),
         shown_sketches: vec![5],
         hidden_joints: vec![6],
+        hidden_weld_symbols: vec![10],
+        hidden_joint_origins: vec!["Mount".into()],
+        hidden_routes: vec![9],
         origin_hidden: Some(true),
         shown_component_origins: vec![vec![3]],
         hidden_profiles: vec![7],
@@ -354,7 +373,8 @@ fn the_visibility_reply_type_matches_the_design_s() {
             opacity.into()
         },
         disabled_occurrences: vec![vec![1, 9]],
-        // Never saved, so the reply leaves it out too.
+        // Neither the swap cue nor the isolation history is saved or part of the reply.
+        swapped: true,
         before_isolate: Some(solidcraft_doc::BeforeIsolate::default()),
     };
     assert_eq!(serde_json::to_value(VisibilityState::from(&v)).unwrap(), serde_json::to_value(&v).unwrap());
@@ -401,9 +421,16 @@ fn browser_commands_reply_with_their_schemas() {
     let top = run("browser.move", json!({"folder": "bodies", "items": ["C"], "group": null}), output_schema_for::<BrowserMoved>());
     assert_eq!(top["group"], Value::Null, "{top}");
     run("browser.order", json!({"folder": "bodies", "order": ["C", outer]}), output_schema_for::<BrowserOrdered>());
+    run("browser.name_order", json!({"path": [], "direction":"ascending"}), output_schema_for::<BrowserOrdered>());
+    run("browser.name_order", json!({"path": [], "direction":"manual"}), output_schema_for::<BrowserOrdered>());
     let cleared = run("browser.order", json!({"folder": "bodies"}), output_schema_for::<BrowserOrdered>());
     assert_eq!(cleared, json!({}), "{cleared}");
     run("browser.ungroup", json!({"group": inner["group"]}), output_schema_for::<BrowserUngrouped>());
+
+    let any = || schemars::json_schema!(true);
+    run("sketch.create", json!({"plane": "XY", "name": "Drawn"}), any());
+    run("sketch.finish", json!({}), any());
+    run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Level"}), any());
 
     let visibility = output_schema_for::<BrowserVisibilityResult>;
     for p in [
@@ -417,6 +444,8 @@ fn browser_commands_reply_with_their_schemas() {
         json!({"visible": false, "paths": [[occ]]}),
         json!({"visible": true, "paths": [[occ]], "isolate": true}),
         json!({"visible": true, "items": ["B"], "isolate": true}),
+        json!({"visible": true, "items": ["Drawn"], "isolate": true}),
+        json!({"visible": true, "items": ["Level"], "isolate": true}),
     ] {
         let r = run("browser.visibility", p.clone(), visibility());
         assert!(r["visibility"].is_object(), "{p}: {r}");
@@ -446,6 +475,10 @@ fn browser_commands_reply_with_their_schemas() {
         ("browser.expand_all", json!({"path": [occ]}), true),
         ("browser.expand_all", json!({"component": 0, "folder": "bodies"}), true),
         ("browser.expand_all", json!({"group": outer}), true),
+        ("browser.expand_visible", json!({}), true),
+        ("browser.expand_visible", json!({"path": [occ]}), true),
+        ("browser.expand_visible", json!({"component": 0, "folder": "bodies"}), true),
+        ("browser.expand_visible", json!({"group": outer}), true),
         ("browser.collapse_all", json!({"component": 0}), false),
         ("browser.collapse_all", json!({"path": [occ]}), false),
         ("browser.collapse_all", json!({"path": [occ], "folder": "bodies"}), false),
@@ -479,7 +512,7 @@ fn view_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ViewDeleteParams>(), &["view"]);
     assert_keys(input_schema_for::<ViewListParams>(), &[]);
     assert_keys(input_schema_for::<ViewApplyParams>(), &["camera", "view"]);
-    assert_keys(input_schema_for::<RedefineSketchParams>(), &["author_path", "flip", "frame", "offset", "plane", "sketch"]);
+    assert_keys(input_schema_for::<RedefineSketchParams>(), &["attachment", "author_path", "flip", "frame", "offset", "plane", "sketch"]);
 }
 
 /// Each call has one problem the handler already refuses: strict gives its message. The session
@@ -610,10 +643,29 @@ fn the_check_reads_each_key_as_the_handler_does() {
         issues("view.apply", json!({"camera": cam(json!({"up": "z"}))})),
         ["camera `up` is not supported: the up axis comes from the design settings"]
     );
+    assert_eq!(issues("view.apply", json!({"camera": cam(json!({"eye": "metadata", "position": [1, 2, 3]}))})), none);
+    // Or by the point it looks from.
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0]}})), none);
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "up": [0, 0, 1], "fov": 0.5}})), none);
+    assert_eq!(issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "roll": 0.3}})), none);
+    assert_eq!(
+        issues("view.apply", json!({"camera": {"eye": [80, -80, 60], "target": [0, 0, 0], "pitch": 0.3}})),
+        ["camera `pitch` is not read with `eye`: the eye and the target give the direction and the distance"]
+    );
+    assert_eq!(
+        issues("view.apply", json!({"camera": {"position": [80, -80, 60], "target": [0, 0, 0]}})),
+        ["camera `position` is not read: give the point the camera looks from as `eye`, with `target`"]
+    );
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"roll": "x"}))})), ["camera `roll` must be a finite number in radians"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"pitch": 2}))})), ["camera `pitch` must be within ±π/2 radians (±90°)"]);
     assert_eq!(issues("view.apply", json!({"camera": cam(json!({"distance": 0}))})), ["the camera must be finite with a positive distance"]);
-    assert_eq!(issues("view.apply", json!({"camera": cam(json!({"fov": -1}))})), ["the camera must be finite with a positive distance"]);
+    for fov in [-1.0, std::f64::consts::PI, 4.0] {
+        assert_eq!(
+            issues("view.apply", json!({"camera": cam(json!({ "fov": fov }))})),
+            [format!("camera `fov` is {fov}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)")],
+            "fov {fov}"
+        );
+    }
     assert!(issues("view.apply", json!({"camera": {"yaw": 1}}))[0].starts_with("bad camera: missing field `target`"));
     // Neither: the handler's own message (the type leaves it to the handler).
     assert_eq!(issues("view.apply", json!({})), none);

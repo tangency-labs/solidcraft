@@ -1,28 +1,38 @@
 //! Remove a chain of four-sided rounds as one local edit. The selected neighbours
-//! identify the ends of each section even when all four of its edges are tangent.
+//! identify the ends of each section even when all four of its edges are tangent. A
+//! three-sided face of the chain whose edges all meet other chain faces tangentially is a
+//! corner where three rounds meet (a ball's patch): each round's sharp edge runs on to the
+//! third support, the plane where the three meet, and the corner's vertices close to that
+//! one point.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::chain_edit::{remove_chain, Junction, Section};
+use super::chain_edit::{hold_as_support_circle, remove_chain, Junction, Section};
+use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
-    null, own, refused,
+    null, own, refused, refused_for,
 };
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
+use crate::blend::round_room::rounds_cross;
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
 use crate::error::blend::{BlendFailure, RemovalRefusal as R};
-use crate::error::{Result, SolidError};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::Context;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::implicit::{curve_lies_on, AnalyticSupport};
+use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport, SupportKind};
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::sweep::skin_flat_walls::flat_spline_plane;
+use crate::topology::brep::p2::{replace_surface, OldSurface};
+use crate::topology::brep::p3::with_kernel_callbacks;
 use crate::topology::brep::validation;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -79,6 +89,88 @@ pub fn delete_fillet_faces(
     Context::with_committed_notifications(k, edit)
 }
 
+/// A face between two rails that meet at one end and are joined by the edge `cross` at the other
+/// ([`close_tip`]).
+pub(in crate::blend) struct Tip {
+    /// The face.
+    pub(in crate::blend) face: FaceId,
+    /// The rails, each shared with the neighbour that is carried on.
+    pub(in crate::blend) rails: [EdgeId; 2],
+    /// The edge between the rails' far ends, and those ends.
+    pub(in crate::blend) cross: (EdgeId, [VertexId; 2]),
+    /// The edge carried on to `point`, and the neighbour it bounds.
+    pub(in crate::blend) onward: (EdgeId, FaceId),
+    /// The vertex the rails meet at.
+    pub(in crate::blend) apex: VertexId,
+    /// Where the far ends close to.
+    pub(in crate::blend) point: Point3,
+    /// Where the two neighbours meet, from the apex to `point`.
+    pub(in crate::blend) sharp: Curve,
+    /// The neighbours whose surfaces end short of `sharp`, each with its surface continued at the
+    /// same parameters.
+    pub(in crate::blend) longer: Vec<(FaceId, Surface)>,
+}
+
+/// Takes the face of `tip` off `b`: its two neighbours across the rails are carried on to `sharp`,
+/// and the edges that run on from the rails' far ends are carried on, or cut back, to `point`.
+/// The result is checked against `b` as it stood, which a failure leaves as it was.
+///
+/// # Errors
+/// Those of the edit ([`remove_chain`]); a check the result fails and `b` passed; those of
+/// [`rounds_cross`], for a longer face, or one beside it, whose boundary crosses itself.
+pub(in crate::blend) fn close_tip(k: &mut Kernel, b: &mut Brep, tip: Tip) -> Result<()> {
+    let [first, second] = tip.rails;
+    let from_apex =
+        |b: &Brep, e: EdgeId| -> Result<bool> { Ok(edge::start_vertex(b, e)? == Some(tip.apex)) };
+    let (one, two) = (from_apex(b, first)?, from_apex(b, second)?);
+    let mut sharp = tip.sharp;
+    if !one {
+        let ivl = sharp.natural_interval();
+        sharp.reverse_parameterization(k, &ivl)?;
+    }
+    let budget = edge::tolerance(b, first)?.min(edge::tolerance(b, second)?);
+    let section = Section {
+        face: tip.face,
+        rails: tip.rails,
+        rail_tolerance: budget,
+        sharp,
+        rail_orientation: if one == two {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        },
+    };
+    let junction = Junction {
+        cross_edge: tip.cross.0,
+        vertices: tip.cross.1,
+        point: tip.point,
+    };
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let edit = |k: &mut Kernel| {
+        b.with_rollback_untouched(
+            |b| {
+                let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                for (f, surface) in tip.longer {
+                    install_extended_surface(k, b, f, surface)?;
+                }
+                let (e, f) = tip.onward;
+                hold_as_support_circle(k, b, e, f)?;
+                remove_chain(k, b, &[section], &[junction], &[], budget)?;
+                b.refresh_cached_topology();
+                let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                validate_chain(&input, &found)?;
+                // the check reads topology and gaps only: a boundary may still cross itself
+                rounds_cross(k, b, &[tip.onward.1])
+            },
+            Result::is_ok,
+        )
+    };
+    let closed = Context::with_committed_notifications(k, edit);
+    b.set_editing_enabled(editing);
+    closed
+}
+
 /// The selected faces in groups joined by shared edges, each group in face order and the
 /// groups in the order of their first faces. Removing one group leaves the faces of the
 /// others as they are (only their neighbours change), so the groups are read up front.
@@ -116,23 +208,177 @@ fn delete_group(k: &mut Kernel, b: &mut Brep, group: &BTreeSet<FaceId>, tol: f64
         return Err(defect("a group holds the face it was started from"));
     };
     if let Some((sections, junctions)) = lens_plan(k, b, group, tol)? {
-        return remove_checked(k, b, &sections, &junctions, tol);
+        return remove_checked(k, b, &sections, &junctions, &[], tol);
     }
     if group.len() == 1 {
         return delete_fillet_face(k, b, first, Some(tol));
     }
+    // A three-sided face whose edges all meet chain faces tangentially is a corner where three
+    // rounds meet (a ball's patch); every other face is a four-sided band.
+    let mut corners = BTreeMap::new();
+    for &id in group {
+        if let Some(corner) = Corner::read(k, b, id, group)? {
+            corners.insert(id, corner);
+        }
+    }
     let mut bands = BTreeMap::new();
     for &id in group {
-        bands.insert(id, Band::read(k, b, id, group)?);
+        if !corners.contains_key(&id) {
+            bands.insert(id, Band::read(k, b, id, group)?);
+        }
     }
-    check_connected(first, &bands)?;
+    check_connected(first, &bands, &corners)?;
+    // Each corner's three supports: those of the bands that meet it, the face each band does
+    // not roll on being where its sharp edge ends.
+    let mut third = BTreeMap::new();
+    for (&c, corner) in &corners {
+        let mut supports = BTreeSet::new();
+        let mut meeting = Vec::new();
+        for (&id, band) in &bands {
+            if band.adjacent.contains(&Some(c)) {
+                supports.extend(band.supports);
+                meeting.push(id);
+            }
+        }
+        if supports.len() != 3 || meeting.len() != corner.edges.len() {
+            return Err(refused(R::CornerNeedsFittedIntersection));
+        }
+        for id in meeting {
+            let band = bands
+                .get(&id)
+                .ok_or_else(|| defect("a corner's bands are drawn from the bands"))?;
+            let rest: Vec<_> = supports
+                .iter()
+                .copied()
+                .filter(|f| !band.supports.contains(f))
+                .collect();
+            let [face] = rest.as_slice() else {
+                return Err(refused(R::CornerNeedsFittedIntersection));
+            };
+            third.insert((id, c), *face);
+        }
+    }
+    name_supports(k, b, &bands)?;
     let mut sections = Vec::new();
     let mut junctions = BTreeMap::new();
     for (&id, band) in &bands {
-        sections.push(band.plan(k, b, id, tol, &mut junctions)?);
+        sections.push(band.plan(k, b, id, tol, &corners, &third, &mut junctions)?);
+    }
+    // the three sharp edges at a corner end at one point
+    for corner in corners.values() {
+        let mut points = Vec::new();
+        for e in corner.edges {
+            let joint = junctions
+                .get(&e)
+                .ok_or_else(|| defect("a corner's edges are its bands' junctions"))?;
+            points.push(joint.point);
+        }
+        if let Some(&p) = points.first() {
+            if points.iter().any(|q| q.distance(p) > tol) {
+                return Err(refused(R::SeamsCrossApart));
+            }
+        }
     }
     let junctions: Vec<_> = junctions.into_values().collect();
-    remove_checked(k, b, &sections, &junctions, tol)
+    let corners: Vec<_> = corners.into_keys().collect();
+    remove_checked(k, b, &sections, &junctions, &corners, tol)
+}
+
+/// The supports of `bands` held as B-splines given the analytic surface they are, so that they can
+/// run on to the sharp edge. A bar swept without turning has such walls: along a line and an arc of
+/// its path a straight side of its section sweeps planes and a cylinder, each kept as the sweep's
+/// B-spline. A support that is none of the analytic kinds stays as it is, and [`Band::plan`]
+/// refuses it. The caller's rollback covers these edits too.
+///
+/// # Errors
+///
+/// A stop asked for; those of giving a face its surface; a body whose check that breaks.
+fn name_supports(k: &mut Kernel, b: &mut Brep, bands: &BTreeMap<FaceId, Band>) -> Result<()> {
+    let mut splines = BTreeSet::new();
+    for f in bands.values().flat_map(|band| band.supports) {
+        if AnalyticSupport::of(face_surface(b, f)?).is_none() {
+            splines.insert(f);
+        }
+    }
+    if splines.is_empty() {
+        return Ok(());
+    }
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    for f in splines {
+        let surface = face_surface(b, f)?;
+        if let Some(plane) = flat_spline_plane(k, surface) {
+            // The plane has parameters of its own: the trims are made again from the edges.
+            let owner = b.owner_identity(EntityRef::Face(f));
+            with_kernel_callbacks(k, b, |k, b, env| {
+                replace_surface(k, b, env, f, plane, owner, OldSurface::Delete, true)
+            })?;
+        } else if let Some(curved) = curved_support(k, surface)? {
+            // The same surface at the same parameters: the trims stay.
+            install_extended_surface(k, b, f, curved)?;
+        }
+    }
+    // The removal is checked against the body it starts from, which these edits changed.
+    let named = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    validate_chain(&input, &named)
+}
+
+/// The cylinder, cone, sphere or torus the B-spline `surface` is, at its own parameters, proved on
+/// its control net ([`AnalyticSupport::build`]); `None` where it is none of them, or is not held as
+/// a B-spline: a round's or a ball patch's net only stands for the surface that defines it.
+fn curved_support(k: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    let SurfaceKind::BSpline(form) = surface.kind() else {
+        return Ok(None);
+    };
+    for kind in [
+        SupportKind::Cylinder,
+        SupportKind::Cone,
+        SupportKind::Sphere,
+        SupportKind::Torus,
+    ] {
+        let named = AnalyticSupport::derive(k, kind, form).and_then(|a| a.build(k, form.copy()));
+        match named {
+            Ok(named) => return Ok(Some(named)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    // An arc of a few degrees is too short for the recogniser: read off the control rows instead.
+    match AnalyticSupport::short_arc_cylinder(k, form) {
+        Err(e) if !e.is_cancelled() => Ok(None),
+        named => named,
+    }
+}
+
+/// A corner of a chain: a three-sided face each of whose edges meets a face of the chain
+/// tangentially, where three rounds meet (the ball's patch of a rounded box corner). Its
+/// supports are the bands' supports; its three vertices close to the one point where they
+/// meet.
+struct Corner {
+    edges: [EdgeId; 3],
+}
+
+impl Corner {
+    /// The face `id` as a corner of the chain `selected`, or `None` for a face that is not one.
+    fn read(
+        k: &Kernel,
+        b: &mut Brep,
+        id: FaceId,
+        selected: &BTreeSet<FaceId>,
+    ) -> Result<Option<Self>> {
+        let edges = face::p4::edges(b, id, None, false, None)?;
+        let Ok(edges) = <[EdgeId; 3]>::try_from(edges) else {
+            return Ok(None);
+        };
+        for e in edges {
+            let Ok(next) = neighbour(b, e, id) else {
+                return Ok(None);
+            };
+            if !selected.contains(&next) || !edge::is_tangent_edge(k, b, e, 2.0, false)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Self { edges }))
+    }
 }
 
 /// [`remove_chain`], checked against the B-rep as it stood before.
@@ -141,10 +387,11 @@ fn remove_checked(
     b: &mut Brep,
     sections: &[Section],
     junctions: &[Junction],
+    corners: &[FaceId],
     tol: f64,
 ) -> Result<()> {
     let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
-    remove_chain(k, b, sections, junctions, tol)?;
+    remove_chain(k, b, sections, junctions, corners, tol)?;
     b.refresh_cached_topology();
     let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
     validate_chain(&input, &found)
@@ -404,7 +651,7 @@ fn lens_plan(
         return Ok(None);
     };
     let surfaces = [face_surface(b, s0)?, face_surface(b, s1)?];
-    let quadric = |s: &crate::surface::surface::Surface| {
+    let quadric = |s: &Surface| {
         BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
     };
     // a support off its quadric is no lens's; a stop asked for is passed on
@@ -661,12 +908,15 @@ impl Band {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         k: &Kernel,
         b: &Brep,
         id: FaceId,
         tol: f64,
+        corner_faces: &BTreeMap<FaceId, Corner>,
+        third: &BTreeMap<(FaceId, FaceId), FaceId>,
         junctions: &mut BTreeMap<EdgeId, Junction>,
     ) -> Result<Section> {
         let rail = edge_curve(b, self.rails[0])?;
@@ -675,7 +925,7 @@ impl Band {
         let surfaces = [face_surface(b, a)?, face_surface(b, z)?];
         // At zero offset the existing blend spine classifier intersects the support
         // surfaces themselves. The nearest meridian crossing picks the local branch.
-        let quadric = |s: &crate::surface::surface::Surface| {
+        let quadric = |s: &Surface| {
             BlendQuadric::from_surface(k, s, s.natural_uv_domain_with_nurb(k)?.mid(), tol)
         };
         let faces = [quadric(surfaces[0])?, quadric(surfaces[1])?];
@@ -719,21 +969,43 @@ impl Band {
             }
             orientation = sense;
             let near = (vertex::point(b, vertices[0])? + vertex::point(b, vertices[1])?) * 0.5;
-            let (origin, normal) = if next.is_some() {
+            let corner = next.filter(|n| corner_faces.contains_key(n));
+            let point = if let Some(c) = corner {
+                // At a corner the sharp edge runs on to the third support, where the three
+                // meet: a plane, or for a straight sharp edge a cylinder.
+                let face = *third
+                    .get(&(id, c))
+                    .ok_or_else(|| defect("each band at a corner has its third support"))?;
+                let surface = face_surface(b, face)?;
+                let plane = surface.is_planar(k, tol)?;
+                if plane.is_planar {
+                    sharp_corner(&spine, near, plane.point, plane.normal.unitize()?)?
+                } else {
+                    // a support that stands off its quadric is no exact kind, so the corner is
+                    // refused for that; a stop asked for is passed on
+                    let support = match quadric(surface) {
+                        Err(e) if !e.is_cancelled() => {
+                            return Err(refused_for(R::CornerNeedsFittedIntersection, e));
+                        }
+                        read => read?,
+                    };
+                    straight_corner(&spine, near, &support)
+                        .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?
+                }
+            } else if next.is_some() {
                 // A shared circular section lies in the rolling ball's normal plane.
                 let curve = edge_curve(b, eid)?;
                 let arc = Ellipse::is_nurb_curve_circle(k, curve, None)?
                     .ok_or_else(|| refused(R::CornerNeedsFittedIntersection))?;
                 let placement = arc.canonical().position;
-                (placement.origin(), placement.z_axis())
+                sharp_corner(&spine, near, placement.origin(), placement.z_axis())?
             } else {
                 let end = face_surface(b, end_face)?.is_planar(k, tol)?;
                 if !end.is_planar {
                     return Err(refused(R::CornerNeedsFittedIntersection));
                 }
-                (end.point, end.normal.unitize()?)
+                sharp_corner(&spine, near, end.point, end.normal.unitize()?)?
             };
-            let point = sharp_corner(&spine, near, origin, normal)?;
             let joint = junctions.entry(eid).or_insert(Junction {
                 cross_edge: eid,
                 vertices,
@@ -760,32 +1032,68 @@ impl Band {
             }
             other => return Err(refused(R::UnsupportedSharpSpine(other))),
         };
-        // Prove the entire new trim lies on both supports, including a long arc
-        // across the parameter seam. A pair of accepted endpoints is insufficient.
-        let net = own(
-            bspline_part_with_nurb(&sharp)?,
-            "a line or circle just made has a B-spline part",
-        )?;
-        for s in surfaces {
-            let support =
-                AnalyticSupport::of(s).ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
-            if !curve_lies_on(&net, &support.implicit())? {
-                return Err(refused(R::TangentSurfacesDoNotMeet));
-            }
-        }
         let [first, second] = self.rails;
         let budgets = [edge::tolerance(b, first)?, edge::tolerance(b, second)?];
         if !budgets.iter().all(|t| t.is_finite() && *t >= 0.0) {
             return Err(refused(R::RailTrimOutsideTolerance));
         }
+        // Prove the entire new trim lies on both supports, including a long arc
+        // across the parameter seam. A pair of accepted endpoints is insufficient. On a
+        // support exactly (to rounding), or within the budget its trims must fit (the tighter
+        // rail's tolerance) by a certified bound: the corners are worked out on the supports'
+        // quadrics, which for an imported part stand off its faces' own surfaces by roundings
+        // far inside that budget.
+        let net = own(
+            bspline_part_with_nurb(&sharp)?,
+            "a line or circle just made has a B-spline part",
+        )?;
+        let budget = budgets[0].min(budgets[1]);
+        for s in surfaces {
+            let support =
+                AnalyticSupport::of(s).ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
+            let implicit = support.implicit();
+            let on = curve_lies_on(&net, &implicit)?
+                || curve_off_bound(&net, &implicit)?.is_some_and(|d| d <= budget);
+            if !on {
+                return Err(refused(R::TangentSurfacesDoNotMeet));
+            }
+        }
         Ok(Section {
             face: id,
             rails: self.rails,
-            rail_tolerance: budgets[0].min(budgets[1]),
+            rail_tolerance: budget,
             sharp,
             rail_orientation: orientation,
         })
     }
+}
+
+/// Where the straight sharp edge of two flat supports crosses a corner's third support `q`, a
+/// cylinder: the crossing nearest `near`. `None` where the edge is no line, runs along the
+/// cylinder or misses it, or `q` is of another kind.
+fn straight_corner(spine: &ExactBlend, near: Point3, q: &BlendQuadric) -> Option<Point3> {
+    if spine.spine != BlendSpine::Line || q.kind != QuadricKind::Cylinder {
+        return None;
+    }
+    // Square to the axis the cylinder is a circle about it.
+    let across = |w: Vec3| w - q.dir * w.dot(q.dir);
+    // The line from its point beside `near`, so that the crossing is worked out from close by.
+    let start = spine.point + spine.dir * (near - spine.point).dot(spine.dir);
+    let (d, w) = (across(spine.dir), across(start - q.point));
+    let square = d.dot(d);
+    if square <= EFF_ZERO {
+        return None;
+    }
+    let half = d.dot(w);
+    let inside = half * half - square * (w.dot(w) - q.radius * q.radius);
+    if inside <= 0.0 {
+        return None;
+    }
+    let root = inside.sqrt();
+    [(root - half) / square, (-root - half) / square]
+        .into_iter()
+        .min_by(|s, t| s.abs().total_cmp(&t.abs()))
+        .map(|t| start + spine.dir * t)
 }
 
 /// Intersect the sharp support curve with the section or the real terminal face.
@@ -824,18 +1132,31 @@ fn sharp_corner(spine: &ExactBlend, near: Point3, origin: Point3, normal: Vec3) 
     }
 }
 
-fn check_connected(first: FaceId, bands: &BTreeMap<FaceId, Band>) -> Result<()> {
+fn check_connected(
+    first: FaceId,
+    bands: &BTreeMap<FaceId, Band>,
+    corners: &BTreeMap<FaceId, Corner>,
+) -> Result<()> {
     let mut visit = vec![first];
     let mut seen = BTreeSet::new();
     while let Some(f) = visit.pop() {
-        if seen.insert(f) {
-            let band = bands
-                .get(&f)
-                .ok_or_else(|| defect("a band's neighbours are drawn from the bands"))?;
+        if !seen.insert(f) {
+            continue;
+        }
+        if let Some(band) = bands.get(&f) {
             visit.extend(band.adjacent.into_iter().flatten());
+        } else if corners.contains_key(&f) {
+            visit.extend(
+                bands
+                    .iter()
+                    .filter(|(_, band)| band.adjacent.contains(&Some(f)))
+                    .map(|(&id, _)| id),
+            );
+        } else {
+            return Err(defect("a band's neighbours are drawn from the bands"));
         }
     }
-    if seen.len() != bands.len() {
+    if seen.len() != bands.len() + corners.len() {
         return Err(refused(R::NotOneTangentChain));
     }
     Ok(())

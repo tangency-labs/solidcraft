@@ -834,6 +834,17 @@ fn study_params_now(
     })
 }
 
+/// Whether OK has something to save: a study's keys, configurations or parameters that make its
+/// command. Other motion windows always do.
+pub fn ready(app: &SolveApp, k: &Mo) -> bool {
+    match k {
+        Mo::MotionStudy { name, study, steps, tracks, configs, params, .. } => {
+            study_params_now(&app.session, name, study.as_deref(), steps, tracks, configs, params).0.is_ok()
+        }
+        _ => true,
+    }
+}
+
 /// The study command's parameters.
 pub fn study_params(
     s: &Session,
@@ -865,6 +876,10 @@ pub fn study_params(
         })
         .collect::<Result<_, String>>()?;
     if keys.is_empty() && configs.is_empty() && model_params.is_empty() {
+        // Add Key needs a joint that moves: with none, making one comes first (#36349).
+        if s.doc.assembly.joints.iter().all(|j| j.kind == JointKind::Rigid) {
+            return Err(tr!("motion.no_moving_joint").to_owned());
+        }
         return Err("add a key for a joint first".into());
     }
     let mut p = json!({"name": name, "steps": steps, "keys": keys});
@@ -887,6 +902,11 @@ pub struct Table {
     pub columns: Vec<String>,
     pub rows: Vec<(String, Vec<String>)>,
     pub active: Option<String>,
+    /// Placement labels by id, shared by the picker and the headers at this design revision.
+    pub occurrence_names: BTreeMap<u64, String>,
+    /// Labels, by name, of the parameters a feature or a sketch dimension made: the name with where
+    /// it comes from ("d7 (ContourFlange1, Distance)").
+    pub parameter_labels: BTreeMap<String, String>,
 }
 
 pub fn table(v: &Value) -> Table {
@@ -915,7 +935,13 @@ pub fn table(v: &Value) -> Table {
             Some((name, columns.iter().map(|c| cell(vals.and_then(|m| m.get(c)))).collect()))
         })
         .collect();
-    Table { columns, rows, active: v.get("active").and_then(Value::as_str).map(str::to_string) }
+    Table {
+        columns,
+        rows,
+        active: v.get("active").and_then(Value::as_str).map(str::to_string),
+        occurrence_names: BTreeMap::new(),
+        parameter_labels: BTreeMap::new(),
+    }
 }
 
 /// The unit a value of this kind is shown in.
@@ -935,11 +961,13 @@ pub fn column_parts(c: &str) -> (&str, &str) {
 /// The value a table cell edit sends: suppress columns take booleans, parameters expressions.
 pub fn cell_value(column: &str, text: &str) -> Value {
     match column_parts(column).0 {
-        "suppress" | "suppress_joint" | "suppress_folder" => match text.trim().to_ascii_lowercase().as_str() {
-            "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
-            "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
-            _ => json!(text),
-        },
+        "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld" => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "suppressed" | "true" | "yes" | "1" | "off" => json!(true),
+                "unsuppressed" | "false" | "no" | "0" | "on" => json!(false),
+                _ => json!(text),
+            }
+        }
         _ => json!(text),
     }
 }
@@ -1204,14 +1232,38 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
             sc.execute(
                 "motion.export_animation",
                 // At the rate the dialog plays it, so the animation lasts as long as playing does.
-                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "fps": STEPS_PER_S, "background": bg}),
+                &json!({"study": r["study"], "path": path, "camera": camera, "grid": guides.grid, "axes": guides.axes, "grid_base_mm": guides.ladder.base_unit, "grid_factor": guides.ladder.uniform_factor(), "fps": STEPS_PER_S, "background": bg}),
             )
         });
         match made {
-            Ok(_) => app.set_localized_status(tr!("ui.saved_to", path = crate::display_user_path(&path)), false),
+            Ok(reply) => app.set_localized_status(animation_saved(crate::display_user_path(&path), &reply), false),
             Err(e) => app.set_status(e.to_string(), true),
         }
     });
+}
+
+/// The status once an animation is written to `path`, with `reply` what the command answered:
+/// where it is, and why frames stand still when they do (a joint that can move nothing, or a
+/// motion that stopped short).
+fn animation_saved(path: &str, reply: &Value) -> String {
+    // The values come from the engine: a missing key is an empty name, never a panic.
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    if let Some(u) = reply["unmoved"].get(0) {
+        let reason = crate::i18n::tr_diagnostic(&text(&u["reason"]));
+        return tr!("ui.animation_saved_unmoved", path = path, joint = &text(&u["name"]), reason = &reason);
+    }
+    // Frames count from 1, as the PNG files are named.
+    let Some(frame) = reply["stopped_at"].as_u64().map(|k| k.saturating_add(1).to_string()) else {
+        return tr!("ui.saved_to", path = path);
+    };
+    let (by_loop, contact) = (&reply["stopped_by_loop"], &reply["stopped_by_contact"]);
+    if by_loop.is_object() {
+        return tr!("ui.animation_saved_loop", path = path, frame = &frame, joint = &text(&by_loop["joint"]));
+    }
+    if contact.is_object() {
+        return tr!("ui.animation_saved_contact", path = path, frame = &frame, a = &text(&contact["a"]), b = &text(&contact["b"]));
+    }
+    tr!("ui.saved_to", path = path)
 }
 
 /// Makes (or edits) the study on a scratch copy, as OK would: its id there (a name may be
@@ -1344,7 +1396,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                         .iter()
                         .map(|h| {
                             let label = format!("{} · {}", name_of(&h["a"]), name_of(&h["b"]));
-                            let value = format!("{:.3} mm", h["depth_mm"].as_f64().unwrap_or(0.0));
+                            let value = crate::prefs::show_mm(app, h["depth_mm"].as_f64().unwrap_or(0.0), 1);
                             ResultRow { label, help: value.clone(), value }
                         })
                         .collect();
@@ -1469,7 +1521,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
     let total = steps.trim().parse::<u32>().unwrap_or(100).clamp(1, 100_000);
     let moving = joints_moving(app);
     if moving.is_empty() {
-        host.show([Field::hint("ms_no_moving_joints", solidcraft_ui_text::tr_label("no joint that moves yet"))]);
+        host.show([Field::hint("ms_no_moving_joints", tr!("motion.no_moving_joint"))]);
         if tracks.is_empty() {
             return enter;
         }
@@ -1611,14 +1663,20 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             Err(e) => *error = Some(e.clone()),
         }
     }
+    let joints_only = configs.is_empty() && model_params.is_empty();
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (generation, design_token_hash(app)).hash(&mut h);
+        // A frame of configuration or parameter keys carries the routes it draws: a route's
+        // eye (or the Cable routes folder's) changed meanwhile shows the frame again. A joint
+        // step draws the session's own routes, so the eyes are no reason to solve it again.
+        if !joints_only {
+            (app.session.folder_hidden("c0/routes"), &app.session.visibility.hidden_routes).hash(&mut h);
+        }
         h.finish()
     };
     let wanted = (u64::from(now), key);
-    let joints_only = configs.is_empty() && model_params.is_empty();
     // A step solving beside the window: its answer lands here, or it goes when it no longer
     // answers for what the dialog wants (the keys or the design changed, or the step it shows
     // was picked again). While it runs the dialog shows the last pose that landed, and playback
@@ -1798,6 +1856,29 @@ mod tests {
         let dialog = h.app.dialog.as_ref().expect("the list stays open");
         let Kind::Motion(k) = &dialog.kind else { panic!("not the contact set list") };
         assert_eq!(commands(&h.app, k, &dialog.inputs).unwrap(), Vec::new(), "OK makes no new set");
+    }
+
+    /// The depth Check collisions lists is in the design's units, as the Interference results are.
+    #[test]
+    fn contact_check_lists_the_depth_in_the_designs_units() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 15)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]})).unwrap();
+        }
+        h.app.run("contact.create", json!({"name": "Pair", "occurrences": ["A", "B"]})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let checked = h.app.session.execute("contact.check", &json!({})).unwrap();
+        let depth = checked["collisions"][0]["depth_mm"].as_f64().expect("the boxes overlap");
+        h.app.start("contact.create");
+        h.frames(3);
+        h.step(&json!({"widget": "Check collisions"})).unwrap();
+        h.frames(3);
+        let shown = crate::prefs::show_mm(&h.app, depth, 1);
+        assert!(shown.ends_with(" in"), "{shown}");
+        assert!(h.widget(&shown).is_some(), "the depth is listed as {shown}");
+        assert!(h.widget(&format!("{depth:.3} mm")).is_none(), "not in millimetres");
     }
 
     /// Playback runs on, starts over at the end when looping, else stops on the last step.
@@ -2224,6 +2305,8 @@ mod tests {
         assert_eq!(column_parts("suppress:Fillet1"), ("suppress", "Fillet1"));
         assert_eq!(cell_value("suppress:Fillet1", "Suppressed"), json!(true));
         assert_eq!(cell_value("suppress:Fillet1", "on"), json!(false));
+        assert_eq!(cell_value("suppress_occurrence:42", "off"), json!(true));
+        assert_eq!(cell_value("suppress_occurrence:42", "false"), json!(false));
         assert_eq!(cell_value("param:width", "90 mm"), json!("90 mm"));
     }
 
@@ -2243,12 +2326,16 @@ mod tests {
     // Kit rows publish identities independently of translated text. Long forms scroll through
     // the same wheel events as a person; assertions still verify the saved rules and geometry.
     // A table row scrolled out of view is not built, so its handle is missing until the form
-    // scrolls back up to the table above the rules.
+    // scrolls back up to the table above the rules. A text field scrolled out of view has no
+    // handle either, but the kit still publishes its rect, which says which way to scroll.
     fn reveal_config_handle(h: &mut crate::scenario::Harness, handle: &str) {
         for _ in 0..24 {
             let header = crate::scenario::rect_of("dialog:header").unwrap();
             let footer = crate::scenario::rect_of("dialog:footer").unwrap();
-            let at = crate::scenario::handle_at(handle).or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()));
+            let field = handle.strip_prefix("dialog:").map(|own| format!("dialog:widget:{own}"));
+            let at = crate::scenario::handle_at(handle)
+                .or_else(|| crate::scenario::rect_of(handle).map(|rect| rect.center()))
+                .or_else(|| field.and_then(|field| crate::scenario::rect_of(&field)).map(|rect| rect.center()));
             if handle.starts_with("config:activate:") && at.is_none() {
                 h.call("ui.scroll", json!({"x":header.left()+Tokens::get().space_6,"y":(header.bottom()+footer.top())*0.5,"delta":160.0}));
                 h.frames(6);
@@ -2434,7 +2521,9 @@ mod tests {
 
     #[test]
     fn configuration_component_and_face_pickers_start_fresh_and_clear_inherited() {
-        for (component, width) in [(true, 1400), (false, 900)] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for (component, width) in [(true, 1400), (false, 1000)] {
             let mut h = crate::scenario::Harness::new();
             h.call("ui.resize", json!({"width":width,"height":720}));
             if component {
@@ -2523,7 +2612,9 @@ mod tests {
 
     #[test]
     fn configuration_table_actions_stay_on_one_line_at_normal_and_narrow_widths() {
-        for width in [1400, 900] {
+        // 1000 wide: the view is narrower than the table's card (in a window under 960 the card
+        // lies along the view's bottom instead).
+        for width in [1400, 1000] {
             let mut harness = crate::scenario::Harness::new();
             harness.call("ui.resize", json!({"width": width, "height": 720}));
             harness
@@ -2676,6 +2767,44 @@ mod tests {
         assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
     }
 
+    /// Export Animation says when frames stand still: a motion a contact set stops partway, and a
+    /// joint that can move nothing.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_animation_says_when_frames_stand_still() {
+        if solidcraft_engine::capture::installed().is_none() {
+            solidcraft_engine::capture::install(std::sync::Arc::new(|scene, cam, w, h| {
+                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
+                Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+            }));
+        }
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let a = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.ground", json!({"occurrence": a, "grounded": true})).unwrap();
+        h.app.run("joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"})).unwrap();
+        h.app.run("contact.create", json!({"occurrences": ["A", "B"]})).unwrap();
+        // B is driven into A: they touch partway, and every later frame shows them touching.
+        let dir = h.dir.clone();
+        let params = json!({"name": "Push", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 10], [4, -10]]}]});
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("push").to_string_lossy().into_owned())))));
+        super::export_animation(&mut h.app, params.clone(), "Push");
+        h.frames(3);
+        assert!(h.dir.join("push.gif").exists(), "{:?}", h.app.status);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(said.starts_with("Saved ") && said.contains("frame 4") && said.contains("would pass through"), "{said}");
+        h.app.run("joint.edit", json!({"joint": "Rail", "suppressed": true})).unwrap();
+        super::export_animation(&mut h.app, params, "Push");
+        h.frames(3);
+        let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+        assert!(said.starts_with("Saved ") && said.contains("Rail is suppressed"), "{said}");
+    }
+
     /// Export Animation takes the viewport's section planes, its slices and its hatch setting
     /// (#30192): with `hatch: false` the cut faces stay plain in every frame, and a slice stays a
     /// slab of two cuts.
@@ -2740,6 +2869,19 @@ mod tests {
         }
         assert!(!drawn.is_empty(), "no frame drawn");
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
+    }
+
+    /// A design with no joint that moves: Motion Study's OK waits, so no refusal with Create
+    /// Issue comes up, and the study says to create a joint, not to add a key that can't be
+    /// added (#36349).
+    #[test]
+    fn a_study_without_a_moving_joint_says_to_create_one() {
+        let mut h = crate::scenario::Harness::new();
+        h.step(&json!({"start":"motion.study"})).unwrap();
+        h.frames(2);
+        let Some(Kind::Motion(k)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("Motion Study opens") };
+        assert!(!ready(&h.app, k), "nothing to save");
+        assert_eq!(study_params(&h.app.session, "Study1", None, "100", &[], &[], &[]), Err(tr!("motion.no_moving_joint").to_owned()));
     }
 
     #[test]
@@ -3158,6 +3300,15 @@ mod tests {
         assert_eq!(posed_route.len(), 1);
         assert!(posed_route[0].1[0].dist(original_route[0].1[0]) < 1e-6, "the grounded anchor stays put");
         assert!(posed_route[0].1[1].dist(original_route[0].1[1]) > 1.0, "the arm anchor follows the keyed pose");
+        // A route's eye changed while the study shows a frame draws that frame again: the
+        // hidden route's line goes, and comes back with its eye.
+        let route_id = h.app.session.doc.cable_routes[0].id;
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": false})).unwrap();
+        h.frame();
+        assert!(preview_routes(&h.app).unwrap().is_empty(), "a hidden route draws no line in the study's frame");
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": true})).unwrap();
+        h.frame();
+        assert_eq!(preview_routes(&h.app).unwrap().len(), 1, "the route shown again draws its line");
 
         // Scrubbing back to step 0 hits the Small cache cleanly.
         {

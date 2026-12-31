@@ -137,6 +137,20 @@ pub fn intersections_within(x: &Shape, y: &Shape, tol: f64) -> Vec<Vec2> {
     }
 }
 
+/// Where the copies of two curves that run almost smoothly into each other touch, missing by no
+/// more than `tol` ([`intersections_within`]): only within half the way from their corner to the
+/// far end of either. `first` starts at `starts` and ends at the corner, `second` starts there and
+/// ends at `ends`, and their ends beside the corner are `beside`. Copies whose sources turn back on
+/// themselves there are a gap apart, and can touch by chance far past the ends of short arcs, which
+/// then went almost all the way round.
+pub fn touches_by_corner(first: &Shape, starts: Vec2, beside: (Vec2, Vec2), second: &Shape, ends: Vec2, tol: f64) -> Vec<Vec2> {
+    let corner = (beside.0 + beside.1) * 0.5;
+    let reach = starts.dist(beside.0).min(beside.1.dist(ends)) * 0.5;
+    let mut found = intersections_within(first, second, tol);
+    found.retain(|p| p.dist(corner) < reach);
+    found
+}
+
 /// How close a computed crossing must lie to both bounded curves to count as on them.
 const ON_CURVE: f64 = 1e-4;
 /// Curves considered for a snap, so a hostile sketch cannot stall the pointer.
@@ -156,28 +170,31 @@ fn nearest_crossing_with_extents(x: &Shape, y: &Shape, near: Vec2, infinite: [bo
     if !near.is_finite() {
         return None;
     }
-    let mut best: Option<(f64, Vec2)> = None;
-    let [infinite_x, infinite_y] = infinite;
-    for q in intersections_within(x, y, 1e-6) {
-        if !(q.is_finite() && snap_distance(x, infinite_x, q) <= ON_CURVE && snap_distance(y, infinite_y, q) <= ON_CURVE) {
-            continue;
-        }
-        let d = q.dist(near);
-        if best.is_none_or(|prev| d < prev.0) {
-            best = Some((d, q));
-        }
-    }
-    best.map(|(_, q)| q)
+    crossings_with_extents(x, y, infinite).into_iter().min_by(|a, b| a.dist(near).total_cmp(&b.dist(near)))
 }
 
-/// The nearest crossing of two lines, circles or arcs of `sk` to `p` within `tol`.
-///
-/// Skips a crossing that already has a sketch point. Curves farther than `tol` from `p`
-/// cannot meet near the cursor and are ignored. Infinite lines use their full support;
-/// ordinary segments and arcs keep their bounds.
-pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec2, usize, usize)> {
+/// Every crossing of `x` and `y` that lies on both curves. A tangency is one crossing.
+fn crossings_with_extents(x: &Shape, y: &Shape, infinite: [bool; 2]) -> Vec<Vec2> {
+    let [infinite_x, infinite_y] = infinite;
+    let mut out: Vec<Vec2> = Vec::new();
+    for q in intersections_within(x, y, 1e-6) {
+        if q.is_finite()
+            && snap_distance(x, infinite_x, q) <= ON_CURVE
+            && snap_distance(y, infinite_y, q) <= ON_CURVE
+            && !out.iter().any(|p| p.dist(q) <= 1e-9)
+        {
+            out.push(q);
+        }
+    }
+    out
+}
+
+/// The lines, circles and arcs of `sk` within `tol` of `p`: their indices, shapes and whether they
+/// are infinite. Curves farther than that cannot meet near the cursor. Infinite lines use their full
+/// support; ordinary segments and arcs keep their bounds.
+fn curves_near(sk: &Sketch, p: Vec2, tol: f64) -> Vec<(usize, Shape, bool)> {
     if !p.is_finite() || !tol.is_finite() || tol <= 0.0 {
-        return None;
+        return Vec::new();
     }
     let mut candidates: Vec<(usize, Shape, bool)> = Vec::new();
     for (i, curve) in sk.curves.iter().enumerate() {
@@ -189,11 +206,35 @@ pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec
             candidates.push((i, sh, curve.infinite));
         }
     }
+    candidates
+}
+
+/// Every crossing of two lines, circles or arcs of `sk` within `tol` of `p`, with the two curves'
+/// indices. Skips a crossing that already has a sketch point.
+pub fn curve_intersections_near(sk: &Sketch, p: Vec2, tol: f64) -> Vec<(Vec2, usize, usize)> {
+    let candidates = curves_near(sk, p, tol);
+    let mut out = Vec::new();
+    for (a, (ia, sa, infinite_a)) in candidates.iter().enumerate() {
+        for (ib, sb, infinite_b) in candidates.iter().skip(a + 1) {
+            for q in crossings_with_extents(sa, sb, [*infinite_a, *infinite_b]) {
+                if q.dist(p) <= tol && !sk.points.iter().any(|pt| pt.pos.dist(q) <= ON_CURVE) {
+                    out.push((q, *ia, *ib));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The nearest crossing of two lines, circles or arcs of `sk` to `p` within `tol`.
+///
+/// Skips a crossing that already has a sketch point, and with it the other crossing of the same two
+/// curves: only [`curve_intersections_near`] offers that one.
+pub fn nearest_curve_intersection(sk: &Sketch, p: Vec2, tol: f64) -> Option<(Vec2, usize, usize)> {
+    let candidates = curves_near(sk, p, tol);
     let mut best: Option<(f64, Vec2, usize, usize)> = None;
-    for a in 0..candidates.len() {
-        for b in a + 1..candidates.len() {
-            let Some((ia, sa, infinite_a)) = candidates.get(a) else { continue };
-            let Some((ib, sb, infinite_b)) = candidates.get(b) else { continue };
+    for (a, (ia, sa, infinite_a)) in candidates.iter().enumerate() {
+        for (ib, sb, infinite_b) in candidates.iter().skip(a + 1) {
             let Some(q) = nearest_crossing_with_extents(sa, sb, p, [*infinite_a, *infinite_b]) else { continue };
             let d = q.dist(p);
             if d > tol {
@@ -560,6 +601,8 @@ pub enum LineInferenceKind {
     Parallel,
     Perpendicular,
     Extension,
+    /// Straight on from the end of the line the segment starts at (#27900).
+    Collinear,
 }
 
 /// Geometric result of a line direction or extension inference.
@@ -582,9 +625,13 @@ fn line_ends(sk: &Sketch, c: usize) -> Option<(Vec2, Vec2)> {
 /// How close a segment's start must be to a line to count as drawn off it.
 const ON_LINE: f64 = 1e-6;
 
+/// Two snapped points whose distances from the cursor differ by less than this lie the same way.
+const SAME_WAY: f64 = 1e-9;
+
 /// Parallel or perpendicular direction inferred from existing non-axis lines in `sk`, starting at
-/// `prev` with cursor `lp` within `tol`. A construction line gives only the perpendicular, and only
-/// to a segment that starts on it.
+/// `prev` with cursor `lp` within `tol`. A line that ends at `prev` gives the way straight on from
+/// that end instead of the parallel. A construction line gives only the perpendicular, and only to
+/// a segment that starts on it.
 pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<LineInference> {
     if !(prev.is_finite() && lp.is_finite() && tol.is_finite() && tol > 0.0) {
         return None;
@@ -595,7 +642,14 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
     }
     let mut best: Option<LineInference> = None;
     let mut offer = |i: LineInference| {
-        if best.as_ref().is_none_or(|b| i.dist < b.dist) {
+        // Straight on from the line the segment starts at is also parallel to every line parallel
+        // to that one, and square to the other side of a square corner. The line itself goes first.
+        let nearer = |b: &LineInference| match (i.kind == LineInferenceKind::Collinear, b.kind == LineInferenceKind::Collinear) {
+            (true, false) => i.dist < b.dist + SAME_WAY,
+            (false, true) => i.dist < b.dist - SAME_WAY,
+            _ => i.dist < b.dist,
+        };
+        if best.as_ref().is_none_or(nearer) {
             best = Some(i);
         }
     };
@@ -608,12 +662,27 @@ pub fn infer_line_direction(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Opti
         }
         // Axis-aligned directions are the H/V snaps' business.
         let axis = dir.x.abs() < 1e-9 || dir.y.abs() < 1e-9;
-        let touches = a.dist(prev) < 1e-9 || b.dist(prev) < 1e-9;
-        for (kind, d) in [(LineInferenceKind::Parallel, dir), (LineInferenceKind::Perpendicular, dir.perp())] {
-            if axis || (kind == LineInferenceKind::Parallel && (touches || guide_line)) {
+        // The way out of the line at the end the segment starts at.
+        let out = if b.dist(prev) < 1e-9 {
+            Some(dir)
+        } else if a.dist(prev) < 1e-9 {
+            Some(dir * -1.0)
+        } else {
+            None
+        };
+        let along = match out {
+            Some(out) => (LineInferenceKind::Collinear, out),
+            None => (LineInferenceKind::Parallel, dir),
+        };
+        for (kind, d) in [along, (LineInferenceKind::Perpendicular, dir.perp())] {
+            if axis || (kind != LineInferenceKind::Perpendicular && guide_line) {
                 continue;
             }
             let t = v.dot(d);
+            // Back over the line itself is no way to go on.
+            if kind == LineInferenceKind::Collinear && t <= 0.0 {
+                continue;
+            }
             let at = prev + d * t;
             let e = at.dist(lp);
             if e < tol {
@@ -852,6 +921,34 @@ mod intersection_snap_tests {
     }
 
     #[test]
+    fn curve_intersections_near_lists_both_crossings_and_a_tangency_once() {
+        let mut sk = Sketch::new();
+        sk.add_line(v(-10.0, 3.0), v(10.0, 3.0), None, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+        // 3-4-5: the line crosses the circle at x = -4 and x = 4.
+        let mut at: Vec<f64> = curve_intersections_near(&sk, v(0.0, 3.0), 6.0).iter().map(|(p, ..)| p.x).collect();
+        at.sort_by(f64::total_cmp);
+        assert!(matches!(at[..], [a, b] if (a + 4.0).abs() < 1e-9 && (b - 4.0).abs() < 1e-9), "{at:?}");
+        assert_eq!(curve_intersections_near(&sk, v(3.0, 3.0), 2.0).len(), 1, "within the reach only");
+        sk.add_line(v(-10.0, 5.0), v(10.0, 5.0), None, None, None).unwrap();
+        assert_eq!(curve_intersections_near(&sk, v(0.0, 5.0), 1.0).len(), 1, "a tangency is one crossing");
+    }
+
+    /// The snap a drawing tool takes by itself never moves on to a pair's other crossing; the list
+    /// of all crossings has it.
+    #[test]
+    fn nearest_curve_intersection_leaves_out_a_pair_whose_nearest_crossing_has_a_point() {
+        let mut sk = Sketch::new();
+        sk.add_line(v(-10.0, 3.0), v(10.0, 3.0), None, None, None).unwrap();
+        sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+        assert!(nearest_curve_intersection(&sk, v(1.0, 3.0), 6.0).is_some());
+        sk.add_point(v(4.0, 3.0), None).unwrap();
+        assert!(nearest_curve_intersection(&sk, v(1.0, 3.0), 6.0).is_none());
+        let all = curve_intersections_near(&sk, v(1.0, 3.0), 6.0);
+        assert!(matches!(all[..], [(q, ..)] if q.dist(v(-4.0, 3.0)) < 1e-9), "{all:?}");
+    }
+
+    #[test]
     fn nearest_curve_intersection_refuses_hostile_cursor_and_tolerance() {
         let mut sk = Sketch::new();
         sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
@@ -929,5 +1026,46 @@ mod intersection_snap_tests {
 
         assert!(infer_line_direction(&sk, v(f64::NAN, 0.0), v(10.0, 10.0), 0.5).is_none());
         assert!(infer_line_extension(&sk, v(0.0, 0.0), v(20.0, 20.0), 0.0).is_none());
+    }
+
+    /// #27900: a segment started at either end of a slanted line goes straight on from that end.
+    #[test]
+    fn a_segment_started_at_a_lines_end_goes_straight_on_from_it() {
+        let mut sk = Sketch::new();
+        let _ = sk.add_line(v(0.0, 0.0), v(10.0, 10.0), None, None, Some("l1"));
+        for (end, near) in [(v(10.0, 10.0), v(20.2, 19.9)), (v(0.0, 0.0), v(-10.2, -9.9))] {
+            let on = infer_line_direction(&sk, end, near, 0.5).expect("straight on");
+            assert_eq!((on.kind, on.curve.as_str()), (LineInferenceKind::Collinear, "l1"));
+            assert!((on.at.x - on.at.y).abs() < 1e-9 && on.at.dist(near) < 0.5, "{:?}", on.at);
+        }
+        // Back over the line, or away from its direction, there is nothing to go on along.
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(2.1, 1.9), 0.5).is_none());
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(20.0, 16.0), 0.5).is_none());
+        // Square to the line at its end stays as it was.
+        let square = infer_line_direction(&sk, v(10.0, 10.0), v(20.1, 0.0), 0.5).expect("perpendicular");
+        assert_eq!(square.kind, LineInferenceKind::Perpendicular);
+        // Level and plumb lines are the H and V snaps' business.
+        let _ = sk.add_line(v(30.0, 0.0), v(40.0, 0.0), None, None, Some("level"));
+        assert!(infer_line_direction(&sk, v(40.0, 0.0), v(50.0, 0.1), 0.5).is_none());
+        // A construction line is a guide, not an edge to go on from.
+        sk.curves[0].construction = true;
+        assert!(infer_line_direction(&sk, v(10.0, 10.0), v(20.2, 19.9), 0.5).is_none());
+    }
+
+    /// The line the segment starts at is named even where a parallel line, or the other side of a
+    /// square corner, gives the same direction, whichever of them was drawn first.
+    #[test]
+    fn straight_on_names_the_line_it_goes_on_from() {
+        let line = ("l1", v(0.0, 0.0), v(10.0, 10.0));
+        for other in [("parallel", v(0.0, 7.0), v(9.0, 16.0)), ("side", v(10.0, 10.0), v(16.0, 4.0))] {
+            for order in [[line, other], [other, line]] {
+                let mut sk = Sketch::new();
+                for (id, a, b) in order {
+                    let _ = sk.add_line(a, b, None, None, Some(id));
+                }
+                let on = infer_line_direction(&sk, v(10.0, 10.0), v(20.2, 19.9), 0.5).expect("straight on");
+                assert_eq!((on.kind, on.curve.as_str()), (LineInferenceKind::Collinear, "l1"), "{order:?}");
+            }
+        }
     }
 }
