@@ -2801,6 +2801,200 @@ fn a_rib_ending_on_a_slanted_wall_fills_out_to_it() {
     assert!(in_body(&s, "Body1", [80.01, 0.99, 18.0]) && in_body(&s, "Body1", [80.01, -0.99, 18.0]));
 }
 
+/// A part with the outline `outline` in the sketch plane of the ribs below (x along X, y up), 30 wide.
+fn outlined_part(outline: &[[f64; 2]]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 15, "direction": "symmetric", "operation": "new"}));
+    s
+}
+
+/// What a 2 mm rib along `line` with `options` adds to that part, which stays one valid body.
+fn slanted_rib_adds(outline: &[[f64; 2]], line: [[f64; 2]; 2], options: &Value) -> f64 {
+    let mut s = outlined_part(outline);
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Rib"}));
+    run(&mut s, "sketch.line", json!({"points": line, "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut rib = json!({"sketch": "Rib", "curves": ["top"], "thickness": 2});
+    for (key, value) in options.as_object().unwrap() {
+        rib[key.as_str()] = value.clone();
+    }
+    run(&mut s, "solid.rib", rib);
+    {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{line:?} {options}");
+        assert!(state.bodies[0].body.validity().is_empty(), "{line:?} {options}");
+    }
+    volume(&mut s) - before
+}
+
+/// The floor, 8 high, between a wall at x = 0 whose face passes through `(high, 60)`, up to 70, and one
+/// at x = 40 whose top edge is at `(40 + low, 26)`. `foot` is the outline from there down to the floor.
+fn floor_between_walls(high: f64, low: f64, foot: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut outline = vec![[-30.0, 0.0], [90.0, 0.0], [90.0, 8.0], [70.0, 8.0], [70.0, 26.0], [40.0 + low, 26.0]];
+    outline.extend_from_slice(foot);
+    outline.extend([[0.0, 8.0], [high * 62.0 / 52.0, 70.0], [-30.0, 70.0]]);
+    outline
+}
+
+/// The line through `a` and `b`, from `before` mm of x past `a` to `after` past `b` (short of them where
+/// less than 0).
+fn line_past(a: [f64; 2], b: [f64; 2], before: f64, after: f64) -> [[f64; 2]; 2] {
+    let slope = (b[1] - a[1]) / (b[0] - a[0]);
+    [[a[0] - before, a[1] - slope * before], [b[0] + after, b[1] + slope * after]]
+}
+
+/// A rib fills out to a wall that is not square to its line wherever on that line the line's end is
+/// drawn (#31260): on the wall, short of it with Extend ends, or on into it with or without. It left
+/// a wedge of air beside the wall in all but the first. The line runs from a high wall to the top edge
+/// of a low one, each upright or leaning to or from the rib, drawn from either end; the rib is the
+/// region between the line, the walls and the floor, 2 thick, by the shoelace rule.
+#[test]
+fn a_rib_fills_out_to_a_slanted_wall_wherever_its_line_ends() {
+    for (high, low) in [(0.0, 0.0), (-6.0, 6.0), (6.0, -6.0), (-6.0, -6.0), (6.0, 6.0)] {
+        let outline = floor_between_walls(high, low, &[[40.0, 8.0]]);
+        let corners = [[0.0, 8.0], [40.0, 8.0], [40.0 + low, 26.0], [high, 60.0]];
+        // Twice the area, for the 2 mm.
+        let want: f64 = (0..4).map(|i| (corners[i], corners[(i + 1) % 4])).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
+        for (before, after, extend) in [(0.0, 0.0, false), (-5.0, -6.0, true), (3.0, 4.0, false), (3.0, 4.0, true), (0.0, 1.0, false)] {
+            let [a, b] = line_past([high, 60.0], [40.0 + low, 26.0], before, after);
+            for line in [[a, b], [b, a]] {
+                let added = slanted_rib_adds(&outline, line, &json!({"extend": extend}));
+                assert!((added - want).abs() < 0.01, "walls {high} and {low}, {line:?}, extend {extend}: {added} against {want}");
+            }
+        }
+    }
+}
+
+/// With a round of 6 at the low wall's foot the rib follows it: the region is smaller by the
+/// corner outside the round, 36 - 9 pi.
+#[test]
+fn a_rib_follows_a_round_at_a_slanted_walls_foot() {
+    let foot: Vec<[f64; 2]> =
+        (0..=40).map(|i| f64::from(i) * std::f64::consts::PI / 80.0).map(|a| [34.0 + 6.0 * a.det_cos(), 14.0 - 6.0 * a.det_sin()]).collect();
+    let outline = floor_between_walls(0.0, 0.0, &foot);
+    let want = 2.0 * (1400.0 - (36.0 - 9.0 * std::f64::consts::PI));
+    for (before, after, extend) in [(-5.0, -6.0, true), (3.0, 4.0, false)] {
+        let line = line_past([0.0, 60.0], [40.0, 26.0], before, after);
+        let added = slanted_rib_adds(&outline, line, &json!({"extend": extend}));
+        // The round is drawn with 40 lines, so a few hundredths of a mm³ off it.
+        assert!((added - want).abs() < 0.1, "{line:?}: {added} against {want}");
+    }
+}
+
+/// On both sides of the line too: in a frame 40 wide from z = 8 to 100 a symmetric rib fills all of
+/// it, and one to a side the part on that side of the line, 1400 mm² below it and 2280 above.
+#[test]
+fn a_rib_in_a_frame_fills_out_to_both_slanted_sides() {
+    for (before, after, extend) in [(0.0, 0.0, false), (-4.0, -4.0, true), (3.0, 4.0, false)] {
+        let mut added = Vec::new();
+        for options in [json!({"symmetric": true}), json!({}), json!({"flip": true})] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 80, "width": 30, "height": 120, "corner": [-20, -15, 0], "body_name": "Frame"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 92, "corner": [0, -15, 8], "operation": "cut"}));
+            let empty = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Rib"}));
+            let line = line_past([0.0, 60.0], [40.0, 26.0], before, after);
+            run(&mut s, "sketch.line", json!({"points": line, "ids": ["top"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut rib = json!({"sketch": "Rib", "curves": ["top"], "thickness": 2, "extend": extend});
+            for (key, value) in options.as_object().unwrap() {
+                rib[key.as_str()] = value.clone();
+            }
+            run(&mut s, "solid.rib", rib);
+            assert_eq!(s.model.state().bodies.len(), 1);
+            added.push(volume(&mut s) - empty);
+        }
+        assert!((added[0] - 7360.0).abs() < 0.01, "both sides, {before} {after}: {added:?}");
+        // Which side comes first is the rib's own choice, by the runs from where the line ends.
+        let (less, more) = (added[1].min(added[2]), added[1].max(added[2]));
+        assert!((less - 2800.0).abs() < 0.01 && (more - 4560.0).abs() < 0.01, "one side, {before} {after}: {added:?}");
+    }
+}
+
+/// Where the line runs through a wall and out at its other side, the wall is met on both, and the end
+/// in the open stays square to the line. A 6 mm divider stands at x = 40 over the floor at z = 8; the
+/// line falls 0.4 per mm from (0, 60) to (100, 20). Under it are 40 x 44 and 54 x 22.8 mm², less
+/// the triangle past the square end, 12 high and 4.8 wide.
+#[test]
+fn a_rib_through_a_slanted_wall_fills_both_sides_of_it() {
+    let outline =
+        [[-20.0, 0.0], [120.0, 0.0], [120.0, 8.0], [46.0, 8.0], [46.0, 60.0], [40.0, 60.0], [40.0, 8.0], [0.0, 8.0], [0.0, 60.0], [-20.0, 60.0]];
+    let want = 2.0 * (40.0 * 44.0 + 54.0 * 22.8 - 12.0 * 4.8 / 2.0);
+    let added = slanted_rib_adds(&outline, [[0.0, 60.0], [100.0, 20.0]], &json!({}));
+    assert!((added - want).abs() < 0.01, "{added} against {want}");
+}
+
+/// What stays as it was: a line that ends in the open is closed square to it, the end's edge from
+/// (35, 30.25) to the floor at x = 35 - 22.25 * 34 / 40; a level line, square to its walls, adds
+/// 40 x 12 x 2, and its faces keep their names; and beside a wall cut back below z = 16 the edge stays
+/// straight, for no wall runs on there down to the floor.
+#[test]
+fn a_rib_with_no_slanted_wall_beside_its_end_is_as_it_was() {
+    let outline = floor_between_walls(0.0, 0.0, &[[40.0, 8.0]]);
+    let open = slanted_rib_adds(&outline, line_past([0.0, 60.0], [40.0, 26.0], 0.0, -5.0), &json!({}));
+    let want = 2.0 * (35.0 * (52.0 + 22.25) / 2.0 - 22.25 * 22.25 * 0.85 / 2.0);
+    assert!((open - want).abs() < 0.01, "{open} against {want}");
+    for (from, to, extend) in [(0.0, 40.0, false), (0.0, 35.0, true), (-2.0, 45.0, true)] {
+        let level = slanted_rib_adds(&outline, [[from, 20.0], [to, 20.0]], &json!({"extend": extend}));
+        assert!((level - 960.0).abs() < 0.01, "{from} to {to}, extend {extend}: {level}");
+    }
+    let mut s = outlined_part(&outline);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x", "name": "Rib"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [35, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "Rib", "curves": ["l1"], "thickness": 2, "extend": true}));
+    let body = s.model.state().bodies[0].name.clone();
+    let listed = run(&mut s, "model.faces", json!({"body": body}));
+    let mut ribs: Vec<&str> =
+        listed["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).filter(|n| n.starts_with("F4:")).collect();
+    ribs.sort_unstable();
+    assert_eq!(ribs, ["F4:end", "F4:face:14", "F4:start"], "as 0.78.0 names them");
+
+    let cut_back = floor_between_walls(0.0, 0.0, &[[40.0, 16.0], [55.0, 16.0], [55.0, 8.0]]);
+    // The wedge beside the wall is left out: 18 high and 18 * 0.85 wide.
+    let want = 2800.0 - 18.0 * 18.0 * 0.85;
+    let added = slanted_rib_adds(&cut_back, line_past([0.0, 60.0], [40.0, 26.0], -5.0, -6.0), &json!({"extend": true}));
+    assert!((added - want).abs() < 0.01, "{added} against {want}");
+}
+
+/// The corner at the foot of the wall is filled however long the rib's end is: from 100 to 60 over
+/// 150 mm the straight line between two points along the wall and the floor cut 4 mm³ off it.
+#[test]
+fn a_long_rib_fills_the_corner_at_a_slanted_walls_foot() {
+    let outline = [[-20.0, 0.0], [170.0, 0.0], [170.0, 68.0], [150.0, 68.0], [150.0, 8.0], [0.0, 8.0], [0.0, 108.0], [-20.0, 108.0]];
+    let added = slanted_rib_adds(&outline, [[0.0, 108.0], [150.0, 68.0]], &json!({}));
+    assert!((added - 24_000.0).abs() < 0.01, "{added}");
+}
+
+/// Between two round bosses, the part of the first test: the same rib as with the line drawn from edge
+/// to edge, and no sliver at its faces, where the short boss stands 0.02 further off.
+#[test]
+fn a_rib_drawn_short_of_or_into_a_round_boss_fills_out_to_it() {
+    let added = |x: f64, extend: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 180, "width": 60, "height": 8, "corner": [-50, -30, 0], "operation": "new", "body_name": "Body1"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 60, "base": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 25, "height": 26, "base": [105, 0, 0], "operation": "join"}));
+        let before = volume(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+        run(&mut s, "sketch.line", json!({"points": line_past([40.0, 60.0], [80.0, 26.0], 0.0, x - 80.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"thickness": 2, "curves": ["l1"], "extend": extend}));
+        assert_eq!(s.model.state().bodies.len(), 1, "to {x}, extend {extend}");
+        assert!(in_body(&s, "Body1", [80.01, 0.99, 18.0]) && in_body(&s, "Body1", [80.01, -0.99, 18.0]), "to {x}, extend {extend}");
+        volume(&mut s) - before
+    };
+    let edge = added(80.0, false);
+    for (x, extend) in [(70.0, true), (82.0, true), (82.0, false), (90.0, true), (90.0, false)] {
+        let got = added(x, extend);
+        assert!((got - edge).abs() < 0.05, "to {x}, extend {extend}: {got} against {edge}");
+    }
+}
+
 #[test]
 fn emboss_and_deboss_on_a_face() {
     let mut s = Session::default();
@@ -3054,6 +3248,23 @@ fn a_rib_on_a_slanted_wall_saved_by_0_63_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
     run(&mut opened, "edit.undo", json!({}));
     assert!(volume(&mut opened) - saved > 1.0, "{} then {saved}", volume(&mut opened));
+}
+
+/// `rib-short-of-slanted-wall-0.78.0.sc` was saved by SolidCraft 0.78.0: the same bosses, the line
+/// drawn to x = 70 with Extend ends, and the wedge of air beside the short boss. Opened now it keeps
+/// that shape and says it came out differently; Undo shows it filled, by about 275 mm³.
+#[test]
+fn a_rib_short_of_a_slanted_wall_saved_by_0_78_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-short-of-slanted-wall-0.78.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let filled = volume(&mut opened) - saved;
+    assert!((filled - 275.6).abs() < 1.0, "{filled}");
 }
 
 /// This original design was saved by 0.69.0, whose rib used cylinder mesh chords.
