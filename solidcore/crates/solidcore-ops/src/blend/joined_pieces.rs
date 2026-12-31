@@ -126,7 +126,7 @@ fn cuts(body: &Body, order: &Order, edges: &[usize], sizes: &[f64]) -> Result<Ve
         let mut found = Vec::new();
         for (i, e) in edges.iter().enumerate() {
             let Some(&e) = order.edges.get(*e) else {
-                return Ok(Vec::new());
+                return Ok(Ok::<_, Error>(Vec::new()));
             };
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
@@ -142,8 +142,8 @@ fn cuts(body: &Body, order: &Order, edges: &[usize], sizes: &[f64]) -> Result<Ve
                 }
             }
         }
-        Ok(found)
-    })?;
+        Ok(Ok(found))
+    })??;
     Ok(found
         .iter()
         .filter_map(|v| order.vertices.iter().position(|x| x == v))
