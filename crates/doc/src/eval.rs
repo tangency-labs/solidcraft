@@ -1927,7 +1927,9 @@ fn with_largest_fit(
             kernel::KernelError::TooLarge(kernel::with_fit_note(&why, size, largest))
         }
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
-            kernel::KernelError::TooLarge(format!("{why}; {}", kernel::largest_fit_note(size, largest)))
+            let note =
+                if size == "distance" { kernel::api::fit::chamfer_distance_note(&why, largest) } else { kernel::largest_fit_note(size, largest) };
+            kernel::KernelError::TooLarge(format!("{why}; {note}"))
         }
         Ok(kernel::FitSearch {
             found: None,
@@ -17435,7 +17437,7 @@ mod largest_fit_tests {
         assert!(failed.to_string().contains("the blend failed (status 1001): "), "{failed}");
         let sixteen = Some(crate::Expr::new("16 mm"));
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
-        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
+        let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; it builds at ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
     }
 
@@ -20944,26 +20946,34 @@ fn separate_touching(
 
 /// The pairs of `pieces` (positions) that touch though `touches` (the pieces each touches, as
 /// the record says) doesn't list them: their least distance on the exact faces and edges is
-/// within the larger of their record tolerances. A distance only the meshes give is not trusted
-/// to say they touch.
+/// within what makes two places one. A record's tolerance is its intersection tolerance, twice
+/// how far its geometry may stand from the place it stands for, so that is half the larger of the
+/// two, or the kernel's zone tolerance where that is more (never past the record's own): round
+/// faces 0.000015 mm apart are apart, as flat-sided ones are (#39797). A distance only the
+/// meshes give is not trusted to say they touch.
 fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[usize; 2]>> {
     let mut out = Vec::new();
+    let zone = kernel::profiles::zone_tolerance().unwrap_or(0.0);
     for [a, b] in kernel::overlapping_piece_pairs(pieces) {
         if touches.get(a).is_some_and(|t| t.contains(&b)) {
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        if bodies_touch(pa, pb)? {
+        let recorded = pa.tolerance().max(pb.tolerance());
+        if bodies_touch_within(pa, pb, recorded.min(zone.max(recorded / 2.0)))? {
             out.push([a, b]);
         }
     }
     Ok(out)
 }
 
-/// Exact contact within the bodies' record tolerances. Without face
-/// boxes the full closest-face query is needed.
+/// Exact contact within the bodies' record tolerances.
 fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
-    let tol = a.tolerance().max(b.tolerance());
+    bodies_touch_within(a, b, a.tolerance().max(b.tolerance()))
+}
+
+/// Exact contact within `tol`. Without face boxes the full closest-face query is needed.
+fn bodies_touch_within(a: &Body, b: &Body, tol: f64) -> Result<bool> {
     if let Some(touching) = a.touches_within(b, tol)? {
         return Ok(touching);
     }
@@ -42742,7 +42752,7 @@ fn chamfer_with(
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
-                            kernel::ChamferSide::Distance(_) => kernel::scale_fit_note(scale),
+                            kernel::ChamferSide::Distance(_) => kernel::api::fit::built_scale_note(scale),
                             kernel::ChamferSide::Angle(_) => kernel::largest_fit_note("distance", d * scale),
                         };
                         return Err(
@@ -42767,7 +42777,7 @@ fn chamfer_with(
                 let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
                 let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
-                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
+                        kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::api::fit::built_scale_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
                     Ok(kernel::FitSearch {

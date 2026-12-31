@@ -16,6 +16,9 @@
 //! where it lies, so a split one is the piece the reference's point lies on (see
 //! [`locate_level_face_on_body`], #22281). A face whose name was worked out from
 //! geometry, found where the reference's point no longer lies, is reported: only geometry decided.
+//! So is a name that still finds its face or edge while the reference's point lies on another
+//! feature's face or edge now, as when an edit parts again two features' faces a join made one:
+//! the name decides, and the point only says that the reference changed ([`face_at_pick_instead`]).
 //! Saved numbered Project links also have a compatibility check for a whole face that
 //! contains the saved pick and comes directly from its original construction feature.
 //! This check is local to manual sketch projection. A thread alone also finds a round side
@@ -5796,6 +5799,77 @@ pub(crate) fn faces_at_saved_point(body: &ModelBody, p: Vec3) -> Vec<(usize, Vec
     }
     let tolerance = saved_point_tolerance(body);
     (0..body.body.face_count()).filter_map(|face| Some((face, body.body.point_lies_on_face(face, p, tolerance).ok()??))).collect()
+}
+
+/// The face of `body` that a reference's own pick `p` lies on now, when none of the faces its name
+/// found (`found`) holds the pick any more and another feature made that face. `None` otherwise.
+///
+/// A join makes one face of coplanar faces of two features and names it after the first; the
+/// second's name is an alias of it (`history_names`). A pick on the second feature's part saves the
+/// first's name. An edit that parts the two faces again (a taper on one of them) leaves the name on
+/// the first's piece, and the pick on the second's. The name still decides which face the
+/// reference is. This only finds where the pick went, so that the reference can say so. The face
+/// under the pick is the one holding it within the body's own tolerance, decided exactly on the
+/// trimmed faces ([`solidcraft_kernel::Body::face_at_point`]): a face that moved off the point holds
+/// it no more.
+/// A face of the feature that made a found face is never it: a piece of the same face, or a face
+/// of the same feature that an edit moved under the pick, is no sign of a join parted again.
+pub(crate) fn face_at_pick_instead(body: &ModelBody, found: &[usize], p: Vec3) -> Option<usize> {
+    if body.body.is_mesh() || !p.is_finite() || found.is_empty() {
+        return None;
+    }
+    let tolerance = saved_point_tolerance(body);
+    if found.iter().any(|&face| body.body.point_lies_on_face(face, p, tolerance).ok().flatten().is_some()) {
+        return None;
+    }
+    let face = body.body.face_at_point(p).ok().flatten().filter(|face| !found.contains(face))?;
+    let names = face_names(body);
+    let maker = |face: usize| names.get(face).and_then(|name| crate::persistent_name::made_by(name));
+    let there = maker(face)?;
+    found.iter().all(|&named| maker(named).is_some_and(|maker| maker != there)).then_some(face)
+}
+
+/// The edge of `b` that a reference's own pick `near` lies on now, clear of its ends, when the
+/// edge its name found (`found`) no longer runs through the pick and the faces of the edge under
+/// the pick are all made by other features than the faces of `found`. `None` otherwise.
+///
+/// As [`face_at_pick_instead`] for faces: an edge along two features' coplanar faces that a join
+/// made one is named after the first feature's faces. When an edit parts those faces again, the
+/// name finds the first's piece of the edge, and a pick on the second's part lies on the other piece.
+/// The edge under the pick is the one a pick there finds ([`exact_edge_through`]), and it must hold
+/// the pick within the body's own tolerance ([`on_tolerance`]), measured on its exact curve: a pick
+/// reaches farther, and an edge that moved off the point by less than that holds it no more than
+/// the named one does.
+pub(crate) fn edge_at_pick_instead(b: &ModelBody, found: usize, near: Vec3) -> Option<usize> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let lookup = LookupEdges::of(b);
+    if lookup.near(found, near).unwrap_or(true) {
+        return None;
+    }
+    let edge = exact_edge_through(b, near).filter(|&edge| edge != found)?;
+    let holds = solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d <= on_tolerance(b));
+    if !holds {
+        return None;
+    }
+    let names = face_names(b);
+    let makers = |edge: usize| -> Option<std::collections::BTreeSet<u64>> {
+        lookup.faces_of(edge)?.into_iter().map(|face| names.get(face as usize).and_then(|name| crate::persistent_name::made_by(name))).collect()
+    };
+    let (named, there) = (makers(found)?, makers(edge)?);
+    (!named.is_empty() && !there.is_empty() && named.is_disjoint(&there)).then_some(edge)
+}
+
+/// What a reference says when the name it keeps finds a face or edge that no longer holds its pick,
+/// and the pick lies on `other` ([`face_at_pick_instead`], [`edge_at_pick_instead`]): `what` is
+/// `face` or `edge`.
+pub(crate) fn picked_on_another(what: &str, name: &str, other: &str) -> String {
+    format!(
+        "{what} `{}` is no longer where it was picked: the point lies on {what} `{}` now; pick that {what} again if it is the one meant",
+        quoted(name),
+        quoted(other)
+    )
 }
 
 /// The one face a name `model.faces` lists finds, on the body called `body` or, without one, on

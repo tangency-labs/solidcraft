@@ -26,9 +26,9 @@ use crate::schema::edit::{
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
-    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
-    SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
-    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
+    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SameSurfaceParams, SelectAllParams,
+    SelectClearParams, SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams,
+    SelectSetResult, SharpEdgesParams, SharpEdgesResult, SurfaceType, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -152,7 +152,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Delete")
         .contract(&DELETE_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDeleteResult>)
-        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
+        .params("feature: id|name | features: [id|name] | groups: [timeline folder ids] (a folder goes with all its features, joints and nested folders; one undo step; a sketch takes its dependent features with it) ; to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted: [feature ids]; joints?: [joint ids]; groups?: [folder ids deleted]; unchecked?: [names of the features after the marker, not checked]; failing?: [{feature, error}] (later features that worked and now fail); warnings?: [{feature, warning}] (the features whose warning the delete gave, changed or ended: the warning now, null when it ended); failing_joints?: [{joint, name, why}] (joints and mates that solved and now cannot, a lost face or origin)"),
     CommandSpec::new("timeline.rename", "Rename", crate::checked!("timeline.rename", rename))
         .icon("rename")
         .contract(&RENAME_CONTRACT)
@@ -240,7 +240,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&DEPENDENTS_CONTRACT)
         .output(crate::schema::output_schema_for::<TimelineDependentsResult>)
-        .params("feature: id|name → deleted_with_it, would_fail (features), lost_canvases (if any: canvases that take their size and place from a sketch that would go)"),
+        .params("feature: id|name | features: [id|name] (checked as one delete); to_marker?: bool (default false; with the history rolled back, check only the features before the marker) → deleted_with_it, would_fail (features), unchecked (if any: the features after the marker, not checked), lost_canvases (if any: canvases that take their size and place from a sketch that would go)"),
     CommandSpec::new("timeline.suppress", "Suppress Feature", crate::checked!("timeline.suppress", suppress))
         .icon("suppress")
         .contract(&SUPPRESS_CONTRACT)
@@ -333,6 +333,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SAME_LOOK_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
         .params("body?: world body name, face?: face index; defaults to the current body/face selection → selects objects using the resolved appearance"),
+    CommandSpec::new("select.same_surface", "Select Same Surface Type", crate::checked!("select.same_surface", select_same_surface))
+        .icon("select")
+        .noundo()
+        .doc_only()
+        .contract(&SAME_SURFACE_CONTRACT)
+        .output(output_schema_for::<SelectSetResult>)
+        .params("body?: solid or surface body name, face?: face index, kind?: plane | cylinder | cone | sphere | torus | freeform (instead of face); defaults to the selected faces → selects every face of the body on the same kind of surface, as the kernel holds it, never the mesh; freeform is any surface that is none of the other five"),
     CommandSpec::new("select.sharp_edges", "Select Sharp Edges", crate::checked!("select.sharp_edges", select_sharp_edges))
         .icon("select")
         .noundo()
@@ -396,6 +403,7 @@ const SELECT_CLEAR_CONTRACT: TypedContract<SelectClearParams> = TypedContract::n
 const SELECT_ALL_CONTRACT: TypedContract<SelectAllParams> = TypedContract::new();
 const SELECT_INVERT_CONTRACT: TypedContract<SelectInvertParams> = TypedContract::new();
 const SAME_LOOK_CONTRACT: TypedContract<SameLookParams> = TypedContract::new();
+const SAME_SURFACE_CONTRACT: TypedContract<SameSurfaceParams> = TypedContract::new();
 const SHARP_EDGES_CONTRACT: TypedContract<SharpEdgesParams> = TypedContract::new();
 const EDGE_LOOP_CONTRACT: TypedContract<EdgeLoopParams> = TypedContract::new();
 const PARALLEL_EDGES_CONTRACT: TypedContract<ParallelEdgesParams> = TypedContract::new();
@@ -1005,9 +1013,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies);
     let made = made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name);
     s.forget_deleted_bodies(deleted_bodies.into_iter().chain(placed).chain(made).collect());
-    let failing = match &rolled_back {
-        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
-        None => super::newly_failing_features(s, &worked),
+    let (failing, unchecked) = match &rolled_back {
+        Some((before_doc, before)) => {
+            let (broken, unchecked) = newly_broken_as_asked(p, before_doc, before, &s.doc, &s.model);
+            (broken.into_iter().map(|(feature, error)| super::FailingFeature { feature, error }).collect(), unchecked)
+        }
+        None => (super::newly_failing_features(s, &worked), Vec::new()),
     };
     let failing_joints = super::newly_failing_joints(s, &joints_failing);
     let out = TimelineDeleteResult {
@@ -1017,6 +1028,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         failing: (!failing.is_empty()).then_some(failing),
         warnings: Vec::new(),
         failing_joints: Some(failing_joints).filter(|f| !f.is_empty()),
+        unchecked,
         param_warnings: Vec::new(),
     };
     reply(cmd, out)
@@ -3297,6 +3309,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }
+    super::features::check_component_pattern_skips(s, id, &f.kind, &nf.kind, cmd)?;
     // A value the edit gives is checked as one given to the feature's own command (#37974). One the
     // feature was saved with stays as it is, so its other values can still be edited.
     super::features::check_changed_values(&s.doc, &f.kind, &nf.kind, cmd)?;
@@ -4449,6 +4462,98 @@ fn select_same_look(s: &mut Session, p: &Value) -> Result<Value> {
     select_set(s, &json!({"items":items}))
 }
 
+/// The kind of surface face `face` of `body` lies on, as Select Same Surface Type tells them apart:
+/// what the kernel holds the face on, whatever its size, place or radius.
+fn surface_type(body: &crate::kernel::Body, face: usize) -> SurfaceType {
+    use solidcraft_kernel::{FaceSurface, FaceSurfaceKind};
+    match solidcraft_kernel::face_surface_kind(body, face) {
+        FaceSurfaceKind::Analytic(FaceSurface::Plane { .. }) => SurfaceType::Plane,
+        FaceSurfaceKind::Analytic(FaceSurface::Cylinder { .. }) => SurfaceType::Cylinder,
+        FaceSurfaceKind::Analytic(FaceSurface::Cone { .. }) => SurfaceType::Cone,
+        FaceSurfaceKind::Analytic(FaceSurface::Sphere { .. }) => SurfaceType::Sphere,
+        FaceSurfaceKind::Analytic(FaceSurface::Torus { .. }) => SurfaceType::Torus,
+        FaceSurfaceKind::Spline | FaceSurfaceKind::Other => SurfaceType::Freeform,
+    }
+}
+
+/// Select Same Surface Type (#18104): every face of a body on the same kind of surface as a picked
+/// one, or on a named kind. Several selected faces each give their own body and kind.
+fn select_same_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "select.same_surface";
+    if !p.is_object() {
+        return Err(bad(CMD, "the parameters must be an object"));
+    }
+    let request: SameSurfaceParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let state = s.world_state()?;
+    let body_named = |name: &str| {
+        let body = state.body(name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
+        if body.body.is_mesh() {
+            return Err(bad(CMD, format!("`{name}` is a mesh body: its triangles lie on no cylinder, cone or other surface")));
+        }
+        Ok(body)
+    };
+    let kind_of = |name: &str, face: usize| {
+        let body = body_named(name)?;
+        if face >= body.body.face_count() {
+            return Err(bad(CMD, format!("`{name}` has no face {face}")));
+        }
+        Ok(surface_type(&body.body, face))
+    };
+    // The kinds wanted on each body, bodies in name order.
+    let mut wanted: BTreeMap<String, Vec<SurfaceType>> = BTreeMap::new();
+    match (request.body, request.face, request.kind) {
+        (_, Some(_), Some(_)) => return Err(bad(CMD, "give a `face` or a `kind`, not both")),
+        (Some(body), Some(face), None) => {
+            let kind = kind_of(&body, face)?;
+            wanted.insert(body, vec![kind]);
+        }
+        (None, Some(_), None) => return Err(bad(CMD, "name the `body` the face is on")),
+        (Some(body), None, Some(kind)) => {
+            wanted.insert(body, vec![kind]);
+        }
+        (body, None, kind) => {
+            for sel in &s.selection {
+                let (name, picked) = match sel {
+                    Sel::Face { body, index, .. } => (body, Some(*index)),
+                    // A selected body says where to look, not for what.
+                    Sel::Body { name } if kind.is_some() => (name, None),
+                    _ => continue,
+                };
+                if body.as_ref().is_some_and(|b| b != name) {
+                    continue;
+                }
+                let one = match (kind, picked) {
+                    (Some(kind), _) => kind,
+                    (None, Some(face)) => kind_of(name, face)?,
+                    (None, None) => continue,
+                };
+                let kinds = wanted.entry(name.clone()).or_default();
+                if !kinds.contains(&one) {
+                    kinds.push(one);
+                }
+            }
+            if wanted.is_empty() {
+                return Err(bad(CMD, "select a face, or name a `body` and a `face` or `kind`"));
+            }
+        }
+    }
+    let mut items: Vec<Sel> = Vec::new();
+    for (name, kinds) in &wanted {
+        let body = body_named(name)?;
+        let faces: Vec<usize> = (0..body.body.face_count()).filter(|&i| kinds.contains(&surface_type(&body.body, i))).collect();
+        if items.len() + faces.len() > MAX_SELECTION {
+            return Err(bad(CMD, "more than 10,000 faces are of that kind"));
+        }
+        let spots = solidcraft_doc::naming::face_spots(body);
+        // A face with no point to stand for it (a degenerate one) is left out.
+        items.extend(faces.into_iter().filter_map(|index| {
+            let point = spots.get(index)?.as_ref()?.point;
+            point.is_finite().then(|| Sel::Face { body: name.clone(), index, point })
+        }));
+    }
+    select_set(s, &json!({"items": items}))
+}
+
 /// Faces whose normals turn by no more than this many degrees across an edge meet tangentially:
 /// such an edge is never sharp, whatever the threshold.
 const TANGENT_DEG: f64 = 1.0;
@@ -5014,6 +5119,27 @@ pub(super) fn newly_broken_in_history(
     after: &solidcraft_doc::Model,
 ) -> Vec<(String, String)> {
     newly_broken_in_history_with_left_out(before_doc, before, after_doc, after, false)
+}
+
+/// [`newly_broken_in_history`], or with `to_marker` in a delete's `p` only up to the history marker,
+/// and the names of the features after it that this left unchecked: those that build something.
+/// Building them again can take minutes, only to ask about the delete (#6958); moving the marker on
+/// checks them.
+pub(super) fn newly_broken_as_asked(
+    p: &Value,
+    before_doc: &solidcraft_doc::Document,
+    before: &solidcraft_doc::Model,
+    after_doc: &solidcraft_doc::Document,
+    after: &solidcraft_doc::Model,
+) -> (Vec<(String, String)>, Vec<String>) {
+    if let Some(marker) = after_doc.marker
+        && p.get("to_marker").and_then(Value::as_bool) == Some(true)
+        && !only_constraints_changed(before_doc, before, after_doc, after)
+    {
+        let unchecked = after_doc.features.iter().skip(marker).filter(|f| !f.suppressed).map(|f| f.name.clone()).collect();
+        return (newly_broken(before, after, &|_| false), unchecked);
+    }
+    (newly_broken_in_history(before_doc, before, after_doc, after), Vec::new())
 }
 
 fn newly_broken_in_history_with_left_out(
@@ -8249,18 +8375,31 @@ fn keep_end_plate_ends(
 
 fn dependents(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.dependents";
-    let id = feature_id(s, p.get("feature"), cmd)?;
+    let keys = name_or_id_values(cmd, p, "features")?;
+    if keys.is_empty() && p.get("feature").is_none() {
+        // The refusal a missing `feature` has always had.
+        feature_id(s, None, cmd)?;
+    }
+    let ids = keys.iter().chain(p.get("feature")).map(|v| feature_id(s, Some(v), cmd)).collect::<Result<Vec<_>>>()?;
     let mut next = (*s.doc).clone();
-    let gone = next.delete_feature(id)?;
+    let mut gone = Vec::new();
+    for id in &ids {
+        // One may have gone with another already.
+        if next.feature(*id).is_some() {
+            gone.extend(next.delete_feature(*id)?);
+        }
+    }
     // On a copy of the session's model, which shares its evaluation cache (#2678): the features
     // before this one are reused rather than recomputed, and the delete that usually follows
     // finds the ones after it already computed.
     let mut after = s.model.clone();
     after.evaluate(&next);
-    let names = |ids: &[u64]| -> Vec<String> { ids.iter().filter(|x| **x != id).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
-    let broken: Vec<String> = newly_broken_in_history(&s.doc, &s.model, &next, &after).into_iter().map(|(n, _)| n).collect();
+    let names =
+        |all: &[u64]| -> Vec<String> { all.iter().filter(|x| !ids.contains(x)).filter_map(|x| s.doc.feature(*x).map(|f| f.name.clone())).collect() };
+    let (broken, unchecked) = newly_broken_as_asked(p, &s.doc, &s.model, &next, &after);
+    let broken: Vec<String> = broken.into_iter().map(|(n, _)| n).collect();
     let lost_canvases = s.doc.canvases_losing_sketch(&next);
-    reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, lost_canvases, param_warnings: Vec::new() })
+    reply(cmd, TimelineDependentsResult { deleted_with_it: names(&gone), would_fail: broken, unchecked, lost_canvases, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
