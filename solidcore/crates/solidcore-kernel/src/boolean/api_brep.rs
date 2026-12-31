@@ -242,8 +242,8 @@ impl TouchingEdge {
 /// edge), as the tip of a notch has that runs along a face and ends inside it (#38620).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cracks {
-    /// Glued like any other, except at the seam of a closed surface ([`closes_on_itself`]): for a
-    /// cut and an intersect, which can part the solid at the line.
+    /// Glued like any other, at the seam of a closed surface too: for a cut, an intersect and a
+    /// split ([`glue_touching_edges`]), which can part the solid at the line.
     Glued,
     /// Left apart, for a union and every other operation. A union can close the notch's open end,
     /// and the line then ends inside the face at both ends. Of a glued line the merge keeps the
@@ -469,9 +469,8 @@ fn about_circle(
 /// edge or with a copy already glued into it is not glued ([`copy_pairs`]). Returns the number
 /// of edges glued away.
 ///
-/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut and
-/// an intersect (#38620, `cracks`), unless it may be the seam of a closed surface, whose two sides
-/// lie apart in the face's parameters ([`edge_faces`]); that stays as it is. A
+/// A copy with one face on both of its sides (a crack edge) is glued like any other for a cut,
+/// an intersect (#38620) and a split (#41061), `cracks`. A
 /// notch whose tip runs along the bottom face of a block and ends inside it leaves the solid
 /// touching itself along the tip, with the bottom face on both sides of the line: the record
 /// writes one copy used twice by the bottom face and one between the notch's walls. Such copies
@@ -479,6 +478,13 @@ fn about_circle(
 /// joining the two sides, kept them one solid: the walls hung together by one copy and the two
 /// halves of the bottom face by the other. The next cut that took one side away opened the
 /// solid's region to the outside and lost the other side in it.
+///
+/// Two round walls that touch from outside (a hole beside a round cut, #41061) leave each wall on
+/// both sides of the line, so the record writes one copy used twice by the one wall and one used
+/// twice by the other. Either wall can have the seam of its closed surface on the line; the copy
+/// is then the seam, and glues the same: its two uses keep their own trim curves, which lie a
+/// period apart in the face's parameters, as in the body a boolean makes before its record is
+/// written. A seam no other copy runs along is never a pair, and stays as it is.
 ///
 /// The edges are bucketed by their vertex pair; only a bucket of two or more edges has its
 /// pairs compared, so a body without self-touch costs one pass over its edges.
@@ -572,6 +578,23 @@ pub(crate) fn glue_self_touching_edges(
         crate::error::native_failure::<()>(Err(e))?;
     }
     Ok(glue_copies_sharing_ends(k, b, cracks)?.len())
+}
+
+/// Not upstream (#41061): the copies of each line `b` touches itself along glued back into one
+/// edge, a copy with one face on both of its sides too, as a cut's operands are before their
+/// merge (`glue_self_touching_edges`). For a caller that parts a solid with
+/// [`BooleanOperation::Slice`], which leaves such copies apart: the two sides of the line then
+/// hang together by them, and stay one solid where nothing else joins them. Returns the number
+/// of edges glued away. When copies that do not share their end vertices cannot all be glued,
+/// that step is undone and only the copies that share them are glued, which can still change `b`
+/// and count; when that fails too, `b` is left as given and 0 is returned.
+///
+/// # Errors
+///
+/// Those of the topology walk and the coincidence checks, and those of the gluing that stand for
+/// no upstream status (a port defect, a cancellation).
+pub fn glue_touching_edges(k: &mut Kernel, b: &mut Brep) -> Result<usize> {
+    glue_self_touching_edges(k, b, Cracks::Glued)
 }
 
 /// Whether every pair of copies in `needed` ended in one edge: the edges are joined by the
@@ -823,8 +846,7 @@ fn split_end_joins(k: &Kernel, b: &Brep, cracks: Cracks) -> Result<SplitEndJoins
                 if ve == v || wf == w || !coincide(ve, wf) {
                     continue;
                 }
-                let (Some(x), Some(y)) = (copy_of(k, b, e, cracks)?, copy_of(k, b, f, cracks)?)
-                else {
+                let (Some(x), Some(y)) = (copy_of(b, e, cracks)?, copy_of(b, f, cracks)?) else {
                     continue;
                 };
                 if x.kind != y.kind || x.faces.iter().any(|g| y.faces.contains(g)) {
@@ -962,10 +984,8 @@ fn join_root(
 
 /// The shell of an edge's first face use, its faces (each once) and whether it is kept apart, as
 /// [`glue_copies_sharing_ends`] and [`split_end_joins`] both judge a copy. An edge with a face on
-/// both of its sides is, where `cracks` leaves them, and always where that face's surface closes
-/// on itself in a direction or gives no answer.
+/// both of its sides is, where `cracks` leaves them.
 fn edge_faces(
-    k: &Kernel,
     b: &Brep,
     e: EdgeId,
     cracks: Cracks,
@@ -991,53 +1011,15 @@ fn edge_faces(
     }
     faces.sort_unstable();
     // each side of the edge a face lies on holds two of its uses (an edge use and its mate)
-    let mut apart = false;
-    for uses in faces.chunk_by(|x, y| x == y) {
-        if let (Some(&f), true) = (uses.first(), uses.len() > 2) {
-            apart = apart || cracks == Cracks::Left || closes_on_itself(k, b, f)?;
-        }
-    }
+    let apart = cracks == Cracks::Left && faces.chunk_by(|x, y| x == y).any(|uses| uses.len() > 2);
     faces.dedup();
     Ok((shell, faces, apart))
-}
-
-/// Whether the surface of `f` is closed in either direction within the B-rep tolerance; `true`
-/// for a surface that gives no answer.
-///
-/// # Errors
-///
-/// [`SolidError::NotFound`] for a dangling id; a cancelled surface query.
-fn closes_on_itself(k: &Kernel, b: &Brep, f: crate::topology::FaceId) -> Result<bool> {
-    use crate::nurbs::b_spline_surface::p1::SurfParamType;
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(true);
-    };
-    if matches!(
-        surface.kind(),
-        crate::surface::surface::SurfaceKind::Plane(_)
-    ) {
-        return Ok(false);
-    }
-    let tol = Some(b.tolerance());
-    let closed = || -> Result<bool> {
-        let domain = surface.natural_uv_domain_with_nurb(k)?;
-        Ok(surface
-            .is_closed(k, &domain, SurfParamType::U, tol, false)?
-            .0
-            || surface
-                .is_closed(k, &domain, SurfParamType::V, tol, false)?
-                .0)
-    };
-    match closed() {
-        Err(e) if e.is_cancelled() => Err(e),
-        answer => Ok(answer.unwrap_or(true)),
-    }
 }
 
 /// An edge as [`split_end_joins`] compares it with another: its faces and curve kind, `None`
 /// for a wire edge, an edge without a curve or one kept apart, as [`TouchingEdge::may_copy`]
 /// refuses them.
-fn copy_of(k: &Kernel, b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> {
+fn copy_of(b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<TouchingEdge>> {
     let Some(curve) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
     };
@@ -1045,7 +1027,7 @@ fn copy_of(k: &Kernel, b: &Brep, e: EdgeId, cracks: Cracks) -> Result<Option<Tou
     let Some(start) = crate::topology::edge::start_vertex(b, e)? else {
         return Ok(None);
     };
-    let (shell, faces, apart) = edge_faces(k, b, e, cracks)?;
+    let (shell, faces, apart) = edge_faces(b, e, cracks)?;
     Ok((shell.is_some() && !apart).then_some(TouchingEdge {
         edge: e,
         start,
@@ -1111,7 +1093,7 @@ fn glue_copies_sharing_ends(
             continue;
         };
         touch.kind = Some(core::mem::discriminant(curve.kind()));
-        (touch.shell, touch.faces, touch.apart) = edge_faces(k, b, touch.edge, cracks)?;
+        (touch.shell, touch.faces, touch.apart) = edge_faces(b, touch.edge, cracks)?;
     }
     // Whether the two edges' curves are proved within `tol` of each other.
     let coincide = |b: &Brep, x: EdgeId, y: EdgeId| -> Result<bool> {
@@ -1375,60 +1357,60 @@ fn run_merge_boolean_with_driver(
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
     scope.kernel.with_loose_trim_refit(|k| {
-        // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
-        // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
-        // runs once more with a curve meeting such a vertex only within half its tolerance of
-        // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
-        // keeps its result; when the second try fails too, the first error stands.
-        // A failure to prepare it leaves the first try as it is; a cancellation passes up.
-        let second = match second_try(k, &brep1, &brep2, &driver) {
+        // (not upstream, tangency-labs/solidcraft#36787) two round walls that lean apart by a hair
+        // are one wall where both faces reach. Where a boolean of such walls is refused (their
+        // rims can stand farther apart than the merge closes), it runs once more with the walls
+        // apart, and that answer stands: no boolean is lost to taking them as one.
+        let leaning = match leaning_walls_try(k, &brep1, &brep2, &driver) {
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
-        // (not upstream) as the last try, where a grown corner stands beside an edge of the
-        // other operand, with that corner tightened to the gap between them
-        let third = match grown_corner_try(k, &brep1, &brep2, &driver) {
+        // (not upstream) before that, where a grown corner stands beside an edge of the other
+        // operand, with that corner tightened to the gap between them, so that what is built this
+        // way stays the same
+        let corner = match grown_corner_try(k, &brep1, &brep2, &driver) {
             Err(error) if stopped(&error) => return Err(error),
             prepared => prepared.unwrap_or(None),
         };
         let first =
-            merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+            merge_boolean_past_loose_vertices(k, brep1, brep2, operation, options, method, driver);
         let Err(error) = first else {
             return first;
         };
-        if !merged_vertex_reaches(&error) {
-            return Err(error);
-        }
-        if let Some((brep1, brep2, driver)) = second {
+        if let (true, Some((mut brep1, mut brep2, driver))) =
+            (merged_vertex_reaches(&error), corner)
+        {
             k.check_cancelled(OP_BOOLEAN)?;
-            match k.with_loose_vertex_reach(|k| {
-                merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
-            }) {
-                Err(again) if !stopped(&again) => {}
-                built_or_stopped => return built_or_stopped,
-            }
-        }
-        if let Some((mut brep1, mut brep2, driver)) = third {
-            k.check_cancelled(OP_BOOLEAN)?;
-            let tightened = crate::boolean::operand_tolerances::tighten_grown_corners(
+            let again = match crate::boolean::operand_tolerances::tighten_grown_corners(
                 k, &mut brep1, &mut brep2,
-            );
-            let again = match tightened {
-                Ok(false) => return Err(error),
-                Ok(true) => merge_boolean_with_driver_in(
+            ) {
+                Ok(false) => None,
+                Ok(true) => Some(merge_boolean_with_driver_in(
                     k, brep1, brep2, operation, options, method, driver,
-                ),
-                Err(e) => Err(e),
+                )),
+                Err(e) => Some(Err(e)),
             };
             match again {
-                Err(again) if !stopped(&again) => {}
-                built_or_stopped => return built_or_stopped,
+                Some(Err(again)) if !stopped(&again) => {}
+                Some(built_or_stopped) => return built_or_stopped,
+                None => {}
+            }
+        }
+        if let Some((brep1, brep2, driver)) = leaning {
+            if !stopped(&error) {
+                k.check_cancelled(OP_BOOLEAN)?;
+                return k.with_leaning_walls_apart(|k| {
+                    merge_boolean_past_loose_vertices(
+                        k, brep1, brep2, operation, options, method, driver,
+                    )
+                });
             }
         }
         Err(error)
     })
 }
 
+/// Copies of two operands and of the driver, for another try of a boolean.
 type Retry = (Brep, Brep, crate::boolean::merge::p3::DependencyMerge);
 
 fn retry_copies(
@@ -1464,6 +1446,81 @@ fn grown_corner_try(
     retry_copies(brep1, brep2, again).map(Some)
 }
 
+/// Copies of `breps` for a second try of their boolean with
+/// [`Kernel::with_leaning_walls_apart`]; `None` when no face of one shares a leaning wall with a
+/// face of another (or the kernel keeps such walls apart already), so that the try would be the
+/// first one again. For a caller that refuses results by tests of its own, which the second try
+/// inside each boolean here never sees.
+///
+/// # Errors
+///
+/// Those of the faces' surfaces, tolerances and boxes, and of the copies.
+pub fn leaning_walls_copies(k: &Kernel, breps: &[&Brep]) -> Result<Option<Vec<Brep>>> {
+    if !crate::query::face::p1::breps_share_a_leaning_wall(k, breps)? {
+        return Ok(None);
+    }
+    breps
+        .iter()
+        .map(|b| b.clone_standing_for_self_keeping_definitions())
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+/// [`leaning_walls_copies`] of two operands, with a copy of the driver.
+fn leaning_walls_try(
+    k: &Kernel,
+    brep1: &Brep,
+    brep2: &Brep,
+    driver: &crate::boolean::merge::p3::DependencyMerge,
+) -> Result<Option<Retry>> {
+    let Some(again) = driver.unstarted_copy() else {
+        return Ok(None);
+    };
+    let copies = leaning_walls_copies(k, &[brep1, brep2])?;
+    Ok(copies
+        .and_then(|c| <[Brep; 2]>::try_from(c).ok())
+        .map(|[a, b]| (a, b, again)))
+}
+
+/// [`merge_boolean_with_driver_in`], with a second try past loose vertices.
+fn merge_boolean_past_loose_vertices(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    // (not upstream, tangency-labs/solidcraft#24694) a boolean refused because a merged
+    // vertex would reach a vertex it does not bound, on an operand with a loose vertex,
+    // runs once more with a curve meeting such a vertex only within half its tolerance of
+    // its edges' ends too (`Caches::loose_vertex_reach`). Every boolean that builds today
+    // keeps its result; when the second try fails too, the first error stands.
+    // A failure to prepare it leaves the first try as it is; a cancellation passes up.
+    let second = match second_try(k, &brep1, &brep2, &driver) {
+        Err(error) if stopped(&error) => return Err(error),
+        prepared => prepared.unwrap_or(None),
+    };
+    let first = merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver);
+    let Err(error) = first else {
+        return first;
+    };
+    let Some((brep1, brep2, driver)) = second else {
+        return Err(error);
+    };
+    if !merged_vertex_reaches(&error) {
+        return Err(error);
+    }
+    k.check_cancelled(OP_BOOLEAN)?;
+    match k.with_loose_vertex_reach(|k| {
+        merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
+    }) {
+        Err(again) if !stopped(&again) => Err(error),
+        built_or_stopped => built_or_stopped,
+    }
+}
+
 /// Copies of the operands and of the driver for a second try with
 /// [`Kernel::with_loose_vertex_reach`]; `None` when neither operand has a loose vertex.
 ///
@@ -1487,8 +1544,10 @@ fn second_try(
     retry_copies(brep1, brep2, again).map(Some)
 }
 
-/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit.
-fn stopped(error: &SolidError) -> bool {
+/// Whether `error`, or an error it comes from, is a cancellation or a spent work limit: no
+/// second try follows one.
+#[must_use]
+pub fn stopped(error: &SolidError) -> bool {
     std::iter::successors(Some(error), |e| e.cause())
         .any(|e| e.is_cancelled() || matches!(e, SolidError::OutOfFuel { .. }))
 }
@@ -1932,6 +1991,38 @@ pub fn first_on_boundary(
         }
     }
     Ok(None)
+}
+
+/// Not upstream: whether each of `points`, each with its tolerance, can lie on a face of `b`
+/// that bounds material: `false` only where one of them lies on none. A point with a vertex of
+/// `b` beside it lies there; one without is looked for on the faces ([`first_on_boundary`]),
+/// which fires no ray, and after a few such found there the rest are taken to lie there too.
+///
+/// # Errors
+///
+/// A cancellation; a read of the B-rep.
+pub fn can_hold_all(k: &Kernel, b: &Brep, points: &[(crate::math::Point3, f64)]) -> Result<bool> {
+    const LOOKED_FOR: usize = 8;
+    let mut vertices = Vec::new();
+    for &v in b.vertex_list() {
+        vertices.push(b.vertex(v)?.point);
+    }
+    vertices.sort_by(|p, q| p.x.total_cmp(&q.x));
+    let at_a_vertex = |&(at, tol): &(crate::math::Point3, f64)| {
+        let from = vertices.partition_point(|p| p.x < at.x - tol);
+        let near = vertices.get(from..).unwrap_or_default().iter();
+        near.take_while(|p| p.x <= at.x + tol)
+            .any(|p| p.distance(at) <= tol)
+    };
+    for &alone in points.iter().filter(|p| !at_a_vertex(p)).take(LOOKED_FOR) {
+        match first_on_boundary(k, b, &[alone]) {
+            Ok(None) => return Ok(false),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // (a read that fails is no evidence)
+            Ok(Some(_)) | Err(_) => {}
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream: the post-condition of the union, intersection or difference of two manifold
