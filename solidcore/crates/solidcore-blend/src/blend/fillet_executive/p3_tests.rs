@@ -826,6 +826,8 @@ fn state() -> FilletExecutive<Handle> {
         concave_overflow_trim: true,
         end_rim_trim: false,
         passed_end_rim: false,
+        upright_openings: UprightOpenings::WallByWall,
+        passed_an_opening: false,
         keep_edges: true,
         rolled_past_a_rim: false,
         split_ends_at_notches: false,

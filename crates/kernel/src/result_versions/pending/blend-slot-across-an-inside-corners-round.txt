@@ -1,0 +1,1 @@
+blend: an inside corner's round that ends on two unlike chamfers is built where an upright slot or pocket crosses it, where it was refused or made at a smaller size (#42115)
