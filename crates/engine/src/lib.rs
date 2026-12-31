@@ -6502,6 +6502,7 @@ impl Session {
                 || self.doc.differs_only_in_browser(&before.doc)
                 || self.doc.differs_only_in_user_parameter_groups(&before.doc)
                 || self.doc.differs_only_in_drawings(&before.doc)
+                || self.doc.differs_only_in_measurements(&before.doc)
                 || self.doc.differs_only_in_sketch_colors(&before.doc)
                 || self.sections_only_change(&before.doc)
                 || self.cable_routes_only_change(&before.doc))

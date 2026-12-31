@@ -1001,6 +1001,33 @@ fn a_kept_measurement_never_takes_a_converted_body_that_left_from_another_placem
     assert_eq!(numbers(&mut s)[0], (None, "lost".to_string()), "volume {volume}");
 }
 
+/// Where a label stands changes no geometry and moves no part.
+#[test]
+fn moving_a_kept_label_neither_evaluates_the_design_nor_solves_its_joints() {
+    let mut s = plate_pin_and_stop();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Pin"]}));
+    assert_eq!(made["components"].as_array().map(Vec::len), Some(2));
+    run(&mut s, "joint.create", json!({"type": "rigid", "a": {"face": [5, 5, 10]}, "b": {"face": [20, 20, 15]}}));
+    let volume = numbers(&mut s)[0].0.unwrap();
+    let id = s.doc.measurements[0].id;
+    let (model, world) = (s.model.state(), s.world_state().unwrap());
+    super::super::joints::solve_counts::take();
+    for params in [
+        json!({"measurement": id, "visible": true}),
+        json!({"measurement": id, "visible": true, "position": [0.2, 0.7]}),
+        json!({"measurement": id, "visible": false}),
+    ] {
+        run(&mut s, "measurement.callout", params);
+        assert!(std::sync::Arc::ptr_eq(&world, &s.world_state().unwrap()), "the placed parts are kept as they are");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.measurements[0].show_callout);
+    assert_numbers(&mut s, &[volume]);
+    assert!(std::sync::Arc::ptr_eq(&model, &s.model.state()));
+    assert_eq!(super::super::joints::solve_counts::take(), (0, 0));
+}
+
 /// Bodies made into components keep the measurements kept before.
 #[test]
 fn a_kept_measurement_survives_its_bodies_becoming_components() {
