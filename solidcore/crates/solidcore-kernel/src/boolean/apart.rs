@@ -22,12 +22,14 @@
 //! with a face no solid region's shell uses, is proved apart from nothing, and so is one whose
 //! walk fails anywhere: a failed proof only sends the pair to the boolean. Two B-reps are proved
 //! apart when every shell box of one lies farther than the larger of the two B-reps'
-//! intersection tolerances from every shell box of the other. A solid region's material lies
-//! within its outer shell's box, so neither solid then holds a point of the other, and the margin
+//! intersection tolerances from every shell box of the other, or, where two of the boxes come
+//! nearer, the two shells lie that far apart along a direction of their own
+//! ([`crate::boolean::apart_across`]). A solid region's material lies within its outer shell's
+//! hull, so neither solid then holds a point of the other, and the margin
 //! is at least four times the intersection tolerance a boolean of the two works at (half the
 //! smaller B-rep tolerance at most, `MergeState::with_breps`). The boxes of the shells' vertices
-//! lie inside the shell boxes, so where they come within the margin the B-reps are not apart,
-//! and no face box is computed.
+//! lie inside the shell boxes, so where they come within the margin and the vertices do so along
+//! every direction tried, the B-reps are not proved apart, and no face box is computed.
 //!
 //! | Rust | Upstream |
 //! |------|----------|
@@ -35,16 +37,24 @@
 //!
 //! Deviations: not upstream.
 
+use crate::boolean::apart_across::{apart_across, Side};
 use crate::boolean::api_brep::{glue_self_touching_edges, Cracks};
-use crate::error::Result;
+use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::error::{Result, SolidError};
+use crate::geom::context::{with_mark_lock, ALL_MARKS};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::query::face::p1::{probe, proved_face_box};
-use crate::topology::shell::ShellType;
-use crate::topology::{vertex, Brep, FaceId};
+use crate::surface::surface::p2::{Surface, SurfaceKind};
+use crate::topology::edgeuse::p1 as edgeuse;
+use crate::topology::face::p2 as face;
+use crate::topology::shell::{shell_set_faceuses, ShellMembers, ShellType};
+use crate::topology::topology_traverser::{collect_faces, faceuse_traversal, Marks};
+use crate::topology::{loopuse, vertex, Brep, FaceId};
+use std::collections::{BTreeMap, BTreeSet};
 
-const OP: &str = "boolean::apart";
+pub(super) const OP: &str = "boolean::apart";
 
 /// The union of solids `a` and `b` (consumed), or both handed back (boxed: a B-rep is large).
 #[derive(Debug)]
@@ -62,7 +72,8 @@ pub enum Apart {
 /// which an entity of a finer second operand would sit below, where a boolean reconciles them),
 /// both closed manifold solids (the test a boolean takes its manifold path by, on the operands
 /// glued, as the boolean makes it), and every shell box of each farther from every shell box of
-/// the other than the larger of their intersection tolerances. Then `b`'s topology is copied
+/// the other than the larger of their intersection tolerances, or the two shells that far apart
+/// along a direction of their own. Then `b`'s topology is copied
 /// into `a` (`MergeBrep`, as a list boolean merges its list operand: its regions but the infinite
 /// one, which becomes `a`'s, its shells, faces, edges and vertices with their geometry and
 /// attributes), and the union's tail runs: solid and void regions set again by nesting, each
@@ -79,29 +90,139 @@ pub fn union_if_apart(k: &mut Kernel, mut a: Brep, mut b: Brep) -> Result<Apart>
     k.check_cancelled(OP)?;
     glue_self_touching_edges(k, &mut a, Cracks::Left)?;
     glue_self_touching_edges(k, &mut b, Cracks::Left)?;
-    if !proved_apart(k, &a, &b)? {
-        return Ok(Apart::NotProved(Box::new(a), Box::new(b)));
+    match proved_apart(k, &a, &b)? {
+        Proof::None => return Ok(Apart::NotProved(Box::new(a), Box::new(b))),
+        Proof::Boxes => {}
+        Proof::Across => list_as_copied(k, &mut b)?,
     }
     k.work_counters.add_apart_union();
     side_by_side(k, &mut a, &b)?;
     Ok(Apart::United(Box::new(a)))
 }
 
+/// How two solids are proved apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Proof {
+    /// Not at all.
+    None,
+    /// By their shells' boxes alone.
+    Boxes,
+    /// By a direction of their own, for some two shells.
+    Across,
+}
+
+/// Puts the faces, edges and vertices of `b` in the order in which a boolean copies them into its
+/// first operand, so the union side by side of two solids a boolean used to unite lists them as
+/// that one did: each piece from its first listed face on, over the edges ([`collect_faces`]), its
+/// shell inside `b` from its last face on, over the edges ([`faceuse_traversal`]), and
+/// each face's vertices and edges as they come round its loops, seen from outside `b`
+/// (`make_faceuse_with`). The trims of straight edges on planes go, as a boolean's copy does not
+/// carry them over either: they are the edge's ends projected onto the plane, made where they are
+/// first read.
+///
+/// # Errors
+/// A cancellation; those of the walk, for a `b` that does not hold together.
+fn list_as_copied(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    let outside = b.infinite_region();
+    // a face's uses: the one outside `b` first, where only one is
+    let uses = |b: &Brep, f: FaceId| {
+        let (Some(one), Some(two)) = face::faceuses(b, f)? else {
+            return Ok(None);
+        };
+        let out = |u| Ok::<_, SolidError>(edgeuse::faceuse_region(b, u)? == outside);
+        Ok::<_, SolidError>(Some(if out(two)? && !out(one)? {
+            (two, one)
+        } else {
+            (one, two)
+        }))
+    };
+    let (mut faces, mut turns) = (Vec::new(), Vec::new());
+    with_mark_lock(k, ALL_MARKS, |k, mark| {
+        let mut marks = Marks::default();
+        for &f in b.face_list() {
+            k.check_cancelled(OP)?;
+            let mut piece = Vec::new();
+            collect_faces(k, b, &mut marks, Some(f), mark, &mut piece, None, None)?;
+            // the piece's shell closes with its last face, and is walked from there
+            if let Some((_, inside)) = piece.last().map(|&f| uses(b, f)).transpose()?.flatten() {
+                let mut walked = Vec::new();
+                faceuse_traversal(k, b, &mut marks, inside, mark, Some(&mut walked))?;
+                turns.append(&mut walked);
+            }
+            faces.append(&mut piece);
+        }
+        Ok(())
+    })??;
+    let (mut edges, mut vertices, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
+    for &f in &faces {
+        let Some((seen, inside)) = uses(b, f)? else {
+            continue;
+        };
+        turns.extend([seen, inside]);
+        let surface = b.face(f)?.surface.as_ref().map(Surface::kind);
+        let plane = matches!(surface, Some(SurfaceKind::Plane(_)));
+        for l in edgeuse::faceuse_loopuses(b, seen, false, None)? {
+            for u in loopuse::vertexuses(b, l, None)?.into_iter().flatten() {
+                vertices.extend(b.vertexuse(u)?.vertex);
+            }
+            for u in loopuse::edgeuses(b, l, None, None)? {
+                let Some(e) = edgeuse::edge(b, u)? else {
+                    continue;
+                };
+                edges.push(e);
+                let curve = b.edge(e)?.curve.as_ref().map(Curve::kind);
+                if plane && matches!(curve, Some(CurveKind::Line(_))) {
+                    dropped.push(u);
+                }
+            }
+        }
+    }
+    for u in dropped {
+        edgeuse::set_uv_trim_curve(b, u, edgeuse::UvTrimCurveArg::Null, 0.0, true, None)?;
+    }
+    let mut place = BTreeMap::new();
+    for (n, u) in turns.into_iter().enumerate() {
+        place.entry(u).or_insert(n);
+    }
+    let shells: Vec<_> = b.shells().ids().collect();
+    for s in shells {
+        let ShellMembers::Faceuses(mut uses) = b.shell(s)?.members.clone() else {
+            continue;
+        };
+        uses.sort_by_key(|u| place.get(u).copied());
+        shell_set_faceuses(b, s, uses)?;
+    }
+    let (edges, vertices) = (
+        met_first(&edges, b.edge_list()),
+        met_first(&vertices, b.vertex_list()),
+    );
+    b.set_face_list(faces)?;
+    b.set_edge_list(edges)?;
+    b.set_vertex_list(vertices)
+}
+
+/// Each of `met` where it first comes, then those of `all` not in it.
+fn met_first<I: Copy + Ord>(met: &[I], all: &[I]) -> Vec<I> {
+    let mut seen = BTreeSet::new();
+    let both = met.iter().chain(all).copied();
+    both.filter(|&i| seen.insert(i)).collect()
+}
+
 /// Whether solids `a` and `b` are proved apart ([`union_if_apart`]'s conditions after the
-/// gluing). Any failure of the proof gives `false`.
+/// gluing). Any failure of the proof gives [`Proof::None`].
 ///
 /// # Errors
 /// A cancellation.
-fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
+fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<Proof> {
     let manifold = |x: &Brep| probe(crate::topology::brep::p2::is_manifold_solid(x));
     if a.tolerance().partial_cmp(&b.tolerance()) != Some(core::cmp::Ordering::Equal)
         || manifold(a)? != Some(true)
         || manifold(b)? != Some(true)
     {
-        return Ok(false);
+        return Ok(Proof::None);
     }
     let (Some(ours), Some(theirs)) = (solid_shell_faces(k, a)?, solid_shell_faces(k, b)?) else {
-        return Ok(false);
+        return Ok(Proof::None);
     };
     let margin = brep_xsect_tol_3d(k, a, SmallTopoType::NormalSize).max(brep_xsect_tol_3d(
         k,
@@ -110,39 +231,65 @@ fn proved_apart(k: &Kernel, a: &Brep, b: &Brep) -> Result<bool> {
     ));
     // every vertex lies in its shell's box: vertex boxes within the margin rule it out cheaply
     let (Some(near), Some(far)) = (vertex_boxes(a, &ours)?, vertex_boxes(b, &theirs)?) else {
-        return Ok(false);
+        return Ok(Proof::None);
     };
-    if !all_apart(k, &near, &far, margin)? {
-        return Ok(false);
+    // each pair of shells whose boxes come together may still be apart across a direction of its own
+    let (mut ours_across, mut theirs_across) = (Side::new(a, &ours), Side::new(b, &theirs));
+    if near.len() == ours.len() && far.len() == theirs.len() {
+        // (a shell without vertices has no vertex box, and the boxes no longer name the shells)
+        let open = all_apart(k, &near, &far, margin, |i, j| {
+            let pair = ((&mut ours_across, i), (&mut theirs_across, j));
+            apart_across(k, pair.0, pair.1, margin, false)
+        })?;
+        if !open {
+            return Ok(Proof::None);
+        }
     }
     let (Some(near), Some(far)) = (shell_boxes(k, a, &ours)?, shell_boxes(k, b, &theirs)?) else {
-        return Ok(false);
+        return Ok(Proof::None);
     };
-    all_apart(k, &near, &far, margin)
+    let mut proof = Proof::Boxes;
+    let apart = all_apart(k, &near, &far, margin, |i, j| {
+        proof = Proof::Across;
+        let pair = ((&mut ours_across, i), (&mut theirs_across, j));
+        apart_across(k, pair.0, pair.1, margin, true)
+    })?;
+    Ok(if apart { proof } else { Proof::None })
 }
 
-/// Whether every box of `ours` lies farther than `margin` from every box of `theirs`: the boxes
-/// swept together along x, so only boxes whose x ranges come within `margin` are compared.
+/// Whether every box of `ours` lies farther than `margin` from every box of `theirs`, or, where
+/// two do not, `otherwise` holds of their places in the two lists: the boxes swept together along
+/// x, so only boxes whose x ranges come within `margin` are compared.
 ///
 /// # Errors
-/// A cancellation, polled once per box of the sweep.
-fn all_apart(k: &Kernel, ours: &[Extent3d], theirs: &[Extent3d], margin: f64) -> Result<bool> {
-    // each box with its side (`theirs` or not), by least x
-    let mut order: Vec<(bool, &Extent3d)> = ours
+/// A cancellation, polled once per box of the sweep; those of `otherwise`.
+fn all_apart(
+    k: &Kernel,
+    ours: &[Extent3d],
+    theirs: &[Extent3d],
+    margin: f64,
+    mut otherwise: impl FnMut(usize, usize) -> Result<bool>,
+) -> Result<bool> {
+    // each box with its side (`theirs` or not) and its place there, by least x
+    let mut order: Vec<(bool, usize, &Extent3d)> = ours
         .iter()
-        .map(|x| (false, x))
-        .chain(theirs.iter().map(|x| (true, x)))
+        .enumerate()
+        .map(|(i, x)| (false, i, x))
+        .chain(theirs.iter().enumerate().map(|(j, x)| (true, j, x)))
         .collect();
-    order.sort_by(|p, q| p.1.min().x.total_cmp(&q.1.min().x));
-    for (n, &(side, a)) in order.iter().enumerate() {
+    order.sort_by(|p, q| p.2.min().x.total_cmp(&q.2.min().x));
+    for (n, &(side, i, a)) in order.iter().enumerate() {
         k.check_cancelled(OP)?;
-        for &(other, b) in order.iter().skip(n + 1) {
+        for &(other, j, b) in order.iter().skip(n + 1) {
             // sorted by least x: no later box comes within `margin` of `a`
             if b.min().x > a.max().x + margin {
                 break;
             }
             if side != other && !a.are_disjoint(b, margin) {
-                return Ok(false);
+                let (i, j) = if side { (j, i) } else { (i, j) };
+                if !otherwise(i, j)? {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -160,7 +307,7 @@ fn all_apart(k: &Kernel, ours: &[Extent3d], theirs: &[Extent3d], margin: f64) ->
 fn solid_shell_faces(k: &Kernel, b: &Brep) -> Result<Option<Vec<Vec<FaceId>>>> {
     let infinite = b.infinite_region();
     let mut shells = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (id, region) in b.regions().iter() {
         if Some(id) == infinite {
             continue;
@@ -252,6 +399,130 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
         boxes.push(held);
     }
     Ok(Some(boxes))
+}
+
+/// A box round each of `groups` (faces of `b`), for finding the groups that may touch, and
+/// whether two groups touch at a face of each. Two groups whose boxes are disjoint lie farther
+/// apart than `b`'s intersection tolerance. `None` for a group with a face that has no such box
+/// ([`proved_face_box`]): it may touch any other. To find faces that touch, such a face counts with
+/// the box of its vertices.
+///
+/// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
+/// torus, and their boxes have more than a line in common. Faces on other surfaces are not
+/// compared.
+///
+/// # Errors
+/// A cancellation; those of comparing two faces.
+pub fn group_boxes(
+    k: &Kernel,
+    b: &Brep,
+    groups: &[Vec<FaceId>],
+) -> Result<(Vec<Option<Extent3d>>, bool)> {
+    let margin = brep_xsect_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut scratch = None;
+    let mut boxes = Vec::new();
+    // the faces with a box each, by group
+    let mut boxed: Vec<Vec<(FaceId, Extent3d)>> = Vec::new();
+    for faces in groups {
+        let mut held = Extent3d::new();
+        let mut own = Vec::new();
+        let mut proved = true;
+        for &f in faces {
+            k.check_cancelled(OP)?;
+            if let Some(x) = proved_face_box(k, b, f, &mut scratch)? {
+                held = held.union(&x);
+                own.push((f, x));
+                continue;
+            }
+            proved = false;
+            for x in vertex_boxes(b, &[vec![f]])?.unwrap_or_default() {
+                own.push((f, x));
+            }
+        }
+        held.expand_absolute(margin);
+        boxes.push((proved && !own.is_empty() && !held.has_negative_volume()).then_some(held));
+        boxed.push(own);
+    }
+    let near = |i: usize, j: usize| {
+        boxes_meet(
+            boxes.get(i).and_then(Option::as_ref),
+            boxes.get(j).and_then(Option::as_ref),
+        )
+    };
+    for (i, ours) in boxed.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (j, theirs) in boxed.iter().enumerate().skip(i + 1) {
+            if !near(i, j) {
+                continue;
+            }
+            for (f, at) in ours {
+                for (g, beside) in theirs {
+                    if more_than_a_line(at, beside, margin) && faces_touch(k, b, *f, *g)? {
+                        return Ok((boxes, true));
+                    }
+                }
+            }
+        }
+    }
+    Ok((boxes, false))
+}
+
+/// Whether two groups may touch by their boxes of [`group_boxes`]: one without a box may.
+#[must_use]
+pub fn boxes_meet(a: Option<&Extent3d>, b: Option<&Extent3d>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => !a.are_disjoint(b, 0.0),
+        _ => true,
+    }
+}
+
+/// How far two volumes of one body, measured in two ways, may differ, relative to the larger.
+const SAME_VOLUME: f64 = 1e-5;
+
+/// Whether two volumes of one body, measured in two ways, are the same.
+#[must_use]
+pub fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_VOLUME * a.abs().max(b.abs())
+}
+
+/// The volume two solids of volumes `a` and `b` have in common where their union holds `union`,
+/// and whether that is all of the smaller. A union that dropped the smaller whole looks the same.
+#[must_use]
+pub fn in_common(a: f64, b: f64, union: f64) -> (f64, bool) {
+    let common = a + b - union;
+    (common, common >= a.min(b) * (1.0 - SAME_VOLUME))
+}
+
+/// Whether two boxes come within `margin` of each other and have more in common than that along
+/// two axes.
+fn more_than_a_line(a: &Extent3d, b: &Extent3d, margin: f64) -> bool {
+    let (p, q) = (a.min(), a.max());
+    let (r, s) = (b.min(), b.max());
+    let common = [
+        q.x.min(s.x) - p.x.max(r.x),
+        q.y.min(s.y) - p.y.max(r.y),
+        q.z.min(s.z) - p.z.max(r.z),
+    ];
+    // the boxes are grown by the faces' tolerances
+    common.iter().all(|&c| c > -margin) && common.iter().filter(|&&c| c > 10.0 * margin).count() > 1
+}
+
+/// Whether `f` and `g` lie on one plane and face each other, or lie on one curved analytic
+/// surface.
+fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
+    use crate::boolean::merge::coincident_edges::{
+        faces_back_to_back_coincident, same_analytic_faces_coincide,
+    };
+    use crate::surface::surface::SurfaceKind;
+    let flat = matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
+    if flat {
+        faces_back_to_back_coincident(k, b, f, g)
+    } else {
+        same_analytic_faces_coincide(k, b, f, b, g)
+    }
 }
 
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified

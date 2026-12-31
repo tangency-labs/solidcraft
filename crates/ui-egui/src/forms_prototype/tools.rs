@@ -54,12 +54,14 @@ pub(super) struct EdgePick {
     whole_loop: bool,
 }
 
-/// Insert Point is on, and the Form's symmetry keeps it from inserting anything.
+/// Insert Point is on, and the Form's circular symmetry keeps it from inserting anything. With
+/// mirror symmetry it inserts the mirrored chain too.
 fn needs_symmetry_off(app: &SolveApp) -> bool {
-    app.forms_prototype.tools.mode == Mode::Points && app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry.is_some())
+    app.forms_prototype.tools.mode == Mode::Points
+        && app.session.forms_prototype.as_ref().and_then(|form| form.symmetry.as_ref()).is_some_and(|symmetry| symmetry.circular.is_some())
 }
 
-/// Says that Insert Point needs symmetry off, and scrolls the card to the button that does it: the
+/// Says that Insert Point needs circular symmetry off, and scrolls the card to the button that does it: the
 /// message there pushes it below the fold.
 fn refuse_symmetry(app: &mut SolveApp) {
     app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
@@ -269,20 +271,20 @@ fn paint_preview(app: &SolveApp, ui: &egui::Ui, proj: &Proj) {
         }
     }
 }
-pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate::navigation::CameraInput) {
-    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        cancel(app);
-        return;
+/// The insert tool's own keys, from the global shortcuts: so none typed into a text field or the
+/// command search, or answering a question card, reaches the tool.
+pub(super) fn key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key) -> bool {
+    match key {
+        egui::Key::Escape => cancel(app),
+        egui::Key::M if !loop_position::at_cursor(app) => app.forms_prototype.tools.axis = 1 - app.forms_prototype.tools.axis,
+        egui::Key::Enter if app.forms_prototype.tools.mode == Mode::Points => commit_chain(app, ctx),
+        _ => return false,
     }
+    true
+}
+pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate::navigation::CameraInput) {
     curve::tick(app, ui.ctx());
     loop_position::tick(app, ui);
-    if !loop_position::at_cursor(app) && ui.input(|i| i.key_pressed(egui::Key::M)) {
-        app.forms_prototype.tools.axis = 1 - app.forms_prototype.tools.axis;
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::Enter)) && app.forms_prototype.tools.mode == Mode::Points {
-        commit_chain(app, ui.ctx());
-        return;
-    }
     let pos = input.hover.filter(|_| input.inside && input.mode.is_none());
     if app.forms_prototype.tools.mode == Mode::Points {
         let point = pos.and_then(|pos| curve::point(app, ui.ctx(), proj, pos, input.primary_pressed));
@@ -989,11 +991,72 @@ mod tests {
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
     }
+    /// M, Enter and Escape are Insert Point's own keys only while nothing else has the keyboard: not
+    /// while they are typed into the command search, nor when they answer a question card.
     #[test]
-    fn insert_point_on_a_symmetric_form_offers_to_turn_symmetry_off_before_any_pick() {
+    fn insert_point_takes_no_keys_from_the_command_search_or_a_question_card() {
+        let points = |h: &mut crate::scenario::Harness| {
+            h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+            look_down(h);
+            settled_click(h, "forms_insert_points");
+            until(h, "the edge curves", curves::current);
+            // The middles of the two opposite edges of one face.
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            let picks: Vec<_> =
+                curves::ready(&h.app).unwrap().unwrap().iter().map(|c| c.at(0.5).unwrap()).filter(|p| (p.x + 10.0).abs() < 2.0).collect();
+            for p in picks {
+                curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(p).unwrap(), true);
+            }
+            h.frames(3);
+            assert_eq!(h.app.forms_prototype.tools.chain.len(), 2);
+        };
+        let form = |h: &crate::scenario::Harness| h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].clone();
+        let key = |h: &mut crate::scenario::Harness, key: &str| {
+            h.step(&json!({"key": key})).unwrap();
+            crate::forms_prototype::settle(h);
+            h.frames(5);
+        };
+
+        for pressed in ["M", "Enter", "Escape"] {
+            let mut h = crate::scenario::Harness::new();
+            points(&mut h);
+            let before = form(&h);
+            key(&mut h, "S");
+            assert!(crate::shortcut_box::open_here(&h.app), "the command search is open");
+            key(&mut h, pressed);
+            assert_eq!(h.app.forms_prototype.tools.axis, 0, "{pressed} in the search box");
+            assert_eq!(h.app.forms_prototype.tools.chain.len(), 2, "{pressed} in the search box keeps the points");
+            assert!(h.app.forms_prototype.tools.mode == Mode::Points, "{pressed} in the search box keeps the tool");
+            assert_eq!(form(&h), before, "{pressed} in the search box inserts nothing");
+        }
+        for pressed in ["M", "Enter", "Escape"] {
+            let mut h = crate::scenario::Harness::new();
+            points(&mut h);
+            let before = form(&h);
+            crate::documents::request_quit(&mut h.app);
+            h.frames(3);
+            assert!(h.app.docs.quitting.is_some(), "the question is up");
+            key(&mut h, pressed);
+            assert_eq!(h.app.forms_prototype.tools.axis, 0, "{pressed} at the card");
+            assert_eq!(h.app.forms_prototype.tools.chain.len(), 2, "{pressed} at the card keeps the points");
+            assert_eq!(form(&h), before, "{pressed} at the card inserts nothing");
+        }
+        // With the keyboard free they work as before.
+        let mut h = crate::scenario::Harness::new();
+        points(&mut h);
+        let undo = form(&h).as_u64().unwrap();
+        key(&mut h, "M");
+        assert_eq!(h.app.forms_prototype.tools.axis, 1);
+        key(&mut h, "Enter");
+        until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+    }
+    #[test]
+    fn insert_point_on_a_circular_form_offers_to_turn_symmetry_off_before_any_pick() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
-        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        // A half turn about Z carries the sheet onto itself.
+        h.app.run("form.prototype.make_circular", json!({"axis":2,"sectors":2})).unwrap();
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().circular.is_some());
         look_down(&mut h);
         settled_click(&mut h, "forms_insert_points");
         let handle = crate::scenario::handle_at;
@@ -1017,7 +1080,56 @@ mod tests {
         assert!(handle("forms_commit_chain").is_some());
         // One undo step, like the row under More.
         h.app.run("edit.undo", json!({})).unwrap();
-        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_some());
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().circular.is_some());
+    }
+    /// A chain across the left face of a 40 x 20 mm sheet mirrored about YZ: its image crosses the right face.
+    #[test]
+    fn insert_point_with_mirror_symmetry_picks_and_inserts_the_mirrored_chain_without_the_symmetry_button() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        let handle = crate::scenario::handle_at;
+        assert!(handle("forms_symmetry_off").is_none(), "mirror symmetry stays on");
+        assert!(handle("forms_commit_chain").is_some());
+        assert!(!h.app.forms_prototype.tools.reveal_options);
+        settled_until(&mut h, "the edge curves", curves::current);
+        let undo = h.app.session.forms_prototype.as_ref().unwrap().inspect()["undo"].as_u64().unwrap();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        // The middles of the left face's top and bottom edges.
+        let prepared = curves::ready(&h.app).unwrap().unwrap().to_vec();
+        let middles: Vec<_> = prepared.iter().map(|c| c.at(0.5).unwrap()).filter(|p| p.x < -1.0 && p.y.abs() > 5.0).collect();
+        assert_eq!(middles.len(), 2, "{middles:?}");
+        for middle in middles {
+            curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(middle).unwrap(), true);
+        }
+        assert_eq!(h.app.forms_prototype.tools.chain.len(), 2, "both picks are collected: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|(message, _, _)| message != tr!("forms.insert.symmetry_on")));
+        commit_chain(&mut h.app, &egui::Context::default());
+        settled_until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+        let form = h.app.session.forms_prototype.as_ref().unwrap();
+        assert!(form.symmetry.as_ref().is_some_and(|symmetry| symmetry.circular.is_none()), "the mirror stays on");
+        // Both faces are split, the left one by the chain and the right one by its image: 4 leaves of 2.
+        let leaves = form.hierarchy.as_ref().unwrap().leaves.iter().filter(|leaf| leaf.active).count();
+        assert_eq!(leaves, 4);
+    }
+    /// With Insert Point in hand, Enter is the tool's even with the keyboard on a Browser row: the
+    /// same press does not open the row too. With the tool put away the row has Enter.
+    #[test]
+    fn insert_point_keeps_enter_from_the_browser_row_under_the_keyboard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        settled_click(&mut h, "row:Body1");
+        h.frames(2);
+        assert!(h.app.forms_prototype.tools.mode == Mode::Points, "the click leaves the tool in hand");
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "the Browser has the keyboard");
+        assert!(!crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "Enter is the tool's");
+        h.app.forms_prototype.tools.mode = Mode::None;
+        assert!(crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "and the row's without the tool");
     }
     #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
@@ -1117,6 +1229,7 @@ mod tests {
         let raw =
             egui::RawInput { screen_rect: Some(proj.rect), events: crate::test_support::key(egui::Key::Escape), focused: true, ..Default::default() };
         let _ = crate::test_support::frame(&ctx, raw, |ui| {
+            crate::toolbar::shortcuts(&mut app, ui.ctx());
             let response = ui.interact(proj.rect, ui.scope_id().with("form_insert_escape"), egui::Sense::click());
             let input = crate::navigation::handle(&mut app, ui, proj.rect, &response, crate::navigation::NavCaps::MODEL);
             pointer(&mut app, ui, &proj, &input);

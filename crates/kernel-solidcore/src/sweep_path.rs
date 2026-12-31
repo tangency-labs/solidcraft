@@ -183,10 +183,14 @@ pub(crate) fn controlled_stations(
     }
     let bad = || KernelError::Invalid("sweep path".into());
     let t0 = *tangents.first().ok_or_else(bad)?;
-    let f: Vec<[Vec3; 3]> = match ctl.orientation {
+    let f: Vec<[Vec3; 3]> = match &ctl.orientation {
         SweepOrientation::Perpendicular => frames(pts, tangents).ok_or_else(|| KernelError::Invalid("the sweep path doubles back".into()))?,
         SweepOrientation::Parallel => vec![[Vec3::X, Vec3::Y, Vec3::Z]; pts.len()],
-        SweepOrientation::Direction(d) => frames_toward(tangents, d)?,
+        SweepOrientation::Direction(d) => frames_toward(tangents, *d)?,
+        SweepOrientation::Stations(runs) => match runs.as_slice() {
+            [run] if run.len() == pts.len() => run.iter().map(cad_geom::normal_frames::SweepStation::frame).collect::<Option<_>>().ok_or_else(bad)?,
+            _ => return Err(bad()),
+        },
     };
     let f0 = *f.first().ok_or_else(bad)?;
     // Twist and scale act about the path where it leaves the profile (its start tangent): the
@@ -286,7 +290,7 @@ fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Opti
             Some(*acc)
         })
         .collect();
-    let met: Vec<Vec<Vec3>> = rails.iter().map(|rail| rail_hits(rail, plane, pts, tangents, &run, tol)).collect::<Result<_>>()?;
+    let met: Vec<Vec<Vec3>> = rails.iter().map(|rail| rail_hits_either_way(rail, plane, pts, tangents, &run, tol)).collect::<Result<_>>()?;
     // At each station: the anchor the profile moves with, and the vector across that turns and
     // sizes it (to the rail, or from the first rail to the second).
     let mut across = Vec::with_capacity(pts.len());
@@ -329,6 +333,20 @@ fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Opti
         out.push(Station { at: *anchor - st.apply(a0 - s0), m });
     }
     Ok(out)
+}
+
+/// [`rail_hits`] of a rail given from either of its ends: one refused as given, a chain of curves
+/// picked from the end beside the path's far end, is followed the other way round (#12106). A
+/// rail that goes neither way is refused as it runs from its end nearer the path's start.
+fn rail_hits_either_way(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Result<Vec<Vec3>> {
+    let as_given = rail_hits(rail, plane, pts, tangents, run, tol);
+    if as_given.is_ok() {
+        return as_given;
+    }
+    let turned: Vec<Vec3> = rail.iter().rev().copied().collect();
+    let hits = rail_hits(&turned, plane, pts, tangents, run, tol);
+    let starts_beyond = pts.first().is_some_and(|&start| cad_geom::polyline::ends_nearer(rail, start));
+    if hits.is_ok() || starts_beyond { hits } else { as_given }
 }
 
 /// Where a rail meets the plane of each station of the path, in order along it (`run`: how far
@@ -757,5 +775,23 @@ mod tests {
         let max = SweepOptions { twist: SweepOptions::MAX_TWIST, scale: 0.5, ..SweepOptions::default() };
         assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &max).is_ok());
         assert!(SweepOptions::default().is_default());
+    }
+
+    /// A quadratic rail tangent to y = 0 at t = 0.5 keeps its exact on-plane sample so
+    /// `rail_crossing` matches the station plane.
+    #[test]
+    fn tangent_quadratic_rail_matches_station_plane() {
+        let span = crate::PathSeg::Bezier(
+            cad_geom::bezier::SpaceBezier::new(&[
+                cad_geom::bezier::HPoint::weighted(Vec3::new(0.0, 1.0, 0.0), 1.0),
+                cad_geom::bezier::HPoint::weighted(Vec3::new(5.0, -1.0, 0.0), 1.0),
+                cad_geom::bezier::HPoint::weighted(Vec3::new(10.0, 1.0, 0.0), 1.0),
+            ])
+            .unwrap(),
+        );
+        let rail = crate::path_polyline_at_planes(&[span], &[(Vec3::ZERO, Vec3::Y)]).unwrap();
+        assert!(rail.iter().any(|p| p.y == 0.0), "missing exact y == 0 sample: {rail:?}");
+        let (hit, _) = super::rail_crossing(&rail, Vec3::ZERO, Vec3::Y, (0, 0.0), 1e-3).expect("tangent contact must match station plane");
+        assert!(hit.y.abs() < 1e-12 && (hit.x - 5.0).abs() < 1e-12, "{hit:?}");
     }
 }
