@@ -10,6 +10,7 @@
 //! sweep, the cap they are). Naming (`history_names`) reads it; nothing here samples geometry.
 
 use solidcraft_geom::prelude::*;
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
@@ -34,7 +35,8 @@ pub(crate) enum Operand {
     /// wall of the face it offsets (`F<feature>:inner(<name>)`).
     Inner(String),
     /// A body the feature built: each face's role (`side:<curve>`, `top`, `+x`, …; the first is
-    /// its name, the others aliases), empty where the role is not known exactly.
+    /// its name, the others aliases, or roles it had before, see [`earlier_role`]), empty where the
+    /// role is not known exactly.
     Made(Vec<Vec<String>>),
     /// A moved copy of a body another feature (`feature`) builds, instance `instance` of a
     /// pattern or mirror of that feature: its faces named by their roles in that feature
@@ -418,7 +420,7 @@ impl Lineage {
         for operand in &mut self.operands {
             match operand.as_ref() {
                 Operand::Made(roles) => {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
                 Operand::Stage(stage) => {
@@ -513,7 +515,7 @@ impl Traced {
         if let (Some(prefix), Some(lineage)) = (prefix, self.lineage.as_mut()) {
             for operand in &mut lineage.operands {
                 if let Operand::Made(roles) = operand.as_ref() {
-                    let roles = roles.iter().map(|names| names.iter().map(|role| format!("{prefix}:{role}")).collect()).collect();
+                    let roles = roles.iter().map(|names| names.iter().map(|role| with_prefix(prefix, role)).collect()).collect();
                     *operand = Arc::new(Operand::Made(roles));
                 }
             }
@@ -767,8 +769,9 @@ impl ThinWallRoles {
 impl<'a> ProfileRoles<'a> {
     /// The roles of the faces of a body built from the profile, whose history (over no
     /// operands: it was built, not changed) is `history`. A face swept from profile segments is
-    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. Unknown
-    /// (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
+    /// `side:<curve>` of the sketch curve each lies on exactly; a cap is its cap's role. The side of
+    /// a projected curve that took the place of others has theirs as earlier roles
+    /// ([`EarlierRoles`]). Unknown (empty) where a segment lies on no single sketch curve, or the history is not a builder's.
     pub fn of(&self, history: &History) -> Option<Vec<Vec<String>>> {
         self.on(self.sketch.map(crate::config::ExactSketchCurves::new), history)
     }
@@ -812,6 +815,7 @@ impl<'a> ProfileRoles<'a> {
                 _ => drawn,
             }
         };
+        let earlier = self.sketch.map(|s| EarlierRoles::of(&s.sketch));
         let roles = history
             .faces
             .iter()
@@ -838,6 +842,7 @@ impl<'a> ProfileRoles<'a> {
                         }
                     }
                 }
+                roles.extend(earlier.as_ref().map(|e| e.roles(&roles)).unwrap_or_default());
                 roles
             })
             .collect();
@@ -897,6 +902,68 @@ impl<'a> ProfileRoles<'a> {
     }
 }
 
+/// How a role is written that a face had when the sketch curve it stands on was held in others
+/// ([`solidcraft_sketch::Sketch::earlier_curves`]): the face alone took that one's place, or it is
+/// one of several that did. No face is named by such a role.
+const TOOK_PLACE: &str = "earlier:";
+const TOOK_PLACE_WITH_OTHERS: &str = "earlier-piece:";
+
+/// The earlier role `role` holds and whether the face alone took its place; `None` for any other.
+pub(crate) fn earlier_role(role: &str) -> Option<(&str, bool)> {
+    let alone = role.strip_prefix(TOOK_PLACE).map(|r| (r, true));
+    alone.or_else(|| role.strip_prefix(TOOK_PLACE_WITH_OTHERS).map(|r| (r, false)))
+}
+
+/// Role `role` as `<prefix>:<role>`: an earlier one stays one ([`earlier_role`]).
+fn with_prefix(prefix: &str, role: &str) -> String {
+    match earlier_role(role) {
+        Some((role, alone)) => format!("{}{prefix}:{role}", if alone { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS }),
+        None => format!("{prefix}:{role}"),
+    }
+}
+
+/// The roles the sides of a sketch's curves had before the curves took the place of others.
+struct EarlierRoles<'a> {
+    sketch: &'a solidcraft_sketch::Sketch,
+    /// How many curves took the place of each earlier one.
+    shared: BTreeMap<&'a str, usize>,
+}
+
+impl<'a> EarlierRoles<'a> {
+    fn of(sketch: &'a solidcraft_sketch::Sketch) -> Self {
+        let mut shared = BTreeMap::new();
+        for id in sketch.earlier_curves.values().flatten() {
+            *shared.entry(id.as_str()).or_insert(0) += 1;
+        }
+        // A curve the sketch has gives its id to its own side alone.
+        if !shared.is_empty() {
+            for curve in sketch.curves.iter() {
+                shared.remove(curve.id.as_str());
+            }
+        }
+        EarlierRoles { sketch, shared }
+    }
+
+    /// The earlier roles of a face with `roles` (`side:<curve>`, `wall:<curve>:left`).
+    fn roles(&self, roles: &[String]) -> Vec<String> {
+        let mut earlier = Vec::new();
+        for role in roles.iter().filter(|_| !self.shared.is_empty()) {
+            let (made, curve, side) = match (role.strip_prefix("side:"), role.strip_prefix("wall:").and_then(|r| r.rsplit_once(':'))) {
+                (Some(curve), _) => ("side", curve, ""),
+                (None, Some((curve, "left"))) => ("wall", curve, ":left"),
+                (None, Some((curve, "right"))) => ("wall", curve, ":right"),
+                _ => continue,
+            };
+            for id in self.sketch.earlier_curves.get(curve).into_iter().flatten() {
+                let Some(count) = self.shared.get(id.as_str()) else { continue };
+                let took = if *count == 1 { TOOK_PLACE } else { TOOK_PLACE_WITH_OTHERS };
+                earlier.push(format!("{took}{made}:{id}{side}"));
+            }
+        }
+        earlier
+    }
+}
+
 /// How a surface built from chains of sketch segments (Surface Extrude, Revolve, Sweep) names
 /// its walls: each `side:<curve>` of the sketch curve its segment lies on exactly, segments
 /// numbered through the chains in order. It has no caps.
@@ -915,6 +982,7 @@ impl ChainRoles<'_> {
     fn of(&self, history: &History) -> Vec<Vec<String>> {
         let segments: Vec<&cad_values::Seg2> = self.chains.iter().flatten().collect();
         let curves = crate::config::ExactSketchCurves::new(self.sketch);
+        let earlier = EarlierRoles::of(&self.sketch.sketch);
         history
             .faces
             .iter()
@@ -932,6 +1000,7 @@ impl ChainRoles<'_> {
                         None => return Vec::new(),
                     }
                 }
+                roles.extend(earlier.roles(&roles));
                 roles
             })
             .collect()
