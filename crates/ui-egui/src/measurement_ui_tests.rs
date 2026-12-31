@@ -1941,9 +1941,8 @@ fn every_drawn_values_label_stays_in_the_view_and_drags_away() {
         assert_eq!(label(), own, "{kind} {row}: a double-click puts it back");
         h.app.cam.distance = 8.0;
         h.frames(3);
-        if label_shown() {
-            assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
-        }
+        assert!(label_shown(), "{kind} {row}: close up");
+        assert!(h.app.viewport.rect.unwrap().contains_rect(label()), "{kind} {row}: close up");
     }
     h.app.dialog = None;
     let top = vec![plate_pick(&h, TOP.0, TOP.1)];
