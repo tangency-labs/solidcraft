@@ -143,6 +143,10 @@ A STEP export by SolidCraft's own writer warns about each body with edges shorte
 holds the exact shape, but a slicer that meshes it may leave gaps beside edges that short. For 3D
 printing, export the body as 3MF.
 
+With the PMI included, STEP options shows before the export how many datums, tolerances and dimensions
+the file will hold, and lists each item it will leave out with the reason. To ask the same from a script,
+call `file.export_step` with `{"pmi": true, "dry_run": true}`: it answers without writing a file.
+
 A STEP or IGES file can also hold the curves of your sketches, such as a rim line or a cable path.
 Check **Sketch curves** under File › Export › CAD & 2D › STEP options or IGES options, or pass
 `"sketch_curves": true` to `file.export`; a list such as `["Rim line"]` writes only those sketches.
@@ -258,6 +262,12 @@ sub-assemblies become nested components, and a part used several times is one co
 occurrence for each place. The imported assembly is rigid: moving its component moves everything,
 and its parts don't move on their own. Right-click the component and choose **Placement → Unlock Contents** to
 joint the parts one by one. Undo removes a whole import in one step.
+
+To look inside assemblies by pulling their parts aside, turn on Preferences › Design › **Open
+assemblies with their parts unlocked**. An assembly you open then starts in
+[Assemble mode](assemblies.md) with nothing holding its parts: drag a part or a sub-assembly, and
+press **Ctrl+Z** to put it back. **Finish Assemble** goes back to modelling. It is off by default,
+and a file you insert into a design still comes in locked.
 
 Body folders travel through STEP as presentation layers. A STEP export puts each body in a folder
 on a layer named after the folder's path: a body in the folder Rails inside the folder Frame is
@@ -560,7 +570,8 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
+a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
@@ -1072,7 +1083,9 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Modify › Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.

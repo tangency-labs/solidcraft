@@ -324,6 +324,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
+        ("inspect.section.curves", json!({"bodies": ["A", "A (2)"], "planes": [{"plane": "XY", "at": 5}]})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
         ("measurement.list", json!({})),
     ];

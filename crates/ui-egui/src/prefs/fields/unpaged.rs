@@ -52,6 +52,21 @@ macro_rules! unpaged_preferences {
             /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
             /// away; no Preferences page shows or resets it, like a panel's place.
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
+            /// The Dimension tool puts each new value halfway between the ends of its dimension line, at
+            /// the pointer's distance, however far along the line the pointer is (#26661). A mode of the
+            /// Dimension tool, set in the Sketch Palette and kept for the next time; no Preferences page
+            /// shows or resets it. Values already placed, and a value dragged afterwards, stay where they
+            /// are. Off (the default): the value goes where the pointer is, as before.
+            dimension_values_centred: bool = false;
+            /// A driven (reference) dimension the Dimension tool places gets the readable name the name prompt
+            /// suggests (`sketch1_length`) as its read-only parameter, and a click on one without a name while a
+            /// value is typed names it without asking (#37434). A mode of the Dimension tool, set in the Sketch
+            /// Palette while it runs and kept; no Preferences page shows or resets it. Off (the default): a driven
+            /// dimension has no name until it is given one.
+            driven_dimension_auto_names: bool = false;
+            /// With `driven_dimension_auto_names`: the name starts with `sketch_`, unless it starts with `sketch`
+            /// already, as one made in Sketch1 does. Set below it in the Sketch Palette. Off by default.
+            driven_dimension_name_prefix: bool = false;
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in

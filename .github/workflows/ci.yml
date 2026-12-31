@@ -2542,7 +2542,7 @@ jobs:
       - name: Build the browser app
         working-directory: apps/solidcraft-web
         # No release LTO or wasm-opt: this gate checks runtime behavior, not package size.
-        run: trunk build --cargo-profile ci --public-url ./
+        run: trunk build --cargo-profile ci-web --public-url ./
       - name: Test browser startup, frames and opening a design
         run: cargo xtask web-api-test --smoke --site dist/web
 

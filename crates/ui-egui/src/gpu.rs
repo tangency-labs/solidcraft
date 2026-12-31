@@ -26,10 +26,12 @@ fn background_uv(image: egui::Vec2, rect: egui::Rect, window: egui::Rect) -> egu
 }
 
 /// A picture's pixels, at most `limit` on a side (what the GPU takes).
-fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
+pub(crate) fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
     // Upright, as every viewer shows it: a photo stored turned by its EXIF orientation (#19138).
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
-    let (mut image, _) = solidcraft_engine::render::image_orientation::decode_upright(reader).map_err(|e| e.to_string())?;
+    let mut image = crate::ref_images::decode_bounded_upright(
+        bytes,
+        &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP, image::ImageFormat::Bmp, image::ImageFormat::Tiff],
+    )?;
     if image.width().max(image.height()) > limit {
         image = image.resize(limit, limit, image::imageops::FilterType::Triangle);
     }
