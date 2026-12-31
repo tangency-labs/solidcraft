@@ -1426,6 +1426,37 @@ fn a_patch_given_body_edges_numbers_its_edges_from_then_on() {
     }
 }
 
+/// The plate in a component placed twice, first where it was made. What the model shows there are copies of its
+/// bodies, and the first are the bodies themselves, not moved. The sheet's edges have the names of their
+/// curves in both, so a saved selection of the near edge still selects it when the plate is narrowed from 40 to 20 (by
+/// its number it selected the hole's rim), and the round on the thickened plate stays on that side.
+#[test]
+fn a_component_of_a_thickened_patch_keeps_its_edges_names() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    plate_on_the_plane(&mut s);
+    thickened(&mut s);
+    near_side_rounded(&mut s);
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    let patch = s.doc.features.iter().find(|f| f.name == "Patch1").unwrap().id;
+    let names = |s: &mut Session, body: &str| {
+        let r = run(s, "model.edges", json!({"body": body}));
+        let mut names: Vec<String> = r["edges"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let want = ["c1", "l1", "l2", "l3", "l4"].map(|curve| format!("F{patch}:along:{curve}|F{patch}:face:0"));
+    assert_eq!(names(&mut s, "P"), want);
+    assert_eq!(names(&mut s, "P (Part:2)"), want);
+    run(&mut s, "named_selection.save", json!({"name": "Near", "items": [{"type": "edge", "body": "P", "point": [20, 0, 0]}]}));
+    set(&mut s, "W", "20 mm");
+    assert_round_is_near(&mut s, 20.0, "in the component");
+    run(&mut s, "named_selection.apply", json!({"selection": "Near"}));
+    let selected = run(&mut s, "selection.get", json!({}))["items"][0].clone();
+    assert!((selected["length_mm"].as_f64().unwrap() - 20.0).abs() < 1e-6, "{selected}");
+    assert_eq!((&selected["name"], &selected["start"][1], &selected["end"][1]), (&json!(want[1]), &json!(0.0), &json!(0.0)), "{selected}");
+}
+
 /// A drawing of the open design with a top view, and a note on the top edge of the thickened plate's right-hand side.
 fn right_side_noted(s: &mut Session) -> Value {
     run(s, "drawing.create", json!({"name": "D1"}));

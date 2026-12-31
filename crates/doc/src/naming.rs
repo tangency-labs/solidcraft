@@ -1275,8 +1275,13 @@ pub(crate) fn runs_along(b: &ModelBody) -> Option<crate::patch_edges::RunsAlong>
         if let Some(along) = &at.names.runs_along {
             break along.clone();
         }
-        moves.push(&at.body);
-        at = at.names.copy_of.as_deref()?;
+        let source = at.names.copy_of.as_deref()?;
+        // A copy where its source lies is the source's very body, edge for edge: its history says how
+        // that body was made, not how it was moved.
+        if !at.body.same_shape(&source.body) {
+            moves.push(&at.body);
+        }
+        at = source;
     };
     while let Some(body) = moves.pop() {
         along = crate::patch_edges::moved(&along, body)?;
