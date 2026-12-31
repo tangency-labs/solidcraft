@@ -171,6 +171,11 @@ boxes show, until you type a value: then the box takes them as typing. They are 
 you can give them other keys: on some keyboard layouts the brackets need AltGr. A letter, a digit,
 `.`, `,` or `-` types into a value box that has the keyboard, so there it doesn't step the snap.
 
+To keep the snap the tool has taken by itself, hold down `\` (**Hold Snap**). While the key is
+down, the snap doesn't jump to a neighbour, however far you move: on a curve, or on a line level
+with or parallel to something, the point slides along it; anything else stays where it is. Click to
+place the point, or release the key to let go. A click also ends the hold: press the key again to hold the next snap.
+
 ## Geometry
 
 **Point** is available directly on the default Sketch **CREATE** toolbar. Click it, then
@@ -328,11 +333,16 @@ segment is a normal sketch line, ready to close a profile.
 
 Tangents through an external point take a circle or circular arc, the external point, and a
 click choosing the desired preview. A common tangent takes two circles/arcs and a click choosing
-the solution. Contacts outside an arc's drawn sweep are excluded. A tangent at a curve point
-takes a circle/arc and a contact point, or an endpoint of an open spline or conic. Interior
-free-form contacts and ellipse tangents are not supported by these tools yet. A bisector takes
-two intersecting straight lines; click near the desired one of the two preview lines. Parallel
-or coincident references have no unique angle bisector and are refused.
+the solution. Contacts outside an arc's drawn sweep are excluded. With the Sketch Palette's Line
+Type at Infinite it is an infinite line; with any other type it is a segment of that type that
+ends at the two touching points and follows them as the curves change (`bounded` in a command
+call). With Preferences › Sketch › **Classic construction line tools** on, the Line Type leaves this
+tool alone and the line is always infinite. Like any point held on an arc, an end stays on the arc's
+circle when the arc is shortened past it later. A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
+open spline or conic. Interior free-form contacts and ellipse tangents are not supported by these
+tools yet. A bisector takes two intersecting straight lines; click near the desired one of the
+two preview lines. Parallel or coincident references have no unique angle bisector and are
+refused.
 
 Each placement is one undo step. Direction, parallel, perpendicular, tangency and bisector
 relations are kept as ordinary sketch constraints; the reference geometry follows later edits
@@ -447,7 +457,10 @@ they bound no profile but stay linked and keep following their source.
 **Constraining to the model.** Projected geometry is fixed where its source puts it, so
 constrain and dimension the sketch's own geometry to it. The constraint tools and Dimension
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
-into the sketch first (the status line says so) and uses the projection. Projected points
+into the sketch first (the status line says so) and uses the projection. An origin or
+construction plane seen edge-on, a line in the view, can be picked by Coincident, Collinear,
+Parallel, Perpendicular, Tangent, Symmetry and Dimension: it stands for the line where it cuts
+the sketch, and what you hold to it follows the plane. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
 projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
@@ -653,6 +666,14 @@ hint shows **X**. The new point stays on both curves when either one moves. Hold
 to prefer a line midpoint instead; hold Ctrl/Cmd or Alt/Option (the default suppress chord)
 to stop snapping for that gesture. Scripts pass `"x:<curve>+<curve>:x,y"` as a point
 argument, the same way `"mid:<line>"` and `"on:<curve>:x,y"` work.
+
+**Line** also snaps parallel or perpendicular to other lines. A line started at the end of a
+slanted line snaps straight on from it. A dashed guide and the constraint's icon show the snap, and
+the click adds the constraint: Parallel, Perpendicular or, straight on, Collinear.
+
+A **Line** can start and end anywhere on another line, and its end stays on that line. Where it
+meets the line at a right angle, the snap hint shows **⊥** beside the point-on-curve sign, and the
+click adds a Perpendicular constraint. A horizontal or vertical line gets that constraint instead.
 
 To trace between existing points, start **Line** and clear **Infer constraints** in the Sketch
 Palette under **Feature Options**. The endpoints still snap to the points you pick. Guides still
@@ -865,6 +886,12 @@ text there and keeps the value box focused; a click on another point or line mak
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
 
+To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
+Palette. The value then goes halfway between the ends of its dimension line, or halfway round an
+angle or arc, and the cursor sets only how far out it goes. A radius or diameter still goes where
+the cursor is. The option starts off and is kept for the next time. It moves no dimension you
+already have, and you can still drag a value along its line afterwards.
+
 To change a dimension you already have, double-click it, or, with Sketch Dimension on and
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
@@ -967,6 +994,16 @@ shows the remaining degrees of freedom. A constraint or dimension that would ove
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
 
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
+
+If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
+draws them up to three times as thick, in the open sketch and in finished ones. The colours come
+from the theme (Preferences › Appearance).
+
 A sketch's constraints can still come to conflict through a change elsewhere: a parameter, or an
 earlier sketch that projected geometry follows. While they do, the curves and points a failing
 constraint holds, and that constraint's glyph or dimension, are drawn in the conflict colour (red;
@@ -993,7 +1030,10 @@ A feature remembers a picked profile by the curves around it, not by where it wa
 `"profiles": [{"curves": ["l1", "l2", "a1", "l3"]}]` (or `[{"curves": ["c1"]}]` for a circle)
 picks the region whose outer loop is made of exactly those curves, or the pieces of them that
 other curves cut off. It is found again on every recompute, so the feature keeps the same region
-when a parameter moves the geometry. Islands inside the region are its holes. When no region, or
+when a parameter moves the geometry. Islands inside the region are its holes. When a sketch pattern
+gets more or fewer copies, the region has the new number of them along its outline and in its holes:
+a gear picked with 10 teeth is still the gear with 13 or 3. With fewer copies the feature gives a
+warning that names the curves that are gone, because a curve you deleted looks the same. When no region, or
 more than one (both halves of a circle cut by a line), is bounded by exactly those curves, the
 feature reports an error rather than taking another region. Profiles picked by index or by point
 (`[{"point": [x, y]}]`) are stored the same way when the feature is made.
