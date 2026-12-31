@@ -1444,13 +1444,26 @@ struct CornerRound {
     radius: f64,
 }
 
+/// How far a round may leave its flat side, in mm, over the strip it leaves
+/// of the edge beside it for that strip to be a hair. Rounds built on such a
+/// strip came out wrong up to 1e-5 on blocks from 2 to 400 mm.
+const HAIR_SAG: f64 = 2e-5;
+
+/// The shortest strip, in mm, the two rims of a corner may keep after its
+/// third edge is rounded. The arc between them is rounded with them. That comes
+/// out right from 8.5e-5 up and is refused from 7.5e-5 down, on plates from 3
+/// to 260 mm alike.
+const SHORT_RIM: f64 = 8.4e-5;
+
 /// Whether the rounds `at` one vertex take up a pick there and the corner
 /// still rounds smoothly, so that it is no overlap to cut. One pick is taken
 /// up by all the others there, which have one radius, end at its far end
 /// within `within` and meet no pick at that end: it can be rounded first and
 /// what is left of the others after it. Two picks that take up each other
-/// are such a corner where their radii are equal. `picks_at` counts the picks
-/// at a vertex.
+/// are none: whichever is rounded first leaves nothing of the other. Nor is
+/// a pick whose own round leaves only a hair of a pick beside it: the second
+/// round would have to be built on that strip. `picks_at` counts the picks at
+/// a vertex.
 fn taken_up_smoothly(
     rounds: &[CornerRound],
     at: &[usize],
@@ -1478,19 +1491,26 @@ fn taken_up_smoothly(
         .collect();
     let one_radius = |r: &CornerRound, q: &CornerRound| (r.radius - q.radius).abs() <= tolerance;
     let ends_on = |r: &CornerRound, p: &CornerRound| (r.reach - p.length).abs() <= within;
+    // Over a strip `w` wide a round leaves its flat side by w^2 / 2r.
+    let hair = |p: &CornerRound, r: &CornerRound| {
+        let left = r.length - p.reach;
+        if here.len() == 2 {
+            left * left <= 2.0 * p.radius * HAIR_SAG
+        } else {
+            left < SHORT_RIM
+        }
+    };
     let free = |p: &CornerRound| p.vertices.iter().any(|&v| picks_at(v) == 1);
     if here.iter().any(|r| r.missed) {
         return false;
     }
-    match (used.as_slice(), here.as_slice()) {
-        (&[_, _], &[a, b]) => {
-            one_radius(a, b) && ends_on(a, b) && ends_on(b, a) && free(a) && free(b)
-        }
-        (&[c], _) => here.get(c).is_some_and(|p| {
-            others(c).all(|r| ends_on(r, p) && others(c).all(|q| one_radius(r, q))) && free(p)
-        }),
-        _ => false,
-    }
+    let &[c] = used.as_slice() else {
+        return false;
+    };
+    here.get(c).is_some_and(|p| {
+        others(c).all(|r| ends_on(r, p) && !hair(p, r) && others(c).all(|q| one_radius(r, q)))
+            && free(p)
+    })
 }
 
 /// Convex rounds whose original sections must be cut together. Building
@@ -1556,9 +1576,15 @@ pub fn plan_overlapping_rounds(
     let smooth: std::collections::BTreeSet<VertexId> = ends
         .iter()
         .filter(|(_, at)| {
-            taken_up_smoothly(&corner, at, [tolerance, within], |v| {
-                ends.get(&v).map_or(0, Vec::len)
-            })
+            // Beside a round that runs off elsewhere the steps have no way on.
+            let others_fit = corner
+                .iter()
+                .enumerate()
+                .all(|(i, r)| at.contains(&i) || !r.missed);
+            others_fit
+                && taken_up_smoothly(&corner, at, [tolerance, within], |v| {
+                    ends.get(&v).map_or(0, Vec::len)
+                })
         })
         .map(|(&v, _)| v)
         .collect();
