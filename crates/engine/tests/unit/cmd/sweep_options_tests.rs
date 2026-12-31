@@ -1224,6 +1224,28 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
 
+/// `W`: a wavy fit spline on XZ (#38626's) moved along the path `P` on XY, the line `way` from
+/// `from` to `to` and, with `on`, a second line from there to that point.
+fn wavy_wall(from: [f64; 2], to: [f64; 2], on: Option<[f64; 2]>) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["way"]}));
+    if let Some(on) = on {
+        run(&mut s, "sketch.line", json!({"points": ["way.end", on], "ids": ["on"]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[-3.0, 0.763], [-1.5, -0.044], [0.0, -2.476], [1.5, 2.031], [3.0, -0.849]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = if on.is_some() { json!(["way", "on"]) } else { json!(["way"]) };
+    run(
+        &mut s,
+        "surface.sweep",
+        json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": path, "orientation": "parallel", "body_name": "W"}),
+    );
+    s
+}
+
 /// #38626: a wavy fit spline swept along the second line of a path, half a degree off the
 /// spline's plane, was refused: the check took a point of the wall's edge to the wall's next fold,
 /// 0.0052 mm away. Such a sweep makes the wall one at 25 degrees makes, with the same face and
@@ -1241,18 +1263,7 @@ fn a_wavy_spline_sweeps_parallel_along_a_line_close_to_its_plane() {
         ([0.0, 0.0], [-21.173911845832258, 2.9757992447281194], 229.750703),
         ([0.0, 0.0], [-20.914751998890235, 4.4455677730653305], 231.335921),
     ] {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
-        run(&mut s, "sketch.line", json!({"points": [from, to], "ids": ["way"]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
-        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-3.0, 0.763], [-1.5, -0.044], [0.0, -2.476], [1.5, 2.031], [3.0, -0.849]]}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(
-            &mut s,
-            "surface.sweep",
-            json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["way"], "orientation": "parallel", "body_name": "W"}),
-        );
+        let mut s = wavy_wall(from, to, None);
         let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         for s in [&mut s, &mut reopened] {
             let area = measure(s, "W").area;
@@ -1264,6 +1275,47 @@ fn a_wavy_spline_sweeps_parallel_along_a_line_close_to_its_plane() {
             assert_eq!((got.0.len(), got.1.len()), (1, 4), "{got:?}");
             assert_eq!(names.get_or_insert_with(|| got.clone()), &got, "to {to:?}");
         }
+    }
+}
+
+/// #38626: what comes after takes such a wall too, 5 and 12 degrees off the spline's plane. A
+/// second line of the path makes a second wall (the areas are each line's length times the
+/// integral of the spline's speed across it); a flat sheet, 5 mm along the plane's x, is stitched
+/// to it; written to STEP it comes back whole; and it is thickened by 0.0001 mm.
+#[test]
+fn a_shallow_wavy_wall_is_taken_by_what_comes_after() {
+    for (to, both) in [([-21.300635034597704, 1.863564091430427], 602.800562), ([-20.914751998890235, 4.4455677730653305], 574.439311)] {
+        let s = wavy_wall([0.0, 0.0], to, Some([-30.0, 30.0]));
+        let area = measure(&s, "W").area;
+        assert!((area - both).abs() < 1e-4, "to {to:?}, two lines: {area} vs {both}");
+
+        let mut s = wavy_wall([0.0, 0.0], to, None);
+        let alone = measure(&s, "W").area;
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S2"}));
+        run(&mut s, "sketch.line", json!({"points": [[3.0, -0.849], [8, -0.849]], "ids": ["flat"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "surface.sweep",
+            json!({"sketch": "S2", "curves": ["flat"], "path_sketch": "P", "path": ["way"], "orientation": "parallel", "body_name": "N"}),
+        );
+        run(&mut s, "surface.stitch", json!({"bodies": ["W", "N"]}));
+        let area = measure(&s, "W").area;
+        assert!((area - alone - 5.0 * to[1]).abs() < 1e-5, "to {to:?}, stitched: {area}, {alone} alone");
+
+        let mut s = wavy_wall([0.0, 0.0], to, None);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wall.step");
+        run(&mut s, "file.export", json!({"path": path.to_str().unwrap()}));
+        let mut back = crate::session();
+        let read = run(&mut back, "file.insert_step", json!({"path": path.to_str().unwrap()}));
+        assert_eq!(read["warnings"], json!([]), "to {to:?}");
+        let area = measure(&back, read["created_bodies"][0].as_str().unwrap()).area;
+        assert!((area - alone).abs() < 1e-5, "to {to:?}, read back: {area}, {alone} written");
+
+        run(&mut s, "surface.thicken", json!({"bodies": ["W"], "thickness": 0.0001, "body_name": "T"}));
+        let volume = measure(&s, "T").volume;
+        assert!((volume / (alone * 0.0001) - 1.0).abs() < 1e-2, "to {to:?}, thickened: {volume}");
     }
 }
 
