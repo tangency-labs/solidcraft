@@ -1428,6 +1428,45 @@ mod tests {
         }
     }
 
+    /// The rows of a window that take a value.
+    #[derive(Default)]
+    struct Taking(std::collections::BTreeSet<String>);
+
+    impl ToolBody for Taking {
+        fn picks(&mut self, _: crate::dialogs::tool_body::Picks<'_>) {}
+
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            use crate::tool_form::Element;
+            let takes = |field: &Field<'_>| {
+                matches!(field.element, Element::Choice { .. } | Element::Expression { .. } | Element::Toggle(..) | Element::Text { .. })
+            };
+            self.0.extend(fields.iter().filter(|field| takes(field)).map(|field| field.id.to_owned()));
+        }
+    }
+
+    /// The registry's definition of the panel names every row that takes a value, in each of the four layouts, and no
+    /// other: what all kinds show together, as listed and typed.
+    #[test]
+    fn weld_part_panel_has_the_rows_its_definition_names() {
+        let app = plate("mm");
+        let lib = library(&app);
+        for arrange in 0..ARRANGE.len() {
+            let mut seen = Taking::default();
+            for kind in lib.iter() {
+                for size in ["", kind.sizes.first().map_or("", |row| row.size.as_str())] {
+                    let (mut k, inputs) = panel(&app, &kind.id, size);
+                    (k.arrange, k.along) = (arrange, Some([1.0, 0.0, 0.0]));
+                    rows(&app, &mut seen, &mut k, &inputs);
+                }
+            }
+            // (how far a stud's thread goes stands only below the tile of its shape)
+            let (mut k, inputs) = new_panel(&app);
+            (k.arrange, k.along) = (arrange, Some([1.0, 0.0, 0.0]));
+            rows(&app, &mut seen, &mut k, &inputs);
+            assert_eq!(seen.0, crate::weld_part_definition::rows(arrange), "{}", ARRANGE[arrange]);
+        }
+    }
+
     /// Turns the row `id` to `to`; the rows the panel shows.
     fn turn(app: &mut SolveApp, k: &mut WeldPart, inputs: &[SelInput], id: &str, to: &str) -> Vec<String> {
         turned(app, k, inputs, id, to)

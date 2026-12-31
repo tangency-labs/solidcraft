@@ -14,11 +14,14 @@ const ROW_ALONG: [&str; 4] = ["layout.row.along[]", "layout.row.along.x", "layou
 const GRID_ALONG: [&str; 4] = ["layout.grid.along[]", "layout.grid.along.x", "layout.grid.along.y", "layout.grid.along.z"];
 const AT: [&str; 4] = ["at[][]", "at[].x", "at[].y", "at[].z"];
 
-const PITCH: &str = "the same distance between all the parts of the row, measured along the face, on a round one round it: the parts it moves follow \
-                     in the preview, and no single one of them stands for it";
+const PITCH: &str = "typed, as the spacing of a Rectangular Pattern is: the parts follow in the preview. A mark on the second part, as Pattern on \
+                     Path has, is still to come";
 const SIZE: &str = "a dimension of the maker's part, a few millimetres and read from its table: the dimensioned sketch in the panel shows it";
 const ACROSS: &str = "the circle is no curve of the model, only the parts on it are there: they follow in the preview";
-const TURN: &str = "where the first of the parts on the circle stands: all of them turn with it, and the preview shows them";
+const TURN: &str = "typed for now: all the parts turn with it in the preview. A grip on the first part, as Circular Pattern has at the end of its \
+                    arc, is still to come";
+/// The key under which a table lists a length.
+const LENGTH: &str = "len";
 const COUNT: &str = "how many parts there are";
 
 /// How the parts are set out: a mode of the panel each.
@@ -28,6 +31,16 @@ enum Layout {
     Row,
     Grid,
     Circle,
+}
+
+/// The four, in the order of the panel's row Arrange.
+const LAYOUTS: [(&str, Layout); 4] = [("single", Layout::Single), ("row", Layout::Row), ("grid", Layout::Grid), ("circle", Layout::Circle)];
+
+/// The names of the rows that take a value with the layout at `arrange` of that row.
+#[cfg(test)]
+pub(crate) fn rows(arrange: usize) -> std::collections::BTreeSet<String> {
+    let (name, layout) = LAYOUTS[arrange];
+    chosen(name, layout).unwrap().1.into_iter().collect()
 }
 
 fn id(path: &str) -> Result<NodeId, String> {
@@ -85,12 +98,12 @@ fn finding(library: bool) -> Result<Mode, String> {
     Mode::bind(id("find")?, &id(PANEL)?, &fields, &inputs, None)
 }
 
-/// The panel with a part chosen, its rows for every kind of part at once.
-fn chosen(name: &str, layout: Layout) -> Result<Mode, String> {
+/// The panel with a part chosen, its rows for every kind of part at once, and the names of those rows.
+fn chosen(name: &str, layout: Layout) -> Result<(Mode, Vec<String>), String> {
     let dims = solidcraft_engine::cmd::weld_part_dimension_keys();
-    // (whether a screw is welded on its head has a row of its own)
+    // (the length has a row of its own, whatever its key)
     let mut sizes: Vec<(String, String, String)> =
-        dims.iter().filter(|key| **key != "under").map(|key| (format!("typed.{key}"), format!("weld_part_{key}"), String::new())).collect();
+        dims.iter().filter(|key| **key != LENGTH).map(|key| (format!("typed.{key}"), format!("weld_part_{key}"), String::new())).collect();
     let (mut thread_form, mut size, mut length, mut head, mut material, mut arrange, mut process) = (0, 0, 0, 0, 0, 0, 0);
     let [mut thread_name, mut length_text, mut metal, mut count, mut pitch, mut count2, mut pitch2, mut diameter, mut start] =
         <[String; 9]>::default();
@@ -105,7 +118,8 @@ fn chosen(name: &str, layout: Layout) -> Result<Mode, String> {
         panel(Some("size"), "weld_part_size")?,
         panel(Some("thread_name"), "weld_part_thread")?,
         panel(Some("length"), "weld_part_length")?,
-        panel(Some("typed.under"), "weld_part_head")?,
+        // (a screw welded on its head has nothing under it: the row stands in place of that box)
+        panel(None, "weld_part_head")?,
         panel(Some("material"), "weld_part_material")?,
         panel(Some("layout"), "weld_part_arrange")?,
         panel(Some("thread"), "weld_part_modeled")?,
@@ -125,6 +139,10 @@ fn chosen(name: &str, layout: Layout) -> Result<Mode, String> {
         Field::choice("weld_part_welding", "ui.weld_part.welding", &mut process, &[]),
         Field::toggle("weld_part_no_symbol", "ui.weld_part.no_symbol", &mut no_symbol),
     ];
+    let own_row = format!("typed.{LENGTH}");
+    if dims.contains(LENGTH) {
+        inputs.push(system(&own_row, "the length has its own input"));
+    }
     for (parameter, field, text) in &mut sizes {
         inputs.push(typed(parameter, field, SIZE)?);
         rows.push(Field::expr(field, "", text, ""));
@@ -171,6 +189,7 @@ fn chosen(name: &str, layout: Layout) -> Result<Mode, String> {
         inputs.extend(circle.map(|key| system(key, "only on a circle")));
     }
 
+    let named = rows.iter().map(|row| row.id.to_owned()).collect();
     let (place, way) = (picks(PLACES), picks(DIRECTION));
     let (mut placed, mut turned) = (PickOutcome::default(), PickOutcome::default());
     let mut visit = Visit::new(id(PANEL)?).batch(&rows)?;
@@ -178,13 +197,13 @@ fn chosen(name: &str, layout: Layout) -> Result<Mode, String> {
     if matches!(layout, Layout::Row | Layout::Grid) {
         visit = visit.resolved_pick(at(DIRECTION)?, &Field::accessory("direction", Accessory::GeometryPick(&way, &mut turned)))?;
     }
-    visit.finish(id(name)?, &inputs, None)
+    Ok((visit.finish(id(name)?, &inputs, None)?, named))
 }
 
 /// `weld.part.place`: the part is found first, then set out.
 pub(crate) fn place() -> Result<(NodeId, Vec<Mode>), String> {
-    let set_out = [("single", Layout::Single), ("row", Layout::Row), ("grid", Layout::Grid), ("circle", Layout::Circle)];
-    let modes = std::iter::once(finding(false)).chain(set_out.map(|(name, layout)| chosen(name, layout))).collect::<Result<_, _>>()?;
+    let modes =
+        std::iter::once(finding(false)).chain(LAYOUTS.map(|(name, layout)| chosen(name, layout).map(|(mode, _)| mode))).collect::<Result<_, _>>()?;
     Ok((id(PANEL)?, modes))
 }
 
