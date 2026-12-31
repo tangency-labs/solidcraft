@@ -222,7 +222,9 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         }
         None => {
             app.ui.ribbon_context = None;
-            app.ui.tab = "MODEL".into();
+            // A design that comes back on a sheet is in its drawing, not in the model (#44004).
+            let drawing = app.preferences.workspace_follows_view && crate::workspace::sheet_scope(app);
+            app.ui.tab = if drawing { "DRAWING LAYOUT" } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);
@@ -2495,6 +2497,11 @@ pub(crate) fn session_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'
     app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| saved_at(s))
 }
 
+/// The design `uid` behind another tab.
+pub(crate) fn session_behind_mut(app: &mut SolveApp, uid: u64) -> Option<&mut Session> {
+    app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| s.uid == uid)
+}
+
 /// The background `DocSlot` saved at `path` (if open in a non-active tab).
 pub(crate) fn slot_for_path<'a>(app: &'a SolveApp, path: &str) -> Option<&'a DocSlot> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path)))
@@ -4742,6 +4749,28 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
         return Err(format!("design `{name}` has unsaved changes; save it first or use force: true to discard them"));
     }
     Ok(())
+}
+
+/// Refuse a `new` or `switch` of [`control`] that would do nothing, which its reply (the list of
+/// tabs, as after any call) does not tell apart from one that worked.
+pub(crate) fn check_new_or_switch(app: &SolveApp, action: &str, index: Option<&Value>) -> Result<(), String> {
+    if !matches!(action, "new" | "switch") {
+        return Ok(());
+    }
+    if app.file_picker_busy() {
+        return Err("a file dialog is open: try again".into());
+    }
+    if action == "new" {
+        // A blank design shown is kept as the new one, so it needs no room for another tab.
+        return if active_is_blank(app) { Ok(()) } else { tab_room(app) };
+    }
+    let index = index.and_then(Value::as_u64).ok_or("`switch` needs `index`, a nonnegative tab index")?;
+    let count = app.docs.count();
+    if usize::try_from(index).is_ok_and(|i| i < count) {
+        Ok(())
+    } else {
+        Err(format!("no design tab at index {index}: {count} open (indices start at 0)"))
+    }
 }
 
 /// Refuse a noninteractive quit before changing the active tab or creating a save prompt.
@@ -10288,6 +10317,30 @@ mod tests {
         switch(&mut a, 1);
         assert_eq!(active_sheet(&a), Some(other));
         assert!((zoom_percent(&a, &ctx) - 50.0).abs() < 1.0, "at 50 %: {}", zoom_percent(&a, &ctx));
+    }
+
+    /// #44004: a design left on its sheet comes back in its drawing: the ribbon's tab is one of the
+    /// drawing's, also when no tab was kept for it. A design left in the model comes back there.
+    #[test]
+    fn a_design_left_on_its_sheet_comes_back_in_its_drawing() {
+        for keep in [false, true] {
+            let mut a = app();
+            assert!(a.preferences.workspace_follows_view, "on by default");
+            a.preferences.keep_work_on_tab_switch = keep;
+            let [sheet, _] = two_sheet_drawing(&mut a);
+            crate::drawing_sheet_page::select_sheet(&mut a, sheet);
+            assert!(crate::drawing_workspace::active(&a), "on the sheet, keep = {keep}");
+            a.ui.tab = "DRAWING ANNOTATE".into();
+            new_design(&mut a);
+            assert_eq!(a.ui.tab, "MODEL");
+            switch(&mut a, 0);
+            assert!(crate::workspace::sheet_scope(&a), "the sheet is back, keep = {keep}");
+            let expected = if keep { "DRAWING ANNOTATE" } else { "DRAWING LAYOUT" };
+            assert_eq!(a.ui.tab, expected, "the kept tab, or Layout, keep = {keep}");
+            assert!(crate::workspace::visible_tabs(&a).contains(&a.ui.tab.as_str()));
+            switch(&mut a, 1);
+            assert_eq!(a.ui.tab, "MODEL", "the other design was in its model, keep = {keep}");
+        }
     }
 
     /// K10 (#3890): `ui.documents` says which drawing each tab has open, and the entries follow

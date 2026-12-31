@@ -128,6 +128,9 @@ Endpoints and multi-client serialization:
   shutting down the shared SolidCraft server or disrupting other connected clients.
 - `GET /mcp` returns `405 Method Not Allowed` (`Allow: POST, DELETE`) because this server does not
   push unsolicited server-initiated SSE streams.
+- Without `--http-session-designs`, all connected HTTP clients share **one** design and **one**
+  save path: one client's `file.save_as` changes where another client's later plain `file.save`
+  writes. For independent headless clients, use `--http-session-designs` as described below.
 - With `--http-session-designs`, each successful `initialize` starts a blank headless design.
   Keep sending the same session ID to keep the design, undo history and save path. Use this flag
   with `--headless --http ADDR`. It cannot be combined with `--in` or `--connect`. All clients
@@ -558,7 +561,8 @@ the text and the structured copy, which would double what it reads.
 External MCP clients connected to the desktop app can also use:
 
 - `documents {}` lists tabs. `action: "switch"` selects `index`; `"close"` closes it
-  (the active tab if omitted); `"new"` opens an empty design.
+  (the active tab if omitted); `"new"` opens an empty design. A `switch` with no open tab at `index`,
+  and a `new` when no more tabs can open, are refused.
 - `quit_app {}` exits cleanly, avoiding crash recovery on the next launch.
 - `preferences {}` reads the display and unit preferences: `default_units`, `theme`, `language`, `up_axis`, `ui_scale`, `zoom_to_cursor`, `smooth_wheel_zoom` and `show_frame_rate`. Named keys set them and return the updated values.
 - `agent_cursor {}` reads cursor settings; `show`, `speed` (1–5 or `"instant"`), and `follow_camera` change them.
@@ -578,7 +582,7 @@ design left open, and the new one is the client's own.
 
 Until then, and after any other change of tab or of the design shown (`open`, `documents` `new` or
 `switch`, `view.next_tab`, Edit in Place, a `batch` with such a step, such a call that failed or is
-still running), its calls act on the tab shown, as before. Only a call that would drop that tab's
+still running; a `documents` call the app refused changed nothing, so the tab stays), its calls act on the tab shown, as before. Only a call that would drop that tab's
 unsaved changes (a revert, a close with `discard`) is not run
 while several designs are open, until it names the design. An app older than this CLI does not
 refuse such a call, and does not give the new design's id after `new_design` without `new_tab`:
@@ -1012,7 +1016,10 @@ selections with both fields.
 To change a feature after it is made, read its definition with `execute` `timeline.inspect`
 (`{feature}`: id or name) and change fields with `timeline.edit` (`{feature, set}`; e.g.
 `{"extent": {"distance": "30"}}`). The fields per feature type are listed in the book's
-*Solid features* chapter. To read several features in one call, give `timeline.inspect`
+*Solid features* chapter. `timeline.inspect` also gives `created_bodies`, `changed_bodies` and
+`removed_bodies`: the bodies the feature made, changed and removed, from the model just before
+and just after it. They are left out when the feature is rolled back, suppressed or fails.
+To read several features in one call, give `timeline.inspect`
 `{features}`: a list of feature ids, or `"all"`. The reply also gives the design's
 `document_id` and `revision`, as `document.revision` gives them, each feature's `component`,
 and the ids that name no feature in `missing`.
@@ -1046,6 +1053,14 @@ a suppressed feature in the copy, `true` leaves one out.
 
 Apply the selected values separately with `parameters.change {changes}`, and features with
 `timeline.suppress`, if you intend to edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
+
+To export a choice, add `"export": {"variant": "Wider", "paths": ["/output/wide.stl", "/output/wide.3mf"]}`
+to the command parameters. Supply either path by itself for just that format. Both exports
+use the same evaluated copy. If you already compared the candidates, send just the selected
+variant in `variants` for the export call. Use absolute paths in the MCP server's allowed folders, as with
+`file.export`. The selected result's `export.files` reports each file's size or error.
+One failed write does not undo another file that was written. A failed rebuild is never
+exported.
 
 ### Body labels in screenshots
 
