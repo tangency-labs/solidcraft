@@ -70,13 +70,13 @@ Other cases that come up:
 
 Hidden lines and display triangles are worked out in scx, but the crates that do it (`scx-hlr`, `scx-tess`, `scx-mesh`) read bodies. So they count as kernel crates and are reached through `kernel-api`.
 
-**Files aren't the kernel's job.** Reading STEP is not a geometry operation, and a kernel needn't know about files. So STEP gets a small interface of its own beside `kernel-api`, and SolidCraft picks the reader that fits the design's kernel. On scx that is a binding that calls `scx-step` as a library. `scx-step` builds scx's own bodies, so they go into the design as they are. Designs on solidcore keep solidcore's reader for as long as solidcore is here. IGES comes in through the neutral model and needs no reader of its own.
+**Files aren't the kernel's job** (proposed for STEP: [kernel-layer.md](design/kernel-layer.md) still says that solidcore reads it, and changing that is being decided). Reading STEP is not a geometry operation, and a kernel needn't know about files. So STEP gets a small interface of its own beside `kernel-api`, and SolidCraft picks the reader that fits the design's kernel. On scx that is a binding that calls `scx-step` as a library. `scx-step` builds scx's own bodies, so they go into the design as they are. Designs on solidcore keep solidcore's reader for as long as solidcore is here. IGES comes in through the neutral model and needs no reader of its own.
 
 A body that crosses from one kernel to another goes through the neutral model, `scx-cadir-model` ([#42711](https://github.com/tangency-labs/solidcraft/pull/42711)).
 
 `kernel-api` grows by general operations on bodies that several features need, or that any kernel could offer, never by "make a gear". That is why SolidCraft joins each feature to `kernel-api` itself: the interface doesn't grow with every feature, one join serves every kernel behind it, and the timeline can see a feature's steps. The cost is that this join needs tests of its own.
 
-**What doesn't go into `kernel-api`.** A new method goes in only if it takes, gives or reads a body, or a face or edge of one. Tables of standard sizes, file formats without bodies such as DXF, and maths on points, lines, curves and planes are called as libraries. Some of that is in `kernel-api` today:
+**What doesn't go into `kernel-api`.** A new method goes in only if it takes, gives or reads a body, or a face or edge of one. Tables of standard sizes, file formats without bodies such as DXF, and maths on points, lines, curves and planes are called as libraries. That doesn't put them into the app: maths that several features share has a geometry crate of its own, with its tests, so that nobody writes it a second time. Methods that work out a drawing view or a section from a body do read it and stay, even where a hatch is drawn on the result afterwards. Some of what doesn't belong is in `kernel-api` today:
 
 | Family in `kernel-api` | What it is |
 |---|---|
