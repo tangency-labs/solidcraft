@@ -726,6 +726,8 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
             } else {
                 app.session.plugin_state.packages.remove(id);
             }
+            // The window keeps a plugin's last failed run itself; it was of the package before.
+            app.session.plugin_state.run_failures.clear(id);
             // Take in grants another program changed or revoked in the shared store since the job
             // started: a revoked record must not come back with this job's grant.
             sync_policy(app);
@@ -1044,7 +1046,7 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
                 crate::scenario::publish_target("prefs:plugins:folder", button.rect);
                 if button.clicked() {
                     if let Err(e) = std::fs::create_dir_all(dir) {
-                        app.set_status(format!("Could not create the plugins folder: {e}"), true);
+                        app.set_localized_status(tr!(app, "prefs.plugins_folder_failed", error = &e.to_string()), true);
                     } else if let Some(show) = &app.services.show_in_folder {
                         // The service opens the parent of the supplied file, even if it is absent.
                         show(&dir.join("plugin.json").display().to_string());
@@ -1811,6 +1813,25 @@ mod tests {
         assert!(!h.app.session.plugin_state.packages.contains_key("workshop-helper"));
         assert_eq!(h.app.session.plugin_state.grants, before, "removal keeps a newer live grant decision");
         assert_eq!(h.app.preferences.plugin_grants, before, "persist the live grants");
+    }
+
+    /// A removed plugin's last failed run is forgotten in the window too, which keeps it while the
+    /// removal itself runs on a copy of the session: a plugin installed later does not show it.
+    #[test]
+    fn plugins_remove_forgets_the_removed_plugins_last_failed_run() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("installed");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let path = package(&h, "workshop-helper");
+        hand_install(&path, &root, "workshop-helper");
+        for plugin in ["workshop-helper", "another"] {
+            h.app.session.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+        }
+        start_package(&mut h.app, "plugin.remove", json!({"id":"workshop-helper","remove_user_data":false}), PackageAction::Remove).unwrap();
+        tick(&mut h.app, &h.ctx, true);
+        assert!(h.app.session.plugin_state.run_failures.get("workshop-helper").is_none());
+        assert!(h.app.session.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
     }
 
     #[test]

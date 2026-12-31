@@ -46,7 +46,7 @@ use crate::{make_box, make_cylinder, Body, CheckLevel};
 
 /// The index of the edge of `body` through `p`, in its edge list (the order [`blend`]
 /// reads without a record [`crate::Order`]).
-fn edge_at(body: &Body, p: [f64; 3]) -> usize {
+pub(crate) fn edge_at(body: &Body, p: [f64; 3]) -> usize {
     let k = Kernel::default();
     let b = body.lock();
     let p = Point3::new(p[0], p[1], p[2]);

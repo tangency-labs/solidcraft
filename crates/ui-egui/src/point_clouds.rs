@@ -9,14 +9,16 @@ use std::sync::Arc;
 use egui::{Painter, Shape};
 use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::point_cloud::Keep;
-use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, TrimBox, byte};
+use solidcraft_engine::doc::point_cloud::{ColorBy, Keep, On, PLAIN, PointCloud, Source, TrimBox, VIEW_FILTERS, ViewKeep, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
 use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
 
 use crate::SolveApp;
 use crate::browser::point_cloud_tracks::{Ask, Paint, Tracks};
 use crate::viewport::Proj;
+
+// The shaders apply as many filters as the rule for the points shown reads.
+const _: () = assert!(FILTERS == VIEW_FILTERS);
 
 /// Most points the CPU viewport draws of all clouds together.
 const MAX_CPU_POINTS: usize = 100_000;
@@ -238,18 +240,9 @@ fn style(ctx: &egui::Context, c: &PointCloud, doc: u64, playing: impl Fn(usize) 
     };
     let mut filters = [CloudFilter::Off; FILTERS];
     for (f, slot) in c.filters.iter().zip(filters.iter_mut()) {
-        *slot = match &f.keep {
-            Keep::Range { range } => CloudFilter::Range(range.map(|v| v as f32)),
-            Keep::Values { values } => {
-                // Bit `i` is the value `offset + i`, from the label's smallest value.
-                let offset = c.complex.names(&f.property).and_then(|n| n.values.iter().map(|(v, _)| *v).min()).unwrap_or(0);
-                let mask = values
-                    .iter()
-                    .filter_map(|v| u32::try_from(i64::from(*v) - i64::from(offset)).ok())
-                    .filter(|i| *i < 32)
-                    .fold(0u32, |m, i| m | 1 << i);
-                CloudFilter::Values { offset, mask }
-            }
+        *slot = match c.view_keep(f) {
+            ViewKeep::Range(range) => CloudFilter::Range(range),
+            ViewKeep::Values { offset, mask } => CloudFilter::Values { offset, mask },
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
@@ -531,6 +524,28 @@ mod tests {
         }
         // The points themselves stay offsets from the anchor.
         assert_eq!((three(&dots, 0), three(&segments, 0)), ([0.0; 3], [10.0, 0.0, 4.0]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_view_draws_what_the_rule_for_shown_points_keeps() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = std::env::temp_dir().join(format!("solidcraft-ui-cloud-shown-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.ply");
+        let ply = "ply\nformat ascii 1.0\ncomment role: -1 none, 0 wall, 30 roof, 31 door\nelement vertex 2\nproperty float x\nproperty float y\n\
+                   property float z\nproperty int role\nend_header\n0 0 0 30\n0.1 0 0 31\n";
+        std::fs::write(&path, ply).unwrap();
+        let id = h.app.run("pointcloud.insert", serde_json::json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+        let filters = serde_json::json!([{"property": "x", "range": [0, 0.1]}, {"property": "role", "values": [0, 30, 31]}]);
+        h.app.run("pointcloud.edit", serde_json::json!({"cloud": id, "filters": filters})).unwrap();
+        let drawn = gpu_clouds(&h.app, &h.ctx)[0].style.filters;
+        let labels = CloudFilter::Values { offset: -1, mask: 1 << 1 | 1 << 31 };
+        assert_eq!(drawn, [CloudFilter::Range([0.0, 0.1]), labels, CloudFilter::Off, CloudFilter::Off]);
+        // Both points lie within the limits as drawn; 31 is one past the values the view can show.
+        let c = &h.app.session.doc.point_clouds[0];
+        let shown = c.view_filter();
+        assert_eq!([0, 1].map(|i| shown.keeps(i, c.world_point(i).unwrap())), [true, false]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

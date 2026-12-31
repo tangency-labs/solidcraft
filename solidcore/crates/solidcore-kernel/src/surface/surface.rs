@@ -10,8 +10,11 @@
 pub mod approximate;
 pub mod assert_valid;
 pub mod certified_line;
+pub(crate) mod composed_trim_gap;
 pub mod exact_pieces;
 pub mod fold_certificate;
+mod lift_residual;
+mod one_point_match;
 pub mod p1;
 pub mod p10;
 pub mod p11;
@@ -23,6 +26,7 @@ pub mod p6;
 pub mod p7;
 pub mod p8;
 pub mod p9;
+mod plane_crossings;
 pub(crate) mod trim_row_gap;
 
 pub use p1::StepSurface;
