@@ -4667,15 +4667,14 @@ fn a_selected_edge_stays_selected_when_a_feature_renumbers_the_edges() {
     // Picked near the end the round takes away: the point moves onto what is left of the edge.
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "select.set", json!({"items": [{"type": "edge", "body": "A", "point": [0.5, 0, 10]}]}));
-    let (before, picks) = (s.world_state().unwrap(), crate::cmd::edge_picks(&s));
+    // A plugin's commands run on a copy: it follows nothing, so the live session follows once.
+    let mut copy = s.scratch();
+    run(&mut copy, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
+    assert_eq!(copy.selection, s.selection);
     run(&mut s, "solid.fillet", json!({"body": "A", "edges": [{"point": [0, 0, 5]}], "radius": 2}));
     let after = run(&mut s, "selection.get", json!({}))["items"][0].clone();
     assert_eq!(after["name"], picked, "{after}");
     assert!(after["point"][0].as_f64().is_some_and(|x| (x - 16.0).abs() < 1e-6), "{after}");
-    // A pick already followed (a plugin's own command does it) is not followed a second time.
-    let once = s.selection.clone();
-    crate::cmd::follow_edge_picks(&mut s, &before, &picks);
-    assert_eq!(s.selection, once);
 }
 
 fn close(v: &Value, want: f64) -> bool {

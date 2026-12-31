@@ -74,7 +74,7 @@ pub(crate) fn edge_picks(s: &Session) -> HashSet<EdgeKey> {
 /// A command changed the model from `before`: an edge's number is its place among its body's
 /// edges, so each edge of `picked` still selected takes the number its name has now, and a point
 /// on that edge where its old point is off it. One whose edge is gone, or whose name several edges
-/// have, is left as it was. A pick the command itself set or already followed is not in `picked`.
+/// have, is left as it was. A pick the command itself set is not in `picked`.
 pub(crate) fn follow_edge_picks(s: &mut Session, before: &solidcraft_doc::ModelState, picked: &HashSet<EdgeKey>) {
     let Ok(after) = s.world_state() else { return };
     // Each changed body's edge names before and after, and its edges' lines now, worked out once.
