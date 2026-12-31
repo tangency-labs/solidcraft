@@ -177,4 +177,11 @@ pub trait MeshFit: Backend {
     /// # Errors
     /// [`MeshFitError`]: a malformed or too large mesh, and cancellation.
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError>;
+
+    /// Whether [`Self::repair_mesh`] would close the mesh, asked with a small part of its work
+    /// limit: `None` where that is not enough to tell.
+    ///
+    /// # Errors
+    /// [`MeshFitError`]: a malformed mesh, and cancellation.
+    fn repair_closes(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<Option<bool>, MeshFitError>;
 }

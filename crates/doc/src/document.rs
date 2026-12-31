@@ -8157,8 +8157,13 @@ pub struct Feature {
     /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
-    /// piece holds (`lineage::kept_split_piece`). A `keep_name_at` point goes before it, and so does a whole
-    /// solid as the tool, whose inside keeps the name.
+    /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
+    /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
+    /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
+    /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
+    /// it has. What it had recorded without a point stays before that. Where that side is in several pieces later
+    /// and the faces don't tell one, the point decides among those. Without the `picked` entry, and by any
+    /// other tool, it decides among all.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]

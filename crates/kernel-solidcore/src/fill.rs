@@ -34,7 +34,7 @@ use crate::sew::{PartEdge, PartFace, PartUse, Parts, assemble};
 use crate::surfaces::nearest_rim_edge;
 use crate::{KernelError, Result};
 use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
-use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
+use solidcore_nurbs::loop_dome::{dome_loop, opens_inward};
 pub use solidcraft_kernel_api::op_values::{PastHeights, PatchReport, PatchSpec};
 
 mod path;
@@ -983,44 +983,20 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
             let tol = face_tolerance(body);
             let general = |least_degree| general_fill(body, record, chain, &vec![Continuity::G0; chain.len()], &[], 0.0, least_degree);
             let mut point = |k: usize, t: f64| sides.get_mut(k).and_then(|s| s.point(t));
-            let (mut dome, missed) = match sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact)) {
-                Some(Ok(dome)) => (Some(dome), None),
-                Some(Err(e)) => (None, Some(e)),
-                None => (None, None),
-            };
-            let mut fill = match (&dome, missed) {
-                (Some(_), _) => None,
-                // The bump cuts the middle of a loop with an inward corner up (#38384).
-                (None, Some(e)) if opens_inward(chain.len(), &mut point) => Some(Err(e)),
-                (None, _) => Some(solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)),
-            };
-            if let (Some(Err(_)), Some(s)) = (&fill, sheet) {
-                // The dome is fitted from the loop's first side on, so a loop it just misses is often
-                // followed from another start or the other way round: those are tried before the loop
-                // is refused. The finer grids for an inward corner ran from the first start only.
-                let n = chain.len();
-                dome = (1..2 * n).find_map(|turn| {
-                    let (start, back) = (turn / 2, turn % 2 == 1);
-                    let mut turned = |k: usize, t: f64| match back {
-                        false => point((start + k) % n, t),
-                        true => point((start + n - 1 - k) % n, 1.0 - t),
-                    };
-                    let mut dome = dome_loop_again(n, &mut turned, tol, crown, s.contact).ok()?;
-                    dome.counter_clockwise ^= back;
-                    Some(dome)
-                });
-                if dome.is_some() {
-                    fill = None;
-                }
-            }
-            if let Some(dome) = dome {
+            let dome = sheet.map(|s| dome_loop(chain.len(), &mut point, tol, crown, s.contact));
+            if let Some(Ok(dome)) = &dome {
                 let projection = Projection { origin: dome.origin, axes: dome.axes };
                 let facing = Facing { ccw: dome.counter_clockwise, sheet: sheet.map(|s| s.forward) };
                 let surface = crate::surfaces::spline_surface(&dome.surface);
                 let made = patch_body(body, record, chain, &[chain.len()], surface, facing, &Pcurves::Projected(&projection), tol)?;
                 return Ok((made, report));
             }
-            let fill = match fill.unwrap_or_else(|| solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown)) {
+            let fill = match dome {
+                // The bump cuts the middle of a loop with an inward corner up (#38384).
+                Some(Err(e)) if opens_inward(chain.len(), &mut point) => Err(e),
+                _ => solidcraft_geom::fill::fill_loop(chain.len(), &mut point, tol, crown),
+            };
+            let fill = match fill {
                 Ok(fill) => fill,
                 // Not a height field over its plane: the general fill, when no crown asks for the
                 // height field's bump.
@@ -2531,11 +2507,11 @@ mod tests {
         assert_ne!(seen[0], seen[1], "the two loops make flat faces facing opposite ways");
     }
 
-    /// A narrow loop with an inward corner that the dome just misses when it is fitted from the
-    /// loop's first side on (#38273): it is followed from another start or the other way round, so
-    /// the crown is made whichever side is drawn first and whichever way the loop runs. The crowned
-    /// face is larger than the loop's plan (the shoelace formula) and less than 1% apart between
-    /// the ways it is drawn, bounded by the flat face's own edges, and faces as the flat one.
+    /// A narrow loop with an inward corner that the dome just missed from some of the sides it can be
+    /// drawn from (#38273): the crown is made whichever side is drawn first and whichever way the
+    /// loop runs, and is the same (#44258; it was up to 1% apart). The crowned face is larger than the
+    /// loop's plan (the shoelace formula), bounded by the flat face's own edges, and faces as the
+    /// flat one.
     #[test]
     fn a_crowned_loop_with_an_inward_corner_is_made_from_any_start() {
         let corners = [[-39.2359, 10.1738], [-25.7733, -18.5895], [-30.8206, -20.0581], [-5.7546, -48.1091]];
@@ -2567,7 +2543,7 @@ mod tests {
             }
         }
         let (least, most) = areas.iter().fold((f64::INFINITY, 0.0f64), |(l, m), a| (l.min(*a), m.max(*a)));
-        assert!(least > plan && most < 1.01 * least, "over a plan of {plan}: {areas:?}");
+        assert!(least > plan && most < (1.0 + 1e-6) * least, "over a plan of {plan}: {areas:?}");
     }
 
     /// Four quarter arcs of radius 50 meeting tangent (#37200): the crowned sheet is the surface of

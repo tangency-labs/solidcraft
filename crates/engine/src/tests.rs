@@ -1913,6 +1913,7 @@ fn edge_picks_on_bodies_apart_keep_the_body_they_lie_on() {
 
 mod sheet_cut_into_relief;
 mod sheet_extrude_cut_beside_relief;
+mod sheet_relief_corner_loose;
 mod sketch_face_plane_saved;
 
 /// The halves of a split box share the edges along the cut: a pick on one is refused naming both
@@ -3887,6 +3888,7 @@ mod copied_hole_wall_piece_saved;
 mod counterbore_on_bore_saved;
 mod countersink_seat_saved;
 mod cove_round_past_strip_saved;
+mod crossed_rods_saved;
 mod crossing_cylinders_touching_saved;
 mod crowned_patch_walls;
 mod cube_hair_notch_saved;
@@ -4091,6 +4093,7 @@ mod split_copies;
 mod split_face_past_a_sharp_corner_saved;
 mod split_openings_shelled_saved;
 mod split_part_passed_by_saved;
+mod split_picks;
 mod square_bar_ball_corners_saved;
 mod step_ball_blind_hole_saved;
 mod step_import_options;

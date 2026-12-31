@@ -269,6 +269,7 @@ fn reads_only(id: &str) -> bool {
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
         )
@@ -1423,6 +1424,7 @@ mod tests {
             "select.all",
             "select.boundary",
             "select.clear",
+            "select.components",
             "select.edge_loop",
             "select.filter",
             "select.invert",
