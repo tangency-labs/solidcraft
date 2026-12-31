@@ -110,6 +110,10 @@ interface control {
     /// Current effective budgets; elapsed time counts guest execution only.
     /// Like cancelled, this observation does not consume the host-call budget.
     usage: func() -> run-usage;
+    /// The language of the app's interface, as a BCP 47 tag ("en", "de", "pt-BR"), so a plugin
+    /// can write its report and messages in it. "en" when the app has no interface language (the
+    /// command-line tool). Like usage, it does not consume the host-call budget.
+    locale: func() -> string;
     progress: func(fraction: f32, message: string);
     cancelled: func() -> bool;
 }

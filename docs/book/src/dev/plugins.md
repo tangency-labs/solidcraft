@@ -491,7 +491,9 @@ export!(Importer);
 A design with no name is named after the file. The loss report lists each thing the importer could
 not carry over as it was: `{"severity": "info|degraded|dropped", "title": "...", "subject": "...",
 "message": "...", "code": "..."}`, where `title` names the kind of loss in the user's words and
-`code` is your stable code for it. SolidCraft shows one line per title, worst first.
+`code` is your stable code for it. SolidCraft shows one line per title, worst first. To write the
+report in the language of SolidCraft's interface, read its BCP 47 tag with `control.locale()` (see
+[Reading the interface language](https://github.com/tangency-labs/solidcraft/blob/main/docs/plugins.md#reading-the-interface-language)).
 
 Build and check it as before. Its test opens a file in `tests`: `box-importer/tests/small.box`
 holds `20 10 3`, and `box-importer/tests/small.json` is

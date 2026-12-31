@@ -2853,6 +2853,20 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
 }
 
 #[test]
+fn language_tag_passes_bcp47_shaped_tags_and_gives_english_for_anything_else() {
+    for tag in ["en", "de", "de-DE", "pt-BR", "zh-TW", "zh-Hant-TW", "es-419", "sr-Latn", "de-u-co-phonebk", "en-x-private", "en-x-a-b", "en-US-x-a"]
+    {
+        assert_eq!(language_tag(tag), tag);
+    }
+    let long = format!("de-{}", ["abcdefgh"; 4].join("-"));
+    // A singleton with nothing after it, or an extension's singleton followed by another singleton.
+    let open = ["de-u", "en-x", "de-DE-u", "de-u-x-a", "de-u-a-bc"];
+    for tag in ["", "d", "de_DE", "de-", "-de", "de--DE", "1de", "de-DE\n", "de DE", "de-abcdefghi", "ä", long.as_str()].into_iter().chain(open) {
+        assert_eq!(language_tag(tag), "en", "{tag:?}");
+    }
+}
+
+#[test]
 fn entry_review_metadata_is_optional_bounded_and_round_trips() {
     let mut value = manifest();
     let legacy = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
