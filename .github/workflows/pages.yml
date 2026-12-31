@@ -98,12 +98,50 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends flatpak ostree
+      - name: Import the Flatpak repository signing key
+        env:
+          REPO_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          REPO_SIGNING_PASSPHRASE: ${{ secrets.APT_SIGNING_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "$REPO_SIGNING_KEY" ]; then
+            echo "::error::APT_SIGNING_KEY is not set; the Flatpak repository must be signed"
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          cat >"$GNUPGHOME/gpg-agent.conf" <<'EOF'
+          allow-loopback-pinentry
+          default-cache-ttl 3600
+          max-cache-ttl 3600
+          EOF
+          printf '%s' "$REPO_SIGNING_PASSPHRASE" >"$RUNNER_TEMP/repo-passphrase"
+          chmod 600 "$RUNNER_TEMP/repo-passphrase"
+          gpgconf --homedir "$GNUPGHOME" --launch gpg-agent
+          printf '%s\n' "$REPO_SIGNING_KEY" | gpg --batch --import
+          # The project's repository key (the same key signs the apt repository), and only it, signs.
+          want="$(gpg --batch --with-colons --show-keys packaging/linux/solidcraft-apt.asc | awk -F: '/^fpr/{print $10; exit}')"
+          gpg --batch --with-colons --list-secret-keys "$want" >/dev/null
+          # flatpak and ostree sign through gpgme, which has no pinentry in CI. Prime the agent's
+          # passphrase cache with a throwaway signature; the real signatures then use the cache.
+          echo prime | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-file "$RUNNER_TEMP/repo-passphrase" --local-user "$want" \
+            --detach-sign --output /dev/null
+          {
+            echo "GNUPGHOME=$GNUPGHOME"
+            echo "FLATPAK_SIGNING_FPR=$want"
+          } >>"$GITHUB_ENV"
       - name: Include the published Flatpak repository
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag || '' }}
           PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
         run: bash packaging/flatpak-site.sh site
+      - name: Remove the signing key material
+        if: always()
+        run: |
+          gpgconf --homedir "$RUNNER_TEMP/gnupg" --kill gpg-agent 2>/dev/null || true
+          rm -rf -- "$RUNNER_TEMP/gnupg" "$RUNNER_TEMP/repo-passphrase"
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

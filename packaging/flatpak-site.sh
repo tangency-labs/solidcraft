@@ -29,6 +29,15 @@ test "$published" = "$tag"
 test -s "$site/index.html"
 test -s "$site/app/index.html"
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The project's repository key (also signs the apt repository).
+public_key="$here/linux/solidcraft-apt.asc"
+sign_key="${FLATPAK_SIGNING_FPR:?FLATPAK_SIGNING_FPR must name the GPG key that signs the Flatpak repository}"
+sign_args=(--gpg-sign="$sign_key")
+if [ -n "${GNUPGHOME:-}" ]; then
+  sign_args+=(--gpg-homedir="$GNUPGHOME")
+fi
+
 version="${tag#v}"
 bundles="$(mktemp -d)"
 gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir "$bundles"
@@ -59,6 +68,19 @@ if curl --fail --silent --location --retry 3 --retry-delay 2 --retry-connrefused
     exit 1
   fi
 fi
+# Commits mirrored from a repository published before signing was enabled are unsigned, and
+# clients refuse them. Sign each unsigned ref once; commits that already carry a signature are
+# kept as they are, so a signed repository stays unchanged across deployments.
+while IFS= read -r ref; do
+  [ -n "$ref" ] || continue
+  case "$ref" in appstream/*) continue ;; esac
+  rev="$(ostree --repo="$repo_dir" rev-parse "$ref")"
+  if ostree --repo="$repo_dir" show --print-detached-metadata-key=ostree.gpgsigs "$rev" >/dev/null 2>&1; then
+    continue
+  fi
+  flatpak build-commit-from --force --no-update-summary --src-repo="$repo_dir" \
+    --src-ref="$ref" "${sign_args[@]}" "$repo_dir" "$ref"
+done < <(ostree --repo="$repo_dir" refs --list)
 # A release can be published without a Flatpak bundle for an architecture (the release workflow
 # does not hold a release back for a failed Flatpak build, such as a Flathub outage). That
 # architecture keeps the build mirrored above from the previous deployment, if any, until a later
@@ -99,7 +121,7 @@ for arch in x86_64 aarch64; do
   fi
   published_id=$bundle_id
   echo "$asset: app/$bundle_id/$arch/stable"
-  flatpak build-import-bundle "$repo_dir" "$bundles/$asset"
+  flatpak build-import-bundle --no-update-summary "${sign_args[@]}" "$repo_dir" "$bundles/$asset"
   imported+=("$arch")
 done
 if [ "${#imported[@]}" = 0 ]; then
@@ -124,22 +146,26 @@ for arch in x86_64 aarch64; do
     mark="$(ostree --repo="$repo_dir" show --print-metadata-key=ostree.endoflife-rebase "$legacy_ref" 2>/dev/null || true)"
     if [ "$mark" != "'$new_ref'" ]; then
       flatpak build-commit-from --no-update-summary --end-of-life-rebase="$legacy_id=$app_id" \
-        --src-ref="$legacy_ref" "$repo_dir" "$legacy_ref"
+        "${sign_args[@]}" --src-ref="$legacy_ref" "$repo_dir" "$legacy_ref"
     fi
     test "$(ostree --repo="$repo_dir" show --print-metadata-key=ostree.endoflife-rebase "$legacy_ref")" = "'$new_ref'"
   done
 done
 flatpak build-update-repo --title="SolidCraft" --comment='Official SolidCraft releases' \
   --description='Official Flatpak repository for SolidCraft' \
-  --homepage="https://github.com/$GITHUB_REPOSITORY" --default-branch=stable "$repo_dir"
+  --homepage="https://github.com/$GITHUB_REPOSITORY" --default-branch=stable \
+  --gpg-import="$public_key" "${sign_args[@]}" "$repo_dir"
 # Flatpak clients also read the index. An empty one can abort remote-add even
 # when the unindexed summary is intact.
-for name in summary summary.idx; do
+for name in summary summary.idx summary.sig summary.idx.sig; do
   if [ ! -s "$repo_dir/$name" ]; then
     echo "error: Flatpak repository has a missing or empty $name" >&2
     exit 1
   fi
 done
+# Publish the binary public key both as a file and base64-encoded in GPGKey.
+gpg --batch --dearmor <"$public_key" >"$site/flatpak/solidcraft.gpg"
+gpg_key="$(base64 "$site/flatpak/solidcraft.gpg" | tr -d '\n')"
 cat >"$site/flatpak/solidcraft.flatpakrepo" <<META
 [Flatpak Repo]
 Title=SolidCraft
@@ -147,6 +173,7 @@ Comment=Official SolidCraft releases
 Description=Official Flatpak repository for SolidCraft
 Url=$base_url/flatpak/repo/
 Homepage=https://github.com/$GITHUB_REPOSITORY
+GPGKey=$gpg_key
 META
 cat >"$site/flatpak/index.html" <<HTML
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SolidCraft Flatpak repository</title></head><body><main><h1>SolidCraft Flatpak repository</h1><p>Latest published release: <strong>$tag</strong></p><p><a href="solidcraft.flatpakrepo">Add the SolidCraft repository</a></p><p>Flathub provides the required Freedesktop runtime. Add both remotes to the same user installation:</p><pre>flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo

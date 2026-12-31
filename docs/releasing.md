@@ -280,6 +280,14 @@ offers an update. One build per ref and platform runs at a time; a newer request
 
 ## Flatpak repository coordination
 
+The repository is signed with the project's GPG key, the same key that signs the apt repository
+(`packaging/linux/solidcraft-apt.asc`, fingerprint `351D F6E7 4FC0 7720 4207 6E3C FD26 3F95 FCB8 C01A`).
+`pages.yml` imports the `APT_SIGNING_KEY` and `APT_SIGNING_PASSPHRASE` secrets before running
+`packaging/flatpak-site.sh`; the script signs imported and mirrored commits, signs the summary with
+`flatpak build-update-repo --gpg-sign`, publishes the binary key at `flatpak/solidcraft.gpg`, and
+puts its base64 form in `GPGKey=` in `solidcraft.flatpakrepo`. A missing signing key fails the Pages
+deployment instead of publishing an unsigned repository.
+
 The Flatpak repository proposed in PR #39 consumes **published** releases, not these drafts.
 Keep that deployment separate from building the application. A publication made with an
 Actions `GITHUB_TOKEN` does not trigger downstream `release: published` workflows; in that
