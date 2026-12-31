@@ -1355,6 +1355,7 @@ fn a_kernel_failure_in_a_closer_build_leaves_the_face_as_built() {
             leave: (far_mid - near_mid).normalized().unwrap(),
             order: Continuity::G1,
             original: &patch,
+            as_near: None,
             mid: near_mid,
             opposes: &|_| false,
         };
