@@ -143,7 +143,8 @@ in its order and leaves a point out when it is nearer than 0.5 mm to one already
   the same points in another order are thinned as evenly, but others of them are kept.
 - When more than `max_points` are left the file is refused, asking for a larger spacing.
 - The cloud remembers its spacing, so a reload thins the file the same way. The spacing is in
-  millimetres; changing the cloud's units scales it with the points.
+  millimetres; changing the cloud's units scales it with the points, though a reload may then keep
+  other points far from the first one, where positions round differently.
 - A file's edges and faces are left out when points are, with a warning.
 
 The window has no control for it yet.

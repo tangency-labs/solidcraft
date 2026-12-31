@@ -107,6 +107,8 @@ trash = { workspace = true }
 winapi-util = { workspace = true }
 
 [dev-dependencies]
+# Counts what reading a file holds in memory (tests/point_cloud_memory.rs).
+dhat = { workspace = true }
 solidcraft-sketch = { workspace = true }
 solidcraft-testkit = { workspace = true }
 # Provenance tests sign with a software OpenPGP key, so they need no GnuPG or smartcard.
