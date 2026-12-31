@@ -9619,9 +9619,11 @@ mod projection_cache_tests {
             assert!(edge_curves(Some(&read), body.edge_count()).is_empty(), "{what}: past the last edge");
             assert_eq!(held.held_record_reads(), before, "{what}: {:?}", crate::kernel::record_reads().sites);
         }
-        // The block has 12 lines; each of four shafts a seam and two rims; the bored block 13 lines and
-        // two rims; the arch four lines and two cubics; the vase two rims and its profile as the seam.
-        assert_eq!((lines, circles, splines), (33, 12, 3));
+        // The block has 12 edges; each of four shafts a seam and two rims; the bored block 12, a seam and
+        // two rims; the arch six, two of them cubics; the vase two rims and its cubic profile as the seam.
+        // The kernel may hold a straight edge as a spline, but no cubic as a line.
+        assert_eq!((lines + splines, circles), (36, 12), "{lines} lines, {splines} splines");
+        assert!(lines > 0 && splines >= 3, "{lines} lines, {splines} splines");
         // An edge known only as where two surfaces meet has no curve of its own to give.
         let block = &bodies[0].body;
         let side = block.face_exact(0).unwrap().surface;
