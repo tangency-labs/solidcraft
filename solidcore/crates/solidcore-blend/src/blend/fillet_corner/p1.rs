@@ -3123,7 +3123,8 @@ impl FilletCorner {
 /// One side of a divided cap's loop ([`FilletCorner::make_divided_cap_faces`]), run along the loop.
 struct CapSide {
     curve: Curve,
-    /// Where it ends.
+    /// The vertex it ends at, and where that is.
+    end_vertex: VertexId,
     end: Point3,
     /// Whether the seam may cut it: a side edge's piece, not the rib's nor another cut.
     side_edge: bool,
@@ -3256,6 +3257,7 @@ impl FilletCorner {
             let rib = fe.edge_type == FilletEdgeType::FilletXSideFace;
             sides.push(CapSide {
                 curve: c,
+                end_vertex: v1,
                 end: p1,
                 side_edge: !rib,
                 rib_face: rib.then_some(fe.orig_face).flatten(),
@@ -3422,6 +3424,11 @@ impl FilletCorner {
         wall_part.push(back);
         let cut = CapSide {
             curve: along,
+            end_vertex: if from_split {
+                cap.corner_vertex
+            } else {
+                cap.split_vertex
+            },
             end,
             side_edge: false,
             rib_face: None,
@@ -3432,9 +3439,10 @@ impl FilletCorner {
 
     /// Not upstream (#10876): cuts the cap's loop `sides`, from S at `split` on, along the seam's
     /// line from S to W, where the seam meets the side edge running through it (that edge
-    /// split at W's drop): the part with the rib's piece on the end face, then the one on the wall.
+    /// split at W's drop; at an End on a ridge W is the vertex the two side edges share, and
+    /// neither is split): the part with the rib's piece on the end face, then the one on the wall.
     /// The seam's line is the segment S W (both on the line through W parallel to the axis, the
-    /// seam's own line).
+    /// seam's own line, or on the line the ridge's two end faces share).
     ///
     /// # Errors
     /// `SM_ERR` where W does not drop onto a side edge within the tolerance
@@ -3448,10 +3456,18 @@ impl FilletCorner {
     ) -> Result<[Vec<Curve>; 2]> {
         const OP: &str = OP_END_PATCH;
         let tol = self.approx_tol_3d;
-        // the side edge through W, and W's parameter on it
+        // the side edge that ends at W (a ridge's: W is the corner's vertex), or the one W is
+        // inside, cut there into its head and tail
         let mut cut = None;
         for (i, side) in sides.iter().enumerate().filter(|(_, side)| side.side_edge) {
             let c = &side.curve;
+            if let Some(w) = cap.seam_vertex {
+                if side.end_vertex == w {
+                    cut = Some((i, c.copy(k)?, None));
+                    break;
+                }
+                continue;
+            }
             let ivl = c.natural_interval();
             // a seam that meets the cap at an edge's end splits it between two edges (below): its
             // drop there can round to inside the edge and cut a piece of no length off it
@@ -3476,7 +3492,19 @@ impl FilletCorner {
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
-                cut = Some((i, c.copy(k)?, d.parameter));
+                let mut head = c.copy(k)?;
+                head.trim(
+                    k,
+                    &mut Extent1d::from_min_max(ivl.min(), d.parameter),
+                    TrimMode::Notify,
+                )?;
+                let mut tail = c.copy(k)?;
+                tail.trim(
+                    k,
+                    &mut Extent1d::from_min_max(d.parameter, ivl.max()),
+                    TrimMode::Notify,
+                )?;
+                cut = Some((i, head, Some(tail)));
                 break;
             }
         }
@@ -3486,37 +3514,14 @@ impl FilletCorner {
         if cut.is_none() {
             for (i, side) in sides.iter().enumerate().filter(|(_, side)| side.side_edge) {
                 if side.end.distance(cap.seam_point) <= tol {
-                    let c = side.curve.copy(k)?;
-                    let t_end = c.natural_interval().max();
-                    cut = Some((i, c, t_end));
+                    cut = Some((i, side.curve.copy(k)?, None));
                     break;
                 }
             }
         }
         // the seam does not meet the cap's side edges
-        let (cut_at, cut_curve, t_w) =
+        let (cut_at, head, tail) =
             cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
-        let ivl = cut_curve.natural_interval();
-        let at_end = t_w >= ivl.max();
-        let mut head = cut_curve.copy(k)?;
-        if !at_end {
-            head.trim(
-                k,
-                &mut Extent1d::from_min_max(ivl.min(), t_w),
-                TrimMode::Notify,
-            )?;
-        }
-        let tail = if at_end {
-            None
-        } else {
-            let mut tail = cut_curve;
-            tail.trim(
-                k,
-                &mut Extent1d::from_min_max(t_w, ivl.max()),
-                TrimMode::Notify,
-            )?;
-            Some(tail)
-        };
         let w_point = head.evaluate_point(k, head.natural_interval().max())?;
         // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,
         // the tail, the rest

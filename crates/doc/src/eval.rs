@@ -6146,6 +6146,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // rebuild once, with the features after them: their cached sheets keep those edges in a
         // list beside the joints, which this build does not read.
         "sheet-rips-keep-their-edge-34192".hash(&mut h);
+        // Re-read interrupted tangent seams that were cut open as rings (#42998).
+        "sheet-interrupted-roll-seams-42998".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -6165,6 +6167,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#20684) rebuild once, with the features after them: sheet kinds have no kernel result
         // number to say so.
         "sheet-cut-under-bend-20684".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetContour { .. }) {
+        // Saved contour flanges predating an arc drawn between two lines, short of `ROLL_FROM`
+        // thicknesses inside, bending at the rule's radius rather than rolling (#34077) rebuild
+        // once, with the features after them, so a design that comes out differently says so.
+        "sheet-contour-drawn-bend-34077".hash(&mut h);
     }
     if matches!(&f.kind, FeatureKind::SheetCornerJoin { corner, .. } if corner.kind != crate::CornerJoinKind::Butt) {
         // Saved corners with an overlap predating a cut in the metal the overlap runs on past its
@@ -6276,6 +6284,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // A plane split saved before #33859 can have bevelled walls on a sheet. Rebuild once
         // so the square cut and both blanks reach the normal comparison with the saved bodies.
         "sheet-square-split-33859".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
+        // Saved flanges predating a wall that runs on over the end of a flange standing far off its
+        // own angle, a 90° one beside a 45° one (#34869), rebuild once, so a design that comes out
+        // differently says so.
+        "sheet-corner-wall-covers-34869".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetFlange { .. }) {
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
@@ -7758,9 +7772,11 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     if let Some(next) = staged {
         *stored = next;
     }
+    let labels = solidcraft_sketch::angle_labels(stored);
     for (p, q) in stored.points.iter_mut().zip(&solved.points) {
         p.pos = q.pos;
     }
+    solidcraft_sketch::keep_angle_labels(stored, &labels);
     for (c, d) in stored.curves.iter_mut().zip(&solved.curves) {
         match (&mut c.kind, &d.kind) {
             (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
@@ -17564,13 +17580,12 @@ fn loft_sections_to_point(
     for sec in profiles {
         let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
         let ss = sketch_in_feature_frame(doc, ss, f.component)?;
-        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
-        let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
-        refuse_loft_holes(r)?;
+        let r = loft_section_region(&ss, &sec.profiles)?;
+        refuse_loft_holes(&r)?;
         joins.extend(surface::section_joins(&ss, &r.outer.segs));
         secs.push((ss.plane, r.outer.clone()));
         if base.is_none() {
-            base = Some((ss.clone(), r.clone()));
+            base = Some((ss, r));
         }
     }
     let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
@@ -17587,6 +17602,41 @@ fn loft_sections_to_point(
         Ok(kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit), point_first)?)
     })?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+}
+
+/// The one region a loft section's pick `sel` comes to in its sketch `ss`, its profiles merged.
+fn loft_section_region(ss: &SolvedSketch, sel: &ProfileSel) -> Result<Region2> {
+    let mut regions = solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?).into_iter();
+    match (regions.next(), regions.next()) {
+        (Some(region), None) => Ok(region),
+        _ => Err(DocError::Invalid("each loft section must be one profile".into())),
+    }
+}
+
+/// Whether lofts `a` and `b` in `component` (two versions of one) go through the same sections in
+/// the same order: each pair picked in the same words, or picks of one sketch that come to the
+/// same outline there, read from `st`, the model before the loft, as the loft reads them. A whole
+/// sketch, its profile by index and that profile's curves are then one section. A pick that can't
+/// be read is only the same as itself.
+pub fn same_loft_sections(doc: &Document, st: &ModelState, component: u64, a: &FeatureKind, b: &FeatureKind) -> bool {
+    match (a, b) {
+        (FeatureKind::Loft { sections: a, .. }, FeatureKind::Loft { sections: b, .. }) => {
+            let outline = |sec: &crate::LoftSection| {
+                let ss = require_sketch(doc, st, sec.sketch.0, "sketch").ok()?;
+                loft_section_region(ss, &sec.profiles).ok()
+            };
+            let same = |a: &crate::LoftSection, b: &crate::LoftSection| {
+                let profiles = a.sketch == b.sketch && a.point.is_none() && b.point.is_none();
+                a == b || (profiles && outline(a).is_some_and(|r| outline(b) == Some(r)))
+            };
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+        }
+        (
+            FeatureKind::SurfaceLoft { sections: a, omit_construction: omit_a, .. },
+            FeatureKind::SurfaceLoft { sections: b, omit_construction: omit_b, .. },
+        ) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| surface::same_sheet_section(doc, st, component, (a, *omit_a), (b, *omit_b))),
+        _ => false,
+    }
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
@@ -29485,12 +29535,11 @@ fn feature_tools_with_constructor(
                     loop_ids.push(Some(ids));
                     continue;
                 }
-                let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, &sec.profiles)?);
-                let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+                let r = loft_section_region(ss, &sec.profiles)?;
                 for lp in std::iter::once(&r.outer).chain(&r.holes) {
                     joins.extend(surface::section_joins(ss, &lp.segs));
                 }
-                secs.push((ss.plane, r.clone()));
+                secs.push((ss.plane, r));
                 sketches.push(ss);
                 loop_ids.push(None);
             }
@@ -40837,6 +40886,7 @@ pub use surface::BoundarySide;
 mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
+pub(crate) use surface::blended_loft_wall_turned;
 pub use surface::boundary_notice;
 pub use surface::keep_ruled_chain_side;
 pub use surface::{patch_picks_kept, surface_edge_picks};
@@ -44803,15 +44853,15 @@ fn eval_feature_kind(
                 picks
             };
             let input = mb.traced();
-            // The shell, the operands of the operation that made it, and what to say of its walls:
-            // left thicker than asked, or running out thin.
+            // The shell, the operands of the operation that made it, and what to say of it: a wall left
+            // thicker than asked or running out thin, an inside corner left sharp.
             let build = || -> Result<_> {
                 shell_picks_have_faces(&mb, &crate::plain(faces))?;
                 Ok(match direction.as_str() {
                     "" | "inside" => {
                         let (mb, open, note) = form_offset::for_offset(doc, vals, mb.clone(), open)?;
-                        let (made, thick) = kernel::shell_with_walls(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
-                        (made, vec![mb.traced()], thick.iter().map(ToString::to_string).collect::<Vec<_>>())
+                        let (made, notes) = kernel::shell_noted(&mb.body, &open, t).map_err(|e| kernel::failure::and_said(e, &note))?;
+                        (made, vec![mb.traced()], notes.said())
                     }
                     "outside" | "both" => {
                         // Walls grown out of the faces (or half out, half in): an offset body less a
@@ -44967,9 +45017,9 @@ fn eval_feature_kind(
                             let Some((grown, mut thick)) = kernel::shell_outward(&mb.body, &open, out)? else { return Ok(None) };
                             let (made, operands) = if inn > 0.0 {
                                 let grown = Traced::step(grown, &[&input, &inner]);
-                                let (sunk, under) = kernel::shell_with_walls(&mb.body, &open, inn)?;
+                                let (sunk, under) = kernel::shell_noted(&mb.body, &open, inn)?;
                                 let sunk = Traced::step(sunk, &[&input]);
-                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.into_iter().map(|w| w.grown_by(out))).collect();
+                                thick = thick.into_iter().map(|w| w.grown_by(inn)).chain(under.walls.into_iter().map(|w| w.grown_by(out))).collect();
                                 let Some(both) = kernel::boolean(&grown.body, &sunk.body, BoolOp::Union)? else { return Ok(None) };
                                 (both, vec![grown, sunk])
                             } else {
@@ -45045,9 +45095,10 @@ fn eval_feature_kind(
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
             let bodies = newly_separated_pieces(doc, remade, had, &mut taken, f, &mut 0)?;
             st.bodies.splice(i..i + 1, bodies);
-            // a wall left thicker than asked (#36479) or running out thin (#42230): never silently
-            for wall in said {
-                append_warning(warning, wall);
+            // a wall left thicker than asked (#36479) or running out thin (#42230), an inside corner left
+            // sharp (#30027): never silently
+            for note in said {
+                append_warning(warning, note);
             }
             Ok(())
         }
@@ -45128,6 +45179,9 @@ fn eval_feature_kind(
                     }
                     let pl = doc.resolve_plane_in(vals, &framed, 0, f.component, Some(&cst))?;
                     if let Some(note) = crate::construct::whole_again_note(&cst, &framed) {
+                        append_warning(warning, note);
+                    }
+                    if let Some(note) = crate::construct::wall_side_note(doc, &cst, f.component, &framed) {
                         append_warning(warning, note);
                     }
                     pl

@@ -344,6 +344,127 @@ fn construction_common_tangent_exposes_all_four_solutions() {
     }
 }
 
+/// Two circles of 5 and 3 mm, 20 mm apart, whose places and sizes are all held.
+fn two_held_circles() -> (Session, [String; 2]) {
+    let mut s = new_sketch();
+    let mut params = Vec::new();
+    for (id, x, r) in [("a", 0, 5), ("b", 20, 3)] {
+        run(&mut s, "sketch.circle.center", json!({"center":[x,0],"radius":r,"id":id}));
+        run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{id}.center")}));
+        let out = run(&mut s, "sketch.dimension", json!({"entities":[id],"type":"radius","value":r}));
+        params.push(out["param"].as_str().unwrap().to_string());
+    }
+    let [a, b] = params.try_into().unwrap();
+    (s, [a, b])
+}
+
+/// The segment ends at `ends`, worked out by hand for [`two_held_circles`]: with n = (r1 -+ r2) / 20
+/// and m = sqrt(1 - n²), a common tangent touches the circles at (r1 n, r1 m) and
+/// (20 +- r2 n, +- r2 m), and the other one of its kind at their mirror images in the x axis. The
+/// upper signs are for the two that pass on one side of both circles.
+fn check_bounded_tangent(s: &Session, line: &str, ends: [[f64; 2]; 2], mirrored: bool) {
+    let sk = sketch(s);
+    let CurveKind::Line { a, b } = curve(&sk, line).kind else { panic!("line") };
+    for (at, [x, y]) in [a, b].map(|end| sk.point(end).unwrap()).into_iter().zip(ends) {
+        let y = if mirrored { -y } else { y };
+        assert!((at.x - x).abs() < 1e-5 && (at.y - y).abs() < 1e-5, "{at:?} instead of {x}, {y}");
+    }
+}
+
+/// A `bounded` common tangent ends where it touches the two curves (#11053), adds no degrees of
+/// freedom, and follows the curves.
+#[test]
+fn a_bounded_common_tangent_ends_at_its_two_touching_points() {
+    for solution in 0..4 {
+        let (mut s, [first, second]) = two_held_circles();
+        let before = run(&mut s, "sketch.solve", json!({}))["dof"].clone();
+        let p = json!({"at":[10,10],"curve":"a","curve2":"b","solution":solution,"bounded":true});
+        let made = run(&mut s, "sketch.construction_line.tangent_two", p);
+        let line = made["curves"][0].as_str().unwrap().to_string();
+        let sk = sketch(&s);
+        let c = curve(&sk, &line);
+        assert!(!c.infinite && c.construction, "{c:?}");
+        // For radii 5 and 3, then 8 and 3, then 8 and 6.
+        let [start, wider, both] = if solution < 2 {
+            [
+                [[0.5, 4.974_937_186], [20.3, 2.984_962_311]],
+                [[2.0, 7.745_966_692], [20.75, 2.904_737_510]],
+                [[0.8, 7.959_899_497], [20.6, 5.969_924_623]],
+            ]
+        } else {
+            [
+                [[2.0, 4.582_575_695], [18.8, -2.749_545_417]],
+                [[4.4, 6.681_317_235], [18.35, -2.505_493_963]],
+                [[5.6, 5.713_142_743], [15.8, -4.284_857_057]],
+            ]
+        };
+        let mirrored = solution % 2 == 1;
+        check_bounded_tangent(&s, &line, start, mirrored);
+        assert_eq!(run(&mut s, "sketch.solve", json!({}))["dof"], before, "solution {solution}: the tangent can still move");
+        run(&mut s, "parameters.change", json!({"name":first,"expression":"8 mm"}));
+        check_bounded_tangent(&s, &line, wider, mirrored);
+        run(&mut s, "parameters.change", json!({"name":second,"expression":"6 mm"}));
+        check_bounded_tangent(&s, &line, both, mirrored);
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        *s.doc_mut() = doc;
+        s.refresh();
+        check_bounded_tangent(&s, &line, both, mirrored);
+    }
+}
+
+/// Two normal bounded tangents close the space between two circles, ready to extrude.
+#[test]
+fn normal_bounded_common_tangents_close_a_profile() {
+    let (mut s, _) = two_held_circles();
+    for solution in 0..2 {
+        let p = json!({"at":[10,10],"curve":"a","curve2":"b","solution":solution,"bounded":true,"construction":false});
+        let made = run(&mut s, "sketch.construction_line.tangent_two", p);
+        let sk = sketch(&s);
+        let c = curve(&sk, made["curves"][0].as_str().unwrap());
+        assert!(!c.infinite && !c.construction, "{c:?}");
+    }
+    // The two circles, and the space between them that the two tangents close.
+    assert_eq!(profiles(&s), 3);
+}
+
+#[test]
+fn a_bounded_line_that_has_no_two_touching_points_is_refused() {
+    let (mut s, _) = two_held_circles();
+    run(&mut s, "sketch.circle.center", json!({"center":[8,0],"radius":3,"id":"touching"}));
+    let count = sketch(&s).curves.len();
+    for (id, p, says) in [
+        ("sketch.construction_line.horizontal", json!({"at":[0,10],"bounded":true}), "common tangent"),
+        ("sketch.construction_line.tangent_external", json!({"at":[10,10],"curve":"a","bounded":true}), "common tangent"),
+        ("sketch.construction_line.tangent_two", json!({"at":[10,10],"curve":"a","curve2":"b","construction":false}), "`bounded`"),
+        // The two circles touch at (5, 0): the tangent there has no length.
+        ("sketch.construction_line.tangent_two", json!({"at":[5,0],"curve":"a","curve2":"touching","solution":2,"bounded":true}), "touch each other"),
+    ] {
+        let error = s.execute(id, &p).unwrap_err().to_string();
+        assert!(error.contains(says), "{id} {p}: {error}");
+        assert_eq!(sketch(&s).curves.len(), count, "{id} {p}: nothing is added");
+    }
+}
+
+/// Where two circles touch, the tangent between them has no length: a click beside the touching
+/// point makes the nearest tangent that has one, while the infinite line there can still be picked.
+#[test]
+fn a_click_where_two_circles_touch_picks_a_tangent_with_a_length() {
+    let (mut s, _) = two_held_circles();
+    run(&mut s, "sketch.circle.center", json!({"center":[8,0],"radius":3,"id":"touching"}));
+    for (near, above) in [([5.0, 0.5], true), ([5.0, -0.5], false)] {
+        let p = json!({"at":near,"near":near,"curve":"a","curve2":"touching","bounded":true});
+        let made = run(&mut s, "sketch.construction_line.tangent_two", p);
+        let sk = sketch(&s);
+        let CurveKind::Line { a, b } = curve(&sk, made["curves"][0].as_str().unwrap()).kind else { panic!("line") };
+        assert_eq!([a, b].map(|end| sk.point(end).unwrap().y > 1.0), [above; 2], "{near:?}");
+    }
+    let p = json!({"at":[5,0.5],"near":[5,0.5],"curve":"a","curve2":"touching"});
+    let made = run(&mut s, "sketch.construction_line.tangent_two", p);
+    let sk = sketch(&s);
+    let CurveKind::Line { a, b } = curve(&sk, made["curves"][0].as_str().unwrap()).kind else { panic!("line") };
+    assert!([a, b].iter().all(|end| (sk.point(*end).unwrap().x - 5.0).abs() < 1e-6), "the infinite line at the touching point");
+}
+
 #[test]
 fn construction_tangent_at_an_open_curve_endpoint_reuses_the_point() {
     for (command, params, expected) in [
