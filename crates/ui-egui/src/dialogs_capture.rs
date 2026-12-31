@@ -74,7 +74,8 @@ struct DragStart {
     index: usize,
     draft: CaptureMoveDraft,
     frame: Mat,
-    center: Vec3,
+    /// The point a ring turns the part about.
+    pivot: Vec3,
 }
 
 /// The egui id of the handles' drag.
@@ -296,10 +297,22 @@ fn evaluated(app: &SolveApp, m: &CaptureMoveDraft) -> Option<CapturedOccurrenceM
     })
 }
 
+/// Where the handles go for a captured move.
+struct Placed {
+    index: usize,
+    /// The frame the move acts in.
+    frame: Mat,
+    /// The part's centre where the feature puts it.
+    center: Vec3,
+    /// The point a ring turns the part about, in the world before any later world move of a part
+    /// inside that `frame` leaves out. The part's centre when there is none.
+    pivot: Vec3,
+}
+
 /// The frame the move with the handles acts in, and its part's centre where the feature puts it.
 /// `None` when its part has no bodies, or joints or a rigid group hold it: they place it, not
 /// the captured move.
-fn placed(app: &SolveApp, d: &Dialog) -> Option<(usize, Mat, Vec3)> {
+fn placed(app: &SolveApp, d: &Dialog) -> Option<Placed> {
     let (Kind::CapturePosition(c), Some((feature, _))) = (&d.kind, d.editing) else { return None };
     let index = c.handles;
     let m = c.moves.get(index)?;
@@ -313,37 +326,43 @@ fn placed(app: &SolveApp, d: &Dialog) -> Option<(usize, Mat, Vec3)> {
     let step = doc.captured_move_frame(&BTreeMap::new(), &moves, index).ok()??;
     // This runs every frame: place the box rather than every body of the earlier model.
     let st = app.session.model.state_before(feature);
-    let mut bounds = Aabb3::EMPTY;
-    // A later world move of a part inside changes the frame for its bodies. When all of the bodies
-    // have one frame the handles take it; otherwise they take the move's own.
-    let mut shared: Option<Mat> = None;
-    let mut differ = false;
+    let mut bodies = Vec::new();
     for (_, source, _, at, m) in doc.body_frames_with_source(&st) {
         if !at.starts_with(&path) {
             continue;
         }
         let Some(b) = st.body(&source).map(|b| b.mesh().bounds()) else { continue };
         // Along the body's own path: the step can move a part inside this one too.
-        let m = mat_mul(&step.carried(&at)?, &m);
-        let frame = step.frame_at(&at)?;
-        differ |= shared.is_some_and(|s| s.iter().flatten().zip(frame.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6));
-        shared.get_or_insert(frame);
+        bodies.push((b, mat_mul(&step.carried(&at)?, &m), step.frame_at(&at)?));
+    }
+    // A later world move of a part inside changes the frame for its bodies. When all of the bodies
+    // have one frame the handles take it; otherwise they take the move's own.
+    let (_, _, first) = bodies.first()?;
+    let same = |f: &Mat| f.iter().flatten().zip(first.iter().flatten()).all(|(a, b)| (a - b).abs() <= 1e-6);
+    let frame = if bodies.iter().all(|(_, _, f)| same(f)) { *first } else { step.frame };
+    let mut bounds = Aabb3::EMPTY;
+    let mut turned = Aabb3::EMPTY;
+    for (b, m, own) in &bodies {
+        // Where the body is for a turn in `frame`: a later world move that `frame` leaves out is
+        // added to the turn afterwards.
+        let for_turn = mat_mul(&mat_mul(&frame, &mat_inverse(own)?), m);
         for x in [b.min.x, b.max.x] {
             for y in [b.min.y, b.max.y] {
                 for z in [b.min.z, b.max.z] {
-                    bounds.add(apply_point(&m, Vec3::new(x, y, z)));
+                    let corner = Vec3::new(x, y, z);
+                    bounds.add(apply_point(m, corner));
+                    turned.add(apply_point(&for_turn, corner));
                 }
             }
         }
     }
-    let frame = shared.filter(|_| !differ).unwrap_or(step.frame);
-    (!bounds.is_empty()).then(|| (index, frame, bounds.center()))
+    (!bounds.is_empty()).then(|| Placed { index, frame, center: bounds.center(), pivot: turned.center() })
 }
 
 /// Move/Copy's handles for the captured move chosen in the form, on its part where the feature
 /// puts it. They lie along the axes the move's X, Y and Z distances are measured on.
 pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<Triad> {
-    let (_, frame, center) = placed(app, d)?;
+    let Placed { frame, center, .. } = placed(app, d)?;
     // The frame is made of placements, which only turn and shift: its axes are unit length.
     Some(Triad { frame: [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| apply_vector(&frame, axis)), ..Triad::world(center, true, true) })
 }
@@ -355,7 +374,7 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft
     let Kind::CapturePosition(c) = &mut d.kind else { return };
     // With no start, this is the rest of a drag that began in an editor since closed.
     if g.started {
-        c.drag = start.and_then(|(index, frame, center)| Some(DragStart { index, draft: c.moves.get(index)?.clone(), frame, center }));
+        c.drag = start.and_then(|p| Some(DragStart { index: p.index, draft: c.moves.get(p.index)?.clone(), frame: p.frame, pivot: p.pivot }));
     }
     let Some(start) = &c.drag else { return };
     let edited = match g.change {
@@ -413,7 +432,7 @@ fn turned(app: &SolveApp, start: &DragStart, ring: usize, by: f64) -> Option<Cap
     }
     let doc = &app.session.doc;
     let from = evaluated(app, &m)?.eval_delta(&BTreeMap::new()).ok()?;
-    let center = apply_point(&mat_inverse(&start.frame)?, start.center);
+    let center = apply_point(&mat_inverse(&start.frame)?, start.pivot);
     let about = [Vec3::X, Vec3::Y, Vec3::Z].get(ring).copied()?;
     let after = |by: f64| mat_mul(&rigid(Vec3::ZERO, center, about, by), &from);
     let length = |text: &str| crate::length_input::eval_or_zero(doc, text, ValueKind::Length).ok();
@@ -1359,8 +1378,8 @@ mod tests {
             h.app.edit_feature(cp_id);
             let d = h.app.dialog.take().unwrap();
             let Kind::CapturePosition(c) = &d.kind else { panic!("expected Kind::CapturePosition") };
-            let (index, frame, center) = placed(&h.app, &d).unwrap();
-            let start = DragStart { index, draft: c.moves[0].clone(), frame, center };
+            let Placed { index, frame, center, pivot } = placed(&h.app, &d).unwrap();
+            let start = DragStart { index, draft: c.moves[0].clone(), frame, pivot };
             let was = evaluated(&h.app, &start.draft).unwrap().eval_delta(&BTreeMap::new()).unwrap();
             assert_eq!(format!("{:?}", turned(&h.app, &start, 2, 0.0).unwrap()), format!("{:?}", start.draft), "a click changes nothing");
             let by = 25f64.to_radians();
@@ -1524,6 +1543,30 @@ mod tests {
             assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
             assert!(close(center(&h), placed_at + by), "OK keeps what the handles showed");
         }
+    }
+
+    /// One part of several is moved in world space later in the step: a ring still turns them all with
+    /// the handles staying where they are.
+    #[test]
+    fn a_ring_keeps_its_centre_when_a_later_world_move_places_one_of_two_bodies() {
+        let mut h = Harness::new();
+        let cube = |name: &str| json!({"length": 10, "width": 10, "height": 10, "body_name": name});
+        let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", cube("OuterBox")).unwrap();
+        let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", cube("InnerBox")).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let moves = json!([{"occurrence": outer, "translate": [10, 0, 0]}, {"occurrence": inner, "space": "world", "translate": [40, 0, 0]}]);
+        let cp_id = h.app.run("component.capture_position", json!({"moves": moves})).unwrap()["feature"].as_u64().unwrap();
+        let center = Vec3::new(35.0, 5.0, 5.0);
+        look_at(&mut h, center);
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        assert!(close(shown_triad(&h).unwrap().center, center), "between the two boxes");
+        turn_ring(&mut h, 2, 30.0);
+        assert!(draft(&h, 0).angle.is_some(), "the ring turned the outer part");
+        let now = shown_triad(&h).unwrap().center;
+        assert!(close(now, center), "{now:?}");
     }
 
     /// Nothing moves a grounded part for its joints, so the captured move places it and has handles.
