@@ -77,7 +77,7 @@ pub(crate) struct Placed {
     layout: gdt::Layout,
     /// Its place on its plane, in the design's frame: a frame's lower-left corner, a datum box's
     /// lower middle.
-    at: Vec3,
+    pub(crate) at: Vec3,
     /// Where its leader ends on the model, when it has one.
     end: Option<Vec3>,
     /// It controls a face, so a frame's leader ends there with a dot.
@@ -130,7 +130,8 @@ thread_local! {
 
 /// Every annotation and plane, worked out again only when the design or the model changed.
 fn worked(app: &SolveApp) -> Arc<Worked> {
-    let doc = &app.session.doc;
+    // While Arrange Annotations is open, at the places it offers.
+    let doc = crate::model_arrange::shown_design(app);
     let state = app.session.model.state();
     let key = (Arc::downgrade(doc), Arc::downgrade(&state));
     if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
@@ -836,7 +837,7 @@ pub(crate) fn draw_dims(app: &SolveApp, painter: &egui::Painter, proj: &Proj, dr
         return;
     }
     for view in worked(app).planes.iter() {
-        let Some(p) = app.session.doc.annotations.plane(view.id) else { continue };
+        let Some(p) = crate::model_arrange::shown_design(app).annotations.plane(view.id) else { continue };
         let Some(plane) = &view.plane else { continue };
         let hidden = |key: String| app.session.folder_hidden(&key);
         if p.hidden || hidden(folder_key(p.component)) || hidden(kind_key(p.component, DIMENSIONS)) || p.sketch.constraints.is_empty() {

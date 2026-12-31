@@ -16,6 +16,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.arrange",
+            reason: "takes what to arrange as a parameter; its preview opens from a menu, with nothing to pick",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.graphics.read",
             reason: "searches the text of an imported STEP file and returns the evidence",
         })

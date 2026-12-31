@@ -903,16 +903,22 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::Viewport => viewport_items(app),
         Target::Annotation { id } => vec![
             act("ui.editAnnotation", tr!("ui.model_gdt.edit"), "edit").with(json!({ "annotation": id })),
+            act("ui.arrangeAnnotations", tr!("ui.arrange_pmi.one"), "drawing_space_annotations").with(json!({ "annotation": id })),
             Item::sep(),
             act("ui.deleteAnnotation", "Delete", "delete").key("Del").with(json!({ "annotation": id })),
         ],
         Target::AnnotationPlane { id } => vec![
             act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+            act("ui.arrangeAnnotations", tr!("cmd.annotation.arrange"), "drawing_space_annotations").with(json!({ "plane": id })),
             Item::sep(),
             act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
         ],
         Target::PlaneDimension { plane, id } => {
-            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+            vec![
+                act("ui.arrangeAnnotations", tr!("ui.arrange_pmi.one"), "drawing_space_annotations").with(json!({ "plane": plane, "dimension": id })),
+                Item::sep(),
+                act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id })),
+            ]
         }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),

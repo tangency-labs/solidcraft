@@ -84,6 +84,8 @@ pub(crate) enum What {
     Dimension,
     /// An annotation plane, made active: nothing is placed, so the GD&T fields go unused.
     Plane,
+    /// Nothing new: annotations there get places apart from each other ([`crate::model_arrange`]).
+    Arrange,
 }
 
 /// One frame or datum being placed, or a placed one being edited; or a plane dimension.
@@ -105,11 +107,42 @@ pub struct Tool {
     /// The component its fields were last set for ([`component`]): a new pick on another
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
+    /// The free place a new one is offered at until it is placed.
+    free: Option<Free>,
+    /// The places found for [`What::Arrange`].
+    pub(crate) arrange: Option<crate::model_arrange::Arrange>,
+}
+
+/// A free place, and what it was found for: found again only when one of those is another.
+#[derive(Clone, Debug)]
+struct Free {
+    design: std::sync::Weak<solidcraft_engine::doc::Document>,
+    shown: Option<solidcraft_engine::FreeAnnotationPlaceView>,
+    on: On,
+    controls: Value,
+    size: Vec2,
+    at: Option<[f64; 2]>,
 }
 
 impl Tool {
     fn new(kind: Kind) -> Tool {
-        Tool { what: What::Gdt, fields: Draft::new(kind), editing: None, on: None, at: None, moving: false, clicked: None, component: 0 }
+        Tool {
+            what: What::Gdt,
+            fields: Draft::new(kind),
+            editing: None,
+            on: None,
+            at: None,
+            moving: false,
+            clicked: None,
+            component: 0,
+            free: None,
+            arrange: None,
+        }
+    }
+
+    /// The window that arranges what is placed.
+    pub(crate) fn arranging(arrange: crate::model_arrange::Arrange) -> Tool {
+        Tool { what: What::Arrange, arrange: Some(arrange), ..Tool::new(Kind::Frame) }
     }
 
     /// The command a new one runs, and the ribbon button that starts the tool.
@@ -117,6 +150,7 @@ impl Tool {
         match self.what {
             What::Dimension => return DIMENSION,
             What::Plane => return PLANE,
+            What::Arrange => return crate::model_arrange::COMMAND,
             What::Gdt => {}
         }
         match self.fields.kind {
@@ -149,6 +183,7 @@ impl Tool {
         match self.what {
             What::Dimension => return "ui.model_gdt.dimension_title",
             What::Plane => return "ui.model_gdt.plane_title",
+            What::Arrange => return "cmd.annotation.arrange",
             What::Gdt => {}
         }
         match self.fields.kind {
@@ -159,11 +194,26 @@ impl Tool {
 
     /// Whether the next click in the view places it: once what it controls is known, until placed.
     pub(crate) fn placing(&self, inputs: &[SelInput]) -> bool {
-        if self.what == What::Plane {
+        if matches!(self.what, What::Plane | What::Arrange) {
             return false;
         }
         let known = self.editing.is_some() || !selection::items(inputs, 0).is_empty();
         known && (self.moving || self.at.is_none())
+    }
+
+    /// Whether OK waits: for the click that places it when no free place is offered, or for the places
+    /// Arrange looks for.
+    pub(crate) fn waits(&self, inputs: &[SelInput]) -> bool {
+        match &self.arrange {
+            Some(arrange) => !arrange.ready(),
+            None => self.placing(inputs) && self.offered(inputs).is_none(),
+        }
+    }
+
+    /// The free place a new frame or datum feature is offered at.
+    fn offered(&self, inputs: &[SelInput]) -> Option<[f64; 2]> {
+        let waits = self.what == What::Gdt && self.at.is_none() && self.editing.is_none() && !selection::items(inputs, 0).is_empty();
+        self.free.as_ref().filter(|_| waits)?.at
     }
 }
 
@@ -581,10 +631,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
             k.fields.letters = next_letter(app, component).unwrap_or_default();
         }
     }
+    if let Some(arrange) = &mut k.arrange {
+        crate::model_arrange::rows(app, host, arrange);
+        return false;
+    }
     if k.what == What::Plane {
         plane_rows(app, host, k, inputs, component);
         return false;
     }
+    find_free(app, k, inputs);
     // What Feature holds decides which types are open: a size dimension, or a surface.
     k.fields.feature = feature(match selection::items(inputs, 0).first() {
         Some(sel) => plane_dimension(sel).is_some(),
@@ -622,6 +677,8 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
             Kind::Frame => tr!(app, "ui.model_gdt.pick_frame"),
             Kind::Datum => tr!(app, "ui.model_gdt.pick_datum"),
         }
+    } else if k.offered(inputs).is_some() {
+        tr!(app, "ui.model_gdt.place_free")
     } else if k.placing(inputs) {
         tr!(app, "ui.model_gdt.place")
     } else {
@@ -657,6 +714,71 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
         app.set_status(error, true);
     }
     false
+}
+
+/// The box of the tool's frame or datum feature as it is written now.
+fn layout(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<rules::Layout> {
+    let standard = standard(app, component(app, k, inputs));
+    match k.fields.kind {
+        Kind::Frame => drawing_scene::gdt::frame_items(&k.fields.frame(standard).ok()?).ok(),
+        Kind::Datum => {
+            let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
+            rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok()
+        }
+    }
+}
+
+/// What the main view shows and where it is on screen, to find a free place in it that can be seen.
+fn view_shown(app: &SolveApp) -> Option<(solidcraft_engine::FreeAnnotationPlaceView, egui::Rect)> {
+    let layout = app.viewport.layout.as_ref()?;
+    let view = layout.viewport;
+    let per_mm = model_annotations::pixels_per_mm(view, app.preferences.ui_scale);
+    if !(view.is_finite() && view.is_positive() && layout.drawable.is_positive() && per_mm > 0.0) {
+        return None;
+    }
+    let from_corner = |rect: egui::Rect| {
+        let at = |x: f32, y: f32| Vec2::new(f64::from((x - view.left()) / per_mm), f64::from((view.bottom() - y) / per_mm));
+        cad_geom::Aabb2 { min: at(rect.left(), rect.bottom()), max: at(rect.right(), rect.top()) }
+    };
+    let whole = from_corner(view);
+    let covered = app.viewport.dialog_rect.into_iter().map(from_corner).collect();
+    let shown = solidcraft_engine::FreeAnnotationPlaceView { camera: app.cam, size: whole.max, open: from_corner(layout.drawable), covered };
+    Some((shown, view))
+}
+
+/// Whether the box at `at` can be seen whole, with no panel over it.
+fn in_view(app: &SolveApp, k: &Tool, inputs: &[SelInput], view: egui::Rect, at: [f64; 2]) -> bool {
+    let Some((layout, (_, plane))) = app.viewport.layout.as_ref().zip(on(app, k, inputs)) else { return false };
+    let vp = app.cam.view_proj(f64::from(view.width() / view.height()), 50.0);
+    let proj = Proj { cam: app.cam, vp, rect: view, bounds: None };
+    let Some((rect, _)) = free_box(app, k, inputs, &proj, &plane, at) else { return false };
+    layout.drawable.contains_rect(rect) && app.viewport.dialog_rect.is_none_or(|over| !over.intersects(rect))
+}
+
+/// Finds the free place a new one is offered at, once what it is on is picked (#44981). It stays while it can
+/// be seen, and is looked for again when the view has moved away from it.
+fn find_free(app: &SolveApp, k: &mut Tool, inputs: &[SelInput]) {
+    let wanted = k.what == What::Gdt && k.editing.is_none() && k.at.is_none();
+    let asked = wanted.then(|| Some((controls(k, inputs)?, on(app, k, inputs)?.0, layout(app, k, inputs)?.size_mm))).flatten();
+    let Some((controls, on, size)) = asked else {
+        k.free = None;
+        return;
+    };
+    let design = std::sync::Arc::downgrade(&app.session.doc);
+    let same = |f: &&Free| f.design.ptr_eq(&design) && f.on == on && f.controls == controls && f.size == size;
+    let (shown, view) = view_shown(app).unzip();
+    if let Some(free) = k.free.as_ref().filter(same) {
+        let seen = || view.zip(free.at).is_some_and(|(view, at)| in_view(app, k, inputs, view, at));
+        if app.cam_anim.is_some() || free.shown == shown || seen() {
+            return;
+        }
+    }
+    let place = match on {
+        On::Plane(id) => solidcraft_engine::FreeAnnotationPlaceOn::Plane(id),
+        On::View(view) => solidcraft_engine::FreeAnnotationPlaceOn::View { view, component: component(app, k, inputs) },
+    };
+    let at = solidcraft_engine::annotation_free_place(&app.session, place, k.fields.kind == Kind::Datum, size, &controls, shown.as_ref());
+    k.free = Some(Free { design, shown, on, controls, size, at });
 }
 
 /// Annotation Plane's panel: with nothing picked, Plane, chosen from the component's planes and
@@ -708,13 +830,15 @@ pub fn commands(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<Vec<(St
     match k.what {
         What::Dimension => return dimension_commands(app, k, inputs),
         What::Plane => return plane_commands(app, k, inputs),
+        What::Arrange => return Ok(k.arrange.as_ref().map(crate::model_arrange::Arrange::commands).unwrap_or_default()),
         What::Gdt => {}
     }
     let controls = controls(k, inputs);
     if k.editing.is_none() && controls.is_none() {
         return Err(tr!(app, "ui.model_gdt.pick_first").into());
     }
-    let Some(at) = k.at.filter(|_| !k.moving) else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
+    let placed = k.at.filter(|_| !k.moving).or_else(|| k.offered(inputs));
+    let Some(at) = placed else { return Err(tr!(app, "ui.model_gdt.place_first").into()) };
     let component = component(app, k, inputs);
     let standard = standard(app, component);
     if let Some(problem) = k.fields.problem(standard) {
@@ -822,7 +946,8 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
             (Some(plane), _) | (None, Some(On::Plane(plane))) => Some(plane),
             _ => None,
         };
-        if (app.session.annotating() || k.what == What::Plane)
+        if k.what != What::Arrange
+            && (app.session.annotating() || k.what == What::Plane)
             && plane.is_some()
             && plane != app.session.annotation_plane_active()
             && let Err(why) = app.run("annotation.begin", json!({ "plane": plane }))
@@ -856,6 +981,9 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
             }
             let Some((on, plane)) = on(app, k, &d.inputs) else { return false };
             let Some(local) = crate::dim_view::on_plane(proj, &plane, p) else { return true };
+            // A click on the free place's box takes that place.
+            let free = k.offered(&d.inputs).filter(|at| free_box(app, k, &d.inputs, proj, &plane, *at).is_some_and(|(r, _)| r.contains(p)));
+            let local = free.map_or(local, Vec2::from);
             if let Some(DialogKind::ModelGdt(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
                 k.at = Some([local.x, local.y]);
                 k.on = Some(on);
@@ -871,6 +999,17 @@ pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p
             None => false,
         },
     }
+}
+
+/// The box the tool's frame or datum has on screen at `at` of `plane`, and its layout.
+fn free_box(app: &SolveApp, k: &Tool, inputs: &[SelInput], proj: &Proj, plane: &Plane, at: [f64; 2]) -> Option<(egui::Rect, rules::Layout)> {
+    let layout = layout(app, k, inputs)?;
+    let kind = match k.fields.kind {
+        Kind::Frame => model_annotations::Kind::Frame,
+        Kind::Datum => model_annotations::Kind::Datum,
+    };
+    let at = proj.to_screen(plane.to_world(at.into()))?;
+    Some((model_annotations::box_rect(kind, at, layout.size_mm, model_annotations::view_pixels_per_mm(app, proj)), layout))
 }
 
 /// Each frame: the open tool's frame or datum as it will stand, on its plane at the pointer while it
@@ -891,6 +1030,25 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         return;
     }
     let Some((_, plane)) = on(app, k, &d.inputs) else { return };
+    let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
+    let on_face = match selection::items(&d.inputs, 0).first() {
+        Some(sel) => matches!(sel, Sel::Face { .. }),
+        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
+    };
+    let kind = match k.fields.kind {
+        Kind::Frame => model_annotations::Kind::Frame,
+        Kind::Datum => model_annotations::Kind::Datum,
+    };
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    // Where it goes without a click, fainter once the pointer has it elsewhere.
+    if let Some((rect, layout)) = k.offered(&d.inputs).and_then(|at| free_box(app, k, &d.inputs, proj, &plane, at)) {
+        let there = pointer.is_none_or(|p| rect.contains(p));
+        model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, if there { 1.0 } else { 0.45 }, scale);
+        crate::scenario::publish_rect("viewport:model_gdt_free_place", rect);
+        if there {
+            return;
+        }
+    }
     let local = match (k.placing(&d.inputs), pointer, k.at) {
         (true, Some(p), _) => crate::dim_view::on_plane(proj, &plane, p),
         (false, _, Some([x, y])) => Some(Vec2::new(x, y)),
@@ -914,21 +1072,9 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
         crate::scenario::publish_rect("viewport:model_gdt_preview", egui::Rect::from_center_size(at, egui::vec2(12.0, 12.0)));
         return;
     }
-    let standard = standard(app, component(app, k, &d.inputs));
-    let style = Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM };
-    let (layout, kind) = match k.fields.kind {
-        Kind::Frame => (k.fields.frame(standard).ok().and_then(|f| drawing_scene::gdt::frame_items(&f).ok()), model_annotations::Kind::Frame),
-        Kind::Datum => (rules::DatumIdentifier { standard, letters: k.fields.letters.clone() }.layout(style).ok(), model_annotations::Kind::Datum),
-    };
-    let Some(layout) = layout else { return };
+    let Some(layout) = layout(app, k, &d.inputs) else { return };
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
-    let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
-    let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    let on_face = match selection::items(&d.inputs, 0).first() {
-        Some(sel) => matches!(sel, Sel::Face { .. }),
-        None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id)),
-    };
     model_annotations::paint_box(painter, rect, end, on_face, kind, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
@@ -1036,6 +1182,88 @@ mod tests {
         }
         h.frames(2);
         assert!(h.app.viewport.corner_ok, "placed: OK is offered");
+    }
+
+    /// Once its feature is picked, a new datum is offered at a free place beside it (#44981): OK or a click on
+    /// that place takes it, and a click elsewhere puts it there.
+    #[test]
+    fn a_new_datum_is_offered_at_a_free_place_and_a_click_elsewhere_puts_it_there() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("view.apply", json!({"view": "front"})).unwrap();
+        let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].clone();
+        let there = json!({"plane": plane, "controls": {"face": [40, 20, 0]}});
+        h.app.run(DATUM, there).unwrap();
+        h.settle();
+        let open = |h: &mut Harness| {
+            h.app.start(DATUM);
+            h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face(40.0, 20.0, 0.0)];
+            // The view turns to the plane first.
+            h.settle();
+            h.frames(4);
+            crate::scenario::rect_of("viewport:model_gdt_free_place").expect("the free place is shown")
+        };
+        let offered = |h: &Harness| {
+            let DialogKind::ModelGdt(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("the datum tool") };
+            (k.free.as_ref().and_then(|free| free.at), k.at)
+        };
+        let datums = |h: &Harness| -> Vec<[f64; 2]> { h.app.session.doc.annotations.planes[0].datums.iter().map(|d| d.at).collect() };
+        let overlaps = |h: &mut Harness| h.app.run("annotation.check", json!({})).unwrap()["advisories"].clone();
+
+        open(&mut h);
+        assert!(h.app.viewport.corner_ok, "OK takes the free place");
+        crate::dialogs::confirm(&mut h.app);
+        h.frames(3);
+        assert!(h.app.dialog.is_none());
+        assert_eq!((datums(&h).len(), overlaps(&mut h)), (2, Value::Null), "clear of the one that was there");
+
+        let free = open(&mut h).center();
+        let (place, _) = offered(&h);
+        h.step(&json!({"click": [free.x, free.y]})).unwrap();
+        h.frames(2);
+        assert!(place.is_some());
+        assert_eq!(offered(&h).1, place, "a click on it takes it");
+        crate::dialogs::cancel(&mut h.app);
+        h.app.dialog = None;
+
+        let away = open(&mut h).center() + egui::vec2(60.0, 40.0);
+        let (place, _) = offered(&h);
+        h.step(&json!({"click": [away.x, away.y]})).unwrap();
+        h.frames(2);
+        let (_, at) = offered(&h);
+        assert!(at.is_some() && at != place, "a click elsewhere puts it there");
+    }
+
+    /// The free place is one that can be seen, also with the view close to the part, and stays while it is seen.
+    #[test]
+    fn the_free_place_offered_can_be_seen_whatever_the_view_shows() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+        h.app.run("view.apply", json!({"view": "front"})).unwrap();
+        h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap();
+        h.settle();
+        h.app.start(DATUM);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face(40.0, 20.0, 0.0)];
+        h.settle();
+        let free = |h: &mut Harness| {
+            h.frames(4);
+            let rect = crate::scenario::rect_of("viewport:model_gdt_free_place").expect("the free place is shown");
+            assert!(h.app.viewport.layout.as_ref().unwrap().drawable.contains_rect(rect), "{rect:?}");
+            assert!(!h.app.viewport.dialog_rect.unwrap().intersects(rect), "{rect:?} is under the tool's window");
+            let DialogKind::ModelGdt(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("the datum tool") };
+            k.free.as_ref().unwrap().at.unwrap()
+        };
+        let place = free(&mut h);
+        h.app.cam.distance *= 1.05;
+        assert_eq!(free(&mut h), place, "seen as before: it stays");
+        // Closer and closer, until the part is all there is to see.
+        h.app.cam.target = Vec3::new(40.0, 20.0, 15.0);
+        for distance in [80.0, 50.0, 30.0] {
+            h.app.cam.distance = distance;
+            assert_ne!(free(&mut h), place, "{distance}");
+        }
     }
 
     /// An annotation plane on a picked construction plane is named after it, as before the pick

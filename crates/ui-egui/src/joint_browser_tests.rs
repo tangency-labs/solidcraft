@@ -2206,6 +2206,75 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
     assert_eq!(h.app.session.doc.annotations.planes.len(), 1, "undo brings the plane back");
 }
 
+/// Arrange Annotations (#44981) is on the menu of an annotation plane, of an annotation and of a saved view:
+/// the view shows the new places before the design has them, OK takes them in one undo step, Cancel doesn't.
+#[test]
+fn arrange_annotations_shows_the_new_places_before_ok_takes_them() {
+    fn places(h: &Harness) -> Vec<[f64; 2]> {
+        h.app.session.doc.annotations.planes.iter().flat_map(|p| p.frames.iter().map(|f| f.at)).collect()
+    }
+    fn found(h: &mut Harness) {
+        for _ in 0..600 {
+            h.frames(1);
+            if h.app.viewport.corner_ok {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("no places found: {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let camera = json!({"target": [40, 20, 15], "yaw": -0.6, "pitch": 0.5, "distance": 260, "fov": 0.6});
+    h.app.run("view.save", json!({"name": "Shop", "camera": camera})).unwrap();
+    let mut ids = Vec::new();
+    for x in [10, 30, 50, 70] {
+        let frame = json!({"plane": plane, "controls": {"face": [x, 0, 15]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.1});
+        ids.push(h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap());
+    }
+    h.frames(3);
+    let one_spot = places(&h);
+    let drawn = |h: &Harness| -> Vec<cad_values::Vec3> { crate::model_annotations::placed(&h.app).iter().map(|p| p.at).collect() };
+    let before = drawn(&h);
+
+    // The command run last keeps its ribbon button unpressed: this window has none, and a click there starts the command.
+    h.app.last_command = Some(("annotation.datum.add".into(), "Datum".into()));
+    let targets = [Target::AnnotationPlane { id: plane }, Target::NamedView { name: "Shop".into() }, Target::Annotation { id: ids[1] }];
+    for (target, moved) in targets.iter().zip([4, 4, 1]) {
+        let item = context_menu::items(&h.app, target).into_iter().find(|i| i.id == "ui.arrangeAnnotations").expect("on the menu");
+        assert!(item.enabled, "{target:?}");
+        context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+        found(&mut h);
+        assert_eq!(places(&h), one_spot, "{target:?}: the design waits for OK");
+        assert_eq!(crate::toolbar::running_command(&h.app), None);
+        if matches!(target, Target::NamedView { .. }) {
+            h.settle();
+            assert!((h.app.cam.distance - 260.0).abs() < 1e-6, "the saved view is looked at: {:?}", h.app.cam);
+        }
+        let shown = drawn(&h);
+        assert_eq!(shown.iter().zip(&before).filter(|(a, b)| a != b).count(), moved, "{target:?}: the view shows the new places");
+        crate::dialogs::cancel(&mut h.app);
+        h.app.dialog = None;
+        h.frames(2);
+        assert_eq!((places(&h), drawn(&h)), (one_spot.clone(), before.clone()), "{target:?}: Cancel leaves them");
+    }
+
+    let item = context_menu::items(&h.app, &targets[0]).into_iter().find(|i| i.id == "ui.arrangeAnnotations").unwrap();
+    context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    found(&mut h);
+    let (shown, steps) = (drawn(&h), h.app.session.undo.len());
+    crate::dialogs::confirm(&mut h.app);
+    h.frames(3);
+    assert!(h.app.dialog.is_none());
+    assert_eq!((drawn(&h), h.app.session.undo.len()), (shown, steps + 1), "the places shown, in one step");
+    assert_eq!(h.app.run("annotation.check", json!({})).unwrap().get("advisories"), None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(places(&h), one_spot, "undo gives every place back");
+}
+
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
 /// plane, not in Notes; hiding the plane hides it; deleting the plane deletes it, one undo step.
 #[test]

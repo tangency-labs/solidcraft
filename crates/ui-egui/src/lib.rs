@@ -236,6 +236,7 @@ pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
+mod model_arrange;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;

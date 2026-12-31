@@ -84,11 +84,13 @@ pub(crate) fn menu_commands(
 }
 
 /// The command whose tool or dialog is open right now, shown pressed in the toolbar.
-fn running_command(app: &SolveApp) -> Option<String> {
+pub(crate) fn running_command(app: &SolveApp) -> Option<String> {
     match (&app.tool, &app.dialog) {
         (Some(tool), _) => Some(tool.cmd.to_string()),
         // Create Sketch never lands in last_command (it is not repeatable).
         (None, Some(d)) if matches!(d.kind, crate::dialogs::Kind::Sketch) => Some("sketch.create".to_string()),
+        // Arrange Annotations is opened from menus only, whatever command ran before.
+        (None, Some(d)) if crate::model_arrange::is(d) => None,
         (None, Some(_)) => app.last_command.as_ref().map(|(id, _)| id.clone()),
         _ => None,
     }

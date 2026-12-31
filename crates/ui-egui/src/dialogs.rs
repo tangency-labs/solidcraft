@@ -9477,7 +9477,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Motion(k) => crate::dialogs_motion::ready(app, k),
         // OK waits for the click that places the text: the hint already asks for it, and it is
         // no failure to report (#39530).
-        Kind::ModelGdt(k) => !k.placing(&d.inputs),
+        Kind::ModelGdt(k) => !k.waits(&d.inputs),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
@@ -9838,7 +9838,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && ctx
             .memory(|m| m.had_focus_last_frame(egui::Id::unique("sc_canvas_value")) || m.had_focus_last_frame(egui::Id::unique("sc_canvas_value2")));
     // Enter waits with the greyed OK for the place (#39530).
-    let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.placing(&d.inputs));
+    let enter_applies = enter_applies(&d) && !matches!(&d.kind, Kind::ModelGdt(k) if k.waits(&d.inputs));
     let report_active = app.issue_report.draft.is_some();
     let confirm = std::mem::take(&mut d.confirm);
     // A bare Enter in sketch Mirror goes on to the empty line field first (#24829).

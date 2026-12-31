@@ -4266,6 +4266,9 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
     vec![
         Item::action("ui.restoreView", "Restore", "home").with(json!({ "view": name })),
         Item::action("ui.updateView", "Update to Current View", "perspective").with(json!({ "view": name })).on_if(saved),
+        Item::action("ui.arrangeAnnotations", tr!("cmd.annotation.arrange"), "drawing_space_annotations")
+            .with(json!({ "view": name }))
+            .on_if(saved && !app.session.doc.annotations.planes.is_empty()),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "view": name })).on_if(saved),
         Item::action("view.delete", "Delete", "delete").with(json!({ "view": name })).on_if(saved),
