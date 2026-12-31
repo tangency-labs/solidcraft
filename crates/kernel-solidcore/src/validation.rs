@@ -341,7 +341,7 @@ fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<D
         Err(solidcraft_smlib::Error::Record(u)) => return Ok(DecodedCheck::Refused(u.to_string())),
         Err(e) => return Err(crate::smlib_error(format!("{what}: re-import"), e)),
     };
-    let check = if stitched { brep.check_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
+    let check = if stitched { brep.check_owned_stitched(CheckLevel::All) } else { brep.check_owned(CheckLevel::All) };
     check.map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e))
 }
 
@@ -353,7 +353,7 @@ fn check_imported_stitched(what: &str, body: &Body) -> Result<DecodedCheck> {
         return held;
     }
     match body.smlib().and_then(|b| b.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))) {
-        Ok(copy) => copy.check_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Ok(copy) => copy.check_owned_stitched(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
         Err(_) => check_decoded_scoped(what, body.record(), true),
     }
 }
@@ -555,6 +555,25 @@ pub(crate) fn with_loose_edge_note<'a>(
     }
 }
 
+/// SMLib's tests of a face two of whose edges lie on each other, wholly or in part.
+const COINCIDENT_EDGE_TESTS: &[&str] = &["SmFace::Test #33 Face has Coincident Edges", "SmFace::Test #34 Face has partially Coincident Edges"];
+
+/// What a refusal of a boolean's result for [`COINCIDENT_EDGE_TESTS`] means, and what to change.
+pub(crate) const COINCIDENT_EDGES_NOTE: &str =
+    "two of its edges would lie on each other, where the bodies overlap or touch by very little: make them overlap more, or move them apart.";
+
+/// `detail`, the check of a boolean's result, led by what it means in plain words when the
+/// result has two edges lying on each other ([`COINCIDENT_EDGE_TESTS`]) and no operand (`checks`,
+/// as [`refuses`] takes them) fails the same test, so the step made them; the check's own text
+/// follows as the details. Any other refusal is `detail` as it is.
+pub(crate) fn with_boolean_note(detail: &str, checks: &[solidcraft_smlib::Result<solidcraft_smlib::CheckReport>]) -> String {
+    let coincident = |text: &str| COINCIDENT_EDGE_TESTS.iter().any(|test| text.contains(test));
+    if !coincident(detail) || checks.iter().any(|c| c.as_ref().is_ok_and(|c| coincident(&c.text))) {
+        return detail.to_string();
+    }
+    format!("{COINCIDENT_EDGES_NOTE}\n{}", detail.trim_start())
+}
+
 /// The names of the tests a check text says failed (`SmEdge::Test #7 Bad Edge Length`), cut where
 /// the values or the owner start; `None` when a line says something else than a test failed
 /// (its `N failed tests:` header and "AssertValid skipped" lines apart).
@@ -590,6 +609,15 @@ const INHERITED_CURVE_CUSP_TESTS: &[&str] = &["SmBSplineCurve::Test #13 Bad Curv
 
 fn matches_named_test(name: &str, list: &[&str]) -> bool {
     list.iter().any(|t| name.strip_prefix(t).is_some_and(|rest| rest.is_empty() || rest.starts_with(':')))
+}
+
+/// The test of an edge's tolerance against the body's: it fails an edge that lies too far off its
+/// faces for the part.
+const EDGE_TOLERANCE_TESTS: &[&str] = &["SmBrep::Test #59 Tolerance"];
+
+/// Whether `failure` refuses the body for the tolerance of an edge ([`EDGE_TOLERANCE_TESTS`]).
+pub(crate) fn fails_edge_tolerance(failure: &CheckFailure) -> bool {
+    failure.tests.iter().any(|t| matches_named_test(&t.name, EDGE_TOLERANCE_TESTS))
 }
 
 /// Whether `failure` fails a test that makes the body unusable: one that is neither a warning
@@ -996,15 +1024,20 @@ fn edge_fails_curve_shape_test(body: &Body, e: usize) -> std::result::Result<Opt
 /// operands' checks count a fault on it twice where the result counts it once; per curve, a
 /// near-kink the stitch itself made cannot ride on the count the merge leaves spare. A history
 /// the stitch could not prove, an edge whose near-kink verdict cannot be had, an operand whose
-/// check could not run: all refuse (`Ok(false)`); a cancelled local check is passed up as one.
+/// check could not run: all refuse (`Ok(false)`); a cancelled check is passed up as one.
 pub(crate) fn carried_curve_faults_of_stitch(
     sewn: &Record,
     h: Option<&crate::history::History>,
     operands: &[&Record],
     detail: &str,
 ) -> std::result::Result<bool, solidcraft_smlib::Error> {
-    let checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> =
-        operands.iter().map(|r| operand_check(Judged::Record(r), detail)).collect();
+    let mut checks: Vec<solidcraft_smlib::Result<solidcraft_smlib::CheckReport>> = Vec::new();
+    for r in operands {
+        match operand_check(Judged::Record(r), detail) {
+            Err(cancelled @ solidcraft_smlib::Error::Cancelled(_)) => return Err(cancelled),
+            check => checks.push(check),
+        }
+    }
     if !carried_curve_faults(detail, &checks) {
         return Ok(false);
     }
@@ -1048,28 +1081,36 @@ pub fn is_result_only_check_refusal(err: &KernelError) -> bool {
     err.failed_words().is_some_and(|msg| msg.contains("SMLib's check refuses the result:"))
 }
 
+/// A mesh has no B-rep to check. A stitch that passed as made (#32959) has already had
+/// its feature-end check, whether that check runs here or on another thread (#38599).
+fn no_kept_check_needed(body: &Body) -> bool {
+    body.is_mesh() || (body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed))
+}
+
+/// A stitch left for the end of the feature keeps its own tolerance rules on either thread.
+fn check_kept_step(what: &str, body: &Body, operands: &[Operand], cut_target: Option<usize>) -> Result<()> {
+    let check = if what == "SMLib stitch" { check_imported_stitched(what, body) } else { check_imported(what, body) };
+    verdict(what, Some(body), check, operands, cut_target)
+}
+
+/// Whether `err` is a refusal by SMLib's check that found a near-kink in a curve (a radius of
+/// curvature near nothing) in the result, whatever else it found.
+pub(crate) fn refused_for_a_kink(err: &KernelError) -> bool {
+    err.failed_words().is_some_and(|msg| INHERITED_CURVE_CUSP_TESTS.iter().any(|test| msg.contains(test)))
+}
+
 /// SMLib's full check of a body a feature keeps, once a step of the feature left its check to
 /// the end: an error with the check's reason unless it passes. Checked on the body's decoded
 /// record as SMLib imports it for every later operation ([`check_imported`]); a body a stitch
 /// made is checked at the stitch's scope ([`check_imported_stitched`]). A mesh body has
 /// nothing to check.
 pub fn check_kept(body: &Body) -> Result<()> {
-    if body.is_mesh() {
-        return Ok(());
-    }
-    // A body its stitch passed as made (#32959) is kept on the stitch's verdict.
-    if body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed) {
+    if no_kept_check_needed(body) {
         return Ok(());
     }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         Some((u, _)) if u.proved && body.smlib().is_ok() => Ok(()),
-        Some((u, operands)) => {
-            // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
-            // tolerance pass to the stitch's scope, as the stitch's own check did, so a gap the
-            // stitch took is not refused only because its check moved to the feature's end.
-            let check = if u.what == "SMLib stitch" { check_imported_stitched(&u.what, body) } else { check_imported(&u.what, body) };
-            verdict(&u.what, Some(body), check, &operands, u.cut_target)
-        }
+        Some((u, operands)) => check_kept_step(&u.what, body, &operands, u.cut_target),
         None if body.held_body().is_some() => verdict("SMLib", Some(body), check_imported("SMLib", body), &[], None),
         None => verdict(
             "SMLib",
@@ -1135,6 +1176,7 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
                 grazing_cut_face(body, &detail, &checks, target.record().faces.len(), tool.record().faces.len()).map(|face| (id, face))
             });
             let detail = with_fold_note(&detail, &checks);
+            let detail = if what == "SMLib boolean" { with_boolean_note(&detail, &checks) } else { detail };
             let detail = with_loose_edge_note(detail, operands.iter().map(|o| (o.record().as_ref(), o.sources.as_deref().map(Vec::as_slice))));
             let detail = format!("{what}: {}: {detail}", refuses(checks.into_iter()));
             if let Some(fold) = body.and_then(|b| b.unchecked.as_deref()).and_then(|u| u.fold.as_deref()) {
@@ -1429,7 +1471,7 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
 pub struct KeptCheck(Kept, Option<solidcraft_smlib::stop::Stop>);
 
 enum Kept {
-    /// A mesh body: nothing to check.
+    /// A mesh or a stitch that already passed ([`no_kept_check_needed`]).
     Nothing,
     /// A step's result, taken with its operands: a clone of the body, which shares its record and
     /// the SMLib form made from it ([`check_imported`]).
@@ -1445,7 +1487,7 @@ enum Kept {
 /// and check report with later operations, copying the SMLib form only if a check is needed.
 pub fn detach_kept(body: &Body) -> KeptCheck {
     let stop = solidcraft_smlib::stop::current();
-    if body.is_mesh() {
+    if no_kept_check_needed(body) {
         return KeptCheck(Kept::Nothing, stop);
     }
     if let Some((u, operands)) = body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
@@ -1472,7 +1514,7 @@ impl Kept {
         match self {
             Kept::Nothing => Ok(()),
             // Both branches own the SMLib form they check: the work's token stops them.
-            Kept::Step { what, body, operands, cut_target } => verdict(&what, Some(&body), check_imported(&what, &body), &operands, cut_target),
+            Kept::Step { what, body, operands, cut_target } => check_kept_step(&what, &body, &operands, cut_target),
             Kept::Proved(step) => match *step {
                 Kept::Step { ref body, .. } if body.smlib().is_ok() => Ok(()),
                 step => step.run(),
@@ -1845,6 +1887,25 @@ mod tests {
         assert!(deferred);
     }
 
+    /// A join whose result SMLib's check refuses for two edges lying on each other says so in
+    /// plain words, with what to change, before the check's test names (#40925).
+    #[test]
+    fn a_join_refused_for_coincident_edges_says_why_in_plain_words_first() {
+        use solidcore_record::Vec3;
+        let a = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let b = crate::box_solid(Vec3::new(5.0, 5.0, 5.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let test = "SmFace::Test #34 Face has partially Coincident Edges: Face has partially Coincident Edges. [owner SmFace]";
+        let (joined, deferred) = validating(Validation::EachFeature, || crate::boolean(&a, &b, crate::BoolOp::Union));
+        assert!(deferred);
+        let joined = joined.unwrap().unwrap();
+        know(&joined, |k| k.check = Some(solidcraft_smlib::CheckReport { failures: 1, text: test.into() }));
+        let e = check_kept(&joined).unwrap_err().to_string();
+        let (plain, details) = e.split_once("failed test").expect("the check's own text follows");
+        assert!(plain.contains("SMLib boolean: SMLib's check refuses the result: two of its edges would lie on each other"), "{e}");
+        assert!(plain.contains("make them overlap more, or move them apart"), "{e}");
+        assert!(details.contains(test), "{e}");
+    }
+
     /// A box with one corner moved off its three edges: SMLib's check refuses it. Under each_step
     /// the boolean that takes it refuses its result there; under each_feature it is not checked,
     /// says the check was left for later, and the check of the body kept refuses it. Both name
@@ -2194,6 +2255,60 @@ mod tests {
         assert!(!carried_curve_faults(&detail(edge), &[Ok(report(edge))]));
         assert!(!carried_curve_faults(&detail(&format!("{cusp14}\n{edge}")), &[Ok(report(&format!("{cusp14}\n{edge}")))]));
         assert!(!carried_curve_faults(&detail(cusp14), &[Ok(report(cusp14)), Err(solidcraft_smlib::Error::Cancelled("check"))]));
+    }
+
+    /// Two flat rectangles 60 mm high share one side when the stitch spans their gap.
+    /// The feature's check gives the same verdict inline and detached (#38599).
+    #[test]
+    fn a_detached_check_keeps_the_stitchs_verdict_on_a_flat_gap() {
+        use crate::surfaces::{patch_region, stitch_at_requested_tolerance};
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let rectangle = |lo, hi| {
+            let outer = Loop2::polygon(&[Vec2::new(lo, 0.0), Vec2::new(hi, 0.0), Vec2::new(hi, 60.0), Vec2::new(lo, 60.0)]);
+            patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        for (gap, tol, joined) in [(0.02, 0.005, false), (0.0001, 0.0, true), (0.02, 0.05, true), (0.02, 0.1, true), (0.001, 0.0, false)] {
+            let (a, b) = (rectangle(0.0, 100.0), rectangle(100.0 + gap, 200.0));
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&a, &b], tol));
+            assert!(deferred);
+            let sewn = made.unwrap();
+            let counts = (sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap());
+            assert_eq!(counts, if joined { (2, 1, 7, 6) } else { (2, 2, 8, 8) });
+            check_kept(&sewn).unwrap();
+            detach_kept(&sewn).run().unwrap();
+            assert!(!known_now(&sewn).is_some_and(|c| c.is_valid()), "a stitch pass is local to the feature");
+
+            // With no pass recorded, check the stitch's own tolerances. Moving a corner
+            // 0.5 mm out of the plane exceeds even the largest gap the stitch could close.
+            let pending = |record| Body::from_record(record).unwrap().left_unchecked("SMLib stitch", &[&a, &b]);
+            check_kept(&pending(sewn.record().clone())).unwrap();
+            detach_kept(&pending(sewn.record().clone())).run().unwrap();
+            let stop = solidcraft_smlib::stop::Stop::new();
+            let stopped = stop.within(|| detach_kept(&pending(sewn.record().clone())));
+            stop.stop();
+            assert!(matches!(stopped.run(), Err(KernelError::Stopped(_))));
+            let mut bad = sewn.record().clone();
+            bad.vertices[0].point[2] += 0.5;
+            let error = detach_kept(&pending(bad)).run().unwrap_err();
+            assert!(is_result_only_check_refusal(&error), "{error}");
+        }
+        // Two squares meeting only at a corner across a 4e-5 mm gap (#38599 follow-up):
+        // their vertices merge into one shell with 8 open edges and pass both checks.
+        let square = |x0, y0, x1, y1| {
+            let outer = Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+            patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let (sa, sb) = (square(0.0, 0.0, 20.0, 20.0), square(-20.0, -20.0, -4e-5, 0.0));
+        for tol in [0.001, 0.05] {
+            let (made, deferred) = validating(Validation::EachFeature, || stitch_at_requested_tolerance(&[&sa, &sb], tol));
+            assert!(deferred);
+            let sewn = made.unwrap();
+            assert_eq!((sewn.face_count(), sewn.shell_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (2, 1, 8, 8));
+            check_kept(&sewn).unwrap();
+            detach_kept(&sewn).run().unwrap();
+            let pending = Body::from_record(sewn.record().clone()).unwrap().left_unchecked("SMLib stitch", &[&sa, &sb]);
+            detach_kept(&pending).run().unwrap();
+        }
     }
 
     #[test]
