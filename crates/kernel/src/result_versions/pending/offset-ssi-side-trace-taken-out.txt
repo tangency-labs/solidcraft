@@ -1,1 +1,0 @@
-offset: an intersection's trace stops at the side of a surface again where it only touches it, as in 0.73.0 (#40985 taken out)

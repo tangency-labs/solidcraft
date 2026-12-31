@@ -38,6 +38,7 @@ struct Job {
     copy: Session,
     formats: Vec<&'static str>,
     writer: Option<&'static str>,
+    flat_faces: Option<&'static str>,
     language: String,
 }
 
@@ -53,7 +54,9 @@ pub(crate) fn after_save(app: &mut SolveApp, copy: Session, params: Option<&Valu
     let Some(path) = copy.path.clone().filter(|_| !formats.is_empty() && !cfg!(target_arch = "wasm32")) else { return };
     // STEP as File › Export writes it: cadmpeg's writer while that preference is on.
     let writer = app.preferences.cadmpeg_export.then_some("cadmpeg");
-    let job = Job { copy, formats, writer, language: app.preferences.language.clone() };
+    // STL and 3MF with the Flat faces last chosen in Save As Mesh; Shaped is the export's default.
+    let flat_faces = (app.preferences.save_mesh_flat_faces == "compact").then_some("compact");
+    let job = Job { copy, formats, writer, flat_faces, language: app.preferences.language.clone() };
     // A newer save of the same design waits for the one still writing; it replaces any older
     // save that was waiting, which has nothing left to add.
     if let Some(running) = app.also_exports.iter_mut().find(|r| crate::documents::same_path(&r.path, &path)) {
@@ -69,10 +72,10 @@ fn start(path: String, job: Job) -> Running {
     {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
-        let Job { mut copy, formats, writer, language } = job;
+        let Job { mut copy, formats, writer, flat_faces, language } = job;
         let spawned = std::thread::Builder::new().name("also-export".into()).spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
-            let _ = tx.send(solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer));
+            let _ = tx.send(solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
         });
         Running { path, done: spawned.ok().map(|_| rx), waiting: None }
     }

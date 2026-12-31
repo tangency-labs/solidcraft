@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.line_round_changed": "The corner has changed. Draw two connected lines and try again.",
+    "ui.line_round_last": "Round last corner",
+    "ui.line_round_preserve": "This fillet would change the endpoint or other sketch relations. Try a smaller radius or use Sketch Fillet separately.",
+    "ui.line_round_smaller": "Choose a smaller radius to keep part of both lines.",
+    "ui.line_round_straight": "These lines are collinear. Draw the second line at an angle."
+  },
+  "ar": {
+    "ui.line_round_changed": "تغيّرت الزاوية. ارسم خطين متصلين وحاول مرة أخرى.",
+    "ui.line_round_last": "تقويس الزاوية الأخيرة",
+    "ui.line_round_preserve": "سيغيّر هذا التقويس نقطة النهاية أو علاقات أخرى في الرسم. جرّب نصف قطر أصغر أو استخدم أمر «تقويس» في الرسم على حدة.",
+    "ui.line_round_smaller": "اختر نصف قطر أصغر للإبقاء على جزء من كل خط.",
+    "ui.line_round_straight": "يقع الخطان على استقامة واحدة. ارسم الخط الثاني بزاوية مع الأول."
+  },
+  "de": {
+    "ui.line_round_changed": "Die Ecke hat sich geändert. Zeichnen Sie zwei verbundene Linien und versuchen Sie es erneut.",
+    "ui.line_round_last": "Letzte Ecke abrunden",
+    "ui.line_round_preserve": "Diese Verrundung würde den Endpunkt oder andere Beziehungen in der Skizze ändern. Versuchen Sie es mit einem kleineren Radius oder verwenden Sie „Verrunden“ in der Skizze separat.",
+    "ui.line_round_smaller": "Wählen Sie einen kleineren Radius, damit von beiden Linien ein Stück erhalten bleibt.",
+    "ui.line_round_straight": "Beide Linien liegen auf derselben Geraden. Zeichnen Sie die zweite Linie in einem Winkel zur ersten."
+  },
+  "he": {
+    "ui.line_round_changed": "הפינה השתנתה. יש לשרטט שני קווים מחוברים ולנסות שוב.",
+    "ui.line_round_last": "עיגול הפינה האחרונה",
+    "ui.line_round_preserve": "עיגול הפינה ישנה את נקודת הקצה או קשרים אחרים בסקיצה. אפשר לנסות רדיוס קטן יותר או להשתמש בפקודה „עיגול פינה” בסקיצה בנפרד.",
+    "ui.line_round_smaller": "יש לבחור רדיוס קטן יותר כדי להשאיר חלק מכל אחד משני הקווים.",
+    "ui.line_round_straight": "שני הקווים נמצאים על אותו ישר. יש לשרטט את הקו השני בזווית לראשון."
+  },
+  "ja": {
+    "ui.line_round_changed": "角が変更されました。つながった2本の線分を描いて、もう一度お試しください。",
+    "ui.line_round_last": "直前の角を丸める",
+    "ui.line_round_preserve": "このフィレットを適用すると、端点またはスケッチ内の他の関係が変わります。半径を小さくするか、スケッチの「フィレット」を別途実行してください。",
+    "ui.line_round_smaller": "両方の線分が一部ずつ残るように、半径を小さくしてください。",
+    "ui.line_round_straight": "2本の線分が同一直線上にあります。2本目は1本目に対して角度を付けて描いてください。"
+  },
+  "ko": {
+    "ui.line_round_changed": "코너가 변경되었습니다. 서로 연결된 두 선을 그리고 다시 시도하세요.",
+    "ui.line_round_last": "마지막 코너 둥글게 만들기",
+    "ui.line_round_preserve": "이 필렛을 적용하면 끝점이나 스케치의 다른 관계가 변경됩니다. 반지름을 줄이거나 스케치의 필렛 명령을 별도로 사용하세요.",
+    "ui.line_round_smaller": "두 선이 각각 일부씩 남도록 반지름을 줄이세요.",
+    "ui.line_round_straight": "두 선이 같은 직선 위에 있습니다. 두 번째 선을 첫 번째 선과 각을 이루도록 그리세요."
+  },
+  "vi": {
+    "ui.line_round_changed": "Góc đã thay đổi. Hãy vẽ hai đoạn thẳng nối tiếp nhau rồi thử lại.",
+    "ui.line_round_last": "Bo tròn góc cuối",
+    "ui.line_round_preserve": "Thao tác bo tròn này sẽ thay đổi điểm cuối hoặc các quan hệ khác trong phác thảo. Hãy thử bán kính nhỏ hơn hoặc dùng riêng lệnh Bo tròn mép trong phác thảo.",
+    "ui.line_round_smaller": "Chọn bán kính nhỏ hơn để giữ lại một phần của mỗi đoạn thẳng.",
+    "ui.line_round_straight": "Hai đoạn thẳng này nằm trên cùng một đường thẳng. Hãy vẽ đoạn thứ hai tạo một góc với đoạn thứ nhất."
+  },
+  "zh": {
+    "ui.line_round_changed": "拐角已更改。请绘制两条相连的线段后重试。",
+    "ui.line_round_last": "将上一个拐角倒圆",
+    "ui.line_round_preserve": "此圆角会改变端点或草图中的其他关系。请尝试较小的半径，或单独使用草图中的“圆角”命令。",
+    "ui.line_round_smaller": "请选择较小的半径，使两条线段都能保留一部分。",
+    "ui.line_round_straight": "这两条线段共线。请让第二条线段与第一条线段成一定角度。"
+  }
+}

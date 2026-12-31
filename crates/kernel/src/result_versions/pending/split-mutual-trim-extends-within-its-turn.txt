@@ -1,1 +1,0 @@
-split: a mutual trim that extends a trimmed sheet round a closed cylinder to meet the other one stops before it wraps past a full turn onto itself, as a Surface Extend does (#38414)

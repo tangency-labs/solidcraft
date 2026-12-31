@@ -112,7 +112,7 @@ impl Document {
     pub fn plane_fit(&self, st: &crate::ModelState, feature: u64) -> crate::Result<Option<Fit>> {
         let Some(f) = self.feature(feature) else { return Ok(None) };
         let crate::FeatureKind::ConstructionPlane { plane } = &f.kind else { return Ok(None) };
-        let PlaneRef::BestFit { points } = plane.unreversed().0 else { return Ok(None) };
+        let PlaneRef::BestFit { points } = plane.support().unreversed().0 else { return Ok(None) };
         let (vals, _) = self.param_values();
         let st = crate::eval::construction_state(self, st, f.component)?;
         let ctx = crate::construct::Ctx { doc: self, vals: &vals, st: &st, depth: 0, component: f.component };

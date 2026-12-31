@@ -50,6 +50,8 @@ pub(super) struct Target {
 pub(super) struct Inputs {
     /// The drives, in the solver's order.
     pub(super) drives: Vec<Target>,
+    /// A replay starting away from the assembly can project onto a different branch.
+    pub(super) repositioned: bool,
     pub(super) warnings: Vec<String>,
     /// Whether drives, motors or loads put work into the run (springs do not: they store it).
     pub(super) has_input: bool,
@@ -57,6 +59,11 @@ pub(super) struct Inputs {
     pub(super) has_forces: bool,
     /// Whether spring and damper energies are worth reporting (force elements or joint dynamics).
     pub(super) has_energy: bool,
+    /// The joint values (joint id, index) the damping of `joint.dynamics` acts on.
+    pub(super) damped: Vec<(u64, usize)>,
+    /// Those whose damping, or friction, is left out with a warning.
+    pub(super) not_damped: Vec<(u64, usize)>,
+    pub(super) friction_left_out: Vec<(u64, usize)>,
 }
 
 fn name_of(map: &Mapping, id: u64) -> String {
@@ -269,24 +276,32 @@ fn force(s: &Session, map: &Mapping, model: &Model, f: &ForceParam) -> Result<Fo
 }
 
 /// The damping of `joint.dynamics` as dampers on the joint values.
-fn joint_damping(map: &Mapping, model: &mut Model, warnings: &mut Vec<String>) {
+fn joint_damping(map: &Mapping, model: &mut Model, out: &mut Inputs) {
+    let warnings = &mut out.warnings;
     for (slot, (id, kind)) in map.joints.iter().enumerate() {
         let Some(list) = map.dynamics.get(id) else { continue };
         for (index, d) in list.iter().enumerate() {
             let Some(d) = (*d).map(|d| d.sane()) else { continue };
             if d.friction.is_some_and(|f| f > 0.0) {
                 warnings.push(format!("joint `{}` value {index}: its friction is not simulated", name_of(map, *id)));
+                out.friction_left_out.push((*id, index));
             }
             let Some(damping) = d.damping.filter(|c| *c > 0.0) else { continue };
             match value_target(slot, *id, *kind, index) {
                 // N·m·s/rad to mN·mm·s/rad; N·s/m is kg/s already.
-                Ok(t) => model.forces.push(Force::JointSpring {
-                    at: Coord::new(t.slot, t.index),
-                    stiffness: 0.0,
-                    damping: if t.angle { damping * TORQUE_TO_SOLVER } else { damping },
-                    rest: 0.0,
-                }),
-                Err(why) => warnings.push(format!("joint `{}` value {index}: its damping is ignored ({why})", name_of(map, *id))),
+                Ok(t) => {
+                    model.forces.push(Force::JointSpring {
+                        at: Coord::new(t.slot, t.index),
+                        stiffness: 0.0,
+                        damping: if t.angle { damping * TORQUE_TO_SOLVER } else { damping },
+                        rest: 0.0,
+                    });
+                    out.damped.push((*id, index));
+                }
+                Err(why) => {
+                    warnings.push(format!("joint `{}` value {index}: its damping is ignored ({why})", name_of(map, *id)));
+                    out.not_damped.push((*id, index));
+                }
             }
         }
     }
@@ -309,6 +324,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
     if let Some(study) = &params.study {
         study_drives(s, map, study, duration, &mut wanted, &mut warnings)?;
     }
+    let mut repositioned = false;
     let mut seen: Vec<(usize, usize)> = Vec::new();
     for (t, motion) in &wanted {
         if seen.contains(&(t.slot, t.index)) {
@@ -322,6 +338,7 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
             let gap = from - start;
             let gap = if t.angle { gap - TAU * (gap / TAU).round() } else { gap };
             if gap.abs() > START_TOLERANCE {
+                repositioned = true;
                 let (shown, unit, now) = if t.angle { (from.to_degrees(), "deg", start.to_degrees()) } else { (from, "mm", start) };
                 warnings.push(format!(
                     "the drive on value {} of joint `{}` starts at {shown:.6} {unit} but the joint is at {now:.6} {unit}: the run starts from the drive's value",
@@ -345,18 +362,23 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
         model.forces.push(element);
     }
     let use_dynamics = params.use_joint_dynamics == Some(true);
-    if use_dynamics {
-        joint_damping(map, model, &mut warnings);
-    }
     let has_forces = params.forces.as_ref().is_some_and(|f| !f.is_empty());
     let pushes = params.forces.iter().flatten().any(|f| matches!(f, ForceParam::Motor { .. } | ForceParam::Load { .. }));
-    Ok(Inputs {
+    let mut out = Inputs {
+        repositioned,
         drives: wanted.into_iter().map(|(t, _)| t).collect(),
         warnings,
         has_input: !model.drives.is_empty() || pushes,
         has_forces,
         has_energy: has_forces || use_dynamics,
-    })
+        damped: Vec::new(),
+        not_damped: Vec::new(),
+        friction_left_out: Vec::new(),
+    };
+    if use_dynamics {
+        joint_damping(map, model, &mut out);
+    }
+    Ok(out)
 }
 
 /// What drive `k` (on `t`) takes at sample `s`.
@@ -503,7 +525,7 @@ fn drive_names(map: &Mapping, inputs: &Inputs) -> String {
 
 /// What to add to a failed run's message when drives were in it: a drive that asks a closed loop
 /// for more than it can reach makes the equations unsolvable. Empty without drives.
-pub(super) fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
+fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
     if inputs.drives.is_empty() {
         return String::new();
     }
@@ -513,11 +535,45 @@ pub(super) fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
     )
 }
 
-/// A warning when the joints came apart in the run, so its later poses are no real motion: the
-/// time it began, how far they came apart, and the drives that were in the run.
-pub(super) fn torn_warning(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Sample]) -> Option<String> {
-    let first = samples.iter().find(|s| s.constraint_error > TORN_TOLERANCE)?;
-    let worst = samples.iter().map(|s| s.constraint_error).fold(0.0, f64::max);
+/// Both callers must check closure before computing or exporting anything.
+/// Observe accepted steps, not just output frames: a drive can leave the
+/// feasible region and come back between two frames.
+pub(super) fn solve(
+    model: &Model,
+    settings: &dyn_::Settings,
+    map: &Mapping,
+    inputs: &Inputs,
+    require_closure: Option<bool>,
+) -> Result<(dyn_::Trajectory, Option<String>)> {
+    let strict = require_closure.unwrap_or(!inputs.drives.is_empty() && !inputs.repositioned);
+    let mut first = None;
+    let mut worst = 0.0_f64;
+    let progress = solidcraft_doc::progress::current();
+    let result = dyn_::simulate_monitored(model, settings, &mut |t, error| {
+        if error > TORN_TOLERANCE {
+            first.get_or_insert(t);
+            worst = worst.max(error);
+        }
+        !(strict && first.is_some() || progress.as_ref().is_some_and(|p| p.is_cancelled()))
+    });
+    let torn = first.map(|time| torn_warning(map, inputs, time, worst));
+    if strict && let Some(message) = &torn {
+        return Err(bad(
+            CMD,
+            format!(
+                "the motion diverged: {message}. To inspect the poses anyway, run motion.simulate with require_closure: false. The loads are not valid after separation."
+            ),
+        ));
+    }
+    let traj = result.map_err(|e| {
+        let unsolvable =
+            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
+        bad(CMD, if unsolvable { format!("{e}{}", drive_hint(map, inputs)) } else { e.to_string() })
+    })?;
+    Ok((traj, torn))
+}
+
+fn torn_warning(map: &Mapping, inputs: &Inputs, first: f64, worst: f64) -> String {
     let by = if inputs.drives.is_empty() {
         String::new()
     } else {
@@ -526,8 +582,5 @@ pub(super) fn torn_warning(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Samp
             drive_names(map, inputs)
         )
     };
-    Some(format!(
-        "the joints came apart from t = {:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}",
-        first.time
-    ))
+    format!("the joints came apart from t = {first:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}")
 }

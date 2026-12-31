@@ -16,11 +16,32 @@ pub struct OffsetChain {
     pub free_ends: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topology: Option<crate::offset_topology::OffsetTopology>,
+    /// The outline's arcs that had no room for a copy when the offset was made. An arc drawn
+    /// between two sources later, such as a fillet of the corner they made, isn't one of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<String>,
 }
+
+/// Rounds of placing the offsets and solving that [`Sketch::free_restless_offset_ends`] watches.
+const RESTLESS_ROUNDS: usize = 6;
+/// Offset ends that move no further than this, in mm, are at rest.
+const AT_REST: f64 = 1e-6;
 
 impl OffsetChain {
     fn has_free_ends(&self) -> bool {
         self.free_ends && !self.closed && self.topology.is_none()
+    }
+
+    /// This offset as an ordinary one of the curves it draws now: a convex offset whose outline
+    /// is no longer rounded all the way round is worked out as that, the arcs with no copy left
+    /// out. Its record keeps the convex one's identities, for the features that use them and for
+    /// an outline that is rounded again.
+    fn of_its_curves(mut self) -> Self {
+        let Some(topology) = self.topology.take() else { return self };
+        let (left_out, followed): (Vec<_>, Vec<_>) = self.sources.into_iter().zip(topology.roles).partition(|(_, role)| role.retired);
+        self.left_out = left_out.into_iter().map(|((id, _), _)| id).collect();
+        self.sources = followed.into_iter().map(|(source, _)| source).collect();
+        self
     }
 
     /// Includes reserved corner roles that may temporarily disappear from the boundary.
@@ -74,6 +95,9 @@ struct DrivenPiece {
     join: Join,
     /// Its end is its own, not the next piece's start.
     open_end: bool,
+    /// One of several joined infinite lines ([`Sketch::joined_infinite`]): an open end the corner at
+    /// its other end has reached moves on past it ([`hold_open_ends`]).
+    infinite: bool,
 }
 
 /// The solver measures the signed distance at the first start and holds all other ends
@@ -82,18 +106,40 @@ struct DrivenPiece {
 /// the crossing there is a double root.
 #[derive(Clone, Debug)]
 pub(crate) struct DrivenOffset {
-    pieces: Vec<DrivenPiece>,
+    pieces: std::rc::Rc<Vec<DrivenPiece>>,
     free_ends: bool,
     /// The signed distance to hold, or None for a driven (measured) distance.
     held: Option<f64>,
+    /// The one piece whose rows these are ([`Self::per_piece`]), or None for all of them.
+    only: Option<usize>,
 }
 
 type At<'a> = &'a dyn Fn(usize) -> Vec2;
 type Round<'a> = &'a dyn Fn(usize) -> (Vec2, f64);
 
 impl DrivenOffset {
+    /// With the distance held, a piece's rows read only itself and the piece before, so each
+    /// piece gets rows of its own: one block for all of them reads every point of the offset,
+    /// and the solver's matrix is then full (#43036). A measured distance is read by every row,
+    /// so it stays whole.
+    pub(crate) fn per_piece(self) -> Vec<Self> {
+        if self.held.is_none() || self.pieces.iter().any(|p| p.along == Along::Circle) {
+            return vec![self];
+        }
+        (0..self.pieces.len()).map(|i| Self { only: Some(i), ..self.clone() }).collect()
+    }
+
     /// The points and the curves the rows read.
     pub(crate) fn reads(&self) -> (Vec<usize>, Vec<usize>) {
+        if let Some(i) = self.only {
+            let Some(piece) = self.pieces.get(i) else { return Default::default() };
+            let points = std::iter::once(piece.start).chain(piece.open_end.then_some(piece.end)).collect();
+            let mut curves = vec![piece.source];
+            if piece.join != Join::Open && (i != 0 || !self.free_ends) {
+                curves.extend(self.pieces.get((i + self.pieces.len() - 1) % self.pieces.len()).map(|before| before.source));
+            }
+            return (points, curves);
+        }
         let points = self.pieces.iter().filter(|p| p.along != Along::Circle).flat_map(|p| [p.start, p.end]).collect();
         let curves = self.pieces.iter().flat_map(|p| [Some(p.source), (p.along == Along::Circle).then_some(p.output)]).flatten().collect();
         (points, curves)
@@ -107,20 +153,41 @@ impl DrivenOffset {
 
     pub(crate) fn rows(&self, p: At, round: Round, out: &mut Vec<f64>) {
         let (Some(first), n) = (self.pieces.first(), self.pieces.len()) else { return };
+        let measured = || first.signed(p(first.start), p, round);
+        // A lone circle has no ends to place: the distance is all there is to hold.
         if first.along == Along::Circle {
+            if let Some(held) = self.held {
+                out.push(measured() - held);
+            }
             return;
         }
-        let d = first.signed(p(first.start), p, round);
-        if let Some(held) = self.held {
-            out.push(d - held);
-        }
-        for (i, piece) in self.pieces.iter().enumerate() {
+        // One piece's rows compare with the held distance itself, not with the first piece's
+        // reading of it, which the first piece's own row holds to it.
+        let (d, mine) = match (self.only, self.held) {
+            (Some(i), Some(held)) => {
+                if i == 0 {
+                    out.push(measured() - held);
+                }
+                (held, i..i + 1)
+            }
+            _ => {
+                let d = measured();
+                if let Some(held) = self.held {
+                    out.push(d - held);
+                }
+                (d, 0..n)
+            }
+        };
+        for (i, piece) in self.pieces.iter().enumerate().skip(mine.start).take(mine.len()) {
             let before = self.pieces.get((i + n - 1) % n).unwrap_or(piece);
             let start = p(piece.start);
             // Only the two outer ends slide. A round inside the chain also has
             // unshared ends, which must stay on the source normals.
             if i != 0 || !self.free_ends {
                 out.push(match piece.join {
+                    Join::Open if piece.infinite && !piece.open_end && piece.normal(p(piece.end), false, p, round) <= END_ROOM => {
+                        piece.run(start, p(piece.end), p, round)
+                    }
                     Join::Open => piece.normal(start, false, p, round),
                     Join::Corner => before.signed(start, p, round) - d,
                     Join::Smooth => before.normal(start, true, p, round),
@@ -132,7 +199,8 @@ impl DrivenOffset {
             if piece.open_end {
                 let end = p(piece.end);
                 if i + 1 != n || !self.free_ends {
-                    out.push(piece.normal(end, true, p, round));
+                    let reached = piece.infinite && piece.join != Join::Open && -piece.normal(start, true, p, round) <= END_ROOM;
+                    out.push(if reached { piece.run(start, end, p, round) } else { piece.normal(end, true, p, round) });
                 }
                 out.push(piece.signed(end, p, round) - d);
             }
@@ -152,7 +220,9 @@ impl DrivenPiece {
                 let (c, r) = round(self.source);
                 if self.forward { r - q.dist(c) } else { q.dist(c) - r }
             }
-            Along::Circle => round(self.source).1 - round(self.output).1,
+            // The solver keeps the size of a radius it takes below zero (`write_back`), so that is
+            // the radius to measure: a ring of 4 can't lie 5 outside a circle of -1 (#6335).
+            Along::Circle => round(self.source).1.abs() - round(self.output).1.abs(),
         }
     }
 
@@ -167,6 +237,11 @@ impl DrivenPiece {
             }
             Along::Circle => 0.0,
         }
+    }
+
+    /// How much longer than its source the piece from `start` to `end` runs, along the source.
+    fn run(&self, start: Vec2, end: Vec2, p: At, round: Round) -> f64 {
+        self.normal(end, true, p, round) - self.normal(start, false, p, round)
     }
 
     /// The source's direction at its start or at its end, the way the chain runs.
@@ -186,6 +261,42 @@ impl DrivenPiece {
 }
 
 impl Sketch {
+    /// Whether `sources` are two or more infinite lines. Their offsets meet at new corners at any
+    /// distance, so the two points that define each are no ends to run out of (#36431).
+    pub fn joined_infinite<'a>(&self, sources: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut count = 0;
+        sources.into_iter().all(|id| {
+            count += 1;
+            self.curve_index(id).is_some_and(|i| self.is_infinite_line(i))
+        }) && count > 1
+    }
+
+    /// Whether line `id` was offset from joined infinite lines past where its two corners change
+    /// places, so it runs against the line it was made from: its left is that line's right, and an
+    /// offset of its chain would turn back towards the first lines (#36431).
+    pub fn runs_back(&self, id: &str) -> bool {
+        let along = |id: &str| match self.curves.get(self.curve_index(id)?)?.kind {
+            CurveKind::Line { a, b } => {
+                let run = self.point(b)? - self.point(a)?;
+                Some([run.x, run.y, 0.0])
+            }
+            _ => None,
+        };
+        self.offsets.iter().any(|offset| {
+            let Some((source, forward)) = offset.outputs.iter().position(|o| o == id).and_then(|i| offset.sources.get(i)) else { return false };
+            self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()))
+                && along(source)
+                    .zip(along(id))
+                    .and_then(|(s, o)| solidcraft_kernel::direction_cosine(s, o))
+                    .is_some_and(|cosine| if *forward { cosine < 0.0 } else { cosine > 0.0 })
+        })
+    }
+
+    /// Whether the curve at `index` is an infinite line.
+    fn is_infinite_line(&self, index: usize) -> bool {
+        self.curves.get(index).is_some_and(|c| c.infinite && matches!(c.kind, CurveKind::Line { .. }))
+    }
+
     /// The analytic offsets the solver reads, with their indices in `offsets`.
     /// A driven distance is unknown. Free ends and dimensions on the outputs keep
     /// the stored distance, even if its driving dimension has been deleted.
@@ -196,12 +307,12 @@ impl Sketch {
         (0..self.offsets.len())
             .filter_map(|i| {
                 if self.offset_is_driven(i) {
-                    return Some((i, self.driven_offset(i)?));
+                    return Some((i, self.offset_as_solved(i)?));
                 }
                 if !self.offset_needs_held_distance(i) {
                     return None;
                 }
-                let mut offset = self.driven_offset(i)?;
+                let mut offset = self.offset_as_solved(i)?;
                 offset.held = Some(self.offsets.get(i)?.distance);
                 Some((i, offset))
             })
@@ -215,8 +326,8 @@ impl Sketch {
     }
 
     /// Open offsets with free ends and offsets dimensioned on their own geometry
-    /// (such as the length of a side, #32863) need the solver to position their outputs
-    /// while holding the offset distance.
+    /// (such as the length of a side, #32863, or the size of a circle, #6335) need the solver
+    /// to position their outputs while holding the offset distance.
     fn offset_needs_held_distance(&self, index: usize) -> bool {
         let Some(offset) = self.offsets.get(index).filter(|o| o.topology.is_none()) else { return false };
         // The dimension is the offset's own: it reads an output, and everything it reads is an
@@ -243,7 +354,87 @@ impl Sketch {
                     && !matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
                     && reads(c)
             });
-        needs_solve && self.driven_offset(index).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+        needs_solve && self.offset_as_solved(index).is_some()
+    }
+
+    /// Frees the ends of the open offsets that never come to rest in this solved sketch, and
+    /// says whether there were any (#6611).
+    ///
+    /// The ends of an open offset stay straight across from its source's ends, and are put there
+    /// after each solve. When the end of the source is held to the end of the offset in another
+    /// way too, such as both on one horizontal line while the source leans, one follows the other
+    /// for ever: every edit pushed both a little further, and a drag never got where it went. An
+    /// offset that comes to rest by itself, however slowly, is left as it is.
+    pub fn free_restless_offset_ends(&mut self) -> bool {
+        let candidates: Vec<usize> = self.offsets_that_may_be_restless();
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut trial = self.clone();
+        let mut first = Vec::new();
+        for round in 0..=RESTLESS_ROUNDS {
+            let mut placed = trial.clone();
+            if placed.refresh_offsets().is_err() {
+                return false;
+            }
+            let moved: Vec<f64> = candidates.iter().map(|&i| trial.offset_ends_moved(i, &placed)).collect();
+            if round == 0 {
+                if moved.iter().all(|m| *m <= AT_REST) {
+                    return false;
+                }
+                first = moved;
+            } else if round == RESTLESS_ROUNDS {
+                let restless: Vec<usize> =
+                    candidates.iter().zip(first.iter().zip(&moved)).filter(|(_, (a, b))| **b > AT_REST && **b > 0.5 * **a).map(|(i, _)| *i).collect();
+                for i in &restless {
+                    if let Some(offset) = self.offsets.get_mut(*i) {
+                        offset.free_ends = true;
+                    }
+                }
+                return !restless.is_empty();
+            }
+            if !crate::solve_with(&mut placed, &crate::Hold::default(), None, crate::Analysis::StatusOnly, None).keeps_orientation() {
+                return false;
+            }
+            trial = placed;
+        }
+        false
+    }
+
+    /// The open offsets of lines and arcs whose ends are put in place after a solve and that a
+    /// constraint holds to something else.
+    fn offsets_that_may_be_restless(&self) -> Vec<usize> {
+        let held = |index: usize| {
+            let Some(offset) = self.offsets.get(index) else { return false };
+            let ends: std::collections::BTreeSet<usize> = self
+                .curves
+                .iter()
+                .filter(|c| offset.outputs.contains(&c.id))
+                .flat_map(|c| match c.kind {
+                    CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } => vec![a, b],
+                    _ => Vec::new(),
+                })
+                .collect();
+            self.constraints.iter().any(|c| {
+                let own = matches!(c.kind, ConstraintKind::OffsetDistance { .. }) || self.follows_its_source(&c.kind);
+                !c.driven && !own && self.constraint_points(&c.kind).iter().any(|p| ends.contains(p))
+            })
+        };
+        (0..self.offsets.len())
+            .filter(|&i| {
+                let open = self.offsets.get(i).is_some_and(|o| !o.closed && !o.free_ends && o.topology.is_none());
+                open && held(i)
+                    && !self.offset_is_solved(i)
+                    && self.offset_as_solved(i).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+            })
+            .collect()
+    }
+
+    /// How far the ends of offset `index` lie from where `other`, the same sketch, has them.
+    fn offset_ends_moved(&self, index: usize, other: &Sketch) -> f64 {
+        let Some(offset) = self.offset_as_solved(index) else { return 0.0 };
+        let ends = offset.pieces.iter().flat_map(|p| [p.start, p.end]);
+        ends.filter_map(|p| Some(self.point(p)?.dist(other.point(p)?))).fold(0.0, f64::max)
     }
 
     /// Whether the solve reads offset `index`: its outputs are unknowns, not held in place.
@@ -253,12 +444,18 @@ impl Sketch {
 
     /// Offset `index` as a solve reads it: `None` unless each source is a line, an arc or a
     /// lone circle with its output of the same kind round the same centre.
-    pub(crate) fn driven_offset(&self, index: usize) -> Option<DrivenOffset> {
-        let offset = self.offsets.get(index).filter(|o| o.topology.is_none())?;
+    pub(crate) fn offset_as_solved(&self, index: usize) -> Option<DrivenOffset> {
+        self.driven_offset(self.offsets.get(index).filter(|o| o.topology.is_none())?)
+    }
+
+    /// `offset`'s curves with how each meets the one before it ([`Sketch::offset_as_solved`]).
+    fn driven_offset(&self, offset: &OffsetChain) -> Option<DrivenOffset> {
         let n = offset.sources.len();
         // Each curve's first index, as `curve_index` finds it, from one pass for every piece.
         let curve_at = crate::pattern::first_index(self.curves.iter().map(|c| c.id.as_str()));
         let mut pieces = Vec::with_capacity(n);
+        // As `joined_infinite` tells it, from the same pass.
+        let infinite = n > 1 && offset.sources.iter().all(|(id, _)| curve_at.get(id.as_str()).is_some_and(|&i| self.is_infinite_line(i)));
         for ((id, forward), output) in offset.sources.iter().zip(&offset.outputs) {
             let source = *curve_at.get(id.as_str())?;
             let output = *curve_at.get(output.as_str())?;
@@ -269,10 +466,10 @@ impl Sketch {
                 (CurveKind::Circle { c, .. }, CurveKind::Circle { c: oc, .. }) if c == oc && n == 1 => (Along::Circle, (*c, *c), (*c, *c)),
                 _ => return None,
             };
-            pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true });
+            pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true, infinite });
         }
         if pieces.len() != n || pieces.iter().any(|p| p.along == Along::Circle) {
-            return Some(DrivenOffset { pieces, free_ends: false, held: None });
+            return Some(DrivenOffset { pieces: pieces.into(), free_ends: false, held: None, only: None });
         }
         for i in 0..n {
             let Some(h) = (if i > 0 { Some(i - 1) } else { offset.closed.then(|| n - 1) }) else { continue };
@@ -288,7 +485,7 @@ impl Sketch {
                 slot.open_end = false;
             }
         }
-        Some(DrivenOffset { pieces, free_ends: offset.has_free_ends(), held: None })
+        Some(DrivenOffset { pieces: pieces.into(), free_ends: offset.has_free_ends(), held: None, only: None })
     }
 
     /// The ends of offset `index` that its distance alone leaves free to slide along their curves:
@@ -298,14 +495,18 @@ impl Sketch {
     pub fn offset_sliding_ends(&self, index: usize) -> Vec<OffsetEnd> {
         let mut ends = Vec::new();
         // The sources of a convex offset all meet tangent: only next to a used-up round do its
-        // curves cross.
+        // curves cross, and at a corner the outline got since.
         if let Some((offset, topology)) = self.offsets.get(index).and_then(|o| Some((o, o.topology.as_ref()?))) {
+            let now = self.driven_offset(&offset.clone().of_its_curves());
+            let corners: std::collections::BTreeSet<usize> =
+                now.iter().flat_map(|o| o.pieces.iter()).filter(|p| p.join == Join::Corner).map(|p| p.source).collect();
             let mut before = topology.roles.last();
             for ((id, forward), role) in offset.sources.iter().zip(&topology.roles) {
                 let smooth = !role.retired && before.is_some_and(|b| !b.retired);
                 before = Some(role);
                 if smooth
                     && let Some(source) = self.curve_index(id)
+                    && !corners.contains(&source)
                     && let Some((a, b)) = self.curves.get(source).and_then(|c| c.kind.ends())
                     && let Some(end) = self.point_index(&role.start)
                 {
@@ -314,7 +515,7 @@ impl Sketch {
             }
             return ends;
         }
-        let Some(offset) = self.driven_offset(index) else { return ends };
+        let Some(offset) = self.offset_as_solved(index) else { return ends };
         let n = offset.pieces.len();
         for (i, piece) in offset.pieces.iter().enumerate().filter(|(_, p)| p.along != Along::Circle) {
             if piece.join != Join::Corner && (i != 0 || !offset.free_ends) {
@@ -375,11 +576,12 @@ impl Sketch {
     }
 
     /// A circle an offset made (#9264). The offset sets its radius from the source's after the
-    /// solve, so the solve holds that radius instead of counting it as a free unknown.
+    /// solve, so the solve holds that radius instead of counting it as a free unknown, unless it
+    /// solves the offset too: its distance is driven, or a dimension sizes this circle (#6335).
     pub(crate) fn offset_circle_follows_source(&self, curve: usize) -> bool {
         let Some(circle) = self.curves.get(curve) else { return false };
         matches!(circle.kind, CurveKind::Circle { .. })
-            && self.offsets.iter().position(|o| o.owns_output(&circle.id)).is_some_and(|i| !self.offset_is_driven(i))
+            && self.offsets.iter().position(|o| o.owns_output(&circle.id)).is_some_and(|i| !self.offset_is_solved(i))
     }
 
     /// The offset output curve that pins `point` in place (`point.fixed = true` on every
@@ -533,6 +735,9 @@ impl Sketch {
             )
             .collect::<std::collections::BTreeSet<_>>();
         self.offsets.retain(|offset| !offset.outputs.iter().any(|id| removed.contains(id)));
+        for offset in &mut self.offsets {
+            offset.left_out.retain(|id| !removed.contains(id));
+        }
         self.freeform_offsets.retain(|offset| !removed.contains(&offset.output));
         // A trimmed chain offset whose source is gone keeps its curves as ordinary geometry.
         self.freeform_chain_offsets.retain(|offset| {
@@ -610,6 +815,7 @@ impl Sketch {
         }
         candidate.constraints.clone_from(&self.constraints);
         candidate.refresh_offsets().ok()?;
+        let readings = crate::DrivenReadings::of(&candidate);
         // Keep the freshly rebuilt offset exact while its attached geometry catches up.
         // Refresh may retire output curves or refine a dependent spline: resolve holds again.
         let hold = crate::Hold {
@@ -644,6 +850,9 @@ impl Sketch {
                 c.kind.clone_from(&d.kind);
             }
         }
+        // The solve with the holds is not published, and may have been given up for the walk: the
+        // driven angles go on from what they read before it.
+        readings.restore_angles(&mut candidate);
         // Publish ordinary freedom/redundancy diagnostics, without the temporary holds.
         let report = crate::solve_after_edit_with_analysis(&mut candidate, old, Some(&before), analysis);
         if !report.keeps_orientation() {
@@ -673,7 +882,7 @@ impl Sketch {
                     return Err(SketchError::Invalid("an offset must have exactly one distance dimension".into()));
                 }
                 if constraint.driven {
-                    if analytic.and_then(|i| candidate.driven_offset(i)).is_none() {
+                    if analytic.and_then(|i| candidate.offset_as_solved(i)).is_none() {
                         return Err(SketchError::Invalid(
                             "only an offset of lines, arcs or a circle, not of a rounded convex outline or a spline, can have a driven distance"
                                 .into(),
@@ -887,7 +1096,7 @@ impl Sketch {
                 curve_at = None;
                 continue;
             }
-            let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?;
+            let offset = self.offsets.get(index).cloned().ok_or_else(|| SketchError::Invalid("missing offset chain".into()))?.of_its_curves();
             let count = offset.sources.len();
             if !(count..=2 * count).contains(&offset.outputs.len()) || count > 10_000 || !offset.distance.is_finite() {
                 return Err(SketchError::Invalid("damaged offset chain".into()));
@@ -924,10 +1133,8 @@ impl Sketch {
                         let start = (a - c).angle();
                         let sweep = ((b - c).angle() - start).rem_euclid(std::f64::consts::TAU);
                         outline.push((Shape::Round { c, r: c.dist(a), start, sweep }, a, b, Some(*forward)));
-                        let r = c.dist(a) - if *forward { offset.distance } else { -offset.distance };
-                        if r <= 1e-9 {
-                            return Err(SketchError::Invalid("the offset collapses an arc".into()));
-                        }
+                        let r = cad_geom::sketch::arc_copy_radius(c.dist(a), *forward, offset.distance)
+                            .ok_or_else(|| SketchError::Invalid("the offset collapses an arc".into()))?;
                         let a = c + (a - c).normalized().ok_or_else(bad)? * r;
                         let b = c + (b - c).normalized().ok_or_else(bad)? * r;
                         let (a, b) = if *forward { (a, b) } else { (b, a) };
@@ -935,8 +1142,10 @@ impl Sketch {
                     }
                     CurveKind::Circle { c, r } => {
                         let c = self.point(c).ok_or_else(bad)?;
+                        // Solved for, the source can shrink to nothing too.
+                        let gone = !pinned && r <= 1e-6;
                         let r = r - offset.distance;
-                        if r <= 1e-9 {
+                        if gone || r <= 1e-9 {
                             return Err(SketchError::Invalid("the offset collapses a circle".into()));
                         }
                         let out = offset.outputs.first().and_then(|id| find(id.as_str())).ok_or_else(bad)?;
@@ -975,8 +1184,22 @@ impl Sketch {
                 let (Some(from), Some(to)) = (outline.get(i), outline.get(j)) else { continue };
                 // Where source `i` ends and source `j` starts, the way the chain runs.
                 let (e, s) = (if from.3 == Some(false) { from.1 } else { from.2 }, if to.3 == Some(false) { to.2 } else { to.1 });
-                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let near = |p: usize, q: Vec2| self.point(p).is_some_and(|at| at.dist(q) <= 1e-6);
+                // An arc the distance used up was left out too (#11251): it has a copy again once
+                // its radius is larger than the distance.
+                let arc_has_room = e.dist(s) > 1e-6
+                    && offset.left_out.iter().filter_map(|id| self.curves.get(find(id)?)).any(|curve| {
+                        let CurveKind::Arc { c, a, b } = curve.kind else { return false };
+                        let ccw = near(a, e) && near(b, s);
+                        (ccw || (near(a, s) && near(b, e)))
+                            && self.point(c).is_some_and(|c| cad_geom::sketch::arc_copy_radius(c.dist(e), ccw, offset.distance).is_some())
+                    });
+                if arc_has_room {
+                    return Err(SketchError::Invalid(
+                        "an arc this offset left out has room for a copy now: delete the offset and make it again to follow the whole outline".into(),
+                    ));
+                }
+                let Some((ca, cb)) = cad_geom::sketch::line_copy(e, s, offset.distance) else { continue };
                 let drawn = e.dist(s) > 1e-6
                     && self
                         .curves
@@ -1055,12 +1278,22 @@ impl Sketch {
                 let p = pieces.last().ok_or_else(bad)?.2;
                 joints.push((p, p));
             }
+            let infinite = n > 1 && offset.sources.iter().all(|(id, _)| find(id).is_some_and(|i| self.is_infinite_line(i)));
+            if infinite && offset.sources.iter().any(|(id, _)| self.runs_back(id)) {
+                return Err(SketchError::Invalid(
+                    "the offset it follows runs back past its corners: use a smaller distance or fewer instances".into(),
+                ));
+            }
+            if infinite && !offset.closed {
+                hold_open_ends(&pieces.iter().map(|p| p.2 - p.1).collect::<Vec<_>>(), &mut joints);
+            }
             let after = |i: usize| if offset.closed { (i + 1) % n } else { i + 1 };
             // A round turns about its centre the way the copies run past it: clockwise for a
             // copy to the left, anticlockwise for one to the right.
             let ccw = offset.distance < 0.0;
             let round_at: Vec<Option<Vec2>> = (0..n).map(|i| rounds.get(&i).map(|r| r.0)).collect();
             if offset.closed
+                && !infinite
                 && !crosses_itself(&outline, true)
                 && crosses_itself(&cut_to_joints(&pieces, &outline, &joints, &round_at, offset.distance), false)
             {
@@ -1100,9 +1333,13 @@ impl Sketch {
                     joints.get(after(i)).ok_or_else(bad)?.0
                 };
                 if let Shape::Line { a: p, b: q } = shape
-                    && (b - a).dot(*q - *p) <= 1e-9
+                    && if infinite { a.dist(b) <= 1e-9 } else { (b - a).dot(*q - *p) <= 1e-9 }
                 {
                     return Err(SketchError::Invalid("the offset curves would cross".into()));
+                }
+                // A corner of infinite lines can be far from both of them.
+                if infinite && !(crate::model::in_range(a) && crate::model::in_range(b)) {
+                    return Err(SketchError::Invalid("the offset puts a point outside the largest sketch".into()));
                 }
                 for (pi, pos) in [(pa, a), (pb, b)] {
                     if let Some(p) = self.points.get_mut(pi) {
@@ -1113,6 +1350,36 @@ impl Sketch {
             }
         }
         Ok(())
+    }
+}
+
+/// How far the open end of one of joined infinite lines stays from the corner at its other end
+/// before it moves, in mm: nearer, the two points would define no line.
+const END_ROOM: f64 = 1e-7;
+
+/// Places the two open ends of joined infinite lines (#36431). Each stays where it is, straight
+/// across from the end of its source, until the corner at the line's other end reaches it; from
+/// there on it is as far past the corner as its source's two points are apart (`along`: each source
+/// from its start to its end), so the line has two points at any distance. `joints` are where each
+/// piece starts, then the chain's end.
+pub fn hold_open_ends(along: &[Vec2], joints: &mut [(Vec2, Vec2)]) {
+    let (Some(first), Some(last)) = (along.first(), along.last()) else { return };
+    if along.len() < 2 || joints.len() != along.len() + 1 {
+        return;
+    }
+    let at = |p: Vec2| [p.x, p.y, 0.0];
+    let room = |from: Vec2, to: Vec2, along: Vec2| {
+        solidcraft_kernel::affine::directed_unit(at(along)).map_or(0.0, |u| solidcraft_kernel::affine::distance_along(at(from), u, at(to)))
+    };
+    if let [start, (corner, _), ..] = joints
+        && room(start.0, *corner, *first) <= END_ROOM
+    {
+        *start = (*corner - *first, *corner - *first);
+    }
+    if let [.., (_, corner), end] = joints
+        && room(*corner, end.0, *last) <= END_ROOM
+    {
+        *end = (*corner + *last, *corner + *last);
     }
 }
 

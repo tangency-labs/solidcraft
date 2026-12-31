@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{
-    Counts, Fallback, bypassed, counts, fallback, fallbacks, first, offered, register, route, switch, switch_to_start, with, with_fallback,
+    Counts, Fallback, ThreadKernels, WorkKernel, bypassed, carrying, counts, crossing, fallback, fallbacks, first, for_designs, held_to, noted,
+    noting, offered, on_the_programs, register, route, route_for_a_cache, set_for_designs, switch, switch_to_start, thread_kernels, with,
+    with_fallback, with_for_designs, work,
 };
 /// What a composition root hears of each operation asked of a registered kernel, by feature.
 pub use solidcraft_kernel_api::asked::{FeatureScope, OpEvent, OpSink, Outcome, feature_scope, set_op_sink};
@@ -181,8 +183,10 @@ pub fn install_with(compiled: Vec<Arc<dyn HeldKernel>>, kernel: Option<&str>, ro
 /// (its name). `None` when no kernel is asked, or when it does not take the operation, or fails or
 /// panics (logged): solidcore runs it then, the fallback counted
 /// ([`solidcraft_kernel_api::asked::fell_back`]). `Some(Err(..))` when the kernel did not make it
-/// and the run refuses solidcore's answer instead ([`Fallback::Refuse`],
-/// [`crate::KernelError::Refused`]).
+/// and solidcore's answer is not taken instead: in work that runs on one kernel
+/// ([`WorkKernel::run`]) the kernel's own error, or [`crate::KernelError::Refused`] where it does
+/// not take the operation; in a run that refuses the fallback ([`Fallback::Refuse`]) always the
+/// latter. Work the user stopped is [`crate::KernelError::Stopped`] in every run.
 #[cfg(feature = "solidcore")]
 pub(crate) fn ask<T>(
     what: &str,
@@ -219,13 +223,20 @@ fn asked<T>(
     ask: impl FnOnce(&dyn HeldKernel) -> Option<Result<T, solidcraft_kernel_api::BackendError>>,
     may_refuse: bool,
 ) -> Option<crate::Result<T>> {
-    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with};
+    use solidcraft_kernel_api::asked::{Outcome, counted, counted_with, held_to};
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     FAILED.with(|f| f.borrow_mut().take());
     let name = kernel.backend().0;
     // The kernel's own work is not routed again: a kernel built on solidcore's operations (the
     // loopback) runs them on its own forms of the bodies, which it does not hold as bodies.
-    let answer = || bypassed(|| ask(&*kernel)).transpose().map_err(crate::KernelError::from);
+    let answer = || {
+        bypassed(|| ask(&*kernel)).transpose().map_err(|e| {
+            for at in e.places() {
+                log::info!("{what}: the kernel {name} failed at {at}");
+            }
+            crate::KernelError::from(e)
+        })
+    };
     let why = match crate::guard(what, answer) {
         Ok(Some(made)) => {
             counted(what, name, Outcome::Made);
@@ -235,6 +246,16 @@ fn asked<T>(
             counted_with(what, name, Outcome::Declined, Some("does not take it"));
             fell_back(&format!("{what}: {name} does not take it"));
             "does not take it".to_owned()
+        }
+        // The user stopped the work: no kernel's answer, so nothing to count and nothing for
+        // solidcore to run instead.
+        Err(e) if stopped(&e) => return Some(Err(as_a_stop(e))),
+        Err(e) if may_refuse && held_to().is_some() => {
+            // The design's own kernel says why it did not make it: its error as it is, so a caller
+            // reads its kind and the user its words.
+            log::warn!("{what}: the kernel {name} failed ({e})");
+            counted_with(what, name, Outcome::Failed, Some(&format!("failed ({e})")));
+            return Some(Err(e));
         }
         Err(e) => {
             log::warn!("{what}: the kernel {name} failed ({e}); solidcore runs it");
@@ -249,6 +270,30 @@ fn asked<T>(
         }
     };
     (may_refuse && fallback() == Fallback::Refuse).then(|| Err(crate::KernelError::Refused { op: what.to_owned(), kernel: name.to_owned(), why }))
+}
+
+/// Whether a kernel's failure `e` is the user stopping the work: it says so, or it failed after the
+/// watch over this thread's work asked it to stop. A caught panic is a bug either way.
+#[cfg(feature = "solidcore")]
+fn stopped(e: &crate::KernelError) -> bool {
+    use crate::KernelError;
+    matches!(e, KernelError::Stopped(_)) || (solidcraft_kernel_api::watch::cancelled() && !matches!(e, KernelError::Internal(_)))
+}
+
+/// `e` of stopped work ([`stopped`]) as the stop it is, which callers pass on rather than read as
+/// an answer about the input.
+#[cfg(feature = "solidcore")]
+fn as_a_stop(e: crate::KernelError) -> crate::KernelError {
+    match e {
+        e @ crate::KernelError::Stopped(_) => e,
+        e => crate::KernelError::Stopped(e.to_string()),
+    }
+}
+
+/// The failure `e` of work on a kernel, as a stop where the user stopped it ([`stopped`]).
+#[cfg(feature = "solidcore")]
+pub(crate) fn or_a_stop(e: crate::KernelError) -> crate::KernelError {
+    if stopped(&e) { as_a_stop(e) } else { e }
 }
 
 /// An operand of an operation the route sends to a kernel, as that kernel holds it: its own
@@ -270,6 +315,91 @@ impl Operand<'_> {
     }
 }
 
+/// Who runs an operation on some bodies ([`runner`]).
+#[cfg(feature = "solidcore")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runner {
+    /// The kernel asked for the operation, as the route or the work says.
+    Asked,
+    /// Solidcore, which holds the bodies.
+    Solidcore,
+}
+
+/// Who runs operation `what` on `bodies`: the kernel that holds them. In work that runs on one
+/// kernel ([`WorkKernel::run`]) the work's kernel is asked for what is made from nothing and for
+/// its own bodies; solidcore's bodies (an older design's kept ones) stay with solidcore. Elsewhere the route decides, as it always did.
+///
+/// # Errors
+/// [`crate::KernelError::Refused`] in such work: the bodies are of two kernels and this is no
+/// [`crossing`], or of a kernel that is neither the work's nor solidcore.
+#[cfg(feature = "solidcore")]
+fn runner(bodies: &[&crate::Body], what: &str) -> crate::Result<Runner> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with, held_to, may_cross};
+    use solidcraft_kernel_api::route::SOLIDCORE;
+    let Some(work) = held_to() else { return Ok(Runner::Asked) };
+    let holder = |body: &crate::Body| body.held_body().map_or(SOLIDCORE, |held| held.backend().0);
+    let Some(stranger) = bodies.iter().find(|b| holder(b) != work.name()) else { return Ok(Runner::Asked) };
+    if bodies.iter().all(|b| holder(b) == SOLIDCORE) {
+        return Ok(Runner::Solidcore);
+    }
+    if may_cross() {
+        return Ok(Runner::Asked);
+    }
+    let why = format!("does not hold its operand (it is {})", whose(stranger));
+    counted_with(what, work.name(), Outcome::NotHeld, Some(&why));
+    Err(crate::KernelError::Refused { op: what.to_owned(), kernel: work.name().to_owned(), why })
+}
+
+/// Refuses operation `what` on bodies of two kernels in work that runs on one ([`runner`]), for an
+/// operation that asks a kernel for one of `bodies` and reads the others beside it, or for a
+/// question about them whose answer decides what a feature makes. A question that only measures
+/// ([`crate::penetration_at`], a clearance) needs no such check: solidcore answers it from both
+/// bodies' records.
+///
+/// # Errors
+/// As [`runner`].
+#[cfg(feature = "solidcore")]
+pub fn one_kernel(bodies: &[&crate::Body], what: &str) -> crate::Result<()> {
+    runner(bodies, what).map(drop)
+}
+
+/// As the solidcore build's: this build has no kernel, so no bodies of two.
+///
+/// # Errors
+/// None.
+#[cfg(not(feature = "solidcore"))]
+pub fn one_kernel(_bodies: &[&crate::Body], _what: &str) -> crate::Result<()> {
+    Ok(())
+}
+
+/// Whether operation `what` on `bodies` is work of a kernel other than solidcore, which holds them.
+///
+/// # Errors
+/// As [`runner`].
+#[cfg(feature = "solidcore")]
+pub(crate) fn on_another(bodies: &[&crate::Body], what: &str) -> crate::Result<bool> {
+    use solidcraft_kernel_api::{asked::held_to, route::SOLIDCORE};
+    Ok(runner(bodies, what)? == Runner::Asked && held_to().is_some_and(|w| w.name() != SOLIDCORE))
+}
+
+/// Operation `what` on `bodies` (none: it makes a body from nothing) is about to run on solidcore,
+/// which no kernel is asked for in its place: refused in work that runs on another kernel, unless
+/// solidcore holds the bodies.
+///
+/// # Errors
+/// [`crate::KernelError::Refused`], or as [`runner`].
+#[cfg(feature = "solidcore")]
+pub(crate) fn only_solidcore(bodies: &[&crate::Body], what: &str) -> crate::Result<()> {
+    use solidcraft_kernel_api::asked::{Outcome, counted_with, held_to};
+    if runner(bodies, what)? == Runner::Solidcore {
+        return Ok(());
+    }
+    let Some(work) = held_to().filter(|w| w.name() != solidcraft_kernel_api::route::SOLIDCORE) else { return Ok(()) };
+    let why = "does not take it";
+    counted_with(what, work.name(), Outcome::Declined, Some(why));
+    Err(crate::KernelError::Refused { op: what.to_owned(), kernel: work.name().to_owned(), why: why.to_owned() })
+}
+
 /// Whether the kernel the route asks for operation `what` holds every body of `bodies`, or
 /// imports the others among them ([`operand`]), so it is asked for the operation on them: `None`
 /// when no kernel is asked for it (solidcore runs it, nothing to count); `Some(Ok(operands))`
@@ -280,6 +410,11 @@ impl Operand<'_> {
 #[cfg(feature = "solidcore")]
 pub(crate) fn holds_all<'a>(bodies: &[&'a crate::Body], what: &str) -> Option<crate::Result<Vec<Operand<'a>>>> {
     use solidcraft_kernel_api::asked::{Outcome, counted_with};
+    match runner(bodies, what) {
+        Ok(Runner::Asked) => {}
+        Ok(Runner::Solidcore) => return None,
+        Err(refused) => return Some(Err(refused)),
+    }
     let kernel = solidcraft_kernel_api::asked::active_for(what)?;
     let name = kernel.backend();
     let mut operands = Vec::with_capacity(bodies.len());
@@ -314,10 +449,11 @@ pub(crate) fn holds<'a>(body: &'a crate::Body, what: &str) -> Option<crate::Resu
     }
 }
 
-/// `body` as `kernel` holds it for operation `what`: its own body, or imported from its record
-/// (`adopt::import`) the first time an operation sends it there, counted
-/// ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and timed. `Ok(None)` when it is not its
-/// own and the kernel imports nothing; an error (logged) when the import failed.
+/// `body` as `kernel` holds it for operation `what`: its own body, or imported (`adopt::import`:
+/// from its record, or from the neutral model where the kernel reads no record) the first time an
+/// operation sends it there, counted ([`solidcraft_kernel_api::asked::Outcome::Imported`]) and
+/// timed, with what did not cross whole logged. `Ok(None)` when it is not its own and the kernel
+/// imports nothing; an error (logged) when the import failed.
 #[cfg(feature = "solidcore")]
 pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: &str) -> Result<Option<Operand<'a>>, String> {
     use solidcraft_kernel_api::asked::{Outcome, counted, import_took};
@@ -328,9 +464,12 @@ pub(crate) fn operand<'a>(body: &'a crate::Body, kernel: &dyn HeldKernel, what: 
     let started = std::time::Instant::now();
     let (made, fresh) = solidcraft_kernel_solidcore::adopt::import(body, kernel);
     match &made {
-        Ok(Some(_)) if fresh => {
+        Ok(Some(imported)) if fresh => {
             counted(what, name, Outcome::Imported);
             import_took(what, name, started.elapsed());
+            for lost in imported.not_kept() {
+                log::info!("{what}: {} body did not cross whole to the kernel {name}: {lost}", whose(body));
+            }
         }
         Err(e) if fresh => log::warn!("{what}: the kernel {name} did not import {} body ({e}); solidcore runs it", whose(body)),
         _ => {}
@@ -444,5 +583,79 @@ mod tests {
         assert_eq!(fallback_of(" solidcore "), Ok(Fallback::Solidcore));
         assert_eq!(fallback_of("refuse"), Ok(Fallback::Refuse));
         assert!(fallback_of("refused").is_err_and(|e| e.contains("`refused`")));
+    }
+
+    /// A kernel that answers every primitive with one error.
+    #[cfg(feature = "solidcore")]
+    #[derive(Debug)]
+    struct Fails(solidcraft_kernel_api::BackendError);
+
+    #[cfg(feature = "solidcore")]
+    impl HeldKernel for Fails {
+        fn backend(&self) -> BackendId {
+            BackendId("fails")
+        }
+        fn primitive(
+            &self,
+            _: &solidcraft_kernel_api::Primitive,
+        ) -> Option<Result<Arc<dyn solidcraft_kernel_api::HeldBody>, solidcraft_kernel_api::BackendError>> {
+            Some(Err(self.0.clone()))
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn a_ball() -> crate::Result<crate::Body> {
+        crate::sphere(solidcraft_kernel_api::Vec3::new(0.0, 0.0, 0.0), 4.0)
+    }
+
+    /// In work on one kernel its failure comes back as it gave it, kind and words, so "too large"
+    /// still names the size that fits. A run that refuses the fallback says which kernel failed,
+    /// and elsewhere solidcore makes the body.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_designs_own_kernel_fails_in_its_own_words() {
+        use crate::KernelError;
+        use solidcraft_kernel_api::BackendError;
+        let too_large = || BackendError::TooLarge { why: "the round leaves the face".into(), largest: Some(2.5) };
+        for error in [too_large(), BackendError::Invalid("an open profile".into()), BackendError::Failed("no section".into())] {
+            let kernel: Arc<dyn HeldKernel> = Arc::new(Fails(error.clone()));
+            let own = WorkKernel::only(kernel.clone()).run(a_ball).unwrap_err();
+            assert_eq!(own, KernelError::from(error), "the kernel's own error");
+            let refused = with(kernel.clone(), || with_fallback(Fallback::Refuse, a_ball)).unwrap_err();
+            assert!(matches!(&refused, KernelError::Refused { kernel, .. } if kernel == "fails"), "{refused:?}");
+            assert!(with(kernel, || with_fallback(Fallback::Solidcore, a_ball)).unwrap().held_body().is_none(), "solidcore's ball");
+        }
+        let own = WorkKernel::only(Arc::new(Fails(too_large()))).run(a_ball).unwrap_err();
+        assert_eq!(own.largest_fit(), Some(2.5));
+    }
+
+    /// Work the user stopped is a stop whichever run it is in, never a refusal, and solidcore does
+    /// not start on it: when the kernel says it was cancelled, and when it fails in other words
+    /// after the watch asked it to stop.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_cancelled_kernel_is_a_stop_and_solidcore_does_not_start() {
+        use crate::KernelError;
+        use solidcraft_kernel_api::BackendError;
+        use solidcraft_kernel_api::watch::{Watch, watching};
+        struct Stop;
+        impl Watch for Stop {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let says_so: Arc<dyn HeldKernel> = Arc::new(Fails(BackendError::Cancelled("sphere".into())));
+        let other_words: Arc<dyn HeldKernel> = Arc::new(Fails(BackendError::Failed("no section".into())));
+        let in_every_run = |kernel: &Arc<dyn HeldKernel>| {
+            [
+                WorkKernel::only(kernel.clone()).run(a_ball),
+                with(kernel.clone(), || with_fallback(Fallback::Refuse, a_ball)),
+                with(kernel.clone(), || with_fallback(Fallback::Solidcore, a_ball)),
+            ]
+        };
+        for made in in_every_run(&says_so).into_iter().chain(watching(Arc::new(Stop), || in_every_run(&other_words))) {
+            assert!(matches!(&made, Err(KernelError::Stopped(_))), "{made:?}");
+        }
     }
 }
