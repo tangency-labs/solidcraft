@@ -449,7 +449,7 @@ pub(super) fn cavity(
             let fit = part.tolerance();
             let off = 2.0 * hollow_margin(part, fit, &cavity)?;
             let beside = hole.beside(part, &kept, d, off)?;
-            let solid = solid_where_hollow(k, part, open, d, fit, &cavity, Some(beside))?;
+            let solid = solid_where_hollow(k, part, open, d, fit, &cavity, Some(beside), true)?;
             if solid.is_some() {
                 return Ok(None);
             }

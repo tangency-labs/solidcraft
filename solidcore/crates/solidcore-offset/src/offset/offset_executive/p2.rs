@@ -3560,7 +3560,7 @@ impl OffsetExecutive {
                     lost = lost
                         || look
                             && super::cavity::solid_where_hollow(
-                                kernel, original, open, wall, fit, &result, tried,
+                                kernel, original, open, wall, fit, &result, tried, false,
                             )?
                             .is_some();
                 }

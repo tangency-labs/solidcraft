@@ -284,7 +284,8 @@ const OP_SOLID: &str = "offset::offset_executive::cavity::solid_where_hollow";
 /// trims they make lazily stay off the input.
 ///
 /// `tried`, where the caller knows the places to look at, takes the place of the points of the
-/// walls; they pass the same rules.
+/// walls; they pass the same rules. With `behind_only`, a corner explains a point only by a wall
+/// the point lies behind ([`in_sharp_corner`]).
 ///
 /// # Errors
 ///
@@ -298,6 +299,7 @@ pub(super) fn solid_where_hollow(
     fit: f64,
     cavity: &Brep,
     tried: Option<Vec<Point3>>,
+    behind_only: bool,
 ) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let walls: Vec<FaceId> = bp1::faces(&body, None)?
@@ -340,7 +342,17 @@ pub(super) fn solid_where_hollow(
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),
             };
             let explained = beside_nearest(kernel, copy, p, margin)? == Some(true)
-                || in_sharp_corner(kernel, &mut asked, &walls, &rims, &pairs, p, wall, margin)?;
+                || in_sharp_corner(
+                    kernel,
+                    &mut asked,
+                    &walls,
+                    &rims,
+                    &pairs,
+                    p,
+                    wall,
+                    margin,
+                    behind_only,
+                )?;
             if !explained {
                 return Ok(Some(p));
             }
@@ -702,6 +714,11 @@ fn past_edge(
 /// wall bends away from that plane, so there what the depth lacks of the distance must fit in
 /// once more. A wall whose normal cannot be read counts as one `p` is not deep behind, and where a
 /// nearest point cannot be solved, nothing is said against the shell.
+///
+/// With `behind_only` (solidcraft#37123), the nearest point that is on both walls of a corner must
+/// be that of a wall `p` lies behind. Past the far end of a pocket's side, `p` lies in front of
+/// the pocket's opposite wall, whose nearest point is the corner it has with that side: a
+/// pocket's width from `p`, where that corner's mitre does not reach.
 #[allow(clippy::too_many_arguments)]
 fn in_sharp_corner(
     kernel: &mut Kernel,
@@ -712,11 +729,12 @@ fn in_sharp_corner(
     p: Point3,
     wall: f64,
     margin: f64,
+    behind_only: bool,
 ) -> Result<bool> {
     let clear = wall + margin;
-    // the walls `p` is not a full wall behind, their nearest points, and whether `p` lies in
-    // front of their plane
-    let mut shallow: Vec<(FaceId, Point3, bool)> = Vec::new();
+    // the walls `p` is not a full wall behind, their nearest points, whether `p` lies in
+    // front of their plane, and whether their nearest point can explain it
+    let mut shallow: Vec<(FaceId, Point3, bool, bool)> = Vec::new();
     for &f in walls {
         kernel.check_cancelled(OP_SOLID)?;
         let Some((distance, foot)) = nearest(kernel, body, f, p)? else {
@@ -735,6 +753,7 @@ fn in_sharp_corner(
             continue;
         }
         let in_front = flat.is_some() && depth.is_some_and(|depth| depth <= 0.0);
+        let explains = !behind_only || depth.is_none_or(|depth| depth > 0.0);
         if !in_front {
             for &(_, e, u) in rims.iter().filter(|rim| rim.0 == f) {
                 if past_edge(kernel, body, (e, u), foot, p, margin)? {
@@ -742,17 +761,19 @@ fn in_sharp_corner(
                 }
             }
         }
-        for &(g, other, before) in &shallow {
+        for &(g, other, before, other_explains) in &shallow {
             if !pairs.contains(&(f, g)) || in_front && before {
                 continue;
             }
-            for (on, point) in [(g, foot), (f, other)] {
-                if nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin) {
+            for (on, point, explains) in [(g, foot, explains), (f, other, other_explains)] {
+                if explains
+                    && nearest(kernel, body, on, point)?.is_some_and(|(gap, _)| gap <= margin)
+                {
                     return Ok(true);
                 }
             }
         }
-        shallow.push((f, foot, in_front));
+        shallow.push((f, foot, in_front, explains));
     }
     Ok(false)
 }
