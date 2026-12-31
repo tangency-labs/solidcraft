@@ -8,8 +8,7 @@
 
 pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut, Unjudged};
 
-use solidcraft_kernel::Body;
-use solidcraft_kernel::{KernelError, Result, guard};
+use solidcraft_kernel::{Body, Result, guard};
 
 /// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups` (directions
 /// the cutter comes from, each made a unit vector), with walls thinner than `min_wall` mm and air
@@ -21,14 +20,12 @@ use solidcraft_kernel::{KernelError, Result, guard};
 /// not a plane or a cylinder is not judged for reach: it is listed in `Report::unjudged`.
 ///
 /// # Errors
-/// [`KernelError::Invalid`] for a mesh body, no setups or more than [`MAX_SETUPS`], a setup with
+/// [`solidcraft_kernel::KernelError::Invalid`] for a mesh body, no setups or more than [`MAX_SETUPS`], a setup with
 /// no direction, a wall or gap limit outside 0 to 10⁶ mm, or a body of more than 20000 faces;
-/// [`KernelError::Failed`] for a body another kernel holds that needed solidcore's record of it
-/// where none could be made; [`KernelError::Internal`] for a panic in the kernel.
+/// [`solidcraft_kernel::KernelError::Failed`] for cancellation or for a body another kernel holds that needed solidcore's record of it
+/// where none could be made; [`solidcraft_kernel::KernelError::Internal`] for a panic in the kernel.
 pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     body.brep_query("a machinability check", || {
-        guard("machinability", || {
-            crate::ops::machinability::analyse(body, setups, min_wall, max_gap).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
-        })
+        guard("machinability", || crate::ops::machinability::analyse(body, setups, min_wall, max_gap).map_err(|e| e.into_kernel("machinability")))
     })
 }

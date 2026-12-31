@@ -93,6 +93,9 @@ pub struct Gap {
 /// What [`analyse`] found, in record order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Report {
+    /// For each judged face, in setup order, (reached, confirmed). The stock underside
+    /// counts as confirmed. Orientation alone can give (true, false).
+    pub reach: Vec<Option<Vec<(bool, bool)>>>,
     /// The setups as unit directions, in the order given.
     pub setups: Vec<[f64; 3]>,
     /// Whether faces were tested for shadows by every setup (false: judged by orientation
@@ -132,6 +135,7 @@ pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) ->
     let found = k::analyse_body(body, &directions, min_wall, max_gap)?;
     Ok(Report {
         setups: found.setups.iter().map(|d| <[f64; 3]>::from(*d)).collect(),
+        reach: found.reach,
         shadows: found.shadows,
         thin_walls_checked: found.thin_walls_checked,
         gaps_checked: found.gaps_checked,

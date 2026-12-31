@@ -27,6 +27,9 @@ pub enum Machine {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MachinabilityParams {
+    /// Include both faces of paired findings and each finding face's reach by setup.
+    #[serde(default)]
+    pub include_face_reach: Option<bool>,
     /// One body to check (default: every visible solid body).
     #[serde(default)]
     pub body: Option<String>,
@@ -118,9 +121,23 @@ pub struct UnjudgedFace {
     pub location: Option<[f64; 3]>,
 }
 
+/// Setup indices for a judged face of a finding, using the same stock rule as the summary.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceReach {
+    /// Record face index within the finding's body.
+    pub face: usize,
+    /// Reached by the shadow test or the stock underside rule.
+    pub reached: Vec<usize>,
+    /// Not facing away, but the shadow test was unavailable.
+    pub orientation_only: Vec<usize>,
+}
+
 /// One finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Issue {
+    /// With include_face_reach, one row per judged face. An absent face was not judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_reach: Option<Vec<FaceReach>>,
     /// What it is.
     pub kind: IssueKind,
     /// How much it matters.

@@ -40,8 +40,8 @@ use solidcraft_feature_fabrication::machinability_body as kernel;
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::machinability::{
-    FaceRef, Issue, IssueKind, Machinability, MachinabilityParams, Machine, OrphanRadius, RadiusGroup, Severity, Summary, ToolRationalization,
-    UnjudgedFace,
+    FaceReach, FaceRef, Issue, IssueKind, Machinability, MachinabilityParams, Machine, OrphanRadius, RadiusGroup, Severity, Summary,
+    ToolRationalization, UnjudgedFace,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.machinability"
     .contract(&CONTRACT)
     .output(output_schema_for::<Machinability>)
     .params(
-        "body?: name; bodies?: [names] (default: every visible solid body); machine?: 3axis | 3plus2 | 5axis (default 3axis; only chooses the default setups); \
+        "include_face_reach?: also return both faces and face_reach per finding (zero-based setup indices reached or orientation_only); body?: name; bodies?: [names] (default: every visible solid body); machine?: 3axis | 3plus2 | 5axis (default 3axis; only chooses the default setups); \
          setups?: [[dx,dy,dz]] directions the cutter comes from, 1…64 (default [[0,0,1]] for 3axis; the six cardinal directions ±X ±Y ±Z for 3plus2 and 5axis, \
          which stage 1 uses to approximate a five-axis machine's reach); min_internal_radius_mm?: smallest inside radius, default 1.5 (only corners whose axis runs \
          along a setup count; a sharp inside corner is radius 0); max_ld_ratio?: largest depth / (2 × radius), default 5; min_wall_mm?: thinnest wall, default 1.5 \
@@ -152,6 +152,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.machinability";
     let raw = if p.is_null() { serde_json::json!({}) } else { p.clone() };
     let params: MachinabilityParams = serde_json::from_value(raw).map_err(|e| bad(cmd, e.to_string()))?;
+    let details = params.include_face_reach.unwrap_or(false);
     let machine = params.machine.unwrap_or_default();
     let min_radius = limit(cmd, "min_internal_radius_mm", params.min_internal_radius_mm, MIN_RADIUS, false)?;
     let max_ld = limit(cmd, "max_ld_ratio", params.max_ld_ratio, MAX_LD, true)?;
@@ -227,10 +228,12 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         shadows_checked &= found.shadows;
         thin_walls_checked &= found.thin_walls_checked;
         narrow_gaps_checked &= found.gaps_checked;
+        let first = issues.len();
         let issue = |kind, severity, at: [f64; 3], message: String| Issue {
             kind,
             severity,
             body: b.name.clone(),
+            face_reach: None,
             face: None,
             faces: None,
             edge: None,
@@ -245,6 +248,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
             issues.push(Issue {
                 edge: Some(c.edge),
                 face: c.faces.first().copied(),
+                faces: details.then_some(c.faces),
                 measured_mm: Some(0.0),
                 limit: Some(min_radius),
                 setup_index: Some(c.setup),
@@ -346,6 +350,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         for w in &found.thin_walls {
             issues.push(Issue {
                 face: w.faces.first().copied(),
+                faces: details.then_some(w.faces),
                 measured_mm: Some(w.thickness),
                 limit: Some(min_wall),
                 ..issue(
@@ -414,6 +419,27 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
                         )
                     });
                 }
+            }
+        }
+        if details {
+            for issue in issues.iter_mut().skip(first) {
+                let faces = issue.faces.into_iter().flatten().chain(issue.face.filter(|_| issue.faces.is_none()));
+                issue.face_reach = Some(
+                    faces
+                        .filter_map(|face| {
+                            let row = found.reach.get(face)?.as_ref()?;
+                            let mut result = FaceReach { face, reached: Vec::new(), orientation_only: Vec::new() };
+                            for (i, &(reached, confirmed)) in row.iter().enumerate() {
+                                if confirmed {
+                                    result.reached.push(i);
+                                } else if reached {
+                                    result.orientation_only.push(i);
+                                }
+                            }
+                            Some(result)
+                        })
+                        .collect(),
+                );
             }
         }
     }

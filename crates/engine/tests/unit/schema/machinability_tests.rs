@@ -8,7 +8,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<MachinabilityParams>(),
-        &["bodies", "body", "machine", "max_ld_ratio", "min_internal_radius_mm", "min_wall_mm", "setups", "tool_diameters_mm"],
+        &["bodies", "body", "include_face_reach", "machine", "max_ld_ratio", "min_internal_radius_mm", "min_wall_mm", "setups", "tool_diameters_mm"],
     );
 }
 
@@ -51,6 +51,7 @@ fn machinability_replies_match_its_output_schema() {
         json!({"machine": "3plus2", "tool_diameters_mm": [4, 6, 10]}),
         json!({"setups": [[0, 0, 1], [1, 0, 0]], "min_internal_radius_mm": 3, "max_ld_ratio": 0.5, "min_wall_mm": 40, "tool_diameters_mm": [20]}),
         json!({"bodies": ["Plate"], "machine": "5axis"}),
+        json!({"bodies": ["Plate"], "machine": "5axis", "include_face_reach": true}),
     ];
     for p in calls {
         let mut s = crate::schema::tests::session_at(ParamCheck::Warn);

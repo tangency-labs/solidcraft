@@ -95,6 +95,20 @@ fn a_face_a_ray_cannot_test_stops_extra_setups_clearing_corners() {
     // Nothing is cleared without the proof: the pocket's four vertical corners are reported (and,
     // as the floor's edges lie along setups too, those as well).
     assert!(found(&r, "sharp_internal_corner") >= 4, "{r}");
+    let detailed = run(&mut s, "inspect.machinability", json!({"machine":"3plus2","include_face_reach":true}));
+    assert_eq!(r["summary"], detailed["summary"]);
+    let corners = detailed["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "sharp_internal_corner");
+    let mut partial = false;
+    for corner in corners {
+        assert_eq!(corner["faces"].as_array().unwrap().len(), 2);
+        for row in corner["face_reach"].as_array().unwrap() {
+            for index in row["orientation_only"].as_array().unwrap() {
+                partial = true;
+                assert!(!row["reached"].as_array().unwrap().contains(index));
+            }
+        }
+    }
+    assert!(partial, "a direction without a shadow test stays separate");
 }
 
 #[test]
@@ -244,6 +258,16 @@ fn a_plate_thinner_than_the_limit_has_a_thin_wall() {
     assert_eq!(found(&r, "thin_wall"), 1, "{r}");
     let wall = r["issues"].as_array().and_then(|a| a.iter().find(|i| i["kind"] == "thin_wall")).cloned().unwrap_or_default();
     assert!(close(&wall["measured_mm"], 1.0) && close(&wall["limit"], 1.5) && wall["severity"] == "warning", "{wall}");
+    assert!(wall.get("face_reach").is_none());
+    let details = run(&mut s, "inspect.machinability", json!({"include_face_reach": true, "setups": [[0,0,1],[0,0,-1]]}));
+    let pair = &details["issues"][0];
+    assert_ne!(pair["faces"][0], pair["faces"][1]);
+    for i in 0..2 {
+        let row = &pair["face_reach"][i];
+        assert_eq!(row["face"], pair["faces"][i]);
+        assert_eq!(row["reached"], json!([0, 1]));
+        assert_eq!(row["orientation_only"], json!([]));
+    }
     // The stock's underside is no undercut.
     assert_eq!(found(&r, "undercut"), 0, "{r}");
     let thin_ok = run(&mut s, "inspect.machinability", json!({"min_wall_mm": 0.5}));
