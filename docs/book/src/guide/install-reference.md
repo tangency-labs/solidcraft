@@ -37,7 +37,7 @@ xattr -dr com.apple.quarantine /Applications/SolidCraft.app
 ```
 
 When updating from a build released under the previous product name, follow the
-[macOS upgrade notes](https://github.com/tangency-labs/solidcraft/blob/main/docs/compatibility.md#macos) so you replace it rather than install a second copy.
+[macOS upgrade notes](https://github.com/tangency-labs/solidcraft/blob/main/docs/compatibility.md#package-ids) for in-place replacement and permission prompts.
 
 Tip: For command line convenience, symlink the executable to your `usr/local/bin`, or other location in your `PATH`.
 
@@ -177,6 +177,10 @@ the ribbon, file menus, or start page:
 <iframe src="https://docs.solidcraft.io/app/?embed&open=https://example.org/arm.sc"
         width="960" height="540" title="Arm design"></iframe>
 ```
+
+Click into the frame and the viewing shortcuts work as in the full app: V shows or hides
+what is selected, and the view, zoom, fit, selection, and Measure keys and Esc do their usual
+job. Keys that change the design, open or save files, or open Preferences do nothing.
 
 Embedded designs do not save designs, preferences, or recovery copies to browser
 storage and do not ask before unloading. **Open in SolidCraft** opens the same link

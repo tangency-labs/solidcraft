@@ -69,6 +69,8 @@ mod preview;
 mod profiling;
 mod recipe;
 mod render;
+#[cfg(all(test, feature = "kernel-scx", feature = "solidcore"))]
+mod scx_tests;
 // The STEP oracle's mesh comparisons, used by it alone.
 #[cfg(feature = "solidcore")]
 mod spatial;
@@ -1451,7 +1453,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 (s, rest, differs)
             }
             None => {
-                let mut s = Session::default();
+                let mut s = Session::new_design("Untitled");
                 s.set_validation(validation);
                 (s, overrides.clone(), Vec::new())
             }
@@ -1501,7 +1503,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
     settle_import_checks(&mut s);
-    check_sketch_fonts(&s, args)?;
+    check_sketches(&s, args)?;
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -1692,7 +1694,7 @@ fn open_overriding(
             if !overrides.is_empty() {
                 override_script(cmd, &mut script, overrides, false)?;
             }
-            let mut s = Session::default();
+            let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, "-", &script, lost)?;
@@ -1701,7 +1703,7 @@ fn open_overriding(
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, overrides, false)?;
-            let mut s = Session::default();
+            let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, p, &script, lost)?;
@@ -2126,9 +2128,14 @@ fn with_schemas(s: &mut Session, list: Value) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Names on stderr, `--quiet` or not, each sketch whose solve failed in the finished design (#44693).
+/// Such a sketch stays as it was, in part or whole, or turns a side over, and its feature only warns,
+/// so what is built on it can be in the wrong place without any feature failing. A missing font is
+/// said and, when asked, stopped at.
+///
 /// Only recheck fonts on sketches with a warning. The same lookup as the sketch distinguishes
 /// a missing face from a missing glyph or a lost projection without parsing the warning text.
-fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
+fn check_sketches(s: &Session, args: &[String]) -> Result<(), String> {
     use solidcraft_engine::sketch::{LinkSource, font_data_saved};
 
     let state = s.model.state();
@@ -2140,10 +2147,16 @@ fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
             let LinkSource::Text { font, style, .. } = &link.source else { return false };
             matches!(font_data_saved(font.as_deref(), style.bold, style.italic), Ok((_, Some(_))))
         });
-        if missing {
+        let stayed = !sketch.report.keeps_orientation() || !sketch.report.wires_ok();
+        if stayed {
+            solidcraft_engine::note!(
+                "{}: warning: {warning}; the sketch did not follow as its constraints ask, so what is built on it may be in the wrong place",
+                result.name
+            );
+        } else if missing {
             solidcraft_engine::note!("{}: warning: {warning}", result.name);
-            warned = true;
         }
+        warned |= missing;
     }
     if warned && args.iter().any(|a| a == "--fail-on-missing-fonts") {
         return Err("stopping on missing sketch fonts (--fail-on-missing-fonts)".into());
@@ -2201,7 +2214,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     }
     // Asked to list the warnings too, a missing font doesn't end it before they are listed.
     let list_warnings = args.iter().any(|a| a == "--fail-on-warnings");
-    let fonts = match check_sketch_fonts(&s, args) {
+    let fonts = match check_sketches(&s, args) {
         Err(e) if !list_warnings => return Err(e),
         fonts => fonts.err(),
     };
@@ -2651,7 +2664,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     }
     let mut s = match input {
         Some(path) => load(path)?,
-        None => Session::default(),
+        None => Session::new_design("Untitled"),
     };
     if !command_may_undo(id) {
         s.set_keep_step_evaluations(false);
