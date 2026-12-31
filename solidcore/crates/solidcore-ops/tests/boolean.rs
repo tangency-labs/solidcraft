@@ -9446,6 +9446,175 @@ fn a_rod_with_a_split_wall_stands_clear_of_a_narrow_part_of_a_hole() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcraft#34750: a plain pin standing g clear of a plate's hole all round, past
+/// the coincidence tolerance (1e-5) and within 2e-5. Its two ends are circles g from the hole's
+/// wall, and the hole's are as near the pin's. They were drawn there, and the pin was refused or
+/// taken for part of the plate. Nothing is in both, a cut takes nothing and a union is two
+/// solids, whether the pin stands through the plate, ends in it or ends flush with it.
+#[test]
+fn a_plain_pin_stands_clear_in_its_hole() {
+    all_fixes();
+    session::set_thread_certify(false);
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    // the pin's radius, its gap, its two ends, the plate's thickness, and where its wall is split
+    for (r, g, [low, high], thick, split, turned) in [
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, None, false),
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, Some(16.0), false),
+        (8.0, 1.2e-5, [-3.0, 7.0], 10.0, Some(-0.856), false),
+        (8.0, 1.92e-5, [4.0, 14.0], 20.0, None, false),
+        (3.0, 1.13e-5, [2.0, 7.0], 10.0, None, true),
+        (8.0, 1.56e-5, [2.0, 13.4], 10.0, None, true),
+        (20.0, 1.1e-5, [0.0, 5.0], 5.0, None, true),
+        (3.0, 1.82e-5, [-7.0, 27.3], 20.0, None, true),
+    ] {
+        let hole: f64 = r + g;
+        let pin_volume = PI * r * r * (high - low);
+        let plate_volume = PI * (3.0 * r - hole) * (3.0 * r + hole) * thick;
+        let between = |radius: f64, low: f64, high: f64| {
+            solidcore_ops::make_cylinder([0.0, 0.0, low], radius, high - low).unwrap()
+        };
+        let operands = || {
+            let drill = between(hole, -thick, 2.0 * thick);
+            let plate = boolean(between(3.0 * r, 0.0, thick), drill, BooleanOp::Subtract);
+            let plate = plate.unwrap().unwrap();
+            let pin = between(r, low, high);
+            let pin = match split {
+                Some(at) => walls_split_at(&pin, at),
+                None => pin,
+            };
+            if turned {
+                plate.transform(&turn).unwrap();
+                pin.transform(&turn).unwrap();
+            }
+            (pin, plate)
+        };
+        for (what, op, plate_first, solids, want) in [
+            ("both", BooleanOp::Intersect, false, 0, 0.0),
+            ("both, plate first", BooleanOp::Intersect, true, 0, 0.0),
+            ("pin less plate", BooleanOp::Subtract, false, 1, pin_volume),
+            ("plate less pin", BooleanOp::Subtract, true, 1, plate_volume),
+            (
+                "union",
+                BooleanOp::Union,
+                false,
+                2,
+                pin_volume + plate_volume,
+            ),
+        ] {
+            let name = format!("r {r} g {g:e} {low} to {high} split {split:?} {what}");
+            let (pin, plate) = operands();
+            let (first, second) = if plate_first {
+                (plate, pin)
+            } else {
+                (pin, plate)
+            };
+            let (count, off) = match boolean(first, second, op) {
+                Ok(None) => (0, -want),
+                Ok(Some(got)) => {
+                    let report = got.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        wrong.push(format!("{name}: {}", report.text));
+                    }
+                    (got.solid_count().unwrap(), volume(&got) - want)
+                }
+                Err(e) => {
+                    wrong.push(format!("{name}: {e:?}"));
+                    continue;
+                }
+            };
+            if count != solids || off.abs() > 1e-10 * want {
+                wrong.push(format!("{name}: {count} solids, {off:e} off {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#34750: a plain pin g too thick for its hole, g past the coincidence
+/// tolerance (1e-5) and within 2e-5: the other side of [`a_plain_pin_stands_clear_in_its_hole`].
+/// The two share a ring as thin as g and as tall as they stand together, π (r² − (r − g)²) h.
+/// The operations were refused. The ring's volume is read to 1e-5 of itself, the rest to 1e-10.
+#[test]
+fn a_plain_pin_a_hair_too_thick_for_its_hole_shares_a_ring_with_it() {
+    all_fixes();
+    session::set_thread_certify(false);
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    // the pin's radius, how much smaller the hole is, the pin's two ends, the plate's thickness
+    for (r, g, [low, high], thick, turned) in [
+        (5.0, 1.05e-5, [-3.0, 22.0], 10.0, false),
+        (8.0, 1.5e-5, [4.0, 14.0], 20.0, false),
+        (3.0, 1.9e-5, [2.0, 7.0], 5.0, true),
+        (20.0, 1.2e-5, [-3.0, 7.0], 10.0, true),
+    ] {
+        let hole: f64 = r - g;
+        let ring = PI * (r - hole) * (r + hole) * (f64::min(high, thick) - f64::max(low, 0.0));
+        let pin_volume = PI * r * r * (high - low);
+        let plate_volume = PI * (3.0 * r - hole) * (3.0 * r + hole) * thick;
+        let between = |radius: f64, low: f64, high: f64| {
+            solidcore_ops::make_cylinder([0.0, 0.0, low], radius, high - low).unwrap()
+        };
+        for (what, op, plate_first, want) in [
+            ("both", BooleanOp::Intersect, false, ring),
+            ("both, plate first", BooleanOp::Intersect, true, ring),
+            (
+                "pin less plate",
+                BooleanOp::Subtract,
+                false,
+                pin_volume - ring,
+            ),
+            (
+                "plate less pin",
+                BooleanOp::Subtract,
+                true,
+                plate_volume - ring,
+            ),
+            (
+                "union",
+                BooleanOp::Union,
+                false,
+                pin_volume + plate_volume - ring,
+            ),
+        ] {
+            let name = format!("r {r} g {g:e} {low} to {high} {what}");
+            let drill = between(hole, -thick, 2.0 * thick);
+            let plate = boolean(between(3.0 * r, 0.0, thick), drill, BooleanOp::Subtract);
+            let (pin, plate) = (between(r, low, high), plate.unwrap().unwrap());
+            if turned {
+                plate.transform(&turn).unwrap();
+                pin.transform(&turn).unwrap();
+            }
+            let (first, second) = if plate_first {
+                (plate, pin)
+            } else {
+                (pin, plate)
+            };
+            let got = match boolean(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let bound = if op == BooleanOp::Intersect {
+                1e-5
+            } else {
+                1e-10
+            } * want;
+            let (off, count) = (volume(&got) - want, got.solid_count().unwrap());
+            if !report.is_valid() || count != 1 || off.abs() > bound {
+                wrong.push(format!(
+                    "{name}: {count} solids, {off:e} off {want}, {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The record index of the face of `r` all of whose vertices have coordinate `axis` at `at`.
 fn flat_record_face(r: &Record, axis: usize, at: f64) -> usize {
     (0..r.faces.len())

@@ -1513,7 +1513,11 @@ What the port does today:
   in each piece the circle is cut in by its quarters and by the face's vertices, so that a wall
   kept over a narrow sector counts; a wall that dips to the circle between two of its vertices
   can still be passed over. The same holds for a torus's own seam beside a ball, whose cut out of
-  the ball ran out of steps at 1.05e-5.
+  the ball ran out of steps at 1.05e-5, and for the end of a cylinder's wall beside another
+  cylinder: the wall comes to that corner at its own radius, so the gap is the two walls' all
+  along, and a plain pin 1.05e-5 to 2e-5 clear of its hole was drawn on the hole's wall and
+  refused, or taken for part of the plate. So was a pin as much too thick for it. A corner beside
+  any other wall is left as it was, since the gap there can close right beside it.
   Left to the pieces below: a cone's or a cylinder's band split by a circle.
   A band can also come in more pieces (`piece_region`, `boolean/band_pieces.rs`). A torus's
   seam circle runs along its outer equator, where a coaxial cylinder comes nearest it, so there
