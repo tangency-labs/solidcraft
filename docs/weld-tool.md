@@ -32,6 +32,7 @@ For a weld that builds, `weld.status` lists the parts it joins as `members`: tho
 picked, then with `found: true` those its bead lies on. The panel's "Joins" line
 names the same parts.
 Every weld type and groove shape has a symbol, built from the same settings as the bead.
+A tack weld has the basic symbol, with `tack` and its lengths in its tail.
 
 A weld needs picks, or a `path` for a floating weld: without either it is refused.
 
@@ -43,8 +44,8 @@ where it stands on another part:
  "picks":{"line":[{"body":"Stem","index":11,"edge":[4,50,0]}]}}
 ```
 
-Pass that object to `weld.create`, with a part, an edge index and a point on that edge from
-your own design. It returns `{"id":42,"number":"W1"}` (the identity varies), and `notes`
+Pass that object to `weld.create`, with a part, an edge index (from the part's own list,
+`model.edges`) and a point on that edge from your own design. It returns `{"id":42,"number":"W1"}` (the identity varies), and `notes`
 when the builder has something to say about the bead. `weld.delete` takes `{"id":42}`; both
 commands are undoable. They never open the form.
 
@@ -68,7 +69,7 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 
 | Type | Size keys |
 | --- | --- |
-| fillet | a or z; Advanced: z1, z2, s (deep throat) |
+| fillet | a or z, or z1 and z2; h; Advanced: s (deep throat), h2 |
 | butt | h, s (omit s for full penetration); t (plate thickness, on a sketch path only); a or z (the added fillet) |
 | edge | w; s (its weld metal thickness, from the face to the bottom of the penetration: the number its symbol gives) |
 | seam | w; Advanced: l |
@@ -152,8 +153,7 @@ Every groove has its symbol. `penetration` is `full` (default, omit `s`) or `par
 it: an AWS symbol then has the groove on the reference line nearest the arrow and the run on
 the next one, else the other way round; ISO and GB/T name a run laid after in the tail, JIS
 either; GOST's text leaves it to the weld's code.
-Root treatment and cap height are shown in the sketch; the geometry symbol
-record cannot express them. `root_height`, with a `melt_through` root, is how high its
+The symbol does not show a butt weld's cap height. `root_height`, with a `melt_through` root, is how high its
 root reinforcement is asked: the symbol gives it (ISO 2553:2019 4.5.5).
 `root_insert` is `spacer` (between the edges of a weld on both sides) or `consumable` (an insert that melts into
 the root bead of a weld on one side), with its material and dimensions in `root_insert_note`: both stand in the
@@ -173,8 +173,8 @@ dimension focuses its field and scrolls that field into view. The sketches are
 schematic: dimensions change their drawn lengths, and repeated elements are
 capped at six in the illustration. Intermittent spans keep their own sketch
 inputs, separate from tack length, pitch and count. Spans and Chain / Staggered live together in Extent;
-Ends stays in Advanced for every line type. The sketch letter `w` for edge/seam
-width is the owner's chosen provisional letter; a plug's depth of filling is `s`
+Ends stays in Advanced for every line type. The sketch uses `w` for an edge
+or seam weld's width and `s` for a plug's depth of filling
 (ISO 2553:2019 5.6, 5.7).
 
 `penetration_shown` draws the melted zone under the bead.
