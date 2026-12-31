@@ -1402,8 +1402,12 @@ the one ball that touches the face, E and W at once, found on E as the zero of t
 of the ball resting on the face at E. The round's edge is split at that ball's section, a vertex and
 no geometry; the piece before rolls on the face, the piece after on E's pipe, and they share the
 section, a Join (`blend::ride_to_point`). A round rides so only where its caller asks, as above: a
-wall beyond E that carries on above the face ends the round itself, and keeps doing so. Test:
-`tangent_rollover.rs` `the_reported_cylinder_s_foot_is_rounded_to_both_its_points`.
+wall beyond E that carries on above the face ends the round itself, and keeps doing so. The contact
+on W turns quickly where the ride starts, the more the steeper the face, so the trace of a riding
+piece takes a station wherever its centre line or a contact line leaves the ball solved between two
+stations (`FilletSolverOps::refines_ride`); whether E holds the balls is judged on the round they give. Tests:
+`tangent_rollover.rs` `the_reported_cylinder_s_foot_is_rounded_to_both_its_points`,
+`a_round_on_a_concave_edge_runs_out_where_the_slope_narrows_to_a_point`.
 A face may have several sharp edges the ball can lie on: beside a slot, the slot's near side, its end and
 its far side. The first in the face's edge order is taken whose contact no other of them lies before, in
 the round's own sections (`reaches_over_an_edge`); where one does for every edge, the first. Test: `blend.rs`

@@ -2122,6 +2122,10 @@ macro_rules! fillet_intersector_ops {
                 IntersectorOps::skins_varying_balls(&self.base)
             }
 
+            fn refines_ride(&self) -> Result<bool> {
+                IntersectorOps::refines_ride(&self.base)
+            }
+
             fn set_fillet_surface(
                 &mut self,
                 pseudo: &mut crate::blend::fillet_geom::p1::FilletBrep,

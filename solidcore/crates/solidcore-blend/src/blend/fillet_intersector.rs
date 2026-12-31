@@ -111,6 +111,11 @@
 //!   `build_flush_geometry`, step 5 `equalise_spans` and step 5a `solve_mid_point`; the
 //!   pieces a round whose law has corners keeps are handed to the solver once, for the
 //!   final skin ([`FilletSolverOps::keep_law_corner_pieces`]).
+//! - **A ride's contact lines.** (not upstream, #45191) Where a ball of one radius rides an edge up
+//!   to a point ([`FilletSolverOps::refines_ride`]), `FlushCurve` adds stations where the built
+//!   centre line or a contact line leaves the section solved between two stations
+//!   (`refine_ride`). It keeps the nearest build and refuses nothing: whether the edge holds the
+//!   balls is judged afterwards, as without it (`fillet_solver::p5::edge_ride`).
 //! - **Loops.** `FlushCurve`'s span equalisation stops once the knot count exceeds
 //!   three times its start, as upstream; each pass at most doubles it. The skin's
 //!   stations are added in at most `SKIN_ROUNDS` rounds and to at most
@@ -256,6 +261,24 @@ struct FlushGeometry<G> {
     kept: Option<LawCornerPieces>,
 }
 
+/// How near a ride's round runs to its balls between stations ([`FilletIntersector::ride_splits`]).
+#[derive(Default)]
+struct RideCheck {
+    /// The spans to split.
+    splits: Vec<SkinSplit>,
+    /// The largest distance measured.
+    worst: f64,
+    /// The spans not measured.
+    unmeasured: usize,
+}
+
+/// A ride's round on one set of stations, with the deviations and curve types its build recorded.
+struct RideBuild<G> {
+    built: FlushGeometry<G>,
+    deviations: Vec<f64>,
+    curve_types: Vec<TsectCurveType>,
+}
+
 /// The balls' envelope to first order at a section (#15256): the ball (centre `c`,
 /// radius `r`) and, where its centre moves, the unit direction `a` of the centre line
 /// and the cosine and sine of the angle between `a` and the envelope's normal along the
@@ -390,6 +413,42 @@ fn section_rails<S: FilletSolverOps>(
         *slot = (pnt, du * uv_d.x + dv * uv_d.y);
     }
     Ok(rails)
+}
+
+/// The parameter of `curve`'s point nearest `point` about `guess`, and its distance; `None` where
+/// the solve finds none.
+///
+/// # Errors
+///
+/// Those of the solve and the evaluation.
+fn nearest_on(k: &Kernel, curve: &Curve, point: Point3, guess: f64) -> Result<Option<(f64, f64)>> {
+    let (found, nearest) = curve.local_point_solve::<()>(
+        k,
+        &curve.natural_interval(),
+        SolverOperation::Minimize,
+        point,
+        &PointSolveOptions::default(),
+        guess,
+    )?;
+    if !found {
+        return Ok(None);
+    }
+    let at = nearest.start.param(0)?;
+    Ok(Some((at, (curve.evaluate_point(k, at)? - point).length())))
+}
+
+/// `step` of a refinement that may end without it (#45191): `None` where the geometry refused it.
+///
+/// # Errors
+///
+/// Those that are not about the geometry and no fallback may hide
+/// ([`SolidError::is_unported_or_cancelled`], [`SolidError::is_port_failure`]).
+fn unless_refused<T>(step: Result<T>) -> Result<Option<T>> {
+    match step {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.is_port_failure() || e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// A section's ball (#15256): its centre `c`, the mean distance from it to the rails' points
@@ -713,6 +772,18 @@ pub trait FilletSolverOps {
     ///
     /// The solver's failure.
     fn skins_varying_balls(&self) -> Result<bool>;
+
+    /// (not upstream, #45191) Whether the ball keeps its radius and rides an edge up to a point,
+    /// on the touch circles [`FilletSolverOps::skins_varying_balls`] asks for. Its contact with
+    /// the face opposite turns quickly where the ride starts, so `FlushCurve` then adds stations
+    /// where the round's lines leave the balls between two of them.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn refines_ride(&self) -> Result<bool> {
+        Ok(false)
+    }
 
     /// `pFilletGeom->SetFilletSurface(pFilletSurface)` (after deleting the old one); the
     /// geometry is stored in `pseudo`.
@@ -2554,6 +2625,22 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             knots = more_knots;
             round += 1;
         };
+        // 5d. (not upstream, #45191) a ride's lines are brought nearer to its balls
+        let built = if solver.refines_ride()?
+            && solver.self_intersection_handler()? != Some(HandlingAlgorithmType::Smoothing)
+        {
+            let first = RideBuild {
+                built,
+                deviations: out.deviations.split_off(deviations),
+                curve_types: out.curve_types.split_off(curve_types),
+            };
+            let best = self.refine_ride(solver, k, pseudo, first, pnts, knots)?;
+            out.deviations.extend(best.deviations);
+            out.curve_types.extend(best.curve_types);
+            best.built
+        } else {
+            built
+        };
         let FlushGeometry {
             fillet_geom,
             center_line,
@@ -2623,6 +2710,146 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             return Ok(None);
         }
         Ok(Some((merged, merged_knots)))
+    }
+
+    /// `first`, a ride's round built on the stations `pnts` at `knots`, or the build on more
+    /// stations whose lines run nearest to the balls ([`Self::ride_splits`]), in at most
+    /// [`SKIN_ROUNDS`] rounds (#45191). The round is there already, so a round of stations that
+    /// cannot be solved or built ends the refinement and refuses nothing.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; a port failure.
+    fn refine_ride<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        pseudo: &mut FilletBrep,
+        first: RideBuild<G>,
+        mut pnts: Vec<TsectPnt>,
+        mut knots: Vec<f64>,
+    ) -> Result<RideBuild<G>> {
+        let station_cap = pnts.len().saturating_mul(SKIN_STATION_FACTOR);
+        let mut mid_sections = MidSections::new();
+        let mut best = first;
+        let measured = self.ride_splits(solver, k, &pnts, &best.built, &mut mid_sections);
+        let Some(RideCheck {
+            mut splits,
+            worst: mut nearest,
+            mut unmeasured,
+        }) = unless_refused(measured)?
+        else {
+            return Ok(best);
+        };
+        for _ in 0..SKIN_ROUNDS {
+            k.check_cancelled(OP_FLUSH)?;
+            if splits.is_empty() || pnts.len().saturating_add(splits.len()) > station_cap {
+                break;
+            }
+            let more = self.add_skin_stations(solver, k, pnts, knots, splits, station_cap);
+            let Some(Some((more, more_knots))) = unless_refused(more)? else {
+                break;
+            };
+            (pnts, knots) = (more, more_knots);
+            let mut out = TsectCurves::default();
+            let built = self.build_flush_geometry(solver, k, pseudo, &pnts, &knots, &mut out);
+            let Some(built) = unless_refused(built)? else {
+                // (the refused build may have marked the solver as failed, which `best` is not)
+                solver.set_status(FilStatus::Unprocessed)?;
+                break;
+            };
+            let measured = self.ride_splits(solver, k, &pnts, &built, &mut mid_sections);
+            let Some(check) = unless_refused(measured)? else {
+                break;
+            };
+            splits = check.splits;
+            // (a build of which less was measured is not known to be nearer)
+            if check.unmeasured <= unmeasured && check.worst < nearest {
+                (nearest, unmeasured) = (check.worst, check.unmeasured);
+                best = RideBuild {
+                    built,
+                    deviations: out.deviations,
+                    curve_types: out.curve_types,
+                };
+            }
+        }
+        Ok(best)
+    }
+
+    /// The spans between the stations `pnts` in whose middle the centre line or a contact line of
+    /// `built` runs farther than the tolerance from the solver's section there (#45191), each with
+    /// that section and its parameter on the centre line; the largest distance measured; and how
+    /// many spans were not measured, as their section is not found, or not within the span. A
+    /// contact line that runs aside of the ball's contact still lies on the ball's tangent plane,
+    /// so the skin's distance from the balls ([`Self::skin_splits`]) does not show it. Leaves the
+    /// solver's offsets loaded.
+    ///
+    /// # Errors
+    ///
+    /// Those of the rails' and the lines' evaluations; a cancellation; a port failure.
+    fn ride_splits<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        pnts: &[TsectPnt],
+        built: &FlushGeometry<G>,
+        mid_sections: &mut MidSections,
+    ) -> Result<RideCheck> {
+        let mut check = RideCheck::default();
+        solver.reload_surface_offsets()?;
+        let mut mids = Vec::new();
+        for (j, pair) in pnts.windows(2).enumerate() {
+            k.check_cancelled(OP_FLUSH)?;
+            let [pj, pj1] = pair else {
+                continue;
+            };
+            let key = mid_key(pj, pj1);
+            let mid = if let Some(kept) = mid_sections.get(&key) {
+                kept.clone()
+            } else {
+                let found = unless_refused(self.try_solve_mid_point(solver, k, pj, pj1, 0.5))?;
+                let Some(mid) = found.flatten() else {
+                    check.unmeasured += 1;
+                    continue;
+                };
+                mid_sections.insert(key, mid.clone());
+                mid
+            };
+            mids.push((j, [pj.curve_parameter, pj1.curve_parameter], mid));
+        }
+
+        solver.set_surfaces_to_zero_offset()?;
+        let [centre, rail1, rail2] =
+            [&built.center_line, &built.curve1, &built.curve2].map(|c| Curve::from(c.clone()));
+        let tol = self.base.base.this_approx_tol_3d;
+        for (j, [lo, hi], mut mid) in mids {
+            let [(foot1, _), (foot2, _)] = section_rails(solver, k, &mid)?;
+            let on_centre = nearest_on(k, &centre, mid.crv_pos(), 0.5 * (lo + hi))?;
+            let Some((at, off)) = on_centre.filter(|(at, _)| lo < *at && *at < hi) else {
+                check.unmeasured += 1;
+                continue;
+            };
+            let aside = [
+                nearest_on(k, &rail1, foot1, at)?,
+                nearest_on(k, &rail2, foot2, at)?,
+            ];
+            let [Some((_, aside1)), Some((_, aside2))] = aside else {
+                check.unmeasured += 1;
+                continue;
+            };
+            if ![off, aside1, aside2].into_iter().all(f64::is_finite) {
+                check.unmeasured += 1;
+                continue;
+            }
+            let off = max2(off, max2(aside1, aside2));
+            check.worst = max2(check.worst, off);
+            if above(off, tol) {
+                mid.curve_parameter = at;
+                check.splits.push((j, at, mid));
+            }
+        }
+        solver.reload_surface_offsets()?;
+        Ok(check)
     }
 
     /// Whether `FlushCurve` holds the skin to the tolerance between stations (#15256):
