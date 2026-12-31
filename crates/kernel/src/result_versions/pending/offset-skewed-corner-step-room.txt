@@ -1,1 +1,0 @@
-offset: Surface Offset joins two faces at a sharp seam askew to their side edges where the closedness check ran out of pieces on the corner's triangle and left them apart (#37149)

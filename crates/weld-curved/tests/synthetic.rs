@@ -115,6 +115,25 @@ fn a_post_on_a_plate_gets_its_ring() {
     assert!(!inside(AT + Vec3::new(18.5, 0.0, 1.0)) && !inside(AT + Vec3::new(20.0, 0.0, -0.5)) && !inside(AT + Vec3::new(22.5, 0.0, 2.5)));
 }
 
+/// A slot 8 mm wide in the plate, from under the post out past the ring (B14-7): the ring stops at
+/// the slot's two walls. It was laid on in the air over the slot. Round the post the slot takes
+/// 2 asin(4 / 19) of the turn.
+#[test]
+fn a_ring_stops_at_a_slot_under_it() {
+    let (post, plate) = post_on_plate();
+    let slot = solidcraft_kernel::box_solid(AT + Vec3::new(10.0, -4.0, -20.0), AT + Vec3::new(40.0, 4.0, 5.0)).expect("a slot");
+    let plate = made(solidcraft_kernel::boolean(&plate, &slot, BoolOp::Cut));
+    let beads = weld("post over a slot", &post, 19.0, &plate, Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let total = sound("post over a slot", &beads);
+    let open = 2.0 * cad_geom::det::asin(4.0 / 19.0);
+    let want = (2.0 * PI - open) * (19.0 + 4.0 / 3.0) * 8.0;
+    assert!((total - want).abs() < 1e-3 * want, "{total} against {want}");
+    let bare: f64 = beads.iter().flatten().map(|b| b.stats.bare).sum();
+    assert!((bare - 19.0 * open).abs() < 0.01, "{bare} mm of root over the slot");
+    let inside = |p: Vec3| beads.iter().flatten().flat_map(|b| &b.bodies).any(|b| matches!(b.classify_point(p), Ok(PointClass::Inside)));
+    assert!(!inside(AT + Vec3::new(20.0, 0.0, 1.0)) && inside(AT + Vec3::new(-20.0, 0.0, 1.0)));
+}
+
 /// A 40 mm tube with a 3 mm wall laid across the ring cuts it off at its outer skin: the bead
 /// under its wall goes, and so does the bead in its hollow. Two stretches are left.
 #[test]
@@ -144,6 +163,41 @@ fn a_tube_across_the_ring_cuts_it_at_its_outer_skin() {
     assert!(inside(AT + Vec3::new(0.0, 20.0, 1.0)) && inside(AT + Vec3::new(0.0, -20.0, 1.0)));
     assert!(!inside(AT + Vec3::new(20.0, 1.3, 2.5)) && !inside(AT + Vec3::new(-20.0, 1.3, 2.5)), "bead left in the tube's hollow");
     assert!(!inside(AT + Vec3::new(19.5, 1.3, 0.3)), "bead left under the tube's wall");
+}
+
+/// A web 40 mm long, legs 4, runs 15 mm into a block that stands on the same plate (W205): the bead is
+/// sewn no further into the block than the first section wholly in it, and is cut to the same solid
+/// as one sewn all along: 25 mm of 8 mm2, two legs, a face and two ends.
+#[test]
+fn a_bead_that_runs_into_a_block_is_sewn_short_of_it_w205() {
+    let plate = solidcraft_kernel::box_solid(AT + Vec3::new(-60.0, -60.0, -12.0), AT + Vec3::new(60.0, 60.0, 0.0)).expect("a plate");
+    let web = solidcraft_kernel::box_solid(AT + Vec3::new(-20.0, -4.0, 0.0), AT + Vec3::new(20.0, 4.0, 30.0)).expect("a web");
+    let block = solidcraft_kernel::box_solid(AT + Vec3::new(5.0, -25.0, 0.0), AT + Vec3::new(50.0, 25.0, 20.0)).expect("a block");
+    let toe = AT + Vec3::new(0.0, -4.0, 0.0);
+    let middle = |e: usize| {
+        let curve = web.edge_curve(e)?;
+        let [a, b] = curve.interval();
+        curve.point(0.5 * (a + b))
+    };
+    let edge = (0..web.edge_count()).find(|&e| middle(e).is_some_and(|p| (p - toe).len() < 1e-6)).expect("the web's lower edge");
+    let upright =
+        |f: &usize| matches!(solidcraft_kernel::face_surface(&web, *f), Some(FaceSurface::Plane { normal, .. }) if normal.vec().z.abs() < 0.5);
+    let wall_face = web.topology().edge_faces(edge).into_iter().find(upright).expect("the web's side");
+    let (_, seat_face) = plate.face_and_dist_at(toe, 1e-3).expect("the plate's top");
+    let (cover, size) = (Cover::new(&block), Size { legs: [4.0, 4.0], finish: Finish::Flat });
+    let sew = |others: &[&Cover]| {
+        fillet_sewn_ended(&Joint { wall: &web, wall_face, edge, seat: &plate, seat_face, others }, size, &Ends::both(End::Square)).expect("a bead")
+    };
+    let mm3 = |body: &Body| body.volume_at(1e-6).expect("a volume");
+    let (short, long) = (sew(&[&cover]), sew(&[]));
+    assert!((mm3(&long.bead.bodies[0]) - 320.0).abs() < 0.1);
+    let sewn = mm3(&short.bead.bodies[0]);
+    assert!(sewn > 200.0 && sewn < 8.0 * 27.0, "{sewn} mm3 sewn");
+    let cut = short.trimmed(&[&cover]);
+    let slow = made(solidcraft_kernel::boolean(&long.bead.bodies[0], &block, BoolOp::Cut));
+    assert_eq!((cut.bodies.len(), cut.cut.as_slice()), (1, &[0_usize][..]), "{:?}", cut.notices);
+    assert_eq!((cut.bodies[0].face_count(), slow.face_count()), (5, 5));
+    assert!((mm3(&cut.bodies[0]) - 200.0).abs() < 0.1 && (mm3(&slow) - 200.0).abs() < 0.1, "{} and {}", mm3(&cut.bodies[0]), mm3(&slow));
 }
 
 /// The same ring with a concave face (throat 3, dipped 1, as Run 27 welded the frame): about two

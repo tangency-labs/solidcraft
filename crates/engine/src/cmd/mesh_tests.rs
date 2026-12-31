@@ -97,6 +97,27 @@ fn slab_volume(s: &mut Session, r: &Value) -> f64 {
     bodies.iter().map(|b| body_volume(s, b)).sum()
 }
 
+/// The solid Convert Mesh adds beside a mesh, and the copy Reduce Mesh makes, are made of what
+/// the mesh is and look like it.
+#[test]
+fn a_solid_or_reduced_copy_beside_a_mesh_keeps_its_material_and_appearance() {
+    for (command, params) in
+        [("mesh.convert", json!({"body": "Mesh", "replace_source": false})), ("mesh.reduce", json!({"body": "Mesh", "percentage": 50}))]
+    {
+        let mut s = mesh_session(&[solidcraft_kernel::sphere(Vec3::ZERO, 10.0).unwrap()]);
+        run(&mut s, "material.assign", json!({"bodies": ["Mesh"], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Mesh"], "color": "#d01c1c"}));
+        let look = s.doc.appearances.bodies.get("Mesh").cloned();
+        assert!(look.is_some());
+        let made = run(&mut s, command, params)["created_bodies"].clone();
+        let copy = made[0].as_str().unwrap().to_string();
+        assert_eq!(s.doc.materials.get(&copy).map(String::as_str), Some("Steel"), "{command}");
+        assert_eq!(s.doc.appearances.bodies.get(&copy).cloned(), look, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.materials.keys().collect::<Vec<_>>(), ["Mesh"], "{command}");
+    }
+}
+
 #[test]
 fn stack_offsets_space_the_planes_from_the_lower_end_and_always_cut_the_upper_one() {
     let wide = [-100.0, 100.0];
