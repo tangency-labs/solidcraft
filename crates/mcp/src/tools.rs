@@ -672,7 +672,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              the default writer fails round-trip verification. Returns `ok: true` only when every check passes.",
             object(
                 json!({
-                    "path": string("Output STEP file path (e.g. output.step), inside the server's allowed folders"),
+                    "path": string("Output STEP file path (e.g. output.step), in any folder the agent may use"),
                     "body": string("Optional body name to export (default: all bodies; strict single-solid check unless allow_multiple: true)"),
                     "canonical_pose": {"type": "boolean", "description": "Center bbox at origin and align Lx >= Ly >= Lz with a proper rotation (det=+1) for export without mutating the live model (default false)"},
                     "flip_z": {"type": "boolean", "description": "With canonical_pose: true, also rotate 180 deg about X so a mounting face sits on the bottom (default false)"},
@@ -1032,8 +1032,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
-             read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
-             folders is refused with the folder named, and the user allows it with `--allow-path`.",
+             read from the board's folder or from KiCad's own 3D model library on this machine; an agent limited to some folders \
+             is refused a model outside them, with the folder and how the user allows it named.",
             object(
                 open_properties(json!({
                     "path": string("Path to a .sc (or .solidcraft), .step/.stp (or packed: .stpZ, .step.gz), .stpx, .3mf, .stl, .obj, .glb, .gltf, OpenUSD (.usd, .usda, .usdc, .usdz) or KiCad board (.kicad_pcb, or the project's .kicad_pro) file"),
@@ -1052,9 +1052,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
              For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
-             By default the path must lie in one of the agent's folders: the folder of a design opened or saved in this session (not its hidden files), \
-             SolidCraft's recovery folder, or a folder this server was started with `--allow-path DIR`. For a folder outside them, ask the user \
-             to add `--allow-path` and that folder to this server's arguments in their MCP client configuration.",
+             The path can be in any folder the user can write to, unless the user limited the agent to some folders: \
+             a path outside them is refused, and the refusal says how the user allows it.",
             object(
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
@@ -5343,7 +5342,9 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 /// Reading back a file the app writes for this server. An app a server follows without
 /// `--allow-path` judges the write with its open design's folder, which this server does not know
 /// (`Backend::design_path`), so for the reads made through this the file counts too (#39798). Its
-/// folder does not, and a server with `--allow-path` keeps to its own folders.
+/// folder does not, and a server with `--allow-path` keeps to its own folders. The server of the app's
+/// Assistant, which the app starts with the Assistant's own working folder, is as one that follows: the
+/// app adds the open design's folder to its requests as well.
 ///
 /// Where the path leads is taken before the app is asked to write, and only a file there counts: a
 /// link put in its place afterwards is refused, not followed. Read only what the app confirmed.
@@ -5351,7 +5352,11 @@ pub(crate) struct ReadBack(Option<std::path::PathBuf>);
 
 impl ReadBack {
     pub(crate) fn before_writing(b: &dyn Backend, path: &str) -> ReadBack {
-        let scope = vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design());
+        let assistants = |s: &vfs::PathScope| {
+            let work = solidcraft_engine::recovery::assistant_dir();
+            vfs::destination(&work.to_string_lossy()).is_some_and(|work| s.roots().contains(&work))
+        };
+        let scope = vfs::current_scope().filter(|s| !b.in_process() && (s.follows_open_design() || assistants(s)));
         ReadBack(scope.and_then(|s| vfs::destination(path).filter(|file| !s.contains(file))))
     }
 

@@ -4187,6 +4187,82 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     assert_eq!(volume(&mut s), v);
 }
 
+/// #21567: a sketch on the side of a cone is raised, and sunk while the floor of the cut still
+/// reaches under all of the sketch. Sunk deeper, the refusal says that the floor is too small for
+/// the sketch, not that the sketch is off the face; so does a raised sketch in a cone-shaped hole
+/// about its top. A profile beside the cone is off the face, and keeps the refusal it had.
+#[test]
+fn an_emboss_on_a_cone_whose_floor_or_top_is_too_small_for_the_sketch_says_so() {
+    // The cone's radius is 30 at z = 0 and 15 at z = 40: r(z) = 30 - 0.375 z, its side leaning
+    // from the axis by the angle whose cosine is 40 / sqrt(40^2 + 15^2). The side offset by d
+    // along its normal is the cone of radius r(z) + d / cos. The sketch faces the side from +x,
+    // and its rectangle, |y| <= 20 and 18 <= z <= 22, is on the face: the cone's radius there is
+    // 23.25 to 21.75. Projected along x, the floor d under the face reaches under the rectangle
+    // while 21.75 - d / cos >= 20, so up to d = 1.75 cos = 1.6386; the same holds for the top
+    // d over the face of a hole of that shape.
+    let (slope, cos) = (0.375, 40.0 / 1825f64.sqrt());
+    let sketched = |hole: bool, profiles: &[[f64; 2]]| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 40, "corner": [-40, -40, 0], "body_name": "Part"}));
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "operation": "cut"}));
+        } else {
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 20], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
+        for [y0, y1] in profiles {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y0, -2], "p1": [y1, 2]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let emboss = |mode: &str, depth: f64| json!({"sketch": "Label", "profiles": "all", "depth": depth, "mode": mode, "face": [22.5, 0, 20], "targets": ["Part"]});
+    // Along x over the rectangle, the volume between the cone and its offset by d.
+    let between = |d: f64| {
+        volume_between([-20.0, 20.0], [18.0, 22.0], 400, |y, z| {
+            let x = |r: f64| (r * r - y * y).max(0.0).sqrt();
+            (x(30.0 - slope * z + d / cos) - x(30.0 - slope * z)).abs()
+        })
+    };
+    // On the cone the raised shape lies outside the face and the cut inside it; in the hole the
+    // raised shape lies inside the hole's face, as the cone's cut does.
+    for (hole, mode, depth, offset, sign) in
+        [(false, "emboss", 1.0, 1.0, 1.0), (false, "deboss", 1.0, -1.0, -1.0), (false, "deboss", 1.5, -1.5, -1.0), (true, "emboss", 1.0, -1.0, 1.0)]
+    {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let before = body_volume(&s, "Part");
+        run(&mut s, "solid.emboss", emboss(mode, depth));
+        let (change, want) = ((body_volume(&s, "Part") - before) * sign, between(offset));
+        assert!(rel(change, want) < 1e-4, "hole={hole} {mode} {depth}: {change} mm3, want {want}");
+    }
+    // 1.8 is past 1.6386: the sketch is on the face, and the refusal says what it does not fit.
+    // The refused command leaves the design as it was.
+    let fix = "Either make the depth smaller or scale the sketch down";
+    let on = "emboss: the sketch is on the selected target face, but at this depth the";
+    let floor = format!("{on} floor of the cut is too small for the sketch. {fix}");
+    let top = format!("{on} top of the raised shape is too small for the sketch. {fix}");
+    for (hole, mode, why, past) in [(false, "deboss", &floor, "floor"), (true, "emboss", &top, "top")] {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let (saved, v) = (s.doc.to_json(), volume(&mut s));
+        let e = s.execute("solid.emboss", &emboss(mode, 1.8)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{why} (profile 1 of 1 runs past the {past}: a profile at (0, 0))")), "hole={hole}: {e}");
+        assert!(!e.contains("not fitting") && !e.contains("off it"), "hole={hole}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "hole={hole}");
+        assert_eq!(volume(&mut s), v, "hole={hole}");
+    }
+    // A rectangle beside the cone, y from 32 to 38 past its radius of 30, is off the face at any
+    // depth. With the rectangle that is on the face, the refusal names only the one that is off it.
+    let off = "emboss: the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
+    for depth in [1.0, 1.8] {
+        let mut s = sketched(false, &[[32.0, 38.0]]);
+        let e = s.execute("solid.emboss", &emboss("deboss", depth)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{off} (profile 1 of 1 lies off it: a profile at (35, 0))")), "{depth}: {e}");
+    }
+    let mut s = sketched(false, &[[-20.0, 20.0], [32.0, 38.0]]);
+    let e = s.execute("solid.emboss", &emboss("deboss", 1.8)).unwrap_err().to_string();
+    assert!(e.ends_with(&format!("{off} (profile 2 of 2 lies off it: a profile at (35, 0))")), "{e}");
+}
+
 /// #38825: a refused emboss names the text whose letters lie off the face, once, and where it
 /// stands in its sketch, also when the emboss moves the profiles.
 #[test]
@@ -4520,6 +4596,47 @@ fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it
     let reply = run(&mut s, "solid.emboss", json!({"sketch": "Side", "depth": 1}));
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("stands off `b`")), "{reply}");
     assert!((volume(&mut s) - before - 144.0).abs() < 1e-6);
+}
+
+#[test]
+fn emboss_carries_a_profile_from_one_round_onto_the_next() {
+    // #44420: a side of two rounds, radius 10 and then 20, tangent at (10, 0). A label across that
+    // line was refused, or left as a block of its own where the sketch touches the line itself.
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-10, 0], "end": [10, 0], "connect": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-10, 0], "start": [10, 0], "end": [-10, 20], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 20], [-10, 0]], "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "profiles": [0], "operation": "new", "distance": 10}));
+        s
+    };
+    // A slice of a ring on each round, 4 high and 0.5 thick, `small` and `big` long.
+    let by_hand = |small: f64, big: f64| 4.0 * (small * (10.5 * 10.5 - 100.0) / 20.0 + big * (20.5 * 20.5 - 400.0) / 40.0);
+    let line = 5.0 * std::f64::consts::PI;
+    let (small, big) = (json!([0, -10, 5]), json!([4.142135623730951, 14.142135623730951, 5]));
+    // The sketch touches the small round at (0, -10), or both rounds on the line they share.
+    let inside = (json!({"origin": [0, -10, 5], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), [12.0, 19.0], by_hand(line - 12.0, 19.0 - line));
+    let shared = (json!({"origin": [10, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [-4.0, 4.0], by_hand(4.0, 4.0));
+    for ((plane, [x0, x1], want), faces) in [(inside, [None, Some(&small)].to_vec()), (shared, [None, Some(&small), Some(&big)].to_vec())] {
+        for face in faces {
+            let mut s = part();
+            let before = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Label"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, -2], "p1": [x1, 2]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Label", "depth": 0.5});
+            if let Some(face) = face {
+                params["face"] = face.clone();
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            let added = volume(&mut s) - before;
+            assert!((added - want).abs() < 1e-6, "{plane} {face:?}: {added}, not {want}");
+            assert!(reply["warning"].is_null(), "{plane} {face:?}: {reply}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{plane} {face:?}");
+        }
+    }
 }
 
 #[test]
@@ -4958,6 +5075,49 @@ fn cylinder_deboss_is_connected_a_circle_wraps_and_a_profile_past_the_wall_fails
     assert!(error.contains("past an end face"), "{error}");
     assert_eq!(bad.doc.to_json(), saved);
     assert_eq!(exact_cylinder_volume(&bad), v);
+}
+
+/// #30309: a profile as wide as the cylinder's circumference with one curved edge does not close
+/// into a ring. The refusal says so and what to change, and leaves the design as it was; the same
+/// profile with four straight edges sinks a ring groove 2 deep and 10 tall into the wall of radius
+/// 25, which removes π (25² - 23²) × 10.
+#[test]
+fn cylinder_deboss_of_a_full_turn_profile_with_a_curved_edge_says_what_to_change() {
+    use std::f64::consts::PI;
+    let half = 25.0 * PI;
+    let wall = |draw: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"radius":25,"height":40,"body_name":"Wall"}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"25","name":"Band"}));
+        draw(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let deboss = json!({"sketch":"Band","mode":"deboss","depth":"2 mm","targets":["Wall"],"profiles":[0],"face":[0,25,10]});
+    let cylinder = PI * 25.0 * 25.0 * 40.0;
+
+    let mut curved = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5]]}));
+        run(s, "sketch.arc.three_point", json!({"start":[half,-5],"end":[-half,-5],"through":[0,-3]}));
+        run(s, "sketch.line", json!({"points":[[-half,-5],[-half,-15]]}));
+    });
+    let saved = curved.doc.to_json();
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+    let error = curved.execute("solid.emboss", &deboss).unwrap_err().to_string();
+    assert!(error.contains("a profile that wraps a full turn cannot have a curved edge yet"), "{error}");
+    assert!(error.contains("give it straight edges, two round the wall and two along the axis"), "{error}");
+    assert!(error.contains("or make it narrower than the wall's circumference"), "{error}");
+    assert!(!error.contains("closing cleanly"), "{error}");
+    assert_eq!(curved.doc.to_json(), saved);
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+
+    let mut straight = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5],[-half,-5],[-half,-15]]}));
+    });
+    run(&mut straight, "solid.emboss", deboss.clone());
+    let groove = PI * (25.0 * 25.0 - 23.0 * 23.0) * 10.0;
+    assert!(rel(body_volume(&straight, "Wall"), cylinder - groove) < 1e-9, "{} vs {}", body_volume(&straight, "Wall"), cylinder - groove);
+    assert_eq!(straight.model.state().body("Wall").unwrap().body.shell_count(), 1);
 }
 
 #[test]

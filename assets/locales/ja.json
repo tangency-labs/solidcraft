@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "フォルダーを追加…",
   "ai.prefs.allowed_folders_clear": "すべてクリア",
   "ai.prefs.allowed_folders_none": "追加のフォルダーはありません。",
-  "ai.prefs.allowed_folders_note": "アシスタントがリンク設計を開いたり保存・読み取りできる追加フォルダーです（開いている設計のフォルダーに加えて適用されます）。CLI側ツールへ反映するには再接続または新しいチャットを開始してください。",
+  "ai.prefs.allowed_folders_note": "API経由で使うモデルが、開いている設計のフォルダーに加えて、設計を開く・保存する、リンク設計を読み取ることができるフォルダーです。このコンピューターにインストールされたエージェントは、ユーザーがアクセスできるすべてのフォルダーで設計を開いたり保存したりできます。Claude Codeが自身のツールで読み取れるのも、ここに登録したフォルダーです。",
   "ai.prefs.allowed_folders_remove": "フォルダーを削除",
   "ai.prefs.availability": "利用設定",
   "ai.prefs.background_commands": "時間のかかるコマンドをバックグラウンドで実行",

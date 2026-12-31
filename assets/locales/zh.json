@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "添加文件夹…",
   "ai.prefs.allowed_folders_clear": "全部清除",
   "ai.prefs.allowed_folders_none": "尚未添加额外文件夹。",
-  "ai.prefs.allowed_folders_note": "除当前打开的设计所在文件夹外，允许助手在其中打开、保存和读取关联设计的额外文件夹。重新连接或新建对话即可让 CLI 侧工具生效。",
+  "ai.prefs.allowed_folders_note": "通过 API 使用的模型除当前打开的设计所在文件夹外，还可以在这些文件夹中打开和保存设计，并读取关联设计。安装在本机的代理可以在你有权访问的所有文件夹中打开和保存设计；此处列出的文件夹也是 Claude Code 可用其自带工具读取的文件夹。",
   "ai.prefs.allowed_folders_remove": "移除文件夹",
   "ai.prefs.availability": "可用性",
   "ai.prefs.background_commands": "在后台运行耗时命令",

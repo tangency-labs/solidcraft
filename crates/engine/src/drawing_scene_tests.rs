@@ -1336,6 +1336,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let (_, states, ..) =
         assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, Vec2::new(150.0, 150.0), &drawn)].into_iter())
@@ -3190,6 +3191,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     for title_block in [None, Some(solidcraft_geom::title_block::default_block())] {
@@ -3597,6 +3599,7 @@ fn a_views_box_is_what_it_draws() {
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         };
         let (_, _, objects, _, _, _) =
             assemble_for_test(&record, Projection::Third, &labels(&record), &[], &[], [(7, centre, &drawn)].into_iter()).unwrap().finish().unwrap();
@@ -3854,6 +3857,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             chord_mm: None,
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         },
     )
 }
@@ -4228,6 +4232,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let mut assembly =
         assemble_for_test(record, Projection::Third, &labels(record), &[], &[], std::iter::once((front, Vec2::new(100.0, 100.0), view))).unwrap();
@@ -4286,6 +4291,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = |path| Item::Stroke { path, closed: true, width_mm: 0.5, pattern: None };
     let circles = (0..HOLES).map(|i| stroke(vec![Seg2::Arc { center: centre(i), radius: 0.5, start: 0.0, sweep: std::f64::consts::TAU }])).collect();
@@ -4421,6 +4427,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let text = |id, text: &str, more: usize| {
         let style = solidcraft_sketch::TextStyle::default();
@@ -9223,6 +9230,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let stroke = Item::Stroke { path: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }], closed: false, width_mm: 0.5, pattern: None };
     let style = solidcraft_sketch::TextStyle::default();
@@ -9433,6 +9441,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         chord_mm: None,
         fonts: Vec::new(),
         holes: Holes::default(),
+        cuts_nothing: false,
     };
     let sketches = [
         DrawnSketch { group: Some(group(101, ObjectKind::Sketch, 10)), status: SketchStatus::Drawn, view: None },
@@ -12252,6 +12261,37 @@ fn a_detail_of_a_section_cuts_a_filled_face_to_its_region() {
     assert!(across > 19.0, "across the whole region: {across}");
 }
 
+/// A section view cutting through a round flange with a central bore and a 6-hole bolt circle
+/// passes multiple circular holes inside a circular outer boundary through `solidcore-ops` and
+/// hatches cleanly without warning.
+#[test]
+fn a_section_through_a_round_flange_with_bore_and_bolt_circle_hatches() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 50.0, "height": 10.0, "body_name": "Flange"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10.0], "diameter": 30.0, "name": "Bore"}));
+    run(&mut s, "solid.hole", json!({"position": [35.0, 0.0, 10.0], "diameter": 8.0, "name": "BoltHole"}));
+    run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["BoltHole"], "axis": {"dir": [0, 0, 1], "origin": [0, 0, 0]}, "count": 6, "name": "BoltCircle"}),
+    );
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 200]}));
+    let line = json!({"kind": "full", "points": [[-60.0, 5.0], [60.0, 5.0]], "arrows": "right"});
+    let made = run(&mut s, "drawing.view.section", json!({"parent": front["view"], "line": line, "place": {"at": [150.0, 100.0]}}));
+    let section = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let scene = built(&s, sheet);
+    let state = scene.views.iter().find(|v| v.view == section).unwrap();
+    assert_eq!(state.status, Status::Drawn, "{:?}", state.why);
+    assert!(state.why.is_none(), "expected no hatch refusal warning, got {:?}", state.why);
+    assert!(
+        state.hatches.iter().any(|h| h.body == "Flange" && !h.filled && h.strokes > 0),
+        "expected hatched flange section, got {:?}",
+        state.hatches
+    );
+}
+
 /// A detail of a shaded view draws (#25425). It takes the parent's shaded style with its lines;
 /// its picture fills the window's box and carries the window as its own clip, a circle of 10 mm
 /// round (300, 100) or the 10 mm square round (300, 220), so every writer cuts its pixels to the
@@ -13103,6 +13143,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             chord_mm: Some(CHORD_MM),
             fonts: Vec::new(),
             holes: Holes::default(),
+            cuts_nothing: false,
         }
     };
     let centre = Vec2::new(150.0, 150.0);
@@ -13173,6 +13214,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
         chord_mm: Some(CHORD_MM),
         fonts: Vec::new(),
         holes,
+        cuts_nothing: false,
     };
     let stroke = |path, closed| Item::Stroke { path, closed, width_mm: 0.5, pattern: None };
     let line = |i: usize| Seg2::Line { a: Vec2::new(i as f64 * 1e-3, 0.0), b: Vec2::new((i + 1) as f64 * 1e-3, 0.0) };
