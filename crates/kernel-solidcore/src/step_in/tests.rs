@@ -16876,7 +16876,7 @@ fn a_loose_corner_does_not_cost_a_parts_details_in_our_own_export() {
         for trip in 0..3 {
             let what = format!("{name}, file {accuracy}, trip {trip}");
             let imp = step_import(&text).unwrap();
-            let issues = imp.report.checks.wait().expect("ended");
+            let issues = &imp.report.issues;
             if trip > 0 || accuracy == 0.01 {
                 assert!(issues.iter().all(|i| i.kind != IssueKind::NeedsRepair), "{what}: {issues:?}");
                 assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);

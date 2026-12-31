@@ -354,7 +354,7 @@ fn measures(bodies: &[solidcraft_kernel::ImportedBody]) -> Vec<(usize, f64)> {
 
 /// Whether an import's checks name no body that needs repair.
 fn sound(imp: &solidcraft_kernel::StepImport) -> bool {
-    imp.report.checks.wait().expect("the checks ended").iter().all(|i| i.kind != IssueKind::NeedsRepair)
+    imp.report.issues.iter().all(|i| i.kind != IssueKind::NeedsRepair)
 }
 
 /// The export reads back as the same bodies: face counts equal, volumes within 1e-6, and none in
