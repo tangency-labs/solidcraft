@@ -12,6 +12,8 @@ use crate::blend::fillet_section::interval::Ivl;
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::{axes_are_orthonormal, Axis2Placement};
+use crate::geom::certificates::{self, Proof, Rigor};
+use crate::geom::content::{Content, Digest};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::{CancelToken, Kernel};
 use crate::math::det;
@@ -215,6 +217,46 @@ impl BPoly {
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
     every_patch_on(form, a, OP)
+}
+
+/// [`lies_on`], its verdict kept in the kernel's certificates ([`Proof::OnImplicit`]): a pure
+/// function of the form's numbers and the equation's, so a form met again is not checked again.
+///
+/// # Errors
+///
+/// Those of [`lies_on`].
+pub fn lies_on_once(k: &Kernel, form: &BSplineSurface, a: &Implicit) -> Result<bool> {
+    let key = certificates::key_of_content(k, Proof::OnImplicit, &[form, a], &[]);
+    let verdict = certificates::proved_once(k, key, Rigor::Proved, || {
+        lies_on(form, a).map(|on| f64::from(u8::from(on)))
+    })?;
+    Ok(verdict == 1.0)
+}
+
+impl Content for Implicit {
+    fn content(&self, d: &mut Digest) -> Option<()> {
+        let (tag, point, direction, numbers) = match *self {
+            Self::Plane { origin, normal } => (0, origin, normal, [0.0; 2]),
+            Self::Cone {
+                origin,
+                axis,
+                radius,
+                tan_angle,
+            } => (1, origin, axis, [radius, tan_angle]),
+            Self::Sphere { centre, radius } => (2, centre, centre, [radius, 0.0]),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => (3, centre, axis, [major, minor]),
+        };
+        d.tag(tag);
+        point.content(d)?;
+        direction.content(d)?;
+        d.f64s(&numbers);
+        Some(())
+    }
 }
 
 /// Not upstream (#30689): whether `form` lies on the conic section `c`, as [`lies_on`] proves it
@@ -3583,7 +3625,7 @@ impl AnalyticSupport {
         })?;
         let form = crate::blend::fillet_section::station::as_b_spline(k, s)?
             .ok_or_else(|| SolidError::invalid_input(OP_CHECK, "the surface has no NURBS form"))?;
-        if !lies_on(&form, &a.implicit())? {
+        if !lies_on_once(k, &form, &a.implicit())? {
             return Err(SolidError::invalid_input(
                 OP_CHECK,
                 "the surface's NURBS form is off its analytic kind",
@@ -3603,7 +3645,7 @@ impl AnalyticSupport {
             return Ok(true);
         };
         match crate::blend::fillet_section::station::as_b_spline(k, s)? {
-            Some(form) => lies_on(&form, &a.implicit()),
+            Some(form) => lies_on_once(k, &form, &a.implicit()),
             None => Ok(true),
         }
     }
@@ -3620,7 +3662,7 @@ impl AnalyticSupport {
         let Some(a) = Self::of(s) else {
             return Ok(false);
         };
-        Ok(lies_on(form, &a.implicit())? && evaluates_as(k, s, form)?)
+        Ok(lies_on_once(k, form, &a.implicit())? && evaluates_as(k, s, form)?)
     }
 
     /// The analytic surface on the NURB `form`: refused unless `form` lies on it
@@ -3652,7 +3694,7 @@ impl AnalyticSupport {
                 "a support's placement is not orthonormal",
             ));
         }
-        let implicit_ok = lies_on(&form, &self.implicit())?;
+        let implicit_ok = lies_on_once(k, &form, &self.implicit())?;
         if let Self::Plane {
             placement,
             uv_scale,
@@ -3726,7 +3768,7 @@ impl AnalyticSupport {
                 "a support's placement is not orthonormal",
             ));
         }
-        if !lies_on(form, &self.implicit())? {
+        if !lies_on_once(k, form, &self.implicit())? {
             return Err(SolidError::invalid_input(
                 OP_BUILD,
                 "a support's analytic kind disagrees with its NURBS form",
@@ -3877,7 +3919,7 @@ impl AnalyticSupport {
         let Some(found) = found else {
             return Ok(None);
         };
-        if !lies_on(form, &turned.implicit())? {
+        if !lies_on_once(k, form, &turned.implicit())? {
             return Ok(None);
         }
         let own = match turned.on_form(k, form, Reading::AboutAxis) {
@@ -4061,6 +4103,7 @@ impl AnalyticSupport {
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
+                    align_recognised_cylinder_generator(c, &form)?;
                     c.rev.base = form.copy();
                     exact_form_converter(c, &form, false)?;
                 }
@@ -4207,6 +4250,86 @@ fn on_axis_from(
             "a recognised cylinder or cone has no generator line",
         )),
     }
+}
+
+/// A labelled cylinder carries its form's axial heights, but the recognised generator may
+/// still be parallel to a fitted (slightly tilted) cylinder axis. Keeping its midpoint when
+/// resetting its speed then retains a translation along the exact axis (SolidCraft #40739).
+/// Repair the recognised generator when its STEP or stored NURB endpoints disagree
+/// beyond coordinate roundoff. The about-axis reading must retain its residual meridian
+/// turn so that a turned label is refused (#2588). This does not change the form or
+/// the model's tolerance.
+fn align_recognised_cylinder_generator(c: &mut Cone, form: &BSplineSurface) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    use crate::curve::line::{BoundedLineOptions, Line};
+    let frame = c.rev.position;
+    let axis = frame.z_axis();
+    let point = frame.origin() + c.base_radius * frame.x_axis();
+    let heights = c.rev.anal_uv_domain.v_interval();
+    let domain = form.natural_uv_domain();
+    let nurb = if c.rev.swap_uv {
+        domain.u_interval()
+    } else {
+        domain.v_interval()
+    };
+    let Some(CurveKind::Line(line)) = c
+        .rev
+        .gen_curve
+        .as_mut()
+        .map(crate::curve::curve::Curve::kind_mut)
+    else {
+        return Err(not_form());
+    };
+    let stored = line.canonical();
+    let outside = line.base().is_out_of_bounds_enabled();
+    // Include the large terms before cancellation in the reconstructed meridian.
+    let coordinate_scale = frame.origin().max_dimension() + c.base_radius.abs();
+    let mut shifted = false;
+    for h in [heights.min(), heights.max()] {
+        let actual = stored.point + h * stored.vector;
+        let expected = point + h * axis;
+        let t = line.convert_t_from_step_to_nurbs(h);
+        let rounding = 32.0
+            * f64::EPSILON
+            * (1.0
+                + coordinate_scale
+                + actual.max_dimension()
+                + expected.max_dimension()
+                + h.abs());
+        // set_line_scale_about_middle changes the canonical line, not its NURB.
+        // Check both, including when a symmetric interval has hidden a datum shift.
+        shifted |= (actual - expected).length() > rounding
+            || line.base().gw_nurb().is_none()
+            || (line.base().evaluate_point(t)? - expected).length() > rounding;
+    }
+    if shifted {
+        let mut aligned = Line::bounded(
+            point,
+            axis,
+            &heights,
+            &BoundedLineOptions {
+                inside_out: c.inside_out,
+                ..BoundedLineOptions::default()
+            },
+        );
+        // The new line has exactly four clamped degree-one knots. The general
+        // edit_parameterization deliberately treats nearly equal large parameters
+        // as unchanged; here even that shift changes the axial point drop.
+        // Install the form interval exactly, without moving the control points.
+        if !nurb.min().is_finite() || !nurb.max().is_finite() || nurb.min() >= nurb.max() {
+            return Err(not_form());
+        }
+        let [k0, k1, k2, k3] = aligned.base_mut().get_or_create_gw_nurb()?.knots_mut() else {
+            return Err(not_form());
+        };
+        *k0 = nurb.min();
+        *k1 = nurb.min();
+        *k2 = nurb.max();
+        *k3 = nurb.max();
+        aligned.base_mut().set_out_of_bounds_enabled(outside);
+        *line = aligned;
+    }
+    Ok(())
 }
 
 /// Not upstream (#3383): install `form` as the NURB of the cone `c`, which already carries a
@@ -6039,6 +6162,239 @@ mod tests {
             form.into_owned(),
             AnalyticSupport::of(s).unwrap().implicit(),
         )
+    }
+
+    /// The recognised repair must restore both representations even with symmetric
+    /// heights, where setting the line speed about the middle leaves its canonical
+    /// points correct while the stored NURB endpoints are still displaced.
+    #[test]
+    fn recognised_cylinder_repair_keeps_symmetric_swapped_generator_conventions() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::curve::line::{BoundedLineOptions, Line};
+        use crate::geom::extent1d::Extent1d;
+        let k = Kernel::default();
+        let axis = Vec3::new(0.0, 0.6, 0.8);
+        let x = Vec3::X;
+        let y = axis.cross(x);
+        let origin = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let radius = 2_000_000.0;
+        let heights = Extent1d::from_min_max(-10.0, 10.0);
+        for swap in [false, true] {
+            for inside_out in [false, true] {
+                let mut c = Cone::new_cylinder_bounded(
+                    origin - 10.0 * axis,
+                    x,
+                    y,
+                    radius,
+                    0.0,
+                    0.001,
+                    20.0,
+                    swap,
+                    inside_out,
+                    false,
+                );
+                c.make_nurb(&k).unwrap();
+                let form = c.rev.base().copy();
+                let d = c.rev.anal_uv_domain;
+                c.rev.anal_uv_domain = Extent2d::from_bounds(d.u_min(), -10.0, d.u_max(), 10.0);
+                c.rev.position = Axis2Placement::new(origin, x, y);
+                let canonical_point = origin + radius * x;
+                let mut line = Line::bounded(
+                    canonical_point,
+                    axis,
+                    &heights,
+                    &BoundedLineOptions {
+                        scale: 1.000_01,
+                        inside_out,
+                        ..Default::default()
+                    },
+                );
+                // Canonical endpoints now perfect, stored spline endpoints off by 1e-4.
+                line.set_line_scale_about_middle(1.0);
+                let d = form.natural_uv_domain();
+                let interval = if swap { d.u_interval() } else { d.v_interval() };
+                line.edit_parameterization(&interval).unwrap();
+                line.base_mut().set_out_of_bounds_enabled(true);
+                let endpoint = line.convert_t_from_step_to_nurbs(10.0);
+                assert!(
+                    (line.base().evaluate_point(endpoint).unwrap()
+                        - (canonical_point + 10.0 * axis))
+                        .length()
+                        > 9e-5
+                );
+                c.rev.gen_curve = Some(Curve::from(line));
+                align_recognised_cylinder_generator(&mut c, &form).unwrap();
+                let Some(CurveKind::Line(line)) = c.rev.gen_curve.as_ref().map(Curve::kind) else {
+                    panic!("expected repaired line");
+                };
+                assert_eq!(line.inside_out(), inside_out);
+                assert_eq!(c.rev.swap_uv, swap);
+                assert!(line.base().is_out_of_bounds_enabled());
+                assert_eq!(line.line_scale(), 1.0);
+                let actual = line.natural_interval();
+                assert!((actual.min() - interval.min()).abs() < 1e-12);
+                assert!((actual.max() - interval.max()).abs() < 1e-12);
+                for h in [-10.0, 10.0] {
+                    let expected = canonical_point + h * axis;
+                    let t = line.convert_t_from_step_to_nurbs(h);
+                    assert!((line.evaluate_point(t) - expected).length() < 1e-8);
+                    assert!((line.base().evaluate_point(t).unwrap() - expected).length() < 1e-8);
+                }
+            }
+        }
+    }
+
+    /// A recognised shallow cylindrical form can have a large axial datum and an
+    /// independently shifted NURB interval. The repaired generator must use the
+    /// form's exact knots, not an interval that is merely equal within scaled zero.
+    #[test]
+    fn recognised_cylinder_repair_uses_exact_large_generator_interval() {
+        use crate::curve::curve::{Curve, CurveKind};
+        use crate::geom::assert_array::{AssertArray, ObjectKey};
+        use crate::geom::vector2d::Point2;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::surface::{p4::NoObject, p5::DropPointOptions};
+
+        let k = Kernel::default();
+        let width = 40.000000001244516;
+        let rows = vec![
+            vec![
+                CPoint::new(40.00000000002268, 20.0, 10.0, 1.0),
+                CPoint::new(40.00000000002268, 0.0, 10.0, 1.0),
+            ],
+            vec![
+                CPoint::new(
+                    19.99999999890042,
+                    19.999999999,
+                    10.000199999490471,
+                    0.99999999995,
+                ),
+                CPoint::new(19.99999999890042, 0.0, 10.000199999490471, 0.99999999995),
+            ],
+            vec![
+                CPoint::new(-2.2183854753166088e-10, 20.0, 9.999999999980973, 1.0),
+                CPoint::new(-2.2183854753166088e-10, 0.0, 9.999999999980973, 1.0),
+            ],
+        ];
+        let x = Vec3::new(0.000009999999999738034, 0.0, 0.99999999995);
+        let y = Vec3::new(-0.99999999995, 0.0, 0.000009999999999738034);
+        let z = x.cross(y);
+        let origin = Point3::new(20.0, 20.0, -1999989.9999546614);
+        let radius = 2000000.0000546614;
+        for h in [1e9_f64, -1e9] {
+            for swap in [false, true] {
+                let support = AnalyticSupport::Cylinder {
+                    placement: Axis2Placement::new(origin - h * z, x, y),
+                    radius,
+                };
+                let start = h + 0.0005;
+                let end = start + 20.0;
+                let u = vec![0.0, 0.0, 0.0, width, width, width];
+                let v = vec![start, start, end, end];
+                let net = if swap {
+                    let transposed = (0..2)
+                        .map(|i| rows.iter().map(|r| r[i]).collect())
+                        .collect();
+                    Net::new(transposed, 1, 2, v, u).unwrap()
+                } else {
+                    Net::new(rows.clone(), 2, 1, u, v).unwrap()
+                };
+                let form = BSplineSurface::from_gw_nurb(&net);
+                let mut surface = support.build(&k, form.copy()).unwrap();
+                surface.set_owner_zone_tol_3d(Some(2e-5));
+                let SurfaceKind::Cone(c) = surface.kind() else {
+                    panic!("expected recognised cylinder");
+                };
+                assert!(c.is_cylinder());
+                let Some(CurveKind::Line(line)) = c.rev().gen_curve().map(Curve::kind) else {
+                    panic!("expected repaired generator");
+                };
+                let got = line.natural_interval();
+                assert_eq!(got.min().to_bits(), start.to_bits(), "{h}, {swap}");
+                assert_eq!(got.max().to_bits(), end.to_bits(), "{h}, {swap}");
+                let mut report = AssertArray::new();
+                assert!(
+                    surface
+                        .assert_valid(&k, Some(&mut report), 2, ObjectKey(1))
+                        .unwrap(),
+                    "{report:?}"
+                );
+                let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+                for i in 0..=4 {
+                    for j in 0..=4 {
+                        let u = width * f64::from(i) / 4.0;
+                        let v = start + 20.0 * f64::from(j) / 4.0;
+                        let uv = if swap {
+                            Point2::new(v, u)
+                        } else {
+                            Point2::new(u, v)
+                        };
+                        let point = form.evaluate_point(uv).unwrap();
+                        assert!(surface.evaluate_point(&k, uv).unwrap().distance(point) < 1e-6);
+                        let foot = surface
+                            .drop_point::<NoObject>(
+                                &k,
+                                point,
+                                &domain,
+                                &DropPointOptions::default(),
+                            )
+                            .unwrap();
+                        // The physical points are on the supplied form. Allow arithmetic
+                        // roundoff at 1e9, but not a displaced foot or a tolerance-sized gap.
+                        assert!(foot.success && foot.gap < 1e-6, "{h}, {swap}: {foot:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The verdict on a form is worked out once and then kept, the same as [`lies_on`]'s:
+    /// another radius, axis or form is another question, and a kernel that keeps no memo asks
+    /// every time (#27356).
+    #[test]
+    fn a_form_met_again_is_not_checked_again() {
+        use crate::geom::certificates::lock;
+        let mut k = Kernel::default();
+        let s = Surface::from(ap::create_cylinder_surface(&k, Point3::ZERO, 50.0, 100.0).unwrap());
+        let (form, own) = form_and_equation(&k, &s);
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = own
+        else {
+            unreachable!("a cylinder's equation is a cone's")
+        };
+        let about = |origin: Vec3, radius: f64| Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        };
+        let wider = about(origin, radius + 1e-6);
+        let beside = about(origin + Vec3::new(1e-6, 0.0, 0.0), radius);
+        let (hits, proofs) = lock(&k).counts();
+        for (n, (equation, on)) in [(own, true), (wider, false), (beside, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let n = n as u64;
+            assert_eq!(lies_on(&form, &equation).unwrap(), on);
+            assert_eq!(lies_on_once(&k, &form, &equation).unwrap(), on);
+            assert_eq!(lock(&k).counts(), (hits + n, proofs + n + 1));
+            assert_eq!(lies_on_once(&k, &form.copy(), &equation).unwrap(), on);
+            assert_eq!(lock(&k).counts(), (hits + n + 1, proofs + n + 1));
+        }
+        let longer =
+            Surface::from(ap::create_cylinder_surface(&k, Point3::ZERO, 50.0, 101.0).unwrap());
+        let (longer, _) = form_and_equation(&k, &longer);
+        assert!(lies_on_once(&k, &longer, &own).unwrap());
+        assert_eq!(lock(&k).counts(), (hits + 3, proofs + 4));
+        k.memoize_curve_caches = false;
+        assert!(lies_on_once(&k, &form, &own).unwrap());
+        assert_eq!(lock(&k).counts(), (hits + 3, proofs + 4));
     }
 
     /// The side bounds' reading and decomposition are bounded before they start. A net of

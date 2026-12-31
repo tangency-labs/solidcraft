@@ -7,11 +7,11 @@
     "ui.drawing_settings.dates_help": "How a revision's date shows in the title block and the revision table. A date typed in this format is saved as YYYY-MM-DD, so changing the format shows every date again; other text, such as TBC, shows as typed. A new title block shows the format, small, beside the date's label, where there is room for it."
   },
   "ar": {
-    "revision.date_unread": "أُبقي «{date}» كما كُتب، إذ لا يمكن قراءته كيوم واحد في هذا الرسم. الصيغة الواضحة هي {format}.",
+    "revision.date_unread": "أُبقي «{date}» كما كُتب، إذ لا يمكن قراءته كيوم واحد في هذه اللوحة. الصيغة الواضحة هي {format}.",
     "ui.drawing_settings.dates": "التواريخ بصيغة",
     "ui.drawing_settings.dates_computer": "كما يكتبه هذا الحاسوب",
     "ui.drawing_settings.dates_computer_help": "يُكتب التاريخ الجديد بالترتيب الذي يستخدمه هذا الحاسوب ويُحفظ نصًا، ولا تُطبع أي صيغة بجانبه. اختر صيغة لحفظ التواريخ الجديدة كأيام؛ وتبقى التواريخ الموجودة كما هي.",
-    "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في إطار العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. يعرض إطار العنوان الجديد الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
+    "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في خانة العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. تعرض خانة العنوان الجديدة الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
   },
   "de": {
     "revision.date_unread": "„{date}“ bleibt wie eingegeben: In dieser Zeichnung ist es nicht eindeutig ein Tag. Eindeutig ist {format}.",
@@ -21,7 +21,7 @@
     "ui.drawing_settings.dates_help": "Wie das Datum einer Revision im Schriftfeld und in der Revisionstabelle erscheint. Ein in diesem Format eingegebenes Datum wird als JJJJ-MM-TT gespeichert, sodass ein anderes Format jedes Datum neu zeigt; anderer Text, etwa TBC, bleibt wie eingegeben. Ein neues Schriftfeld zeigt das Format klein neben der Beschriftung des Datums, wo Platz dafür ist."
   },
   "fr": {
-    "revision.date_unread": "« {date} » est conservé tel que saisi : ce n'est pas un jour précis dans ce dessin. La forme {format} est sans ambiguïté.",
+    "revision.date_unread": "La date « {date} » reste telle quelle, car elle ne désigne pas un jour précis dans ce plan. Le format {format} est sans ambiguïté.",
     "ui.drawing_settings.dates": "Dates en",
     "ui.drawing_settings.dates_computer": "Comme cet ordinateur",
     "ui.drawing_settings.dates_computer_help": "Une nouvelle date est écrite dans l'ordre de cet ordinateur et enregistrée en texte, sans format imprimé à côté. Choisissez un format pour enregistrer les nouvelles dates comme des jours ; les dates déjà présentes ne changent pas.",

@@ -11,6 +11,9 @@
 //! them). Loops that meet are along each other when the other's segments on the same line or
 //! circle cover every segment of this one, end to end.
 //!
+//! [`Loop2::inside`] and [`nesting`] ask only whether loops lie one inside the next, clear of
+//! each other, and take loops of any curves.
+//!
 //! Not upstream (SolidCraft's lip band, which asks whether the band's far edge stays inside the
 //! rim or reaches past its other edge, moved into the kernel so the layers above compute no
 //! geometry, docs/layers.md §1).
@@ -22,7 +25,7 @@
 use crate::math::det;
 use std::f64::consts::TAU;
 
-use super::profile::{cross2, Loop2, Seg2, MAX_SEGMENTS};
+use super::profile::{cross2, pieces_against, Loop2, Region2, Seg2, MAX_SEGMENTS};
 use crate::math::{Point2, Vec2};
 
 /// Where a loop lies against another ([`Loop2::placement`]).
@@ -94,6 +97,75 @@ impl Loop2 {
         }
         Some(nearest)
     }
+
+    /// Whether this loop lies inside `other` (both in one frame) and farther than `tol` from it
+    /// everywhere. Loops of lines and arcs are placed exactly ([`Loop2::placement`]); with any
+    /// other curve, `other` is halved until each piece of it is proved clear of this loop by
+    /// `tol` or lies within `tol` of it ([`pieces_against`]): no piece near this loop and none
+    /// inside it, and this loop's start held by `other` ([`Loop2::holds`]). `None` for an empty
+    /// loop, more than [`MAX_SEGMENTS`] segments between them, a `tol` that is not positive and
+    /// finite, or a piece that is not decided.
+    #[must_use]
+    pub fn inside(&self, other: &Loop2, tol: f64) -> Option<bool> {
+        let exact = |lp: &Loop2| lp.segs.iter().all(Seg2::is_line_or_arc);
+        if exact(self) && exact(other) {
+            return Some(self.placement(other, tol)? == LoopPlacement::Inside);
+        }
+        let start = self.segs.first()?.start();
+        if !(tol.is_finite() && tol > 0.0)
+            || other.segs.is_empty()
+            || self.segs.len().saturating_add(other.segs.len()) > MAX_SEGMENTS
+        {
+            return None;
+        }
+        let region = |lp: &Loop2| Region2 {
+            outer: lp.clone(),
+            holes: Vec::new(),
+        };
+        let (crossed, near) = pieces_against(&region(other), &region(self), tol)?;
+        if crossed || !near.is_empty() {
+            return Some(false);
+        }
+        other.holds(start)
+    }
+}
+
+/// How closed loops in one frame lie, each against the next ([`nesting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nesting {
+    /// Each lies inside the next, or each holds the next.
+    Nested,
+    /// The loop of this place and the next one cross, touch or lie beside each other.
+    Meets(usize),
+    /// The loop of this place lies inside both the one before it and the one after it.
+    InsideBoth(usize),
+    /// The loop of this place holds both the one before it and the one after it.
+    HoldsBoth(usize),
+}
+
+/// Whether each of `loops` lies inside the next, or each holds the next, farther than `tol`
+/// apart ([`Loop2::inside`]); else the first place where that ends. The rings between nested
+/// loops then lie side by side and cover the plane between the first and the last loop once.
+/// `None` where a pair is not decided.
+#[must_use]
+pub fn nesting(loops: &[Loop2], tol: f64) -> Option<Nesting> {
+    let mut grew = None;
+    for (at, pair) in loops.windows(2).enumerate() {
+        let [a, b] = pair else { continue };
+        let grows = if a.inside(b, tol)? {
+            true
+        } else if b.inside(a, tol)? {
+            false
+        } else {
+            return Some(Nesting::Meets(at));
+        };
+        match grew {
+            Some(true) if !grows => return Some(Nesting::HoldsBoth(at)),
+            Some(false) if grows => return Some(Nesting::InsideBoth(at)),
+            _ => grew = Some(grows),
+        }
+    }
+    Some(Nesting::Nested)
 }
 
 /// The angle `ang` measured the way `sweep` turns, in `[0, 2π)`.

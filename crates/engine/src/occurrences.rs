@@ -282,8 +282,8 @@ pub(crate) struct PlacementIndex {
     parent_by_id: std::collections::HashMap<u64, u64>,
     /// The occurrence ids of each parent component's children, in document order.
     children: std::collections::HashMap<u64, Vec<u64>>,
-    /// The source body names of each component.
-    bodies: std::collections::HashMap<u64, Vec<String>>,
+    /// Body slots by component, built only when a caller needs names.
+    bodies: Option<std::collections::HashMap<u64, Vec<usize>>>,
     /// The ids of the design's components.
     components: std::collections::HashSet<u64>,
     /// Each placement path already named: its bodies' world names.
@@ -330,6 +330,7 @@ impl DesignHidden {
 }
 
 /// [`Session::design_hidden`]'s last answer, and what it was worked out from.
+#[derive(Clone)]
 pub(crate) struct DesignHiddenCache {
     revision: u64,
     bodies: Vec<String>,
@@ -355,21 +356,48 @@ impl PlacementIndex {
             by_parent_id.insert((o.parent, o.id), i);
             children.entry(o.parent).or_default().push(o.id);
         }
-        let mut bodies: std::collections::HashMap<u64, Vec<String>> = std::collections::HashMap::new();
-        for b in &state.bodies {
-            bodies.entry(doc.model_body_component(b)).or_default().push(b.name.clone());
-        }
         PlacementIndex {
             doc: doc.clone(),
             state: state.clone(),
             by_parent_id,
             parent_by_id,
             children,
-            bodies,
+            bodies: None,
             components: doc.components.iter().map(|c| c.id).collect(),
             placed: std::collections::HashMap::new(),
             names: None,
         }
+    }
+
+    fn source_bodies(doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState) -> std::collections::HashMap<u64, Vec<usize>> {
+        let mut bodies: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
+        // Charge only features inspected, and only when ownership really needs the timeline.
+        // For a short timeline, or one much larger than the body list, keep the direct lookup.
+        let count = doc.features.len();
+        let mut left = if count >= 128 && count <= state.bodies.len().saturating_mul(4) { count.saturating_mul(32) } else { usize::MAX };
+        let mut owners = std::collections::HashMap::new();
+        let mut owner_for = |id| {
+            if left == 0 {
+                if owners.is_empty() {
+                    if owners.try_reserve(count).is_err() {
+                        left = usize::MAX;
+                        return doc.feature(id).map(|f| f.component);
+                    }
+                    // The first feature of an id wins, as in Document::feature.
+                    owners.extend(doc.features.iter().rev().map(|f| (f.id, f.component)));
+                }
+                return owners.get(&id).copied();
+            }
+            let mut iter = doc.features.iter();
+            let found = iter.find(|f| f.id == id);
+            left = left.saturating_sub(count - iter.len());
+            found.map(|f| f.component)
+        };
+        for (slot, b) in state.bodies.iter().enumerate() {
+            let owner = doc.model_body_component_with(b, &mut owner_for);
+            bodies.entry(owner).or_default().push(slot);
+        }
+        bodies
     }
 
     fn matches(&self, session: &Session, model: &std::sync::Arc<solidcraft_doc::ModelState>) -> bool {
@@ -396,9 +424,11 @@ impl PlacementIndex {
         let empty = Vec::new();
         let bodies: std::sync::Arc<[OccurrenceBody]> = self
             .bodies
+            .get_or_insert_with(|| Self::source_bodies(&self.doc, &self.state))
             .get(&component)
             .unwrap_or(&empty)
             .iter()
+            .filter_map(|&slot| self.state.bodies.get(slot).map(|b| &b.name))
             .map(|source| OccurrenceBody { source: source.clone(), world: names.name(source, component, path) })
             .collect();
         if self.placed.len() < PLACEMENT_PATHS_CACHED {
@@ -423,9 +453,11 @@ impl PlacementIndex {
         let empty = Vec::new();
         let bodies: std::sync::Arc<[OccurrenceBody]> = self
             .bodies
+            .get_or_insert_with(|| Self::source_bodies(&self.doc, &self.state))
             .get(&component)
             .unwrap_or(&empty)
             .iter()
+            .filter_map(|&slot| self.state.bodies.get(slot).map(|b| &b.name))
             .map(|source| OccurrenceBody { source: source.clone(), world: names.name(&self.doc, source, component, path) })
             .collect();
         if self.placed.len() < PLACEMENT_PATHS_CACHED {
@@ -524,7 +556,7 @@ impl Session {
         for body in &world.bodies {
             gone.remove(&body.name);
         }
-        for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
+        for name in self.doc.features.iter().flat_map(|f| f.stored_body_names()) {
             gone.remove(name);
         }
         self.forget_display_of(&gone);
@@ -543,7 +575,7 @@ impl Session {
         if gone.is_empty() || doc.occurrences.is_empty() {
             return out;
         }
-        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)).collect();
+        let held: std::collections::HashSet<&String> = self.doc.features.iter().flat_map(|f| f.stored_body_names()).collect();
         let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
         for (feature, name) in gone.iter().filter(|(_, name)| !held.contains(name)) {
             by_component.entry(doc.body_component(name, *feature)).or_default().push(name);
@@ -567,13 +599,15 @@ impl Session {
         self.forget_display_of(&gone);
     }
 
-    fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
+    /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
+    pub(crate) fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         if gone.is_empty() {
             return;
         }
         let visibility = &mut self.visibility;
         visibility.hidden_bodies.retain(|n| !gone.contains(n));
         visibility.locked_bodies.retain(|n| !gone.contains(n));
+        self.bodies_hidden_together.retain(|n| !gone.contains(n));
         if let Some(before) = visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
@@ -725,6 +759,7 @@ impl Session {
             .chain(self.visibility.opacity.bodies().keys())
             .chain(self.opacity_base.bodies().keys())
             .chain(self.visibility.locked_bodies.iter())
+            .chain(&self.bodies_hidden_together)
             .chain(self.control_nets.iter().map(|k| &k.body))
             .map(String::as_str)
             .collect();
@@ -754,6 +789,9 @@ impl Session {
             shown.retain_mut(remap);
             before.shown_bodies = shown.into_iter().collect();
         }
+        let mut together: Vec<String> = std::mem::take(&mut self.bodies_hidden_together).into_iter().collect();
+        together.retain_mut(remap);
+        self.bodies_hidden_together = together.into_iter().collect();
         for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
             let mut opacity = (**set).clone();
             opacity.rename_bodies(&names, &destinations);
@@ -764,7 +802,12 @@ impl Session {
         for sel in &mut self.selection {
             let name = match sel {
                 Sel::Body { name } => name,
-                Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } | Sel::CutFace { body, .. } => body,
+                Sel::Face { body, .. }
+                | Sel::Edge { body, .. }
+                | Sel::Vertex { body, .. }
+                | Sel::CutFace { body, .. }
+                | Sel::CutEdge { body, .. }
+                | Sel::CutVertex { body, .. } => body,
                 _ => continue,
             };
             if let Some(new) = names.get(name.as_str()) {
@@ -931,7 +974,8 @@ impl Session {
         }
         let mut moves = self.pending_moves.clone();
         moves.extend(drag.iter().map(|(o, m)| (*o, *m)));
-        self.occurrence_placement_with(path, &moves)
+        // A motion preview can move the parent and pose its inner part in the same frame.
+        self.occurrence_placement_among(path, &moves, &self.shown_poses())
     }
 
     /// Document with uncaptured occurrence positions applied, without changing saved geometry.
@@ -939,12 +983,28 @@ impl Session {
     /// not captured yet, and with the poses a previewed motion shows in place of the design's
     /// own ([`Session::pending_poses`]).
     pub fn placed_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
-        if self.pending_moves.is_empty() && self.pending_poses.is_none() {
+        self.document_with(&self.pending_moves)
+    }
+
+    /// [`Session::placed_document`] with a joint drag's shown frame over it
+    /// ([`Session::drag_moves`]): where [`Session::world_state`] has each placement.
+    pub(crate) fn shown_document(&self) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+        let drag = self.drag_moves();
+        if drag.is_empty() {
+            return self.placed_document();
+        }
+        self.document_with(&self.pending_moves.iter().chain(drag).map(|(o, m)| (*o, *m)).collect())
+    }
+
+    /// The document with the occurrences `moves` where those have them, and the poses a previewed
+    /// motion shows.
+    fn document_with(&self, moves: &std::collections::BTreeMap<u64, Mat>) -> std::borrow::Cow<'_, solidcraft_doc::Document> {
+        if moves.is_empty() && self.pending_poses.is_none() {
             return std::borrow::Cow::Borrowed(&self.doc);
         }
         let mut doc = (*self.doc).clone();
         for o in &mut doc.occurrences {
-            if let Some(transform) = self.pending_moves.get(&o.id) {
+            if let Some(transform) = moves.get(&o.id) {
                 o.transform = *transform;
             }
         }
@@ -953,7 +1013,7 @@ impl Session {
         }
         // A move comes before the pose a flexible occurrence has for the part, as in the world.
         for pose in &mut doc.assembly.poses {
-            if let Some(transform) = self.pending_moves.get(&pose.inner) {
+            if let Some(transform) = moves.get(&pose.inner) {
                 pose.transform = *transform;
             }
         }
@@ -1464,32 +1524,50 @@ impl Session {
             .collect()
     }
 
-    /// Number of placements affected by editing this shared occurrence definition.
+    /// Number of placements affected by editing this shared occurrence definition, capped at
+    /// [`usize::MAX`] as in [`Self::occurrence_id_scope_count`].
     pub fn occurrence_scope_count(&self, path: &[u64]) -> Result<usize> {
         let id = self.occurrence_placement(path)?.occurrence;
         self.occurrence_id_scope_count(id)
     }
 
+    /// How many times this occurrence is placed through its parents. Very large counts saturate
+    /// at [`usize::MAX`] so the Move and Delete warnings still recognise a shared child.
     pub fn occurrence_id_scope_count(&self, id: u64) -> Result<usize> {
+        use std::collections::HashMap;
+
         if !self.doc.occurrences.iter().any(|o| o.id == id) {
             return Err(invalid("no occurrence"));
         }
-        let mut stack = vec![(0, 0usize)];
-        let mut visited = 0;
-        let mut count = 0;
-        while let Some((component, depth)) = stack.pop() {
-            for o in self.doc.occurrences.iter().filter(|o| o.parent == component) {
-                visited += 1;
-                if depth >= 64 || visited > 100_000 {
-                    return Err(invalid("occurrence scope exceeds 64 levels or 100000 placements"));
-                }
-                if o.id == id {
-                    count += 1;
-                }
-                stack.push((o.component, depth + 1));
-            }
+        // Editing affects the stored definition, including copies outside the current history
+        // position. Each placement of a parent contributes one copy of each of its children.
+        let mut children = HashMap::<u64, Vec<_>>::new();
+        for o in &self.doc.occurrences {
+            children.entry(o.parent).or_default().push(o);
         }
-        Ok(count)
+        // Combine paths reaching the same component at the same depth. It can also be reached
+        // at another depth, where the remaining allowance for its descendants is different.
+        let mut parents = HashMap::from([(0, 1usize)]);
+        let mut count = 0usize;
+        for _ in 0..solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            let mut next = HashMap::<u64, usize>::new();
+            for (parent, copies) in parents {
+                for o in children.get(&parent).into_iter().flatten() {
+                    if o.id == id {
+                        count = count.saturating_add(copies);
+                    }
+                    if children.contains_key(&o.component) {
+                        let n = next.entry(o.component).or_default();
+                        *n = n.saturating_add(copies);
+                    }
+                }
+            }
+            if next.is_empty() {
+                return Ok(count);
+            }
+            parents = next;
+        }
+        Err(invalid("occurrence scope exceeds 64 levels"))
     }
 
     /// The hidden joints, folders and bodies of the view, as sets: the browser asks about every
@@ -1534,9 +1612,28 @@ impl Session {
         !self.visibility.hidden_joint_origins.iter().any(|hidden| hidden == name)
     }
 
-    /// Is the joint's glyph drawn: shown itself, in a shown Joints folder?
+    /// Is the joint's glyph drawn: shown itself, with the design's Joints folder shown, and the
+    /// one of the subassembly that owns it?
     pub fn joint_drawn(&self, id: u64) -> bool {
-        self.joint_visible(id) && !self.folder_hidden("c0/joints")
+        if !self.joint_visible(id) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if !self.placed_joints_hidden() {
+            return true;
+        }
+        let owner = self.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&self.doc)).unwrap_or_default();
+        !self.folder_hidden(&Session::joints_folder(&owner))
+    }
+
+    /// The key of the Joints folder of the assembly placed at `path` (the design's own when empty).
+    pub fn joints_folder(path: &[u64]) -> String {
+        format!("{}/joints", Session::folder_scope(path))
+    }
+
+    /// Is the Joints folder of any placement hidden? While none is, no joint's owner has to be
+    /// worked out to know whether the joint is drawn.
+    pub fn placed_joints_hidden(&self) -> bool {
+        self.visibility.hidden_folders.iter().any(|key| key.starts_with("o:") && key.ends_with("/joints"))
     }
 
     /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
@@ -1550,11 +1647,26 @@ impl Session {
         if o.origin.occurrence == 0 {
             return true;
         }
-        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-        // The origin's own placement, not its component's first one (copies hide separately).
+        let Some(path) = self.joint_origin_placement(name) else { return false };
+        self.occurrence_visible(&path) && !self.folder_hidden(&Session::joints_folder(&path))
+    }
+
+    /// Do the Joints folders that hold a named joint origin show: the design's, and that of the
+    /// placement it sits on?
+    pub fn joint_origin_folders_shown(&self, name: &str) -> bool {
+        !self.folder_hidden("c0/joints")
+            && !(self.placed_joints_hidden()
+                && self.joint_origin_placement(name).is_some_and(|path| self.folder_hidden(&Session::joints_folder(&path))))
+    }
+
+    /// The placement a named joint origin sits on: its own, not its component's first one (copies
+    /// hide separately). `None` for one on the design's own bodies.
+    fn joint_origin_placement(&self, name: &str) -> Option<Vec<u64>> {
+        let at = self.doc.assembly.origins.iter().find(|o| o.name == name)?.origin.occurrence;
+        let occ = self.doc.occurrences.iter().find(|x| x.id == at)?;
         let mut path = self.doc.first_path(occ.parent);
         path.push(occ.id);
-        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+        Some(path)
     }
 
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty
@@ -1914,10 +2026,15 @@ impl Session {
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
+        let shown = self.model.state();
         let mut kept: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         let mut plane = plane;
         loop {
             match plane {
+                PlaneRef::Attached { base, attachment } => {
+                    kept.extend(attachment.supporting_bodies(&shown));
+                    plane = base;
+                }
                 PlaneRef::Offset { base, .. }
                 | PlaneRef::ThroughPoint { base, .. }
                 | PlaneRef::AtAngle { base, .. }
@@ -1935,7 +2052,6 @@ impl Session {
         for link in &made.links {
             kept.extend(link.source.bodies());
         }
-        let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
         // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
         // not keep its tools.
@@ -2104,7 +2220,14 @@ impl Session {
         let opacity = self.visibility.opacity.clone();
         let disabled = std::mem::take(&mut self.visibility.disabled_occurrences);
         let mut copies = std::mem::take(&mut self.visibility.hidden_sketch_copies);
-        if hidden.is_empty() && shown.is_empty() && opacity.placements().next().is_none() && disabled.is_empty() && copies.is_empty() {
+        let mut orders = std::mem::take(&mut self.visibility.placement_orders);
+        if hidden.is_empty()
+            && shown.is_empty()
+            && opacity.placements().next().is_none()
+            && disabled.is_empty()
+            && copies.is_empty()
+            && !orders.has_tracked_paths()
+        {
             return;
         }
         let inactive = self.doc.inactive_pattern_occurrences();
@@ -2123,7 +2246,9 @@ impl Session {
             !paths.is_empty() && self.doc.feature(*id).is_some()
         });
         let mut pruned = (*opacity).clone();
+        orders.retain(kept);
         pruned.retain_placements(kept);
+        self.visibility.placement_orders = orders;
         self.visibility.hidden_occurrences = hidden;
         self.visibility.hidden_sketch_copies = copies;
         self.visibility.shown_component_origins = shown;

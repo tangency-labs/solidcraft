@@ -666,7 +666,7 @@ fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
     let (_, got_suffix) = draw(vec![]);
     assert!((got_suffix - 1.235_f32).abs() < 1e-6, "expected 1.235 with suffix, got {got_suffix}");
 
-    // A scaled percentage formatter (`{:.0}%` of `v * 100.0`) must not strip `%` as unscaled.
+    // A value shown in percent (`{:.0}%` of `v * 100.0`) is typed in percent, with or without `%`.
     let ctx_pct = crate::test_support::context();
     let mut scale: f32 = 1.0;
     let mut draw_pct = |events| {
@@ -685,21 +685,23 @@ fn typing_key_by_key_into_f32_stepped_slider_sets_exact_step() {
             });
         });
         output.textures_delta.clear();
-        result.unwrap()
+        (result.unwrap(), scale)
     };
-    let r_pct = draw_pct(vec![]);
+    let (r_pct, _) = draw_pct(vec![]);
     let p_pct = pos2(r_pct.right() - 4.0, r_pct.center().y);
-    for pressed in [true, false] {
-        draw_pct(vec![
-            egui::Event::PointerMoved(p_pct),
-            egui::Event::PointerButton { pos: p_pct, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
-        ]);
+    for (typed, want) in [("100%", 1.0_f32), ("150", 1.5), ("75 %", 0.75), ("300", 2.5)] {
+        for pressed in [true, false] {
+            draw_pct(vec![
+                egui::Event::PointerMoved(p_pct),
+                egui::Event::PointerButton { pos: p_pct, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ]);
+        }
+        draw_pct(vec![]);
+        draw_pct(vec![egui::Event::Text(typed.into())]);
+        draw_pct(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        let (_, got) = draw_pct(vec![]);
+        assert!((got - want).abs() < 1e-6, "typed {typed}: got {got}, expected {want}");
     }
-    draw_pct(vec![]);
-    draw_pct(vec![egui::Event::Text("100%".into())]);
-    draw_pct(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-    draw_pct(vec![]);
-    assert!((scale - 1.0_f32).abs() < 1e-6, "scaled percent suffix must not clamp to max: got {scale}");
 }
 
 /// Dragging a stepped slider pixel by pixel at 100% scale (1 px per point) reaches every
