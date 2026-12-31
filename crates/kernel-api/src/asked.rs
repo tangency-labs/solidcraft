@@ -1052,76 +1052,61 @@ mod tests {
 
     #[test]
     fn concurrent_route_and_registered_do_not_deadlock() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        const CHILD_ENV: &str = "SOLIDCRAFT_ASKED_LOCK_STRESS_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test binary path");
+            let mut child = std::process::Command::new(exe)
+                .args(["--exact", "asked::tests::concurrent_route_and_registered_do_not_deadlock"])
+                .env(CHILD_ENV, "1")
+                .spawn()
+                .expect("spawn deadlock stress child");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let status = loop {
+                if let Some(status) = child.try_wait().expect("poll deadlock stress child") {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("deadlocked/timed out waiting for stress child process");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(status.success(), "stress child failed with status {status}");
+            return;
+        }
 
         let _routing = routing();
-        let stop = Arc::new(AtomicBool::new(false));
-        let done_count = Arc::new(AtomicUsize::new(0));
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-
         let readers_per_side = 4usize;
         let writers = 2usize;
-        let total_threads = readers_per_side * 2 + writers;
         let iters = 20_000usize;
-        let mut handles = Vec::new();
+        let mut handles = Vec::with_capacity(readers_per_side * 2 + writers);
         for _ in 0..readers_per_side {
-            let done = done_count.clone();
-            let stop = stop.clone();
-            let tx = tx.clone();
             handles.push(std::thread::spawn(move || {
                 for _ in 0..iters {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                     let _ = active_for("");
-                }
-                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
-                    let _ = tx.send(());
                 }
             }));
         }
         for _ in 0..readers_per_side {
-            let done = done_count.clone();
-            let stop = stop.clone();
-            let tx = tx.clone();
             handles.push(std::thread::spawn(move || {
                 for _ in 0..iters {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                     let _ = registered();
-                }
-                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
-                    let _ = tx.send(());
+                    let _ = asks(BackendId("probe"));
                 }
             }));
         }
         for _ in 0..writers {
-            let done = done_count.clone();
-            let stop = stop.clone();
-            let tx = tx.clone();
             handles.push(std::thread::spawn(move || {
                 for _ in 0..iters {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                     install(Vec::new(), Route::first(Some("probe")));
-                }
-                if done.fetch_add(1, Ordering::AcqRel) + 1 == total_threads {
-                    let _ = tx.send(());
                 }
             }));
         }
-        drop(tx);
-
-        let completed = rx.recv_timeout(Duration::from_secs(5));
-        if completed.is_err() {
-            stop.store(true, Ordering::Relaxed);
-            panic!("deadlocked/timed out waiting for {}/{} threads", done_count.load(Ordering::Acquire), total_threads);
-        }
         for h in handles {
-            let _ = h.join();
+            h.join().expect("stress worker panicked");
         }
         install(Vec::new(), Route::default());
     }
