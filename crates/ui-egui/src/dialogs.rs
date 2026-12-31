@@ -19329,7 +19329,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         other => {
-            let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, other)
+            // A flange or hem on a side that a Break cut shows an edge on each piece.
+            let on_pieces = solidcraft_engine::doc::picked_on_each_piece(&s.model.state(), &f);
+            let (kind, inputs, extra) = crate::dialogs_sheet::for_feature(app, on_pieces.as_ref().unwrap_or(other))
                 .or_else(|| crate::dialogs_plastic::for_feature(app, other))
                 .or_else(|| crate::dialogs_frame::for_feature(app, &f))
                 .or_else(|| crate::dialogs_end_cap::for_feature(app, other))

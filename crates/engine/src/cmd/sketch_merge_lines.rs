@@ -57,6 +57,9 @@ fn merge_lines(s: &mut Session, p: &Value) -> Result<Value> {
     let ((line, removed, frames), info) = edit(s, p, cmd, true, |sk, doc| {
         let (line, removed) = merge(sk, &ids, cmd)?;
         let frames = frame_sketch.map(|id| follow_frames(doc, id, &line, &removed)).unwrap_or_default();
+        if let Some(id) = frame_sketch {
+            doc.follow_merged_sides(id, &line, &removed);
+        }
         Ok((line, removed, frames))
     })?;
     let reply = MergeLinesResult { line, removed, frames, sketch: info, created: None, param_warnings: Vec::new() };

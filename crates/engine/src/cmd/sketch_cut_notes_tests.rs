@@ -1,5 +1,5 @@
-//! Break and Trim keep the Frame Members on every piece of the line they cut (#42978). Their replies name
-//! the flanges and hems that a cut leaves on one piece of it (#43215), and say nothing where none is.
+//! Break and Trim keep the Frame Members on every piece of the line they cut (#42978), and an edge flange or a
+//! hem on the whole side of its sheet (#43215). Their replies say nothing where nothing is lost.
 
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -498,36 +498,169 @@ fn every_frame_on_the_line_takes_its_pieces() {
     assert!(table.rows.iter().all(|r| r.cells == ["Steel", "Steel"]), "{:?}", table.rows);
 }
 
-/// #43215: an edge flange and a hem run along the piece that keeps the side's id, whether the sketch
-/// is open or not when it is broken.
+/// The lengths of the bends of `Sheet`, sorted, to 0.001 mm.
+fn bends(s: &mut Session) -> Vec<f64> {
+    let flat = run(s, "sheet.flat_pattern", json!({"body": "Sheet"}));
+    let mut lengths: Vec<f64> = flat["bends"].as_array().unwrap().iter().map(|b| (b["length"].as_f64().unwrap() * 1e3).round() / 1e3).collect();
+    lengths.sort_by(f64::total_cmp);
+    lengths
+}
+
+/// What `Sheet` is: its bends, its volume, how many holes its flat has, and the names of its faces.
+fn sheet_as_it_is(s: &mut Session) -> (Vec<f64>, f64, usize, Vec<String>) {
+    let flat = run(s, "sheet.flat_pattern", json!({"body": "Sheet"}));
+    let state = s.model.state();
+    let body = state.body("Sheet").unwrap();
+    let mut names = solidcraft_doc::naming::face_names(body).to_vec();
+    names.sort();
+    let volume = solidcraft_kernel::measure(&body.body).unwrap().volume;
+    (bends(s), volume, flat["cutouts"].as_array().unwrap().len(), names)
+}
+
+fn assert_same_sheet(s: &mut Session, was: &(Vec<f64>, f64, usize, Vec<String>), when: &str) {
+    all_built(s);
+    let now = sheet_as_it_is(s);
+    assert_eq!((&now.0, now.2, &now.3), (&was.0, was.2, &was.3), "{when}");
+    assert!((now.1 - was.1).abs() < 1e-6, "{when}: {} mm3, was {}", now.1, was.1);
+}
+
+/// The features `Lip` to put on the side `r` of the sheet: a flange, one with segments and a height of its own beside
+/// another on the next side, one set back with a second flange on its far edge, and a hem.
+fn lips() -> Vec<(&'static str, Vec<(&'static str, Value)>)> {
+    let segments = json!([{"from": 0, "to": 0.25}, {"from": 0.25, "to": 1, "height": 15}]);
+    vec![
+        ("flange", vec![("sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"}))]),
+        (
+            "segments and a corner",
+            vec![("sheet.flange", json!({"edges": [{"point": [100, 30, 0], "segments": segments}, [50, 60, 0]], "height": 25, "name": "Lip"}))],
+        ),
+        (
+            "set back, with a return",
+            vec![
+                ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "start_setback": 5, "name": "Lip"})),
+                ("sheet.flange", json!({"edges": [[100, 30, -23]], "height": 12, "name": "Return"})),
+            ],
+        ),
+        ("hem", vec![("sheet.hem", json!({"edges": [[100, 30, 0]], "length": 8, "name": "Lip"}))]),
+    ]
+}
+
+/// #43215, with its script: a Break of the side's line changes nothing of the sheet. The bend is as long as it was and
+/// one, the flat has no cut in it, and the faces have the names they had, whether the sketch is open or not when it is
+/// broken, when a piece is broken again, and after the design is saved and opened. Undo and Merge Lines give back the
+/// feature as it was.
 #[test]
-fn a_break_names_the_flange_and_the_hem_on_a_side_of_a_sheet() {
-    for (command, params) in [
-        ("sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"})),
-        ("sheet.hem", json!({"edges": [[100, 30, 0]], "length": 8, "name": "Lip"})),
-    ] {
+fn a_break_leaves_a_flange_or_a_hem_on_the_whole_side() {
+    for (what, steps) in lips() {
         for open in [false, true] {
             let mut s = sheet();
-            run(&mut s, command, params.clone());
+            for (command, params) in &steps {
+                run(&mut s, command, params.clone());
+            }
+            let was = sheet_as_it_is(&mut s);
+            let lip = s.doc.find_feature("Lip").unwrap().clone();
             if open {
                 run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
             }
-            let reply = run(&mut s, "sketch.break", json!({"sketch": "Outline", "curve": "r", "points": [[100, 40]]}));
-            let want = format!("`Lip` stands only on the side drawn by `r`, now 40 mm long (was 60 mm); it does not run along `{}`", added(&reply));
-            assert_eq!(warnings(&reply), [want], "{command}, open: {open}");
+            let reply = break_at(&mut s, "Outline", "r", [100, 40]);
+            assert!(warnings(&reply).is_empty(), "{what}: {reply}");
+            let piece = added(&reply);
             if open {
                 run(&mut s, "sketch.finish", json!({}));
             }
-            let flat = run(&mut s, "sheet.flat_pattern", json!({"body": "Sheet"}));
-            let bends = flat["bends"].as_array().unwrap();
-            assert_eq!(bends.len(), 1, "{flat}");
-            assert!((bends[0]["length"].as_f64().unwrap() - 40.0).abs() < 1e-6, "{command}, open: {open}: {}", bends[0]);
-            // The other piece has no flange: a cut of it is nobody's.
-            let other = added(&reply);
-            let reply = run(&mut s, "sketch.break", json!({"sketch": "Outline", "curve": other, "points": [[100, 50]]}));
-            assert!(warnings(&reply).is_empty(), "{reply}");
+            assert_same_sheet(&mut s, &was, what);
+            let again = added(&break_at(&mut s, "Outline", &piece, [100, 50]));
+            break_at(&mut s, "Outline", "r", [100, 10]);
+            assert_same_sheet(&mut s, &was, &format!("{what}, broken three times"));
+
+            let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for suppressed in [true, false] {
+                run(&mut opened, "timeline.suppress", json!({"feature": "Lip", "suppressed": suppressed}));
+            }
+            assert_same_sheet(&mut opened, &was, &format!("{what}, opened"));
+
+            run(&mut s, "edit.undo", json!({}));
+            assert_same_sheet(&mut s, &was, &format!("{what}, one Break undone"));
+            run(&mut s, "sketch.merge_lines", json!({"sketch": "Outline", "curves": ["r", piece, again]}));
+            assert_same_sheet(&mut s, &was, &format!("{what}, merged"));
+            let now = s.doc.find_feature("Lip").unwrap();
+            assert_eq!((&now.kind, &now.edge_names), (&lip.kind, &lip.edge_names), "{what}");
         }
     }
+}
+
+/// Merged into the other piece, the side has that one's id, and the flange is still on it.
+#[test]
+fn a_flange_follows_its_side_into_the_line_it_is_merged_into() {
+    let mut s = sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"}));
+    let piece = added(&break_at(&mut s, "Outline", "r", [100, 40]));
+    run(&mut s, "sketch.merge_lines", json!({"sketch": "Outline", "curves": [piece, "r"]}));
+    all_built(&s);
+    assert_eq!(bends(&mut s), [60.0]);
+    assert_eq!(s.doc.find_feature("Lip").unwrap().edge_names, [format!("F2:bottom|F2:side:{piece}")]);
+}
+
+/// Pieces that no longer lie in one line, as the point between them was moved, are bent each on its own, as two
+/// edges picked by hand are.
+#[test]
+fn pieces_moved_out_of_line_keep_a_bend_each() {
+    for lip in [json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"}), json!({"edges": [[100, 30, 0]], "length": 8, "name": "Lip"})] {
+        let mut s = sheet();
+        run(&mut s, if lip.get("height").is_some() { "sheet.flange" } else { "sheet.hem" }, lip);
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        let reply = break_at(&mut s, "Outline", "r", [100, 40]);
+        run(&mut s, "sketch.move", json!({"entities": [reply["created"]["points"][0]], "translate": [5, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        all_built(&s);
+        let lengths = bends(&mut s);
+        assert!(lengths.len() == 2 && lengths.iter().sum::<f64>() > 59.0, "{lengths:?}");
+    }
+}
+
+/// Another value changed, the flange stays on the whole side. Its edges sent again say which pieces it stands on: one of
+/// them, or both, which are one bend again.
+#[test]
+fn an_edit_says_which_pieces_a_flange_stands_on() {
+    for (command, size) in [("sheet.flange", "height"), ("sheet.hem", "length")] {
+        let mut s = sheet();
+        run(&mut s, command, json!({"edges": [[100, 30, 0]], (size): 20, "name": "Lip"}));
+        break_at(&mut s, "Outline", "r", [100, 40]);
+        run(&mut s, "timeline.edit", json!({"feature": "Lip", "set": {(size): "18"}}));
+        assert_eq!(bends(&mut s), [60.0], "{command}");
+        for (edges, want) in [(json!([[100, 20, 0]]), 40.0), (json!([[100, 20, 0], [100, 50, 0]]), 20.0 + 40.0), (json!([[100, 50, 0]]), 20.0)] {
+            let mut by_edit = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            run(&mut by_edit, "timeline.edit", json!({"feature": "Lip", "set": {"edges": edges}}));
+            assert_eq!(bends(&mut by_edit), [want], "{command} {edges}");
+            let params = json!({"edges": edges, (size): 18});
+            let mut by_window = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            run(&mut by_window, "timeline.redefine", json!({"feature": "Lip", "command": command, "params": params}));
+            assert_eq!(bends(&mut by_window), [want], "{command} {edges}, redefined");
+        }
+    }
+}
+
+/// A mirrored flange is as long as the side it was copied from.
+#[test]
+fn a_copy_of_a_flange_on_a_broken_side_is_whole() {
+    let mut s = sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 25, "name": "Lip"}));
+    run(&mut s, "solid.mirror", json!({"features": ["Lip"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}));
+    let was = sheet_as_it_is(&mut s);
+    assert_eq!(was.0, [60.0, 60.0]);
+    break_at(&mut s, "Outline", "r", [100, 40]);
+    assert_same_sheet(&mut s, &was, "mirrored");
+}
+
+/// Two edges in one line that were picked by hand stay two bends, as a design saved before has them.
+#[test]
+fn edges_picked_on_both_pieces_stay_two_bends() {
+    let mut s = sheet();
+    break_at(&mut s, "Outline", "r", [100, 40]);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0], [100, 50, 0]], "height": 25, "name": "Lip"}));
+    assert_eq!(bends(&mut s), [20.0, 40.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Lip", "set": {"height": "20"}}));
+    assert_eq!(bends(&mut s), [20.0, 40.0]);
 }
 
 /// Nothing is said where every feature keeps what it had: a line without a member or flange, a

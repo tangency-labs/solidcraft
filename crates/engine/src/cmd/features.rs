@@ -1807,6 +1807,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         Some(old) => (refs, super::edit::sheet_pick_names(old, &kind, names)),
         None => (refs, names),
     };
+    // A side of a sheet that a Break cut is one side still where the edit sends its pieces (#43215).
+    let mut names = names;
+    if let Some(old) = s.redefining.and_then(|id| s.doc.feature(id)) {
+        solidcraft_doc::gather_side_pieces(old, &mut kind, &mut names);
+    }
     // An edge flange's new picks are refused on an edge a corner closes (#34762); an edit keeps
     // how the edges it had are read.
     if matches!(kind, FeatureKind::SheetFlange { .. }) {

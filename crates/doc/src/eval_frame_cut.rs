@@ -533,6 +533,11 @@ fn cut_lines(before: &Sketch, after: &Sketch, cuts: &[(String, Vec<String>)]) ->
     lines
 }
 
+/// [`cut_lines`] as each line with its pieces, for what stands on a line beside frames.
+pub fn cut_pieces(before: &Sketch, after: &Sketch, cuts: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)> {
+    cut_lines(before, after, cuts).into_iter().map(|cut| (cut.line, cut.pieces)).collect()
+}
+
 /// How far along `line` the middle of `piece` lies.
 fn place(before: &Sketch, line: &str, after: &Sketch, piece: &str) -> Option<f64> {
     if let (Some(line), Some(piece)) = (before.curve_index(line), after.curve_index(piece)) {

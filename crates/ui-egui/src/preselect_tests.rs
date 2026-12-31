@@ -4281,6 +4281,47 @@ fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
     assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
 }
 
+/// Edit Feature of a flange or hem on a side that a Break cut (#43215) shows an edge on each piece, and OK keeps the one
+/// bend of 60 along both. With one of the two taken out of the box, the bend runs along the other alone.
+#[test]
+fn a_flange_on_a_broken_side_reopens_on_every_piece() {
+    for (command, size) in [("sheet.flange", "height"), ("sheet.hem", "length")] {
+        for (taken_out, want) in [(None, 60.0), (Some(1), 40.0), (Some(0), 20.0)] {
+            let mut app = app_with(json!([
+                {"command":"sheet.manage_rules","params":{"name":"Plate2","thickness":2,"bend_radius":2,"active":true}},
+                {"command":"sketch.create","params":{"plane":"XY","name":"Outline"}},
+                {"command":"sketch.line","params":{"points":[[0,0],[100,0]],"ids":["b"]}},
+                {"command":"sketch.line","params":{"points":[[100,0],[100,60]],"ids":["r"]}},
+                {"command":"sketch.line","params":{"points":[[100,60],[0,60]],"ids":["t"]}},
+                {"command":"sketch.line","params":{"points":[[0,60],[0,0]],"ids":["l"]}},
+                {"command":"sketch.finish","params":{}},
+                {"command":"sheet.flange","params":{"sketch":"Outline","name":"Base","body_name":"Sheet"}}
+            ]));
+            let mut lip = json!({"edges":[[100,30,0]],"name":"Lip"});
+            lip[size] = json!(15);
+            app.session.execute(command, &lip).unwrap();
+            app.session.execute("sketch.break", &json!({"sketch":"Outline","curve":"r","points":[[100,40]]})).unwrap();
+            let lip = app.session.doc.find_feature("Lip").unwrap().id;
+            let marker = app.session.doc.marker;
+            let before = app.session.doc.feature_index(lip).unwrap();
+            app.session.execute("timeline.roll_to", &json!({"position":before})).unwrap();
+            let mut dialog = crate::dialogs::for_feature(&app, lip, marker).unwrap();
+            let picked = dialog.inputs.iter_mut().find(|input| input.items.iter().any(|item| matches!(item, Sel::Edge { .. }))).unwrap();
+            assert_eq!(picked.items.len(), 2, "{command}: {:?}", picked.items);
+            if let Some(n) = taken_out {
+                picked.items.remove(n);
+            }
+            let sent = apply_commands(&app, &dialog).unwrap().remove(0);
+            assert_eq!(sent.0, "timeline.redefine", "{}", sent.1);
+            app.session.execute("timeline.roll_to", &json!({"position":marker})).unwrap();
+            app.session.execute(&sent.0, &sent.1).unwrap();
+            let flat = app.session.execute("sheet.flat_pattern", &json!({"body":"Sheet"})).unwrap();
+            let bends: Vec<f64> = flat["bends"].as_array().unwrap().iter().filter_map(|b| b["length"].as_f64()).collect();
+            assert!(bends.len() == 1 && (bends[0] - want).abs() < 1e-6, "{command}, without {taken_out:?}: {bends:?}");
+        }
+    }
+}
+
 /// Unstitch takes edges too: a square tube opened along one of its upright edges stays one body.
 /// The body picked beside the edge changes nothing. A face with an edge, or an edge of another
 /// body, is refused. An edit shows the edge again, takes a second one, and faces in their place.

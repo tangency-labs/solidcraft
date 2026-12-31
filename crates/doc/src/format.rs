@@ -3010,6 +3010,7 @@ mod tests {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            runs_on: Vec::new(),
         };
         let saved = |document: &Document| -> Value { serde_json::from_str(&document.to_json()).unwrap() };
         // A flange that follows the rule saves neither key, and a design of format 23 opens as it was.

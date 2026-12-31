@@ -3927,6 +3927,11 @@ pub enum FeatureKind {
         /// designs saved before had it, some with the flange built on that other wall.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         open_picks: Vec<bool>,
+        /// For each of `edges`, by place, the further lines of the sheet's sketch that its side runs on along since a
+        /// Break or Trim cut the line it was drawn by (#43215). The side is bent as one while they lie in one line; a
+        /// piece that no longer does is bent as an edge of its own. Empty for sides that were not cut.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs_on: Vec<Vec<String>>,
     },
     /// A corner shared by two bends, saved by their source-edge identities.
     SheetCornerJoin {
@@ -3947,6 +3952,9 @@ pub enum FeatureKind {
         flip: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
+        /// For each of `edges`, by place, the further lines its side runs on along, as for an edge flange.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs_on: Vec<Vec<String>>,
     },
     /// A perforation field (#732): round holes of `diameter` on a staggered (60°) or square grid of `pitch` over the
     /// whole flat sheet, or inside the closed profiles of `sketch` when it is given, kept `margin` (default: the

@@ -1695,9 +1695,8 @@ pub struct TrimResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
-    /// What the cut took from a feature on the line: an edge flange or hem on the side of a sheet that it left on
-    /// one piece, and a setting or step of a Frame Member that the pieces could not take over. Left out when there
-    /// is none.
+    /// What the cut took from a feature on the line: a setting or step of a Frame Member that the pieces could not
+    /// take over. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
@@ -1723,9 +1722,8 @@ pub struct TrimPathResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
-    /// What the cut took from a feature on the line: an edge flange or hem on the side of a sheet that it left on
-    /// one piece, and a setting or step of a Frame Member that the pieces could not take over. Left out when there
-    /// is none.
+    /// What the cut took from a feature on the line: a setting or step of a Frame Member that the pieces could not
+    /// take over. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
@@ -1750,9 +1748,8 @@ pub struct BreakResult {
     /// no longer follow the pattern's quantity or spacing. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_patterns: Vec<String>,
-    /// What the cut took from a feature on the line: an edge flange or hem on the side of a sheet that it left on
-    /// one piece, and a setting or step of a Frame Member that the pieces could not take over. Left out when there
-    /// is none.
+    /// What the cut took from a feature on the line: a setting or step of a Frame Member that the pieces could not
+    /// take over. Left out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
