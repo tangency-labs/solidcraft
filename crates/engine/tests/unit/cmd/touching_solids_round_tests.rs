@@ -412,6 +412,41 @@ fn a_round_saved_without_a_number_is_found_on_its_piece_of_a_rim() {
     }
 }
 
+/// The same on the rim of a hole that the cut meets in two arcs, where the hole's wall keeps the name
+/// it had before the cut: the name is found by the point. The round goes on over the other arc, so its volume
+/// is the same from either.
+#[test]
+fn a_round_saved_without_a_number_is_found_round_a_hole() {
+    let mut s = crate::session();
+    block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 15, -1], "radius": 6, "height": 22, "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.split_body", json!({"body": "P", "plane": {"origin": [24, 15, 10], "normal": [1.0, 0.0, 0.5]}}));
+    for name in ["P", "P (1)"] {
+        run(&mut s, "surface.unstitch", json!({"body": name}));
+    }
+    let sheets = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["name"].clone()).collect::<Vec<_>>();
+    run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Sewn"}));
+    let arcs: Vec<([f64; 3], String)> = (edges["edges"].as_array().unwrap().iter())
+        .map(|e| ([0, 1, 2].map(|k| e["mid"][k].as_f64().unwrap()), e["name"].as_str().unwrap().to_string()))
+        .filter(|(_, name)| name.starts_with("F2:side|") && name.contains('~'))
+        .collect();
+    assert_eq!(arcs.len(), 2, "{edges}");
+    let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for (mid, name) in &arcs {
+        round(&mut s, *mid, 0.5);
+        let want = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(before - want > 0.1, "{name}: {before} to {want}");
+        let blend = s.doc.features.last().unwrap().id;
+        let unnumbered = name.split('~').next().unwrap().to_string();
+        s.doc_mut().feature_mut(blend).unwrap().edge_names = vec![unnumbered.clone()];
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert_volume(&mut s, want, &unnumbered);
+        run(&mut s, "edit.undo", json!({}));
+        assert_volume(&mut s, before, "without the round");
+    }
+}
+
 /// The same where the round is too large for one of the halves only: the message says that another
 /// solid takes it, and splitting, rounding that one and joining them gives the body it says.
 #[test]
