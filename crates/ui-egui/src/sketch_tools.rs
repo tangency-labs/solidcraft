@@ -377,6 +377,13 @@ pub fn start_hook(app: &mut SolveApp, id: &str) -> bool {
         app.dialog = Some(dialog);
         return false;
     }
+    // A second click turns a Scan Deviation off; the first opens its dialog.
+    if id == crate::scan_deviation::COMMAND && app.session.scan_deviation_asked().is_some() {
+        if app.run(id, json!({"clear": true})).is_ok() {
+            app.set_status(tr!(app, "inspect.status.analysis_off"), false);
+        }
+        return false;
+    }
     // Surface analyses toggle: a second click turns the same one off.
     use solidcraft_engine::SurfaceAnalysis as A;
     let same = match (id, app.session.analysis) {

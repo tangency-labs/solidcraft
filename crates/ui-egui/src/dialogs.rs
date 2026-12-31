@@ -513,6 +513,12 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// The solid takes the mesh body's place.
                 replace_source: bool,
             },
+            /// A scan coloured by its distance to a body or some of its faces (#36509).
+            ScanDeviation {
+                tolerance: String,
+                /// Measure from the body to the scan too.
+                reverse: bool,
+            },
             /// A reduced copy of a mesh, or the reduced mesh in the source's place.
             MeshReduce {
                 mode: usize,
@@ -2046,6 +2052,10 @@ impl Dialog {
             "mesh.convert" => Dialog::new(
                 Kind::MeshConvert { tolerance: crate::length_input::model(&s.doc, 0.05), method: 0, repair: false, replace_source: true },
                 vec![SelInput::new("Mesh body", BODIES, false)],
+            ),
+            crate::scan_deviation::COMMAND => Dialog::new(
+                Kind::ScanDeviation { tolerance: crate::length_input::model(&s.doc, 0.1), reverse: false },
+                vec![SelInput::new("ui.scan_deviation_mesh", BODIES, false), SelInput::new("ui.scan_deviation_body", BODIES | FACES, true)],
             ),
             "mesh.reduce" => Dialog::new(
                 Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), replace_source: false },
@@ -6027,6 +6037,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Midplane { .. } => "MIDPLANE",
         Kind::MeshConvert { .. } => "CONVERT MESH",
         Kind::MeshReduce { .. } => "REDUCE MESH",
+        Kind::ScanDeviation { .. } => "cmd.inspect.scan_deviation",
         Kind::MeshSectionStack { .. } => "SECTION STACK",
         Kind::Construct { title, .. } => title,
         Kind::ConstructAuto { command: "construct.plane", .. } => "cmd.construct.plane",
@@ -10528,6 +10539,7 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Loft { .. }
             | Kind::Sweep { .. }
             | Kind::MeshConvert { .. }
+            | Kind::ScanDeviation { .. }
             | Kind::MeshSectionStack { .. }
             | Kind::Construct { .. }
             | Kind::PathPlane { .. }
@@ -14088,6 +14100,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 params["replace_source"] = json!(false);
             }
             ("mesh.convert", params)
+        }
+        Kind::ScanDeviation { tolerance, reverse } => {
+            (crate::scan_deviation::COMMAND, crate::scan_deviation::dialog_params(sels(d, 0), sels(d, 1), tolerance, *reverse)?)
         }
         Kind::MeshReduce { mode, count, percentage, replace_source } => {
             need(0, "the mesh body")?;

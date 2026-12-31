@@ -305,6 +305,7 @@ pub const SECTIONS: &[Section] = &[
             "contact.check",
             "inspect.overhang",
             "inspect.compare",
+            "inspect.scan_deviation",
             "inspect.socket_reach",
             "inspect.thickness",
         ],

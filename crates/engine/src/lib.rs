@@ -108,6 +108,11 @@ pub use cmd::LinkState;
 pub use cmd::NotKept;
 pub use cmd::OpenSteps;
 pub use cmd::PlaneNow as AnnotationPlaneNow;
+pub use cmd::ScanAsked;
+pub use cmd::ScanDeviationJob;
+pub use cmd::ScanMap;
+pub use cmd::ScanStanding;
+pub use cmd::ScanVertex;
 pub use cmd::ThicknessJob;
 pub use cmd::addition;
 pub use cmd::annotation_plane_now;
@@ -2439,6 +2444,9 @@ pub struct Session {
     /// expressions (text), so they follow the parameters they name
     /// ([`Session::follow_thickness_limits`]); `None` for a number or no limit.
     pub(crate) thickness_limits: [Option<String>; 3],
+    /// The scan a Scan Deviation colours and what it measured ([`Session::scan_deviation_on`]).
+    /// View state: not part of the design and not an undo step.
+    pub(crate) scan_map: cmd::scan_deviation::ScanMapView,
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -2755,6 +2763,10 @@ pub enum SurfaceAnalysis {
         #[serde(default)]
         edge_margin: f64,
     },
+    /// Scan Deviation: colour a scan by its vertices' distances to a body
+    /// ([`Session::scan_deviation_on`]): one middle colour up to `tolerance`, then even steps to
+    /// `end` (mm), or to the largest distance ([`Session::scan_deviation_end`]).
+    Deviation { tolerance: f64, end: Option<f64> },
 }
 
 /// One plane of a Section Analysis: what lies on its normal's side is hidden, whatever the other
@@ -3158,6 +3170,8 @@ pub struct InspectState {
     pub surface_types: bool,
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
+    /// The bodies of a Scan Deviation, as `analysis` shows it.
+    scan: Option<cmd::scan_deviation::ScanAsk>,
     pub continuity: Vec<ContinuitySeam>,
     pub isocurves: Vec<IsoPick>,
     pub control_nets: Vec<NetPick>,
@@ -3174,6 +3188,7 @@ impl Session {
             surface_types: self.surface_types,
             section: self.section_state(),
             analysis: self.analysis,
+            scan: self.scan_ask().cloned(),
             continuity: self.continuity.clone(),
             isocurves: self.isocurves.clone(),
             control_nets: self.control_nets.clone(),
@@ -3195,6 +3210,7 @@ impl Session {
             self.sync_section_sources();
         }
         self.analysis = state.analysis;
+        self.scan_map.show(state.scan);
         // Requested analysis survives an edit; sampled world geometry does not.
         self.continuity = if current { state.continuity } else { Vec::new() };
         self.isocurves = state.isocurves;
@@ -3225,6 +3241,8 @@ impl SurfaceAnalysis {
             SurfaceAnalysis::Thickness { min, max, focus, .. } => {
                 M::Thickness { low: -thickness_far(min, max), high: -min, clip_low: max.is_some(), focus }
             }
+            // Until an end is fitted nothing is coloured, so where it is means nothing.
+            SurfaceAnalysis::Deviation { tolerance, end } => M::Deviation { tolerance, end: end.unwrap_or(2.0 * tolerance) },
         }
     }
 }
@@ -3761,6 +3779,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            scan_map: Default::default(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -8702,6 +8721,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            scan_map: Default::default(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,
@@ -8815,6 +8835,7 @@ impl Session {
         copy.thickness = Arc::new(std::sync::Mutex::new(kept));
         copy.thickness_request = self.thickness_request;
         copy.thickness_limits.clone_from(&self.thickness_limits);
+        copy.scan_map = self.scan_map.clone();
         copy.section_hatch = self.section_hatch;
         copy.isocurves.clone_from(&self.isocurves);
         copy.surface_types = self.surface_types;
@@ -9019,6 +9040,7 @@ impl Session {
             thickness_kept_count: Default::default(),
             thickness_request: 0,
             thickness_limits: [None, None, None],
+            scan_map: Default::default(),
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,

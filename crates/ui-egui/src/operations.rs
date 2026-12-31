@@ -120,6 +120,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Scan Deviation measuring beside the window.
+    ScanDeviation,
     /// A Motion Study step solving beside the window.
     MotionStudy,
     /// Check Drawing checking beside the window.
@@ -256,6 +258,16 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             cancelling: m.job.progress.is_cancelled(),
             cancel: Some(Cancel::Thickness),
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // A Scan Deviation measuring, one step a vertex.
+    if let Some(m) = &app.scan_measuring {
+        rows.push(Row {
+            steps: Some(m.job.steps()),
+            completed: true,
+            cancelling: m.job.progress.is_cancelled(),
+            cancel: Some(Cancel::ScanDeviation),
+            ..Row::new(crate::scan_deviation::key(m), command_name(crate::scan_deviation::COMMAND))
         });
     }
     // A Motion Study step solving: the step of how many, once it has taken long enough to show.
@@ -560,6 +572,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check, and the scan stays without colours until it is asked for again.
+        Cancel::ScanDeviation => {
+            if !crate::scan_deviation::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }

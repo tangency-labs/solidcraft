@@ -4298,8 +4298,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 if app.dialog.is_some() || app.pending_feature_edit.is_some() {
                     crate::dialogs::escape(app);
-                } else if crate::thickness_job::cancel(app) {
-                    // A Thickness analysis measuring beside the window stops (T-4815), once
+                } else if crate::thickness_job::cancel(app) || crate::scan_deviation::cancel(app) {
+                    // A Thickness analysis or a Scan Deviation measuring beside the window stops (T-4815), once
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
                 } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
@@ -11381,7 +11381,8 @@ mod persistent_ribbon_tests {
         let mut h = harness();
         h.app.session.execute("inspect.section", &json!({"plane":"YZ","at":3})).unwrap();
         let cut = h.app.session.section.clone();
-        for id in PERSISTENT_COMMANDS.iter().copied().filter(|id| *id != "inspect.section") {
+        // A Scan Deviation needs its two bodies (`scan_deviation_tests`).
+        for id in PERSISTENT_COMMANDS.iter().copied().filter(|id| !matches!(*id, "inspect.section" | "inspect.scan_deviation")) {
             h.app.session.execute(id, &json!({})).unwrap();
             let before = h.app.session.status_items();
             h.app.session.execute("view.status_items", &json!({})).unwrap();

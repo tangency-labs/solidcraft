@@ -76,6 +76,7 @@ pub(crate) fn primary(effect: &StatusItem) -> &'static str {
         StatusSetting::Accessibility { .. } => "direction",
         StatusSetting::Curvature { .. } => "radius",
         StatusSetting::Thickness { .. } => "min",
+        StatusSetting::Deviation { .. } => "tolerance",
         StatusSetting::Section { .. } => "offset",
         StatusSetting::Continuity { .. } => "record",
         StatusSetting::Isolate { .. } => "show",
@@ -119,6 +120,7 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
             details.caption = Some(tr(msg!("ui.details_curvature_caption")));
             details.settings.push(field("radius", "ui.details_radius", length(app, radius_mm)));
         }
+        StatusSetting::Deviation { tolerance_mm, end_mm } => crate::scan_deviation::describe(app, tolerance_mm, end_mm, &mut details),
         StatusSetting::Thickness { min_mm, max_mm, method, focus, edge_margin_mm } => {
             details.caption = Some(match method {
                 solidcraft_engine::ThicknessMethod::Ray => tr(msg!("ui.details_thickness_caption")),
@@ -394,6 +396,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         }
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
+        StatusSetting::Deviation { tolerance_mm, end_mm } => crate::scan_deviation::edit_params(app, tolerance_mm, end_mm, id, value),
         // Lengths in mm, said so: a bare number would be read in the design's unit.
         StatusSetting::Thickness { min_mm, max_mm, method, focus, edge_margin_mm } => {
             let min = if id == "min" { scalar(value)? } else { min_mm };

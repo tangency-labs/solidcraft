@@ -640,7 +640,7 @@ fn requeue_held(held: &mut std::collections::VecDeque<ControlRequest>, req: Cont
 
 /// Engine commands that only read the design or the open documents.
 /// Commands that mutate session/view state (`inspect.interference` via `exclude_pairs`,
-/// `inspect.thickness`, `inspect.draft`, `inspect.curvature_comb`, `inspect.curvature_map`,
+/// `inspect.thickness`, `inspect.scan_deviation`, `inspect.draft`, `inspect.curvature_comb`, `inspect.curvature_map`,
 /// `inspect.compare` with `color`), write files (`inspect.compare_picture`), scan disk
 /// (`inspect.where_used`), or run heavy geometry checks with caches (`inspect.clearance`) are
 /// intentionally excluded.

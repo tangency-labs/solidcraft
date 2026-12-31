@@ -31,6 +31,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.environment_map", "turns a surface analysis on in the view"),
     ("inspect.isocurve", "shows isocurves in the view"),
     ("inspect.overhang", "turns a surface analysis on in the view"),
+    ("inspect.scan_deviation", "colours a scan in the view, measured by the app's own worker"),
     ("inspect.section", "cuts the view with a section"),
     ("inspect.section.delete", "deletes a saved section view"),
     ("inspect.section.rename", "renames a saved section view"),

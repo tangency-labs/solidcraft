@@ -32,6 +32,7 @@ pub const PERSISTENT_COMMANDS: &[&str] = &[
     "inspect.draft",
     "inspect.environment_map",
     "inspect.overhang",
+    "inspect.scan_deviation",
     "inspect.section",
     "inspect.thickness",
     "inspect.zebra",

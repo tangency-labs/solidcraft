@@ -56,7 +56,12 @@ pub(crate) struct OverhangPlate {
 impl Session {
     /// The requested surface shading with the current geometry it needs.
     pub fn analysis_mode(&self) -> Option<AnalysisMode> {
-        let mode = self.analysis?.mode();
+        let mode = match self.analysis? {
+            crate::SurfaceAnalysis::Deviation { tolerance, .. } => {
+                crate::SurfaceAnalysis::Deviation { tolerance, end: self.scan_deviation_end() }.mode()
+            }
+            analysis => analysis.mode(),
+        };
         let AnalysisMode::Overhang { direction, angle, .. } = mode else { return Some(mode) };
         Some(AnalysisMode::Overhang { direction, angle, plate_level: self.overhang_plate_level(direction) })
     }
@@ -1781,9 +1786,11 @@ fn build_scene(
             .then(|| s.thickness_map(body))
             .flatten()
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
-        let (drawn_mesh, values) = match thickness {
-            Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
-            None => (Arc::clone(&mesh), None),
+        let scan = if preview.is_some() { None } else { s.scan_deviation_on(&body.name) };
+        let (drawn_mesh, values) = match (thickness, scan) {
+            (Some(m), _) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            (None, Some(m)) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            (None, None) => (Arc::clone(&mesh), None),
         };
         let turns = brushed_turns(&body.body, finish.as_ref(), &face_colors);
         sc.meshes.push(SceneMesh {
