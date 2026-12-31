@@ -3124,9 +3124,14 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
         .collect();
     let marker = if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) {
         // The solve moved each part's start along with it. The marker records that move, so a
-        // part an earlier marker placed starts where it did, or the move would count twice.
-        for o in s.doc_mut().occurrences.iter_mut().filter(|o| moved.iter().any(|(id, _)| *id == o.id)) {
-            o.base_transform = starts.get(&o.id).copied();
+        // part an earlier marker placed starts where it did, or the move would count twice. A move
+        // a marker can't record stays in the start, or it would be kept nowhere.
+        for (id, was) in &moved {
+            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)
+                && crate::occurrences::captured_delta_move(*id, was, &o.transform).is_some()
+            {
+                o.base_transform = starts.get(id).copied();
+            }
         }
         super::component::capture_now(s, &moved, &[id], &[id])?
     } else {
