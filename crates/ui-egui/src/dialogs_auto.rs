@@ -211,7 +211,7 @@ pub(super) fn for_edit(d: &mut Dialog) {
     if !solidcraft_engine::cmd::is_construct_tool(tool) || !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
         return;
     }
-    let picks = d.items();
+    let picks = placed_picks(d);
     let saved = carried(d).1;
     d.auto = Some(Auto { tool, placed: picks.clone(), picks, dirty: false, asked: Some(method), saved, kept: KeptMethods::default() });
 }
@@ -237,6 +237,8 @@ fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
             if reference.as_ref().is_some_and(fixed) {
                 continue;
             }
+            // `{saved: id}` is the edited feature's own plane, which no other method has.
+            let reference = reference.filter(|r| r.get("saved").is_none());
             picks.push(sel.clone());
             if let Some(reference) = reference {
                 saved.push((sel.clone(), reference));
@@ -244,6 +246,13 @@ fn carried(d: &Dialog) -> (Vec<Sel>, Vec<(Sel, Value)>) {
         }
     }
     (picks, saved)
+}
+
+/// The picks of `d` that say what it is built on: all but those that only show a fixed point or plane.
+fn placed_picks(d: &Dialog) -> Vec<Sel> {
+    let shows_fixed = |i: usize| super::stored_input_reference_key(d, i).and_then(|key| d.extra.get(key)).is_some_and(fixed);
+    let rows = d.inputs.iter().take(d.support_count()).enumerate();
+    rows.filter(|(i, input)| input.multi || !shows_fixed(*i)).flat_map(|(_, input)| input.items.iter().cloned()).collect()
 }
 
 /// Whether a saved reference is a fixed point or plane: a place, not a reference to anything.
@@ -320,7 +329,7 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         return;
     }
     // Local frame references never choose the plane construction method.
-    let items: Vec<_> = d.inputs.iter().take(d.support_count()).flat_map(|i| i.items.iter().cloned()).collect();
+    let items = placed_picks(d);
     if !a.dirty && items == a.placed {
         return;
     }
@@ -497,7 +506,7 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     if let Some(w) = was.filter(|w| w.command() != d.command()) {
         kept.keep(w);
     }
-    d.auto = Some(Auto { tool, placed: d.items(), picks, dirty: false, asked, saved, kept });
+    d.auto = Some(Auto { tool, placed: placed_picks(&d), picks, dirty: false, asked, saved, kept });
     d
 }
 

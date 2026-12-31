@@ -2916,6 +2916,8 @@ fn map_local_with_input(
                             .collect(),
                     )
                 }),
+                // The plane an edited feature holds is in its own frame already.
+                HerePlane if v.get("saved").is_some() => None,
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;

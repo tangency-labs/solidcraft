@@ -11579,6 +11579,69 @@ fn boundary_fill_keeps_every_cell_unticked_when_the_tools_change() {
     assert_eq!(ticks, [false; 3]);
 }
 
+/// #44890: an Offset Plane and a Mirror on a face of a moved part, with another part that has the same
+/// face in its own frame. OK, unchanged or with another distance, keeps the plane saved as it is; a
+/// face picked again on the other part replaces it.
+#[test]
+fn offset_planes_and_mirrors_keep_their_face_when_edited() {
+    use crate::dialogs::{Kind, apply_commands};
+    use solidcraft_engine::doc::{FeatureKind, PlaneRef};
+    let made = [
+        ("construct.plane.offset", json!({"base": {"face": [20, 15, 20]}, "offset": 5, "name": "Edited"})),
+        ("solid.mirror", json!({"bodies": ["Body2"], "plane": {"face": [40, 15, 10]}, "name": "Edited"})),
+    ];
+    let moves =
+        [json!({"translate": [0, 0, 5]}), json!({"translate": [0, 0, 20]}), json!({"translate": [0, 300, 0], "axis": [0, 0, 1], "angle": "90 deg"})];
+    for (command, params) in &made {
+        for to in &moves {
+            let mut to = to.clone();
+            to["occurrence"] = json!("Second:1");
+            let part = |name: &str| {
+                [
+                    json!({"command":"component.activate","params":{"component":"root"}}),
+                    json!({"command":"component.create","params":{"name":name,"grounded":false}}),
+                    json!({"command":"solid.box","params":{"length":40,"width":30,"height":20,"operation":"new"}}),
+                ]
+            };
+            let mut steps = part("First").to_vec();
+            steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+            steps.push(json!({"command":"occurrence.move","params":{"occurrence":"First:1","translate":[500,0,0]}}));
+            steps.extend(part("Second"));
+            steps.push(json!({"command":command,"params":params}));
+            steps.push(json!({"command":"component.activate","params":{"component":"root"}}));
+            steps.push(json!({"command":"occurrence.move","params":to}));
+            let mut app = app_with(serde_json::Value::Array(steps));
+            let id = app.session.doc.find_feature("Edited").unwrap().id;
+            let what = format!("{command} {to}");
+            let held = |app: &crate::SolveApp| match &app.session.doc.feature(id).unwrap().kind {
+                FeatureKind::ConstructionPlane { plane: PlaneRef::Offset { base, distance } } => ((**base).clone(), distance.as_str().to_string()),
+                FeatureKind::Mirror { plane, .. } => (plane.clone(), String::new()),
+                other => panic!("{what}: {other:?}"),
+            };
+            let ok = |app: &mut crate::SolveApp, d: &crate::dialogs::Dialog| {
+                let (redefine, params) = apply_commands(app, d).unwrap().remove(0);
+                app.session.execute(&redefine, &params).unwrap();
+                assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{what}");
+            };
+            let before = held(&app);
+            assert!(matches!(before.0, PlaneRef::Face { .. }), "{what}: {before:?}");
+            let mut d = crate::dialogs::for_feature(&app, id, None).unwrap();
+            ok(&mut app, &d);
+            assert!(held(&app) == before, "{what} unchanged: {before:?} -> {:?}", held(&app));
+            if let Kind::OffsetPlane { offset } = &mut d.kind {
+                *offset = "8 mm".into();
+                ok(&mut app, &d);
+                assert!(held(&app).0 == before.0 && held(&app).1 != before.1, "{what} another distance: {:?}", held(&app));
+            }
+            let row = usize::from(*command == "solid.mirror");
+            let at = if row == 0 { Vec3::new(520.0, 15.0, 20.0) } else { Vec3::new(540.0, 15.0, 10.0) };
+            d.inputs[row].items = vec![crate::dialogs::face_sel(&app.session, at).unwrap()];
+            ok(&mut app, &d);
+            assert!(held(&app).0 != before.0, "{what}: the face picked now");
+        }
+    }
+}
+
 /// #44890: a Midplane and a Tangent Plane on a moved part, with another part that has the same faces
 /// in its own frame and stands elsewhere. OK, unchanged or with another angle, keeps the faces they
 /// were made from, and a new pick replaces the one it is made for.
