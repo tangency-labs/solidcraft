@@ -482,7 +482,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
 #[test]
 fn a_jogged_radius_starts_near_its_arc() {
     let m = 120.0 * FRAC_1_SQRT_2;
-    let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false }, 10.0, TextPlace::Centred);
+    let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, 10.0, TextPlace::Centred);
     for points in [[[0.0, 0.0], [120.0, 0.0], [m, m], [0.0, 120.0]], [[0.0, 0.0], [0.0, 120.0], [m, m], [120.0, 0.0]]] {
         let resolved = read(&points, "R120.00");
         for (far, room) in [(150.0, false), (115.0, false), (90.0, true), (40.0, true)] {
@@ -515,9 +515,10 @@ fn a_jogged_radius_starts_near_its_arc() {
         }
     }
     // One no longer than the jogged line, and a diameter, keep their straight line.
-    for (kind, r) in
-        [(DimensionKind::Radial { edge: edge(), diameter: false }, 18.0), (DimensionKind::Radial { edge: edge(), diameter: true }, 120.0)]
-    {
+    for (kind, r) in [
+        (DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, 18.0),
+        (DimensionKind::Radial { edge: edge(), diameter: true, linear: None }, 120.0),
+    ] {
         let resolved = read(&[[0.0, 0.0], [r, 0.0], [-r, 0.0], [r, 0.0]], "R");
         let mut d = dimension(kind, 10.0, TextPlace::Centred);
         let straight = laid(&d, &resolved, &view_at("1:1")).unwrap().layout;
@@ -531,7 +532,7 @@ fn a_jogged_radius_starts_near_its_arc() {
 /// the straight one's arrow is on the arc's extension.
 #[test]
 fn a_jogged_radius_keeps_its_arrow_on_a_narrow_arc() {
-    let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false }, 10.0, TextPlace::Centred);
+    let mut d = dimension(DimensionKind::Radial { edge: edge(), diameter: false, linear: None }, 10.0, TextPlace::Centred);
     for (radius, wide, far) in [(150.0_f64, 9.2_f64, 120.0_f64), (150.0, 13.1, 60.0), (80.0, 11.2, 50.0), (150.0, 40.0, 60.0)] {
         let half = wide / 2.0 / radius;
         let at = |angle: f64| [radius * angle.det_cos(), radius * angle.det_sin()];
