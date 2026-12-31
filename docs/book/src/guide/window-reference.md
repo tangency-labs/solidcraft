@@ -169,6 +169,11 @@ The view you restored last is marked. A dimension, frame or datum you add now jo
 also after you turned the model. Restore a view without PMI or a standard one to add an item to no view.
 PMI that no view shows is listed under **Not in a View**, below the views.
 
+To set an annotation plane back or lay it on another plane or face, right-click it in the Annotations folder
+and choose **Edit Plane**. Everything on it goes with it. A dimension reads what its plane sees, so a place
+where one would change its value is refused, and the message names the dimension. To put one datum or frame on
+another plane, right-click it and choose **Move to Plane**.
+
 A view only points at its PMI. Two views can show the same dimension, a change to it shows in both,
 and deleting a view deletes no PMI. Notes, weld symbols and sections are not part of it and stay as they
 are. To show again what a view left out, use **Show Dimensions**, **Show Frames** or **Show Datums** in the
