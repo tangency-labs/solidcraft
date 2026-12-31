@@ -152,3 +152,25 @@ fn a_wall_named_by_its_place_in_a_stitch_of_0_73_0_is_the_same_wall() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "10 mm"}));
     holds(&mut s, 10.0, "and changed back");
 }
+
+/// Two blocks that share a wall, 30 x 20 x h and beside it 20 x 20 x 2h, stitched by 0.73.0 with h = 10.
+/// In one design both tops are then opened by a Shell of 1, in the other the higher top is moved out
+/// by 2. Each still finds its faces when the height changes.
+/// Shell: (600 h - 28 * 18 (h - 1)) + (800 h - 18 * 18 (2h - 1)), 3308 with h = 10. Moved: 1400 h + 800.
+#[test]
+fn a_shell_and_a_moved_face_on_a_stitch_of_0_73_0_follow_a_changed_height() {
+    let shelled = |h: f64| 600.0 * h - 504.0 * (h - 1.0) + 800.0 * h - 324.0 * (2.0 * h - 1.0);
+    let moved = |h: f64| 1400.0 * h + 800.0;
+    for (file, want) in [("shelled", &shelled as &dyn Fn(f64) -> f64), ("top-moved", &moved)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("src/tests/fixtures/stitched-step-{file}-0.73.0.sc"));
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.settle_recheck(true);
+        for h in [10.0, 10.5, 14.0] {
+            run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let got = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!(m["body_count"].as_u64() == Some(1) && rel(got, want(h)) < 1e-9, "{file}, {h}: {got} against {}", want(h));
+        }
+    }
+}
