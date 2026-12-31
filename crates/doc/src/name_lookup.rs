@@ -137,18 +137,21 @@ impl BodyEdges {
 
 /// The point that stands on `b` for the edge `hit`, found by its name for a pick at `near`: the hit's
 /// own, but never a corner of that edge. A change can leave the old point where two edges meet, and
-/// there it picks either (#38231), so the edge's middle stands for it.
-pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3) -> Vec3 {
+/// there it picks either (#38231), so the edge's middle stands for it. An edge between two faces gets
+/// its middle only with `between_faces` (#45351).
+pub(crate) fn off_corners(b: &ModelBody, hit: &EdgeHit, near: Vec3, between_faces: bool) -> Vec3 {
     let topology = b.body.topology();
-    // Only a free edge: at a seam's end the point stands for the free edge it meets there.
+    // Not a seam, whose uses are all on one face: at its end the point stands for the free edge it
+    // meets there.
     let free = topology.edge_uses(hit.edge).into_iter().flatten().count() == 1;
+    let own = free || (between_faces && topology.edge_faces(hit.edge).len() > 1);
     // A closed edge's ends are its seam, which no other edge of it meets.
     let open = || {
         let ends = topology.edge_vertices(hit.edge);
         ends.and_then(|[first, last]| Some(b.body.vertex_point(first as usize)?.dist(b.body.vertex_point(last as usize)?)))
             .is_some_and(|apart| apart > pick_reach(b))
     };
-    if hit.on_point && free && open() && !clear_of_ends(b, hit.edge, near) {
+    if hit.on_point && own && open() && !clear_of_ends(b, hit.edge, near) {
         return LookupEdges::of(b).middle(hit.edge).unwrap_or(hit.point);
     }
     hit.point
