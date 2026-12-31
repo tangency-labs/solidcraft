@@ -1,6 +1,7 @@
 //! Curve queries as data: where a curve is nearest a point or a ray ([`CurvePoint`],
-//! [`CurveRayPoint`]), where two curves cross ([`Crossing`]), where a curve meets a plane
-//! ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
+//! [`CurveRayPoint`]), where two curves cross ([`Crossing`]), where a curve meets another, a plane
+//! or a face ([`Meets`]) and which of those places was chosen ([`KeptMeet`]), where a curve lies in
+//! a plane ([`PlaneSection`], [`PlanePart`]), what an imported cubic Bézier stands as ([`CubicStanding`],
 //! [`CubicPiece`]) and what a fit spline's bounds certify ([`FitSplineBounds`]). Plain data: the
 //! queries themselves are the kernel's, through solidcore-ops' `curve` and `curve_fit`.
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,60 @@ pub struct Crossing {
     /// The second curve's point there: `on_a` within the tolerance in space; as seen along a
     /// direction, the point the second curve passes behind or in front of it.
     pub on_b: [f64; 3],
+}
+
+/// A place where a curve crosses or touches another curve, a plane or a face.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Meet {
+    /// The first curve's point there.
+    pub at: Vec3,
+    /// The first curve's unit tangent there, the way it runs.
+    pub along: Vec3,
+    /// The second curve's unit tangent there, or the unit normal of the plane or the face (out
+    /// of its body); zero where a face has none (the tip of a cone).
+    pub across: Vec3,
+    /// Whether they touch there without crossing, to within the angle the model's tolerance
+    /// leaves open at a touch.
+    pub touch: bool,
+}
+
+/// Where a curve meets another curve, a plane or a face.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Meets {
+    /// The places where they cross or touch, in order along the first curve.
+    pub points: Vec<Meet>,
+    /// The two ends of each stretch along which the first curve runs in the other one.
+    pub shared: Vec<[Vec3; 2]>,
+    /// Whether [`Meet::across`] is a normal (a plane or a face), not a second curve's tangent.
+    pub on_surface: bool,
+    /// Whether the first curve closes on itself, so its order starts anywhere along it.
+    pub closed: bool,
+    /// The sides the first curve and what it meets lie to, by which a turned curve is told from
+    /// one that was not: the unit normal of the plane a curve lies in, or of the plane that is
+    /// met. Zero where there is none. An intersection leaves both zero: who picked the curves
+    /// knows their planes.
+    pub facing: [Vec3; 2],
+    /// Whether the two can meet at one place only (two lines, or a line and a plane), so that the
+    /// place where they meet is always the same one.
+    pub once: bool,
+}
+
+/// One chosen place of a [`Meets`], as it is saved to be found again after the curves change.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct KeptMeet {
+    /// Where it was when it was chosen.
+    pub at: Vec3,
+    /// [`Meet::along`] there.
+    pub along: Vec3,
+    /// [`Meet::across`] there.
+    pub across: Vec3,
+    /// Its place, from 0, among the `of` places that cross the same way (a touch counts with
+    /// them), in order along the first curve.
+    pub place: usize,
+    /// How many crossed the same way.
+    pub of: usize,
+    /// [`Meets::facing`] when it was chosen.
+    pub facing: [Vec3; 2],
 }
 
 /// Where a curve meets a plane.

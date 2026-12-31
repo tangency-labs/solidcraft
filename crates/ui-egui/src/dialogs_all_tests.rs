@@ -6928,7 +6928,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
     ///   Plane's Line, the two edges of Plane Through Two Edges, and the axis of Plane Through Axis
     ///   and Point, which takes any sketch curve.
     /// - The Line of Plane Square to Line and Rotate Member's Parallel To take any sketch curve too.
-    /// - Axis Perpendicular to Face takes a curved face, at the point picked beside it.
+    /// - Axis Perpendicular to Face takes a curved face, at the point picked beside it, and Point at
+    ///   Edge and Plane one that the edge crosses.
     /// - Align Scan finds a direction or a plane through several points as well.
     /// - A sketch pattern's directions are lines of the sketch being edited.
     /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
@@ -6936,7 +6937,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// - Section Analysis takes axes, edges and points as well, and works its plane out of them.
     /// - Align's sides take no component for bodies, which follow a frame on their own component
     ///   only, and no sketch point for components.
-    const EXCEPTIONS: [&str; 19] = [
+    const EXCEPTIONS: [&str; 20] = [
         "construct.axis.edge: Edge",
         "construct.axis.normal_to_face: Face or plane",
         "construct.plane.axis_point: Axis",
@@ -6944,6 +6945,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         "construct.plane.square_to_line: Line",
         "construct.plane.two_edges: First edge",
         "construct.plane.two_edges: Second edge",
+        "construct.point.edge_plane: Face or plane",
         "frame.rotate_member: ui.rotate_member.parallel_to",
         "inspect.section: Plane",
         "occurrence.align, frames: From",
@@ -7024,7 +7026,6 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "construct.plane.offset: Plane",
             "construct.plane.perpendicular: Plane",
             "construct.plane.tangent: Reference plane",
-            "construct.point.edge_plane: Plane",
             "construct.point.three_planes: First plane",
             "construct.point.three_planes: Second plane",
             "construct.point.three_planes: Third plane",

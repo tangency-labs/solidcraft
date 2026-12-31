@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.construct_crossing": "Crossing",
+    "ui.construct_crossing.gone": "The chosen one is gone",
+    "ui.construct_crossing.lines": "Closest point of the lines",
+    "ui.construct_crossing.place": "{place} of {count}"
+  },
+  "ar": {
+    "ui.construct_crossing": "نقطة التقاطع",
+    "ui.construct_crossing.gone": "لم تعد النقطة المختارة موجودة",
+    "ui.construct_crossing.lines": "أقرب نقطة بين الخطين",
+    "ui.construct_crossing.place": "{place} من {count}"
+  },
+  "de": {
+    "ui.construct_crossing": "Schnittpunkt",
+    "ui.construct_crossing.gone": "Der gewählte ist entfallen",
+    "ui.construct_crossing.lines": "Nächster Punkt der Linien",
+    "ui.construct_crossing.place": "{place} von {count}"
+  },
+  "he": {
+    "ui.construct_crossing": "נקודת חיתוך",
+    "ui.construct_crossing.gone": "הנקודה שנבחרה כבר לא קיימת",
+    "ui.construct_crossing.lines": "הנקודה הקרובה ביותר בין הקווים",
+    "ui.construct_crossing.place": "{place} מתוך {count}"
+  },
+  "ja": {
+    "ui.construct_crossing": "交点",
+    "ui.construct_crossing.gone": "選択した交点はなくなりました",
+    "ui.construct_crossing.lines": "2直線の最接近点",
+    "ui.construct_crossing.place": "{place} / {count}"
+  },
+  "ko": {
+    "ui.construct_crossing": "교차점",
+    "ui.construct_crossing.gone": "선택한 교차점이 없어졌습니다",
+    "ui.construct_crossing.lines": "두 선의 최근접점",
+    "ui.construct_crossing.place": "{place}/{count}"
+  },
+  "vi": {
+    "ui.construct_crossing": "Giao điểm",
+    "ui.construct_crossing.gone": "Giao điểm đã chọn không còn nữa",
+    "ui.construct_crossing.lines": "Điểm gần nhất giữa hai đường",
+    "ui.construct_crossing.place": "{place} trên {count}"
+  },
+  "zh": {
+    "ui.construct_crossing": "交点",
+    "ui.construct_crossing.gone": "所选交点已不存在",
+    "ui.construct_crossing.lines": "两条直线的最近点",
+    "ui.construct_crossing.place": "第 {place} 个，共 {count} 个"
+  }
+}

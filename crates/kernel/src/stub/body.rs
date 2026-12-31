@@ -1110,6 +1110,18 @@ impl Body {
         refused("face normal")
     }
 
+    /// Where the curve of `pieces` crosses or touches face `face_index`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn curve_meets_face(
+        &self,
+        _face_index: usize,
+        _pieces: &[(&solidcraft_kernel_api::record::brep::Curve, [f64; 2])],
+    ) -> Result<solidcraft_kernel_api::record::curve_query::Meets> {
+        refused("curve through a face")
+    }
+
     /// Outward normals of faces at points, in `queries`'s order.
     ///
     /// # Errors
