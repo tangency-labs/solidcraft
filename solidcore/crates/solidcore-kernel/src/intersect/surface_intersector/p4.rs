@@ -1610,6 +1610,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         // 4d. the next point for the current step size
         if !trace_step(v, k, tsp, step_size, next, &mut st)? {
             // an error return indicates that it can never succeed
+            note_broken_off(v.intersector_mut(), tsp)?;
             break;
         }
 
@@ -1662,6 +1663,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 after_corner = true;
                 continue;
             }
+            note_broken_off(v.intersector_mut(), tsp)?;
             break;
         }
 
@@ -1774,6 +1776,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
         // 4g. a step size this small: stop near the problem
         if step_size < EFF_ZERO * 100.0 {
+            note_broken_off(v.intersector_mut(), tsp)?;
             // (bDone = TRUE: done tracing)
             break;
         }
@@ -1795,6 +1798,7 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 after_corner = true;
                 continue;
             }
+            note_broken_off(v.intersector_mut(), tsp)?;
             // (bDone = TRUE: done tracing)
             break;
         }
@@ -1905,6 +1909,22 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         }
     }
     drop_unturned_corner(v.intersector_mut());
+    Ok(())
+}
+
+/// Notes that the trace could not go on from its last point `at`
+/// ([`SurfaceIntersector::trace_broke_off`]), unless that lies on a side of a domain, where it ends.
+/// Its parameters are held against the domains themselves: a derived intersector's point need not
+/// be classified against them ([`TsectPnt::is_bounded`]).
+fn note_broken_off(si: &mut SurfaceIntersector<'_>, at: TsectId) -> Result<()> {
+    let point = si.point(at)?;
+    let on_side = [SrfIndex::First, SrfIndex::Second]
+        .into_iter()
+        .zip(si.uv_domains.iter().zip(si.trace_uv_tolerances()))
+        .any(|(s, (domain, tol))| domain.is_point_on_boundary(point.uv_pos(s), tol).0);
+    if !on_side {
+        si.trace_broke_off = true;
+    }
     Ok(())
 }
 
@@ -2558,6 +2578,7 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     // Not upstream (#2500): an extension past the end stops back at the start
     v.intersector_mut().extension_closed = false;
     v.intersector_mut().traced_end_parameter = None;
+    v.intersector_mut().trace_broke_off = false;
     if v.intersector().extension_stops_on_closure
         && opts.extend_after_end
         && v.intersector().end_point.is_none()
@@ -2585,7 +2606,10 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     let traced = match trace_curve_with(v, k, tsp_id, &out.curves_3d) {
         Ok(()) => true,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
+        Err(_) => {
+            v.intersector_mut().trace_broke_off = true;
+            false
+        }
     };
     // Not upstream: whether the extension past the end came back to the start (and kept half
     // of the gap), for the extension back from the start below
@@ -2786,6 +2810,10 @@ fn span_has_tight_3d_curvature(
 /// coincident control points and tight-curvature kinks (`SmBSplineCurve::Test #13/#14/#15`),
 /// and passes `test_span_accuracy`.
 ///
+/// Only with [`Kernel::with_trace_ends_closed`]: a round that builds without gets edges up to
+/// 5e-4 mm away, which a later Shell can fail on. Without, the trace is left as it is and noted,
+/// so a refused blend is tried once more with it closed.
+///
 /// Any trailing sub-pole shrinking steps immediately before `last` (which would otherwise
 /// become internal `Bad Repeated CPts` spans) are folded into the closing span by stepping
 /// the anchor back when the resulting span passes the guards and `test_span_accuracy`.
@@ -2911,6 +2939,11 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         };
         if !span_ok {
             continue;
+        }
+        // only where the caller asks for it: closed, a trace that builds without moves its edges
+        if !k.caches.trace_ends.closed {
+            k.caches.trace_ends.note_left_short();
+            return Ok(());
         }
         v.intersector_mut().curve_points.truncate(anchor_idx + 1);
         v.intersector_mut().add_point_to_curve(closing_id)?;
@@ -4152,7 +4185,9 @@ mod tests {
     /// while refusing points behind the trace's end or past the tolerance band.
     #[test]
     fn close_to_boundary_end_point_appends_certified_span_only_ahead_on_boundary() {
-        let k = &Kernel::default();
+        let mut kernel = Kernel::default();
+        kernel.caches.trace_ends.closed = true;
+        let k = &kernel;
         let (a, b) = two_planes();
         let make_pt = |si: &SurfaceIntersector<'_>, x: f64, param: f64| -> TsectPnt {
             let mut p = TsectPnt::new();
@@ -4181,6 +4216,21 @@ mod tests {
         let last = si.point(*si.curve_points().last().unwrap()).unwrap();
         assert!((last.crv_pos().x - 1.0).abs() < 1e-12);
         assert!(si.point(ep).unwrap().curve_parameter >= 0.0);
+
+        // The same, where the caller does not ask for it: left as traced, and noted.
+        let (closed, left_short) = Kernel::default().with_trace_ends_closed(false, |k| {
+            let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+            si.this_approx_tol_3d = tol;
+            let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
+            let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
+            let ep = si.alloc_point(make_pt(&si, 1.0, -1.0));
+            si.add_point_to_curve(p0).unwrap();
+            si.add_point_to_curve(p1).unwrap();
+            si.end_point = Some(ep);
+            close_to_boundary_end_point(&mut si, k).unwrap();
+            si.curve_points().len() == 3
+        });
+        assert!(!closed && left_short);
 
         // Behind the trace's end: must not append.
         let mut si_behind = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();

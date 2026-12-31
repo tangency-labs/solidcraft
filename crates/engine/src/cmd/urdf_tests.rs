@@ -815,8 +815,13 @@ fn a_chain_reached_from_its_b_side_keeps_each_values_dynamics() {
 #[test]
 fn hand_edited_dynamics_are_ignored_with_a_warning() {
     let mut s = hinge();
-    let bad =
-        solidcraft_doc::joints::JointDynamics { effort: Some(f64::NAN), velocity: Some(-1.0), damping: Some(f64::INFINITY), friction: Some(-2.0) };
+    let bad = solidcraft_doc::joints::JointDynamics {
+        effort: Some(f64::NAN),
+        velocity: Some(-1.0),
+        damping: Some(f64::INFINITY),
+        friction: Some(-2.0),
+        ..Default::default()
+    };
     if let Some(j) = s.doc_mut().assembly.joints.first_mut() {
         j.dynamics = vec![Some(bad); 5];
     }
@@ -1244,9 +1249,9 @@ fn world_inertial(p: &UrdfPackage, s: &Session, link: &str) -> (cad_values::Vec3
     let mut out = [[0.0; 3]; 3];
     for (x, row) in out.iter_mut().enumerate() {
         for (y, cell) in row.iter_mut().enumerate() {
-            for a in 0..3 {
-                for b in 0..3 {
-                    *cell += r(x, a) * i.inertia[a][b] * r(y, b);
+            for (a, inertia) in i.inertia.iter().enumerate() {
+                for (b, about) in inertia.iter().enumerate() {
+                    *cell += r(x, a) * about * r(y, b);
                 }
             }
         }

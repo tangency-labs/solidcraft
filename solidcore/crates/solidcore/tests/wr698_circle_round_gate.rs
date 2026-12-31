@@ -324,10 +324,7 @@ const RAIL_037: [f64; 3] = [3.700_000_000_000_001_07, 0.0, 2.090_715_071_385_112
 
 /// `Build` with the solver's radius: the fork's certificate, replaced rail and points, bit
 /// for bit (240 values in all compared by `dump_for_the_fork`: the inputs at 5 knots, the
-/// bounds and spans, the replaced rail and the net's and the definition's points). Since
-/// #35734 a face's partials are formed from differences of its control points, which round in
-/// another order: the definition's y at (0.37, 0.5) is the fork's 6.092_334_482_485_654_01e-1
-/// less two units in the last place.
+/// bounds and spans, the replaced rail and the net's and the definition's points).
 #[test]
 fn the_ball_s_build_is_the_fork_s() {
     let k = kernel();
@@ -360,7 +357,7 @@ fn the_ball_s_build_is_the_fork_s() {
         s.evaluate_point(&k, uv).unwrap(),
         [
             3.714_471_501_486_268_15,
-            0.609_233_448_248_565_2,
+            6.092_334_482_485_654_01e-1,
             6.535_098_064_214_700_52e-1,
         ],
         "definition (0.37, 0.5)",

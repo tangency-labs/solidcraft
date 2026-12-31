@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/needle-top-taper-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a square extruded with a taper to a very narrow top, with a hole in its base, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

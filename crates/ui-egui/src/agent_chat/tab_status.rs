@@ -146,7 +146,7 @@ pub(crate) fn assistant_overview(app: &SolveApp) -> AssistantOverview {
         overview.entries.push(OverviewEntry {
             index,
             // The name as the tab strip shows it, in every locale.
-            title: locale.given_name(&crate::documents::tab_name(app, session)),
+            title: locale.design_name(&crate::documents::tab_name(app, session)),
             active,
             status,
             stage: chat.current_stage().map(str::to_string),
