@@ -657,6 +657,22 @@ fn a_profile_off_the_path_in_the_paths_own_plane_is_refused() {
     in_plane(smlib_sweeps::sweep(&xz, &pieces_of(&square), &line, false).unwrap_err());
 }
 
+/// A profile off the path whose plane holds the direction of a straight first line is carried along
+/// that line within its own plane, so it sweeps no volume there, though the path then turns out of
+/// the plane at a corner or round an arc: refused in words, where SMLib failed with a bare status.
+#[test]
+fn a_profile_off_the_path_in_the_plane_of_a_straight_side_is_refused() {
+    let square = region(Loop2::polygon(&[Vec2::new(2.0, 2.0), Vec2::new(6.0, 2.0), Vec2::new(6.0, 5.0), Vec2::new(2.0, 5.0)]));
+    let corner = Vec3::new(0.0, 20.0, 0.0);
+    let first = crate::PathSeg::Line { a: Vec3::ZERO, b: corner };
+    let across = crate::PathSeg::Line { a: corner, b: Vec3::new(-30.0, 20.0, 0.0) };
+    let round = crate::PathSeg::Arc { a: corner, center: Vec3::new(-30.0, 20.0, 0.0), axis: Vec3::Z, angle: FRAC_PI_2 };
+    for next in [across, round] {
+        let e = smlib_sweeps::sweep(&Plane::YZ, &pieces_of(&square), &[first, next], false).unwrap_err().to_string();
+        assert!(e.contains("the profile lies along the path") && !e.contains("SMLib"), "{e}");
+    }
+}
+
 #[test]
 fn a_sweep_follows_a_free_form_path_as_a_curve() {
     // A 4 x 4 square along a planar S-shaped cubic Bézier (curvature radius above 20): V = A L.
@@ -1510,6 +1526,141 @@ fn non_coplanar_arc_corner_trims_cleanly_along_corner_axis() {
 /// The profile's plane at the origin across a path that leaves along +x: x to the path's left, y up.
 const ACROSS_X: Plane = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
 
+/// The same loop from each of its corners and from the middle of each of its sides. It has a short
+/// side of 5 between two opposite turns, and the profile lies on the loop's inner side, `w` wide.
+///
+/// The body's area is the loop's less its inner offset's, both by the shoelace formula. Past
+/// w = 5 / (2 - sqrt 2) = 8.54 the short side is gone from the offset, and the bottom, y = w, meets
+/// the slant, x - y = 35 - sqrt(2) w, directly.
+#[test]
+fn a_wide_sweep_round_a_closed_path_is_the_same_wherever_the_path_starts() {
+    let root = 2.0_f64.sqrt();
+    let shoelace = |p: &[[f64; 2]]| -> f64 {
+        let next = p.iter().skip(1).chain(p.first());
+        0.5 * p.iter().zip(next).map(|(a, b)| a[0] * b[1] - a[1] * b[0]).sum::<f64>()
+    };
+    let corners = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [70.0, 35.0], [70.0, 90.0], [0.0, 90.0]];
+    let height = 10.0;
+    for w in [5.0, 12.0, 20.0] {
+        let mut inner = vec![[w, w]];
+        if w < 5.0 / (2.0 - root) {
+            inner.extend([[40.0 - w, w], [40.0 - w, 5.0 + (root - 1.0) * w]]);
+        } else {
+            inner.push([35.0 + (1.0 - root) * w, w]);
+        }
+        inner.extend([[70.0 - w, 35.0 + (root - 1.0) * w], [70.0 - w, 90.0 - w], [w, 90.0 - w]]);
+        let want = (shoelace(&corners) - shoelace(&inner)) * height;
+        for mirror in [1.0, -1.0] {
+            let at = |[x, y]: [f64; 2]| Vec3::new(x, mirror * y, 0.0);
+            for from in 0..corners.len() {
+                for middle in [false, true] {
+                    let mut points: Vec<Vec3> = corners.iter().cycle().skip(from).take(corners.len()).copied().map(at).collect();
+                    let (first, second) = (points[0], points[1]);
+                    if middle {
+                        points.remove(0);
+                        points.insert(0, (first + second) * 0.5);
+                        points.push(first);
+                    }
+                    points.push(points[0]);
+                    let path: Vec<_> = points.windows(2).map(|p| crate::PathSeg::Line { a: p[0], b: p[1] }).collect();
+                    let row = format!("width {w}, mirror {mirror}, from corner {from}, middle {middle}");
+                    let along = (second - first).normalized().unwrap();
+                    let plane = Plane { origin: points[0], x: Vec3::Z.cross(along) * mirror, y: Vec3::Z };
+                    let profile = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(w, 0.0), Vec2::new(w, height), Vec2::new(0.0, height)]));
+                    let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    close(measured.volume, want, 1e-8, &row);
+                    assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+                }
+            }
+        }
+    }
+}
+
+/// Three short pieces in a zigzag between two long ones. Only the first of them, 0.4798 long, is
+/// lost from the offset within the profile's reach, at 1.1353 on the left. A run beside it that is
+/// gone by the time its neighbour collapses says nothing about the cut there.
+///
+/// The offset at the distance `d` to the left is `len - 2 d t` long, `t` the sum of the tangents of
+/// half of each left turn, and `len + 2 d t` to the right. Without the lost piece its two corners
+/// are one, which turns by the sum of both. The area is the integral of that length over `d`, and
+/// the volume is the height times as much: 1329.478448.
+#[test]
+fn a_sweep_past_three_short_pieces_loses_only_the_first() {
+    let points = [[0.0, 0.0], [20.0, 0.0], [20.239_913, -0.415_541], [20.846_481, -0.065_338], [21.761_821, -0.310_603], [35.720_901, 3.429_721]];
+    let (right, left, height) = (4.573_63, 1.741_147, 5.633_601);
+    let ways: Vec<Vec2> = points.windows(2).map(|p| Vec2::new(p[1][0] - p[0][0], p[1][1] - p[0][1])).collect();
+    let len: f64 = ways.iter().map(|w| w.len()).sum();
+    let turns: Vec<f64> = ways.windows(2).map(|w| w[0].cross(w[1]).det_atan2(w[0].dot(w[1]))).collect();
+    let tangents = |turns: &[f64]| turns.iter().map(|a| (a / 2.0).det_tan()).sum::<f64>();
+    let whole = tangents(&turns);
+    let without = tangents(&[&[turns[0] + turns[1]], &turns[2..]].concat());
+    // the first short piece has lost all of its length on the left
+    let lost = ways[1].len() / tangents(&turns[..2]);
+    assert!((lost - 1.135_277).abs() < 1e-6, "{lost}");
+    let (past, there) = (left - lost, len - 2.0 * lost * whole);
+    let area = len * right + whole * right * right + (len * lost - whole * lost * lost) + (there * past - without * past * past);
+    let want = area * height;
+    assert!((want - 1_329.478_448).abs() < 1e-6, "{want}");
+    for mirror in [1.0, -1.0] {
+        let row = format!("mirror {mirror}");
+        let path: Vec<_> = points
+            .windows(2)
+            .map(|p| crate::PathSeg::Line { a: Vec3::new(p[0][0], mirror * p[0][1], 0.0), b: Vec3::new(p[1][0], mirror * p[1][1], 0.0) })
+            .collect();
+        let plane = Plane { x: Vec3::Y * mirror, ..ACROSS_X };
+        let profile = region(Loop2::polygon(&[Vec2::new(-right, 0.0), Vec2::new(left, 0.0), Vec2::new(left, height), Vec2::new(-right, height)]));
+        let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+        let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+        close(measured.volume, want, 1e-6, &row);
+        assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+    }
+}
+
+#[test]
+fn a_wide_sweep_meets_the_surviving_runs_after_a_short_offset_run_disappears() {
+    // For (0,0)->(L,0)->(L,s)->(L+t,s+t), at width w the offset
+    // corners are (L-w,w), (L-w,s+(sqrt(2)-1)w). Their order reverses
+    // at w=s/(2-sqrt(2)). The surviving offset lines meet at
+    // (L-s+(1-sqrt(2))w,w). Shoelace on the resulting seven corners gives
+    // A=s^2/2 + (L-s+sqrt(2)(s+t))w - (sqrt(2)-1)w^2.
+    // Before collapse, A=(L+s+sqrt(2)t)w-(2-sqrt(2))w^2. Multiply by h.
+    // The issue's w=20, h=10 gives 15367.6406871193 mm^3.
+    let root = 2.0_f64.sqrt();
+    for (what, length, short, tail, height, widths) in
+        [("report", 40.0, 5.0, 30.0, 10.0, vec![5.0, 8.0, 10.0, 15.0, 20.0, 25.0]), ("comment", 50.0, 6.0, 25.0, 8.0, vec![6.0, 12.0, 18.0])]
+    {
+        for mirror in [1.0, -1.0] {
+            let at = |x: f64, y: f64| Vec3::new(x, mirror * y, 0.0);
+            let path = [
+                crate::PathSeg::Line { a: at(0.0, 0.0), b: at(length, 0.0) },
+                crate::PathSeg::Line { a: at(length, 0.0), b: at(length, short) },
+                crate::PathSeg::Line { a: at(length, short), b: at(length + tail, short + tail) },
+            ];
+            let plane = Plane { x: Vec3::Y * mirror, ..ACROSS_X };
+            for &width in &widths {
+                let row = format!("{what}, mirror {mirror}, width {width}");
+                let profile = region(Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, height), Vec2::new(0.0, height)]));
+                let b = crate::sweep(&plane, &profile, &path).unwrap_or_else(|e| panic!("{row}: {e}"));
+                let area = if width <= short / (2.0 - root) {
+                    (length + short + root * tail) * width - (2.0 - root) * width * width
+                } else {
+                    short * short / 2.0 + (length - short + root * (short + tail)) * width - (root - 1.0) * width * width
+                };
+                let measured = crate::measure_mass(&b).unwrap_or_else(|e| panic!("{row}: {e}"));
+                close(measured.volume, area * height, 1e-8, &row);
+                assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{row}");
+                if what == "report" && width == 20.0 {
+                    let class = b.classify_point(at(24.0, 19.5) + Vec3::Z * 5.0).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    assert_eq!(class, crate::PointClass::Inside, "{row}");
+                    let class = b.classify_point(at(24.0, 20.5) + Vec3::Z * 5.0).unwrap_or_else(|e| panic!("{row}: {e}"));
+                    assert_eq!(class, crate::PointClass::Outside, "{row}");
+                }
+            }
+        }
+    }
+}
+
 /// The integral of `f` from `a` to `b` by Simpson's rule on `t` in `a + (b - a) sin^2 t`, which
 /// takes the square root at a round profile's sides away.
 fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
@@ -1594,6 +1745,60 @@ fn a_sweep_meets_beside_an_arc_that_bends_away_and_between_two_arcs() {
     let b = smlib_sweeps::sweep(&ACROSS_X, &pieces_of(&bar), &[first, second], false).unwrap();
     assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()));
     close(volume(&b), 5.0 * integral(0.0, 8.0, moved), 1e-6, "two arcs");
+}
+
+/// The path's second run disappears within the profile's width, 29.7315 inward, after the two beside
+/// it did before the profile starts. By hand the sweep has 21,797.295 mm^3. One path past the lost
+/// runs gave 22,688.884, so the sweep stays refused.
+#[test]
+fn a_sweep_past_consumed_runs_stays_refused_where_another_is_consumed_within_the_profile() {
+    let points = [(0.0, 0.0), (86.173, 0.0), (109.5397, -7.6815), (115.7723, -13.8328), (116.0042, -35.7935), (62.5072, -95.0043)];
+    for mirror in [1.0, -1.0] {
+        let at = |(x, y): (f64, f64)| Vec3::new(x, mirror * y, 0.0);
+        let path: Vec<_> = points.iter().zip(points.iter().skip(1)).map(|(a, b)| crate::PathSeg::Line { a: at(*a), b: at(*b) }).collect();
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y * mirror, y: Vec3::Z };
+        let (far, near, height) = (-44.3573, -29.1717, 12.95);
+        let bar = region(Loop2::polygon(&[Vec2::new(far, 0.0), Vec2::new(near, 0.0), Vec2::new(near, height), Vec2::new(far, height)]));
+        let made = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).map(|b| volume(&b));
+        assert!(made.is_err(), "mirror {mirror}: {made:?}");
+    }
+}
+
+#[test]
+fn a_sweep_wholly_inside_a_consumed_run_joins_its_surviving_neighbours() {
+    // #43056. The 3-4-5 run survives at inward distance u with length 5 - 5u/6,
+    // until u = 6. Before that the offset path is 65 - 5u/3 long; afterwards the
+    // first and last lines meet directly and it is (33-u) + (34-u) = 67 - 2u.
+    // Thus 10 * integral(7..10, 67-2u) = 1500 mm^3. Neighbours:
+    // 10 * integral(0..5, 65-5u/3) = 9125/3, and the integral split at 6
+    // for 0..10 gives 5640. All bounds come from those offset supporting lines.
+    for mirror in [1.0, -1.0] {
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::Y * mirror, y: Vec3::Z };
+        let at = |x: f64, y: f64| Vec3::new(x, mirror * y, 0.0);
+        let path = [
+            crate::PathSeg::Line { a: at(0.0, 0.0), b: at(30.0, 0.0) },
+            crate::PathSeg::Line { a: at(30.0, 0.0), b: at(33.0, 4.0) },
+            crate::PathSeg::Line { a: at(33.0, 4.0), b: at(33.0, 34.0) },
+        ];
+        for (lo, hi, want) in [(7.0, 10.0, 1500.0), (0.0, 5.0, 9125.0 / 3.0), (0.0, 10.0, 5640.0)] {
+            let label = format!("offset {lo}..{hi}, mirror {mirror}");
+            let bar = region(Loop2::polygon(&[Vec2::new(lo, 0.0), Vec2::new(hi, 0.0), Vec2::new(hi, 10.0), Vec2::new(lo, 10.0)]));
+            let b = smlib_sweeps::sweep(&plane, &pieces_of(&bar), &path, false).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!((b.shell_count(), b.validity()), (1, Vec::<String>::new()), "{label}");
+            close(volume(&b), want, 1e-9, &label);
+            if lo == 7.0 {
+                // Volume alone could hide material in the wrong place. The exact footprint
+                // is this six-sided L, extruded from z = 0 to z = 10.
+                let footprint = [(0.0, 7.0), (26.0, 7.0), (26.0, 34.0), (23.0, 34.0), (23.0, 10.0), (0.0, 10.0)];
+                for (x, y) in footprint {
+                    for z in [0.0, 10.0] {
+                        let expected = Vec3::new(x, mirror * y, z);
+                        assert!(b.record().vertices.iter().any(|v| crate::body::v3(v.point).dist(expected) < 1e-8), "{label}: missing {expected:?}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
