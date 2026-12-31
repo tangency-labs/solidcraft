@@ -35,6 +35,24 @@ fn extrusions_straight_and_drafted() {
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
 }
 
+/// #32256: a body read back is checked twice, as the document does after an operation that judged
+/// its own result. The first check raises the tolerances it builds the missing trims under; the
+/// second skips the tests the first passed, and refused an edge whose end is that far from its
+/// vertex ("Test #17").
+#[test]
+fn a_body_that_passed_its_check_passes_it_again() {
+    let outline = polygon(&[[7.04428, 30.1587, 0.0], [-25.86076, 10.39724, 0.0], [-34.68866, -10.29224, 0.0], [33.57132, -14.03161, 0.0]]);
+    let taper = 54.67888620961474f64.to_radians();
+    solidcore_ops::session::certifying(false, || {
+        let made = Brep::extrude(&outline, [0.0, 0.0, 1.0], 12.657563350286646, taper, DraftCorner::Tangent, true).unwrap();
+        let (record, _) = made.to_native_ordered().unwrap();
+        for time in ["first", "second", "third"] {
+            let report = Brep::from_record(&record, true).unwrap().check_owned(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{time} check: {}", report.text);
+        }
+    });
+}
+
 /// #29629: a section from a drawing with two consecutive arcs of nearly one circle (centres
 /// 6.4e-6 apart, radii 0.5 and 0.5000059) and three lines, extruded 100. The arcs join into one
 /// that ends where the lines start, and the prism is a valid closed solid of the section's area

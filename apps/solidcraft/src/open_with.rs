@@ -5,6 +5,8 @@
 //! The window never waits on a viewer: an opener can stay until the viewer it started closes, so
 //! it is watched for a moment only. One that fails does so at once (nothing opens the file, or the
 //! file is gone); one still running, or done without an error, has started a viewer.
+//!
+//! Also shows a file in its folder, in the system's file manager.
 
 /// Opens `path` with the program the system opens its kind with, or says why it couldn't.
 pub fn open_with_default_app(path: &str) -> Result<(), String> {
@@ -53,4 +55,96 @@ fn opener(path: &str) -> Result<std::process::Command, String> {
     let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
     command.arg(path);
     Ok(command)
+}
+
+/// Opens the folder of `path` in the system's file manager, with the file selected on macOS and
+/// Windows. A relative path is taken from the working directory; a file that is gone still opens
+/// its folder.
+pub fn show_in_folder(path: &str) {
+    let path = path.to_string();
+    // On a thread: looking for the file can wait on a slow drive, and the file manager's opener is
+    // reaped there. A thread the system refuses must not crash the app.
+    let _ = std::thread::Builder::new().name("show in folder".into()).spawn(move || {
+        if let Ok(mut child) = folder_command(&path).spawn() {
+            let _ = child.wait();
+        }
+    });
+}
+
+/// The command that shows `path` in its folder. Explorer splits its command line at commas and
+/// equals signs itself, so the path is always quoted, and only the path: `Command::arg` would put a
+/// path with spaces and the `/select,` before it in one pair of quotes, which Explorer misreads.
+#[cfg(target_os = "windows")]
+fn folder_command(path: &str) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let (shown, select) = shown_in_folder(path);
+    // A Windows file name can't hold a quote; one in `path` would end the quoting early.
+    let shown = shown.to_string_lossy().replace('"', "");
+    let mut command = std::process::Command::new("explorer");
+    command.raw_arg(format!("{}\"{shown}\"", if select { "/select," } else { "" }));
+    // No console window flashes up.
+    command.creation_flags(0x08000000);
+    command
+}
+
+#[cfg(not(target_os = "windows"))]
+fn folder_command(path: &str) -> std::process::Command {
+    let (shown, select) = shown_in_folder(path);
+    let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
+    if select {
+        command.arg("-R");
+    }
+    command.arg(shown);
+    command
+}
+
+/// What the file manager is given for `path`, in full, and whether it selects it: the file itself
+/// where the file manager can select one that is there, else its folder. `xdg-open` can't select.
+fn shown_in_folder(path: &str) -> (std::path::PathBuf, bool) {
+    let file = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    if cfg!(any(target_os = "windows", target_os = "macos")) && file.is_file() {
+        return (file, true);
+    }
+    (file.parent().map(std::path::Path::to_path_buf).unwrap_or(file), false)
+}
+
+#[cfg(test)]
+mod tests {
+    /// The arguments the file manager is started with for `path`.
+    fn arguments(path: &str) -> Vec<String> {
+        super::folder_command(path).get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    fn opens_folder(folder: &std::path::Path) -> Vec<String> {
+        let folder = folder.display();
+        vec![if cfg!(target_os = "windows") { format!("\"{folder}\"") } else { folder.to_string() }]
+    }
+
+    #[test]
+    fn show_in_folder_selects_a_file_that_is_there_and_opens_the_folder_of_one_that_is_gone() {
+        // Explorer reads spaces, commas and equals signs in its command line in its own way.
+        let folder = std::env::temp_dir().join(format!("solidcraft show, in=folder {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("My part, v=2.sc");
+        std::fs::write(&file, "{}").unwrap();
+        let there = arguments(&file.to_string_lossy());
+        let gone = arguments(&folder.join("gone.sc").to_string_lossy());
+        std::fs::remove_dir_all(&folder).unwrap();
+        let selected = if cfg!(target_os = "windows") {
+            vec![format!("/select,\"{}\"", file.display())]
+        } else if cfg!(target_os = "macos") {
+            vec!["-R".to_string(), file.display().to_string()]
+        } else {
+            opens_folder(&folder)
+        };
+        assert_eq!(there, selected);
+        assert_eq!(gone, opens_folder(&folder));
+    }
+
+    #[test]
+    fn show_in_folder_takes_a_relative_path_from_the_working_directory() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(arguments("no-such-part.sc"), opens_folder(&here));
+        assert_eq!(arguments("no-such-folder/part.sc"), opens_folder(&here.join("no-such-folder")));
+    }
 }

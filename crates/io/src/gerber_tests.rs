@@ -798,6 +798,87 @@ fn aperture_shapes_that_keep_too_many_corners_together_are_refused() {
 }
 
 #[test]
+fn gerber_x2_drill_reads_hits_slots_arcs_plating_and_warns_on_unsupported() {
+    let text = "\
+%TF.FileFunction,Plated,1,2,PTH,Drill*%
+%FSLAX46Y46*%
+%MOMM*%
+%TA.AperFunction,Plated,PTH,ViaDrill*%
+%ADD10C,0.3*%
+%TA.AperFunction,Plated,PTH,ComponentDrill*%
+%ADD11C,1.0*%
+%TD.AperFunction*%
+%ADD12C,2.0*%
+%TA.AperFunction,NonPlated,NPTH,MechanicalDrill*%
+%ADD13R,1.0X2.0*%
+D10*
+X5000000Y5000000D03*
+D11*
+X10000000Y5000000D03*
+G01*
+X12000000Y5000000D02*
+X15000000Y5000000D01*
+X16000000Y5000000D02*
+X16000000Y5000000D01*
+G75*
+X18000000Y8000000D02*
+G02X20000000Y6000000I0J-2000000D01*
+D12*
+X4000000Y8000000D03*
+D13*
+X6000000Y8000000D03*
+G36*
+G01*
+X0Y0D02*
+X1000000Y0D01*
+G37*
+%LPC*%
+X1000000Y1000000D03*
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        d.hits,
+        vec![
+            DrillHit { at: p(5.0, 5.0), diameter: 0.3, plated: Some(true), via: Some(true) },
+            DrillHit { at: p(10.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(16.0, 5.0), diameter: 1.0, plated: Some(true), via: Some(false) },
+            DrillHit { at: p(4.0, 8.0), diameter: 2.0, plated: Some(true), via: None },
+        ]
+    );
+    assert_eq!(d.slots, vec![DrillSlot { a: p(12.0, 5.0), b: p(15.0, 5.0), diameter: 1.0, plated: Some(true) }]);
+    // Clockwise arc from (18, 8) to (20, 6) about (18, 6) is stored counter-clockwise from (20, 6) to (18, 8).
+    assert_eq!(d.arcs, vec![DrillArc { c: p(18.0, 6.0), a: p(20.0, 6.0), b: p(18.0, 8.0), diameter: 1.0, plated: Some(true) }]);
+    assert!(d.warnings.iter().any(|w| w.contains("non-round aperture D13")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Regions")), "{:?}", d.warnings);
+    assert!(d.warnings.iter().any(|w| w.contains("Clear polarity")), "{:?}", d.warnings);
+    assert!(d.hits.iter().all(|h| h.at != p(1.0, 1.0)), "clear-polarity flash must be skipped: {:?}", d.hits);
+}
+
+#[test]
+fn gerber_x2_drill_supports_inches_and_step_and_repeat() {
+    let text = "\
+%TF.FileFunction,NonPlated,1,2,NPTH,Drill*%
+%FSLAX24Y24*%
+%MOIN*%
+%ADD10C,0.1000*%
+D10*
+%SRX2Y1I0.5J0*%
+X1000Y2000D03*
+%SR*%
+M02*
+";
+    let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+    assert_eq!(d.hits.len(), 2);
+    assert!((d.hits[0].at.x - 2.54).abs() < 1e-9 && (d.hits[0].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[1].at.x - 15.24).abs() < 1e-9 && (d.hits[1].at.y - 5.08).abs() < 1e-9);
+    assert!((d.hits[0].diameter - 2.54).abs() < 1e-9);
+    assert_eq!(d.hits[0].plated, Some(false));
+    assert_eq!(d.hits[1].plated, Some(false));
+}
+
+#[test]
 fn every_pattern_of_the_vendored_parser_compiles() {
     // vendor/gerber_parser builds its patterns on first use, where lazy-regex checked them when
     // the crate compiled; a pattern that does not build fails here instead of in a parse.
