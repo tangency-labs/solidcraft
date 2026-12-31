@@ -4,7 +4,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
-    clippy::float_cmp
+    clippy::float_cmp,
+    clippy::disallowed_methods // the closed formulas' angles
 )]
 
 use std::f64::consts::{PI, TAU};
@@ -310,7 +311,7 @@ fn v3(p: [f64; 3]) -> Vec3 {
 fn sheet(k: &mut Kernel, a: f64, spans: usize, h: impl Fn(f64, f64) -> f64) -> Brep {
     // Bezier coefficients of a quartic from its values at 0, 1/4, .. 1
     let fit = |f: &dyn Fn(f64) -> f64| -> [f64; 5] {
-        let y: Vec<f64> = (0..5).map(|i| f(i as f64 / 4.0)).collect();
+        let y: Vec<f64> = (0..5).map(|i| f(f64::from(i) / 4.0)).collect();
         [
             y[0],
             (-13.0 * y[0] + 48.0 * y[1] - 36.0 * y[2] + 16.0 * y[3] - 3.0 * y[4]) / 12.0,
@@ -327,7 +328,7 @@ fn sheet(k: &mut Kernel, a: f64, spans: usize, h: impl Fn(f64, f64) -> f64) -> B
             let (x0, y0) = (-a + side * i as f64, -a + side * j as f64);
             let columns: Vec<[f64; 5]> = (0..5)
                 .map(|c| {
-                    let y = y0 + side * c as f64 / 4.0;
+                    let y = y0 + side * f64::from(c) / 4.0;
                     fit(&|t| h(x0 + side * t, y))
                 })
                 .collect();
@@ -474,6 +475,8 @@ fn a_flat_that_bends_up_has_its_border() {
 /// angle, read from the sheet's own derivatives.
 #[test]
 fn no_branch_of_a_hilly_sheet_is_lost() {
+    /// The grid's steps each way.
+    const G: usize = 180;
     let k = &mut Kernel::default();
     let mut seed = 12_345_u64;
     let mut random = || {
@@ -525,7 +528,6 @@ fn no_branch_of_a_hilly_sheet_is_lost() {
             let pull = pull.unitize().unwrap();
             let found = find(k, &mut b, pull, degrees);
             curves += found.curves.len();
-            const G: usize = 180;
             let grid: Vec<Vec<(Vec3, f64)>> = (0..=G)
                 .map(|i| {
                     (0..=G)

@@ -96,7 +96,8 @@ fn root(f: impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> Option<f64> {
     if fb == 0.0 {
         return Some(b);
     }
-    if !(fa * fb < 0.0) {
+    let product = fa * fb;
+    if product.is_nan() || product >= 0.0 {
         return None;
     }
     // regula falsi with halving where it is slow (Illinois), then bisection to the end
@@ -283,7 +284,7 @@ pub(super) fn curves(kernel: &Kernel, field: &Field, rect: Rect, tol: f64) -> Re
     let inner = search.sides(tol);
     let sides = std::mem::take(&mut search.pieces);
     search.part(inner)?;
-    search.to_the_sides(inner);
+    search.extend_to_sides(inner);
     let mut found = Found {
         chains: chains(&search.pieces, &rect, &mut search.unclear),
         unclear: search.unclear,
@@ -366,7 +367,7 @@ impl Search<'_> {
 
     /// Takes the curves that end on the sides of `inner` on to the whole's sides, along the way
     /// across: what lies between is thinner than any tolerance.
-    fn to_the_sides(&mut self, inner: Rect) {
+    fn extend_to_sides(&mut self, inner: Rect) {
         let whole = self.whole;
         let mut more = Vec::new();
         for (across, side) in [(Run::U, 0), (Run::U, 1), (Run::V, 0), (Run::V, 1)] {
@@ -566,7 +567,8 @@ impl Search<'_> {
                 let [a, b] = *w else { return true };
                 let m = 0.5 * (a + b);
                 let f = |x: f64| self.field.off(run.uv(m, x));
-                if !(f(other[0]) * f(other[1]) < 0.0) {
+                let product = f(other[0]) * f(other[1]);
+                if product.is_nan() || product >= 0.0 {
                     return true;
                 }
                 let piece = Piece::new(self.field, Shape::Graph { run, other }, [a, b]);
@@ -679,7 +681,7 @@ impl Search<'_> {
             let (uv, vv) = ((d[0] - c[0]) * k, (d[1] - c[1]) * k);
             let det = uu * vv - uv * vu;
             // branches cross only where the angle rises one way and falls another
-            if !(det < 0.0) {
+            if det.is_nan() || det >= 0.0 {
                 return None;
             }
             let step = [(uv * gv - vv * gu) / det, (vu * gu - uu * gv) / det];

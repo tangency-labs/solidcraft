@@ -514,7 +514,7 @@ impl Span {
                 let (aa, ab, bb) = (a.dot(a), a.dot(b), b.dot(b));
                 let det = aa * bb - ab * ab;
                 let off = away.dot(here.normal).abs();
-                if !(det > 1e-14 * aa * bb) {
+                if det.is_nan() || det <= 1e-14 * aa * bb {
                     // at a point side: from the curve's own point there
                     last = Some((away.length(), here.off.abs()));
                     break;
@@ -815,7 +815,7 @@ impl Part {
     }
 
     pub(super) fn shape(&self) -> Shape {
-        self.made.clone().unwrap_or(Shape::Line {
+        self.made.clone().unwrap_or_else(|| Shape::Line {
             start: self.first(),
             end: self.first(),
         })
@@ -860,7 +860,7 @@ impl Part {
         let (u, v) = (b - a, c - a);
         let w = u.cross(v);
         let ww = w.length_squared();
-        if !(ww > 1e-18 * u.length_squared() * v.length_squared()) {
+        if ww.is_nan() || ww <= 1e-18 * u.length_squared() * v.length_squared() {
             return None;
         }
         let to = (w.cross(u) * v.length_squared() + v.cross(w) * u.length_squared()) * (0.5 / ww);

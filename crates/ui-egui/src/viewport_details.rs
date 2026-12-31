@@ -331,11 +331,16 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
     }
 }
 
-/// The direction the one selected item gives: a planar face's normal (out of the material), a
-/// plane's normal, or the axis of a straight or round edge, a round face, a sketch line or an axis.
-/// All of them are unit vectors.
+/// The direction the one selected item gives ([`picked_direction`]).
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    picked_direction(app, sel)
+}
+
+/// The direction the pick `sel` gives, for the analyses here and for a dialog that asks for the same
+/// pull direction: a planar face's normal (out of the material), a plane's normal, or the axis of a
+/// straight or round edge, a round face, a sketch line or an axis. All of them are unit vectors.
+pub(crate) fn picked_direction(app: &SolveApp, sel: &Sel) -> Option<Vec3> {
     // A short arc can look straight to the chord check in picked_axis. Use its
     // exact axis first, oriented the same way as other round picks.
     if let Sel::Edge { body, index, .. } = sel

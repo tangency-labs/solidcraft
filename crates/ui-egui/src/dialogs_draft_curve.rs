@@ -1,6 +1,7 @@
 //! The Draft Angle Curve dialog: `sketch.draft_curve` from the SKETCH tab while a sketch is being
-//! edited. Picks: the faces of one body and the pull direction (an axis, a line or straight edge, or
-//! a plane or flat face for its normal; the world's Z to begin with). Values: the angle and Flip,
+//! edited. Picks: the faces of one body and the pull direction (what Draft Analysis takes: an axis, a
+//! line or edge, a plane, a flat face for its normal, a round one for its axis; the world's Z to begin
+//! with). Values: the angle and Flip,
 //! which pulls the other way. The curves are previewed live; the command's refusals show in the
 //! dialog and leave the sketch as it was. After OK the status line names the faces that have the
 //! angle everywhere or nowhere, as the command reports them.
@@ -13,18 +14,17 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::LinkSource;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Registration, Route, Visit};
 use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::format;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::Surf;
-use crate::selection::{AXES, EDGES, FACES, PLANAR_FACES, PLANES, SelInput, items};
+use crate::selection::{AXES, EDGES, FACES, PLANES, SelInput, items};
 use crate::tool_form::Field;
 
 /// The command the dialog runs.
@@ -54,7 +54,7 @@ impl Default for DraftCurveOpts {
 
 /// The picks: the faces and the pull direction, Z until another is picked.
 pub fn inputs() -> Vec<SelInput> {
-    let mut pull = SelInput::new("ui.pull_direction", AXES | EDGES | PLANES | PLANAR_FACES, false).tip("ui.draft_curve_pull_tip");
+    let mut pull = SelInput::new("ui.pull_direction", AXES | EDGES | PLANES | FACES, false).tip("ui.draft_curve_pull_tip");
     pull.items = vec![Sel::Axis { name: "Z".into(), feature: None }];
     vec![SelInput::new("Faces", FACES, true).tip("ui.draft_curve_faces_tip"), pull]
 }
@@ -118,15 +118,6 @@ pub(crate) fn registration() -> Result<Registration, String> {
     Ok(Registration::Interactive { command: COMMAND, boundary, modes: vec![mode], inventory: None })
 }
 
-/// The direction the pick `sel` gives: along an axis or a straight line, square to a plane.
-fn direction(app: &SolveApp, sel: &Sel) -> Option<Vec3> {
-    match sel {
-        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature).map(|plane| plane.normal()),
-        Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).map(|(_, normal)| normal),
-        _ => crate::dialogs::picked_axis(app, sel).map(|(_, along)| along),
-    }
-}
-
 /// `sketch.draft_curve`'s parameters from the dialog.
 pub fn command(app: &SolveApp, o: &DraftCurveOpts, inputs: &[SelInput]) -> Result<(&'static str, Value), String> {
     let mut faces = Vec::new();
@@ -134,17 +125,17 @@ pub fn command(app: &SolveApp, o: &DraftCurveOpts, inputs: &[SelInput]) -> Resul
     for sel in items(inputs, PICKED_FACES) {
         let Sel::Face { body, point, .. } = sel else { continue };
         if on.is_some_and(|b| b != body) {
-            return Err(tr("ui.draft_curve_one_body").to_string());
+            return Err(tr!("ui.draft_curve_one_body").to_string());
         }
         on = Some(body);
         faces.push([point.x, point.y, point.z]);
     }
-    let Some(body) = on else { return Err(tr("ui.draft_curve_pick_faces").to_string()) };
+    let Some(body) = on else { return Err(tr!("ui.draft_curve_pick_faces").to_string()) };
     let pull = match items(inputs, PULL).first() {
-        Some(sel) => direction(app, sel),
+        Some(sel) => crate::viewport_details::picked_direction(app, sel),
         None => o.pull,
     }
-    .ok_or_else(|| tr("ui.draft_curve_pick_pull").to_string())?;
+    .ok_or_else(|| tr!("ui.draft_curve_pick_pull").to_string())?;
     let pull = if o.flip { -pull } else { pull };
     crate::length_input::no_definition(&o.angle, "Angle")?;
     let radians = crate::length_input::eval(&app.session.doc, o.angle.trim(), ValueKind::Angle)

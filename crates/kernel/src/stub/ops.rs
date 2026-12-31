@@ -1038,7 +1038,13 @@ pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Resu
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn draft_curves(_body: &Body, _faces: &[usize], _pull: Vec3, _angle: f64, _tolerance: f64) -> Result<solidcraft_kernel_api::op_values::DraftCurves> {
+pub fn draft_curves(
+    _body: &Body,
+    _faces: &[usize],
+    _pull: Vec3,
+    _angle: f64,
+    _tolerance: f64,
+) -> Result<solidcraft_kernel_api::op_values::DraftCurves> {
     refused("draft angle curve")
 }
 

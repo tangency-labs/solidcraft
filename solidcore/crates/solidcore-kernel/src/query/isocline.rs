@@ -103,7 +103,7 @@ pub fn isoclines(k: &Kernel, b: &mut Brep, request: &Request<'_>) -> Result<Isoc
     let Some(pull) = unit(request.pull) else {
         return bad("the pull has no direction");
     };
-    if !(request.angle.abs() < std::f64::consts::FRAC_PI_2) {
+    if request.angle.is_nan() || request.angle.abs() >= std::f64::consts::FRAC_PI_2 {
         return bad("the angle is not between -90 and 90 degrees");
     }
     let (sine, _) = det::sin_cos(request.angle);
@@ -194,7 +194,7 @@ fn on_face(
     let net = net
         .as_ref()
         .and_then(|n| n.gw_nurb())
-        .ok_or_else(|| SolidError::Unsupported {
+        .ok_or(SolidError::Unsupported {
             operation: OP,
             reason: "a surface with no spline form",
         })?;

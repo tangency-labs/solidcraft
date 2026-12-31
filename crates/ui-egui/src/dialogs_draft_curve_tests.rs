@@ -13,13 +13,14 @@ use crate::dialogs::{Kind, apply_commands};
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
 
-/// A ball of radius 10 about the origin, a 40 x 40 x 10 block beside it, and an XY sketch being
-/// edited.
+/// A ball of radius 10 about the origin, a 40 x 40 x 10 block and an upright pin beside it, and an XY
+/// sketch being edited.
 fn ball() -> Harness {
     let mut h = Harness::new();
     let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
     run(&mut h, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
     run(&mut h, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut h, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [120, 0, 0], "body_name": "Pin"}));
     run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
     h.settle();
     h
@@ -72,7 +73,7 @@ fn the_dialog_makes_the_curve_and_edit_changes_it_in_place() {
     h.app.start(COMMAND);
     h.settle();
     assert_eq!(*opts_mut(&mut h), DraftCurveOpts::default());
-    assert_eq!(refusal(&h), tr("ui.draft_curve_pick_faces").to_string());
+    assert_eq!(refusal(&h), tr!("ui.draft_curve_pick_faces").to_string());
     let on_ball = face(&h, "Ball", Vec3::new(10.0, 0.0, 0.0));
     pick(&mut h, PICKED_FACES, vec![on_ball]);
     // Along Z and 0 degrees without another pick or value.
@@ -116,8 +117,9 @@ fn the_dialog_makes_the_curve_and_edit_changes_it_in_place() {
     assert_eq!((opts_mut(&mut h).flip, opts_mut(&mut h).pull), (true, None));
 }
 
-/// The pull direction from a flat face, square to it, and from an edge, along it; a stored direction
-/// that is no axis stays when another value is edited.
+/// The pull direction from a flat face, square to it, and from a round face or edge, along its axis,
+/// as Draft Analysis takes them; a stored direction that is no axis stays when another value is
+/// edited.
 #[test]
 fn the_pull_direction_is_picked() {
     let mut h = ball();
@@ -129,11 +131,21 @@ fn the_pull_direction_is_picked() {
     pick(&mut h, PULL, vec![on_block.clone()]);
     let pull = sent(&h)["pull"].clone();
     assert!((pull[0].as_f64().unwrap() + 1.0).abs() < 1e-12, "out of the face x = 50: {pull}");
-    pick(&mut h, PULL, Vec::new());
-    assert_eq!(refusal(&h), tr("ui.draft_curve_pick_pull").to_string());
+    // A pin of radius 5 standing up at x = 120.
+    let round = [face(&h, "Pin", Vec3::new(125.0, 0.0, 10.0)), crate::dialogs::edge_sel(&h.app.session, Vec3::new(125.0, 0.0, 20.0)).unwrap()];
+    for sel in round {
+        pick(&mut h, PULL, vec![sel.clone()]);
+        let pull = sent(&h)["pull"].clone();
+        assert!((pull[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-12, "along the pin: {sel:?} gave {pull}");
+    }
+    // A ball's face has no axis, and nothing picked is no direction.
+    for sels in [vec![on_ball.clone()], Vec::new()] {
+        pick(&mut h, PULL, sels);
+        assert_eq!(refusal(&h), tr!("ui.draft_curve_pick_pull").to_string());
+    }
     // Faces of two bodies are refused.
     pick(&mut h, PICKED_FACES, vec![on_ball, on_block]);
-    assert_eq!(refusal(&h), tr("ui.draft_curve_one_body").to_string());
+    assert_eq!(refusal(&h), tr!("ui.draft_curve_one_body").to_string());
     let stored = LinkSource::DraftCurve { body: "Ball".into(), faces: vec![Vec3::new(10.0, 0.0, 0.0)], pull: Vec3::new(1.0, 0.0, 1.0), angle: 12.5 };
     let (o, ins) = for_link(&h.app, "l", &stored).unwrap();
     assert!(ins[PULL].items.is_empty());
