@@ -91,10 +91,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ValueAtResult>)
         .params(
             "body: name; at: [x,y,z] a world-space point on the body in mm (it may lie on the display mesh: it is moved to the nearest \
-             point of the exact faces; one farther off than 1 mm, or than 0.3 % of a large body's size, is refused); values: [draft, curvature] \
-             (at least one); pull?: X, Y, Z or [x,y,z] direction for draft (default +Z) → face (model.faces index), at (the point on the exact \
+             point of the exact faces; one farther off than 1 mm, or than 0.3 % of a large body's size, is refused); values: [draft, curvature, thickness, overhang] \
+             (at least one); pull?: X, Y, Z or [x,y,z] direction for draft (default +Z); thickness: method? (ray or ball), edge_margin? (length); \
+             overhang: direction? (build axis), angle?, angle_tolerance_deg? (0…90). Defaults from the active analysis or ray, 0, +Z, 45, 0 \
+             → face (model.faces index), at (the point on the exact \
              face), normal (outward), draft_deg? (90° less the angle between normal and pull: positive where the face looks along the pull), \
-             curvature? {max_per_mm, min_per_mm (positive round the material), min_radius_mm (null: flat)}, exact, note? (why a value asked for \
+             curvature? {max_per_mm, min_per_mm (positive round the material), min_radius_mm (null: flat)}, thickness_mm?, overhang_deg? (positive downward), \
+             overhang? (past the limit and off the plate), on_build_plate?, exact, note? (why a value asked for \
              is left out: the tip of a cone has no normal). Mesh bodies refused",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
@@ -126,13 +129,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              B-spline, NURBS), in the component colours' palette, without changing appearances",
         ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
+        .for_viewing()
         .at("SOLID", "INSPECT")
         .icon("measure")
         .key("I")
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders, diameter and radius of a flat face bounded by one circle; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -1059,7 +1063,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(|r| r.info_note(&s.doc));
-                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
+                let notice = super::features::kept_separate_notice(s, f.id);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -1366,10 +1370,12 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// How far from a body's faces a point is still read as one on them, at least (mm).
 const VALUE_REACH: f64 = 1.0;
 
-/// `inspect.value_at`: the draft and the curvature of a body's surface at one point, from the
+/// `inspect.value_at`: requested measurements at one point, from the
 /// exact face nearest it.
 fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::surface_analysis::{edge_margin_mm, overhang_settings, thickness_at};
     use solidcraft_doc::display_quality::DisplayQuality;
+    use solidcraft_feature_fabrication::overhang::read_point;
     use solidcraft_kernel::{KernelError, Members, angle_between_deg, point_closest};
 
     let cmd = "inspect.value_at";
@@ -1378,8 +1384,17 @@ fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
     }
     if args.values.is_empty() {
-        return Err(bad(cmd, "`values` must name at least one of draft and curvature"));
+        return Err(bad(cmd, "`values` must name at least one of draft, curvature, thickness or overhang"));
     }
+    let (method, margin) = s.thickness_settings();
+    let edge_margin = edge_margin_mm(s, p, cmd, margin)?;
+    let (direction, angle, tolerance) = match s.analysis {
+        Some(crate::SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg }) => {
+            (Some(crate::schema::AxisDir(direction)), Some(angle), Some(angle_tolerance_deg))
+        }
+        _ => (None, None, None),
+    };
+    let settings = overhang_settings(cmd, args.direction.or(direction), args.angle.or(angle), args.angle_tolerance_deg.or(tolerance))?;
     let st = s.world_state()?;
     let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
     let body = &b.body;
@@ -1425,7 +1440,53 @@ fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let normal = normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0));
     let at = hit.to.into();
-    reply(cmd, ValueAtResult { body: b.name.clone(), face, at, normal, draft_deg, curvature, exact: true, note, param_warnings: Vec::new() })
+    let mut missing = |message: String| {
+        if let Some(why) = &mut note {
+            why.push_str(". ");
+            why.push_str(&message);
+        } else {
+            note = Some(message);
+        }
+    };
+    let thickness_mm = if normal.is_some() && wants(SurfaceValue::Thickness) {
+        match thickness_at(b, face, hit.to, args.method.unwrap_or(method), edge_margin) {
+            Ok(mm) => Some(mm),
+            Err(reason) => {
+                missing(format!("thickness not measured here: {reason}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let reading = if let Some(n) = normal.filter(|_| wants(SurfaceValue::Overhang)) {
+        if let Some(level) = s.overhang_plate_level(settings.direction) {
+            Some(read_point(body, face, at, n, settings, level)?)
+        } else {
+            missing("overhang not measured here: no build plate level for the visible bodies".into());
+            None
+        }
+    } else {
+        None
+    };
+    reply(
+        cmd,
+        ValueAtResult {
+            body: b.name.clone(),
+            face,
+            at,
+            normal,
+            draft_deg,
+            curvature,
+            thickness_mm,
+            overhang_deg: reading.as_ref().map(|r| r.angle_deg),
+            overhang: reading.as_ref().map(|r| r.overhang),
+            on_build_plate: reading.map(|r| r.on_build_plate),
+            exact: true,
+            note,
+            param_warnings: Vec::new(),
+        },
+    )
 }
 
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {

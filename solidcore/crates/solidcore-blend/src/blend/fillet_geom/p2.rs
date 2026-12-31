@@ -5240,11 +5240,18 @@ impl FilletBrep {
             let rolled = {
                 let si = RailSolvers::geom_solver(self, g1)?;
                 let solver = solvers.solver(si)?;
+                let onto_edge = solver
+                    .rolled_edges
+                    .get(rail_index)
+                    .copied()
+                    .flatten()
+                    .is_some();
                 solver
                     .rolled_faces
                     .get(rail_index)
                     .copied()
                     .flatten()
+                    .filter(|_| !onto_edge)
                     .map(|face| (face, solver.tangency_tolerance))
             };
             if let Some((rolled, tol_rad)) = rolled {
@@ -5269,11 +5276,67 @@ impl FilletBrep {
                         Some(rolled),
                         tol_rad,
                     )?;
-                    let on_face = match beyond {
-                        Some(b) => eu1::radial(target, b)?,
-                        None => None,
+                    let (next_eu, next_near) = if let Some(b) = beyond {
+                        (eu1::radial(target, b)?, far)
+                    } else {
+                        // Multi-hop across coplanar / smooth face splits on the end face
+                        let end_face = match eu1::radial(target, side_eu1)? {
+                            Some(r) => eu1::face(target, r)?,
+                            None => None,
+                        };
+                        let mut cur_eu = side_eu1;
+                        let mut cur_far = far;
+                        let mut visited = Vec::new();
+                        if let Some(f0) = eu1::face(target, side_eu1)? {
+                            visited.push(f0);
+                        }
+                        let mut reached = None;
+                        for _ in 0..crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                            let Some(step) =
+                                crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                                    k, target, cur_eu, cur_far, None, tol_rad,
+                                )?
+                            else {
+                                break;
+                            };
+                            if end_face.is_some() && eu1::face(target, step)? != end_face {
+                                break;
+                            }
+                            let Some(on_face) = eu1::radial(target, step)? else {
+                                break;
+                            };
+                            let Some(face_id) = eu1::face(target, on_face)? else {
+                                break;
+                            };
+                            if face_id == rolled {
+                                reached = Some((on_face, cur_far));
+                                break;
+                            }
+                            if visited.contains(&face_id) {
+                                break;
+                            }
+                            visited.push(face_id);
+                            let Some(step_edge) = eu1::edge(target, on_face)? else {
+                                break;
+                            };
+                            let Some(next_far) = [
+                                edge::start_vertex(target, step_edge)?,
+                                edge::end_vertex(target, step_edge)?,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .find(|&vx| vx != cur_far) else {
+                                break;
+                            };
+                            cur_eu = on_face;
+                            cur_far = next_far;
+                        }
+                        match reached {
+                            Some((n, v_near)) => (Some(n), v_near),
+                            None => (None, far),
+                        }
                     };
-                    if let Some(next) = on_face {
+                    if let Some(next) = next_eu {
                         if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
                             return Err(SolidError::blend(
                                 OP,
@@ -5293,7 +5356,7 @@ impl FilletBrep {
                             corners,
                             solvers,
                             target,
-                            Some(far),
+                            Some(next_near),
                             placed_by,
                             depth + 1,
                         );
@@ -6543,7 +6606,14 @@ impl FilletBrep {
             let mut uvs = [Point2::new(0.0, 0.0); 2];
             // (#21940) the solver's rail on the face whose seam ends inside the band
             let mut seam_rail = None;
+            // Not upstream (#16948): the side that rides an edge up to a point takes its
+            // parameters from the other side's, below: a foot dropped on its support finds every
+            // angle of the pipe equally near
+            let rides = crate::blend::ride_to_point::riding_side(solvers.solver(sid)?);
             for (ii, slot) in uvs.iter_mut().enumerate() {
+                if rides == Some(ii) {
+                    continue;
+                }
                 let fs = solvers.solver(sid)?;
                 let side_eu = solver_edgeuse(fs, ii, OP)?;
                 let on_seam_face = seam_face.is_some() && eu1::face(target, side_eu)? == seam_face;
@@ -6671,6 +6741,17 @@ impl FilletBrep {
                 *slot = foot;
             }
 
+            if let Some(rail) = rides {
+                let fs = solvers.solver(sid)?;
+                let [uv0, uv1] = uvs;
+                let held = if rail == 0 { uv1 } else { uv0 };
+                let foot = crate::blend::ride_to_point::riding_foot(k, fs, rail, held)?
+                    .ok_or_else(|| defect(OP, FOOT_NO_DROP))?;
+                if let Some(slot) = uvs.get_mut(rail) {
+                    *slot = foot;
+                }
+            }
+
             let (vu, tsect) = self.rail_end_tsect(v, Some(g), None, OP)?;
             let fs = solvers.solver(sid)?;
             let mut domain1 = solver_surface(fs, 0, OP)?.natural_uv_domain_with_nurb(k)?;
@@ -6766,10 +6847,13 @@ impl FilletBrep {
             // surface
             let fs = solvers.solver(sid)?;
             let mut rolls_on = [None; 2];
+            // Not upstream (#16948): a side that rides an edge up to a point ends its section on
+            // the face it rolled off, which the edge bounds (`join::rolled_sides`)
+            let rides = crate::blend::ride_to_point::riding_side(fs);
             for (rail, slot) in rolls_on.iter_mut().enumerate() {
                 *slot = match fs.rolled_faces.get(rail).copied().flatten() {
-                    Some(face) => Some(face),
-                    None => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
+                    Some(face) if rides != Some(rail) => Some(face),
+                    _ => eu1::face(target, solver_edgeuse(fs, rail, OP)?)?,
                 };
             }
             if fs.seam_split {
@@ -6806,8 +6890,29 @@ impl FilletBrep {
                     }
                     surface.evaluate_point(k, uv)
                 };
-                let p_first = foot_on_support(first_face, uv_first)?;
-                let p_other = foot_on_support(other_face, uv_other)?;
+                // its parameters are on the edge's pipe: its end is the pipe's point there,
+                // dropped on that face
+                let end_on = |rail: usize, face, uv| -> Result<(Point2, Point3)> {
+                    if rides != Some(rail) {
+                        return Ok((uv, foot_on_support(face, uv)?));
+                    }
+                    let p = solver_surface(fs, rail, OP)?
+                        .base_surface()
+                        .evaluate_point(k, uv)?;
+                    let surface = face_surface(target, Some(face), OP)?;
+                    let dropped = surface.drop_point::<NoObject>(
+                        k,
+                        p,
+                        &surface.natural_uv_domain_with_nurb(k)?,
+                        &DropPointOptions::default(),
+                    )?;
+                    if !dropped.success {
+                        return Err(defect(OP, FOOT_NO_DROP));
+                    }
+                    Ok((dropped.result_uv, p))
+                };
+                let (uv_first, p_first) = end_on(first, first_face, uv_first)?;
+                let (uv_other, p_other) = end_on(usize::from(first == 0), other_face, uv_other)?;
                 ends = Some((uv_first, p_first, uv_other, p_other));
             }
         }
