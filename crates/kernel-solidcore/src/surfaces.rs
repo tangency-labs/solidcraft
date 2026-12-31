@@ -4288,14 +4288,16 @@ fn swept_sheet(
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
     let runs = smooth_runs(path)?;
-    let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
+    let controlled = ctl.varies() || ctl.is_placed();
     if controlled && runs.len() > 1 {
-        return Err(imp::refuse("sweep with a twist, an end scale, guide rails or an orientation direction along a path with corners"));
+        return Err(imp::refuse(
+            "sweep with a twist, an end scale, guide rails or an orientation by a direction or by faces along a path with corners",
+        ));
     }
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     // Chains drawn away from the path's start are carried there first, as the solid sweep's
     // profile is: the walls follow the whole path and pass through the chains where they lie.
-    let plane = &crate::smlib_sweeps::at_path_start(plane, chains.iter().flatten(), path, translate)?;
+    let plane = &crate::smlib_sweeps::placed_at_path_start(plane, chains.iter().flatten(), path, ctl)?;
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
@@ -7180,7 +7182,10 @@ mod imp {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
-        let (pts, tangents) = samples(path, n)?;
+        let (pts, tangents) = match &ctl.orientation {
+            crate::SweepOrientation::Stations(runs) => runs.iter().flatten().map(|s| (s.at, s.tangent)).unzip(),
+            _ => samples(path, n)?,
+        };
         let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
         let s0 = st.first().map(|s| s.at).ok_or_else(|| invalid("sweep path"))?;
         let maps: Vec<Affine> = st
@@ -9834,6 +9839,35 @@ mod tests {
                     assert!(rel(m.volume, t.abs() * area) < 1e-9, "{what}: volume {} vs {}", m.volume, t.abs() * area);
                 }
             }
+        }
+    }
+
+    // y = 5 - x²/20, extruded along z. The underlying surface has a knot at z = 5,
+    // just inside the trim. The two upright edges themselves are straight.
+    #[test]
+    fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+        let section = [(-10.0, 0.0), (-5.0, 5.0), (0.0, 5.0), (5.0, 5.0), (10.0, 0.0)];
+        let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+        let bottom = 5.0 - 1e-7;
+        let row = |z| section.map(|(x, y)| Vec3::new(x, y, z));
+        let points = [row(bottom), row(10.0)].concat();
+        let v = vec![bottom / 10.0, bottom / 10.0, 1.0, 1.0];
+        let sheet = tensor_sheet(&NurbsSurface::new([2, 1], [u.clone(), v], &points, &[1.0; 10]).unwrap()).unwrap();
+        let mut record = sheet.record().clone();
+        record.faces[0].surface = b::Surface::Spline {
+            u_knots: u,
+            v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points: section.map(|(x, y)| vec![[x, y, 0.0], [x, y, 5.0], [x, y, 10.0]]).to_vec(),
+        };
+        let sheet = surface_body(&record).unwrap();
+        // The cross section turns through π/2 and has length 10(√2 + asinh(1)).
+        let length = 10.0 * (2f64.sqrt() + 1f64.det_asinh());
+        for t in [1.0, -1.0] {
+            let wall = crate::validating(crate::Validation::EachStep, || thicken(&sheet, t, false)).0.unwrap();
+            let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+            let m = measure(&wall).unwrap();
+            assert_eq!((m.faces, m.edges), (6, 12));
+            assert!((m.volume - expected).abs() < 1e-4, "{} vs {expected}", m.volume);
         }
     }
 
