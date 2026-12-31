@@ -157,6 +157,145 @@ fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
     assert_eq!(r["errors"], json!(0), "{r}");
 }
 
+/// #41463: `ruled-round-corner-between-walls-0.73.0.sc` was saved by the 0.73.0 release CLI from the
+/// issue's script: two walls 20 high along (-10, 0), (0, 0) and (6.427876, -7.660444), which turn
+/// by 50 degrees, and a `surface.ruled` strip `R` 1 wide off their top edges at 1 degree with a round
+/// corner, then `surface.offset` of that corner by 0.1 (`O`). There the corner went up and over,
+/// 0.647 mm², `R` was 20.6469 mm² and `O` 0.3994.
+///
+/// Opened, both are kept as saved and said to have come out differently, and Undo shows them
+/// rebuilt: the corner leans by 1 degree all round, 1² / 2 · cos 1° · 50° = 0.43626 mm² beside the
+/// strips' 20, and the offset, whose pick lay on the corner, is still the corner's: moved by 0.1
+/// along a cone that leans by 1 degree, it changes by 0.1 · sin 1° · 50° = 0.0015 mm² at most.
+#[test]
+fn a_ruled_round_corner_saved_by_0_73_0_is_kept_and_leans_as_its_strips_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-round-corner-between-walls-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let areas = |s: &Session| {
+        let st = s.world_state().unwrap();
+        ["R", "O"].map(|name| st.body(name).unwrap().measure().unwrap().area)
+    };
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.646_85).abs() < 1e-3 && (offset - 0.399_35).abs() < 1e-3, "kept as saved: {strip}, {offset}");
+    run(&mut s, "edit.undo", json!({}));
+    let corner = 0.436_266;
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.0 - corner).abs() < 5e-3, "rebuilt: {strip}");
+    assert!((offset - corner).abs() < 5e-3, "rebuilt: {offset}");
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
+/// `ruled-round-corners-with-picks-0.73.0.sc`, saved by the 0.73.0 release CLI: strips 1 wide with
+/// round corners off walls 20 high that turn by 50 degrees, `R1`, `R5` and `R20` at 1, 5 and 20
+/// degrees off two walls and `RT` at 1 degree off three. Each corner is offset by -0.1 (`O1`, `O5`,
+/// `O20`, `OT`, `OTb`: steps 13 to 17), and `E` is a strip 0.5 wide off the far edge of `R1`'s corner.
+#[cfg(feature = "solidcore")]
+fn corners_with_picks() -> (solidcraft_doc::Document, solidcraft_doc::SavedModel) {
+    let bytes = include_bytes!("../tests/fixtures/ruled-round-corners-with-picks-0.73.0.sc");
+    solidcraft_io::read_design_with_stale_model(bytes).expect("another build's model")
+}
+
+/// #41463: a step on a corner keeps its pick though the corner leans another way now and is up to a
+/// third smaller. Leaning by `a`, a corner moved by d is `T / 2 · (cos a + d · sin a)² / cos a`, with
+/// T the turn of 50 degrees, and the strip that carries `R1`'s corner on from 1 to 1.5 is
+/// `T / 2 · cos 1° · (1.5² - 1)`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn steps_on_ruled_corners_saved_by_0_73_0_find_them_again() {
+    use cad_geom::det::DetMath;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-round-corners-with-picks-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    while !s.undo.is_empty() {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let half_turn = 25f64.to_radians();
+    let moved = |a: f64| {
+        let (sin, cos) = DetMath::det_sin_cos(a.to_radians());
+        half_turn * (cos - 0.1 * sin).det_powi(2) / cos
+    };
+    let carried_on = half_turn * DetMath::det_cos(1f64.to_radians()) * (1.5 * 1.5 - 1.0);
+    for (name, want) in [("O1", moved(1.0)), ("O5", moved(5.0)), ("O20", moved(20.0)), ("OT", moved(1.0)), ("OTb", moved(1.0)), ("E", carried_on)] {
+        let area = s.world_state().unwrap().body(name).unwrap_or_else(|| panic!("no {name}: {said}")).measure().unwrap().area;
+        assert!((area - want).abs() < 1e-4, "{name}: {area}, by hand {want}");
+    }
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
+/// A pick is kept only on the same corner. Where the design was changed since its bodies were saved, so
+/// that the corner is another one (a wider strip, another angle, the strip off other walls), the step
+/// says that its face is gone, as it does where the saved bodies are no older than this build's.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_step_on_another_ruled_corner_than_the_saved_one_loses_its_pick() {
+    let (doc, saved) = corners_with_picks();
+    let was = saved.states_after().unwrap();
+    // The steps 13 to 17 whose corner is lost, with step `strip` changed by `change`.
+    let lost = |strip: u64, change: &dyn Fn(&mut Value), older: &std::collections::BTreeSet<u64>| {
+        let mut changed: Value = serde_json::from_str(&doc.to_json()).unwrap();
+        change(changed["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(strip)).unwrap());
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&changed.to_string()).unwrap());
+        s.refresh();
+        let now = s.model.result(12).unwrap();
+        assert!(now.error.is_none(), "{:?}", now.error);
+        let mut lost = Vec::new();
+        for step in 13..=17 {
+            for (id, old, new) in s.doc.renamed_round_pieces(step, was[11].as_deref(), &now.state, older) {
+                assert_eq!(new, format!("?{old}"));
+                lost.push(id);
+            }
+        }
+        lost
+    };
+    let older = saved.made_by_older_kernel();
+    let none: &[u64] = &[];
+    assert_eq!(lost(3, &|_| {}, &older), none, "as it was saved");
+    assert_eq!(lost(3, &|_| {}, &std::collections::BTreeSet::new()), [13, 14, 15, 16, 17], "the saved bodies no older");
+    assert_eq!(lost(3, &|strip| strip["distance"] = json!("2"), &older), [13], "twice as wide");
+    assert_eq!(lost(3, &|strip| strip["angle"] = json!("30 deg"), &older), [13], "at 30 degrees");
+    // Off the second and third wall alone, only the second corner is there.
+    let second_corner = |strip: &mut Value| {
+        strip["edges"].as_array_mut().unwrap().remove(0);
+    };
+    assert_eq!(lost(12, &second_corner, &older), [16], "off the other two walls");
+}
+
+/// A ruled corner and its far edge have one name each, in whichever order the strip's edges are
+/// picked, and that name stays where the strip's angle changes.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_ruled_corner_is_named_alike_in_both_orders_of_its_edges() {
+    let named = |edges: Value, angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [6.427876, -7.660444]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["l1", "l2"], "distance": 20, "body_name": "W"}));
+        let strip =
+            json!({"body": "W", "edges": edges, "mode": "angle", "angle": angle, "distance": 1, "flip": true, "corners": "round", "body_name": "R"});
+        run(&mut s, "surface.ruled", strip);
+        let corner = "F3:blend(F2:side:l2~3)#[F3:blend(F2:side:l1~3)]";
+        ["model.faces", "model.edges"].map(|list| {
+            let r = run(&mut s, list, json!({"body": "R"}));
+            let items = r[if list == "model.faces" { "faces" } else { "edges" }].as_array().unwrap();
+            items.iter().filter(|x| x["name"] == corner).count()
+        })
+    };
+    let (first, second) = (json!([-5, 0, 20]), json!([3.213938, -3.830222, 20]));
+    for angle in ["1 deg", "20 deg", "80 deg"] {
+        assert_eq!(named(json!([first, second]), angle), [1, 1], "{angle}");
+        assert_eq!(named(json!([second, first]), angle), [1, 1], "{angle}, the other order");
+    }
+}
+
 /// #40675: a flat strip 6 wide inside a spline bent like a horseshoe, 10 wide at its neck. Its
 /// tightest bend on that side has a radius of 8.06, so no ruling reaches another beside it, but at
 /// the neck the strip's two arms would run over each other: its far edge would cross itself, which
@@ -1371,13 +1510,12 @@ fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
     assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
-/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with
-/// an Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the
-/// other way round, where that release refused the Edit Face (vertices out of canonical order)
-/// and left the wall flat, area 200. This build makes the edit: point (1, 1) is now the corner
-/// (0, 0, 0), so the left side is 19 long and the right 20, 10 apart: area 195. Opened, the
-/// design is shown as saved, its recheck says the wall came out differently, and Undo shows it
-/// rebuilt.
+/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with an
+/// Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the other way
+/// round, where that release refused the Edit Face (vertices out of canonical order) and left the wall
+/// flat, area 200. This build makes the edit: point (1, 1) is now the corner (0, 0, 0), so the left
+/// side is 19 long and the right 20, 10 apart: area 195. Opened, the design is shown as saved; the
+/// recheck shows the wall rebuilt, naming the edit that builds now, and Undo shows it as saved.
 #[test]
 fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-flat-wall-refused-0.69.0.sc");
@@ -1386,13 +1524,13 @@ fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let saved = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Wall came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
     // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
     let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
     let kept = faces["faces"][0]["area"].as_f64().unwrap();
     assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((rebuilt - 195.0).abs() <= 1e-6, "rebuilt with the edit: {rebuilt}");
 }
@@ -2125,5 +2263,88 @@ fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
         [json!({}), json!({"radius": -1}), json!({"radius": 4097}), json!({"radius": 1, "shape": "sharp"}), json!({"radius": 1, "x": 1}), json!(2)]
     {
         assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
+    }
+}
+
+/// #42539: the quadratic net's corners are its corner control points. Adding (5,0,0)
+/// and (-5,0,0) gives (5,0,0) and (15,20,0). For the large patch the middle control
+/// point is (500,500,0.4); its Bernstein weight at the centre is 1/2 × 1/2,
+/// hence a 0.1 mm bump. Organising features must preserve every world control point.
+#[test]
+fn move_features_keeps_edit_face_world_control_points() {
+    let cases = [
+        ([0, 0, 1], 90, false, true),
+        ([0, 0, 1], -90, false, true),
+        // The single-corner neighbour used to be refused instead of silently changing shape.
+        ([0, 0, 1], 90, false, false),
+        ([1, 0, 0], 90, true, false),
+        ([1, 0, 0], -90, true, false),
+    ];
+    for (axis, angle, bump, opposite) in cases {
+        for moving in [vec!["Net"], vec!["Edit"], vec!["Net", "Edit"]] {
+            for expressions in [false, true] {
+                let what = format!("{axis:?} {angle}, {moving:?}, bump {bump}, expressions {expressions}");
+                let mut s = Session::default();
+                let span = if bump { 1000.0 } else { 20.0 };
+                let amount = if bump { 0.4 } else { 5.0 };
+                let points: Vec<Vec<[f64; 3]>> =
+                    (0..3).map(|i| (0..3).map(|j| [f64::from(i) * span / 2.0, f64::from(j) * span / 2.0, 0.0]).collect()).collect();
+                run(
+                    &mut s,
+                    "surface.from_net",
+                    json!({"net": {"degree": {"u": 2, "v": 2}, "control_points": points}, "body_name": "P", "name": "Net"}),
+                );
+                if expressions {
+                    run(&mut s, "parameters.add", json!({"name": "lift", "expression": format!("{amount} mm")}));
+                }
+                let distance = if expressions { json!("lift") } else { json!(amount) };
+                let mut moves =
+                    if bump { vec![json!({"at": [1, 1], "by": [0, 0, distance]})] } else { vec![json!({"at": [0, 0], "by": [distance, 0, 0]})] };
+                if opposite {
+                    let negative = if expressions { json!("-lift") } else { json!(-amount) };
+                    moves.push(json!({"at": [2, 2], "by": [negative, 0, 0]}));
+                }
+                run(&mut s, "surface.edit_face", json!({"face": [span / 4.0, span / 4.0, 0], "body": "P", "moves": moves, "name": "Edit"}));
+                let check = |s: &mut Session, amount: f64| {
+                    let reply = run(s, "model.control_net", json!({"body": "P", "face": {"index": 0}}));
+                    let got: Vec<Vec<[f64; 3]>> = serde_json::from_value(reply["control_points"].clone()).unwrap();
+                    let mut want = points.clone();
+                    if bump {
+                        want[1][1][2] = amount;
+                    } else {
+                        want[0][0][0] = amount;
+                        if opposite {
+                            want[2][2][0] -= amount;
+                        }
+                    }
+                    assert_eq!(got.len(), want.len(), "{what}: {reply}");
+                    for (row, expected) in got.iter().zip(&want) {
+                        assert_eq!(row.len(), expected.len(), "{what}: {reply}");
+                        assert!(row.iter().zip(expected).all(|(&p, &w)| near(p, w)), "{what}: {got:?}, want {want:?}");
+                    }
+                };
+                check(&mut s, amount);
+                let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+                run(
+                    &mut s,
+                    "occurrence.move",
+                    json!({"occurrence": part["occurrence"], "space": "world", "axis": axis, "angle": format!("{angle} deg"), "origin": [0, 0, 0]}),
+                );
+                let result = s.execute("component.move_features", &json!({"features": moving, "component": part["component"]}));
+                assert!(result.is_ok(), "{what}: {result:?}");
+                check(&mut s, amount);
+                run(&mut s, "edit.undo", json!({}));
+                check(&mut s, amount);
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, amount);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                check(&mut reopened, amount);
+                if expressions {
+                    set_lift(&mut reopened, if bump { "0.8 mm" } else { "6 mm" });
+                    check(&mut reopened, if bump { 0.8 } else { 6.0 });
+                }
+            }
+        }
     }
 }

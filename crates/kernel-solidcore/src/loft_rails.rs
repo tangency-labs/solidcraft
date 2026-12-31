@@ -556,6 +556,30 @@ fn railed_ending(
             }
             Ok(Guided { station, pairs, gs, normal })
         };
+        // Where two rails guide the same point of the section, the section has no scale unless the
+        // rails are at one point there too: past that height it would turn over.
+        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp)
+            && let [(a0, a1), (b0, b1)] = ends.as_slice()
+        {
+            let passes = solidcore_ops::sweep::railed::scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, closed).map_err(|e| match e {
+                solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. } => KernelError::Stopped(format!("loft rails: {e}")),
+                solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("loft rails: {m}")),
+                e => fail(&e.to_string()),
+            })?;
+            for f in passes {
+                let Guided { pairs, .. } = guided(f, &mut start.clone())?;
+                if matches!(pairs.as_slice(), [(_, p), (_, q)] if p.dist(*q) <= tol) {
+                    continue;
+                }
+                // Their numbers as given, the lower first: `reversed` runs through them last given first.
+                let one = if reversed { count - i - 1 } else { i + 1 };
+                let other = one + 1;
+                return Err(KernelError::Invalid(format!(
+                    "the two guide rails pass each other round the sections between sections {one} and {other}: each has to end on its own side \
+                     of the other, or cross it at one point"
+                )));
+            }
+        }
         // Each rail's track: where it meets the stations at fine, even steps through the span,
         // from section to section. The steps' grid holds the even stations.
         let steps = TRACK_STEPS * (per + 1);
