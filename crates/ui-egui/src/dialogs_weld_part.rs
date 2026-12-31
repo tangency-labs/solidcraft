@@ -1451,7 +1451,7 @@ mod tests {
     fn weld_part_panel_has_the_rows_its_definition_names() {
         let app = plate("mm");
         let lib = library(&app);
-        for arrange in 0..ARRANGE.len() {
+        for (arrange, name) in ARRANGE.iter().enumerate() {
             let mut seen = Taking::default();
             for kind in lib.iter() {
                 for size in ["", kind.sizes.first().map_or("", |row| row.size.as_str())] {
@@ -1464,7 +1464,7 @@ mod tests {
             let (mut k, inputs) = new_panel(&app);
             (k.arrange, k.along) = (arrange, Some([1.0, 0.0, 0.0]));
             rows(&app, &mut seen, &mut k, &inputs);
-            assert_eq!(seen.0, crate::weld_part_definition::rows(arrange), "{}", ARRANGE[arrange]);
+            assert_eq!(seen.0, crate::weld_part_definition::rows(arrange), "{name}");
         }
     }
 
