@@ -472,6 +472,143 @@ fn a_shared_edge_that_runs_on_is_blended_on_both_whatever_the_order_of_the_faces
     }
 }
 
+/// Blocks taken apart, their sheets in one of three orders, and stitched to the one body "Sewn".
+fn sew_in_order(s: &mut Session, names: &[&str], order: usize) {
+    for name in names {
+        run(s, "surface.unstitch", json!({"body": name}));
+    }
+    let mut sheets: Vec<String> = extents(s).into_iter().map(|(name, _)| name).collect();
+    match order {
+        0 => {}
+        1 => sheets.reverse(),
+        _ => sheets.rotate_left(6),
+    }
+    run(s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
+}
+
+/// A round too large for the rounded box on a plate, with Reduce: the edge they share is rounded on both
+/// at one radius, the one the box takes by itself. The plate's edge of 40 mm is straight, so what it
+/// loses is known by hand.
+#[test]
+fn a_shared_edge_reduced_to_fit_has_one_radius_on_both() {
+    let rounded_box = |s: &mut Session| {
+        block(s, "Q", ([5.0, 0.0, 20.0], [30.0, 15.0, 10.0]));
+        let upright = json!([[5, 0, 25], [35, 0, 25], [35, 15, 25], [5, 15, 25]]);
+        run(s, "solid.fillet", json!({"body": "Q", "edges": upright, "radius": 3}));
+    };
+    let reduced = |body: &str| json!({"body": body, "edges": [[20, 0, 20]], "radius": 12, "fit": "reduce"});
+    let mut alone = crate::session();
+    rounded_box(&mut alone);
+    let made = run(&mut alone, "solid.fillet", reduced("Q"));
+    let r = made["radius_applied"].as_f64().unwrap();
+    assert!(r < 12.0, "the box alone can't take 12 mm: {made}");
+    let box_alone = run(&mut alone, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for order in 0..3 {
+        let mut s = crate::session();
+        block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+        rounded_box(&mut s);
+        sew_in_order(&mut s, &["P", "Q"], order);
+        let made = run(&mut s, "solid.fillet", reduced("Sewn"));
+        assert_eq!(made["radius_applied"].as_f64(), Some(r), "order {order}: {made}");
+        assert_volume(&mut s, 24_000.0 - taken(r, 40.0) + box_alone, &format!("order {order}"));
+    }
+}
+
+/// A round with Taper where the plate has less room at one end: its front face narrows from 18 mm to 2 mm
+/// under a lip, the box on it has 20 mm all along. Each of the two is rounded as it is by itself: the
+/// plate's round tapers, the box's keeps 3 mm. The box's edge of 40 mm is straight, so what it loses is
+/// known by hand. Before, the plate was left sharp or the round was refused.
+#[test]
+fn a_shared_edge_tapers_only_on_the_solid_with_less_room() {
+    let plate = |s: &mut Session| {
+        block(s, "P", ([0.0; 3], [40.0, 20.0, 20.0]));
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        run(s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 18], [0, 2]], "closed": true}));
+        run(s, "solid.extrude", json!({"distance": 15, "operation": "join", "targets": ["P"]}));
+    };
+    let tapered = |body: &str| json!({"body": body, "edges": [[20, 0, 20]], "radius": 3, "fit": "taper"});
+    let mut alone = crate::session();
+    plate(&mut alone);
+    assert_volume(&mut alone, 22_000.0, "the sharp plate");
+    run(&mut alone, "solid.fillet", tapered("P"));
+    let plate_alone = run(&mut alone, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let lost = 22_000.0 - plate_alone;
+    assert!(taken(1.8, 40.0) < lost && lost < taken(3.0, 40.0), "the plate alone tapers: {lost}");
+    for order in 0..3 {
+        let mut s = crate::session();
+        plate(&mut s);
+        block(&mut s, "Q", ([0.0, 0.0, 20.0], [40.0, 20.0, 20.0]));
+        sew_in_order(&mut s, &["P", "Q"], order);
+        run(&mut s, "solid.fillet", tapered("Sewn"));
+        assert_volume(&mut s, plate_alone + 16_000.0 - taken(3.0, 40.0), &format!("order {order}"));
+    }
+}
+
+/// A round of 6 mm with Taper where both have less room at an end, the plate 2 mm and the box 4 mm: the note
+/// names the smaller end, 0.9 of the plate's 2 mm, whichever of the two is rounded first.
+#[test]
+fn a_taper_on_both_of_two_touching_solids_names_the_smaller_end() {
+    for order in 0..3 {
+        let mut s = crate::session();
+        // each a block with a lip in front, `lip` the lip's outline in the plane of the front
+        for (name, z, lip) in [("P", 0, [[0, 0], [40, 0], [40, 18], [0, 2]]), ("Q", 20, [[0, 24], [40, 38], [40, 40], [0, 40]])] {
+            block(&mut s, name, ([0.0, 0.0, f64::from(z)], [40.0, 20.0, 20.0]));
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": lip, "closed": true}));
+            run(&mut s, "solid.extrude", json!({"distance": 15, "operation": "join", "targets": [name]}));
+        }
+        sew_in_order(&mut s, &["P", "Q"], order);
+        let made = run(&mut s, "solid.fillet", json!({"body": "Sewn", "edges": [[20, 0, 20]], "radius": 6, "fit": "taper"}));
+        let said = made["warning"].as_str().unwrap_or_default();
+        assert!(said.ends_with("down to 1.8 mm"), "order {order}: {said}");
+    }
+}
+
+/// A box at the front and one at the back of a plate, and a mirror of the blend at the front moved
+/// before that blend in the timeline, where it has only the pick to go by: it blends the plate and the
+/// box there all the same, as it does after the blend.
+#[test]
+fn a_mirror_before_its_blend_blends_both_solids_too() {
+    // the plate's two edges of 40 mm and the foot of each box, 30 mm
+    let long = 2.0 * (40.0 + 30.0);
+    let blends = [("solid.fillet", "radius", taken(1.0, long)), ("solid.chamfer", "distance", 0.5 * long)];
+    for order in 0..3 {
+        for (command, size, off) in &blends {
+            let mut s = crate::session();
+            block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+            block(&mut s, "Q", ([5.0, 0.0, 20.0], [30.0, 10.0, 10.0]));
+            block(&mut s, "S", ([5.0, 20.0, 20.0], [30.0, 10.0, 10.0]));
+            sew_in_order(&mut s, &["P", "Q", "S"], order);
+            let mut p = json!({"body": "Sewn", "edges": [[20, 0, 20]], "name": "Blend"});
+            p[*size] = json!(1.0);
+            run(&mut s, command, p);
+            run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Copy"}));
+            assert_volume(&mut s, 30_000.0 - off, &format!("{command}, order {order}"));
+            run(&mut s, "timeline.reorder", json!({"feature": "Copy", "before": "Blend"}));
+            assert_volume(&mut s, 30_000.0 - off, &format!("{command}, order {order}, the mirror first"));
+        }
+    }
+}
+
+/// `curvature-round-on-one-of-two-touching-solids-0.79.0.sc`, saved by SolidCraft 0.79.0: a box of 20 x
+/// 15 x 10 on a plate of 60 x 30 x 20, one body, and a curvature-continuous round of 1 mm on the edge
+/// they share. 0.79.0 rounded the plate only, over the 40 mm up to the box's far side, and left the box
+/// sharp. The round isn't made like that now: the design opens as it was saved, says why the round can't
+/// be rebuilt, and keeps its shape when everything is computed again.
+#[test]
+fn a_round_0_79_0_made_on_one_of_two_touching_solids_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-round-on-one-of-two-touching-solids-0.79.0.sc");
+    let mut s = crate::session();
+    let opened = run(&mut s, "doc.open", json!({"path": path}));
+    let said = opened["warnings"].to_string();
+    assert!(said.contains("Fillet1 can't be rebuilt in this version") && said.contains("each of them takes this blend, but"), "{said}");
+    // (Combine doesn't join two curvature-continuous rounds along the edge, so the message doesn't say it)
+    assert!(said.contains("they then stay bodies of their own") && !said.contains("Combine"), "{said}");
+    assert_volume(&mut s, 38_991.415_9, "as saved");
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_volume(&mut s, 38_991.415_9, "computed again");
+}
+
 /// Builds before sewed both halves as one, and the edges along their common rim then lay between a face
 /// of the one and a face of the other. A round saved on an edge of such a name is found on the rim, not
 /// on the edge of one of those faces that runs the same way, and it is made on both halves.
@@ -607,6 +744,8 @@ fn a_round_too_large_for_one_of_two_stitched_halves_says_how_the_other_takes_it(
     let was = holds(&mut s);
     let said = s.execute("solid.fillet", &json!({"body": "Sewn", "edges": rim, "radius": r})).unwrap_err().to_string();
     assert!(said.contains("larger than the faces beside its edges allow") && said.contains("another one of them takes this blend"), "{said}");
+    // which of the two it is that can't take it
+    assert!(said.contains("(this is the solid from ("), "{said}");
     // what it says to do; of the two walls on each other either will do
     assert!(said.contains("unstitch the body, stitch the faces of each solid on their own"), "{said}");
     let alike = |a: &Extent, b: &Extent| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6);

@@ -10,6 +10,7 @@ use solidcraft_geom::prelude::*;
 use crate::body::Body;
 use crate::history::EdgeOrigin;
 use crate::swept_face::{Together, solids_apart, solids_first, stopped, unless_stopped};
+use crate::text::point_text;
 use crate::{KernelError, Result};
 
 /// Where along an edge it is compared with another one, as parts of its interval.
@@ -279,7 +280,7 @@ pub(crate) fn blended_on_each_solid(
         let (made, gone) = match on_one(solid, &group, &at) {
             Ok(done) => done,
             Err(e) if stopped() => return Err(e),
-            Err(e) => match (e, too_large) {
+            Err(e) => match (crate::failure::and_said(e, &which_solid(solid)), too_large) {
                 // (the others are still asked: what to do depends on whether one of them takes it)
                 (KernelError::TooLarge(why), None) => {
                     too_large = Some((why, group));
@@ -303,7 +304,11 @@ pub(crate) fn blended_on_each_solid(
         return Err(KernelError::TooLarge(if another { format!("{why}; {}", another_takes_it()) } else { why }));
     }
     let solids: Vec<Body> = solids.into_iter().map(|(solid, _)| solid).collect();
-    let Together::Made(made, history) = solids_apart(&solids, &blended)? else { return Err(by_themselves()) };
+    let (made, history) = match solids_apart(&solids, &blended)? {
+        Together::Made(made, history) => (made, history),
+        Together::Overlap => return Err(not_together("the blended solids would share space")),
+        Together::Unproved => return Err(not_together("it isn't certain that the blended solids stay clear of each other")),
+    };
     let made = made.with_checked_history(history, &crate::record::counts(&[body]));
     Ok(Some((made, asked.iter().zip(&dropped).map(|(asked, gone)| *asked > 0 && asked == gone).collect())))
 }
@@ -383,12 +388,26 @@ fn another_takes_it() -> String {
     format!("solids of the body touch along the edge, and another one of them takes this blend: {}", solids_first("blend that one"))
 }
 
+/// What a refusal of one solid's blend says about where that solid is: it has no name of its own in
+/// the body.
+fn which_solid(solid: &Body) -> String {
+    let around = solid.outline_bounds();
+    format!(" (this is the solid from {} to {}, one of those of the body that touch along the edge)", point_text(around.min), point_text(around.max))
+}
+
+/// How a blend is refused that each of the solids touching along its edge takes, where they aren't
+/// one body again after it: `why`.
+fn not_together(why: &str) -> KernelError {
+    KernelError::Failed(format!("solids of the body touch along the edge, and each of them takes this blend, but {why}: {APART}"))
+}
+
+/// What helps where the blended solids can't be one body: Combine doesn't join them either where two
+/// curvature-continuous rounds meet along the edge.
+const APART: &str = "unstitch the body, stitch the faces of each solid on their own and blend each; they then stay bodies of their own";
+
 /// How a blend is refused where solids touch along its edge and it can't be made on each of them.
 fn by_themselves() -> KernelError {
-    KernelError::Failed(format!(
-        "solids of the body touch along the edge, and the body can't take the blend on each of them: {}",
-        solids_first("blend each")
-    ))
+    KernelError::Failed(format!("solids of the body touch along the edge, and the body can't take the blend on each of them: {APART}"))
 }
 
 #[cfg(test)]

@@ -492,7 +492,7 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 /// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
 /// edge (in `edges`' order; None where the radius is constant). Where a picked edge is one that
 /// touching solids share, each of them is tapered by itself, by the room it has; of an edge tapered
-/// on more than one, the taper given is the first solid's.
+/// on more than one, the taper given is the one that ends smallest.
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
     let why = match crate::fillet(body, edges, radius) {
@@ -503,8 +503,12 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
     let on_solids = std::cell::RefCell::new(vec![None; edges.len()]);
     let each = crate::touching_edges::blended_on_each_solid(body, &picked, &hidden, |solid, group, at| {
         let (made, tapers) = fillet_tapered(solid, at, radius)?;
+        // (an edge of two solids is told of by the taper that ends smaller)
+        let least = |t: &Option<Taper>| t.iter().flat_map(|t| &t.spline.radii).copied().fold(f64::INFINITY, f64::min);
         for (i, taper) in group.iter().zip(tapers) {
-            if let Some(slot @ None) = on_solids.borrow_mut().get_mut(*i) {
+            if let Some(slot) = on_solids.borrow_mut().get_mut(*i)
+                && least(&taper) < least(slot)
+            {
                 *slot = taper;
             }
         }
