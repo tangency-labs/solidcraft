@@ -133,6 +133,42 @@ pub(super) fn at_the_size_asked(
     }
 }
 
+/// The equal chamfer `asked` that everything else has refused, cut at its size where the faces beside
+/// one of its edges hold it by no offsets, so that no construction by offsets could build it: the
+/// faces it made, by index in the result's own face list. `None`, the body untouched, where the cut is not
+/// made.
+///
+/// # Errors
+/// A cancel, a spent budget, and [`Error::ChangedMeanwhile`] where another call changed the body.
+pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
+    let Some(planned) = or_none(planned(asked))? else {
+        return Ok(None);
+    };
+    if planned.cuts.iter().all(|cut| cut.held) {
+        return Ok(None);
+    }
+    let Some(out) = cut_to_size(&planned, asked.contract)? else {
+        return Ok(None);
+    };
+    let made = or_none(read_body("chamfer_at_size", &out, |k, b| {
+        let mut made = Vec::new();
+        for chamfer in planned.across.iter().flatten() {
+            let on = chamfer.faces_on_its_plane(k, b)?;
+            made.extend(
+                (0..)
+                    .zip(b.face_list())
+                    .filter_map(|(i, f)| on.contains(f).then_some(i)),
+            );
+        }
+        Ok(Some(made))
+    }))?;
+    let Some(made) = made.filter(|made| !made.is_empty()) else {
+        return Ok(None);
+    };
+    install(asked.body, &out, planned.seen)?;
+    Ok(Some(made))
+}
+
 /// `tried`, any failure but a cancel, a spent budget or a changed body as `None`.
 fn or_none<T>(tried: Result<Option<T>>) -> Result<Option<T>> {
     match tried {

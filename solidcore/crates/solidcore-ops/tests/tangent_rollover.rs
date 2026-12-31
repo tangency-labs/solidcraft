@@ -14627,11 +14627,10 @@ mod round_consumes_small_arc {
 
     /// A chamfer that ends on the small arc itself, past where that arc's centre is level with its
     /// foot on the wall: no offsets hold it, and the small arc running into a flat side it was made
-    /// with a straight section's rolled onto that side. The wall `x = 0` up to `y = h`, an arc of
-    /// radius `r` turning away from it by `corner` and round by `round`, and its tangent. It is
-    /// the right one, or refused, and never another.
+    /// with a straight section's rolled onto that side. It is one flat cut. The wall `x = 0` up to `y = h`, an arc of
+    /// radius `r` turning away from it by `corner` and round by `round`, and its tangent.
     #[test]
-    fn a_chamfer_ending_on_an_arc_before_a_flat_side_is_never_another_one() {
+    fn a_chamfer_ending_on_an_arc_that_no_offsets_hold_is_cut_at_its_size() {
         fixes();
         let h = 160.0;
         for (r, corner, round, size) in [
@@ -14660,7 +14659,7 @@ mod round_consumes_small_arc {
                 let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
                 create_linear_sweep(k, &refs, solidcore::Vec3::Z, 6.0, true)
             });
-            let whole = volume(&b);
+            let whole = b.volume(1e-9).unwrap();
             // off: between the wall's end and the flat, less the arc's own bulge outside the chord
             let t = start - 2.0 * (size / (2.0 * r)).asin();
             assert!(t > end, "{size} ends past the arc");
@@ -14668,9 +14667,10 @@ mod round_consumes_small_arc {
             let bulge = r * r * (start - t - det::sin(start - t)) / 2.0;
             let taken = 6.0 * (size * foot[0] / 2.0 + bulge);
             let e = edge_at(&b, [0.0, h, 3.0]);
-            if blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled).is_ok() {
-                check(&b, whole - taken);
-            }
+            let made = blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size} beside {r}: {e}"));
+            assert_eq!(made.made.len(), 1, "the chamfer's face");
+            check(&b, whole - taken);
         }
     }
 
