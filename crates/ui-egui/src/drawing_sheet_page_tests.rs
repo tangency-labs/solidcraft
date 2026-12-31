@@ -5207,8 +5207,8 @@ fn dimension_card_measures_the_way_its_direction_rows_say_as_the_docked_panel_do
     }
 }
 
-/// The Dimension card's Angle field takes what is typed: words are refused in the card, and 30
-/// degrees measures the plate's 100 mm edge along that way.
+/// The Dimension card's Angle field takes what is typed: words are refused in the card and by
+/// Finish, which keeps the pick, and 30 degrees measures the plate's 100 mm edge along that way.
 #[test]
 fn dimension_card_takes_a_typed_angle() {
     use crate::drawing_workspace::dimension::choose_rotated;
@@ -5216,12 +5216,22 @@ fn dimension_card_takes_a_typed_angle() {
     h.app.preferences.drawing_dimension_card = true;
     choose_rotated(&mut h.app);
     h.frames(3);
+    click_paper(&mut h, 125.0, 175.0);
+    let before = dimension_ids(&h);
     for (typed, wrong) in [("thirty", true), ("30", false)] {
         h.run(&json!([{"click": {"handle": "drawing:dimension:angle"}}, {"key": "A", "cmd": true}, {"text": typed}])).unwrap();
         h.frames(3);
         assert_eq!(crate::scenario::rect_of("dialog:report:ui.drawing_dimension_tool.not_an_angle").is_some(), wrong, "{typed}");
+        if wrong {
+            h.app.status = None;
+            crate::test_support::click(&mut h, "dialog:cancel"); // The placing card's Finish.
+            assert_eq!(status(&h), Some(tr!("ui.drawing_dimension_tool.not_an_angle")));
+            assert!(crate::drawing_workspace::dimension::has_picks(&h.app) && in_a_card(&h));
+            assert_eq!(dimension_ids(&h), before);
+        }
     }
-    let read = dimension_of(&mut h, &[(125.0, 175.0)], (140.0, 160.0));
+    click_paper(&mut h, 140.0, 160.0);
+    let read = added_dimension(&mut h, &before);
     assert!((number(&read["value"]) - 100.0 * cad_geom::det::sin_cos(30f64.to_radians()).1).abs() < 1e-6, "{read}");
 }
 

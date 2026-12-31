@@ -748,6 +748,12 @@ pub(crate) fn lock(app: &SolveApp) -> &Lock {
     &app.drawing_workspace.dimension_lock
 }
 
+/// Rotated's Angle field holds something that isn't an angle.
+pub(crate) fn angle_unread(app: &SolveApp) -> bool {
+    let lock = lock(app);
+    lock.rotated && lock.rotation(&app.session.doc).is_none()
+}
+
 /// Changes the lock and lays the open dimension's preview out again at once.
 fn set_lock(app: &mut SolveApp, lock: Lock) {
     if app.drawing_workspace.dimension_lock != lock {
@@ -1088,7 +1094,7 @@ fn lock_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if lock(app).picking_edge {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.pick_edge_hint"), ui_kit::Text::Note("ui.drawing_dimension_tool.pick_edge_hint"));
-    } else if lock(app).rotation(&app.session.doc).is_none() {
+    } else if angle_unread(app) {
         ui_kit::text(ui, tr!("ui.drawing_dimension_tool.not_an_angle"), ui_kit::Text::Error("ui.drawing_dimension_tool.not_an_angle"));
     }
 }
@@ -1101,7 +1107,7 @@ fn lock_draft(app: &SolveApp) -> LockRows {
         angle: current.angle.clone(),
         pick_edge: false,
         picking: current.picking_edge,
-        wrong: current.rotation(&app.session.doc).is_none(),
+        wrong: angle_unread(app),
     });
     LockRows { options, selected, rotated }
 }

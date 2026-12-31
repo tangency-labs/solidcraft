@@ -737,7 +737,9 @@ pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
             return false;
         }
         if !dimension::place_preview(app) {
-            app.set_status(tr!("ui.drawing_dimension_tool.place"), true);
+            // No click places it while the typed angle can't be read.
+            let unread = dimension::angle_unread(app);
+            app.set_status(if unread { tr!("ui.drawing_dimension_tool.not_an_angle") } else { tr!("ui.drawing_dimension_tool.place") }, true);
             return false;
         }
         // Enter also consumes a refused placement, leaving its picks and error in place.
