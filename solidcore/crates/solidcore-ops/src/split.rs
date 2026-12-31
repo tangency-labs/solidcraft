@@ -269,11 +269,7 @@ pub(crate) fn remove_partition_contacts(
                 // The imprint gave each piece its own part of the one surface's domain. The face
                 // that is left needs both: a trim rebuilt on it over one piece's part ends
                 // where that piece did.
-                let mut domain: Option<Extent2d> = None;
-                for &f in &faces {
-                    let piece = b.face(f)?.uv_domain;
-                    domain = Some(domain.map_or(piece, |d| d.union(&piece)));
-                }
+                let domain = face_p2::common_uv_domain(b, &faces)?;
                 delete_edge(k, b, &mut DeleteEnv::from_notify(scope.env), e, keep)?;
                 if let Some(domain) = domain {
                     for &f in &faces {
