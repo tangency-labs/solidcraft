@@ -14,9 +14,9 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::appearance::{IdentificationColorParams, IdentificationColorResult};
 use crate::schema::inspect::{
-    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
-    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_BODY_AND_BODIES, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow,
-    measure_body_not_a_name, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsReply, ClassifyPointsResult, DistanceToBodyParams,
+    DistanceToBodyResult, DocumentBodies, GeometryDefect, HistoryStep, MEASURE_BODY_AND_BODIES, MEASURE_ITEMS_NO_PAGING, TimelineDetail,
+    TimelineFolder, TimelineRow, measure_body_not_a_name, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -25,10 +25,10 @@ use crate::schema::inspect::{
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
     MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
-    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, ProfilePiece, RevisionResult,
-    SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SummaryBody,
-    SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType, SurfaceTypesParams, SurfaceTypesResult,
-    SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
+    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointClassRow, PointClassesResult, PointFixedBy,
+    ProfilePiece, RevisionResult, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire,
+    SplineTangentHandle, SummaryBody, SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType,
+    SurfaceTypesParams, SurfaceTypesResult, SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -66,13 +66,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect")
         .noundo().read_only()
         .contract(&CLASSIFY_POINTS_CONTRACT)
-        .output(output_schema_for::<ClassifyPointsResult>)
+        .output(output_schema_for::<ClassifyPointsReply>)
         .params(
-            "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
+            "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face; classes_only?: true gives the class of each point \
+             alone (not with face) → results in input order: \
              {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
              In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
              At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
-             otherwise the first containing face in model.faces order. Mesh bodies refused",
+             otherwise the first containing face in model.faces order. With classes_only there is no face and no normal, so the tip of a cone, \
+             which has no single normal and is refused otherwise, is on; class can then be undecided, where the kernel cannot tell a region's \
+             material. Mesh bodies refused",
         ),
     CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
         .icon("inspect")
@@ -1295,6 +1298,19 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     if b.body.is_mesh() {
         return Err(bad(cmd, "point classification requires an exact body; mesh bodies are not supported"));
     }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let refusal = |e| match e {
+        solidcraft_kernel::KernelError::Invalid(message) => bad(cmd, message),
+        e => e.into(),
+    };
+    if args.classes_only {
+        if args.face.is_some() {
+            return Err(bad(cmd, "`face` picks the face of the normal, and `classes_only` gives none: leave one of them out"));
+        }
+        let found = b.body.locate_points(&points).map_err(refusal)?;
+        let results = found.into_iter().map(|location| PointClassRow { class: location.into() }).collect();
+        return reply(cmd, PointClassesResult { body: b.name.clone(), classes_only: true, results, param_warnings: Vec::new() });
+    }
     let names = solidcraft_doc::naming::face_names(b);
     let selected = match args.face {
         Some(FaceRef::Name(name)) => {
@@ -1304,11 +1320,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(FaceRef::Point(point)) => Some(PointNormalFace::Point(point.into())),
         None => None,
     };
-    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
-    let classes = b.body.classify_points_with_normals(&points, selected).map_err(|e| match e {
-        solidcraft_kernel::KernelError::Invalid(message) => bad(cmd, message),
-        e => e.into(),
-    })?;
+    let classes = b.body.classify_points_with_normals(&points, selected).map_err(refusal)?;
     let results = classes
         .into_iter()
         .map(|class| match class {

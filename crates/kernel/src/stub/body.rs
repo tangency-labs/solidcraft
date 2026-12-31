@@ -896,6 +896,14 @@ impl Body {
         refused("classifying points with their normals")
     }
 
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
+    }
+
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
     /// another kernel holds.
     #[must_use]

@@ -1108,6 +1108,19 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
     }
 }
 
+/// solidcore's location of a point, a region it is unsure of named as that and never read as
+/// material or as outside.
+pub(crate) fn point_location(l: solidcore_ops::PointLocation) -> solidcraft_kernel_api::points::PointLocation {
+    use solidcore_ops::PointLocation as Found;
+    use solidcraft_kernel_api::points::PointLocation;
+    match l {
+        Found::Inside => PointLocation::Inside,
+        Found::Outside => PointLocation::Outside,
+        Found::OnBoundary => PointLocation::On,
+        Found::Unsure { .. } => PointLocation::Undecided,
+    }
+}
+
 /// Refuses a point to classify with a coordinate that is not finite.
 fn finite_point(p: Vec3) -> Result<()> {
     if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
@@ -6191,13 +6204,38 @@ impl Body {
                 ClassifiedPoint::On { face, normal: UnitNormal { value: normal.value, bound: normal.bound } }
             }
         };
-        body.classify_points_with_normals(order, &points, face).map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
+        // (under the job's stop token: a direct ops call has none of its own)
+        let found = crate::watch::under_stop(|| body.classify_points_with_normals(order, &points, face));
+        found.map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
             solidcore_ops::Error::Argument => {
                 KernelError::Invalid("the point must lie on the selected face, or on an exact boundary face when face is omitted".into())
             }
-            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("classify points with normals: {message}")),
-            e => KernelError::Failed(format!("classify points with normals: {e}")),
+            solidcore_ops::Error::Degenerate => KernelError::Invalid(
+                "a point lies on the boundary where there is no single outward normal (the tip of a cone): ask for the classes alone".into(),
+            ),
+            e => ops_failure("classify points with normals", e),
         })
+    }
+
+    /// Where each of `points` lies against the body, in order, through one exact classification
+    /// ([`solidcore_ops::Body::locate_points`]) at the tolerance
+    /// [`Self::classify_points_with_normals`] uses. It reads no face and no normal, so a point at
+    /// the tip of a cone has an answer too, and a region the kernel cannot tell the material of is
+    /// named as that. The first point it cannot place fails them all; a stop comes before every
+    /// other failure.
+    pub fn locate_points(&self, points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        const WHAT: &str = "locate points";
+        for &p in points {
+            finite_point(p)?;
+        }
+        let form = self.ops_body_result(WHAT, || KernelError::Invalid("point classification needs an exact body".into()))?;
+        let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
+        // (under the job's stop token, as with normals)
+        let found = crate::watch::under_stop(|| form.0.locate_points(&points)).map_err(|e| ops_failure(WHAT, e))?;
+        if let Some(Err(stop)) = found.iter().find(|l| l.as_ref().is_err_and(ops_stopped)) {
+            return Err(KernelError::Stopped(format!("{WHAT}: {stop}")));
+        }
+        found.into_iter().map(|l| l.map(point_location).map_err(|e| ops_failure(WHAT, e))).collect()
     }
 
     /// Which sides of the plane through `p` with normal `normal` immediately enter material of
