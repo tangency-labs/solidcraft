@@ -4292,6 +4292,30 @@ fn or_nothing<T>(step: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     }
 }
 
+/// The middle of the first of `asked` (the places of edges in `input`'s list `order`, each with its
+/// round's radius), where the rounds of the others that meet it stop within it
+/// ([`rounds_end_within`](solidcore::blend::run_out::rounds_end_within)).
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn stopped_within(
+    k: &mut Kernel,
+    input: &mut Brep,
+    order: &[EdgeId],
+    asked: impl Iterator<Item = (usize, f64)>,
+) -> solidcore::Result<Option<Vec3>> {
+    let (places, sizes): (Vec<usize>, Vec<f64>) = asked.unzip();
+    let edges: Option<Vec<EdgeId>> = places.iter().map(|&at| order.get(at).copied()).collect();
+    let Some(edges) = edges else {
+        return Ok(None);
+    };
+    let within = solidcore::blend::run_out::rounds_end_within(k, input, &edges, &sizes);
+    match (or_nothing(within)?, edges.first()) {
+        (Some(true), Some(&e)) => Ok(edge_end_points(input, e)?.map(|[p, q]| p + (q - p) * 0.5)),
+        _ => Ok(None),
+    }
+}
+
 /// Where [`own_blend_missing`] reads each line across a face, as fractions of the line: close to its
 /// ends too, as the larger blend may leave no more of the smaller one's than a corner at its end.
 const OWN_BLEND_SAMPLES: [f64; 7] = [0.5, 0.005, 0.995, 0.05, 0.95, 0.25, 0.75];
@@ -4312,7 +4336,7 @@ fn on_the_boundary(size: f64) -> f64 {
 /// blend took all that this one would (the other piece of one rim, rounded by the same ball), they
 /// lie on `made`'s own faces or clear of it, and nothing is missing. Read at the points of
 /// [`interior_line_samples`] on each face; one nearer `made`'s boundary than a ten-thousandth of
-/// `size` is on it. A blend that does not build alone says nothing: `false`.
+/// `size` is on it. A blend that does not build alone says nothing: `None`.
 ///
 /// # Errors
 /// A cancellation, or the fuel run out.
@@ -4323,7 +4347,7 @@ fn own_blend_missing(
     alone: Pass<'_>,
     place: usize,
     size: f64,
-) -> solidcore::Result<bool> {
+) -> solidcore::Result<Option<bool>> {
     // the faces logged and the refusal noted are the body's that is returned, not this copy's
     let log = k.blend_face_log.clone();
     let note = crate::session::note();
@@ -4356,17 +4380,17 @@ fn own_blend_missing(
     let (concave, points) = match built {
         Ok(Some(built)) => built,
         Err(e) if e.is_cancelled() => return Err(e),
-        Ok(None) | Err(_) => return Ok(false),
+        Ok(None) | Err(_) => return Ok(None),
     };
     let near = on_the_boundary(size);
     let points: Vec<([f64; 3], f64)> = points.into_iter().map(|p| (p, near)).collect();
     let placed = crate::measure::locate_points_with_tolerances(k, made, &points);
-    Ok(placed.into_iter().any(|at| {
+    Ok(Some(placed.into_iter().any(|at| {
         matches!(
             at,
             Ok(crate::measure::Located::InRegion { material: Some(material), .. }) if material != concave
         )
-    }))
+    })))
 }
 
 /// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
@@ -13637,6 +13661,13 @@ fn blend_on_body_inner(
                     let order = input.edge_list().to_vec();
                     let at = |e: &EdgeId| input_order.iter().position(|x| x == e);
                     // (what cannot be told of them leaves the blend that is made as it is)
+                    let mut kept: Vec<(usize, f64)> = Vec::new();
+                    for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| !gone) {
+                        if let (Some(at), Some(&size)) = (picked.get(i).and_then(at), each.get(i)) {
+                            kept.push((at, size));
+                        }
+                    }
+                    let mut must_have = None;
                     let mut left = Vec::new();
                     for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| gone) {
                         let (Some(e), Some(&size), Some(&place)) =
@@ -13655,9 +13686,21 @@ fn blend_on_body_inner(
                             contract,
                             trim,
                         );
-                        if own_blend_missing(k, &input, b, alone, at, size)? {
+                        let missing = own_blend_missing(k, &input, b, alone, at, size)?;
+                        if missing == Some(false) {
+                            continue;
+                        }
+                        // no larger round took it along: its own is missing even where that
+                        // does not build alone, which says nothing
+                        let asked = std::iter::once((at, size)).chain(kept.iter().copied());
+                        let middle = match kind {
+                            Blend::Round => stopped_within(k, &mut input, &order, asked)?,
+                            _ => None,
+                        };
+                        if missing == Some(true) || middle.is_some() {
                             left.push((place, at, size));
                         }
+                        must_have = must_have.or(middle);
                     }
                     // a concave edge's blend adds material, which no intersection keeps
                     let mut convex = !left.is_empty();
@@ -13671,36 +13714,6 @@ fn blend_on_body_inner(
                             };
                     }
                     if convex {
-                        let mut kept: Vec<(usize, f64)> = Vec::new();
-                        for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| !gone) {
-                            if let (Some(at), Some(&size)) =
-                                (picked.get(i).and_then(at), each.get(i))
-                            {
-                                kept.push((at, size));
-                            }
-                        }
-                        let mut must_have = None;
-                        if kind == Blend::Round {
-                            for &(_, at, size) in &left {
-                                let among =
-                                    || std::iter::once((at, size)).chain(kept.iter().copied());
-                                let ids: Option<Vec<EdgeId>> =
-                                    among().map(|(at, _)| order.get(at).copied()).collect();
-                                let sizes: Vec<f64> = among().map(|(_, size)| size).collect();
-                                let Some(ids) = ids else { continue };
-                                let ends_within = solidcore::blend::run_out::rounds_end_within;
-                                if or_nothing(ends_within(k, &mut input, &ids, &sizes))?
-                                    == Some(true)
-                                {
-                                    must_have = match ids.first() {
-                                        Some(&e) => edge_end_points(&input, e)?
-                                            .map(|[p, q]| p + (q - p) * 0.5),
-                                        None => None,
-                                    };
-                                    break;
-                                }
-                            }
-                        }
                         // one blend alone runs through no other
                         if kept.len() < 2 {
                             kept.clear();
