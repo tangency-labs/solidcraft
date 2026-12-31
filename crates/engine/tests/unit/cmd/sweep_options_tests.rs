@@ -2119,6 +2119,37 @@ fn a_sweep_square_to_a_flat_face_keeps_its_angle_when_it_stops_short() {
     assert_runs(&s, "Short", 2, -1.0, 1.0);
 }
 
+/// The angle to the faces is about the way the path is listed, which stopping short turns round where
+/// the path is listed from its far end: a section 2 wide and 1 high beside the path, turned by 90 deg,
+/// stands on the same side of it as in the sweep of the whole path.
+#[test]
+fn a_sweep_stopped_short_from_its_paths_far_end_keeps_its_angle_to_a_flat_face() {
+    let mut s = block_with_paths();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-15, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Side"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [2, 1]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Far"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [0, 0], [-15, 0]], "ids": ["far", "near"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut swept = |body: &str, short: Value| {
+        let mut p = json!({"sketch": "Side", "path_sketch": "Far", "path": ["far", "near"], "operation": "new", "body_name": body,
+            "orientation": {"faces": [[15, 15, 0]], "body": "Block", "angle": "90 deg"}});
+        p.as_object_mut().unwrap().extend(short.as_object().unwrap().clone());
+        run(&mut s, "solid.sweep", p);
+        measure(&s, body).bbox
+    };
+    let whole = swept("Whole", json!({}));
+    let (wide, high) = (whole.max.y - whole.min.y, whole.max.z - whole.min.z);
+    assert!((wide - 1.0).abs() < 1e-4 && (high - 2.0).abs() < 1e-4, "turned by 90 deg: {whole:?}");
+    for (body, short, from, to) in [("Start", json!({"start_offset": 5}), -10.0, 15.0), ("End", json!({"end_offset": 5}), -15.0, 10.0)] {
+        let b = swept(body, short);
+        assert!((b.min.x - from).abs() < 1e-4 && (b.max.x - to).abs() < 1e-4, "{body}: {b:?}, not {from} to {to}");
+        for (got, want) in [(b.min.y, whole.min.y), (b.max.y, whole.max.y), (b.min.z, whole.min.z), (b.max.z, whole.max.z)] {
+            assert!((got - want).abs() < 1e-4, "{body}: {b:?}, the whole sweep {whole:?}");
+        }
+    }
+}
+
 /// Square to curved faces, a sweep can't stop short of its path's ends yet: it is refused with the
 /// reason, at either end, and never built without the angle to the faces.
 #[test]
