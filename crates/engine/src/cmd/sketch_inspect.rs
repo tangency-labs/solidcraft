@@ -964,7 +964,13 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
         };
-        weighed.push((volume, s.doc.density(b.definition_name()), centroid));
+        // A body given a mass (`body.mass`) weighs that: the density its mass and volume give
+        // (kg to mg over mm³ is g/cm³).
+        let density = match s.doc.body_mass(b.definition_name()) {
+            Some(kg) if volume > 0.0 => kg * 1e6 / volume,
+            _ => s.doc.density(b.definition_name()),
+        };
+        weighed.push((volume, density, centroid));
         vol += volume;
         out.push(BodyCenter { body: b.name.clone(), center: centroid.into(), volume });
     }

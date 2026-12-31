@@ -1,0 +1,1 @@
+boolean: a cut whose face crosses a curved face in a loop where the two run within the tolerance of each other at the middle of a loop edge reads the faces where they part elsewhere on the edge instead of as coincident, so a slab cutting a thin cap off a torus across its seam takes the cap off where it left the torus whole (#43946)
