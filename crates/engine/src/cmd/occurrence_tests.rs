@@ -603,6 +603,242 @@ fn a_pattern_copy_welded_to_its_seed_drags_with_it() {
     assert_eq!((at(seed), at(copy)), (5.0, 5.0));
 }
 
+/// A grounded base, a bar joined to it at the origin by a joint of type `joint` about or along z, and a rib
+/// fillet-welded onto the bar's top. `bar_in`, `rib_in`: the component each is made in, itself in the
+/// design at no turn and no shift.
+fn a_part_welded_to_a_jointed_one(joint: &str, bar_in: Option<&str>, rib_in: Option<&str>) -> Session {
+    let mut s = Session::default();
+    let parts =
+        [("Base", [-150, -150, -5], [300, 300, 5], None), ("Bar", [-5, -5, 0], [70, 10, 8], bar_in), ("Rib", [20, -1, 8], [230, 2, 20], rib_in)];
+    for (name, corner, [length, width, height], holder) in parts {
+        if let Some(holder) = holder {
+            created(&mut s, holder);
+        }
+        created(&mut s, name);
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+    }
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": joint, "a": "Base:1", "b": "Bar:1", "at": at, "name": "Joint"}));
+    let world = s.world_state().unwrap();
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &world.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face": p, "body": name, "index": index})
+    };
+    let line = [face("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), face("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0])];
+    run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+    s
+}
+
+fn occurrence_id(s: &Session, name: &str) -> u64 {
+    s.doc.occurrences.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no {name}")).id
+}
+
+/// Every occurrence's placement in its parent, by name.
+fn placements(s: &Session) -> Vec<(String, solidcraft_doc::Mat)> {
+    s.doc.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect()
+}
+
+/// Where the origin of occurrence `name` is in the world.
+fn origin_of(s: &Session, name: &str) -> [f64; 3] {
+    let m = solidcraft_doc::joints::occurrence_world(&s.doc, occurrence_id(s, name));
+    [m[3][0], m[3][1], m[3][2]]
+}
+
+fn assert_at(s: &Session, name: &str, want: [f64; 3], why: &str) {
+    let got = origin_of(s, name);
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6), "{why}: {name} at {got:?}, not {want:?}");
+}
+
+/// A move or a turn the joint of a part refuses leaves every part where it was, to the bit, the part welded to
+/// it too, given once or twice (#45332). The welded part used to end the move's amount away the other way.
+#[test]
+fn a_refused_move_leaves_a_part_welded_to_the_moved_one_where_it_was() {
+    let moves = [
+        json!({"translate": [0, 0, 30]}),
+        json!({"translate": [0, 0, 30], "space": "world"}),
+        json!({"axis": [1, 0, 0], "angle": "20 deg"}),
+        json!({"axis": [0, 0, 1], "angle": "20 deg", "origin": [40, 7, 0]}),
+        json!({"to": {"position": [3, 4, 5]}}),
+    ];
+    for joint in ["revolute", "slider"] {
+        let mut s = a_part_welded_to_a_jointed_one(joint, None, None);
+        let before = placements(&s);
+        for how in &moves {
+            for time in ["once", "twice"] {
+                let mut p = how.clone();
+                p["occurrence"] = json!("Bar:1");
+                let reply = run(&mut s, "occurrence.move", p);
+                assert_eq!(reply["reverted"], true, "{joint} {how}: {reply}");
+                assert_eq!(placements(&s), before, "{joint} {how} {time}");
+            }
+        }
+        run(&mut s, "occurrence.align", json!({"occurrence": "Bar:1", "from": [0, 0, 0], "to": [0, 0, 30]}));
+        assert_eq!(placements(&s), before, "{joint}: aligned");
+    }
+}
+
+/// The same where the joint has turned the parts, which the welded part then stands turned with.
+#[test]
+fn a_refused_move_of_a_turned_part_leaves_the_part_welded_to_it_where_it_was() {
+    let mut s = a_part_welded_to_a_jointed_one("revolute", None, None);
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": "37 deg"}));
+    let before = placements(&s);
+    for _ in 0..2 {
+        let reply = run(&mut s, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [0, 0, 30]}));
+        assert_eq!(reply["reverted"], true, "{reply}");
+        assert_eq!(placements(&s), before);
+    }
+}
+
+/// The same with either of the two parts inside a component: moved by its path, and where the component of
+/// the jointed part is moved, which goes and leaves that part where its joint holds it.
+#[test]
+fn a_refused_move_leaves_a_welded_part_inside_a_component_where_it_was() {
+    let mut s = a_part_welded_to_a_jointed_one("revolute", None, Some("Frame"));
+    let before = placements(&s);
+    for _ in 0..2 {
+        let reply = run(&mut s, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [0, 0, 30]}));
+        assert_eq!(reply["reverted"], true, "{reply}");
+        assert_eq!(placements(&s), before, "the rib is in a component");
+    }
+
+    let mut s = a_part_welded_to_a_jointed_one("revolute", Some("Frame"), None);
+    let before = placements(&s);
+    let (frame, bar) = (occurrence_id(&s, "Frame:1"), occurrence_id(&s, "Bar:1"));
+    for how in [json!({"translate": [0, 0, 30]}), json!({"axis": [1, 0, 0], "angle": "20 deg"})] {
+        for space in ["local", "world"] {
+            let mut p = how.clone();
+            (p["occurrence"], p["path"], p["space"]) = (json!(bar), json!([frame, bar]), json!(space));
+            let reply = run(&mut s, "occurrence.move", p);
+            assert_eq!(reply["reverted"], true, "{how} {space}: {reply}");
+            assert_eq!(placements(&s), before, "{how} {space}: the bar is in a component");
+        }
+    }
+    let reply = run(&mut s, "occurrence.move", json!({"occurrence": frame, "translate": [0, 0, 30]}));
+    assert!(reply["reverted"].is_null(), "{reply}");
+    assert_at(&s, "Frame:1", [0.0, 0.0, 30.0], "the component goes");
+    assert_at(&s, "Bar:1", [0.0; 3], "its joint holds it");
+    assert_at(&s, "Rib:1", [0.0; 3], "nothing moved it");
+}
+
+/// A Capture Position whose move the joints put back leaves the welded part where it was, then and each time the
+/// timeline is worked out again: it went further away with each.
+#[test]
+fn a_captured_move_the_joints_put_back_leaves_a_welded_part_where_it_was() {
+    for explicit in [false, true] {
+        let mut s = a_part_welded_to_a_jointed_one("revolute", None, None);
+        let before = placements(&s);
+        let bar = occurrence_id(&s, "Bar:1");
+        let moves = if explicit {
+            json!({"moves": [{"occurrence": bar, "translate": ["0 mm", "0 mm", "30 mm"]}]})
+        } else {
+            run(&mut s, "occurrence.move", json!({"occurrence": bar, "translate": [0, 0, 30], "capture": false}));
+            json!({})
+        };
+        let reply = run(&mut s, "component.capture_position", moves);
+        assert_eq!(reply["reverted"], json!(["Bar:1"]), "{reply}");
+        assert_eq!(placements(&s), before, "explicit {explicit}: captured");
+        created(&mut s, "Other");
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0], "body_name": "Other"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        assert_eq!(placements(&s)[..3], before, "explicit {explicit}: a part added");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(placements(&s)[..3], before, "explicit {explicit}: undone and redone");
+        let mut opened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        assert_eq!(placements(&opened)[..3], before, "explicit {explicit}: opened again");
+        run(&mut opened, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+        assert_eq!(placements(&opened)[..3], before, "explicit {explicit}: opened and changed");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(placements(&opened)[..3], before, "explicit {explicit}: opened, changed and undone");
+    }
+}
+
+/// A joint made after a captured move holds from its own marker on, or from that move's when nothing is between
+/// the two: up to there no joint puts the moved part back, and a part welded to it keeps to where the move left
+/// it when the joint, changed since, takes both to another place.
+#[test]
+fn a_joint_from_a_later_marker_takes_a_welded_part_from_where_the_captured_move_left_it() {
+    for (kind, between) in [("slider", true), ("slider", false), ("revolute", true), ("revolute", false)] {
+        let mut s = a_part_welded_to_a_jointed_one("revolute", None, None);
+        run(&mut s, "joint.delete", json!({"joint": "Joint"}));
+        let (bar, rib) = (occurrence_id(&s, "Bar:1"), occurrence_id(&s, "Rib:1"));
+        run(&mut s, "component.capture_position", json!({"moves": [{"occurrence": bar, "translate": ["0 mm", "0 mm", "20 mm"]}]}));
+        if between {
+            created(&mut s, "Other");
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [900, 0, 0], "body_name": "Other"}));
+            run(&mut s, "component.activate", json!({"component": 0}));
+        }
+        let side = |part: &str, z: i32| json!({"occurrence": part, "point": [0, 0, z], "z": [0, 0, 1], "x": [1, 0, 0]});
+        let joint =
+            json!({"type": kind, "name": "Late", "a": side("Base:1", 0), "b": side("Bar:1", 20), "flip": true, "offset": 15, "capture": true});
+        let made = run(&mut s, "joint.create", joint);
+        assert!(made["marker"].is_u64(), "{made}");
+        let markers = s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. })).count();
+        assert_eq!(markers, if between { 2 } else { 1 });
+        run(&mut s, "joint.edit", json!({"joint": "Late", "offset": 10}));
+
+        // Both parts start the timeline where they were drawn: the bar goes to 20, the joint's marker takes the
+        // bar to 15 and the rib to -5, and the joint now takes them 5 further.
+        let mut doc = (*s.doc).clone();
+        for o in doc.occurrences.iter_mut().filter(|o| [bar, rib].contains(&o.id)) {
+            o.base_transform = Some(solidcraft_doc::IDENTITY);
+        }
+        let mut model = solidcraft_doc::Model::default();
+        model.evaluate(&doc);
+        let z = |id: u64| model.resolved_occurrences()[&id][3][2];
+        assert!((z(bar) - 10.0).abs() < 1e-6 && (z(rib) + 10.0).abs() < 1e-6, "{kind}, a part between {between}: bar {}, rib {}", z(bar), z(rib));
+    }
+}
+
+/// A part whose move follows a parameter, which its joint puts back at each value.
+#[test]
+fn a_move_by_a_parameter_the_joints_put_back_leaves_a_welded_part_where_it_was() {
+    let mut s = a_part_welded_to_a_jointed_one("revolute", None, None);
+    let before = placements(&s);
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "0 mm"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [0, 0, "lift"]}));
+    for lift in ["30 mm", "50 mm"] {
+        run(&mut s, "parameters.change", json!({"name": "lift", "expression": lift}));
+        assert_eq!(placements(&s), before, "lift {lift}");
+    }
+}
+
+/// A design opened from its file is solved first by the command that moves a part in it: a move its joint
+/// refuses leaves the welded part where the file has it.
+#[test]
+fn a_refused_move_in_a_design_just_opened_leaves_a_welded_part_where_it_was() {
+    let s = a_part_welded_to_a_jointed_one("revolute", None, None);
+    let mut opened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let before = placements(&opened);
+    let reply = run(&mut opened, "occurrence.move", json!({"occurrence": "Bar:1", "translate": [0, 0, 30]}));
+    assert_eq!(reply["reverted"], true, "{reply}");
+    assert_eq!(placements(&opened), before);
+}
+
+/// What the joints allow still carries a welded part: a drive of the slider, a reach, a move of the base the
+/// slider is on, and a drag of two welded parts joined to nothing else.
+#[test]
+fn a_welded_part_still_goes_with_the_one_a_joint_lets_move() {
+    let mut s = a_part_welded_to_a_jointed_one("slider", None, None);
+    run(&mut s, "joint.drive", json!({"joint": "Joint", "value": 20}));
+    assert_at(&s, "Rib:1", [0.0, 0.0, 20.0], "driven");
+    run(&mut s, "joint.reach", json!({"occurrence": "Bar:1", "at": [65, 0, 24], "point": [65, 0, 34]}));
+    assert_at(&s, "Bar:1", [0.0, 0.0, 30.0], "reached");
+    assert_at(&s, "Rib:1", [0.0, 0.0, 30.0], "reached");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Base:1", "translate": [7, 0, 0], "move_grounded": true}));
+    assert_at(&s, "Bar:1", [7.0, 0.0, 30.0], "with its base");
+    assert_at(&s, "Rib:1", [7.0, 0.0, 30.0], "with its base");
+    run(&mut s, "joint.delete", json!({"joint": "Joint"}));
+    run(&mut s, "occurrence.drag", json!({"occurrence": "Bar:1", "at": [0, 0, 0], "point": [0, 5, 0]}));
+    assert_at(&s, "Bar:1", [7.0, 5.0, 30.0], "dragged");
+    assert_at(&s, "Rib:1", [7.0, 5.0, 30.0], "dragged");
+}
+
 /// A copy of a placement is marked as its source is: a body hidden, locked or drawn see-through
 /// under the source is so under the copy (#25107 did the hide only).
 #[test]
@@ -1047,6 +1283,62 @@ fn world_move_includes_pending_parent_and_leaf_and_shared_scope() {
     let second_parent = run(&mut s, "occurrence.copy", json!({"occurrence":parent,"translate":[30,0,0]}))["occurrence"].as_u64().unwrap();
     assert_eq!(s.occurrence_scope_count(&[second_parent, child]).unwrap(), 2);
     assert!(s.execute("occurrence.move", &json!({"occurrence":child,"space":"world","translate":[1,0,0]})).is_err());
+}
+
+/// A chain with the given number of copies at each level, and one path to its last child.
+fn nested_scope(copies: &[usize]) -> (Session, Vec<u64>) {
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    let mut parent = 0;
+    let mut path = Vec::new();
+    for &n in copies {
+        let child = doc.add_component(None, parent).unwrap();
+        path.push(doc.occurrences.last().unwrap().id);
+        for _ in 1..n {
+            doc.add_occurrence(child, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        parent = child;
+    }
+    (s, path)
+}
+
+#[test]
+fn occurrence_scope_counts_shared_children_past_the_display_limit() {
+    // Move and Delete ask whether the count exceeds one. An error loses that warning.
+    for n in [1, 2] {
+        let (s, path) = nested_scope(&[10, 10, 10, 10, 10, 10, n, 1]);
+        assert_eq!(s.occurrence_scope_count(&path).unwrap(), n * 1_000_000);
+        assert_eq!(s.occurrence_id_scope_count(path[0]).unwrap(), 1);
+    }
+}
+
+#[test]
+fn occurrence_scope_counts_paths_at_different_depths_and_each_matching_record() {
+    let (mut s, path) = nested_scope(&[2, 2, 1]);
+    let id = path[2];
+    let child = s.doc.occurrences.last().unwrap().clone();
+    s.doc_mut().add_occurrence(child.parent, 0, solidcraft_doc::IDENTITY).unwrap();
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 5); // 2 x 2, and one direct placement.
+    s.doc_mut().occurrences.push(child);
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 10);
+    s.doc_mut().occurrences.iter_mut().filter(|o| o.id == id).for_each(|o| o.parent = u64::MAX);
+    assert_eq!(s.occurrence_id_scope_count(id).unwrap(), 0);
+    assert!(s.occurrence_id_scope_count(u64::MAX).is_err());
+}
+
+#[test]
+fn occurrence_scope_saturates_only_shared_counts_and_keeps_the_depth_limit() {
+    let (mut s, path) = nested_scope(&[3; solidcraft_doc::MAX_PLACEMENT_DEPTH]);
+    // Each last occurrence is placed 3^63 times. Even a small count elsewhere stays exact.
+    assert_eq!(s.occurrence_id_scope_count(*path.last().unwrap()).unwrap(), usize::MAX);
+    assert_eq!(s.occurrence_id_scope_count(path[0]).unwrap(), 1);
+    let leaf = s.doc.occurrences.last().unwrap().component;
+    s.doc_mut().add_component(None, leaf).unwrap();
+    assert!(s.occurrence_id_scope_count(path[0]).is_err());
+    let (mut cyclic, path) = nested_scope(&[1, 1]);
+    let parent = cyclic.doc.occurrences[0].component;
+    cyclic.doc_mut().occurrences[1].component = parent;
+    assert!(cyclic.occurrence_id_scope_count(path[0]).is_err());
 }
 
 #[test]
@@ -4411,6 +4703,52 @@ fn activate_parent_goes_up_one_level_through_the_active_placement() {
     s.active_occurrence_path = Some(vec![999]);
     run(&mut s, "component.activate.parent", json!({}));
     assert_eq!(active(&s), (assembly, Some(vec![first])));
+}
+
+#[test]
+fn browser_body_paths_keep_manual_owners_and_first_feature_matches_on_long_timelines() {
+    let mut s = Session::default();
+    let (a, first) = created(&mut s, "Left");
+    run(&mut s, "solid.box", json!({"length":1, "width":1, "height":1, "body_name":"Seed"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let (b, second) = created(&mut s, "Right");
+    let mut state = s.model.state();
+    let seed = state.bodies[0].clone();
+    let doc = s.doc_mut();
+    let feature = doc.feature(seed.feature).unwrap().clone();
+    doc.features.clear();
+    Arc::make_mut(&mut state).bodies.clear();
+    for i in 1..=256 {
+        let mut f = feature.clone();
+        f.id = i;
+        f.component = if i % 2 == 0 { a } else { b };
+        let mut body = seed.clone();
+        body.feature = i;
+        body.name = format!("Body{i}");
+        body.component = if f.component == a { b } else { a };
+        match i % 11 {
+            0 => body.transferred = true,
+            1 => body.source_name = Some("linked".to_string()),
+            2 => {
+                doc.body_components.insert(body.name.clone(), body.component);
+            }
+            _ => {}
+        }
+        doc.features.push(f);
+        Arc::make_mut(&mut state).bodies.push(body);
+    }
+    // A repeated feature id must still take its first definition.
+    let mut duplicate = doc.feature(248).unwrap().clone();
+    duplicate.component = b;
+    doc.features.push(duplicate);
+    let names = solidcraft_doc::WorldNameIndex::new(&s.doc, &state);
+    let paths = crate::occurrences::body_paths(&s.doc, &state);
+    assert_eq!(paths.len(), state.bodies.len());
+    for body in &state.bodies {
+        let owner = s.doc.model_body_component(body);
+        let path = vec![if owner == a { first } else { second }];
+        assert_eq!(paths.get(&names.name(&s.doc, &body.name, owner, &path)), Some(&path));
+    }
 }
 
 /// The Browser's index of placed bodies (their path, by world name) makes the design's name

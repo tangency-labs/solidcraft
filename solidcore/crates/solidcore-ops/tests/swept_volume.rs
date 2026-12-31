@@ -33,6 +33,9 @@ const TAN_30: f64 = 0.577_350_269_189_625_8;
 const TAN_2: f64 = 0.034_920_769_491_747_73;
 const COS_20: f64 = 0.939_692_620_785_908_4;
 const SIN_20: f64 = 0.342_020_143_325_668_7;
+/// sin 25° and cos 25°, the leaning drum's lean.
+const SIN_25: f64 = 0.422_618_261_740_699_44;
+const COS_25: f64 = 0.906_307_787_036_649_9;
 /// asin 3.1/13.7, asin 3.1/8.9 and asin 1.4/3.3, half the angles a strip cuts from circles.
 const ASIN_31_137: f64 = 0.228_254_222_661_160_7;
 const ASIN_31_89: f64 = 0.355_772_514_272_340_6;
@@ -304,6 +307,131 @@ fn a_square_bar_on_its_edge_swung() {
         137.097_335_529_232_57,
         181.888_016_947_725_6,
     );
+}
+
+/// swept/drum-leaning-across-a-turn: a drum of radius 1 and length 3, its axis leaning 25° from
+/// upright in the plane y = 1.2 and its middle at (5, 1.2, 0), turned 100° about the z axis inside
+/// the ring 3 ≤ ρ ≤ 8, |z| ≤ 2.5. No closed form: the bench's figures, on which two kernels agree.
+#[test]
+fn a_drum_leaning_across_a_turn() {
+    let ring = upright_revolution(0.0, &[[3.0, -2.5], [8.0, -2.5], [8.0, 2.5], [3.0, 2.5]]);
+    let drum = make_cylinder([0.0, 0.0, -1.5], 1.0, 3.0).unwrap();
+    drum.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], degrees(25.0)).unwrap())
+        .unwrap();
+    drum.transform(&affine::translation([5.0, 1.2, 0.0]).unwrap())
+        .unwrap();
+    let swept = turned(&drum, 0.0, 100.0);
+    let channel = cut(ring, swept);
+    matches(
+        "drum leaning across a turn",
+        &channel,
+        798.142_042_26,
+        806.412_078_241,
+    );
+}
+
+/// The leaning drum as SolidCraft builds a cylinder: its circle extruded along its axis, the
+/// circle's frame the plane through its base square to the axis (x the world's x laid on it,
+/// the axis being within 26° of upright), its seam at 0.6131 rad.
+#[test]
+fn a_drum_leaning_across_a_turn_extruded() {
+    let ring = upright_revolution(0.0, &[[3.0, -2.5], [8.0, -2.5], [8.0, 2.5], [3.0, 2.5]]);
+    let (s, c) = (SIN_25, COS_25);
+    let d = [s, 0.0, c];
+    let base = [5.0 - 1.5 * s, 1.2, -1.5 * c];
+    let circle = Curve::Arc {
+        center: base,
+        axis: d,
+        reference: [c, 0.0, -s],
+        radius: 1.0,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    };
+    let drum = extrude(&[circle], d, 3.0, 0.0, DraftCorner::default(), true).unwrap();
+    let swept = turned(&drum, 0.0, 100.0);
+    let channel = cut(ring, swept);
+    matches(
+        "drum leaning across a turn, extruded",
+        &channel,
+        798.142_042_26,
+        806.412_078_241,
+    );
+}
+
+/// What a drum of `radius` and `length`, standing on the origin along z, sweeps turned by `angle`
+/// about the unit `axis` through `point`, where every circle about the axis meets it in at most
+/// one arc. The arc grows by the angle, so the volume is the drum's and `angle` times the integral
+/// of the distance from the axis over the drum's outline in a half plane through the axis. That is
+/// half the integral of `|n · (axis × p)|` over the drum's surface, `p` from `point`: each arc
+/// leaves the drum once and enters it once.
+///
+/// On the side at the height `h`, `n` runs round the circle, so the round gives `4 r` times the
+/// length of `axis × p` laid flat, `√(g²(h + h0)² + k²)`. On an end the integrand is
+/// `|z · (axis × p)|`, which keeps its sign where the end's middle is far enough beside the axis
+/// (asserted), so the mean is its value at the middle, the same at both ends.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn turned_drum_volume(
+    [radius, length]: [f64; 2],
+    point: [f64; 3],
+    axis: [f64; 3],
+    angle: f64,
+) -> f64 {
+    let [ax, ay, az] = axis;
+    let [wx, wy, wz] = [-point[0], -point[1], 0.5 * length - point[2]];
+    // `axis × w` at the drum's middle, and how it moves with the height
+    let (at, along) = ([ay * wz - az * wy, az * wx - ax * wz], [ay, -ax]);
+    let across = (ax * wy - ay * wx).abs();
+    let g = det::sqrt(ax * ax + ay * ay);
+    assert!(across > radius * g, "an end the turn crosses both ways");
+    let h0 = (at[0] * along[0] + at[1] * along[1]) / (g * g);
+    let k = (at[0] * along[1] - at[1] * along[0]).abs() / g;
+    let side = |h: f64| {
+        0.5 * h * det::sqrt(g * g * h * h + k * k) + 0.5 * k * k / g * det::asinh(g * h / k)
+    };
+    let end = PI * radius * radius;
+    let sides = 2.0 * radius * (side(0.5 * length + h0) - side(-0.5 * length + h0));
+    end * length + angle * (sides + end * across)
+}
+
+/// Drums beside the axis of a turn that leans to theirs, small and large. No prism union of them
+/// is built, only the one shell the slice certificate allows. The volume is the closed form
+/// ([`turned_drum_volume`]), to the 1e-6 every case here is held to: the split between front and
+/// back is fitted to a millionth of the drum's size, and the walls swept from it are as near.
+#[test]
+fn a_drum_beside_a_leaning_turn_sweeps_its_closed_form() {
+    for (size, point, axis, turn) in [
+        (
+            [6.0, 18.0],
+            [-28.190_779, -7.2, -1.260_604],
+            [-SIN_20, 0.0, COS_20],
+            90.0,
+        ),
+        (
+            [10.0, 40.0],
+            [-45.315_389, -12.0, -1.130_913],
+            [-SIN_25, 0.0, COS_25],
+            100.0,
+        ),
+        (
+            [40.0, 160.0],
+            [-217.513_869, -48.0, -21.428_383],
+            [-SIN_25, 0.0, COS_25],
+            120.0,
+        ),
+    ] {
+        let angle = degrees(turn);
+        let expected = turned_drum_volume(size, point, axis, angle);
+        let drum = make_cylinder([0.0; 3], size[0], size[1]).unwrap();
+        let swept = swept_volume(&drum, &Motion::Turn { point, axis, angle });
+        let swept = swept.unwrap_or_else(|e| panic!("{size:?} by {turn}°: {e:?}"));
+        swept.check_solid().unwrap();
+        let volume = swept.volume(1e-10).unwrap();
+        println!("{size:?} by {turn}°: {volume}, expected {expected}");
+        assert!(
+            (volume / expected - 1.0).abs() < 1e-6,
+            "{size:?} by {turn}°: {volume}, expected {expected}"
+        );
+    }
 }
 
 /// A creased bar (brep-bench's convex polyhedron with corners `a u + b v + h n`, `h` in -4, 0, 4,
