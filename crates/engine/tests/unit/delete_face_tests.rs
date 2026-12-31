@@ -115,8 +115,8 @@ fn the_round_along_a_bent_wall_that_stops_short_comes_off() {
 /// #38575: `delete-face-round-of-a-bent-wall-refused-0.70.0.sc`, saved by the SolidCraft 0.70.0
 /// release, is the part above on a plate that was 140 long, up to the wall's end, when the round was
 /// taken off, and was made 160 long after that. 0.70.0 then refused to take the round off, and saved
-/// the part with it. Opened now, the rebuild says that the part came out differently and keeps it,
-/// and Undo shows it without the round.
+/// the part with it. Opened now, it is shown without the round, the note naming the step that builds
+/// now, and Undo shows it as saved.
 #[test]
 fn the_round_along_a_bent_wall_0_70_0_refused_comes_off_when_rebuilt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-round-of-a-bent-wall-refused-0.70.0.sc");
@@ -133,9 +133,9 @@ fn the_round_along_a_bent_wall_0_70_0_refused_comes_off_when_rebuilt() {
     };
     is(&mut opened, saved, "shown as saved");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Part came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Part");
     is(&mut opened, saved, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     is(&mut opened, want, "rebuilt");
 }
 
@@ -206,8 +206,8 @@ fn the_foot_rounds_of_a_wall_on_a_curved_plate_come_off() {
 /// #38594: `delete-face-ring-curved-wall-refused-0.70.0.sc`, saved by the SolidCraft 0.70.0 release,
 /// is a block 92 x 20 x 56 with a pocket 16 deep, 80 x 30 when the round of 2 along its floor was
 /// taken off. Its far wall was then made a cylinder, from 23.999 at both sides to 29.999 in the
-/// middle, and 0.70.0 refused to take the round off and saved the part with it. Opened now, the
-/// rebuild says that the part came out differently and keeps it, and Undo shows it without the round.
+/// middle, and 0.70.0 refused to take the round off and saved the part with it. Opened now, it is
+/// shown without the round, the note naming the step that builds now, and Undo shows it as saved.
 #[test]
 fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-ring-curved-wall-refused-0.70.0.sc");
@@ -223,10 +223,45 @@ fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() 
     };
     is(&mut opened, saved, "shown as saved");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "B");
     is(&mut opened, saved, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     is(&mut opened, want, "rebuilt");
+}
+
+/// #38595: an L section with a root round of 5, swept along a line, a 3° arc, and a second line
+/// without turning. The part is one sweep, so there is no later round to take off first, as the
+/// refusal said: the round comes off to the sharp corner. The section stays parallel to itself, so
+/// the bar's volume is the section's area times the path's reach across it: 30 x 3 + 27 x 3, and
+/// 5^2 (1 - pi/4) for the round.
+#[test]
+fn a_root_round_on_a_bar_swept_without_turning_comes_off() {
+    let mut s = crate::session();
+    let end = [62.09343824971773, -0.05481860981704364];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sec"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 8], [3, 30], [0, 30], [0, 0], [30, 0], [30, 3], [8, 3]]}));
+    let middle = 8.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [8, 3], "through": [middle, middle], "end": [3, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [60, 0], "through": [61.04707793231493, -0.013707000977710493], "end": end}));
+    run(&mut s, "sketch.line", json!({"points": [end, [122.01121033499219, -3.194975984393675]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"sketch": "Sec", "path_sketch": "Path", "path": ["l1", "a1", "l2"], "body_name": "Part", "orientation": "parallel"});
+    run(&mut s, "solid.sweep", path);
+    let (reach, sharp) = (122.01121033499219, 171.0);
+    let rounded = (sharp + 25.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+    let before = volume(&mut s, "Part");
+    assert!((before - rounded).abs() < 1e-6 * rounded, "{before}, want {rounded}");
+    let picks = [
+        [44.554431240128935, 4.183529686322075, 4.810307466052011],
+        [60.39662703512573, 4.191002753193947, 4.762754469896368],
+        [62.54048797052688, 4.182209099417834, 4.890180642124643],
+    ];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let (v, want) = (volume(&mut s, "Part"), sharp * reach);
+    assert!((v - want).abs() < 1e-6 * want, "{v}, want {want}");
 }
 
 /// #39963: three upright corners of a pocket, or of a boss, rounded, then a smaller round all the
@@ -815,6 +850,29 @@ fn one_round_under_a_sloping_end_of_a_block_comes_off() {
     }
 }
 
+/// A pin of radius 4 with a cone joined to each end: Delete Face takes one cone off, then both
+/// picked together, and the pin runs on to its full length. The cones came with a Boolean, so
+/// each rim is two half circles.
+#[test]
+fn joined_cones_at_a_pins_ends_come_off() {
+    let pi = std::f64::consts::PI;
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 1], "radius": 4, "height": 16, "body_name": "Pin"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 0], "radius": 3, "top_radius": 4, "height": 1, "operation": "new", "body_name": "Foot"}));
+    run(&mut s, "solid.cone", json!({"base": [0, 0, 17], "radius": 4, "top_radius": 2.5, "height": 1.5, "operation": "new", "body_name": "Tip"}));
+    run(&mut s, "solid.combine", json!({"target": "Pin", "tools": ["Foot", "Tip"], "operation": "join"}));
+    // the foot's cone frustum, 1 high from radius 3 to 4
+    let foot = pi * (9.0 + 12.0 + 16.0) / 3.0;
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), foot + pi * 16.0 * 17.5);
+    assert!((v - want).abs() < 1e-3, "the tip off: {v} vs {want}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "face.delete", json!({"body": "Pin", "faces": [[3.25, 0, 17.75], [3.5, 0, 0.5]], "heal": true}));
+    let (v, want) = (volume(&mut s, "Pin"), pi * 16.0 * 18.5);
+    assert!((v - want).abs() < 1e-3, "both off: {v} vs {want}");
+    assert_eq!(faces(&s, "Pin"), 3);
+}
+
 /// Beside #38553, as before it: all four rounds of the sloping block come off together, and one
 /// round of a block with upright ends comes off alone. With `c = sqrt(10z - z^2)` a round
 /// reaches `5 - c` from its wall at the height z, so the block with three rounds left is
@@ -837,4 +895,81 @@ fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
     let v = volume(&mut s, "P");
     assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
     assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
+}
+
+/// #38595: `delete-face-bar-without-turning-refused-0.72.0.sc`, saved by the SolidCraft 0.72.0
+/// release, is the bar above, swept turning with its path when its root round was taken off. The
+/// sweep was then set to keep its section parallel, and 0.72.0 refused to take the round off and
+/// saved the part with it. Opened now, it is shown with the sharp corner, the note naming the step
+/// that builds now, and Undo shows it as saved.
+#[test]
+fn the_root_round_0_72_0_refused_on_a_bar_swept_without_turning_comes_off_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-bar-without-turning-refused-0.72.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let (reach, sharp) = (122.01121033499219, 171.0);
+    let rounded = (sharp + 25.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+    let is = |s: &mut Session, want: f64, when: &str| {
+        let v = volume(s, "Part");
+        assert!((v - want).abs() < 1e-6 * want, "{when}: {v}, want {want}");
+    };
+    is(&mut opened, rounded, "shown as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Part");
+    is(&mut opened, rounded, "kept as saved");
+    run(&mut opened, "edit.redo", json!({}));
+    is(&mut opened, sharp * reach, "rebuilt");
+}
+
+/// #25617: the round at the foot of a round boss, opened by cutting both sides of the plate off
+/// after it was made. Its two halves mirror each other in x = 0, but the one at x > 0 crosses the
+/// seam of the round's surface (39 degrees round the boss from +X), so the body holds it as two
+/// faces, and picking it was refused.
+///
+/// Either half comes off with one pick, and the note says where a face not picked went too. The
+/// sharp part is a plate 60 x 24 x 10 and the strip |y| < 12 of the boss's disc over 20, and with
+/// one half left on it has half of what the rounds add.
+#[test]
+fn each_half_of_a_boss_round_opened_by_a_cut_comes_off_with_one_pick() {
+    let part = || {
+        let mut s = crate::session();
+        let block = |x: f64, y: f64, z: f64, size: [f64; 3]| json!({"corner": [x, y, z], "length": size[0], "width": size[1], "height": size[2]});
+        let mut plate = block(-30.0, -30.0, -10.0, [60.0, 60.0, 10.0]);
+        plate["body_name"] = json!("P");
+        run(&mut s, "solid.box", plate);
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "height": 20, "radius": 15, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[-15, 0, 0]], "radius": 4}));
+        for y in [12.0, -52.0] {
+            let mut side = block(-40.0, y, -20.0, [80.0, 40.0, 60.0]);
+            side["operation"] = json!("cut");
+            run(&mut s, "solid.box", side);
+        }
+        s
+    };
+    let strip = 2.0 * (12.0 * 9.0 + 225.0 * cad_geom::det::asin(12.0 / 15.0));
+    let sharp = 60.0 * 24.0 * 10.0 + strip * 20.0;
+    let low = 4.0 - 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // the middle of the round's section, `turn` degrees round the boss from +X
+    let on_round = |turn: f64| {
+        let (sin, cos) = cad_geom::det::sin_cos(turn.to_radians());
+        [(15.0 + low) * cos, (15.0 + low) * sin, low]
+    };
+    let rest = "Delete Face: also removed 1 face (the rest of the same curved face)";
+    let picks: [(&[f64], f64, bool); 5] =
+        [(&[180.0], 0.5, false), (&[10.0], 0.5, true), (&[44.0], 0.5, true), (&[10.0, 44.0], 0.5, false), (&[180.0, 10.0], 0.0, true)];
+    for (turns, left, grew) in picks {
+        let mut s = part();
+        let added = volume(&mut s, "P") - sharp;
+        assert!(added > 100.0, "the rounds are there: {added}");
+        let faces: Vec<[f64; 3]> = turns.iter().map(|&t| on_round(t)).collect();
+        let done = run(&mut s, "face.delete", json!({"faces": faces, "body": "P"}));
+        let (v, want) = (volume(&mut s, "P"), sharp + left * added);
+        assert!((v - want).abs() < 1e-5, "{turns:?}: {v}, want {want}");
+        let id = done["feature"].as_u64().unwrap();
+        let said = s.model.result(id).and_then(|r| r.state.grown_faces(id).map(|grown| grown.notice()));
+        assert_eq!(said.as_deref(), grew.then_some(rest), "{turns:?}");
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["P"]}));
+        assert_eq!(measured["bodies"][0]["closed"], json!(true), "{turns:?}: {measured}");
+    }
 }

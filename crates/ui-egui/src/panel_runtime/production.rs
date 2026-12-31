@@ -1699,6 +1699,7 @@ fn default_layout(
                 preferred_extent: None,
                 extent_priority: 0,
             },
+            default_extent: None,
         });
     }
     // A pinned Assistant precedes ordinary columns on its chosen logical side; the parts library

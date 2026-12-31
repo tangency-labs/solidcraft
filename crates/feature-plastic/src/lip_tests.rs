@@ -48,12 +48,12 @@ fn raise_band_outside_a_round_rim_keeps_its_wall_form_under_its_edges() {
         let sh = shell(&b, &[Vec3::new(0.0, 0.0, 20.0)], 4.0).unwrap();
         let v0 = measure(&sh).unwrap().volume;
         let lip = crate::lip::raise_band(&sh, Vec3::new(r - 2.0, 0.0, 20.0), 2.0, 4.0, true).unwrap();
-        let rec = solidcraft_kernel::native::brep_record(&lip).unwrap();
+        let rec = solidcraft_kernel::brep_record(&lip).unwrap();
         for (fi, f) in rec.faces.iter().enumerate() {
             for l in &f.loops {
                 let Loop::Edges { edges } = l else { continue };
                 for u in edges {
-                    let pts: Vec<[f64; 2]> = match &u.pcurve {
+                    let pts: Vec<[f64; 2]> = match &*u.pcurve {
                         Curve2::Spline { points, .. } => points.clone(),
                         Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|h| [h[0] / h[2], h[1] / h[2]]).collect(),
                     };
