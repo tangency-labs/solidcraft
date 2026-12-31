@@ -169,26 +169,28 @@ fn eval_checks_the_ap242_protocol_year_without_losing_the_plate() {
     let original = std::fs::read_to_string(&path).unwrap();
     let e4 = "{ 1 0 10303 442 7 1 4 }";
     assert!(original.contains(e4) && original.contains(",2025,"));
-    let with_year = original.replace(",2025,", ",2014,");
+    let with_year = original.replace(",2025,", ",2020,");
     let e1 = original.replace(e4, "{ 1 0 10303 442 1 1 4 }");
     // The second product has its own AP242 context and no shape in this import.
     let other = "DATA;
         #9001=APPLICATION_CONTEXT('managed model based 3d engineering');
-        #9002=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#9001);
+        #9002=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2020,#9001);
         #9003=PRODUCT_CONTEXT('',#9001,'mechanical');
         #9004=PRODUCT_DEFINITION_CONTEXT('part definition',#9001,'design');
         #9005=PRODUCT('Other','Other','',(#9003));
         #9006=PRODUCT_DEFINITION_FORMATION('','',#9005);
         #9007=PRODUCT_DEFINITION('design','',#9006,#9004);";
-    let mismatch = Some("AP242 edition 4 (2025), but APPLICATION_PROTOCOL_DEFINITION gives the year 2014");
+    let mismatch = Some("AP242 edition 4 (2025), but APPLICATION_PROTOCOL_DEFINITION gives the year 2020");
     for (case, text, expected) in [
         ("original", original.clone(), None),
         ("year", with_year.clone(), mismatch),
+        // Some CAD programs write 2014 beside a newer edition.
+        ("E4 2014", original.replace(",2025,", ",2014,"), None),
         ("E1 2011", e1.replace(",2025,", ",2011,"), None),
         ("E1 2013", e1.replace(",2025,", ",2013,"), None),
         ("unset year", original.replace(",2025,", ",0,"), None),
         ("other product", original.replace("DATA;", other), None),
-        ("plate year", with_year.replace("DATA;", &other.replace(",2014,", ",2025,")), mismatch),
+        ("plate year", with_year.replace("DATA;", &other.replace(",2020,", ",2025,")), mismatch),
     ] {
         std::fs::write(&path, text).unwrap();
         let opened = crate::cli_support::session().execute("doc.open", &json!({"path":path,"reuse_import":false})).unwrap();
@@ -241,8 +243,8 @@ fn eval_checks_the_year_across_both_parts_of_an_assembly() {
     let child = usage.rsplit(',').nth(1).unwrap();
     let definition = original.lines().find(|line| line.starts_with(&format!("{child}=PRODUCT_DEFINITION("))).unwrap();
     let (prefix, _) = definition.rsplit_once(',').unwrap();
-    let assembly = original.replace(definition, &format!("{prefix},#9003);")).replace(",2025,", ",2014,");
-    for (year, warns) in [(2014, true), (2025, false)] {
+    let assembly = original.replace(definition, &format!("{prefix},#9003);")).replace(",2025,", ",2020,");
+    for (year, warns) in [(2020, true), (2025, false)] {
         let contexts = format!(
             "DATA;
              #9001=APPLICATION_CONTEXT('managed model based 3d engineering');
@@ -256,7 +258,7 @@ fn eval_checks_the_year_across_both_parts_of_an_assembly() {
         let output = cli().arg("eval").arg(&path).arg("--fail-on-import-warnings").output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(i32::from(warns)), "{year}: {stderr}");
-        assert_eq!(stderr.contains("APPLICATION_PROTOCOL_DEFINITION gives the year 2014"), warns, "{year}: {stderr}");
+        assert_eq!(stderr.contains("APPLICATION_PROTOCOL_DEFINITION gives the year 2020"), warns, "{year}: {stderr}");
     }
 }
 
