@@ -155,8 +155,21 @@ impl FillInputs {
             && self.planes.iter().zip(planes).all(|(pl, side)| side.is_none_or(|above| (pl.height(p) > 0.0) == above))
     }
 
+    /// How far from a plane `p` has to be to say on which side of it the cell is. A little more than what
+    /// a rebuild asks for, by the size of the cell: a point on a plane is refused there, not put on one side.
+    fn least_height(&self, p: Vec3) -> Result<f64> {
+        let (mut lo, mut hi) = (p, p);
+        for b in &self.tools {
+            let bb = b.body.exact_bounds()?;
+            lo = lo.min(bb.min);
+            hi = hi.max(bb.max);
+        }
+        Ok(1e-6 * (1.0 + (hi - lo).len()))
+    }
+
     /// The cell to keep for the point `p`: on the sides `was` has, and on the point's own for the rest.
-    /// Where the point has left the cell of `was`, it says nothing of a tool or plane that is new.
+    /// Where the point has left the cell of `was`, it says nothing of a tool or plane that is new. Nor does
+    /// a point on a tool's surface or on a plane.
     fn cell(&self, p: Position, was: Option<&FillCell>) -> Option<FillCell> {
         let point = self.point_in_tools(p.0).ok()?;
         let known: Vec<Option<bool>> = self.names.iter().map(|n| was.and_then(|w| w.is_inside(n))).collect();
@@ -170,8 +183,10 @@ impl FillInputs {
                 None => {}
             }
         }
+        let least = if self.planes.is_empty() { 0.0 } else { self.least_height(p.0).ok()? };
         for (pl, side) in self.planes.iter().zip(above) {
-            let side = side.or(agrees.then(|| pl.height(p.0) > 0.0));
+            let height = pl.height(p.0);
+            let side = side.or((agrees && height.abs() > least).then_some(height > 0.0));
             out.toward.push(Dir(side.map_or(Vec3::ZERO, |above| if above { pl.normal() } else { -pl.normal() })));
         }
         Some(out)
