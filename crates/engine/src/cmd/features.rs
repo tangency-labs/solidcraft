@@ -4710,7 +4710,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             && let Some(b) = st.bodies.get(row.body)
         {
             let edges: Vec<usize> = meeting.iter().map(|(i, _)| *i).collect();
-            let smooth = b.smooth_edges(&edges, |i| edge_middle(b, i).unwrap_or(hit.q)).unwrap_or_default();
+            let smooth = b.smooth_edges(&edges, |i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().unwrap_or(hit.q)).unwrap_or_default();
             if smooth.contains(&true) && smooth.contains(&false) {
                 let mut sharp = smooth.iter().map(|s| !s);
                 meeting.retain(|_| sharp.next().unwrap_or(true));
@@ -4838,13 +4838,6 @@ fn tell_moved_picks(reply: &mut Value, moved: &[MovedPick], picked: usize) {
     }
 }
 
-/// The middle of edge `i` of `b` on its exact curve.
-fn edge_middle(b: &solidcraft_doc::ModelBody, i: usize) -> Option<Vec3> {
-    let c = b.body.edge_curve(i)?;
-    let [t0, t1] = c.interval();
-    c.point(0.5 * (t0 + t1)).filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-}
-
 /// Whether edges `meeting` of `b`, which meet at `at`, all lie on one tangent chain, the one a
 /// fillet or chamfer with tangent propagation blends whole
 /// ([`solidcraft_doc::ModelBody::blend_chain`]). The chain is walked from the exact middle of the
@@ -4853,7 +4846,10 @@ fn one_tangent_chain(b: &solidcraft_doc::ModelBody, at: Vec3, meeting: &[usize])
     if meeting.len() < 2 {
         return false;
     }
-    let Some((_, seed, from)) = meeting.iter().filter_map(|&i| edge_middle(b, i).map(|p| (p.dist(at), i, p))).max_by(|a, b| a.0.total_cmp(&b.0))
+    let Some((_, seed, from)) = meeting
+        .iter()
+        .filter_map(|&i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().map(|p| (p.dist(at), i, p)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
     else {
         return false;
     };
