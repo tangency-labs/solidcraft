@@ -522,6 +522,33 @@ pub fn thread_extension_reach(
     Ok(reach.filter(|_| slides.is_empty()))
 }
 
+/// What the corners on the thread's ends slide past where `face` alone moves onto `surface`: nothing
+/// also where [`thread_extension_reach`] is not proved.
+///
+/// # Errors
+/// Those of [`thread_extension_reach`].
+pub(super) fn slides_onto(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    surface: &Surface,
+) -> Result<ChamferSlides> {
+    let faces = crate::topology::brep::p1::faces(body, None)?;
+    let mut surfaces = Vec::new();
+    for &other in &faces {
+        let own = body.face(other)?.surface.as_ref();
+        let Some(new) = (if other == face { Some(surface) } else { own }) else {
+            return Ok(ChamferSlides::default());
+        };
+        let mut new = new.clone();
+        let _ = new.set_owner(None);
+        surfaces.push(new);
+    }
+    let mut slides = ChamferSlides::default();
+    let reach = reach_noting_slides(k, body, &faces, &surfaces, &[face], &mut slides)?;
+    Ok(reach.map(|_| slides).unwrap_or_default())
+}
+
 /// [`thread_extension_reach`] whatever the corners on the chamfers slide past, noted in `slides`.
 fn reach_noting_slides(
     k: &Kernel,

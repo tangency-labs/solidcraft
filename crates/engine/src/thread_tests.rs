@@ -7849,6 +7849,42 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
     }
 }
 
+/// The corner of a carried flank on a chamfered end slides past the end of the land's piece it bounds: the
+/// pieces are joined first. The move was refused, though it is a 25th of the pitch.
+///
+/// By hand, summed over the height as in [`move_face_carries_a_flank_that_offset_face_moved`]: 429.522 55 mm3
+/// for the rod, 424.513 78 with one flank offset. That flank carried by 0.0596 along the axis gives
+/// 419.439 81 one way and 429.587 75 the other, so the same move of the two flanks gives one each.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_carried_flanks_corner_slides_past_the_end_of_its_piece() {
+    let mut got = Vec::new();
+    for pick in 0..2 {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 5, "height": 6.797, "axis": [0, 0, 1], "operation": "new", "body_name": "Rod"}),
+        );
+        run(&mut s, "solid.chamfer", json!({"edges": [[5, 0, 0], [5, 0, 6.797]], "distance": 1.068}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 3.3985], "designation": "M10x1.5", "modeled": true}));
+        let face = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let faces = &rod.body.record().faces;
+            let i = (0..faces.len()).filter(|&i| matches!(faces[i].surface, Surface::Sweep { .. })).nth(pick).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": -0.0509}));
+        run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": face, "translate": [0, 0, -0.0596]}));
+        got.push(exact_volume(&s, "Rod"));
+    }
+    got.sort_by(f64::total_cmp);
+    for (got, want) in got.iter().zip([419.439_81, 429.587_75]) {
+        assert!((got - want).abs() < 1e-6 * want, "{got} for {want}");
+    }
+}
+
 /// A flank that Offset Face has moved, carried 3/8 of the pitch past the rod's end, is refused with little
 /// work and the rod left as it was. The end's plane meets the flank's surface, continued, 137 m away there,
 /// and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes 3,000 to 5,000

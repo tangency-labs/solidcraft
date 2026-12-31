@@ -26,7 +26,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::offset_executive::p2::as_written;
 use super::offset_executive::reach::extended_by_margin;
-use super::screw_reach::{thread_extension_reach, ThreadReach};
+use super::screw_reach::{slides_onto, thread_extension_reach, ThreadReach};
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
@@ -1319,6 +1319,9 @@ pub(super) fn offset(
 /// moved along the axis, in place as [`offset`]. `false`, and the body as it came in, for any
 /// other face or move: the caller then moves it the general way.
 ///
+/// Where a corner on an end slides past the end of the piece it bounds, the pieces are joined and the
+/// seams turned first, as Offset Face does it. The general way refuses such a move.
+///
 /// # Errors
 /// Those of [`offset`].
 pub(super) fn carry(k: &mut Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
@@ -1328,7 +1331,18 @@ pub(super) fn carry(k: &mut Kernel, b: &mut Brep, face: FaceId, surface: &Surfac
     {
         return Ok(false);
     }
-    offset(k, b, &[(face, surface.clone())], &[face])
+    let moved = [(face, surface.clone())];
+    if offset(k, b, &moved, &[face])? {
+        return Ok(true);
+    }
+    let Some(slides) = ignored(slides_onto(k, b, face, surface))?.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let joined = b.with_rollback(
+        |b| Ok(slides.rechart(k, b)? && offset(k, b, &moved, &[face])?),
+        |done| matches!(done, Ok(true)),
+    );
+    Ok(ignored(joined)?.unwrap_or(false))
 }
 
 #[cfg(test)]
