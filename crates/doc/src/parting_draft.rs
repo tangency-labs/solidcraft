@@ -987,43 +987,22 @@ fn facing(plane: &Plane, side: f64) -> Plane {
     if side > 0.0 { *plane } else { Plane { y: plane.y * -1.0, ..*plane } }
 }
 
-/// What work handed to [`kernel::map_on_threads`] gives back: its result, with what the
-/// evaluation keeps per thread read where the work ran, so the evaluation thread can keep it too
-/// ([`landed`]): the result-version families it used (a saved result names them, so a build
-/// that changes one makes it again) and its kernel error's failure code.
-struct Carried<T> {
-    result: Result<T>,
-    used: kernel::result_versions::Used,
-    code: Option<kernel::failure::ErrorCode>,
-}
-
-/// `work` run where it is called, with what it used and its error's code ([`Carried`]). The
-/// families this thread had marked before are left marked, as they were.
-fn carried<T>(work: impl FnOnce() -> Result<T>) -> Carried<T> {
-    /// Marks the families taken before the work again when dropped: after it, or as a panic in
-    /// it unwinds (the work runs under a guard that catches it, on this thread too).
-    struct Restore(kernel::result_versions::Used);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            kernel::result_versions::mark_used(self.0);
-        }
-    }
-    let before = Restore(kernel::result_versions::take_used());
+/// `work` run where it is called, with its kernel error's failure code, which is kept per thread:
+/// read where the work ran, so the evaluation thread can keep it too ([`landed`]). The
+/// result-version families it used [`kernel::map_on_threads`] hands over itself.
+fn carried<T>(work: impl FnOnce() -> Result<T>) -> (Result<T>, Option<kernel::failure::ErrorCode>) {
     let result = work();
-    let used = kernel::result_versions::take_used();
-    drop(before);
     let code = match &result {
         Err(DocError::Kernel(e)) => kernel::failure::code_for(e),
         _ => None,
     };
-    Carried { result, used, code }
+    (result, code)
 }
 
-/// The result of work that ran on some thread, with its families marked and its error's code
-/// kept on this one ([`carried`]).
-fn landed<T>(c: Carried<T>) -> Result<T> {
-    kernel::result_versions::mark_used(c.used);
-    match (c.result, c.code) {
+/// The result of work that ran on some thread, with its error's code kept on this one
+/// ([`carried`]).
+fn landed<T>((result, code): (Result<T>, Option<kernel::failure::ErrorCode>)) -> Result<T> {
+    match (result, code) {
         (Err(DocError::Kernel(e)), Some(code)) => Err(DocError::Kernel(kernel::failure::with_code(e, Some(code)))),
         (result, _) => result,
     }
@@ -1602,25 +1581,19 @@ mod tests {
         assert_eq!(free_name(&st, "Block (pos)".into()), "Block (pos)'");
     }
 
-    /// Work on a helper thread hands back the result-version families it used, which the
-    /// evaluation thread then names as if it had done the work itself; the helper thread's own
-    /// marks don't leak, and the families marked before are kept.
+    /// Work on helper threads hands back the result-version families it used, which the evaluation
+    /// thread then names as if it had done the work itself, beside the families marked before.
     #[test]
     fn a_helper_s_families_land_on_the_evaluation_thread() {
-        use kernel::result_versions::{Family, take_used};
+        use kernel::result_versions::{Family, mark_family, take_used};
         let _ = take_used();
-        let c = std::thread::scope(|scope| {
-            scope.spawn(|| carried(|| Ok(kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0))?))).join().unwrap()
-        });
-        assert!(c.used.has(Family::Make), "{:?}", c.used);
-        assert!(take_used().is_empty(), "nothing marked here until it lands");
-        assert!(landed(c).is_ok());
-        assert!(take_used().has(Family::Make));
-        // on this thread: what was marked before stays marked
-        let _ = kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
-        let c = carried(|| Ok(()));
-        assert!(c.used.is_empty());
-        assert!(take_used().has(Family::Make));
+        mark_family(Family::Split);
+        let boxed = |size: &f64| carried(|| Ok(kernel::box_solid(Vec3::ZERO, Vec3::new(*size, 1.0, 1.0))?));
+        for made in kernel::map_on_threads(&[1.0, 2.0], 2, boxed) {
+            assert!(landed(made.unwrap()).is_ok());
+        }
+        let used = take_used();
+        assert_eq!(used.families().collect::<Vec<_>>(), [Family::Make, Family::Split]);
     }
 
     /// A helper's kernel error keeps its failure code on the evaluation thread once it lands,
@@ -1638,7 +1611,7 @@ mod tests {
                 .join()
                 .unwrap()
         });
-        assert_eq!(c.code, Some(code.clone()));
+        assert_eq!(c.1, Some(code.clone()));
         match landed(c) {
             Err(DocError::Kernel(e)) => assert_eq!(kernel::failure::code_for(&e), Some(code)),
             other => panic!("{other:?}"),
