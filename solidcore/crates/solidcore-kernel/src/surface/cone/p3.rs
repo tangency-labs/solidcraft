@@ -1564,6 +1564,13 @@ fn shifted_origin_rounding(k: &Kernel) -> f64 {
 /// hole crossing the start of a round, 2e-6 past its tangent wall, cut one 11 µm across),
 /// whose ends no edge beside it has.
 ///
+/// (#43006) Where that point lies off a face, the walls touch at the face's point nearest it
+/// instead: the round starting a hair off its wall's direction, the walls nearest just before
+/// its start, they touch at its start, where the round meets its wall. The face's point lies
+/// on its own wall and is kept only where it lies within the contact tolerance of the other
+/// wall too, so the walls overlap there by no more than they may; it is then checked on both
+/// faces again.
+///
 /// Returns whether the contact was decided: `false` (and `out` untouched) where the walls
 /// are apart, overlap past the tolerance or one lies inside the other, or the point is
 /// outside either face, for the general intersection to decide.
@@ -1590,25 +1597,52 @@ fn crossed_walls_in_contact(
     let (ra, rb) = (a.bot_radius(), b.bot_radius());
     let overlap = ra + rb - d;
     let size = pa.max_dimension().max(pb.max_dimension()) + ra.max(rb);
+    let contact = contact_tol_3d(k);
     if overlap.is_nan()
         || overlap <= 0.0
         || d <= ra.max(rb)
-        || !within_contact_tol(overlap, contact_tol_3d(k), size)
+        || !within_contact_tol(overlap, contact, size)
     {
         return Ok(false);
     }
-    let point = pa + (ra - 0.5 * overlap) / d * (pb - pa);
-    let zero = EFF_ZERO * (1.0 + point.max_dimension());
-    for (cone, face, radius) in [(a, domain, ra), (b, other_domain, rb)] {
-        let Some(inv) = intersection_inversion(cone, k, point, zero.max(overlap))? else {
-            return Ok(false);
-        };
-        if inv.location == LocationType::Exterior {
-            return Ok(false);
+    let mut point = pa + (ra - 0.5 * overlap) / d * (pb - pa);
+    // the first pass moves the point onto each face it lies off, the second only checks it
+    for moving in [true, false] {
+        let zero = EFF_ZERO * (1.0 + point.max_dimension());
+        for (cone, face, radius) in [(a, domain, ra), (b, other_domain, rb)] {
+            let Some(inv) = intersection_inversion(cone, k, point, zero.max(overlap))? else {
+                return Ok(false);
+            };
+            let on = if inv.location == LocationType::Exterior {
+                // off the wall's own sweep: its point at the nearer end of the sweep (the
+                // evaluation clamps the angle, in degrees, to the sweep; the angle is read
+                // a turn either way)
+                let mut nearest = cone.evaluate_step_point(inv.uv)?;
+                for turn in [-360.0, 360.0] {
+                    let q = cone.evaluate_step_point(Point2::new(inv.uv.x + turn, inv.uv.y))?;
+                    if q.distance(point) < nearest.distance(point) {
+                        nearest = q;
+                    }
+                }
+                nearest
+            } else {
+                let uv = nurbs_uv_status_ignored(cone, k, inv.uv)?;
+                if face.contains_point(uv, tol.max(tol / radius.max(EFF_ZERO))) {
+                    continue;
+                }
+                cone.evaluate_point(k, face.clamp_point(uv))?
+            };
+            if !moving {
+                return Ok(false);
+            }
+            point = on;
         }
-        let uv = nurbs_uv_status_ignored(cone, k, inv.uv)?;
-        if !face.contains_point(uv, tol.max(tol / radius.max(EFF_ZERO))) {
-            return Ok(false);
+        // on (within the contact tolerance of) both walls
+        for (o, u, r) in [(oa, ua, ra), (ob, ub, rb)] {
+            let off = ((point - o).cross(u).length() / u.length() - r).abs();
+            if !within_contact_tol(off, contact, size) {
+                return Ok(false);
+            }
         }
     }
     add(

@@ -1185,6 +1185,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
             &mut deviations,
         )?;
 
+        let mut near_passes = Vec::new();
         // not upstream (#25935): end crossing curves that stopped short of a singular point
         // on it, then (WR-77; the fork's sm_SplitCurvesAtSingularPoints) split crossing
         // curves at singular points (parallel normals) they pass through
@@ -1214,6 +1215,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+                &mut near_passes,
             )?;
             // not upstream (solidcraft#36413): a piece both passes found is reported once
             let mut found = TsectCurves {
@@ -1222,7 +1224,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 curve_types,
                 deviations,
             };
-            super::singular_splits::drop_repeated_curves(
+            let dropped = super::singular_splits::drop_repeated_curves(
                 k,
                 [
                     self.base.surface(SrfIndex::First),
@@ -1233,6 +1235,11 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 self.base.uv_domains,
                 &mut found,
             )?;
+            // the near passes name the curves by their places
+            near_passes.retain(|pass| !dropped.contains(&pass.curve));
+            for pass in &mut near_passes {
+                pass.curve -= dropped.iter().filter(|&&i| i < pass.curve).count();
+            }
             TsectCurves {
                 curves_3d,
                 uv_curves: [surface1_uv_curves, surface2_uv_curves],
@@ -1256,6 +1263,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
                 &mut surface2_uv_curves,
                 &mut curve_types,
                 &mut deviations,
+                near_passes,
             )?;
         }
 
