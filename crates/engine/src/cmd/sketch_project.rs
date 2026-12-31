@@ -548,7 +548,7 @@ pub(super) fn author_path(s: &Session, doc: &Document, id: u64, sk: &Sketch) -> 
 /// The placement of sketch `id`'s component in whose frame points given in `from` are. A body of the
 /// component picked at that placement is the one the sketch reads by the body's own name, with the
 /// point as it is given (#45591). `None` for a sketch on a face of another placement of its own
-/// component: it reads that placement's body by the own name.
+/// component: it reads the body that face is on, by its own name, at that other placement.
 fn picked_through(s: &Session, doc: &Document, id: u64, from: PickedIn) -> Option<Vec<u64>> {
     let component = doc.sketch_component(id);
     let anchor = attachment(doc, id);

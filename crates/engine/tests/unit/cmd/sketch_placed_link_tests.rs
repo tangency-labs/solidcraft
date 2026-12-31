@@ -500,7 +500,9 @@ fn bar_point(by: Option<[f64; 3]>, [x, y, z]: [f64; 3]) -> Value {
 /// it is edited through (#45591): each tool gives the curves it gives through the first placement, in
 /// the part's frame, and keeps the body by its own name. It used to keep `Bar (Part:2)`, so Project
 /// went off by the distance between the placements and a curve on a face lost it. On the XY plane and
-/// on the part's top face, the sketch made through the first placement or through the second.
+/// on the part's top face, the sketch made through the first placement or through the second. Editing a
+/// sketch on a face goes back to the placement it was made through, so the second is activated after
+/// that. The near placement is 1 mm up: the two top faces overlap, and a pick on both is refused.
 #[test]
 fn a_sketch_edited_through_another_placement_reads_its_own_part_in_place() {
     type Tool = (&'static str, fn(&dyn Fn([f64; 3]) -> Value, &str) -> Value);
@@ -526,7 +528,7 @@ fn a_sketch_edited_through_another_placement_reads_its_own_part_in_place() {
         assert!(!at.is_empty(), "{case}");
         at
     };
-    for by in [[100., 30., 20.], [4., 0., 0.]] {
+    for by in [[100., 30., 20.], [4., 0., 1.]] {
         for on_face in [false, true] {
             for (tool, params) in tools {
                 // Made and edited through the first placement, then the two ways through the second.
@@ -543,8 +545,8 @@ fn a_sketch_edited_through_another_placement_reads_its_own_part_in_place() {
                     let sketch = run(&mut s, "sketch.create", json!({"plane":plane,"project_edges":false}))["sketch"].as_u64().unwrap();
                     if made_second != edited_second {
                         run(&mut s, "sketch.finish", json!({}));
-                        activate(&mut s, edited_second);
                         run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+                        activate(&mut s, edited_second);
                     }
                     let at = |p: [f64; 3]| bar_point(edited_second.then_some(by), p);
                     run(&mut s, tool, params(&at, if edited_second { "Bar (Part:2)" } else { "Bar" }));
@@ -559,6 +561,36 @@ fn a_sketch_edited_through_another_placement_reads_its_own_part_in_place() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Project to Surface through another placement keeps the part's face (#45591): a line of the part from
+/// (-3, 1) to (3, 1), projected onto its top by the name the body has at the second placement, is at
+/// z = 40 in the part's frame, also after the design is opened again. It used to lose the face.
+#[test]
+fn a_curve_projected_onto_the_part_through_another_placement_keeps_its_face() {
+    for by in [[100., 30., 20.], [4., 0., 1.]] {
+        let (mut s, component, _, second) = bar_twice(by);
+        run(&mut s, "component.activate", json!({"component":component,"occurrence":second,"path":[second]}));
+        let source = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points":[[-3,1],[3,1]],"ids":["across"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+        let onto = json!({"curves":[{"sketch":source,"curve":"across"}],"face":bar_point(Some(by), [3., 0., 40.]),"body":"Bar (Part:2)"});
+        run(&mut s, "sketch.project_to_surface", onto);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut reopened = crate::unit::session_with_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into());
+        reopened.refresh();
+        for s in [&s, &reopened] {
+            let st = s.model.state();
+            let sk = &st.sketch(sketch).unwrap().sketch;
+            let [l] = sk.links.as_slice() else { panic!("{by:?}: one projection: {:?}", sk.links) };
+            assert!(!l.lost && l.source.bodies() == ["Bar"], "{by:?}: {l:?}");
+            let pts = &sk.wires[sk.link_wires(&l.id)[0]].pts;
+            let ends = [pts[0], pts[pts.len() - 1]];
+            assert!(ends.iter().all(|p| (p.x.abs() - 3.0).abs() < 1e-6 && (p.y - 1.0).abs() < 1e-6 && (p.z - 40.0).abs() < 1e-6), "{by:?}: {ends:?}");
+            assert!(ends[0].dist(ends[1]) > 5.9, "{by:?}: the whole line: {ends:?}");
         }
     }
 }
