@@ -75,6 +75,10 @@ macro_rules! unpaged_preferences {
             /// back on in Preferences stays.
             #[serde(default)]
             escape_twice_migrated: bool = true;
+            /// File › Export › OpenUSD's Decals and canvases (#45580): ticked, an OpenUSD export from the
+            /// window writes the pictures shown on the model, into a `.usdz` package. Kept as last
+            /// ticked; set by the menu's own tick. Off: no pictures, as before.
+            export_usd_images: bool = false;
             /// File › Export › Visible bodies only (#26619): ticked, an export from the File menu writes only
             /// the bodies the view shows, and Export STL and Export 3MF start with them in Bodies. Kept as
             /// last ticked, across restarts too. Set by the menu's own tick; no Preferences page shows or

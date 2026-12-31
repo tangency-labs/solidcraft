@@ -870,6 +870,11 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             vec![
                 row("export_glb", tr!(app, "file_menu.glb"), "", "export", shown),
                 row("export_usd", tr!(app, "file_menu.openusd"), "", "export", shown),
+                // Kept as last ticked, as Visible bodies only is.
+                Item::action(EXPORT_USD_IMAGES, tr!(app, "file_menu.openusd_images"), "eye")
+                    .checked(app.preferences.export_usd_images)
+                    .keep_open(true)
+                    .on_if(shown),
             ],
         ),
         sub(
@@ -976,6 +981,10 @@ pub(crate) fn file_menu_row(id: &str) -> Option<&'static str> {
 /// `export_visible_only`, #26619).
 pub(crate) const EXPORT_VISIBLE_ONLY: &str = "export_visible_only";
 
+/// The File › Export row that ticks Decals and canvases for OpenUSD ([`SolveApp::preferences`]'s
+/// `export_usd_images`, #45580).
+pub(crate) const EXPORT_USD_IMAGES: &str = "export_usd_images";
+
 /// The File menu row of an export slot: this, then its `plugin_id.entry`.
 const PLUGIN_EXPORT: &str = "plugin_export:";
 
@@ -1048,6 +1057,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
         EXPORT_VISIBLE_ONLY => app.preferences.export_visible_only = !app.preferences.export_visible_only,
+        EXPORT_USD_IMAGES => app.preferences.export_usd_images = !app.preferences.export_usd_images,
         "install" => {
             if let Some(offer) = crate::install::offered(app) {
                 crate::install::start(app, offer);
@@ -1450,7 +1460,9 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
 
 /// [`export_as`], with the curves of the visible sketches when `sketch_curves` is set.
 fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curves: bool) {
-    let name = export_filename(app, ext);
+    // Only a `.usdz` package holds pictures, so that is the name offered while they are ticked.
+    let offered = if ext == "usd" && app.preferences.export_usd_images { "usdz" } else { ext };
+    let name = export_filename(app, offered);
     let format = format.map(str::to_string);
     // OpenUSD: the extension chosen picks binary (`.usd`, `.usdc`), text (`.usda`) or a package
     // (`.usdz`).
@@ -1466,6 +1478,7 @@ fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curve
         } else {
             with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         }
+        with_usd_images(app, &path, &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // STEP only, and not read for the other formats (#31153).
@@ -1477,6 +1490,14 @@ fn export_with(app: &mut SolveApp, ext: &str, format: Option<&str>, sketch_curve
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
     });
+}
+
+/// Ask for the decals and canvases when File › Export ticks them and `path` is OpenUSD. A `.usd`,
+/// `.usda` or `.usdc` layer can't hold them, and the export's warning says so.
+pub(crate) fn with_usd_images(app: &SolveApp, path: &str, params: &mut Value) {
+    if app.preferences.export_usd_images && solidcraft_engine::io::is_usd_path(path) {
+        params["images"] = json!(true);
+    }
 }
 
 /// Whether File › Export's Visible bodies only applies to a file `name` (a path or a format): every
@@ -5270,6 +5291,51 @@ mod header_report_tests {
         run_file_row(&mut h.app, EXPORT_VISIBLE_ONLY);
         assert!(!h.app.preferences.export_visible_only);
         assert_eq!(export(&mut h, "file.export_step", "again.step"), 2, "unticked again: every body");
+    }
+
+    /// File › Export's Decals and canvases tick under OpenUSD (#45580) starts off. Ticked, a `.usdz`
+    /// is offered and holds the decal's picture; unticked, `.usd` is offered and no picture is written.
+    #[test]
+    fn file_menu_openusd_writes_the_decals_while_ticked() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let seen = offered.clone();
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |name, _| {
+            *seen.borrow_mut() = name.to_string();
+            // A package either way, so only the tick decides what it holds.
+            let file = std::path::Path::new(name).with_extension("usdz");
+            Box::pin(std::future::ready(Some(dir.join(file).to_string_lossy().into_owned())))
+        }));
+        // A 4 x 2 px PNG.
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([200; 4])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let picture = h.dir.join("logo.png");
+        std::fs::write(&picture, png.into_inner()).unwrap();
+        h.app.run("solid.box", json!({"length": 50, "width": 10, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": picture.to_string_lossy(), "face": [25, 5, 10], "width": 8})).unwrap();
+        let export = |h: &mut crate::scenario::Harness| {
+            run_file_row(&mut h.app, "export_usd");
+            h.frames(3);
+            h.settle();
+            let name = offered.borrow().clone();
+            let path = h.dir.join(std::path::Path::new(&name).with_extension("usdz"));
+            // A package is a ZIP archive, so its member names are readable in the bytes.
+            let bytes = std::fs::read(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            (name, bytes.windows(9).any(|w| w == b"textures/"))
+        };
+
+        let (name, pictures) = export(&mut h);
+        assert!(name.ends_with(".usd") && !pictures, "off by default: {name}");
+        run_file_row(&mut h.app, "export_usd_images");
+        let (name, pictures) = export(&mut h);
+        assert!(pictures, "ticked, the package holds the decal");
+        assert!(name.ends_with(".usdz"), "ticked, a package is offered: {name}");
+        run_file_row(&mut h.app, "export_usd_images");
+        let (_, pictures) = export(&mut h);
+        assert!(!pictures, "unticked again");
     }
 
     /// A format that writes bodies is refused on a design with none before anything is asked, in
