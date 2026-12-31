@@ -84,7 +84,6 @@ fn grouped(n: usize) -> String {
 
 fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "pointcloud.spacing";
-    let i = super::point_cloud::find(s, p, cmd)?;
     let neighbours = match p.get("neighbours") {
         None | Some(Value::Null) => DEFAULT_NEIGHBOURS,
         Some(v) => v
@@ -93,6 +92,7 @@ fn spacing(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|n| NEIGHBOURS.contains(n))
             .ok_or_else(|| bad(cmd, format!("`neighbours` must be a whole number from {} to {}", NEIGHBOURS.start(), NEIGHBOURS.end())))?,
     };
+    let i = super::point_cloud::find(s, p, cmd)?;
     let mut c = s.doc.point_clouds.get(i).cloned().ok_or_else(|| bad(cmd, "point cloud"))?;
     let points = c.len();
     if points <= neighbours as usize {

@@ -136,7 +136,8 @@ many points they hide (`6 of 3,208 points hidden`).
   a filter on `x`, `y` or `z`. Nor does it find stray points very close to the surface.
 - **Reloading** works the property out again for the points as they are then. The filter keeps its limit.
 - The spacing is worked out on the measured points, never on a mesh, beside the window; **Cancel** stops
-  it. A million points take a few seconds, in the browser build about 7 seconds.
+  it. A million points take a few seconds. In the browser build, where the page waits for it, they take
+  about 7 seconds.
 - The property is saved with the design. Where the file has a property of that name already, it is
   called `Spacing (2)`.
 
