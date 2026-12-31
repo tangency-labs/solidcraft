@@ -86,7 +86,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.transform_face", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.thread", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "material.assign", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
-    ToolModifiers { tool: "inspect.section", scopes: SELECT_MANIP, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "inspect.section", scopes: SELECT_MANIP, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "inspect.measure", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.loft", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.sweep", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -3526,10 +3526,10 @@ impl Dialog {
         if section_box::by_plane(&self.kind)
             && let Kind::Section { placement, .. } = &self.kind
         {
-            if !section::takes_picks(s, self) {
+            let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
+            if !section::takes_picks(s, self) && !section::is_next(s, self, &item) {
                 return None;
             }
-            let item = self.active_input()?.accepts(h, s.active_sketch, |_, _| false)?;
             let r = section::reference(s, &item)?;
             return (placement.target == 0 || matches!(r, section::Reference::Point(_))).then_some(item);
         }
@@ -9842,7 +9842,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // `file.export` writes every format, so the command's name does not say this is IGES.
     let label = if d.editing.is_some() || matches!(d.kind, Kind::IgesExport { .. }) { heading.as_str() } else { label };
     let header = ToolHeader { icon, title: label };
-    let host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
+    let mut host = ToolHost::new(panel, header, actions, drag_key, moved, docked).session("tool", d.opened);
+    if section_box::by_plane(&d.kind) && matches!(d.kind, Kind::Section { add: true, edit: None, .. }) {
+        host.apply_help = section::apply_hint().help;
+    }
     let window = host.panel.window(ctx);
     let mut painted = false;
     let mut resize = crate::card_resize::Resize::None;
@@ -10167,6 +10170,27 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // A refused mesh goes to Convert Mesh: this dialog gives way to it.
     let convert_mesh = d.convert_mesh.take();
     cancel |= convert_mesh.is_some();
+    // Consume a Shift-click once, even when Escape or a refusal wins this frame.
+    let mut next_section = None;
+    if let Kind::Section { placement, .. } = &mut d.kind
+        && let Some(pick) = placement.next.take()
+        && !cancel
+        && !preset_prompt
+        && !report_active
+        && app.applying.is_none()
+    {
+        match section::check_next(app, &d, &pick) {
+            Ok(()) => {
+                ok = true;
+                apply_again = true;
+                next_section = Some(pick);
+            }
+            Err(why) => {
+                ok = false;
+                app.set_status(why, true);
+            }
+        }
+    }
     // A Mirror whose preview has not set its operation yet sets it now (#17377). When that
     // changes what the Operation row showed, the window stays open showing it, with a note, and
     // the next OK applies it: OK never applies an operation the row did not show (#34433).
@@ -10208,6 +10232,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     complete_dialog(app, ctx, d, Completion { keep, cancel, applied, adopted, apply_again, then_start, convert_mesh });
+    if applied
+        && let Some(pick) = next_section
+        && let Some(d) = app.dialog.as_mut()
+    {
+        d.pick(&app.session, pick);
+    }
 }
 
 struct Completion {
@@ -10343,15 +10373,7 @@ fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, compl
             }
             d.extra.retain(|key, _| matches!(key.as_str(), "object" | "copy" | "capture" | "keep_axes" | "order"));
         }
-        // The next section starts square to its plane, turning about the view's centre.
-        if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
-            **placement = Default::default();
-            (*rx, *ry) = ("0 deg".into(), "0 deg".into());
-            section::sync_list(&mut d);
-            for key in ["turn0", "pivot", "pivot_grab"] {
-                d.extra.remove(key);
-            }
-        }
+        section::reset_after_apply(&mut d);
         let _ = app.session.execute("select.clear", &json!({}));
     }
     if applied && d.editing.is_none() {
