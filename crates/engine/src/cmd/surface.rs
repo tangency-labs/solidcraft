@@ -7546,6 +7546,156 @@ mod tests {
         assert!(bb.min.y.abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6, "{bb:?}");
     }
 
+    /// A sheet `S` of `W` by `H` mm with a corner at the origin: a wall over a line, z up, or, `flat`,
+    /// a patch of a rectangle, y up.
+    fn sheet_to_extend(flat: bool, w: f64, h: f64) -> Session {
+        let mut s = Session::default();
+        for (name, mm) in [("W", w), ("H", h)] {
+            run(&mut s, "parameters.add", json!({"name": name, "expression": format!("{mm} mm")}));
+        }
+        run(&mut s, "sketch.create", json!({"name": "Base", "plane": "XY"}));
+        if flat {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["W", "H"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Base", "body_name": "S"}));
+        } else {
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], ["W", 0]], "closed": false}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Base", "distance": "H", "curves": ["l1"], "body_name": "S"}));
+        }
+        s
+    }
+
+    /// Extends the `sides` (0 left, 1 bottom, 2 right, 3 top) of that sheet, picked at their middles,
+    /// by `mm`. `limits` are the sheet's left, bottom, right and top, and are moved along.
+    fn extend_sides(s: &mut Session, flat: bool, limits: &mut [f64; 4], sides: &[usize], mm: f64, mode: &str) {
+        let [left, bottom, right, top] = *limits;
+        let middles = [(left, (bottom + top) / 2.), ((left + right) / 2., bottom), (right, (bottom + top) / 2.), ((left + right) / 2., top)];
+        let edges: Vec<[f64; 3]> = sides.iter().map(|&k| middles[k]).map(|(x, up)| if flat { [x, up, 0.] } else { [x, 0., up] }).collect();
+        run(s, "surface.extend", json!({"body": "S", "edges": edges, "distance": mm, "mode": mode}));
+        for &k in sides {
+            limits[k] += if k < 2 { -mm } else { mm };
+        }
+    }
+
+    /// The sheet reaches from `limits`' left and bottom to its right and top, and no feature warns.
+    fn check_extended(s: &Session, flat: bool, limits: [f64; 4], what: &str) {
+        let [left, bottom, right, top] = limits;
+        let bb = bbox(s, "S");
+        let got = if flat { [bb.min.x, bb.min.y, bb.max.x, bb.max.y] } else { [bb.min.x, bb.min.z, bb.max.x, bb.max.z] };
+        assert!(got.iter().zip(limits).all(|(g, w)| (g - w).abs() < 1e-6), "{what}: {got:?}, not {limits:?}");
+        let (area, want) = (area(s, "S"), (right - left) * (top - bottom));
+        assert!((area - want).abs() < 1e-6, "{what}: {area} mm², not {want}");
+        let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+        assert!(said.is_empty(), "{what}: {said:?}");
+    }
+
+    /// The steps of #40636. The second extension was on the left side after the resize: 6,966.30 mm².
+    /// 88.07 x 79.76 is 7,024.46.
+    #[test]
+    fn a_second_extension_keeps_its_side_when_the_sheet_is_resized() {
+        let mut s = sheet_to_extend(false, 52.37, 75.23);
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[52.37, 0, 37.615]], "distance": 3.31}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[27, 0, 0]], "distance": 4.53}));
+        check_extended(&s, false, [0., -4.53, 55.68, 75.23], "as made");
+        resize_sheet(&mut s, "W", 84.76);
+        check_extended(&s, false, [0., -4.53, 88.07, 75.23], "resized");
+        assert!((area(&s, "S") - 7024.4632).abs() < 1e-6);
+    }
+
+    /// Every pair of sides in both orders, and one side twice, on walls and patches of sizes that a
+    /// small generator gives, each resized once to a size of its own; then a third extension, saved,
+    /// opened and resized the other way. 22 of 60 such walls went wrong (#40636).
+    #[test]
+    fn two_and_three_extensions_keep_their_sides_through_any_resize() {
+        let mut seed = 40636_u64;
+        // 20 to 120 mm, in hundredths.
+        let mut size = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            20. + f64::from(u32::try_from((seed >> 33) % 10_001).unwrap()) / 100.
+        };
+        for case in 0..64 {
+            let (flat, a, b) = (case % 2 == 1, case / 2 % 4, case / 8 % 4);
+            let (mut w, mut h) = (size(), size());
+            let mut s = sheet_to_extend(flat, w, h);
+            let mut limits = [0., 0., w, h];
+            let mut resize = |s: &mut Session, limits: &mut [f64; 4], width: bool| {
+                let (name, was, end) = if width { ("W", &mut w, 2) } else { ("H", &mut h, 3) };
+                let now = size();
+                limits[end] += now - *was;
+                *was = now;
+                resize_sheet(s, name, now);
+            };
+            let what = format!("case {case}: sides {a} and {b}, flat {flat}");
+            extend_sides(&mut s, flat, &mut limits, &[a], 3.31, "natural");
+            extend_sides(&mut s, flat, &mut limits, &[b], 4.53, "natural");
+            check_extended(&s, flat, limits, &what);
+            resize(&mut s, &mut limits, case < 32);
+            check_extended(&s, flat, limits, &format!("{what}, resized"));
+            extend_sides(&mut s, flat, &mut limits, &[(a + b + 1) % 4], 2.7, "natural");
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            resize(&mut s, &mut limits, case >= 32);
+            check_extended(&s, flat, limits, &format!("{what}, a third, opened and resized"));
+        }
+    }
+
+    /// Two sides opposite each other, or three, pushed out by one extension leave two or one to tell
+    /// where the sides are. The same for the two modes that continue the surface another way.
+    #[test]
+    fn an_extension_after_one_of_several_sides_or_another_mode_keeps_its_side() {
+        for flat in [false, true] {
+            for (first, mode) in
+                [(&[0, 2][..], "natural"), (&[1, 3][..], "natural"), (&[0, 1, 2][..], "natural"), (&[2][..], "tangent"), (&[1][..], "curvature")]
+            {
+                for second in 0..4 {
+                    let mut s = sheet_to_extend(flat, 52., 75.);
+                    let mut limits = [0., 0., 52., 75.];
+                    extend_sides(&mut s, flat, &mut limits, first, 3., mode);
+                    extend_sides(&mut s, flat, &mut limits, &[second], 4., "natural");
+                    resize_sheet(&mut s, "W", 90);
+                    limits[2] += 38.;
+                    check_extended(&s, flat, limits, &format!("{first:?} {mode}, then {second}, flat {flat}"));
+                }
+            }
+        }
+    }
+
+    /// A sheet whose normal is reversed keeps its sides too, though its loop runs the other way.
+    #[test]
+    fn an_extension_of_a_reversed_sheet_keeps_its_side() {
+        for flat in [false, true] {
+            for side in 0..4 {
+                let mut s = sheet_to_extend(flat, 52., 75.);
+                let mut limits = [0., 0., 52., 75.];
+                run(&mut s, "surface.reverse_normal", json!({"body": "S"}));
+                extend_sides(&mut s, flat, &mut limits, &[side], 4., "natural");
+                run(&mut s, "surface.reverse_normal", json!({"body": "S"}));
+                extend_sides(&mut s, flat, &mut limits, &[(side + 1) % 4], 3., "natural");
+                resize_sheet(&mut s, "W", 90);
+                limits[2] += 38.;
+                check_extended(&s, flat, limits, &format!("side {side}, flat {flat}"));
+            }
+        }
+    }
+
+    /// Six sides: the step of an L pushed out by 5, then its left side by 4. With the step moved from
+    /// 40 to 55 the front strip is 104 x 30 and the back one 64 x 30.
+    #[test]
+    fn a_second_extension_of_a_stepped_patch_keeps_its_side() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Step", "expression": "40 mm"}));
+        run(&mut s, "sketch.create", json!({"name": "L", "plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 30], ["Step", 30], ["Step", 60], [0, 60]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "L", "body_name": "S"}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[40, 45, 0]], "distance": 5}));
+        run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 30, 0]], "distance": 4}));
+        resize_sheet(&mut s, "Step", 55);
+        let (got, bb) = (area(&s, "S"), bbox(&s, "S"));
+        assert!((got - (104. + 64.) * 30.).abs() < 1e-6, "{got}");
+        assert!((bb.min.x + 4.).abs() < 1e-6 && (bb.max.x - 100.).abs() < 1e-6 && (bb.max.y - 60.).abs() < 1e-6, "{bb:?}");
+    }
+
     /// Walls extruded to a parameter's height and their top rim patched (#33103). The patch kept
     /// only the four points picked on the rim, so a taller wall left them on no edge ("no edge at
     /// [5, 0, 3]"). It keeps the edges' names now and finds them where they are.
