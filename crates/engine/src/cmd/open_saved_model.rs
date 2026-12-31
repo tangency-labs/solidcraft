@@ -1303,6 +1303,34 @@ fn differing_and_unsaved<'a, 'b>(
 /// built), and the new pieces beside saved bodies that did not.
 type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
+/// The bodies of the design `doc`, built as `model`, that have another shape than `saved` has them
+/// with ([`shapes_other_than`]). `None` where the saved model can't be compared.
+pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Option<Vec<solidcraft_doc::kernel_stamp::Finding>> {
+    let reads = !saved.is_unchecked()
+        && saved.supports_wall_directions(doc)
+        && saved.supports_rib_draft(doc)
+        && saved.supports_rib_new_body(doc)
+        && saved.reads_own_distances(doc);
+    let state = reads.then(|| saved.final_state().ok()).flatten()?;
+    Some(shapes_other_than((&state, &saved.built_features()), model, doc))
+}
+
+/// The bodies of the design `doc`, built as `model`, that have another shape than in the state `was`,
+/// in which the features `built` built, that it no longer makes or that it makes besides: each with the
+/// feature that makes it and how it differs.
+pub(super) fn shapes_other_than(
+    (was, built): (&ModelState, &BTreeSet<u64>),
+    model: &solidcraft_doc::Model,
+    doc: &Document,
+) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+    let now = model.state();
+    let spent = all_used_up(doc, refused_ids(&model.results, built), was, &now);
+    let (changes, unsaved) = differing_and_unsaved(was, (model, &now), doc, built, &spent);
+    let finding = |body: &ModelBody, why: String| solidcraft_doc::kernel_stamp::Finding { feature: body.feature, name: body.name.clone(), why };
+    let changed = changes.into_iter().map(|(body, why, _)| finding(body, why.unwrap_or_default()));
+    changed.chain(unsaved.into_iter().map(|body| finding(body, "solidcore does not make it".to_owned()))).collect()
+}
+
 /// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step
 /// that now builds one piece more leaves the saved bodies as they were (#37589). They are listed
 /// for the step's first saved body only, without those `spent`.
@@ -4095,6 +4123,12 @@ impl Session {
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.note_copied_bodies();
+        let clean = !self.document_differs();
+        super::old_sections::keep_faces(&mut self.doc, &mut self.model);
+        if clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]
