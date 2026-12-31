@@ -21,7 +21,7 @@ const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Most messages in one JSON-RPC batch.
-const MAX_BATCH: usize = 1000;
+pub(crate) const MAX_BATCH: usize = 1000;
 /// Most suggestions in one `completion/complete` reply (the MCP limit).
 const MAX_COMPLETIONS: usize = 100;
 

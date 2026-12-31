@@ -139,7 +139,8 @@ Endpoints and multi-client serialization:
   in-memory design session, and concurrent HTTP requests are dispatched serially in strict FIFO
   order so the session is never corrupted. A `notifications/cancelled` from the same session
   does not wait in that queue: it reaches the running or queued request at once, and a long call
-  such as `run_script` or `batch` stops as it does over stdio. When multiple clients edit the same design, wrap
+  such as `run_script` or `batch` stops between its steps. Bridged to the app (`--connect`), a
+  command already running there is not interrupted, as it is over stdio. When multiple clients edit the same design, wrap
   multi-step edits (such as sketch creation, geometry, `sketch.finish` and `solid.extrude`) in a
   single atomic `batch` (default `rollback: true`) so another client's request cannot interleave
   mid-sequence, and check `document.revision` when coordinating reads and writes across clients.

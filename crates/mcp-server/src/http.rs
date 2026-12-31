@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::server::{PARSE_ERROR, Server, Tools, cancelled_from_params, error as rpc_error};
+use crate::server::{MAX_BATCH, PARSE_ERROR, Server, Tools, cancelled_from_params, error as rpc_error};
 
 /// Canonical MCP Streamable HTTP endpoint path.
 pub const MCP_PATH: &str = "/mcp";
@@ -482,7 +482,8 @@ impl HttpShared {
 
     /// Set the flags of the session's requests that `message` cancels, then list its own requests.
     fn admit(&self, session_id: Option<&str>, message: &Value) -> FlightGuard<'_> {
-        let messages = message.as_array().map_or_else(|| std::slice::from_ref(message), Vec::as_slice);
+        // A batch too large is refused as a whole, so nothing in it cancels anything.
+        let messages = message.as_array().map_or_else(|| std::slice::from_ref(message), |b| if b.len() > MAX_BATCH { &[] } else { b.as_slice() });
         let mut ids = Vec::new();
         let mut flights = self.flights();
         for m in messages {
@@ -1897,13 +1898,19 @@ mod tests {
         let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "wait", "arguments": {}}});
         let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}});
         // Another client's request 7 is not this one: its cancel changes nothing.
-        for (sender, expected) in [(&other, "ran to the end"), (&mine, "cancelled")] {
+        // Nor does a batch that is refused for its size.
+        let mut oversized = vec![Value::Null; 1001];
+        oversized[0] = cancel.clone();
+        let oversized = Value::Array(oversized);
+        for (sender, sent, status, expected) in
+            [(&other, &cancel, 202, "ran to the end"), (&mine, &oversized, 200, "ran to the end"), (&mine, &cancel, 202, "cancelled")]
+        {
             let reply = std::thread::scope(|scope| {
                 let waiting = scope.spawn(|| post_json(addr, Some(token), Some(&mine), &call).json());
                 running.recv_timeout(Duration::from_secs(5)).unwrap();
-                let notified = scope.spawn(|| post_json(addr, Some(token), Some(sender), &cancel).status);
+                let notified = scope.spawn(|| post_json(addr, Some(token), Some(sender), sent).status);
                 let reply = waiting.join().unwrap();
-                assert_eq!(notified.join().unwrap(), 202);
+                assert_eq!(notified.join().unwrap(), status);
                 reply
             });
             assert_eq!(reply["result"]["content"][0]["text"], expected);
