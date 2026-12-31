@@ -1,1 +1,0 @@
-blend: a fillet or chamfer refused because of where a cylinder's seam lies near an end of its edges is made with the seam turned out of the way, and the seam stays there (#41231)
