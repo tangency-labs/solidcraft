@@ -709,6 +709,29 @@ fn a_tapered_cavity_is_undercut() {
     assert_eq!(totals(&report)[4..], [0.0; 3]);
 }
 
+/// Two slender cones, one upside down over the other. Their sides lean by 0.00005 radians, 50 times what
+/// a wall may, so each has one way out only, and the other cone is in it.
+#[test]
+fn slender_cones_over_each_other_are_stuck() {
+    let lower = turned(&[[0.0, 0.0], [0.05, 0.0], [0.0, 1000.0]]);
+    let upper = turned(&[[0.0, 1001.0], [0.06, 2201.0], [0.0, 2201.0]]);
+    let body = join_apart(&[lower, upper]).unwrap().unwrap();
+    let report = check(&body, Z);
+    let of = |area: f64| {
+        let found = faces(&report, |f| (f.area.unwrap() - area).abs() < 0.01);
+        let [f] = found[..] else { panic!("{area}: {found:?} {report:#?}") };
+        &report.faces[f]
+    };
+    // The lower one's side, π × 0.05 × 1000, all of it under the upper one.
+    let low = of(50.0 * PI);
+    near(low.undercut, 50.0 * PI, 0.01 * 50.0 * PI);
+    // The upper one's, π × 0.06 × 1200. Out to a radius of 0.05 the lower one is under it: π × 0.05 × 1000 again.
+    let high = of(72.0 * PI);
+    near(high.undercut, 50.0 * PI, 0.02 * 50.0 * PI);
+    near(high.side_b, 22.0 * PI, 0.02 * 50.0 * PI);
+    assert_eq!([totals(&report)[2], totals(&report)[5], totals(&report)[6]], [0.0; 3]);
+}
+
 /// The same wall widening upwards has nothing in its way.
 #[test]
 fn a_tapered_hole_that_widens_comes_free() {

@@ -25,13 +25,10 @@ pub(super) const OFF: f64 = 3.0;
 /// one that reaches less far than [`OFF`] off a wall with a corner further out would be missed.
 const BOX_OFF: f64 = 2.0;
 
-/// The share of a piece's normal along the view up to which it is a wall. Its corners lie on a
-/// curved face and it doesn't, so it leans a little where the face itself runs along the view.
-const PIECE_LEAN: f64 = 1e-4;
-
-/// Whether a face of this shape runs along `up`, within `angle` radians: a plane whose normal
-/// is square to it, or a cylinder whose axis runs along it. A piece does within [`PIECE_LEAN`], and
-/// where it [leans back](leans_back).
+/// Whether a face of this shape is looked at as a wall along `up`, within `angle` radians: a plane
+/// whose normal is square to it, or a cylinder whose axis runs along it. A piece is where the
+/// curved face itself runs along `up`, and also where its own plane does, or leans back from the
+/// [side](side_of) its face is on: then it is looked at from that side only.
 pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
     let Some(up) = up.normalized() else {
         return false;
@@ -43,26 +40,29 @@ pub(super) fn is_wall(shape: &Shape, up: Vec3, angle: f64) -> bool {
         Shape::Cylinder { axis, .. } => axis
             .normalized()
             .is_some_and(|a| a.cross(up).len() <= angle),
-        Shape::Piece { normal, faces } => normal
-            .normalized()
-            .is_some_and(|n| n.dot(up).abs() <= PIECE_LEAN || n.dot(*faces) <= 0.0),
+        Shape::Piece { normal, .. } => match (side_of(shape, up, angle), normal.normalized()) {
+            (Some(side), Some(n)) => side == 0.0 || n.dot(up) * side <= angle,
+            _ => false,
+        },
         Shape::Box => false,
     }
 }
 
-/// Whether this is a piece that leans, more than a wall may, against the side its face is on. There
-/// the face turns over and the piece cuts across the turn, so in the picture it lies a little
-/// beside what covers it. It is looked at as a wall, but only from the side its face is on.
-pub(super) fn leans_back(shape: &Shape, up: Vec3) -> bool {
-    match shape {
-        Shape::Piece { normal, faces } => {
-            normal.dot(*faces) < 0.0
-                && normal
-                    .normalized()
-                    .is_some_and(|n| n.dot(up).abs() > PIECE_LEAN)
-        }
-        Shape::Plane { .. } | Shape::Cylinder { .. } | Shape::Box => false,
-    }
+/// The side of a wall that it is judged from: 1.0 or -1.0 for a piece whose curved face looks up
+/// or down along `up`, a direction of length one, by more than `angle` radians, and 0.0 for any
+/// other wall, which is judged both ways. A curved face that turns over has pieces that run along
+/// `up` or lean back from the side their face is on, but what lies on that side covers them all the
+/// same. `None` for a piece whose face has no direction.
+pub(super) fn side_of(shape: &Shape, up: Vec3, angle: f64) -> Option<f64> {
+    let Shape::Piece { faces, .. } = shape else {
+        return Some(0.0);
+    };
+    let share = faces.normalized()?.dot(up);
+    Some(if share.abs() <= angle {
+        0.0
+    } else {
+        share.signum()
+    })
 }
 
 /// The area of `wall` that is stuck: under one of `above` and over one of `below`. `above` holds
@@ -953,7 +953,7 @@ pub(super) mod tests {
         SAG, arc, arc_within, cylinder, flat, near, rect, tolerances, v,
     };
     use super::super::{Halt, Patch, Poll, Shape, Tolerances, View};
-    use super::{Band, Course, is_wall, stuck, stuck_by};
+    use super::{Band, Course, is_wall, side_of, stuck, stuck_by};
     use crate::det;
     use crate::random_shapes::Rng;
     use crate::vec_geom::Vec3Geom as _;
@@ -1567,16 +1567,33 @@ pub(super) mod tests {
         near(stuck, 15.0, 1e-6);
     }
 
+    /// The angle asked for is the same as for a whole face.
     #[test]
-    fn a_piece_is_a_wall_within_a_wider_angle_than_a_whole_face() {
+    fn a_piece_is_a_wall_where_it_or_its_face_runs_along_the_view() {
         let up = v(0.0, 0.0, 1.0);
-        for (lean, wanted) in [(0.9e-4, true), (-0.9e-4, true), (1.1e-4, false)] {
-            let piece = Shape::Piece {
-                normal: v(2.0, 0.0, 2.0 * lean),
-                faces: up,
-            };
-            assert_eq!(is_wall(&piece, up, 1e-6), wanted, "{lean}");
+        let at = |lean: f64, faces: Vec3| {
+            let normal = v(2.0, 0.0, 2.0 * lean);
+            let shape = Shape::Piece { normal, faces };
+            (is_wall(&shape, up, 1e-6), side_of(&shape, up, 1e-6))
+        };
+        // Its face looks up: it leans back below, runs along the view, or is no wall.
+        for (lean, wanted) in [
+            (-0.1, true),
+            (-2e-6, true),
+            (0.0, true),
+            (0.9e-6, true),
+            (2e-6, false),
+            (0.5e-4, false),
+        ] {
+            assert_eq!(at(lean, up * 5.0), (wanted, Some(1.0)), "{lean}");
+            assert_eq!(at(-lean, -up), (wanted, Some(-1.0)), "{lean}");
+            // Its face is level, whatever its own plane does.
+            for share in [0.0, 0.9e-6, -0.9e-6] {
+                assert_eq!(at(lean, v(1.0, 0.0, share)), (true, Some(0.0)), "{lean}");
+            }
+            assert_eq!(at(lean, v(0.0, 0.0, 0.0)), (false, None), "{lean}");
         }
+        assert_eq!(at(0.0, v(1.0, 0.0, 2e-6)).1, Some(1.0));
     }
 
     #[test]

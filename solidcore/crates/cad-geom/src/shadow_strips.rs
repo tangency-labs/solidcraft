@@ -32,7 +32,7 @@ use self::grid::{Grid, Rect};
 pub use self::pieces::{Corner, Reading, Trimmed, patches, triangles};
 use self::seen::Seen;
 use self::strips::{Covered, covered};
-use self::walls::{footprint, is_wall, leans_back, stuck};
+use self::walls::{footprint, is_wall, side_of, stuck};
 use crate::vec_geom::{EPS, Vec3Geom as _, line_point_distance};
 
 /// The steps between two questions whether to stop.
@@ -409,8 +409,8 @@ fn read_alone<'a>(
 /// A patch as it reads without anything over it.
 enum Alone<'a> {
     Wall(&'a Patch),
-    /// A piece that [leans back](leans_back): looked at as a wall, but it may cover others with
-    /// the region it has on the side its face is on.
+    /// A piece that leans back from the [side](side_of) its face is on: looked at as a wall, but it
+    /// may cover others with the region it has on that side.
     Leaning(&'a Patch, Seen),
     /// The regions that face up and down, seen along `up`.
     Faces(&'a Patch, Vec<Seen>),
@@ -433,15 +433,23 @@ impl<'a> Alone<'a> {
             if !readable(&found) {
                 return Ok(None);
             }
-            if !leans_back(&patch.shape, view.up) {
+            let (Some(side), Shape::Piece { normal, .. }) =
+                (side_of(&patch.shape, view.up, tol.angle), patch.shape)
+            else {
+                return Ok(Some(Alone::Wall(patch)));
+            };
+            // One whose own plane runs along the view is a line in the picture, and one whose face
+            // does covers nothing.
+            let leans = normal
+                .normalized()
+                .is_some_and(|n| n.dot(view.up).abs() > tol.angle);
+            if side == 0.0 || !leans {
                 return Ok(Some(Alone::Wall(patch)));
             }
-            for side in [1.0, -1.0] {
-                if let Ok(Some(seen)) = Seen::new(patch, view, side) {
-                    return Ok(Some(Alone::Leaning(patch, seen)));
-                }
-            }
-            return Ok(None);
+            return Ok(match Seen::new(patch, view, side) {
+                Ok(Some(seen)) => Some(Alone::Leaning(patch, seen)),
+                _ => None,
+            });
         }
         let Some(own) = own_view(patch, view) else {
             return Ok(None);
@@ -559,48 +567,34 @@ impl Cover<'_> {
                 .collect()
         };
         sum.rough(wall.error, &near);
-        // The plane of a piece may run along the view where the face itself doesn't: then the
-        // face's own normals say which side it is on.
-        let side = match wall.shape {
-            Shape::Piece { faces, .. } => faces.dot(self.view.up),
-            _ => 0.0,
-        };
-        if leans_back(&wall.shape, self.view.up) {
-            let found = self.one_way(wall, side, &over(-side.signum()), &rect, poll)?;
-            let Some(found) = found else { return Ok(false) };
-            let free = sum.add(found);
-            *(if side > 0.0 {
-                &mut sum.up
-            } else {
-                &mut sum.down
-            }) += free;
-            return Ok(true);
-        }
-        let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
-        if !readable(&found) {
+        // A piece may stand on edge, or lean back, where the face itself looks up or down: only
+        // what lies on that side covers it.
+        let Some(side) = side_of(&wall.shape, self.view.up, self.tol.angle) else {
             return Ok(false);
-        }
-        let free = sum.add(found);
-        if side.abs() <= EPS {
-            sum.edge_on += free;
+        };
+        if side == 0.0 {
+            let found = stuck(wall, &self.view, &over(-1.0), &over(1.0), &self.tol, poll)?;
+            if !readable(&found) {
+                return Ok(false);
+            }
+            sum.edge_on += sum.add(found);
             return Ok(true);
         }
-        // All that is known so far is that it is free one way or the other, so only what is free
-        // on the side its face is on counts there.
-        let found = self.one_way(wall, side, &over(-side.signum()), &rect, poll)?;
-        let ahead = found.map_or(0.0, |f| (f.total - f.blocked - f.unsure).max(0.0));
-        let [there, rest] = split(free, ahead);
+        let Some(found) = self.one_way(wall, side, &over(-side), &rect, poll)? else {
+            return Ok(false);
+        };
+        let free = sum.add(found);
         *(if side > 0.0 {
             &mut sum.up
         } else {
             &mut sum.down
-        }) += there;
-        sum.edge_on += rest;
+        }) += free;
         Ok(true)
     }
 
-    /// What `ahead` covers of a wall on the way to `side`, whatever lies the other way. `rect`
-    /// holds the place in the picture that it is looked up from. `None` when it can't be used.
+    /// What `ahead` covers of a wall on the way to `side`, 1.0 or -1.0, whatever lies the other
+    /// way. `rect` holds the place in the picture that it is looked up from. `None` when it can't
+    /// be used.
     fn one_way(
         &self,
         wall: &Patch,
@@ -611,7 +605,6 @@ impl Cover<'_> {
     ) -> Result<Option<Covered>, Halt> {
         // With all of it covered from behind, what is stuck is what is covered ahead.
         let View { up, x, y } = self.view;
-        let side = side.signum();
         let heights = wall.rings.iter().flatten().map(|p| p.dot(up) * side);
         let height = (heights.fold(f64::INFINITY, f64::min) - 1.0) * side;
         let [low, high] = *rect;
@@ -703,16 +696,6 @@ impl Cover<'_> {
             }
         }
         Ok(true)
-    }
-}
-
-/// A free area as the part of it that is free ahead, and the rest. Two sums of one area differ by
-/// rounding, which is no rest.
-fn split(free: f64, ahead: f64) -> [f64; 2] {
-    if ahead >= free * (1.0 - 1e-9) {
-        [free, 0.0]
-    } else {
-        [ahead, free - ahead]
     }
 }
 
@@ -2226,37 +2209,95 @@ mod tests {
         assert!([2, 4].iter().all(|&i| !measured(&got, i).near.contains(&2)));
     }
 
-    /// A piece on edge whose face looks up, under a lid over 4 of its 10 and with nothing below:
-    /// what is under the lid comes free downwards only, which is not the side its face is on.
+    /// A piece on edge whose face looks up, under a lid over 4 of its 10 and with nothing below: it
+    /// is covered from the side its face is on, whatever is free the other way.
     #[test]
-    fn a_piece_on_edge_is_not_free_on_the_side_it_is_covered_from() {
+    fn a_piece_on_edge_is_judged_from_the_side_its_face_is_on() {
         for side in [1.0, -1.0] {
             let wall = piece(upright_wall(0.0, 10.0, 0.0, 3.0), z() * side);
             let lid = |to: f64| {
                 let height = if side > 0.0 { 5.0 } else { -2.0 };
                 exact(1, rect(height, 5.0, 20.0, -1.0, to, side < 0.0))
             };
-            let on = |lid: Part| run(&[Part::Pieces(vec![wall.clone()]), lid], z());
-            let sides = |free: f64, edge_on: f64| {
+            let sides = |free: f64, blocked: f64| {
                 if side > 0.0 {
-                    [free, 0.0, edge_on, 0.0, 0.0]
+                    [free, 0.0, 0.0, blocked, 0.0]
                 } else {
-                    [0.0, free, edge_on, 0.0, 0.0]
+                    [0.0, free, 0.0, blocked, 0.0]
                 }
             };
-            areas(&on(lid(11.0)), 0, sides(0.0, 30.0), 1e-9);
-            areas(&on(lid(4.0)), 0, sides(18.0, 12.0), 1e-9);
-            // With a floor as well it is covered there.
+            for (to, want) in [(11.0, sides(0.0, 30.0)), (4.0, sides(18.0, 12.0))] {
+                let got = run(&[Part::Pieces(vec![wall.clone()]), lid(to)], z());
+                areas(&got, 0, want, 1e-9);
+                assert_eq!(measured(&got, 0).blocked_by, [1]);
+            }
+            // A floor on the other side is behind its face.
             let height = if side > 0.0 { -2.0 } else { 5.0 };
-            let parts = [
-                Part::Pieces(vec![wall.clone()]),
-                lid(4.0),
-                exact(2, rect(height, 5.0, 20.0, -1.0, 11.0, side > 0.0)),
-            ];
-            let got = run(&parts, z());
-            let [a, b, ..] = sides(18.0, 0.0);
-            areas(&got, 0, [a, b, 0.0, 12.0, 0.0], 1e-9);
+            let floor = exact(1, rect(height, 5.0, 20.0, -1.0, 11.0, side > 0.0));
+            let got = run(&[Part::Pieces(vec![wall.clone()]), floor], z());
+            areas(&got, 0, sides(30.0, 0.0), 1e-9);
         }
+    }
+
+    /// A slender piece that leans by 5e-5 is no wall: its own face looks up, and what lies right
+    /// over it covers it, though that reaches less far out than a wall is looked up.
+    #[test]
+    fn a_steep_piece_is_no_wall() {
+        // 10 long and 100 high, leaning in by 0.005 upwards, under a lid that ends 0.01 beyond.
+        let corners = [
+            v(10.0, 0.0, 0.0),
+            v(10.0, 10.0, 0.0),
+            v(9.995, 10.0, 100.0),
+            v(9.995, 0.0, 100.0),
+        ];
+        let steep = piece(flat(v(100.0, 0.0, 0.005), &corners), z());
+        let lid = exact(1, rect(101.0, 0.0, 10.01, -1.0, 11.0, false));
+        let got = run(&[Part::Pieces(vec![steep]), lid], z());
+        areas(&got, 0, [0.0, 0.0, 0.0, 1000.0, 0.0], 1e-3);
+    }
+
+    /// The side of a piece is told by one rule: a face that is level within the angle has none, and
+    /// one without a direction can't be told.
+    #[test]
+    fn a_piece_whose_face_has_no_direction_is_unread() {
+        let lean = v(3.0, 0.0, 1.5);
+        let at = |normal: Vec3, faces: Vec3| {
+            let wall = upright_wall(0.0, 10.0, 0.0, 3.0);
+            let shape = Shape::Piece { normal, faces };
+            run(&[Part::Pieces(vec![Patch { shape, ..wall }])], z())
+        };
+        for normal in [lean, v(1.0, 0.0, 0.0)] {
+            for faces in [v(0.0, 0.0, 0.0), z() * 1e-300] {
+                assert_eq!(at(normal, faces).parts, [Shade::Unread], "{normal:?}");
+            }
+        }
+        for normal in [lean, v(1.0, 0.0, 0.0)] {
+            for (faces, want) in [
+                (v(1.0, 0.0, 0.5e-6), [0.0, 0.0, 30.0]),
+                (v(-1.0, 0.0, 0.0), [0.0, 0.0, 30.0]),
+            ] {
+                let [a, b, c] = want;
+                areas(&at(normal, faces), 0, [a, b, c, 0.0, 0.0], 1e-9);
+            }
+        }
+    }
+
+    /// So far off that its place in the picture is no finite number, a piece has an area still, but
+    /// what lies on the side its face is on can't be told.
+    #[test]
+    fn a_piece_that_cannot_be_looked_up_one_way_is_unread() {
+        let far = v(1.3e308, 1.3e308, 0.0);
+        let out = v(1.0, 1.0, 0.0) * det::sqrt(0.5);
+        let (along, high) = (v(-1.0, 1.0, 0.0) * 1e295, z() * 1e-290);
+        let corners = [far, far + along, far + along + high, far + high];
+        let on = |faces: Vec3| {
+            let wall = piece(flat(out, &corners), faces);
+            run(&[Part::Pieces(vec![wall])], z())
+        };
+        // √2 × 1e295 × 1e-290: a wall that is free both ways, or one that can't be told.
+        let area = 1e5 * det::sqrt(2.0);
+        areas(&on(out), 0, [0.0, 0.0, area, 0.0, 0.0], 0.01 * area);
+        assert_eq!(on(z()).parts, [Shade::Unread]);
     }
 
     /// Where a curved face turns over, a piece may lean back from the side its face is on. What

@@ -502,7 +502,7 @@ impl Cutter {
         let Ok(Some(found)) = found else { return Ok(Err(Reason::Unreadable)) };
         let Some(found) = found? else { return Ok(Err(Reason::Unreadable)) };
         // One cut where the face turns over makes two.
-        let pieces = patches(f, solid, &found, self.up, self.chord);
+        let pieces = patches(f, solid, &found, self.up, self.chord, BACK);
         if pieces.len() > most {
             return Ok(Err(Reason::Unreadable));
         }

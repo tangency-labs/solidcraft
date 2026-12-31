@@ -24,7 +24,7 @@ use cad_values::Vec3;
 use super::strips::SAME_LIMIT;
 use super::{Halt, Patch, Poll, Shape, around, finite};
 use crate::det;
-use crate::vec_geom::{EPS, Vec3Geom as _};
+use crate::vec_geom::Vec3Geom as _;
 
 /// The columns a face is cut into at first.
 const COLUMNS: u32 = 8;
@@ -498,7 +498,9 @@ fn between(left: &Line, middle: &Line, right: &Line, flat: &Flat) -> bool {
 }
 
 /// The triangles as patches of one face, each cut where the surface's own normals turn over as
-/// seen along `up`. `error` is how far a piece may lie from the surface.
+/// seen along `up`. `error` is how far a piece may lie from the surface, and a normal within
+/// `angle` radians of square to `up` is level: give the [`Tolerances::angle`](super::Tolerances)
+/// that they are shaded with.
 ///
 /// A corner exactly on that line belongs to both sides, so a triangle with no corner past it on
 /// one side is not cut. One with all three on it is a wall. What is no wider than a hair is left
@@ -514,15 +516,15 @@ pub fn patches(
     triangles: &[[Corner; 3]],
     up: Vec3,
     error: f64,
+    angle: f64,
 ) -> Vec<Patch> {
     let mut found = Vec::new();
     let level = up.normalized();
     for corners in triangles {
         let [a, b, c] = corners;
-        // Next to nothing is the rounding of a normal that is level.
         let share = |normal: Vec3| {
             let share = level.map_or(f64::NAN, |up| normal.dot(up));
-            if share.abs() <= EPS { 0.0 } else { share }
+            if share.abs() <= angle { 0.0 } else { share }
         };
         let shares = corners.map(|corner| (corner.at, share(corner.normal)));
         let across = (b.at - a.at).cross(c.at - a.at);
@@ -748,7 +750,7 @@ mod tests {
         let ball = read(ball(15.0, 1.0)).unwrap();
         let whole = area(&ball);
         for up in [v(0.0, 0.0, 1.0), v(0.3, 0.2, 1.0)] {
-            let got = patches(4, 2, &ball, up, CHORD);
+            let got = patches(4, 2, &ball, up, CHORD, 1e-6);
             assert!(
                 got.iter()
                     .all(|p| (p.face, p.solid, p.error) == (4, 2, CHORD))
@@ -777,12 +779,12 @@ mod tests {
     fn a_corner_exactly_on_the_line_belongs_to_both_sides() {
         let up = v(0.0, 0.0, 1.0);
         let whole = 50.0 * det::sqrt(2.0);
-        let one = patches(0, 0, &[sloped([0.0, -1.0, -1.0])], up, CHORD);
+        let one = patches(0, 0, &[sloped([0.0, -1.0, -1.0])], up, CHORD, 1e-6);
         assert_eq!(one.len(), 1);
         near(patch_area(&one), whole, 1e-9);
         assert!(!faces_along(&one[0], up));
 
-        let two = patches(0, 0, &[sloped([1.0, 0.0, -1.0])], up, CHORD);
+        let two = patches(0, 0, &[sloped([1.0, 0.0, -1.0])], up, CHORD, 1e-6);
         assert_eq!(two.len(), 2);
         for piece in &two {
             near(patch_area([piece]), 0.5 * whole, 1e-9);
@@ -858,7 +860,7 @@ mod tests {
         };
         // Its corners run the other way round than its normals say.
         let triangle = [at(0.0, 0.0), at(10.0, 0.0), at(0.0, 10.0)];
-        let got = patches(0, 0, &[triangle], up, CHORD);
+        let got = patches(0, 0, &[triangle], up, CHORD, 1e-6);
         assert_eq!(got.len(), 1);
         near(patch_area(&got), 50.0, 1e-9);
         assert!(is_wall(&got[0].shape, up, 1e-6));
@@ -1077,26 +1079,36 @@ mod tests {
         assert!(got.is_none() && used <= 9 + 5 + 4 + 4 * 5000, "{used}");
     }
 
-    /// A turned part's upright wall has normals that are level but for rounding.
+    /// An upright wall has normals that are level but for rounding, and the caller says what is.
     #[test]
-    fn a_normal_level_but_for_rounding_faces_neither_way() {
-        let at = |x: f64, z: f64, noise: f64| Corner {
-            at: v(x, 0.0, z),
-            normal: v(0.0, 1.0, noise),
+    fn a_normal_level_within_the_angle_faces_neither_way() {
+        let triangle = |noise: f64| {
+            let at = |x: f64, z: f64, noise: f64| Corner {
+                at: v(x, 0.0, z),
+                normal: v(0.0, 1.0, noise),
+            };
+            [
+                at(0.0, 0.0, noise),
+                at(10.0, 0.0, -noise),
+                at(0.0, 10.0, 0.9 * noise),
+            ]
         };
-        let triangle = [
-            at(0.0, 0.0, 1e-16),
-            at(10.0, 0.0, -1e-16),
-            at(0.0, 10.0, 2e-16),
-        ];
         // However long the direction is.
         for up in [v(0.0, 0.0, 1.0), v(0.0, 0.0, 1e12)] {
-            let got = patches(0, 0, &[triangle], up, CHORD);
-            assert_eq!(got.len(), 1);
-            let Shape::Piece { faces, .. } = got[0].shape else {
-                panic!("no piece")
-            };
-            assert!(faces.dist(v(0.0, 1.0, 0.0)) < 1e-12, "{faces:?}");
+            for (noise, angle, level) in [
+                (1e-16, 1e-6, true),
+                (0.9e-6, 1e-6, true),
+                (0.9e-6, 1e-7, false),
+                (1.1e-6, 1e-6, false),
+            ] {
+                let got = patches(0, 0, &[triangle(noise)], up, CHORD, angle);
+                let sides = |p: &Patch| match p.shape {
+                    Shape::Piece { faces, .. } => faces.dist(v(0.0, 1.0, 0.0)) < 1e-12,
+                    _ => panic!("no piece"),
+                };
+                assert_eq!(got.len(), if level { 1 } else { 2 }, "{noise}, {angle}");
+                assert!(got.iter().all(|p| sides(p) == level), "{noise}, {angle}");
+            }
         }
     }
 
@@ -1135,7 +1147,7 @@ mod tests {
             (with(|c| c.at.y = 1e200), up, CHORD),
         ];
         for (i, (triangle, along, error)) in cases.into_iter().enumerate() {
-            let got = patches(0, 0, &[triangle], along, error);
+            let got = patches(0, 0, &[triangle], along, error, 1e-6);
             assert!(!got.is_empty(), "case {i} is lost");
             let parts: Vec<Part> = got.into_iter().map(Part::Exact).collect();
             let running = || false;
@@ -1147,7 +1159,7 @@ mod tests {
 
     /// The areas of a face made of pieces: free along `up`, free the other way, covered.
     fn shaded(face: Face, up: Vec3) -> [f64; 3] {
-        let pieces = patches(0, 0, &read(face).unwrap(), up, CHORD);
+        let pieces = patches(0, 0, &read(face).unwrap(), up, CHORD, 1e-6);
         let parts: Vec<Part> = pieces.into_iter().map(Part::Exact).collect();
         let stopped = || false;
         let got = shade(&parts, up, &tolerances(), &mut Poll::new(&stopped, None)).unwrap();
