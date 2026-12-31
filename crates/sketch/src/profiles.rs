@@ -6215,6 +6215,62 @@ mod tests {
         }
     }
 
+    /// A spline of one piece loops alone only where it closes or crosses itself. Ends 0.05 mm apart are
+    /// apart; where they are 0.005 mm apart it isn't certain (#45052).
+    #[test]
+    fn a_spline_loops_alone_where_it_closes_or_crosses_itself() {
+        let drop_to = |x: f64| vec![(100.0, 0.0), (160.0, 50.0), (160.0, 0.0), (x, 0.0)];
+        for (what, points, may) in [
+            ("open", drop_to(120.0), false),
+            ("nearly closed", drop_to(100.05), false),
+            ("as good as closed", drop_to(100.005), true),
+            ("closed", drop_to(100.0), true),
+            ("closed, of degree 5", raised(&raised(&drop_to(100.0))), true),
+            ("half a turn", vec![(0.0, 0.0), (0.0, 13.3), (20.0, 13.3), (20.0, 0.0)], false),
+            ("open, of degree 5", raised(&raised(&drop_to(120.0))), false),
+            ("open, of degree 2", vec![(0.0, 0.0), (10.0, 20.0), (0.0, 5.0)], false),
+            ("closed, of degree 2", vec![(0.0, 0.0), (10.0, 20.0), (0.0, 0.0)], true),
+            ("crossing itself", vec![(0.0, 0.0), (80.0, 40.0), (-50.0, 40.0), (30.0, 0.0)], true),
+        ] {
+            assert_eq!(with_double_points(&[points], &[]).may_loop_alone(0), may, "{what}");
+        }
+        assert!(with_double_points(&[], &[]).may_loop_alone(0), "no such curve");
+    }
+
+    /// Where a sketch's spline can't loop alone, its regions have the same pieces with `one_wall_loops`
+    /// and without, so an older design loses nothing where that is left out. Splines of any shape, some
+    /// flat, some with their ends together or next to it, alone and closed by a line (#45052).
+    #[test]
+    fn a_spline_that_cannot_loop_alone_makes_the_same_regions_in_an_older_sketch() {
+        let mut seed = 45052_u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            100.0 * ((seed >> 33) as f64 / (1_u64 << 31) as f64) - 50.0
+        };
+        let (mut the_same, mut cut) = (0, 0);
+        for (i, gap) in [0.0, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 2e-3, 5e-3, 1e-2, 0.02, 0.1, f64::NAN].iter().cycle().take(360).enumerate() {
+            let high = if i % 5 == 0 { 0.05 } else { 1.0 };
+            let mut points: Vec<(f64, f64)> = (0..4).map(|_| (random(), high * random())).collect();
+            // As far apart as they come for every other one, and where no gap is given.
+            if i / 12 % 2 == 0 && gap.is_finite() {
+                points[3] = (points[0].0 + gap, points[0].1);
+            }
+            let line = if i / 24 % 2 == 0 { Vec::new() } else { vec![vec![points[3], points[0]]] };
+            let mut sk = with_double_points(std::slice::from_ref(&points), &line);
+            let pieces = |sk: &Sketch| -> Vec<Vec<Seg2>> { find_profiles(sk).iter().map(|p| p.region.outer.segs.clone()).collect() };
+            let now = pieces(&sk);
+            sk.one_wall_loops = true;
+            let before = pieces(&sk);
+            if sk.may_loop_alone(0) {
+                cut += usize::from(now != before);
+            } else {
+                assert_eq!(now, before, "{points:?}");
+                the_same += 1;
+            }
+        }
+        assert!(the_same > 100 && cut > 10, "{the_same} can't loop alone, {cut} were cut");
+    }
+
     /// Only a loop that meets itself at a corner is cut, at 0.5° and more. This one turns by twice
     /// atan(h / 40) where it closes, from and to (0, 0) along (40, h) and (-40, h).
     #[test]
