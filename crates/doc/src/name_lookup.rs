@@ -658,13 +658,15 @@ fn edge_name_rewritten(name: &str, now: &dyn Fn(&str) -> String) -> Option<Strin
             && let Ok(own) = FaceName::parse(&own)
             && own.suffixes.is_empty()
         {
+            // A name of today, not read again: it may hold the very name it stands for.
             face.base = own.base;
             *changed = true;
-        }
-        match &mut face.base {
-            Base::Blend { rounds: Rounds::Edge(edge), .. } => edge.faces.iter_mut().for_each(|face| rename(now, face, changed)),
-            Base::Inner { offsets, .. } => rename(now, offsets, changed),
-            _ => {}
+        } else {
+            match &mut face.base {
+                Base::Blend { rounds: Rounds::Edge(edge), .. } => edge.faces.iter_mut().for_each(|face| rename(now, face, changed)),
+                Base::Inner { offsets, .. } => rename(now, offsets, changed),
+                _ => {}
+            }
         }
         for suffix in &mut face.suffixes {
             if let Suffix::Piece(piece) = suffix {
@@ -689,8 +691,8 @@ fn edge_name_rewritten(name: &str, now: &dyn Fn(&str) -> String) -> Option<Strin
 /// `F9:side:hole#[F2:side:lowOuter]` by which half that is. The merged face answers to the lost name
 /// itself ([`recover_edge_of_merged_face`]), but the names that list it hold only the one it has.
 /// With each lost name written as the name of the face it is part of, where that is one face or
-/// pieces of one, the edge is found as a name of today is. The merged face is more than the one
-/// named, so the saved point must lie on that edge, clear of its ends unless it is a closed one: a
+/// pieces of one, the edge is the only one between faces that answer to it exactly: a rim cut in
+/// two since asks for its edge again. The merged face is more than the one named, so the saved point must lie on that edge, clear of its ends unless it is a closed one: a
 /// drawn hole's rim starts and ends where its circle does, which is where a pick often is.
 fn recover_edge_beside_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
@@ -708,10 +710,15 @@ fn recover_edge_beside_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Opt
         let own = owners.next().filter(|first| owners.all(|other| other == *first));
         own.unwrap_or(whole).to_string()
     };
-    let hit = locate_edge(b, &edge_name_rewritten(name, &part_of)?, near).ok()?;
-    let on_it = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
-    let closed = b.body.topology().edge_vertices(hit.edge).is_some_and(|[start, end]| start == end);
-    (on_it && (closed || clear_of_ends(b, hit.edge, near))).then_some(EdgeHit { edge: hit.edge, point: near, verified: false, on_point: true })
+    let now = edge_name_rewritten(strip_edge_number(name), &part_of)?;
+    let read = WantedEdge::read(&now);
+    let topology = b.body.topology();
+    let answers = |e: &usize| topology.edge_face_pair(*e).and_then(|[p, q]| read.matches(&names, p as usize, q as usize)).is_some_and(exactly);
+    let mut between = (0..topology.edge_count()).filter(answers);
+    let edge = between.next().filter(|_| between.next().is_none())?;
+    let on_it = solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
+    let closed = topology.edge_vertices(edge).is_some_and(|[start, end]| start == end);
+    (on_it && (closed || clear_of_ends(b, edge, near))).then_some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 /// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
@@ -5889,6 +5896,19 @@ mod tests {
     use crate::Operation;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
     use cad_geom::det::DetMath;
+
+    /// A face can answer to a name its own name holds: a round that took in the wall it rounds. The
+    /// name written for the lost one is today's and stays as it is, instead of being read again for
+    /// lost names, which would never end.
+    #[test]
+    fn a_name_that_holds_the_one_it_replaces_is_written_once() {
+        let round = "F4:blend(F1:+x|F1:+z)";
+        let now = |whole: &str| if whole == "F1:+x" { round.to_string() } else { whole.to_string() };
+        let rewritten = |name: &str| edge_name_rewritten(name, &now);
+        assert_eq!(rewritten("F1:+x|F1:+y").as_deref(), Some("F4:blend(F1:+x|F1:+z)|F1:+y"));
+        assert_eq!(rewritten("F1:+y|F2:side#[F1:+x]").as_deref(), Some("F1:+y|F2:side#[F4:blend(F1:+x|F1:+z)]"));
+        assert_eq!(rewritten("F1:+y|F2:side"), None);
+    }
 
     /// Whether a saved pick still finds its face on a body is asked of every hole on a face, of
     /// every body along the timeline: it must not mesh that body.

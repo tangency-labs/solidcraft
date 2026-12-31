@@ -4986,12 +4986,14 @@ fn a_round_on_a_copy_keeps_its_edge_when_a_longer_slot_splits_the_top_as_on_the_
 /// A ring whose outer wall is drawn as two lines, `outer` above and `lowOuter` below by the parameter
 /// `below`, which the round at a boss makes one face. That face is named after either half, by its
 /// size. A hole through both sides of the ring names its pieces after the walls beside them, and a
-/// round on its rim keeps its edge when the wall takes the other half's name (#25455).
+/// round on its rim keeps its edge when the wall takes the other half's name (#25455). A slot under
+/// the hole, made longer than it, cuts the rim in two: the round then asks for its edge again.
 #[test]
 fn a_round_on_a_hole_keeps_its_edge_when_the_merged_wall_beside_it_takes_its_other_name() {
     let ring = |below: &str| {
         let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name": "below", "expression": below}));
+        run(&mut s, "parameters.add", json!({"name": "slot", "expression": "2 mm"}));
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Section"}));
         run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0]], "ids": ["mid"], "construction": true}));
         run(&mut s, "sketch.constraint.coincident", json!({"a": "mid.start", "b": "origin"}));
@@ -5021,6 +5023,8 @@ fn a_round_on_a_hole_keeps_its_edge_when_the_merged_wall_beside_it_takes_its_oth
         run(&mut s, "solid.box", json!({"corner": [47, -9, -30], "length": 11, "width": 18, "height": 60, "operation": "join"}));
         let foot = (50.0f64 * 50.0 - 9.0 * 9.0).sqrt();
         run(&mut s, "solid.fillet", json!({"edges": [[foot, 9, 8], [foot, -9, 8]], "radius": 2}));
+        let slot = json!({"corner": [-60, -0.5, "-slot"], "length": 20, "width": 1, "height": "2*slot", "operation": "cut"});
+        run(&mut s, "solid.box", slot);
         // The rim starts and ends at the point picked on it, where its circle does.
         run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Hole"}));
         run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 3}));
@@ -5038,5 +5042,7 @@ fn a_round_on_a_hole_keeps_its_edge_when_the_merged_wall_beside_it_takes_its_oth
         assert_eq!(error(&s, "Rim"), None, "{from} to {to}");
         let want = volume_of(&ring(to), "Ring");
         assert!(has_volume(&s, "Ring", want), "{from} to {to}: {} {want}", volume_of(&s, "Ring"));
+        run(&mut s, "parameters.change", json!({"name": "slot", "expression": "5 mm"}));
+        assert!(reselect(&s, "Rim").is_some(), "{from} to {to}: {:?}", error(&s, "Rim"));
     }
 }
