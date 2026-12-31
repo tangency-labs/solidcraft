@@ -3789,28 +3789,10 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
         .bodies
         .iter()
         .filter_map(|body| {
-            let (positions, triangles) = body.body.triangle_mesh()?;
             if !linked(body) {
                 return None;
             }
-            let mesh = MeshData {
-                name: body.name.clone(),
-                positions: positions.iter().flat_map(|point| [point.x, point.y, point.z]).collect(),
-                triangles: triangles.iter().flatten().copied().collect(),
-                color: part.doc.body_color(body),
-                corner_normals: body
-                    .body
-                    .triangle_corner_normals()
-                    .unwrap_or_default()
-                    .iter()
-                    .flatten()
-                    .flat_map(|normal| [normal.x, normal.y, normal.z])
-                    .collect(),
-                // The placed body's diagonals name the same vertices as its triangles, so the
-                // link keeps them and the copy draws the same edges (#26924).
-                fan_diagonals: body.body.fan_diagonals().unwrap_or_default().iter().flat_map(|d| d.iter().copied()).collect(),
-            };
-            Some((body, mesh))
+            Some((body, super::file::mesh_body_data(&body.name, &body.body, part.doc.body_color(body))?))
         })
         .unzip();
     // Each kept solid and mesh body's component and the frame that takes it from where the design

@@ -5602,6 +5602,24 @@ fn placed_copy(
     cad_geom::placed_copy::mesh_is_placed_copy(shown_mesh, mesh, &placement).then_some(solidcraft_io::PreviewInstance { of, placement })
 }
 
+/// Mesh body `body` as mesh data under `name`: its own indexed triangles, not a display mesh, which
+/// repeats shared vertices and has made-up normals even where the source has none. `None` for a
+/// body that is no mesh.
+pub(super) fn mesh_body_data(name: &str, body: &solidcraft_kernel::Body, color: Option<[f32; 3]>) -> Option<solidcraft_doc::MeshData> {
+    let (positions, triangles) = body.triangle_mesh()?;
+    let normals = body.triangle_corner_normals().unwrap_or_default();
+    Some(solidcraft_doc::MeshData {
+        name: name.to_string(),
+        positions: positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+        triangles: triangles.iter().flatten().copied().collect(),
+        color,
+        corner_normals: normals.iter().flatten().flat_map(|n| [n.x, n.y, n.z]).collect(),
+        // The diagonals name the same vertices as the triangles, so the copy draws the same
+        // edges (#26924).
+        fan_diagonals: body.fan_diagonals().unwrap_or_default().iter().flatten().copied().collect(),
+    })
+}
+
 /// `body`'s mesh `mesh`, in the design's coordinates, as mesh data with the body's name and colour.
 pub(super) fn mesh_data(doc: &Document, body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> solidcraft_doc::MeshData {
     solidcraft_doc::MeshData {

@@ -598,3 +598,53 @@ fn a_solid_and_a_closed_surface_from_another_design_keep_their_names() {
     let volume = solidcraft_kernel::measure(&block.body).unwrap().volume;
     assert!((volume - 8000.0).abs() < 1e-6, "{volume}: {kinds:?}");
 }
+
+/// A mesh body copied in another design pastes as a mesh body, alone and beside a solid, where it
+/// is in the world and looking as it did, in one step to undo. It made the whole paste fail (#45776).
+#[test]
+fn a_mesh_body_from_another_design_pastes_as_a_mesh_body() {
+    let dir = crate::tests::Folder::new("paste-mesh");
+    let path = dir.path("wedge.obj");
+    // A wedge 9 x 7 x 5: volume 9 * 7 * 5 / 2 = 157.5.
+    std::fs::write(&path, "v 0 0 0\nv 9 0 0\nv 9 7 0\nv 0 7 0\nv 0 0 5\nv 0 7 5\nf 1 4 3 2\nf 1 5 6 4\nf 2 3 6 5\nf 1 2 5\nf 4 6 3\n").unwrap();
+    let mut source = design("Scan");
+    let mesh = run(&mut source, "file.insert_mesh", json!({"path": path, "units": "mm"}))["bodies"][0].as_str().unwrap().to_string();
+    run(&mut source, "solid.box", json!({"length": 20, "width": 14, "height": 6, "corner": [30, 0, 0], "body_name": "Block"}));
+    run(&mut source, "appearance.assign", json!({"bodies": [mesh], "color": "#abcdef"}));
+    let was = source.world_state().unwrap().body(&mesh).unwrap().mesh().bounds();
+    let diagonals = source.world_state().unwrap().body(&mesh).unwrap().body.fan_diagonals().map(<[_]>::len);
+
+    for bodies in [vec![mesh.clone()], vec![mesh.clone(), "Block".to_string()]] {
+        let mut s = design("Frame");
+        // The target has a component that stands elsewhere: the bodies keep their world places.
+        let (_, at) = created(&mut s, "Holder");
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [0, 100, 0], "capture": true}));
+        let holder = s.doc.components.iter().find(|c| c.name == "Holder").unwrap().id;
+        s.foreign_copy = ForeignCopy::of(&source, bodies.clone(), Vec::new()).ok().map(Arc::new);
+        let (undo, before) = (s.undo.len(), s.doc.features.len());
+        let out = run(&mut s, "component.paste_from_design", json!({"component": holder}));
+        assert_eq!(out["bodies"], json!(bodies));
+        assert_eq!(out["features"].as_array().unwrap().len(), bodies.len(), "a feature for each kind: {out}");
+        assert_eq!(out["feature"], out["features"][0]);
+        assert_eq!(s.undo.len(), undo + 1, "one step");
+        let world = s.world_state().unwrap();
+        let pasted = world.body(&mesh).unwrap();
+        assert!(pasted.body.is_mesh());
+        assert_eq!(pasted.body.fan_diagonals().map(<[_]>::len), diagonals);
+        let is = pasted.mesh().bounds();
+        assert!(was.min.dist(is.min) < 1e-9 && was.max.dist(is.max) < 1e-9, "{was:?} vs {is:?}");
+        assert!((solidcraft_kernel::measure(&pasted.body).unwrap().volume - 157.5).abs() < 1e-6);
+        assert_eq!(s.doc.appearances.bodies.get(&mesh).map(|look| look.color), Some([0xab, 0xcd, 0xef]));
+        if bodies.len() == 2 {
+            let block = world.body("Block").unwrap();
+            assert!(!block.body.is_mesh());
+            assert!((solidcraft_kernel::measure(&block.body).unwrap().volume - 1680.0).abs() < 1e-6);
+        }
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(reopened.features.len(), before + bodies.len());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.features.len(), before);
+    }
+}
