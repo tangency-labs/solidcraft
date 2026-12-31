@@ -138,7 +138,7 @@ impl HeldCell {
                     let (record, not_kept) = match solidcraft_smlib::stop::unstoppable(ask) {
                         Ok(out) => (out.record, Vec::new()),
                         // Read once for all who ask, so not under the token of the one asking first.
-                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                        Err(none) if matches!(none.kind(), solidcraft_kernel_api::BackendError::Unsupported(_)) => {
                             unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
                                 .ok_or_else(|| crate::KernelError::from(none))?
                         }
@@ -1352,7 +1352,9 @@ mod tests {
         for p in points {
             let want = drilled.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f));
             assert_eq!(refusing.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f)), want, "{p:?}: the record answers");
+            assert_eq!(refusing.nearest_face(p), drilled.nearest_face(p), "{p:?}: the record's nearest face");
         }
+        assert_eq!(refusing.nearest_distances(&points), drilled.nearest_distances(&points), "the record's distances");
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
     }
 
@@ -1431,7 +1433,7 @@ mod tests {
             assert_eq!(made, answers_to.is_finite(), "answers_to {answers_to}: {:?}", record_reads().sites);
             // The nearest face however far, all points together and each alone (#44782).
             let nearest: Vec<Option<(f64, usize)>> = pts.iter().map(|p| held.nearest_face(*p)).collect();
-            assert_eq!(held.nearest_faces(&pts), nearest, "answers_to {answers_to}");
+            assert_eq!(held.nearest_face_each(&pts), nearest, "answers_to {answers_to}");
             assert!(nearest.iter().all(Option::is_some), "answers_to {answers_to}");
         }
     }

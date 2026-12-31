@@ -605,6 +605,15 @@ fn a_body_keeps_its_faces_boxes_between_questions_until_it_moves() {
     };
     ask(0.0);
     assert_eq!(b.face_boxes_made(), 6);
+    // the search for the nearest face reads the same boxes, asked together or a point at a time
+    let farthest = Some(1000.0);
+    let (first, own) = b.copy_with_order(&order).unwrap();
+    let nearest = first.nearest_faces(&own, &points, farthest).unwrap();
+    assert_eq!(b.nearest_faces(&order, &points, farthest).unwrap(), nearest);
+    for (p, near) in points.into_iter().zip(nearest) {
+        assert_eq!(b.nearest_faces(&order, &[p], farthest).unwrap(), [near]);
+    }
+    assert_eq!(b.face_boxes_made(), 6);
     b.transform(&[
         [1.0, 0.0, 0.0, 0.0],
         [0.0, 1.0, 0.0, 0.0],

@@ -1042,6 +1042,25 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
     }
 }
 
+/// A wall 80 long and 16 high on an 85 long plate, its front sloping down to the plate's top corner. The
+/// run from each end of the chain was found a hair inside the curve and laid off from the end, which
+/// left a step about 0.01 mm high in the wall's outline there, and drafts from about 5.6° (less on a
+/// thicker plate) were refused: "an edge of its offset closes to nothing".
+#[test]
+fn rib_draft_on_a_wall_that_slopes_down_to_a_plate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 85, "width": 14, "height": 8, "corner": [0, 0, -8]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 7, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [80, 16], [40, 16], [0, 0]], "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1", "l2", "l3"], "thickness": 4, "draft": "6 deg"}));
+    // Above the plate: from x = 2.5 z to 80, and 4 - 2 z tan(6°) wide, for z from 0 to 16.
+    let t = 6.0_f64.to_radians().det_tan();
+    let wall = 3840.0 - 20480.0 * t + 20480.0 * t / 3.0;
+    let expected = 85.0 * 14.0 * 8.0 + wall;
+    assert!(rel(volume(&mut s), expected) < 1e-7, "{} for {expected}", volume(&mut s));
+}
+
 #[test]
 fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
     for (command, curve) in [
@@ -2658,6 +2677,26 @@ fn a_mirrored_wall_along_the_normal_goes_to_the_side_the_wall_took() {
     }
 }
 
+/// A wall along the normal with its thickness on one side of its line (#31936) keeps both sides in
+/// its mirrored copy: the copy goes up to the same plate (#37240), and stands on the mirror image
+/// of the wall's side of the line. The line runs along y = 0 and the mirror plane is YZ, so both
+/// walls are on the same side in y, side 1 where y is positive. Each adds 400 mm3 to the 20000.
+#[test]
+fn a_mirrored_wall_along_the_normal_keeps_its_thickness_side() {
+    for command in ["solid.rib", "solid.web"] {
+        for (side, filled) in [("side1", 1.0), ("side2", -1.0)] {
+            let mut s = normal_wall_between_plates(command, &json!({"thickness_side": side}));
+            run(&mut s, "solid.mirror", json!({"plane": "YZ", "features": ["Wall"]}));
+            assert!(rel(body_volume(&s, "Low"), 20000.0) < 1e-7, "{command} {side}: {}", body_volume(&s, "Low"));
+            assert!(rel(body_volume(&s, "High"), 20800.0) < 1e-7, "{command} {side}: {}", body_volume(&s, "High"));
+            for x in [-20.0, 20.0] {
+                assert!(in_body(&s, "High", [x, filled, 5.0]), "{command} {side}: no wall at x {x}");
+                assert!(!in_body(&s, "High", [x, -filled, 5.0]), "{command} {side}: a wall on the wrong side at x {x}");
+            }
+        }
+    }
+}
+
 #[test]
 fn mirrored_root_fillets_stay_on_the_plate_the_wall_chose() {
     for command in ["solid.rib", "solid.web"] {
@@ -3815,6 +3854,82 @@ fn emboss_on_a_face_refuses_a_profile_off_it_and_leaves_the_design() {
     assert_eq!(volume(&mut s), v);
 }
 
+/// #21567: a sketch on the side of a cone is raised, and sunk while the floor of the cut still
+/// reaches under all of the sketch. Sunk deeper, the refusal says that the floor is too small for
+/// the sketch, not that the sketch is off the face; so does a raised sketch in a cone-shaped hole
+/// about its top. A profile beside the cone is off the face, and keeps the refusal it had.
+#[test]
+fn an_emboss_on_a_cone_whose_floor_or_top_is_too_small_for_the_sketch_says_so() {
+    // The cone's radius is 30 at z = 0 and 15 at z = 40: r(z) = 30 - 0.375 z, its side leaning
+    // from the axis by the angle whose cosine is 40 / sqrt(40^2 + 15^2). The side offset by d
+    // along its normal is the cone of radius r(z) + d / cos. The sketch faces the side from +x,
+    // and its rectangle, |y| <= 20 and 18 <= z <= 22, is on the face: the cone's radius there is
+    // 23.25 to 21.75. Projected along x, the floor d under the face reaches under the rectangle
+    // while 21.75 - d / cos >= 20, so up to d = 1.75 cos = 1.6386; the same holds for the top
+    // d over the face of a hole of that shape.
+    let (slope, cos) = (0.375, 40.0 / 1825f64.sqrt());
+    let sketched = |hole: bool, profiles: &[[f64; 2]]| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 40, "corner": [-40, -40, 0], "body_name": "Part"}));
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "operation": "cut"}));
+        } else {
+            run(&mut s, "solid.cone", json!({"diameter": 60, "top_diameter": 30, "height": 40, "body_name": "Part"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 20], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
+        for [y0, y1] in profiles {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [y0, -2], "p1": [y1, 2]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let emboss = |mode: &str, depth: f64| json!({"sketch": "Label", "profiles": "all", "depth": depth, "mode": mode, "face": [22.5, 0, 20], "targets": ["Part"]});
+    // Along x over the rectangle, the volume between the cone and its offset by d.
+    let between = |d: f64| {
+        volume_between([-20.0, 20.0], [18.0, 22.0], 400, |y, z| {
+            let x = |r: f64| (r * r - y * y).max(0.0).sqrt();
+            (x(30.0 - slope * z + d / cos) - x(30.0 - slope * z)).abs()
+        })
+    };
+    // On the cone the raised shape lies outside the face and the cut inside it; in the hole the
+    // raised shape lies inside the hole's face, as the cone's cut does.
+    for (hole, mode, depth, offset, sign) in
+        [(false, "emboss", 1.0, 1.0, 1.0), (false, "deboss", 1.0, -1.0, -1.0), (false, "deboss", 1.5, -1.5, -1.0), (true, "emboss", 1.0, -1.0, 1.0)]
+    {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let before = body_volume(&s, "Part");
+        run(&mut s, "solid.emboss", emboss(mode, depth));
+        let (change, want) = ((body_volume(&s, "Part") - before) * sign, between(offset));
+        assert!(rel(change, want) < 1e-4, "hole={hole} {mode} {depth}: {change} mm3, want {want}");
+    }
+    // 1.8 is past 1.6386: the sketch is on the face, and the refusal says what it does not fit.
+    // The refused command leaves the design as it was.
+    let fix = "Either make the depth smaller or scale the sketch down";
+    let on = "emboss: the sketch is on the selected target face, but at this depth the";
+    let floor = format!("{on} floor of the cut is too small for the sketch. {fix}");
+    let top = format!("{on} top of the raised shape is too small for the sketch. {fix}");
+    for (hole, mode, why, past) in [(false, "deboss", &floor, "floor"), (true, "emboss", &top, "top")] {
+        let mut s = sketched(hole, &[[-20.0, 20.0]]);
+        let (saved, v) = (s.doc.to_json(), volume(&mut s));
+        let e = s.execute("solid.emboss", &emboss(mode, 1.8)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{why} (profile 1 of 1 runs past the {past}: a profile at (0, 0))")), "hole={hole}: {e}");
+        assert!(!e.contains("not fitting") && !e.contains("off it"), "hole={hole}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "hole={hole}");
+        assert_eq!(volume(&mut s), v, "hole={hole}");
+    }
+    // A rectangle beside the cone, y from 32 to 38 past its radius of 30, is off the face at any
+    // depth. With the rectangle that is on the face, the refusal names only the one that is off it.
+    let off = "emboss: the sketch is not fitting the selected target face. Either scale the face up or the sketch down";
+    for depth in [1.0, 1.8] {
+        let mut s = sketched(false, &[[32.0, 38.0]]);
+        let e = s.execute("solid.emboss", &emboss("deboss", depth)).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("{off} (profile 1 of 1 lies off it: a profile at (35, 0))")), "{depth}: {e}");
+    }
+    let mut s = sketched(false, &[[-20.0, 20.0], [32.0, 38.0]]);
+    let e = s.execute("solid.emboss", &emboss("deboss", 1.8)).unwrap_err().to_string();
+    assert!(e.ends_with(&format!("{off} (profile 2 of 2 lies off it: a profile at (35, 0))")), "{e}");
+}
+
 /// #38825: a refused emboss names the text whose letters lie off the face, once, and where it
 /// stands in its sketch, also when the emboss moves the profiles.
 #[test]
@@ -4627,6 +4742,49 @@ fn cylinder_deboss_is_connected_a_circle_wraps_and_a_profile_past_the_wall_fails
     assert!(error.contains("past an end face"), "{error}");
     assert_eq!(bad.doc.to_json(), saved);
     assert_eq!(exact_cylinder_volume(&bad), v);
+}
+
+/// #30309: a profile as wide as the cylinder's circumference with one curved edge does not close
+/// into a ring. The refusal says so and what to change, and leaves the design as it was; the same
+/// profile with four straight edges sinks a ring groove 2 deep and 10 tall into the wall of radius
+/// 25, which removes π (25² - 23²) × 10.
+#[test]
+fn cylinder_deboss_of_a_full_turn_profile_with_a_curved_edge_says_what_to_change() {
+    use std::f64::consts::PI;
+    let half = 25.0 * PI;
+    let wall = |draw: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,0],"axis":[0,0,1],"radius":25,"height":40,"body_name":"Wall"}));
+        run(&mut s, "sketch.create", json!({"plane":"XZ","offset":"25","name":"Band"}));
+        draw(&mut s);
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let deboss = json!({"sketch":"Band","mode":"deboss","depth":"2 mm","targets":["Wall"],"profiles":[0],"face":[0,25,10]});
+    let cylinder = PI * 25.0 * 25.0 * 40.0;
+
+    let mut curved = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5]]}));
+        run(s, "sketch.arc.three_point", json!({"start":[half,-5],"end":[-half,-5],"through":[0,-3]}));
+        run(s, "sketch.line", json!({"points":[[-half,-5],[-half,-15]]}));
+    });
+    let saved = curved.doc.to_json();
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+    let error = curved.execute("solid.emboss", &deboss).unwrap_err().to_string();
+    assert!(error.contains("a profile that wraps a full turn cannot have a curved edge yet"), "{error}");
+    assert!(error.contains("give it straight edges, two round the wall and two along the axis"), "{error}");
+    assert!(error.contains("or make it narrower than the wall's circumference"), "{error}");
+    assert!(!error.contains("closing cleanly"), "{error}");
+    assert_eq!(curved.doc.to_json(), saved);
+    assert!(rel(body_volume(&curved, "Wall"), cylinder) < 1e-9, "{}", body_volume(&curved, "Wall"));
+
+    let mut straight = wall(&|s| {
+        run(s, "sketch.line", json!({"points":[[-half,-15],[half,-15],[half,-5],[-half,-5],[-half,-15]]}));
+    });
+    run(&mut straight, "solid.emboss", deboss.clone());
+    let groove = PI * (25.0 * 25.0 - 23.0 * 23.0) * 10.0;
+    assert!(rel(body_volume(&straight, "Wall"), cylinder - groove) < 1e-9, "{} vs {}", body_volume(&straight, "Wall"), cylinder - groove);
+    assert_eq!(straight.model.state().body("Wall").unwrap().body.shell_count(), 1);
 }
 
 #[test]
@@ -15826,6 +15984,306 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         let v = rib(&three, &curves, along.clone());
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
+}
+
+/// #31936: `thickness_side` places a Rib or Web's thickness centred (default), on side 1, or on
+/// side 2 for both `direction: normal` and `direction: in_plane`, persists on save/reopen, and
+/// leaves default (`center`) ribs unchanged.
+#[test]
+fn rib_and_web_thickness_side_places_wall_on_one_side_of_curve_or_plane() {
+    use solidcraft_kernel::PointClass;
+
+    // Helper: 100x100x10 plate (100,000 mm^3) + XY sketch at z=20 with line (10,35)->(90,35).
+    let run_normal = |cmd: &str, side: Option<&str>, whole_curves: bool| -> (Session, f64) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "RibLine"}));
+        let c = run(&mut s, "sketch.line", json!({"points": [[10, 35], [90, 35]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({
+            "sketch": "RibLine",
+            "curves": [c],
+            "thickness": 5,
+            "direction": "normal",
+            "depth": 10,
+            "whole_curves": whole_curves,
+            "name": "Rib1",
+        });
+        if let Some(side) = side {
+            params["thickness_side"] = json!(side);
+        }
+        run(&mut s, cmd, params);
+        let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        (s, vol)
+    };
+
+    let classify = |s: &Session, p: Vec3| s.model.state().body("Plate").unwrap().body.classify_point(p).unwrap();
+
+    for whole_curves in [true, false] {
+        // Default (center): wall spans y in [32.5, 37.5] at z = 15.
+        let (s_ctr, v_ctr) = run_normal("solid.rib", None, whole_curves);
+        assert!((v_ctr - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_ctr}");
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 35.0, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 38.5, 15.0)), PointClass::Outside);
+        assert_eq!(classify(&s_ctr, Vec3::new(50.0, 31.5, 15.0)), PointClass::Outside);
+        let saved_ctr = serde_json::to_value(s_ctr.doc.find_feature("Rib1").unwrap()).unwrap();
+        assert!(saved_ctr.get("thickness_side").is_none(), "default center omitted: {saved_ctr}");
+
+        // Side 1 (`side1` / `one_side`): wall spans y in [35, 40] (line is y=35 face).
+        let (s_s1, v_s1) = run_normal("solid.rib", Some("side1"), whole_curves);
+        assert!((v_s1 - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_s1}");
+        assert_eq!(classify(&s_s1, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_s1, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside);
+        let saved_s1 = serde_json::to_value(s_s1.doc.find_feature("Rib1").unwrap()).unwrap();
+        assert_eq!(saved_s1["thickness_side"], json!("side1"));
+
+        // Side 2 (`side2` / `other_side`): wall spans y in [30, 35] (line is y=35 face).
+        let (s_s2, v_s2) = run_normal("solid.rib", Some("other_side"), whole_curves);
+        assert!((v_s2 - 104_000.0).abs() < 1e-2, "whole={whole_curves} vol={v_s2}");
+        assert_eq!(classify(&s_s2, Vec3::new(50.0, 32.5, 15.0)), PointClass::Inside);
+        assert_eq!(classify(&s_s2, Vec3::new(50.0, 37.5, 15.0)), PointClass::Outside);
+    }
+
+    // `solid.web` honours `thickness_side` identically, and `"symmetric"` is accepted as centered.
+    let (s_web, v_web) = run_normal("solid.web", Some("one_side"), true);
+    assert!((v_web - 104_000.0).abs() < 1e-2, "web vol={v_web}");
+    assert_eq!(classify(&s_web, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside);
+    assert_eq!(classify(&s_web, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside);
+    let (s_sym, v_sym) = run_normal("solid.rib", Some("symmetric"), true);
+    assert!((v_sym - 104_000.0).abs() < 1e-2, "symmetric vol={v_sym}");
+    assert_eq!(classify(&s_sym, Vec3::new(50.0, 35.0, 15.0)), PointClass::Inside);
+
+    // Multi-curve chain where curve 0 is drawn backward from the join with curve 1:
+    // `whole_curves = true` and `whole_curves = false` must place `side1` on the same side.
+    for whole_curves in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Chain"}));
+        let c1 = run(&mut s, "sketch.line", json!({"points": [[50, 35], [10, 35]]}))["curves"][0].clone();
+        let c2 = run(&mut s, "sketch.line", json!({"points": [[50, 35], [90, 35]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({
+                "sketch": "Chain", "curves": [c1, c2], "thickness": 5, "direction": "normal",
+                "thickness_side": "side1", "whole_curves": whole_curves
+            }),
+        );
+        assert_eq!(classify(&s, Vec3::new(50.0, 37.5, 15.0)), PointClass::Inside, "whole={whole_curves}");
+        assert_eq!(classify(&s, Vec3::new(50.0, 32.5, 15.0)), PointClass::Outside, "whole={whole_curves}");
+    }
+
+    // `direction: in_plane` on XZ plane offset to y = 35: thickness goes along plane normal (±Y).
+    let run_in_plane = |side: Option<&str>| -> (Session, Vec3) {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 35, "name": "RibPlane"}));
+        let normal = s.model.state().sketches.last().unwrap().plane.normal();
+        let origin = s.model.state().sketches.last().unwrap().plane.origin;
+        let c = run(&mut s, "sketch.line", json!({"points": [[10, -20], [90, -20]]}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "RibPlane", "curves": [c], "thickness": 5, "direction": "in_plane", "depth": 10});
+        if let Some(side) = side {
+            params["thickness_side"] = json!(side);
+        }
+        run(&mut s, "solid.rib", params);
+        (s, origin + normal)
+    };
+    let (s_ip_s1, _) = run_in_plane(Some("side1"));
+    let (s_ip_s2, _) = run_in_plane(Some("side2"));
+    let plane = s_ip_s1.model.state().sketches.last().unwrap().plane;
+    let p_plus = plane.to_world(cad_values::Vec2::new(50.0, -15.0)) + plane.normal() * 2.5;
+    let p_minus = plane.to_world(cad_values::Vec2::new(50.0, -15.0)) - plane.normal() * 2.5;
+    assert_eq!(classify(&s_ip_s1, p_plus), PointClass::Inside);
+    assert_eq!(classify(&s_ip_s1, p_minus), PointClass::Outside);
+    assert_eq!(classify(&s_ip_s2, p_minus), PointClass::Inside);
+    assert_eq!(classify(&s_ip_s2, p_plus), PointClass::Outside);
+
+    // Invalid `thickness_side` is refused cleanly.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "Bad"}));
+    let c = run(&mut s, "sketch.line", json!({"points": [[10, 35], [90, 35]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let bad_params = json!({"sketch": "Bad", "curves": [c], "thickness": 5, "thickness_side": "sideways"});
+    let err = s.execute("solid.rib", &bad_params).unwrap_err().to_string();
+    assert!(err.contains("unknown thickness side `sideways`"), "{err}");
+}
+
+/// A one-sided wall along the sketch normal stays on its side of the chain whichever way the chain
+/// bends: lines (10,35) to (50,35) to (90,y) bend up at y = 37 and down at y = 34, and `side1` is
+/// above the line in both (#31936). Drawing directions and pick order don't matter beyond the
+/// chain's own, and the sampled wall (`whole_curves: false`) agrees.
+#[test]
+fn a_one_sided_wall_stays_on_its_side_when_the_chain_bends_the_other_way() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    for (y, side, whole, turned) in [37.0, 34.0]
+        .into_iter()
+        .flat_map(|y| ["side1", "side2"].map(|side| (y, side)))
+        .flat_map(|(y, side)| [(true, 0), (true, 1), (true, 2), (true, 3), (false, 0), (false, 3)].map(|(whole, turned)| (y, side, whole, turned)))
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 30, "name": "Bent"}));
+        let mut lines = [[[10.0, 35.0], [50.0, 35.0]], [[50.0, 35.0], [90.0, y]]];
+        for (k, line) in lines.iter_mut().enumerate() {
+            if turned & (1 << k) != 0 {
+                line.reverse();
+            }
+        }
+        let curves = lines.map(|line| run(&mut s, "sketch.line", json!({"points": line}))["curves"][0].clone());
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({"sketch": "Bent", "curves": curves, "thickness": 4, "direction": "normal", "thickness_side": side, "whole_curves": whole}),
+        );
+        let what = format!("y = {y}, {side}, whole = {whole}, turned = {turned}");
+        let body = s.model.state().body("Plate").unwrap().body.clone();
+        // Halfway along each line, 2 mm above and below it.
+        let above = [Vec3::new(30.0, 37.0, 20.0), Vec3::new(70.0, 0.5 * (35.0 + y) + 2.0, 20.0)];
+        let below = [Vec3::new(30.0, 33.0, 20.0), Vec3::new(70.0, 0.5 * (35.0 + y) - 2.0, 20.0)];
+        let (wall, clear) = if side == "side1" { (above, below) } else { (below, above) };
+        assert_eq!(body.classify_points(&wall).unwrap(), [Inside, Inside], "{what}");
+        assert_eq!(body.classify_points(&clear).unwrap(), [Outside, Outside], "{what}");
+        // 20 tall and 4 thick along the 40 mm line and the slanted one, less or more the mitre's
+        // `4² tan(bend / 2)` on the side the chain bends to or from.
+        let bend = (y - 35.0) / 40.0;
+        let half_tan = (1.0 + bend * bend).sqrt() / bend.abs() - 1.0 / bend.abs();
+        let inner = (bend > 0.0) == (side == "side1");
+        let area = 4.0 * (40.0 + 40.0 * (1.0 + bend * bend).sqrt()) + 16.0 * half_tan * if inner { -1.0 } else { 1.0 };
+        assert!(rel(volume(&mut s), 100_000.0 + 20.0 * area) < 1e-6, "{what}: {} vs {}", volume(&mut s), 100_000.0 + 20.0 * area);
+    }
+}
+
+/// A drafted wall with its thickness on one side tapers both its walls, the one on the curve too:
+/// 10 tall, 2 thick at the sketch and `2 * 10 tan 2°` thicker at the plate, along the normal and in
+/// the sketch plane, for a line and for an arc (#31936 with #36499).
+#[test]
+fn a_one_sided_wall_takes_a_draft() {
+    let taper = 2.0_f64.to_radians().det_tan();
+    for side in ["center", "side1", "side2"] {
+        for whole in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[10, 30], [40, 30]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let wall = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_side": side, "whole_curves": whole});
+            run(&mut s, "solid.rib", wall);
+            let expected = 60.0 * 60.0 * 5.0 + 30.0 * 10.0 * (2.0 + 10.0 * taper);
+            assert!(rel(volume(&mut s), expected) < 1e-7, "{side}, whole {whole}: {} vs {expected}", volume(&mut s));
+        }
+        // A quarter arc: its wall is `r² π / 4` between its two radii, whichever side it is on.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [10, 10], "start": [40, 10], "end": [10, 40], "id": "a1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({"sketch": "R", "curves": ["a1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_side": side}),
+        );
+        assert!(s.model.state().body("Plate").unwrap().body.validity().is_empty(), "{side}");
+        // The middle of the wall's thickness is `r` from the centre: 30, or 1 nearer or further.
+        let r = match side {
+            "center" => 30.0,
+            "side1" => 29.0,
+            _ => 31.0,
+        };
+        let expected = 60.0 * 60.0 * 5.0 + r * std::f64::consts::FRAC_PI_2 * 10.0 * (2.0 + 10.0 * taper);
+        assert!(rel(volume(&mut s), expected) < 1e-4, "arc {side}: {} vs {expected}", volume(&mut s));
+    }
+}
+
+/// The mirror of a rib with its wall on one side is the wall's mirror image, whichever side and
+/// direction: an angle bracket mirrored about its middle, y = 30, stays symmetric about it. The
+/// mirror turns an in-plane rib's sketch plane over, and its sides are measured along the
+/// plane's normal (#31936).
+#[test]
+fn a_mirrored_one_sided_rib_is_the_mirror_image() {
+    use solidcraft_kernel::PointClass;
+    // The first rib's wall in y, against its sketch plane at y = 14: the copy's is 60 less it.
+    for side in ["center", "side1", "side2"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Bracket"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 60, "height": 60, "corner": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 14, "name": "Slope"}));
+        let plane = s.model.state().sketches.last().unwrap().plane;
+        let local = |p: Vec3| [(p - plane.origin).dot(plane.x), (p - plane.origin).dot(plane.y)];
+        let ends = [local(Vec3::new(10.0, 14.0, 50.0)), local(Vec3::new(50.0, 14.0, 10.0))];
+        let line = run(&mut s, "sketch.line", json!({"points": ends}))["curves"][0].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.rib",
+            json!({"sketch": "Slope", "curves": [line], "thickness": 4, "direction": "in_plane", "thickness_side": side, "name": "Rib"}),
+        );
+        run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 30, "name": "Middle"}));
+        run(&mut s, "solid.mirror", json!({"features": ["Rib"], "plane": "Middle", "name": "Twin"}));
+        let body = s.model.state().body("Bracket").unwrap().body.clone();
+        let measured = solidcraft_kernel::measure(&body).unwrap();
+        // The base, the upright and two triangles of 40 x 40 / 2, 4 thick.
+        assert!((measured.volume - (36_000.0 + 30_000.0 + 2.0 * 3_200.0)).abs() < 1e-6, "{side}: {}", measured.volume);
+        assert!((measured.centroid.y - 30.0).abs() < 1e-9, "{side}: {:?}", measured.centroid);
+        for off in [-3.0, -1.0, 1.0, 3.0] {
+            let at = |y: f64| body.classify_point(Vec3::new(20.0, y, 20.0)).unwrap();
+            assert_eq!(at(14.0 + off), at(46.0 - off), "{side} at {off}");
+            let filled = match side {
+                "center" => off.abs() < 2.0,
+                "side1" => off * plane.normal().y > 0.0,
+                _ => off * plane.normal().y < 0.0,
+            };
+            assert_eq!(at(14.0 + off) == PointClass::Inside, filled, "{side} at {off}");
+        }
+    }
+}
+
+/// A centred rib whose curves are read whole, with its first curve drawn from its join with the
+/// second (the second runs on from the same point): the wall is the same band, with the same
+/// face names and volume, as main built before the thickness side, which only reorients that
+/// first curve when the wall is not centred (#31936). The names and volume are main's (040be9a512).
+#[test]
+fn a_centred_whole_rib_drawn_from_its_join_keeps_its_wall_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "L"}));
+    let a = run(&mut s, "sketch.line", json!({"points": [[50, 35], [10, 35]]}))["curves"][0].clone();
+    let b = run(&mut s, "sketch.line", json!({"points": [[50, 35], [50, 80]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "L", "curves": [a, b], "thickness": 4, "direction": "normal", "depth": 10, "whole_curves": true, "name": "Rib1"}),
+    );
+    let plate = s.model.state().body("Plate").unwrap().clone();
+    let volume = solidcraft_kernel::measure(&plate.body).unwrap().volume;
+    let mut names: Vec<String> = solidcraft_doc::naming::face_names(&plate).iter().cloned().collect();
+    names.sort();
+    assert!((volume - 103_400.0).abs() < 1e-6, "{volume}");
+    let walls = [Vec3::new(30.0, 33.0, 15.0), Vec3::new(30.0, 37.0, 15.0), Vec3::new(48.0, 60.0, 15.0), Vec3::new(52.0, 60.0, 15.0)];
+    let at = solidcraft_doc::naming::face_names_at(&s.model.state(), &walls);
+    assert_eq!(at, ["F3:wall:l1:left", "F3:wall:l1:right", "F3:wall:l2:left", "F3:wall:l2:right"], "each wall keeps main's name");
+    assert_eq!(
+        names,
+        [
+            "F1:+x",
+            "F1:+y",
+            "F1:+z",
+            "F1:-x",
+            "F1:-y",
+            "F1:-z",
+            "F3:end",
+            "F3:wall:l1:end",
+            "F3:wall:l1:left",
+            "F3:wall:l1:right",
+            "F3:wall:l2:end",
+            "F3:wall:l2:left",
+            "F3:wall:l2:right"
+        ]
+    );
 }
 
 /// Keep circle start points on a loft between two circles of radius 5, 10 apart, the upper sketch

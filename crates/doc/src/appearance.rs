@@ -956,7 +956,7 @@ pub fn face_indices_at(b: &crate::ModelBody, points: &[Vec3]) -> Vec<Option<usiz
         return points.iter().map(|p| face_index_at(b, *p)).collect();
     }
     let reach = pick_tolerance(b);
-    let exact = b.body.nearest_faces(points);
+    let exact = b.body.nearest_face_each(points);
     points.iter().zip(exact).map(|(p, exact)| nearest_face(b, *p, Some(exact)).filter(|(d, _)| *d <= reach).map(|(_, f)| f)).collect()
 }
 

@@ -479,8 +479,8 @@ impl Body {
 
     /// [`Body::nearest_face`] for each of `points`: none (counted) in the stub build.
     #[must_use]
-    pub fn nearest_faces(&self, points: &[Vec3]) -> Vec<Option<(f64, usize)>> {
-        unanswered("Body::nearest_faces", vec![None; points.len()])
+    pub fn nearest_face_each(&self, points: &[Vec3]) -> Vec<Option<(f64, usize)>> {
+        unanswered("Body::nearest_face_each", vec![None; points.len()])
     }
 
     /// How many face boxes the kernel worked out: none in the stub build, which has no kernel.
