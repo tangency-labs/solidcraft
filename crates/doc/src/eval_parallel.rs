@@ -666,6 +666,7 @@ fn eval_component_chain(
                 }
                 track_altered_sheets(&state, &mut next, f, &mut warning);
                 note_join_apart(doc, &state, &next, f, &mut warning);
+                super::split_face_pieces::note_left_out(doc, &state, f, &mut warning);
                 note_cut_cavity(doc, &state, &next, f, &mut warning);
             }
             r.and_then(|()| {

@@ -10346,7 +10346,14 @@ impl Feature {
                         read_bodies.dedup();
                     }
                 }
-                Some(Reads { bodies: read_bodies, ..sketch(s)? })
+                // Where the face its sketch is on was split, its warning names the bodies left out.
+                let (pieces, extra) = split_face_pieces::also_read(doc, self, st);
+                if !pieces.is_empty() {
+                    read_bodies.extend(pieces);
+                    read_bodies.sort_unstable();
+                    read_bodies.dedup();
+                }
+                Some(Reads { bodies: read_bodies, extra, ..sketch(s)? })
             }
             // A loft reads the sketches of its sections, guide rails and centerline, and the bodies
             // it cuts or joins (a new body: none), as an extrude of such sketches does. With an end
@@ -15777,6 +15784,7 @@ impl Model {
                     track_altered_sheets(&state, &mut next, f, &mut warning);
                     settle_saved_sheet(&mut next, f);
                     note_join_apart(doc, &state, &next, f, &mut warning);
+                    split_face_pieces::note_left_out(doc, &state, f, &mut warning);
                     note_cut_cavity(doc, &state, &next, f, &mut warning);
                     note_history_lost(&state, &next, &mut warning);
                 }
@@ -41042,6 +41050,8 @@ mod release;
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+#[path = "eval_split_face_pieces.rs"]
+mod split_face_pieces;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;

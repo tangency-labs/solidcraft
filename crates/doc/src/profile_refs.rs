@@ -1391,18 +1391,17 @@ fn is_face_link(link: &solidcraft_sketch::Link) -> bool {
     link.kind == solidcraft_sketch::LinkKind::Project && matches!(link.source, solidcraft_sketch::LinkSource::Face { .. })
 }
 
-/// The face the projection `link` outlines now, as regions of its curves alone: its outer loop
-/// with its holes. The regions inside its holes are bounded by its curves too, but lie inside its
+/// The face the projection `id` of sketch `sk` (called `name`) outlines, as regions of its curves
+/// alone: its outer loop with its holes. The regions inside its holes are bounded by its curves too, but lie inside its
 /// outer loop, so they are not the face. Its curves stand for the face's edges whatever their
 /// number, kinds and ids after a change rebuilt them. A projection the sketch could not read again
 /// keeps its last outline, and the features built from it say so (`retained_outline_notes`).
-fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_sketch::Profile>> {
-    let sk = &ss.sketch;
+pub(crate) fn face_outline(sk: &solidcraft_sketch::Sketch, name: &str, id: &str) -> Result<Vec<solidcraft_sketch::Profile>> {
     if !sk.link(id).is_some_and(is_face_link) {
-        return Err(DocError::Unknown(format!("projected face {id} in {}", ss.name)));
+        return Err(DocError::Unknown(format!("projected face {id} in {name}")));
     }
     if sk.curves.len() > solidcraft_sketch::MAX_LINK_ENTITIES.saturating_mul(4) {
-        return Err(DocError::Invalid(format!("{} has too many curves to find the projected face in", ss.name)));
+        return Err(DocError::Invalid(format!("{name} has too many curves to find the projected face in")));
     }
     let mut alone = sk.clone();
     let mut own = 0usize;
@@ -1416,7 +1415,7 @@ fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_ske
     }
     let search = solidcraft_sketch::find_profiles_checked(&alone);
     if own == 0 || search.incomplete {
-        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+        return Err(DocError::Invalid(format!("the outline of the face {name} was sketched on makes no profile")));
     }
     let outer: Vec<solidcraft_sketch::Profile> = search
         .profiles
@@ -1429,7 +1428,7 @@ fn linked_face_regions(ss: &SolvedSketch, id: &str) -> Result<Vec<solidcraft_ske
         .map(|(_, profile)| profile.clone())
         .collect();
     if outer.is_empty() {
-        return Err(DocError::Invalid(format!("the outline of the face {} was sketched on makes no profile", ss.name)));
+        return Err(DocError::Invalid(format!("the outline of the face {name} was sketched on makes no profile")));
     }
     Ok(outer)
 }
@@ -1443,7 +1442,7 @@ fn linked_face_indices(ss: &SolvedSketch, links: &[String]) -> Result<Vec<usize>
     }
     let mut faces = Vec::new();
     for id in links {
-        faces.extend(linked_face_regions(ss, id)?);
+        faces.extend(face_outline(&ss.sketch, &ss.name, id)?);
     }
     let indices: Vec<usize> = ss
         .profiles

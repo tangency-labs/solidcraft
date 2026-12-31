@@ -2983,3 +2983,195 @@ fn offset_face_on_an_island_in_a_pocket_leaves_the_floor_round_it_beside_the_kep
     let by_hand = std::f64::consts::PI * (100.0 - 20.0 * root + 4.0 - 1.0 / 3.0);
     assert!((taken - by_hand).abs() < 1e-3, "{taken}, by hand {by_hand}");
 }
+
+/// A plate 60 x 40 x 10 (`Plate`, from Base), and a slot 4 wide over its whole width whose tool starts
+/// at height `from`, x 18 to 22: below 0 it parts the plate into `Plate` (38 x 40 x 10 = 15200) and
+/// `Plate (1)` (18 x 40 x 10 = 7200). `on_face` is what is made on the top face. With `late`, the slot
+/// is put in before it afterwards.
+fn slotted_plate(from: &str, late: bool, on_face: &dyn Fn(&mut Session)) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "at", "expression": "18 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "from", "expression": from}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Base"}));
+    if late {
+        on_face(&mut s);
+        run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    }
+    run(&mut s, "solid.box", json!({"length": 4, "width": 60, "height": 30, "corner": ["at", -10, "from"], "operation": "cut", "name": "Slot"}));
+    if late {
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    } else {
+        on_face(&mut s);
+    }
+    s
+}
+
+/// The whole top face made into `F`, 3 mm high.
+fn raise_top(s: &mut Session, operation: &str) {
+    let distance = if operation == "cut" { -3 } else { 3 };
+    run(s, "solid.extrude", json!({"face": [30, 20, 10], "distance": distance, "operation": operation, "name": "F"}));
+}
+
+/// `F` made from circles of radius 3 round `centers` drawn on the top face.
+fn posts(s: &mut Session, centers: &[[f64; 2]], params: Value) {
+    run(s, "sketch.create", json!({"plane": {"face": [30, 20, 10]}, "name": "S"}));
+    for center in centers {
+        run(s, "sketch.circle.center", json!({"center": center, "radius": 3}));
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", params);
+}
+
+/// `F`'s warning, once every step builds.
+fn note_on_f(s: &mut Session) -> Option<String> {
+    s.refresh();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    s.model.results.iter().find(|r| r.name == "F").unwrap().warning.clone()
+}
+
+/// The volumes of the bodies, by name.
+fn volumes(s: &Session) -> Vec<(String, f64)> {
+    let mut out: Vec<(String, f64)> =
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn assert_volumes(s: &Session, want: &[(&str, f64)]) {
+    let got = volumes(s);
+    let same = got.len() == want.len() && got.iter().zip(want).all(|((a, v), (b, w))| a == b && (v - w).abs() < w * 1e-6);
+    assert!(same, "{got:?} vs {want:?}");
+}
+
+const ONE_LEFT_OUT: &str = "`Plate (1)` is left out: the face this was made on has been split, and part of it is on that body";
+
+#[test]
+fn a_face_extrude_names_the_bodies_a_cut_put_before_it_leaves_out() {
+    // The half without the slot is 38 x 40 = 1520: 3 mm more or less is 4560.
+    for (operation, want) in [
+        ("join", vec![("Plate", 19_760.0), ("Plate (1)", 7_200.0)]),
+        ("cut", vec![("Plate", 10_640.0), ("Plate (1)", 7_200.0)]),
+        ("new", vec![("Body1", 4_560.0), ("Plate", 15_200.0), ("Plate (1)", 7_200.0)]),
+    ] {
+        let mut s = slotted_plate("-5 mm", true, &|s| raise_top(s, operation));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+        assert_volumes(&s, &want);
+        // Saved, opened and computed again.
+        let mut reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(note_on_f(&mut reopened).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+        // Without the slot the face is whole again.
+        run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+        assert_eq!(note_on_f(&mut s), None, "{operation}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": false}));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT), "{operation}");
+    }
+    // A second slot, x 40 to 44, leaves x 22 to 40 under F, and two bodies out, named as the model lists them.
+    let mut s = slotted_plate("-5 mm", true, &|s| raise_top(s, "join"));
+    run(&mut s, "timeline.rollback", json!({"feature": "Slot"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 60, "height": 30, "corner": [40, -10, -5], "operation": "cut", "name": "Slot 2"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    let note = note_on_f(&mut s).unwrap();
+    assert_eq!(note, "`Plate (2)` and `Plate (1)` are left out: the face this was made on has been split, and parts of it are on those bodies");
+    let total: f64 = volumes(&s).iter().map(|(_, v)| v).sum();
+    assert!((total - (52.0 * 400.0 + 18.0 * 40.0 * 3.0)).abs() < 1e-3, "{total}");
+}
+
+#[test]
+fn a_body_left_out_goes_by_the_name_it_has_and_not_by_a_name_like_a_pieces() {
+    let mut s = slotted_plate("-5 mm", true, &|s| raise_top(s, "join"));
+    s.refresh();
+    run(&mut s, "body.rename", json!({"body": "Plate (1)", "name": "Foot"}));
+    let renamed = ONE_LEFT_OUT.replace("Plate (1)", "Foot");
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(renamed.as_str()));
+    // A copy of the whole plate called as a piece would be is none.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Base"}));
+    raise_top(&mut s, "join");
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 100}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_eq!(volumes(&s).len(), 2);
+}
+
+#[test]
+fn what_is_drawn_on_a_face_names_the_split_off_body_it_stands_on() {
+    let post = 45.0 * PI;
+    let both = [[8.0, 20.0], [45.0, 20.0]];
+    // Joined to the plate: the post on the other piece is a body of its own.
+    let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &both, json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_volumes(&s, &[("Plate", 15_200.0 + post), ("Plate (1)", 7_200.0), ("Plate (2)", post)]);
+    // A hole through each half, cut from the plate it names: none in the other piece.
+    let holes = |targets: Value| {
+        slotted_plate("-5 mm", true, &|s| {
+            posts(s, &both, json!({"sketch": "S", "distance": -20, "operation": "cut", "targets": targets, "name": "F"}));
+        })
+    };
+    let mut s = holes(json!(["Plate"]));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_volumes(&s, &[("Plate", 15_200.0 - 2.0 * post), ("Plate (1)", 7_200.0)]);
+    // Naming no body, it cuts both.
+    let mut s = holes(json!([]));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 15_200.0 - 2.0 * post), ("Plate (1)", 7_200.0 - 2.0 * post)]);
+    // Bodies of their own leave nothing out.
+    let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &both, json!({"sketch": "S", "distance": 5, "operation": "new", "name": "F"})));
+    assert_eq!(note_on_f(&mut s), None);
+    // Over the slot, on both pieces (x 17 to 23): joined to the plate alone.
+    let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &[[20.0, 20.0]], json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    // Only up to the other piece's edge (x 18 to 24): it stands on none of it.
+    let mut s = slotted_plate("-5 mm", true, &|s| posts(s, &[[21.0, 20.0]], json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
+    assert_eq!(note_on_f(&mut s), None);
+}
+
+#[test]
+fn an_extrude_leaves_nothing_out_of_a_face_that_was_picked_as_a_piece_or_is_not_split() {
+    // Picked once the plate was in two: the piece is the face.
+    let mut s = slotted_plate("-5 mm", false, &|s| raise_top(s, "join"));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 19_760.0), ("Plate (1)", 7_200.0)]);
+    // Still, with the slot moved to x 25 to 29.
+    run(&mut s, "parameters.change", json!({"name": "at", "expression": "25 mm"}));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 31.0 * 520.0), ("Plate (1)", 10_000.0)]);
+    let both = [[8.0, 20.0], [45.0, 20.0]];
+    let mut s = slotted_plate("-5 mm", false, &|s| posts(s, &both, json!({"sketch": "S", "distance": 5, "operation": "join", "name": "F"})));
+    assert_eq!(note_on_f(&mut s), None);
+    // A slot 2 deep leaves one body, and both parts of its face are raised: 24000 - 320 + 56 x 40 x 3.
+    let mut s = slotted_plate("8 mm", true, &|s| raise_top(s, "join"));
+    assert_eq!(note_on_f(&mut s), None);
+    assert_volumes(&s, &[("Plate", 30_400.0)]);
+    // Made deeper, it parts them.
+    run(&mut s, "parameters.change", json!({"name": "from", "expression": "-5 mm"}));
+    assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+    assert_volumes(&s, &[("Plate", 19_760.0), ("Plate (1)", 7_200.0)]);
+}
+
+#[test]
+fn a_split_off_body_that_is_gone_or_elsewhere_before_the_extrude_is_not_left_out() {
+    let steps: [(&str, Value); 4] = [
+        ("solid.remove", json!({"bodies": ["Plate (1)"], "name": "Step"})),
+        // The slot filled again joins the two.
+        (
+            "solid.box",
+            json!({"length": 4, "width": 40, "height": 10, "corner": [18, 0, 0], "operation": "join", "targets": ["Plate", "Plate (1)"], "name": "Step"}),
+        ),
+        ("solid.move", json!({"bodies": ["Plate (1)"], "translate": [0, 100, 0], "name": "Step"})),
+        ("solid.move", json!({"bodies": ["Plate (1)"], "translate": [0, 0, 5], "name": "Step"})),
+    ];
+    for (command, params) in steps {
+        let mut s = slotted_plate("-5 mm", true, &|s| raise_top(s, "join"));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT));
+        run(&mut s, "timeline.rollback", json!({"feature": "Slot"}));
+        run(&mut s, command, params.clone());
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!(note_on_f(&mut s), None, "{command} {params}");
+        // Each time from what is there, not from what was computed before.
+        run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": true}));
+        assert_eq!(note_on_f(&mut s).as_deref(), Some(ONE_LEFT_OUT), "{command} {params}");
+        run(&mut s, "timeline.suppress", json!({"feature": "Step", "suppressed": false}));
+        assert_eq!(note_on_f(&mut s), None, "{command} {params}");
+    }
+}
