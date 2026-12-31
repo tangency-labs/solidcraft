@@ -9220,9 +9220,10 @@ fn needed_curves_past_their_budget_still_draw_the_same_lines() {
     assert!(gave_up > 0, "no choice ran past its budget");
 }
 
-/// Two curves seen nearly on each other cross again and again within their sag; when they stay
-/// together between every two consecutive crossings only the outermost two cut them, and when
-/// they part once, even three thousand crossings along, every crossing does.
+/// Two curves seen nearly on each other cross again and again within their sag. Of every run of
+/// crossings between which they stay together only the outermost two cut them: when they part
+/// once, two thousand crossings along, the runs before and after it are cut at their own ends.
+/// Curves that part between every two crossings are cut at each.
 #[test]
 fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
     let def = prepare(&cuboid([0.; 3], [1.; 3]), &Options::default()).unwrap();
@@ -9231,17 +9232,17 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
     let defs = [def];
     let ctx = context(&defs, &scene, &view, &Options::default(), &never).unwrap();
     let n = 3 * 1024;
-    // A zigzag 0.001 either side of a straight run, both sampled at every whole x.
-    let zigzag = |apart: Option<usize>| -> C3 {
+    // A zigzag `wide` either side of a straight run, both sampled at every whole x.
+    let zigzag = |wide: f64, apart: Option<usize>| -> C3 {
         C3::Polyline(
             (0..=n)
                 .map(|i| {
                     let y = if Some(i) == apart {
                         1.
                     } else if i % 2 == 0 {
-                        0.001
+                        wide
                     } else {
-                        -0.001
+                        -wide
                     };
                     Vec3::new(i as f64, y, 0.)
                 })
@@ -9275,10 +9276,12 @@ fn a_long_pair_of_crossings_thins_only_when_the_curves_stay_together() {
         tracks.iter().map(|t| t.splits.len()).collect()
     };
     // Together all the way: the outermost two.
-    assert_eq!(splits_of(&zigzag(None)), vec![2, 2]);
-    // Apart once, two long runs in: every crossing (about one per unit) cuts both.
-    let apart = splits_of(&zigzag(Some(2 * 1024 + 7)));
-    assert!(apart.iter().all(|&s| s + 10 >= n), "{apart:?}");
+    assert_eq!(splits_of(&zigzag(0.001, None)), vec![2, 2]);
+    // Apart once, two long runs in: the outermost two of either run.
+    assert_eq!(splits_of(&zigzag(0.001, Some(2 * 1024 + 7))), vec![4, 4]);
+    // Apart between every two crossings, one in each unit: all of them.
+    let weave = splits_of(&zigzag(1., None));
+    assert!(weave.iter().all(|&s| s + 10 >= n), "{weave:?}");
 }
 
 /// A strip 100 wide and 4 thick wound `turns` times round a 600 column, 2600 high, in `steps`

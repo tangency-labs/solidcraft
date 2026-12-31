@@ -26,7 +26,7 @@
 use super::curve::C3;
 use super::surface::{Analytic, S3};
 use super::trim::Trim;
-use super::vec::V3;
+use super::vec::{self, V3};
 use super::CurveAccuracy;
 use crate::math::det;
 use crate::math::Vec3;
@@ -41,6 +41,9 @@ pub(crate) struct Sil {
     /// Parameters of `curve` where it passes from in front to behind on its own surface (see
     /// [`S3::rev_silhouette`]): its visibility can change there with no crossing to cut it at.
     pub turns: Vec<f64>,
+    /// How far `curve` lies off the face besides `acc`, where the outline is one of the face's
+    /// edges ([`outline_on_edge`]); 0 for a traced one.
+    pub off: f64,
 }
 
 /// A strip of a plane where a straight silhouette is suppressed, for example where a cut
@@ -226,6 +229,7 @@ pub(crate) fn silhouettes(
                 acc,
                 ranges: merged,
                 turns,
+                off: 0.,
             });
         }
     };
@@ -618,18 +622,171 @@ pub(crate) fn closest_param(c: &C3, p: Vec3) -> Option<f64> {
     }
 }
 
-/// Zero set of `normal . d` on a chart grid over the face's chart box.
-fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
-    let Some((lo, hi)) = trim.uv_bounds() else {
-        return Vec::new();
-    };
+/// Cells a side of the grid a spline face is contoured on.
+const GRID: usize = 128;
+
+/// A spline face's outline is its border where `normal . d` there is no larger than this part of
+/// its value a grid cell inside: the outline is then less than that part of a cell away, by a face
+/// that runs along `d` there. A round that ends tangent to a wall is so where the wall is seen
+/// along itself: its normal is square to `d` all along that edge, to the 1e-6 it was fitted to.
+const ON_BORDER: f64 = 1e-2;
+
+/// Whether the outline is on the border between a border point, whose `normal . d` is `own`, and
+/// one a cell inside.
+fn on_border(own: f64, inside: f64) -> bool {
+    own.abs() <= ON_BORDER * inside.abs()
+}
+
+/// Counts each border point of the grid of `g` cells a side that has the outline on it
+/// ([`on_border`]) as on the side of zero of the point inside it, so that no curve is traced along
+/// the border through the rounding there. The outline is the face's edge, which [`outline_on_edge`]
+/// gives.
+fn settle_border(vals: &mut [f64], g: usize) {
+    let at = |i: usize, j: usize| j * (g + 1) + i;
+    let inward = |i: usize| i.clamp(1, g - 1);
+    let border = (0..=g).flat_map(|k| [(k, 0), (k, g), (0, k), (g, k)]);
+    let settled: Vec<(usize, f64)> = border
+        .filter_map(|(i, j)| {
+            let own = *vals.get(at(i, j))?;
+            // At a corner the neighbours along either side may be on the outline too.
+            let inside = [(inward(i), j), (i, inward(j)), (inward(i), inward(j))]
+                .into_iter()
+                .filter_map(|(i, j)| vals.get(at(i, j)).copied())
+                .filter(|v| v.is_finite())
+                .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
+            let side = own.abs().max(f64::MIN_POSITIVE).copysign(inside);
+            on_border(own, inside).then_some((at(i, j), side))
+        })
+        .collect();
+    for (k, v) in settled {
+        if let Some(x) = vals.get_mut(k) {
+            *x = v;
+        }
+    }
+}
+
+/// The face's chart box: its trim's, within the surface's domain.
+fn chart_box(s: &S3, trim: &Trim) -> Option<([f64; 2], [f64; 2])> {
+    let (lo, hi) = trim.uv_bounds()?;
     let dom = s.domain();
     let lo = [lo[0].max(dom[0][0]), lo[1].max(dom[1][0])];
     let hi = [hi[0].min(dom[0][1]), hi[1].min(dom[1][1])];
-    if !(hi[0] > lo[0] && hi[1] > lo[1]) {
-        return Vec::new();
+    (hi[0] > lo[0] && hi[1] > lo[1]).then_some((lo, hi))
+}
+
+/// The parameter ranges of the edge `c` of the spline face `s`, along the border of its chart, that
+/// are the face's outline seen along `d` ([`on_border`]), and how far the edge lies from the face
+/// at most where it was looked at.
+/// Where the face closes on itself at the edge they are the outline only if the face turns from
+/// facing along `d` to facing against it there.
+pub(crate) fn outline_on_edge(c: &C3, s: &S3, trim: &Trim, d: Vec3) -> (Vec<[f64; 2]>, f64) {
+    let Some((lo, hi)) = chart_box(s, trim) else {
+        return (Vec::new(), 0.);
+    };
+    let span = [hi[0] - lo[0], hi[1] - lo[1]];
+    let [t0, t1] = c.domain();
+    let at = |i: usize| t0 + (t1 - t0) * i as f64 / GRID as f64;
+    // The side of the chart the edge runs along, to the part of a cell the outline may be from it:
+    // the direction across it and whether it is the end.
+    let near = ON_BORDER / GRID as f64;
+    let on_side = |uv: [f64; 2], (k, end): (usize, bool)| {
+        let side = vec::at(if end { hi } else { lo }, k);
+        (vec::at(uv, k) - side).abs() <= near * vec::at(span, k)
+    };
+    let sides = [(0, false), (0, true), (1, false), (1, true)];
+    let middle = s.inverse(c.at(0.5 * (t0 + t1)), None);
+    let Some((k, end)) = middle.and_then(|uv| sides.into_iter().find(|side| on_side(uv, *side)))
+    else {
+        return (Vec::new(), 0.);
+    };
+    let f = |p: [f64; 2]| s.normal(p).map_or(f64::NAN, |n| n.dot(d));
+    // On the side `end` of the chart at `uv`: `normal . d` a cell inside, if the outline is there.
+    let facing = |mut uv: [f64; 2], end: bool| {
+        let (side, cell) = if end { (hi, -1.) } else { (lo, 1.) };
+        vec::set(&mut uv, k, vec::at(side, k));
+        let own = f(uv);
+        vec::set(
+            &mut uv,
+            k,
+            vec::at(side, k) + cell * vec::at(span, k) / GRID as f64,
+        );
+        let inside = f(uv);
+        on_border(own, inside).then_some(inside)
+    };
+    // The point across the chart, on its other side: the edge's own point where the face closes on
+    // itself there. A face that narrows to nothing towards the edge's end only comes near it.
+    let across = |mut uv: [f64; 2]| {
+        vec::set(&mut uv, k, vec::at(if end { lo } else { hi }, k));
+        uv
+    };
+    let slack = 2. * trim.chord_error + 1e-6 * (1. + (trim.hi - trim.lo).len());
+    let closed = [0.25, 0.5, 0.75].iter().all(|x| {
+        let p = c.at(t0 + (t1 - t0) * x);
+        s.inverse(p, None)
+            .is_some_and(|uv| s.point(across(uv)).dist(p) <= slack)
+    });
+    let off = std::cell::Cell::new(0f64);
+    let is_outline = |t: f64| {
+        let p = c.at(t);
+        let Some(uv) = s.inverse(p, None) else {
+            return false;
+        };
+        let gap = s.point(uv).dist(p);
+        let Some(here) = facing(uv, end).filter(|_| on_side(uv, (k, end))) else {
+            return false;
+        };
+        let turns = || facing(across(uv), !end).is_some_and(|there| (there > 0.) != (here > 0.));
+        let outline = !closed || turns();
+        if outline {
+            off.set(off.get().max(gap));
+        }
+        outline
+    };
+    let on: Vec<bool> = (0..=GRID).map(|i| is_outline(at(i))).collect();
+    let change = |inside: usize, outside: usize| {
+        let (mut a, mut b) = (at(inside), at(outside));
+        for _ in 0..40 {
+            let m = 0.5 * (a + b);
+            if is_outline(m) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        a
+    };
+    let mut out = Vec::new();
+    let mut from = None;
+    for i in 0..=GRID {
+        if on.get(i) != Some(&true) {
+            continue;
+        }
+        let first = *from.get_or_insert(i);
+        if on.get(i + 1) == Some(&true) {
+            continue;
+        }
+        from = None;
+        // An outline that only crosses the edge is on it at one sample at most. One that comes to
+        // the sample beside the edge's end goes on to the end: the point a cell inside the end lies
+        // on another side of the chart, which may be an outline too.
+        if i > first {
+            let a = match first {
+                0 | 1 => t0,
+                _ => change(first, first - 1),
+            };
+            let b = if i + 1 >= GRID { t1 } else { change(i, i + 1) };
+            out.push([a, b]);
+        }
     }
-    let g = 128usize;
+    (out, off.get())
+}
+
+/// Zero set of `normal . d` on a chart grid over the face's chart box.
+fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
+    let Some((lo, hi)) = chart_box(s, trim) else {
+        return Vec::new();
+    };
+    let g = GRID;
     let uv = |i: usize, j: usize| {
         [
             lo[0] + (hi[0] - lo[0]) * i as f64 / g as f64,
@@ -637,10 +794,11 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
         ]
     };
     let f = |p: [f64; 2]| s.normal(p).map_or(f64::NAN, |n| n.dot(d));
-    let vals: Vec<f64> = (0..=g)
+    let mut vals: Vec<f64> = (0..=g)
         .flat_map(|j| (0..=g).map(move |i| (i, j)))
         .map(|(i, j)| f(uv(i, j)))
         .collect();
+    settle_border(&mut vals, g);
     let val = |i: usize, j: usize| vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN);
     let zero = |a: [f64; 2], b: [f64; 2], fa: f64| -> [f64; 2] {
         let (mut lo, mut hi, mut flo) = (a, b, fa);
