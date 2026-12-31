@@ -3167,6 +3167,42 @@ fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<String
     }
 }
 
+/// The separate pieces a body is in. Only a body of several shells can be in more than one.
+fn lump_count(b: &Body) -> usize {
+    if b.shell_count() > 1 { b.lumps().map_or(1, |l| l.len()) } else { 1 }
+}
+
+/// What a flange says when it leaves its body in more pieces than the `had` it found: the bend
+/// reliefs of two set-back flanges cross at a corner and cut it off the base (#44787). Names the
+/// smallest piece's place.
+fn loose_pieces_note(mb: &ModelBody, had: usize) -> Option<String> {
+    let have = lump_count(&mb.body);
+    if have <= had {
+        return None;
+    }
+    let mut boxes: Vec<_> = mb.body.lumps().ok()?.iter().filter_map(|b| b.exact_bounds().ok()).collect();
+    boxes.sort_by(|a, b| a.size().len().total_cmp(&b.size().len()));
+    let at = boxes.first()?.center();
+    Some(format!(
+        "`{}` is left in {have} pieces, one of them loose near ({:.3}, {:.3}, {:.3}), cut off by a bend relief (where the reliefs \
+         of two flanges cross, they take a corner off the base); change a set-back or the relief depth",
+        mb.name, at.x, at.y, at.z
+    ))
+}
+
+/// In place of the kernel's words where a set-back flange would leave the part touching itself along
+/// an edge only: two bend reliefs that just meet at a corner (#44787).
+fn reliefs_meet(e: DocError) -> DocError {
+    match e {
+        DocError::Kernel(kernel::KernelError::Invalid(m)) if m == "sew: bodies touch only along an edge" => DocError::Invalid(
+            "the part would hold on by an edge only: the bend reliefs of two set-back flanges meet at a point at a corner of \
+             the base; change a set-back or the relief depth"
+                .into(),
+        ),
+        e => e,
+    }
+}
+
 /// Why a relief has no junction after the segment that asks for one: the two stretches are one
 /// bend, so the build closes the junction and there is nothing to relieve.
 fn junction_merged_error(k: usize, p: usize, j: usize) -> DocError {
@@ -4132,8 +4168,11 @@ fn sheet_eval_ending(
             // Mirroring the sketch swaps the material side too. A sheet made from surfaces (#6748):
             // each piece pushed out along the normal is a panel of it.
             let name = new_name(st, f, 0);
-            let (sheet, solid) =
+            let (sheet, solid, notes) =
                 crate::SurfaceSheet::contour(&name, &r.name, &rule, &plane, &segs, w, depth, *symmetric, *flip != *reverse, f.id, &drawn)?;
+            for note in notes {
+                append_warning(warning, note);
+            }
             st.bodies.push(new_sheet_body(name, &sheet, solid, f.id));
             st.surface_sheets.push(sheet);
             Ok(())
@@ -4574,7 +4613,17 @@ fn sheet_eval_ending(
                 append_warning(warning, note);
             }
             front.warn_hem_overruns(warning);
-            build_picked(front, st, twice, warning)?;
+            let had = st.body(&before.body).map_or(1, |b| lump_count(&b.body));
+            let set_back = start_setback.is_some() || end_setback.is_some();
+            build_picked(front, st, twice, warning).map_err(|e| if set_back { reliefs_meet(e) } else { e })?;
+            // Reliefs cross only between two flanges, set back: a single one beside a cut may leave
+            // a strip loose as drawn (#37295).
+            if set_back
+                && before.sheet.joints.len() + made.len() >= 2
+                && let Some(note) = st.body(&before.body).and_then(|b| loose_pieces_note(b, had))
+            {
+                append_warning(warning, note);
+            }
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
             }
@@ -5312,11 +5361,13 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
+                    let Ok((kept, origins, parted, ended)) =
+                        crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
                     else {
                         return Ok(Vec::new());
                     };
                     out.set_panel_region(p, kept, origins)?;
+                    out.kept_ends.retain(|end| !ended.contains(end));
                     out.loose.extend(parted.into_iter().map(|region| crate::Loose { panel: p, region }));
                     continue;
                 }
@@ -6277,15 +6328,25 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
             };
             // A lip: the band raised from the rim's own faces, its walls continuing the walls below.
             if !*groove {
-                let b = solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside)?;
-                let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
-                *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
-                return Ok(());
+                match solidcraft_feature_plastic::lip::raise_band(&mb.body, face.0, w, h, *outside) {
+                    Ok(b) => {
+                        let slot = st.bodies.iter_mut().find(|x| x.name == target).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        *slot = ModelBody::traced_new(target.clone(), Traced::step(b, &[&mb.traced()]), slot.feature);
+                        return Ok(());
+                    }
+                    // Along an ellipse or a spline, as a tube cut at a slope has: a body joined on.
+                    Err(kernel::KernelError::Lip(kernel::api::LipRefusal::RimCurve(_))) => {
+                        let band = solidcraft_feature_plastic::lip::rim_band_solid(&mb.body, face.0, w, h, *outside)?;
+                        let tool = band.into_iter().map(|b| crate::lineage::part_tool(b, "lip")).collect();
+                        return apply_traced(doc, st, f, tool, Operation::Join, std::slice::from_ref(&target));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
             // A groove: the band along the chosen edge, inside the rim face, its gap included,
             // cut down from the face.
-            let (plane, band) = solidcraft_feature_plastic::lip::rim_band(&mb.body, face.0, w + g, 0.0, *outside)?;
-            let tool = kernel::extrude(&plane, &[band], -(h + g), 0.0)?.into_iter().map(|b| crate::lineage::part_tool(b, "groove")).collect();
+            let band = solidcraft_feature_plastic::lip::rim_band_solid(&mb.body, face.0, w + g, -(h + g), *outside)?;
+            let tool = band.into_iter().map(|b| crate::lineage::part_tool(b, "groove")).collect();
             apply_traced(doc, st, f, tool, Operation::Cut, std::slice::from_ref(&target))
         }
         FeatureKind::SnapFit { position, direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body } => {
