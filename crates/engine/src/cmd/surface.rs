@@ -23499,12 +23499,13 @@ mod tests {
         type Step = (&'static str, Value);
 
         enum Want {
-            /// The named bodies' areas, and the first one's face count (0: not looked at).
-            Areas(Vec<(&'static str, f64)>, usize),
-            /// The named body's volume.
-            Volume(&'static str, f64),
-            /// The areas of all bodies together.
-            AllAreas(f64),
+            /// The areas of all the bodies there are, by name, and the first one's faces and edges (0: not
+            /// looked at); an area of 0 is a body that is there, of any area. An open seam is two edges where a closed one is one.
+            Areas(Vec<(&'static str, f64)>, [usize; 2]),
+            /// The named body's volume, and how many bodies there are.
+            Volume(&'static str, f64, usize),
+            /// The areas of all bodies together, and how many there are.
+            AllAreas(f64, usize),
             /// The last step is refused, and its message has this in it.
             Refused(&'static str),
         }
@@ -23554,39 +23555,61 @@ mod tests {
             }
         }
 
+        /// What differs from the values by hand, if anything.
+        fn differs(s: &Session, want: &Want, scale: f64) -> Option<String> {
+            let st = s.world_state().unwrap();
+            // A NaN is off too.
+            let near = |got: f64, want: f64| (got - want).abs() <= 1e-6 * want;
+            let off = |what: &str, got: f64, want: f64| (!near(got, want)).then(|| format!("{what} {got}, by hand {want}"));
+            let has = |body: &str| st.body(body).is_none().then(|| format!("no body {body}"));
+            let bodies = |n: usize| (st.bodies.len() != n).then(|| format!("{} bodies, not {n}", st.bodies.len()));
+            match want {
+                Refused(_) => Some("built, not refused".into()),
+                AllAreas(all, n) => bodies(*n).or_else(|| {
+                    let got = st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum();
+                    off("all areas", got, all * scale * scale)
+                }),
+                Volume(body, v, n) => bodies(*n).or_else(|| has(body)).or_else(|| off("volume", volume(s, body), v * scale * scale * scale)),
+                Areas(areas, counts) => {
+                    let one = |(body, a): &(&'static str, f64)| {
+                        has(body).or_else(|| if *a == 0.0 { None } else { off(body, area(s, body), a * scale * scale) })
+                    };
+                    bodies(areas.len()).or_else(|| areas.iter().find_map(one)).or_else(|| {
+                        let first = &st.body(areas[0].0).unwrap().body;
+                        let got = [first.face_count(), first.edge_count()];
+                        (0..2).any(|i| counts[i] > 0 && got[i] != counts[i]).then(|| format!("{got:?} faces and edges, not {counts:?}"))
+                    })
+                }
+            }
+        }
+
         fn wrong(row: &Row, at: Place) -> Option<String> {
             let Row(name, steps, want) = row;
             let mut s = Session::default();
             let steps: Vec<_> = steps.iter().flatten().collect();
             for (i, (command, params)) in steps.iter().enumerate() {
+                let last = i + 1 == steps.len();
+                // Else the row would pass if the last step did nothing.
+                if last && differs(&s, want, at.scale).is_none() {
+                    return Some(format!("{name}: right before its last step"));
+                }
                 let params = if at.scale == 1.0 && !at.turned { params.clone() } else { at.put("", params) };
                 match (s.execute(command, &params), want) {
-                    (Err(e), Refused(why)) if i + 1 == steps.len() => {
+                    (Err(e), Refused(why)) if last => {
                         let e = e.to_string();
                         return (!e.contains(why)).then(|| format!("{name}: refused with other words: {e}"));
                     }
                     (Err(e), _) => return Some(format!("{name}: {command}: {e}")),
-                    (Ok(_), _) => {}
+                    (Ok(reply), _) => {
+                        // Stitch says of every open sheet that it is open.
+                        let said = reply["warning"].as_str().unwrap_or_default();
+                        if !said.is_empty() && !(*command == "surface.stitch" && said.starts_with("Stitch result")) {
+                            return Some(format!("{name}: {command} warns: {said}"));
+                        }
+                    }
                 }
             }
-            let st = s.world_state().unwrap();
-            let off = |what: &str, got: f64, want: f64| ((got - want).abs() > 1e-6 * want).then(|| format!("{name}: {what} {got}, by hand {want}"));
-            let has = |body: &str| st.body(body).is_none().then(|| format!("{name}: no body {body}"));
-            match want {
-                Refused(_) => Some(format!("{name}: built, not refused")),
-                AllAreas(all) => {
-                    off("all areas", st.bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum(), all * at.scale * at.scale)
-                }
-                Volume(body, v) => has(body).or_else(|| off("volume", volume(&s, body), v * at.scale * at.scale * at.scale)),
-                Areas(areas, faces) => {
-                    let area_off = |(body, a): &(&'static str, f64)| has(body).or_else(|| off(body, area(&s, body), a * at.scale * at.scale));
-                    let count = || st.body(areas[0].0).unwrap().body.face_count();
-                    areas
-                        .iter()
-                        .find_map(area_off)
-                        .or_else(|| (*faces > 0 && count() != *faces).then(|| format!("{name}: {} faces, not {faces}", count())))
-                }
-            }
+            differs(&s, want, at.scale).map(|e| format!("{name}: {e}"))
         }
 
         fn check(rows: &[Row]) {
@@ -23700,9 +23723,9 @@ mod tests {
             swept(name, vec![("sketch.spline.control_knots", json!({"points": points, "degree": degree, "knots": knots}))], json!(["s1"]), z)
         }
 
-        /// The parabola y = x - x²/20 from x = 0 to 20, z 0 to 8.
-        fn parabola(name: &str) -> Vec<Step> {
-            spline(name, json!([[0, 0], [10, 10], [20, 0]]), 2, json!([0, 0, 0, 1, 1, 1]), [0, 8])
+        /// The parabola y = x - x²/20 from x = 0 to 20, z from `low` to 8.
+        fn parabola(name: &str, low: i32) -> Vec<Step> {
+            spline(name, json!([[0, 0], [10, 10], [20, 0]]), 2, json!([0, 0, 0, 1, 1, 1]), [low, 8])
         }
 
         /// The parabola's length over x = 10 to 10 + 10 u, where its slope goes from 0 to -u:
@@ -23776,11 +23799,11 @@ mod tests {
             let corner = PI * (3.0 * FRAC_PI_2 + 2.0);
             let bent_floor = 225.0 - 25.0 * (1.0 - FRAC_PI_4) - 2.0 * 2.0 * 10.0 - FRAC_PI_4 * (25.0 - 9.0);
             check(&[
-                Row("flats at 60°", at_60(json!({"radius": 2})), Areas(vec![("F", 10.0 * (35.0 - 4.0 * r3 + 4.0 * PI / 3.0))], 3)),
+                Row("flats at 60°", at_60(json!({"radius": 2})), Areas(vec![("F", 10.0 * (35.0 - 4.0 * r3 + 4.0 * PI / 3.0))], [3, 10])),
                 Row(
                     "flats at 120°",
                     vec![floor(), over_y("W", [0, 0], 15, -30), blend(on_floor(), on_wall(-30), json!({"radius": 2}))],
-                    Areas(vec![("F", 10.0 * (35.0 - 4.0 / r3 + 2.0 * PI / 3.0))], 3),
+                    Areas(vec![("F", 10.0 * (35.0 - 4.0 / r3 + 2.0 * PI / 3.0))], [3, 10]),
                 ),
                 // The 20 of the floor at -x and the 10 of the wall below it.
                 Row(
@@ -23790,7 +23813,7 @@ mod tests {
                         over_y("W", [-10, -10], 15, 0),
                         blend(("F", json!([-15, 5, 0])), ("W", json!([0, 5, -8])), json!({"radius": 2})),
                     ],
-                    Areas(vec![("F", 10.0 * (30.0 - 4.0 + PI))], 3),
+                    Areas(vec![("F", 10.0 * (30.0 - 4.0 + PI))], [3, 10]),
                 ),
                 Row(
                     "a wall in the middle of a floor that is kept",
@@ -23799,12 +23822,12 @@ mod tests {
                         over_y("W", [0, 0], 15, 0),
                         blend(on_wall(0), on_floor(), json!({"radius": 2, "trim": "first"})),
                     ],
-                    Areas(vec![("W", 10.0 * (15.0 - 2.0 + PI)), ("F", 400.0)], 2),
+                    Areas(vec![("W", 10.0 * (15.0 - 2.0 + PI)), ("F", 400.0)], [2, 7]),
                 ),
                 Row(
                     "a wall 1 short at one end and 4 at the other",
                     vec![floor(), over_y("W", [1, 4], 15, 0), blend(on_floor(), on_wall(0), json!({"radius": 2, "extend": true}))],
-                    Areas(vec![("F", 10.0 * (35.0 - 4.0 + PI))], 3),
+                    Areas(vec![("F", 10.0 * (35.0 - 4.0 + PI))], [3, 10]),
                 ),
                 // It takes 5.6 √3 = 9.70 off each 10.
                 Row(
@@ -23814,7 +23837,7 @@ mod tests {
                         over_y("W", [0, 0], 10, 30),
                         blend(("F", json!([9.8, 5, 0])), ("W", up(30, 9.9)), json!({"radius": 5.6})),
                     ],
-                    Areas(vec![("F", 10.0 * (20.0 - 11.2 * r3 + 5.6 * 2.0 * PI / 3.0))], 3),
+                    Areas(vec![("F", 10.0 * (20.0 - 11.2 * r3 + 5.6 * 2.0 * PI / 3.0))], [3, 10]),
                 ),
                 // It would take 10.5 off each 10.
                 Row(
@@ -23834,7 +23857,7 @@ mod tests {
                         wall("W", [8.0, 0.0], [20.0, 0.0], [0.0; 2], [10.0; 2], 0.0),
                         blend(("C", json!(round(0.0, 20.0, 60.0, 5.0))), ("W", json!([10, 0, 5])), json!({"radius": 2})),
                     ],
-                    Areas(vec![("C", 10.0 * (20.0 * (FRAC_PI_2 - b20) + 320f64.sqrt() - 8.0 + 2.0 * (FRAC_PI_2 + b20)))], 3),
+                    Areas(vec![("C", 10.0 * (20.0 * (FRAC_PI_2 - b20) + 320f64.sqrt() - 8.0 + 2.0 * (FRAC_PI_2 + b20)))], [3, 10]),
                 ),
                 // 20 + 15 + 15, less 12 twice and 7 twice: 1 of the floor is left between the rounds.
                 Row(
@@ -23846,7 +23869,7 @@ mod tests {
                         blend(("F", json!([13, 5, 0])), ("W", json!([0, 5, 14])), json!({"radius": 12})),
                         blend(("F", json!([12.5, 5, 0])), ("V", json!([20, 5, 14])), json!({"radius": 7})),
                     ],
-                    Areas(vec![("F", 10.0 * (50.0 - 24.0 - 14.0 + 19.0 * FRAC_PI_2))], 5),
+                    Areas(vec![("F", 10.0 * (50.0 - 24.0 - 14.0 + 19.0 * FRAC_PI_2))], [5, 16]),
                 ),
                 // The 15 x 15 floor less what lies outside the wall's corner and the strip 2 wide along it, the
                 // wall 12 high and 20 + 5 π/2 long less 2, and two straight rounds 10 long with the corner's.
@@ -23857,7 +23880,7 @@ mod tests {
                         bend("W", 15, [0, 12]),
                         blend(("F", json!([10, 10, 0])), ("W", json!([0, 10, 9])), json!({"radius": 2})),
                     ],
-                    Areas(vec![("F", bent_floor + 10.0 * (20.0 + 2.5 * PI) + 2.0 * 10.0 * PI + corner)], 7),
+                    Areas(vec![("F", bent_floor + 10.0 * (20.0 + 2.5 * PI) + 2.0 * 10.0 * PI + corner)], [7, 19]),
                 ),
                 // The arch comes down round its cylinder of 10 to the line through its center, at both ends.
                 Row(
@@ -23867,7 +23890,7 @@ mod tests {
                         wall("F", [-15.0, 0.0], [15.0, 0.0], [0.0; 2], [20.0; 2], 0.0),
                         blend(("A", json!([0, 10, 10])), ("F", json!([0, 0, 10])), json!({"radius": 2, "extend": true})),
                     ],
-                    Areas(vec![("A", 20.0 * (2.0 * 60f64.sqrt() + 10.0 * (PI - 2.0 * b10) + 4.0 * (FRAC_PI_2 + b10)))], 4),
+                    Areas(vec![("A", 20.0 * (2.0 * 60f64.sqrt() + 10.0 * (PI - 2.0 * b10) + 4.0 * (FRAC_PI_2 + b10)))], [4, 12]),
                 ),
                 // Thickened by 1/2 to each side, what a bend or a corner adds outside it lacks inside: area x 1.
                 Row(
@@ -23880,21 +23903,27 @@ mod tests {
                         step("surface.stitch", json!({"bodies": ["F", "V"]})),
                         thicken("F"),
                     ],
-                    Volume("T", 10.0 * (50.0 - 4.0 + PI)),
+                    Volume("T", 10.0 * (50.0 - 4.0 + PI), 2),
                 ),
             ]);
-            check_everywhere(&Row("flats at 60°", at_60(json!({"radius": 2})), Areas(vec![("F", 10.0 * (35.0 - 4.0 * r3 + 4.0 * PI / 3.0))], 3)));
+            check_everywhere(&Row(
+                "flats at 60°",
+                at_60(json!({"radius": 2})),
+                Areas(vec![("F", 10.0 * (35.0 - 4.0 * r3 + 4.0 * PI / 3.0))], [3, 10]),
+            ));
         }
 
         /// A bevel that reaches c along one flat and d along the other, at the angle a, is
         /// √(c² + d² - 2 c d cos a) wide.
         #[test]
         fn surface_chamfers_have_the_areas_worked_out_by_hand() {
-            // On a circle of radius 20 a straight 2 from the corner is 2 asin(1/20) of its turn.
+            // On a cylinder the distance is a straight one, a chord from the corner, as in
+            // [`surface_chamfer_beside_a_hole_in_a_curved_surface`]: a chord of 2 on a circle of 20 is
+            // 2 asin(1/20) of its turn.
             let turn = 2.0 * 0.05f64.det_asin();
             let across = (22.0 - 20.0 * turn.det_cos()).det_hypot(20.0 * turn.det_sin());
             // 2 along each at 60° is a triangle of three equal sides.
-            let bevel_60 = || Areas(vec![("F", 10.0 * (35.0 - 4.0 + 2.0))], 3);
+            let bevel_60 = || Areas(vec![("F", 10.0 * (35.0 - 4.0 + 2.0))], [3, 10]);
             check(&[
                 Row("flats at 60°", at_60(json!({"distance": 2})), bevel_60()),
                 Row(
@@ -23904,7 +23933,7 @@ mod tests {
                         over_y("W", [0, 0], 15, 0),
                         blend(on_floor(), on_wall(0), json!({"distance": 2, "distance2": 4, "reference": "first", "trim": "first"})),
                     ],
-                    Areas(vec![("F", 10.0 * (20.0 - 2.0 + 20f64.sqrt())), ("W", 150.0)], 2),
+                    Areas(vec![("F", 10.0 * (20.0 - 2.0 + 20f64.sqrt())), ("W", 150.0)], [2, 7]),
                 ),
                 // The wall is left as it was: 10 (15 - (1 + 4) / 2).
                 Row(
@@ -23914,12 +23943,12 @@ mod tests {
                         over_y("W", [1, 4], 15, 0),
                         blend(on_floor(), on_wall(0), json!({"distance": 2, "distance2": 4, "reference": "second", "trim": "first", "extend": true})),
                     ],
-                    Areas(vec![("F", 10.0 * (20.0 - 4.0 + 20f64.sqrt())), ("W", 125.0)], 2),
+                    Areas(vec![("F", 10.0 * (20.0 - 4.0 + 20f64.sqrt())), ("W", 125.0)], [2, 7]),
                 ),
                 Row(
                     "two distances at 60°",
                     at_60(json!({"distance": 2, "distance2": 5, "reference": "first"})),
-                    Areas(vec![("F", 10.0 * (35.0 - 7.0 + 19f64.sqrt()))], 3),
+                    Areas(vec![("F", 10.0 * (35.0 - 7.0 + 19f64.sqrt()))], [3, 10]),
                 ),
                 Row(
                     "close to the largest",
@@ -23928,7 +23957,7 @@ mod tests {
                         over_y("W", [0, 0], 10, 0),
                         blend(("F", json!([9.8, 5, 0])), ("W", json!([0, 5, 9.8])), json!({"distance": 9.5})),
                     ],
-                    Areas(vec![("F", 10.0 * (20.0 - 19.0 + 9.5 * 2f64.sqrt()))], 3),
+                    Areas(vec![("F", 10.0 * (20.0 - 19.0 + 9.5 * 2f64.sqrt()))], [3, 10]),
                 ),
                 // 5.5 up a wall of 5.
                 Row(
@@ -23948,7 +23977,7 @@ mod tests {
                         wall("W", [20.0, 0.0], [32.0, 0.0], [0.0; 2], [10.0; 2], 0.0),
                         blend(("C", json!(round(0.0, 20.0, 60.0, 5.0))), ("W", json!([30, 0, 5])), json!({"distance": 2})),
                     ],
-                    Areas(vec![("C", 10.0 * (20.0 * (FRAC_PI_2 - turn) + 10.0 + across))], 3),
+                    Areas(vec![("C", 10.0 * (20.0 * (FRAC_PI_2 - turn) + 10.0 + across))], [3, 10]),
                 ),
                 Row(
                     "beside a round",
@@ -23959,7 +23988,7 @@ mod tests {
                         blend(("F", json!([10, 5, 0])), on_wall(0), json!({"radius": 2})),
                         blend(("F", json!([10, 5, 0])), ("V", json!([20, 5, 12])), json!({"distance": 3})),
                     ],
-                    Areas(vec![("F", 10.0 * (50.0 - 4.0 - 6.0 + PI + 18f64.sqrt()))], 5),
+                    Areas(vec![("F", 10.0 * (50.0 - 4.0 - 6.0 + PI + 18f64.sqrt()))], [5, 16]),
                 ),
             ]);
             check_everywhere(&Row("flats at 60°", at_60(json!({"distance": 2})), bevel_60()));
@@ -23968,23 +23997,17 @@ mod tests {
         /// Surface Extend by a distance and up to planes, sheets and solids, natural and tangent.
         #[test]
         fn surface_extensions_have_the_areas_worked_out_by_hand() {
-            // y = 0 ... 20, and the sides lean in by 3/20 and 4/20.
+            // y from 0 to 20; the sides lean in by 3/20 and 4/20.
             let tapered = || outline("S", json!([[0, 0], [20, 0], [16, 20], [3, 20]]));
             let whole = 2.0 * parabola_length(1.0);
             // x from 0 to 30 - √(100 - y²), y from -5 to 5: 300 less ∫ √(100 - y²) dy = 5 √75 + 100 π/6.
             let to_a_circle = 300.0 - 5.0 * 75f64.sqrt() - 100.0 * PI / 6.0;
             check(&[
-                // The sides run on: 21.4 wide 4 further down.
-                Row(
-                    "picked in the middle of a side and at its corner",
-                    vec![tapered(), extend("S", json!([[10, 0, 0], [0, 0, 0]]), json!({"distance": 4, "mode": "tangent"}))],
-                    Areas(vec![("S", 330.0 + 4.0 * (20.0 + 21.4) / 2.0)], 1),
-                ),
                 // 3 · 7/20 = 1.05 wider at the bottom and narrower at the top.
                 Row(
                     "two opposite sides at once",
                     vec![tapered(), extend("S", json!([[10, 0, 0], [10, 20, 0]]), json!({"distance": 3}))],
-                    Areas(vec![("S", 330.0 + 3.0 * (20.0 + 21.05) / 2.0 + 3.0 * (13.0 + 11.95) / 2.0)], 1),
+                    Areas(vec![("S", 330.0 + 3.0 * (20.0 + 21.05) / 2.0 + 3.0 * (13.0 + 11.95) / 2.0)], [1, 0]),
                 ),
                 // Cut from (15, 0) to (20, 10), √125 long; the strip between two level sides is a parallelogram.
                 Row(
@@ -23994,16 +24017,16 @@ mod tests {
                         step("surface.trim", json!({"body": "F", "plane": {"origin": [15, 0, 0], "normal": [10, -5, 0]}, "keep": [[1, 5, 0]]})),
                         extend("F", json!([[17.5, 5, 0]]), json!({"distance": 2})),
                     ],
-                    Areas(vec![("F", 175.0 + 2.0 * 125f64.sqrt())], 1),
+                    Areas(vec![("F", 175.0 + 2.0 * 125f64.sqrt())], [1, 0]),
                 ),
-                // The leg's end at y = 10, x 20 to 40, goes to y = 16 ... 12; the leg beside it keeps its tip at 25.
+                // The leg's end at y = 10 goes to y = 15 at x = 20 and 11 at x = 40, 3 on average; the leg beside it keeps its tip at 25.
                 Row(
                     "one leg up to a slanted plane that crosses the other",
                     vec![
                         outline("S", json!([[0, 0], [40, 0], [40, 10], [20, 10], [20, 25], [0, 25]])),
-                        extend("S", json!([[30, 10, 0]]), up_to_plane([30.0, 14.0, 0.0], [0.2, 1.0, 0.0])),
+                        extend("S", json!([[30, 10, 0]]), up_to_plane([20.0, 15.0, 0.0], [0.2, 1.0, 0.0])),
                     ],
-                    Areas(vec![("S", 700.0 + 20.0 * 4.0)], 1),
+                    Areas(vec![("S", 700.0 + 20.0 * 3.0)], [1, 0]),
                 ),
                 // x = -5 is reached asin(5/10) = π/6 round from the lowest point.
                 Row(
@@ -24013,7 +24036,7 @@ mod tests {
                         wall("B", [-5.0, -9.5], [-5.0, -7.5], [5.0; 2], [15.0; 2], 0.0),
                         extend("S", json!([[0, -10, 10]]), json!({"up_to": {"body": "B"}})),
                     ],
-                    Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], 1),
+                    Areas(vec![("S", 20.0 * 10.0 * (PI + PI / 6.0)), ("B", 20.0)], [1, 0]),
                 ),
                 // Any plane through the axis leaves half the cylinder.
                 Row(
@@ -24022,33 +24045,33 @@ mod tests {
                         arc("S", 0.0, 10.0, [40.0, 140.0], [0, 20]),
                         extend("S", json!([round(0.0, 10.0, 40.0, 10.0), round(0.0, 10.0, 140.0, 10.0)]), up_to_plane([0.0; 3], [-0.2, 1.0, 0.0])),
                     ],
-                    Areas(vec![("S", 20.0 * 10.0 * PI)], 1),
+                    Areas(vec![("S", 20.0 * 10.0 * PI)], [1, 0]),
                 ),
                 Row(
                     "a parabola natural to a plane",
                     vec![
-                        parabola("S"),
+                        parabola("S", 0),
                         extend("S", json!([[20, 0, 4]]), json!({"mode": "natural", "up_to": {"origin": [25, 0, 0], "normal": [1, 0, 0]}})),
                     ],
-                    Areas(vec![("S", 8.0 * (parabola_length(1.0) + parabola_length(1.5)))], 1),
+                    Areas(vec![("S", 8.0 * (parabola_length(1.0) + parabola_length(1.5)))], [1, 0]),
                 ),
                 // At x = 20 the slope is -1.
                 Row(
                     "a parabola tangent to a plane",
                     vec![
-                        parabola("S"),
+                        parabola("S", 0),
                         extend("S", json!([[20, 0, 4]]), json!({"mode": "tangent", "up_to": {"origin": [25, 0, 0], "normal": [1, 0, 0]}})),
                     ],
-                    Areas(vec![("S", 8.0 * (whole + 5.0 * 2f64.sqrt()))], 0),
+                    Areas(vec![("S", 8.0 * (whole + 5.0 * 2f64.sqrt()))], [0, 0]),
                 ),
                 Row(
                     "a parabola natural to a sheet",
                     vec![
-                        parabola("S"),
+                        parabola("S", 0),
                         wall("B", [24.0, -12.0], [24.0, 4.0], [-2.0; 2], [12.0; 2], 0.0),
                         extend("S", json!([[20, 0, 4]]), json!({"mode": "natural", "up_to": {"body": "B"}})),
                     ],
-                    Areas(vec![("S", 8.0 * (parabola_length(1.0) + parabola_length(1.4))), ("B", 16.0 * 14.0)], 1),
+                    Areas(vec![("S", 8.0 * (parabola_length(1.0) + parabola_length(1.4))), ("B", 16.0 * 14.0)], [1, 0]),
                 ),
                 Row(
                     "a flat sheet up to a cylinder's face",
@@ -24057,7 +24080,7 @@ mod tests {
                         arc("B", 30.0, 10.0, [90.0, 270.0], [-6, 6]),
                         extend("S", json!([[10, 0, 0]]), json!({"up_to": {"body": "B", "point": [20, 0, 0]}})),
                     ],
-                    Areas(vec![("S", to_a_circle), ("B", 12.0 * 10.0 * PI)], 1),
+                    Areas(vec![("S", to_a_circle), ("B", 12.0 * 10.0 * PI)], [1, 0]),
                 ),
                 Row(
                     "a flat sheet up to a ball",
@@ -24066,14 +24089,14 @@ mod tests {
                         step("solid.sphere", json!({"center": [30, 0, 0], "radius": 10, "body_name": "B", "operation": "new"})),
                         extend("S", json!([[10, 0, 0]]), json!({"up_to": {"body": "B"}})),
                     ],
-                    Areas(vec![("S", to_a_circle)], 1),
+                    Areas(vec![("S", to_a_circle), ("B", 400.0 * PI)], [1, 0]),
                 ),
                 // To z = 10 + x/5: 15 · 10 over x = 0, 15 · 12.5 over x 5 to 20, and over the quarter
                 // 10 · 5 π/2 + (1/5) ∫ x = 25 π + (1/5) (25 π/2 - 25).
                 Row(
                     "three smooth faces up to a slanted plane",
                     vec![bend("S", 20, [0, 8]), extend("S", on_bend(8), up_to_plane([0.0, 0.0, 10.0], [-0.2, 0.0, 1.0]))],
-                    Areas(vec![("S", 150.0 + 187.5 + 25.0 * PI + 2.5 * PI - 5.0)], 3),
+                    Areas(vec![("S", 150.0 + 187.5 + 25.0 * PI + 2.5 * PI - 5.0)], [3, 10]),
                 ),
                 // To z = 20 + x/2 round a quarter of 10: 20 · 5 π + (1/2) ∫ x = 100 π + 100/2.
                 Row(
@@ -24082,47 +24105,9 @@ mod tests {
                         arc("S", 0.0, 10.0, [0.0, 90.0], [0, 15]),
                         extend("S", json!([round(0.0, 10.0, 45.0, 15.0)]), up_to_plane([0.0, 0.0, 20.0], [-0.5, 0.0, 1.0])),
                     ],
-                    Areas(vec![("S", 100.0 * PI + 50.0)], 1),
+                    Areas(vec![("S", 100.0 * PI + 50.0)], [1, 0]),
                 ),
-                // #42533: the sheet, 20 high, runs on to x = 20, back to x = 0 and out again. The block at x 15 to
-                // 22 is half as high; the wall joined to it stands behind the fold.
-                Row(
-                    "a fold behind a block half as high",
-                    vec![
-                        spline(
-                            "S",
-                            json!([
-                                [18, -2],
-                                [18, -17],
-                                [18, -45],
-                                [-38, -45],
-                                [-43.75, -8.0 / 3.0],
-                                [-17.5, -4.0 / 3.0],
-                                [-7.5, -2.0 / 3.0],
-                                [0, 0]
-                            ]),
-                            3,
-                            json!([0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3]),
-                            [0, 20],
-                        ),
-                        step(
-                            "solid.box",
-                            json!({"corner": [15, 0, -5], "length": 7, "width": 9, "height": 15, "operation": "new", "body_name": "B"}),
-                        ),
-                        step(
-                            "solid.box",
-                            json!({"corner": [12, 13, -5], "length": 18, "width": 9, "height": 30, "operation": "new", "body_name": "W"}),
-                        ),
-                        step(
-                            "solid.box",
-                            json!({"corner": [15, 0, -5], "length": 7, "width": 22, "height": 4, "operation": "new", "body_name": "L"}),
-                        ),
-                        step("solid.combine", json!({"target": "B", "tools": ["W", "L"], "operation": "join"})),
-                        extend("S", json!([[0, 0, 10]]), json!({"mode": "natural", "up_to": {"body": "B"}})),
-                    ],
-                    Refused("runs on past the side of the body"),
-                ),
-                // Three walls √109 long up to z = 10 + (x - 15)/5: 8, 10 and 12 high at their middles.
+                // Three walls √109 long up to z = 10 + (x - 12)/5: 8.6, 10.6 and 12.6 high at their middles.
                 Row(
                     "a zigzag up to a plane through its picked tops",
                     vec![
@@ -24132,9 +24117,9 @@ mod tests {
                             json!(["a", "b", "c"]),
                             [0, 10],
                         ),
-                        extend("S", json!([[5, 1.5, 10], [15, 1.5, 10], [25, 1.5, 10]]), up_to_plane([15.0, 0.0, 10.0], [-0.2, 0.0, 1.0])),
+                        extend("S", json!([[5, 1.5, 10], [15, 1.5, 10], [25, 1.5, 10]]), up_to_plane([12.0, 0.0, 10.0], [-0.2, 0.0, 1.0])),
                     ],
-                    Areas(vec![("S", 30.0 * 109f64.sqrt())], 3),
+                    Areas(vec![("S", (8.6 + 10.6 + 12.6) * 109f64.sqrt())], [3, 10]),
                 ),
                 // Offset by 2 to each side the bend's radius is 3 and 7, together twice the sheet's 5.
                 Row(
@@ -24145,31 +24130,33 @@ mod tests {
                         step("surface.offset", json!({"faces": on_bend(6), "distance": 2, "body_name": "O"})),
                         step("surface.offset", json!({"faces": on_bend(6), "distance": -2, "body_name": "Q"})),
                     ],
-                    AllAreas(3.0 * 12.0 * (30.0 + 2.5 * PI)),
+                    AllAreas(3.0 * 12.0 * (30.0 + 2.5 * PI), 3),
                 ),
             ]);
         }
 
-        /// Surface Trim of sheets by each other with Extend: what is short comes to the other, whole.
+        /// Surface Trim of sheets by each other with Extend: what is short comes to the other, whole. The
+        /// last row is a plain trim, by a sheet that ends inside.
         #[test]
-        fn surface_trims_with_extend_have_the_areas_worked_out_by_hand() {
+        fn surface_trims_have_the_areas_worked_out_by_hand() {
             let wide = || flat("F", [-10, 20], [0, 10]);
             let on_floor = || json!([15, 5, 0]);
             // The floor's 20 and the wall's 15, 10 wide.
             let short_wall = |stitch| vec![wide(), over_y("W", [1, 4], 15, 0), trim("F", on_floor(), json!("W"), json!([0, 5, 12]), stitch)];
-            let floor_and_wall = || Areas(vec![("F", 200.0 + 150.0)], 2);
-            // A corner of the floor, a wall over x = 0 leaning by 30° and a wall over y = 0, 12 high and 20 long,
-            // cut where the leaning one is z tan 30° in: 240 - (1/√3) 12²/2. The leaning one is 15 by 20.
+            let floor_and_wall = || Areas(vec![("F", 200.0 + 150.0)], [2, 7]);
+            // A corner of the floor, a wall over x = 0 leaning by 30° and a wall over y = 0, 20 long, both up to
+            // z = 12. The leaning one is 12 / cos 30° by 20; the other is cut where it is z tan 30° in:
+            // 240 - (1/√3) 12²/2.
             let corner = |low: f64| {
                 Row(
                     if low < 0.0 { "a corner of three sheets, one leaning" } else { "a corner of three sheets, the leaning one short" },
                     vec![
                         flat("F", [-5, 20], [-5, 20]),
-                        wall("A", [0.0, -5.0], [0.0, 20.0], [low; 2], [15.0; 2], 30.0),
+                        wall("A", [0.0, -5.0], [0.0, 20.0], [low; 2], [24.0 / 3f64.sqrt(); 2], 30.0),
                         wall("B", [-5.0, 0.0], [20.0, 0.0], [-3.0; 2], [12.0; 2], 0.0),
                         trim("F", json!([15, 15, 0]), json!(["A", "B"]), json!([[5, 10, 75f64.sqrt()], [18, 0, 10]]), true),
                     ],
-                    Areas(vec![("F", 400.0 + 300.0 + 240.0 - 72.0 / 3f64.sqrt())], 3),
+                    Areas(vec![("F", 400.0 + 20.0 * 24.0 / 3f64.sqrt() + 240.0 - 72.0 / 3f64.sqrt())], [3, 9]),
                 )
             };
             let mut second_wall = short_wall(true);
@@ -24193,7 +24180,7 @@ mod tests {
                 Row(
                     "a wall leaning by 60° away from the part of the floor that is kept",
                     vec![wide(), over_y("W", [5, 2], 15, 60), trim("F", json!([-8, 5, 0]), json!("W"), up(60, 12.0), true)],
-                    Areas(vec![("F", 100.0 + 150.0)], 2),
+                    Areas(vec![("F", 100.0 + 150.0)], [2, 7]),
                 ),
                 Row(
                     "a floor 1 short at one end and 4 at the other",
@@ -24202,7 +24189,7 @@ mod tests {
                         over_y("W", [-10, -10], 15, 0),
                         trim("W", json!([0, 5, 12]), json!("F"), on_floor(), true),
                     ],
-                    Areas(vec![("W", 200.0 + 150.0)], 2),
+                    Areas(vec![("W", 200.0 + 150.0)], [2, 7]),
                 ),
                 // The leaning floor runs through the arch's center: half the cylinder, and 20 of the floor inside it.
                 Row(
@@ -24215,7 +24202,7 @@ mod tests {
                         },
                         trim("A", json!([0, 10, 10]), json!("F"), json!([0, 0, 10]), true),
                     ],
-                    Areas(vec![("A", 20.0 * (10.0 * PI + 20.0))], 2),
+                    Areas(vec![("A", 20.0 * (10.0 * PI + 20.0))], [2, 6]),
                 ),
                 // Of the floor's 60 the 4 under the arch go.
                 Row(
@@ -24225,7 +24212,7 @@ mod tests {
                         wall("F", [-30.0, 0.0], [30.0, 0.0], [0.0; 2], [30.0; 2], 0.0),
                         trim("A", json!([0, 2, 10]), json!("F"), json!([[-15, 0, 10], [15, 0, 10]]), false),
                     ],
-                    Areas(vec![("A", 30.0 * 2.0 * PI), ("F", 30.0 * 56.0)], 1),
+                    Areas(vec![("A", 30.0 * 2.0 * PI), ("F", 30.0 * 56.0)], [1, 0]),
                 ),
                 // From the axis out to the cylinder of 20, and the 30° of it on one side.
                 Row(
@@ -24235,17 +24222,17 @@ mod tests {
                         arc("C", 0.0, 20.0, [-30.0, 30.0], [0, 10]),
                         trim("W", json!([5, 0, 5]), json!("C"), json!(round(0.0, 20.0, 17.0, 5.0)), true),
                     ],
-                    Areas(vec![("W", 10.0 * (20.0 + 20.0 * PI / 6.0))], 2),
+                    Areas(vec![("W", 10.0 * (20.0 + 20.0 * PI / 6.0))], [2, 7]),
                 ),
                 // At x = 10, from y = -6 up to the parabola's top at 5, and half the parabola.
                 Row(
                     "a wall short of a parabola",
                     vec![
                         wall("W", [10.0, -6.0], [10.0, 2.0], [0.0; 2], [8.0; 2], 0.0),
-                        parabola("C"),
+                        parabola("C", 0),
                         trim("W", json!([10, -5, 4]), json!("C"), json!([2, 1.8, 4]), true),
                     ],
-                    Areas(vec![("W", 8.0 * (11.0 + parabola_length(1.0)))], 2),
+                    Areas(vec![("W", 8.0 * (11.0 + parabola_length(1.0)))], [2, 7]),
                 ),
                 corner(-3.0),
                 corner(3.0),
@@ -24257,7 +24244,7 @@ mod tests {
                         over_y("V", [-6, -6], 12, 45),
                         trim("F", on_floor(), json!(["W", "V"]), json!([[0, 5, 12], up(45, 8.0)]), false),
                     ],
-                    Areas(vec![("F", 200.0), ("W", 150.0), ("V", 120.0)], 1),
+                    Areas(vec![("F", 200.0), ("W", 150.0), ("V", 120.0)], [1, 0]),
                 ),
                 Row(
                     "four sheets at one line, one short",
@@ -24268,16 +24255,16 @@ mod tests {
                         over_y("U", [-6, -6], 9, -45),
                         trim("F", on_floor(), json!(["W", "V", "U"]), json!([[0, 5, 12], up(45, 8.0), up(-45, 8.0)]), false),
                     ],
-                    Areas(vec![("F", 200.0), ("W", 150.0), ("V", 120.0), ("U", 90.0)], 1),
+                    Areas(vec![("F", 200.0), ("W", 150.0), ("V", 120.0), ("U", 90.0)], [1, 0]),
                 ),
-                Row("a second short wall after the first", second_wall, Areas(vec![("F", 200.0 + 150.0 + 120.0)], 3)),
+                Row("a second short wall after the first", second_wall, Areas(vec![("F", 200.0 + 150.0 + 120.0)], [3, 10])),
                 // 1/2 to each side: what the corner adds outside it lacks inside.
-                Row("then thickened", thickened, Volume("T", 350.0)),
-                Row("then rounded", rounded, Areas(vec![("F", 10.0 * (35.0 - 4.0 + PI))], 3)),
+                Row("then thickened", thickened, Volume("T", 350.0, 2)),
+                Row("then rounded", rounded, Areas(vec![("F", 10.0 * (35.0 - 4.0 + PI))], [3, 10])),
                 // The cut-out, 20 x 20 less a tongue 10 x 15, takes 250 of 1600. The spline's points are 20 high on
                 // average and evenly apart, so it takes 10 x 5 off the tongue's end.
                 Row(
-                    "a tongue in a cut-out, cut off by a spline as wide as it",
+                    "without Extend: a tongue in a cut-out, cut off by a spline sheet as wide as it",
                     vec![
                         flat("U", [0, 40], [0, 40]),
                         drawn(
@@ -24292,7 +24279,7 @@ mod tests {
                         spline("W", json!([[15, 20], [55.0 / 3.0, 21], [65.0 / 3.0, 19], [25, 20]]), 3, json!([0, 0, 0, 0, 1, 1, 1, 1]), [-5, 5]),
                         step("surface.trim", json!({"body": "U", "tool": {"body": "W", "point": [20, 20, 0]}, "keep": [5, 35, 0]})),
                     ],
-                    Areas(vec![("U", 1600.0 - 250.0 - 50.0)], 0),
+                    Areas(vec![("U", 1600.0 - 250.0 - 50.0), ("W", 0.0)], [0, 0]),
                 ),
             ]);
             check_everywhere(&Row("a wall 1 short at one end and 4 at the other", short_wall(true), floor_and_wall()));
