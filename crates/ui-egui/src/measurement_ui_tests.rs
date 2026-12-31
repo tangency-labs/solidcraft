@@ -1307,6 +1307,12 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     assert!((moved - egui::vec2(40.0, -60.0)).length() < 1.0, "the gap's label follows the pointer: {moved:?}");
     assert_eq!(measure_picks(&h), 4, "dragging a label picks nothing");
 
+    // An item's diameter shows in their place. Clicked again, nothing shows.
+    choose(&mut h, "measure_item_0_0");
+    assert!(label_shown() && crate::scenario::handle_at("measure:gap:1").is_none());
+    choose(&mut h, "measure_item_0_0");
+    assert!(!label_shown() && crate::scenario::handle_at("measure:gap:1").is_none(), "hidden by choice");
+
     // Something that is not round among them is said, not measured.
     let top = {
         let st = crate::open_meshing::session_world(&h.app.session);

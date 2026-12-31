@@ -4270,7 +4270,10 @@ fn measure_line(
 ) {
     let t = Tokens::get();
     let Some(which) = crate::dialogs::current_shown(r, show) else {
-        if let Some(sp) = r.get("spacing").filter(|sp| sp.is_object()) {
+        // Nothing chosen to show draws the spacing. Nothing shown by choice draws nothing.
+        if show != Some(Shown::Nothing)
+            && let Some(sp) = r.get("spacing").filter(|sp| sp.is_object())
+        {
             measure_spacing(app, ui, painter, proj, sp, labels, dual);
         }
         return;
