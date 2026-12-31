@@ -7,7 +7,7 @@ use solidcraft_doc::hole_clearance::clearance_size_name;
 pub use solidcraft_doc::hole_clearance::{clearance_diameter, clearance_sizes};
 use solidcraft_doc::{
     AxisRef, Direction, Expr, Extent, FeatureKind, LoftConnector, LoftConnectorPoint, LoftEndLeave, LoftTip, OffsetEdges, Operation, PlaneRef,
-    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
+    PointExpr, ProfileSel, RailFit, SweepOrientation, SweepRail, ThinEnds, ThinSide, ThinWall, Touching, expr::Kind, point_expr,
 };
 use solidcraft_doc::{BodyName, ObjectRef, SketchId, SplitSheet};
 use solidcraft_doc::{Dir, FacePick, Position};
@@ -120,7 +120,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "targets?: [body] (Join from a face, or from a sketch on a body's face, defaults to that face's body and, To Object, the body `to` lies on; explicit targets or participants override)",
             feature_common_doc!(all_bodies_touched),
             "; with all_bodies_touched, a Cut or Intersect from a profile on the face of a body in a component inside the active one still changes only the bodies of that component",
-            "; thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep); ",
+            "; thin?: true (Thin: a wall along sketch curves instead of the profiles) with curves?: [curve ids] (open chains and closed loops, joined where they meet end to end; default: every drawn curve of the sketch) or profiles (the wall follows their outline, outer and holes, only the pieces of the curves that bound them; not with curves), thickness: expr, side?: center|inside|outside|two_sides (a closed loop's inside is the area it encloses, an open chain's the side it bends toward, a straight line's the left of its first curve as drawn; default center), thickness2?: expr (two_sides: the thickness outside), whole_curves?: bool (default true: the wall's offsets of one spline or ellipse on one side are one face; false: a face per fitted piece, as thin extrudes saved before it keep), close_ends?: none|start|end|both (default none: the space inside a closed wall is open at both ends; start, end or both close it there with a plate as thick as the wall: start is the end at the sketch, with two sides the second side's end, with symmetric the low end, and end is the other one; not with a taper, To Next, symmetric_offset or an end on a slanted or curved face); ",
             "corners are mitred, crossing walls are one",
         )),
     CommandSpec::new("solid.revolve", "Revolve", crate::checked!("solid.revolve", revolve)).begins_edit()
@@ -1922,6 +1922,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let section_face_order = matches!(kind, FeatureKind::FrameMember { .. });
     // ... and makes one wall of each smooth run of free-form section segments (#33294).
     let section_whole_sides = section_face_order;
+    // ... and keeps the same of two equal pieces whichever way its line is drawn (#44401).
+    let equal_piece_by_place = section_face_order;
     let continuous_pipe_seat = matches!(&kind, FeatureKind::FrameTrim { to, .. }
         if to.iter().filter(|t| matches!(t, solidcraft_doc::frame::TrimTarget::Member { side: None, .. })).nth(1).is_some());
     // A Tab and Slot made now keeps its plates' face history (#26957).
@@ -1937,6 +1939,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     if let Some(f) = s.doc_mut().feature_mut(id) {
         f.section_face_order = section_face_order;
         f.section_whole_sides = section_whole_sides;
+        f.equal_piece_by_place = equal_piece_by_place;
         f.continuous_pipe_seat = continuous_pipe_seat;
         f.sheet_walls = sheet_walls;
         f.plate_face_history = plate_face_history;
@@ -2207,6 +2210,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
             distance: p.distance,
         })
         .collect();
+    let sides = super::surface_boundary::side_reports(s, id);
     let reply = FeatureResult {
         feature: id,
         name: fname,
@@ -2221,6 +2225,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         ms: r.as_ref().and_then(solidcraft_doc::FeatureResult::time_ms),
         param_warnings: Vec::new(),
         picks,
+        sides,
         broken: None,
         error: failure,
     };
@@ -3437,7 +3442,11 @@ fn thin_param(s: &Session, p: &Value, sketch: u64, cmd: &str, outline: Option<&P
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some() };
+    let close_ends = match p.get("close_ends").filter(|v| !v.is_null()) {
+        None => ThinEnds::None,
+        Some(v) => v.as_str().and_then(ThinEnds::parse).ok_or_else(|| bad(cmd, "`close_ends` must be none, start, end or both"))?,
+    };
+    let thin = ThinWall { curves, thickness, side, thickness2, whole_curves, outline: outline.is_some(), close_ends };
     // Refuse a wall that can't be built now, with the reason, rather than a failed feature.
     thin_regions(s, ss, &thin, outline.unwrap_or(&ProfileSel::All)).map_err(|e| bad(cmd, e))?;
     Ok(thin)
@@ -7536,7 +7545,13 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     // Timeline edits call the constructor directly. Its directions and picks are still in
     // world coordinates because this command has no frame mapping table entry.
     let _world = crate::frames::world_geometry();
-    finish_pattern(s, p, features, pattern, bodies)
+    let second = matches!(pattern, solidcraft_doc::PatternKind::Rectangular { dir2: Some(_), .. });
+    let mut reply = finish_pattern(s, p, features, pattern, bodies)?;
+    // Copies asked for in a second direction that isn't given are left out: say so.
+    if !second && expr(p, "count2").is_some_and(|c| solidcraft_doc::expr::eval_count(&c, &s.doc.param_values().0).is_ok_and(|n| n > 1.0)) {
+        append_reply_warning(&mut reply, "`count2` not used: it needs `dir2`, as [x, y, z], so the pattern repeats in one direction");
+    }
+    Ok(reply)
 }
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
@@ -12123,6 +12138,11 @@ fn pipe_body(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
+/// Whether the two lists hold the same things, in whatever order and however often.
+fn same_members<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+}
+
 fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.bounding_solid";
     let margin = optional_expr(p, "margin", cmd)?.unwrap_or_else(|| "0".into());
@@ -12141,7 +12161,15 @@ fn bounding_solid(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies: Vec<BodyName> = string_list(cmd, p, "bodies")?.into_iter().map(BodyName).collect();
     let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     if p.get("component").is_none_or(Value::is_null) {
-        return add_feature(s, p, FeatureKind::BoundingSolid { bodies, body_features, margin, contents: false, margins });
+        let bodies = crate::frames::from_first_placement(s, bodies);
+        // A box saved before it followed the parts it is around stays where it was while an edit
+        // keeps its bodies, in whatever order. Around other bodies it is a new box.
+        let stays = matches!(
+            s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind),
+            Some(FeatureKind::BoundingSolid { bodies: old, body_features: made_by, contents: false, placed: false, .. })
+                if same_members(old, &bodies) && same_members(made_by, &body_features)
+        );
+        return add_feature(s, p, FeatureKind::BoundingSolid { bodies, body_features, margin, contents: false, margins, placed: !stays });
     }
     if !bodies.is_empty() || !body_features.is_empty() {
         return Err(bad(cmd, "give `bodies` or `component`, not both"));
@@ -12158,7 +12186,7 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     if s.doc.features.iter().any(|f| f.component == component && matches!(f.kind, FeatureKind::BoundingSolid { contents: true, .. })) {
         return Err(bad("solid.bounding_solid", "the component already has an envelope"));
     }
-    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), body_features: Vec::new(), margin, contents: true, margins };
+    let kind = FeatureKind::BoundingSolid { bodies: Vec::new(), body_features: Vec::new(), margin, contents: true, margins, placed: false };
     // A component a link keeps is its linked design's. `Session::execute` refuses a feature put
     // into one after the command, which made and evaluated the envelope first, then evaluated the
     // design again without it: refused here before anything is made, in the same words (#32461).
@@ -12193,6 +12221,8 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         // The bodies as every earlier step leaves them.
         s.flush_deferred_edits();
     }
+    // Two copies of one part name the same body: scaled once, it has the size asked for.
+    let bodies = if size.is_some() { resolved_body_names(s, &bodies, &[]) } else { bodies };
     let sized = size.map(|size| super::scale_size::factors(s, size, &bodies, &body_features)).transpose()?;
     let factors: Option<[Expr; 3]> = match p.get("factors").and_then(Value::as_array) {
         _ if sized.is_some() => sized,
