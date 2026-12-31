@@ -886,7 +886,14 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   under the same rule as beside the walls. And the hollow of a shell with an open face may not run
   into a wall (`cavity::reaches_into_a_wall`): a point inside each of its faces is a tenth of the
   wall or less short of it. Only an open shell can keep such a region, as `remove_excess_faces`
-  passes it by
+  passes it by. The rule holds for the faces that are the inset of a wall, and only they are
+  measured: each lies the wall from its own wall, and any other wall's inset would have cut it
+  off before it came nearer. The faces that close the hollow at an opening are no insets. They
+  lie on the open face's surface, also where it runs on into the part up to the inset of the wall
+  beside it, and where a second wall stands on the open face (a bar through the flat end of
+  another), the surface run on crosses that wall's whole thickness. So a face with an inner point
+  on an open face, or on its whole plane, cylinder, cone, sphere or torus, is passed by, and so is
+  a point its own face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
   `solidcore-ops/src/offset/tests.rs`).
 - **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).

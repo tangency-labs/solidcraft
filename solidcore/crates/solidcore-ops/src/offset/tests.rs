@@ -33297,6 +33297,70 @@ fn a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused() {
     }
 }
 
+/// Two bars of radius 13 and length 80 from the origin, one along z and one leaning from it by
+/// `deg` towards x, each less `inset` at its side and its foot.
+#[allow(clippy::disallowed_methods)] // the test's own part, not ops geometry
+fn merging_bars(deg: f64, inset: f64) -> Body {
+    let (s, c) = det::sin_cos(deg.to_radians());
+    let bar = || make_cylinder([0.0, 0.0, inset], 13.0 - inset, 80.0 - inset).unwrap();
+    let leaning = bar();
+    leaning
+        .transform(&[
+            [c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, c, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    crate::boolean::boolean(bar(), leaning, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// solidcraft#43193: the look for a hollow that runs into a wall measures the insets of the walls
+/// only. Two bars that merge so narrowly that each passes through the other's far end, open at
+/// both ends: each bar's hollow ends on its end's plane, which crosses the other bar's side wall
+/// from the outside to its inset, so the faces that close the hollows there lie in a wall. What is
+/// right is the two bars less the two of the inner radius from the wall up.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own oracle, not ops geometry
+fn a_hollow_that_ends_on_an_opening_inside_another_wall_is_not_refused() {
+    all_fixes();
+    for (deg, wall) in [(12.7, 0.95), (12.7, 2.0), (15.0, 1.0)] {
+        let what = format!("bars at {deg} degrees, wall {wall}");
+        let b = merging_bars(deg, 0.0);
+        let whole = volume(&b);
+        let (s, c) = det::sin_cos(deg.to_radians());
+        let o = order(&b);
+        // the flat faces at the far ends: on z = 80, or on the leaning bar's end plane, where the
+        // box's two corners in x and z lie on it
+        let ends: Vec<usize> = {
+            let k = Kernel::default();
+            let brep = b.lock();
+            let flat_end = |bx: &Extent3d| {
+                let (lo, hi) = (bx.min(), bx.max());
+                let level = (lo.z - 80.0).abs() < 1e-6 && (hi.z - 80.0).abs() < 1e-6;
+                let leaning = (s * lo.x + c * hi.z - 80.0).abs() < 1e-6
+                    && (s * hi.x + c * lo.z - 80.0).abs() < 1e-6;
+                level || leaning
+            };
+            (0..o.faces.len())
+                .filter(|&i| flat_end(&face_bounding_box(&k, &brep, o.faces[i], true).unwrap()))
+                .collect()
+        };
+        assert_eq!(ends.len(), 4, "{what}");
+        shell(&b, &o, &ends, -wall).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(
+            b.check(crate::CheckLevel::All).unwrap().failures,
+            0,
+            "{what}"
+        );
+        let want = whole - volume(&merging_bars(deg, wall));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-6, "{what}: {got} for {want}");
+    }
+}
+
 /// solidcraft#41765: the fillet at a boss's foot comes along whole where a slot from its side cuts
 /// it, whatever the slot's width. The boss's seam parts the fillet, and at a half width from 2.3 to
 /// 2.9 the slot cut one of the two pieces off the boss: a scrap beside the flat, which was read as
