@@ -43174,14 +43174,14 @@ fn both_sides_of_a_tube_sawn_square_are_listed_as_long_as_their_beads_w644() {
     }
 }
 
-/// The post and tube of W644, their radii and the bore's `post`, `r` and `bore`, with a plate from x 200 on and a web 6 thick on it, from
+/// The post and tube of W644, their radii and the bore's `post`, `r` and `bore`, with a plate from x 200 on and a web 6 thick and 40 long inside it, from
 /// y 27 to 33: the four parts, and the tube's edge picked with the web's side at y 27 and the plate, as [`beads_round`] counts.
 fn tube_and_web([post, r, bore]: [f64; 3]) -> ([Body; 4], Vec<WeldPick>) {
     let round = |from: [f64; 3], way: [f64; 3], r: f64, long: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, long).unwrap();
     let along = [1.0, 0.0, 0.0];
     let hole = round([post - 1.0, 0.0, 50.0], along, bore, 62.0);
     let tube = solidcraft_kernel::boolean(&round([post, 0.0, 50.0], along, r, 60.0), &hole, BoolOp::Cut).unwrap().unwrap();
-    let (plate, web) = (block([200.0, 0.0, 0.0], [260.0, 60.0, 10.0]), block([200.0, 27.0, 10.0], [260.0, 33.0, 50.0]));
+    let (plate, web) = (block([200.0, 0.0, 0.0], [260.0, 60.0, 10.0]), block([210.0, 27.0, 10.0], [250.0, 33.0, 50.0]));
     let rim = [post, 0.0, 50.0 + r];
     let line = vec![
         edge_pick("tube", tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0, rim),
@@ -43213,8 +43213,8 @@ fn beads_round(parts: &[Body; 4], line: &[WeldPick], side: &str, around: bool) -
 }
 
 /// A web on a plate picked in one weld with a tube sawn square, its near side clicked: its bead lies before it on the arrow
-/// side, behind it on the other side and on both with both sides, each a throat of 2 and legs of 2 sqrt(2) along 60 mm, 4 x 60
-/// = 240 mm3. It was laid before the web each time, twice with both sides. On a thicker post a thinner tube's bead goes all
+/// side, behind it on the other side and on both with both sides, each a throat of 2 and legs of 2 sqrt(2) along its 40 mm, 4 x 40
+/// = 160 mm3. It was laid before the web each time, twice with both sides. On a thicker post a thinner tube's bead goes all
 /// the way round, its legs grown by the gap of 40 - sqrt(1600 - 121) = 1.542: the web's two are as large as each other.
 #[test]
 fn a_web_picked_with_a_tube_sawn_square_is_welded_on_the_side_asked_for() {
@@ -43225,7 +43225,7 @@ fn a_web_picked_with_a_tube_sawn_square_is_welded_on_the_side_asked_for() {
             assert_eq!((round, web.each_ref().map(Vec::len)), (sides * ring, want), "{tube:?}, {side}: {told:?}");
             let all: Vec<f64> = web.concat();
             assert!(all.iter().all(|v| (v - all[0]).abs() < 1e-3), "{tube:?}, {side}: {web:?}");
-            assert!(ring == 1 || (all[0] - 240.0).abs() < 1e-2, "{side}: {web:?}");
+            assert!(ring == 1 || (all[0] - 160.0).abs() < 1e-2, "{side}: {web:?}");
         }
     }
 }
