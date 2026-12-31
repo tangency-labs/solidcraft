@@ -541,7 +541,7 @@ fn continuation_holds(target: &Brep, face: FaceId, a: Point3, b: Point3, tol: f6
 }
 
 /// The round a solver rolls on, and its edge's surroundings at the corner.
-struct RoundAt {
+struct EndRound {
     round: Round,
     /// A point of the round's edge.
     on_edge: Point3,
@@ -558,7 +558,7 @@ struct RoundAt {
 ///
 /// # Errors
 /// Those of the topology walks, the convexity test and the closed form's evaluations and drops.
-fn round_at(
+fn end_round(
     k: &Kernel,
     target: &mut Brep,
     solver: &FilletSolver,
@@ -566,7 +566,7 @@ fn round_at(
     end_face: FaceId,
     side: EdgeuseId,
     tol: f64,
-) -> Result<Option<RoundAt>> {
+) -> Result<Option<EndRound>> {
     let circular = solver
         .fsg
         .as_ref()
@@ -623,7 +623,7 @@ fn round_at(
     let (Some(on0), Some(on1)) = (section.contact(0, offset0), section.contact(1, offset1)) else {
         return Ok(None);
     };
-    Ok(Some(RoundAt {
+    Ok(Some(EndRound {
         round: Round {
             centre: section.m + section.x * section.centre.0 + section.y * section.centre.1,
             axis: section.d,
@@ -643,7 +643,7 @@ fn round_at(
 
 /// How the End of the round of `filleted` at `vertex` leaves the end face F alone ([`EndPast`]),
 /// `side` the side edge between F and the face S of one rail, `tangent_seam` the edge between F and
-/// the face G of the other. Nothing for every other blend than [`round_at`]'s, and where neither
+/// the face G of the other. Nothing for every other blend than [`end_round`]'s, and where neither
 /// holds:
 /// - the rail on S passes W, the far end of the side edge, and ends on the foot of the face H that
 ///   F runs on into ([`run_on_seam`]). Where W is on the strip of S the round takes off, by more
@@ -669,7 +669,7 @@ pub(super) fn end_past(
     tol: f64,
 ) -> Result<EndPast> {
     let alone = EndPast::default();
-    let Some(at) = round_at(k, target, solver, filleted, end_face, side, tol)? else {
+    let Some(at) = end_round(k, target, solver, filleted, end_face, side, tol)? else {
         return Ok(alone);
     };
     let far = match edge::start_end_vertices(target, at.side_edge)? {
@@ -730,7 +730,7 @@ pub(super) fn end_past(
 fn run_on_seam(
     k: &Kernel,
     target: &mut Brep,
-    at: &RoundAt,
+    at: &EndRound,
     end_face: FaceId,
     side: EdgeuseId,
     far: VertexId,
