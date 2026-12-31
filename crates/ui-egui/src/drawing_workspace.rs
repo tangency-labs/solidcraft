@@ -616,15 +616,13 @@ fn runs_for_the_sheet(id: &str) -> bool {
     )
 }
 
-/// Runs `id`'s command: Flat Pattern View on the sheet shown, Model Dimensions on the view selected
-/// on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check Drawing's
-/// answer or what Model Dimensions added goes on the status line.
+/// Runs `id`'s command: Flat Pattern View on the sheet shown (see [`flat_view`]), Model Dimensions on the
+/// view selected on it, Update, Check Drawing and Revision Table on the open drawing. A refusal, Check
+/// Drawing's answer or what Model Dimensions added goes on the status line.
 fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     let encode = solidcraft_engine::doc::ids::encode;
     if id == "drawing.view.flat_pattern" {
-        if let Err(why) = app.run("drawing.view.flat", serde_json::json!({"sheet": active_sheet(app).map(encode)})) {
-            say_refused(app, "drawing.view.flat", &why);
-        }
+        flat_view(app);
         return;
     }
     if id == "drawing.dimension.from_model.planned" {
@@ -653,6 +651,33 @@ fn run_for_the_sheet(app: &mut SolveApp, id: &str) {
     };
     if let Err(why) = app.run(command, params) {
         say_refused(app, command, &why);
+    }
+}
+
+/// Places the flat pattern view of the last sheet metal body, with Edit View open on it when the design has
+/// others to choose from (#37216). Where the last one's flat is refused (a feature changed the body past what
+/// its flat holds), it shows the last body that has one, and the status line says why.
+fn flat_view(app: &mut SolveApp) {
+    let encode = solidcraft_engine::doc::ids::encode;
+    let mut place = serde_json::json!({"sheet": active_sheet(app).map(encode)});
+    let mut bodies: Vec<String> = app.session.model.state().surface_sheets.iter().map(|sheet| sheet.body.to_string()).collect();
+    let several = bodies.len() > 1;
+    let (mut made, mut refused) = (app.run("drawing.view.flat", place.clone()), None);
+    if let Err(why) = &made {
+        refused = Some(why.clone());
+        bodies.pop();
+        while let Some(body) = bodies.pop().filter(|_| made.is_err()) {
+            place["body"] = body.into();
+            made = app.run("drawing.view.flat", place.clone());
+        }
+    }
+    if let Ok(made) = &made
+        && let Some(view) = made["view"].as_str().and_then(solidcraft_engine::doc::ids::decode).filter(|_| several)
+    {
+        edit_object(app, "view", view);
+    }
+    if let Some(why) = refused {
+        app.set_status(refusal("drawing.view.flat", &why), made.is_err());
     }
 }
 
@@ -3127,6 +3152,33 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps, "and adds no undo step");
     }
 
+    /// Edit View offers Modeled threads as symbols only when the design has a modeled thread, unticked
+    /// as before (#30710): the tick and OK set it, and nothing else.
+    #[test]
+    fn a_views_panel_draws_modeled_threads_as_symbols() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front"})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().view(base).unwrap().settings.clone();
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(h.step(&json!({"widget": "Modeled threads as symbols"})).is_err(), "no modeled thread");
+        h.app.run("solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true})).unwrap();
+        h.frames(4);
+        assert_eq!(own(&h).thread_symbols, None, "off as before");
+        h.step(&json!({"widget": "Modeled threads as symbols"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!((own(&h).thread_symbols, own(&h).tangent_edges), (Some(true), None));
+    }
+
     /// Edit View turns a view's automatic centre marks on (#32487): the tick shows the kinds and
     /// limits, a kind unticked makes the kinds the view's own, and OK with Tangent edges ticked too
     /// saves both as one undo step. Follow parent view or drawing drops the view's own kinds again.
@@ -3891,8 +3943,74 @@ mod tests {
         crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
         assert_eq!(flats(&h), 1, "a flat pattern view on the sheet shown: {:?}", h.app.status);
         assert!(status(&h).is_none_or(|(_, error)| !error), "{:?}", h.app.status);
+        assert!(h.app.drawing_workspace.options.is_none(), "one sheet metal body leaves nothing to choose");
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(flats(&h), 0, "in one undo step");
+    }
+
+    /// A new drawing of a design with two sheet metal bodies, `Plate` and then `Lid`, the last with a
+    /// block joined onto it where `boss`.
+    fn drawing_of_two_sheets(boss: bool) -> Harness {
+        use serde_json::json;
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (body, x) in [("Plate", 0), ("Lid", 200)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": body})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 100, 60]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("sheet.flange", json!({"type": "base", "sketch": body, "body_name": body})).unwrap();
+        }
+        if boss {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": "Block"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [240, 20], "p1": [260, 40]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join", "name": "Boss"})).unwrap();
+        }
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h
+    }
+
+    /// The flat pattern views of the open drawing, each with the body it shows.
+    fn flat_views(h: &Harness) -> Vec<(u64, String)> {
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let body = |kind: &ViewKind| if let ViewKind::Flat { body, .. } = kind { Some(body.clone()) } else { None };
+        drawing.views.iter().filter_map(|view| Some((view.id, body(&view.kind)?))).collect()
+    }
+
+    /// Where the last sheet metal body's flat is refused, as after a block joined onto it, Flat Pattern View
+    /// shows the other one's, open in Edit View, and the status line says why (#37216).
+    #[test]
+    fn a_flat_pattern_view_passes_over_a_body_whose_flat_is_refused() {
+        let mut h = drawing_of_two_sheets(true);
+        crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
+        h.frames(4);
+        let [(view, body)] = &flat_views(&h)[..] else { panic!("one flat pattern view: {:?}", h.app.status) };
+        assert_eq!((body.as_str(), h.app.drawing_workspace.options), ("Plate", Some(Tool::Edit(Some(*view)))));
+        let status = format!("{:?}", h.app.status);
+        assert!(status.contains("the flat pattern of `Lid` can't include Boss"), "{status}");
+    }
+
+    /// With several sheet metal bodies, Flat Pattern View places the last one's flat with Edit View open on
+    /// it, and Edit View's Body list changes which one it shows (#37216).
+    #[test]
+    fn a_flat_pattern_views_body_is_chosen_in_edit_view() {
+        use serde_json::json;
+        let mut h = drawing_of_two_sheets(false);
+        crate::test_support::click(&mut h, "button:drawing.view.flat_pattern");
+        h.frames(4);
+        let [(view, body)] = &flat_views(&h)[..] else { panic!("one flat pattern view: {:?}", h.app.status) };
+        assert_eq!((body.as_str(), h.app.drawing_workspace.options), ("Lid", Some(Tool::Edit(Some(*view)))));
+        h.step(&json!({"click": {"handle": "drawing:edit:body"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Plate"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(flat_views(&h), [(*view, "Plate".to_owned())], "{:?}", h.app.status);
+        assert!(h.app.drawing_workspace.options.is_none(), "OK closes the panel");
     }
 
     /// A drawing's views and notes are picked, selected all, cleared and deleted with the model's
