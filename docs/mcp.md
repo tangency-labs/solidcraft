@@ -128,6 +128,9 @@ Endpoints and multi-client serialization:
   shutting down the shared SolidCraft server or disrupting other connected clients.
 - `GET /mcp` returns `405 Method Not Allowed` (`Allow: POST, DELETE`) because this server does not
   push unsolicited server-initiated SSE streams.
+- Without `--http-session-designs`, all connected HTTP clients share **one** design and **one**
+  save path: one client's `file.save_as` changes where another client's later plain `file.save`
+  writes. For independent headless clients, use `--http-session-designs` as described below.
 - With `--http-session-designs`, each successful `initialize` starts a blank headless design.
   Keep sending the same session ID to keep the design, undo history and save path. Use this flag
   with `--headless --http ADDR`. It cannot be combined with `--in` or `--connect`. All clients
