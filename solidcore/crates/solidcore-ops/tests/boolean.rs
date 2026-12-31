@@ -29112,6 +29112,168 @@ fn a_hole_ending_a_hair_before_a_bore_s_wall_ends_keeps_its_rim_once() {
     }
 }
 
+/// The outline of a cut's tool at `y`, `dz` up (#15702): a wall at x = -7 up to z = -10.321068, an arc
+/// of radius `r` in from it over 45 degrees, the arc's tangent on to x = -0.3, and back round far
+/// outside the block.
+fn lead_outline(r: f64, y: f64, dz: f64) -> Vec<Curve> {
+    let center = [r - 7.0, -10.321_068];
+    let leg = r * std::f64::consts::FRAC_1_SQRT_2;
+    let end = [center[0] - leg, center[1] + leg];
+    let at = |p: [f64; 2]| [p[0], y, p[1] + dz];
+    let line = |a, b| Curve::Line {
+        start: at(a),
+        end: at(b),
+    };
+    let lip = [-0.3, end[1] - 0.3 - end[0]];
+    vec![
+        line(lip, end),
+        Curve::Arc {
+            center: at(center),
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.75 * PI,
+            end: PI,
+        },
+        line([-7.0, center[1]], [-7.0, -21.0]),
+        line([-7.0, -21.0], [-9.0, -21.0]),
+        line([-9.0, -21.0], [-9.0, 5.0]),
+        line([-9.0, 5.0], [-0.3, 5.0]),
+        line([-0.3, 5.0], lip),
+    ]
+}
+
+/// A block cut straight along y by [`lead_outline`], then by the same outline swept along a path that
+/// bends `sag` down over 19 to both sides and touches the straight cut at y = 0 (#15702). The swept
+/// arc and the straight cut's cylinder meet along the arc there; where the arc runs into the wall
+/// the path's bend lies in both surfaces, so they agree to second order at that one point. The
+/// overlap test took them for one surface and every operation was refused ("a classification
+/// found 0 nearest points on the face's surface").
+///
+/// Lowered by d, the outline takes a strip off the cut block at each y as wide as the outline steps
+/// back over its height, -0.3 + 7 = 6.7, so the sweep takes 6.7 times the integral of d over the
+/// block's 35: with t = 17.5/19, 38 sag t^3 / 3 along the parabola and 38 sag (t^3 / 2 - t^4 / 8)
+/// along the natural spline through its three points, the report's path. The last two bends are so
+/// shallow that the strip's edges came out too close for the body check; they stay refused.
+/// Counts. The straight cut leaves a prism on a seven-sided outline: 9 faces, 21 edges, 14 vertices.
+/// - The cut splits its arc and its slope at y = 0 (2 faces and 2 edges more) and the three long
+///   edges beside them (3 edges, 3 vertices).
+/// - The strip is two parts, one to each side, that meet along the arc and the slope at y = 0. Each
+///   has 7 faces, 6 edges round its end, 6 long ones and 6 vertices at its end; the 2 edges and 3
+///   vertices at y = 0 are both parts'.
+/// - The union has the tool's 9 faces, its arc and slope left at both of its ends (2 more), and the
+///   prism's 5 that the tool doesn't touch. Its vertices are the tool's 14, the prism's 4 far from the
+///   tool and the 5 where the tool leaves it on each end; the edges follow from Euler's formula.
+///
+/// Where the two arcs run into the wall they lie d^2 / 2r apart. At the bend of 0.02 with the radius
+/// 7.5 that is 1.9e-5, within the tolerance of 2e-5: the strip's side on the wall, d high, closes to
+/// an edge there. So each part of the strip has a face, 2 edges and a vertex less, and the union has
+/// one more vertex and edge at each end, where the tool's arc parts from the wall. At the same bend
+/// with the radius 5 it is 2.9e-5, and the counts are those above.
+#[test]
+fn a_profile_swept_past_its_own_straight_cut_touches_it_at_one_line() {
+    all_fixes();
+    let t: f64 = 17.5 / 19.0;
+    let at = |y: f64, z: f64| [-7.0, y, z, 1.0];
+    for (r, sag, spline) in [
+        (5.0, 2.650_071_333, true),
+        (5.0, 2.650_071_333, false),
+        (1.0, 0.3, true),
+        (5.0, 0.02, false),
+        (7.5, 0.02, false),
+        (7.5, 0.0015, false),
+        (3.0, 0.006, false),
+    ] {
+        let (path, bent) = if spline {
+            let third = 19.0 / 3.0;
+            let points = vec![
+                at(-19.0, -sag),
+                at(-2.0 * third, -sag / 2.0),
+                at(-third, 0.0),
+                at(0.0, 0.0),
+                at(third, 0.0),
+                at(2.0 * third, -sag / 2.0),
+                at(19.0, -sag),
+            ];
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+            (
+                Curve::Nurbs {
+                    degree: 3,
+                    points,
+                    knots,
+                },
+                t * t * t * (1.0 / 2.0 - t / 8.0),
+            )
+        } else {
+            let points = vec![at(-19.0, -sag), at(0.0, sag), at(19.0, -sag)];
+            let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+            (
+                Curve::Nurbs {
+                    degree: 2,
+                    points,
+                    knots,
+                },
+                t * t * t / 3.0,
+            )
+        };
+        let block = || {
+            let along = [0.0, 1.0, 0.0];
+            let straight = lead_outline(r, -25.0, 0.0);
+            let straight = extrude(&straight, along, 50.0, 0.0, DraftCorner::Curvature, true);
+            let block = make_box([-7.0, -17.5, -15.6], [8.5, 35.0, 17.6]).unwrap();
+            boolean(block, straight.unwrap(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let profile = lead_outline(r, -19.0, -sag);
+        let path = [path];
+        let tool = || {
+            let swept = sweep_placed(&profile, &path, SweepFrame::Translate, true);
+            swept.unwrap().0
+        };
+        let (cut, swept) = (volume(&block()), volume(&tool()));
+        let taken = 6.7 * 38.0 * sag * bent;
+        // the strip's side on the wall, thinner than the tolerance
+        let deepest = sag * t * t;
+        let closes = deepest * deepest / (2.0 * r) < 2e-5;
+        let (strip, union) = if closes {
+            ([12, 22, 13], [16, 44, 30])
+        } else {
+            ([14, 26, 15], [16, 42, 28])
+        };
+        for (op, want, counts) in [
+            (BooleanOp::Subtract, cut - taken, [11, 26, 17]),
+            (BooleanOp::Intersect, taken, strip),
+            (BooleanOp::Union, cut - taken + swept, union),
+        ] {
+            let made = match boolean(block(), tool(), op) {
+                Ok(made) => made.unwrap(),
+                // a strip of a few hundred tolerances is made right or not at all
+                Err(_) if sag < 0.01 => continue,
+                Err(e) => panic!("r {r} sag {sag} {op:?}: {e:?}"),
+            };
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "r {r} sag {sag} {op:?}: {}", report.text);
+            assert_eq!(made.counts().unwrap(), counts, "r {r} sag {sag} {op:?}");
+            let v = volume(&made);
+            // the thinnest strip, 0.017 at most, is within the tolerance beside the touch
+            assert!(
+                (v - want).abs() < 1e-6,
+                "r {r} sag {sag} {op:?}: {v}, not {want}"
+            );
+        }
+        if r == 5.0 && spline {
+            // the report's part
+            let left = volume(
+                &boolean(block(), tool(), BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert!((left - 3_396.225).abs() < 1e-3, "{left}");
+        }
+    }
+}
+
 /// SolidCraft #7549: a flange cut off a cone's foot by a ring as wide as the flange, a hair off:
 /// sketches solved and revolved in the app leave two walls that are to be one some 1e-10 apart. The
 /// ring's wall and the flange's are then taken for one wall, and their rims have to be found on

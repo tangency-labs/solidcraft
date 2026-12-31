@@ -52,6 +52,7 @@ pub const ALLOWED: &[(&str, &str)] = &[
     ("mesh_body_with_fan_diagonals", "a mesh is no kernel's body: every design takes one in"),
     ("mesh_body_with_normals", "a mesh is no kernel's body: every design takes one in"),
     ("noted_folds", CHECKS),
+    ("patch_parts", "picks among the bodies handed in, and makes none"),
     ("place_matrix", "asks the kernel that holds the body itself, as `transform_matrix`"),
     ("records_from_bodies", READS),
     ("records_import", READS),
