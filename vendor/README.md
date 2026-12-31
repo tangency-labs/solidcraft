@@ -183,6 +183,11 @@ SolidCraft changes:
   (the `wp::pointer_gestures` module); drop the example and test targets.
 - `src/event.rs`, `src/changelog/unreleased.md`: the platform notes of both events and the
   changelog entry.
+- `Cargo.toml`, `src/platform_impl/linux/wayland/` (`state.rs`, `types/mod.rs`, `window/mod.rs`,
+  `window/state.rs`; `types/kwin_blur.rs` removed), `src/window.rs`: no KDE background blur.
+  `Window::set_blur` does nothing on Wayland, as on X11 and Windows. SolidCraft never calls it, and
+  the crate behind it (`wayland-protocols-plasma`) generates its code from KDE protocol files under
+  LGPL-2.1-or-later. Keep it out when updating winit.
 - `src/platform_impl/windows/event_loop.rs`, `window_state.rs`, `mod.rs`, `src/platform/windows.rs`
   (`set_quiet_window_move`): a process-wide switch with which Windows' modal move and size loop
   (`WM_ENTERSIZEMOVE` … `WM_EXITSIZEMOVE`, entered when the title bar is dragged) no longer makes
