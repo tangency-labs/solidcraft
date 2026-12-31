@@ -2588,6 +2588,13 @@ pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
 }
+/// The points a guide rail is followed along.
+///
+/// Unanswered in the stub build ([`super::unanswered`]).
+#[must_use]
+pub fn guide_rail_points(_path: &PointPath) -> Vec<Vec3> {
+    unanswered("guide_rail_points", Vec::new())
+}
 
 /// [`point_path_points`] with exact interior crossings on `planes`.
 ///

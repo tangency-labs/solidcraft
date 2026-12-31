@@ -741,18 +741,18 @@ fn handles_of(
 }
 
 /// The guide rails as the loft through `sections` follows them, so its handles show the pairing it
-/// is built with: chosen as the body's are ([`super::along_rails`]), by whether they meet the
+/// is built with: chosen as the body's are ([`super::along_loft_rails`]), by whether they meet the
 /// sections. Rails that miss a section either way, which the loft refuses, as they are sampled.
 fn rails_as_built(doc: &Document, st: &ModelState, rails: &[crate::SweepRail], component: u64, sections: &[ShapeSection]) -> Result<Vec<Vec<Vec3>>> {
     let start = sections.first().and_then(|s| s.segs.first().map(|seg| s.ss.plane.to_world(seg.start())));
     let Some(start) = start.filter(|_| !rails.is_empty()) else { return Ok(Vec::new()) };
     let planes: Vec<_> = sections.iter().map(|s| super::rail_plane(&s.ss.plane)).collect();
     let secs: Vec<_> = sections.iter().map(|s| (s.ss.plane, s.segs.to_vec())).collect();
-    let met = super::along_rails(doc, st, rails, component, start, &planes, |rails| {
+    let met = super::along_loft_rails(doc, st, rails, component, start, &planes, |rails| {
         kernel::loft_rails_meet(&secs, &rails)?;
         Ok(rails)
     });
-    met.or_else(|_| super::rail_polylines(doc, st, rails, component, start, &[]))
+    met.or_else(|_| super::loft_rail_polylines(doc, st, rails, component, start))
 }
 
 /// What the app draws to edit the shape of a loft described by `kind` (a [`FeatureKind::Loft`] or

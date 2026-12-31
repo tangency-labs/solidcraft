@@ -577,7 +577,8 @@ impl SpaceBezier {
         Some((self.point(x)?, normalized(self.derivative(x)?)?))
     }
 
-    /// Number of uniform chord steps along the span that keep every chord within `tol` of it.
+    /// Number of uniform chord steps along the span that keep every chord within `tol` of it, by
+    /// the bound of [`Self::polyline`].
     pub fn polyline_steps(&self, tol: f64) -> usize {
         let c = self.ctrl();
         let n = self.degree() as f64;
@@ -604,9 +605,55 @@ impl SpaceBezier {
 
     /// Points along the span, without its start, every chord within `tol` of it (by the bound
     /// on the homogeneous second differences, as for a polynomial span of weight one; a rational
-    /// span's homogeneous bound over its smallest weight).
+    /// span's homogeneous bound over its smallest weight). That leaves out how the weights bend a
+    /// span, so one of uneven weights can lie farther off: [`Self::polyline_within`] holds for it.
     pub fn polyline(&self, tol: f64) -> Vec<Vec3> {
         let k = self.polyline_steps(tol);
+        (1..=k)
+            .filter_map(|i| self.point(i as f64 / k as f64))
+            .collect()
+    }
+
+    /// [`Self::polyline`] with every chord within `tol` of the span also where its weights are
+    /// uneven, or in 512 chords. Pinned by `chords_keep_their_tolerance_whatever_the_weights`.
+    ///
+    /// Between the ends of a chord the homogeneous span lies off the line between them by `e` in
+    /// its points and by `f` in its weight, each at most an eighth of its second derivative's
+    /// bound over the number of chords squared. So the point of the span lies at most
+    /// `(e + r f) / w` off a point of the chord, `w` the least weight and `r` how far the chord's
+    /// points can be from the origin: the farthest control point, counted from the middle of the
+    /// span's box, so that the chords are the same wherever the span lies.
+    pub fn polyline_within(&self, tol: f64) -> Vec<Vec3> {
+        let c = self.ctrl();
+        let weight = c.first().map_or(1.0, |q| q.w);
+        if c.iter().all(|q| q.w == weight) {
+            return self.polyline(tol);
+        }
+        let n = self.degree() as f64;
+        let points: Vec<Vec3> = c.iter().filter_map(|q| q.project()).collect();
+        let (mut low, mut high) = (self.start(), self.start());
+        for p in &points {
+            low = Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
+            high = Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
+        }
+        let middle = (low + high) * 0.5;
+        let far = points.iter().map(|p| len(*p - middle)).fold(0.0, f64::max);
+        let least = c.iter().map(|q| q.w).fold(f64::INFINITY, f64::min);
+        let bend = c
+            .windows(3)
+            .map(|w| {
+                if let [a, b, c] = w {
+                    let h = *a - *b * 2.0 + *c;
+                    len(h.xyz() - middle * h.w) + far * h.w.abs()
+                } else {
+                    0.0
+                }
+            })
+            .fold(0.0, f64::max)
+            * n
+            * (n - 1.0).max(1.0)
+            / least;
+        let k = ((bend / (8.0 * tol.max(1e-9))).sqrt().ceil() as usize).clamp(1, 512);
         (1..=k)
             .filter_map(|i| self.point(i as f64 / k as f64))
             .collect()
@@ -791,6 +838,72 @@ mod tests {
 
     fn bits(v: Vec3) -> [u64; 3] {
         [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
+    }
+
+    /// (#36832 review) A chord stays within the tolerance of a span whatever its weights, far from
+    /// the origin as beside it, and in the same number of chords. The first span's homogeneous
+    /// points lie evenly on a line, so `polyline` drew it as one chord, 0.82 off it, at every
+    /// tolerance. A span of even weights is drawn as before.
+    #[test]
+    fn chords_keep_their_tolerance_whatever_the_weights() {
+        let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+        let off = |span: &SpaceBezier, after: &[Vec3]| {
+            let k = after.len();
+            let mut from = span.start();
+            let mut most = 0.0_f64;
+            for (i, to) in after.iter().enumerate() {
+                let along = *to - from;
+                for j in 0..=16 {
+                    let p = span
+                        .point((i as f64 + f64::from(j) / 16.0) / k as f64)
+                        .unwrap();
+                    let t = (dot(p - from, along) / dot(along, along)).clamp(0.0, 1.0);
+                    most = most.max(len(p - from - along * t));
+                }
+                from = *to;
+            }
+            most
+        };
+        let even = SpaceBezier::new(&[
+            HPoint {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+                w: 1.0,
+            },
+            HPoint {
+                x: 1.0,
+                y: 1.0,
+                z: 0.0,
+                w: 0.1,
+            },
+            HPoint {
+                x: 2.0,
+                y: 1.0,
+                z: 0.0,
+                w: 1.0,
+            },
+        ])
+        .unwrap();
+        assert_eq!(even.polyline(1e-6).len(), 1);
+        assert!(off(&even, &even.polyline(1e-6)) > 0.8);
+        for (i, span) in spans().into_iter().chain([even]).enumerate() {
+            for tol in [0.1, 0.01, 1e-3] {
+                let drawn = span.polyline_within(tol);
+                let most = off(&span, &drawn);
+                assert!(most <= tol, "span {i} within {tol}: {most} off");
+                if i == 0 {
+                    assert_eq!(drawn, span.polyline(tol), "even weights, within {tol}");
+                }
+                let far = Vec3::new(4096.0, -2048.0, 1024.0);
+                let moved = span.mapped(|p| p + far).unwrap();
+                assert_eq!(
+                    moved.polyline_within(tol).len(),
+                    drawn.len(),
+                    "span {i} within {tol}, far from the origin"
+                );
+            }
+        }
     }
 
     /// The results the adapter's `SpaceBezier` gave before it moved here, to the bit: a cubic,

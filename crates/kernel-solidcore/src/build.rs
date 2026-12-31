@@ -1505,7 +1505,7 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
     // made, with the message it always had.
-    let guides = if joins.is_some() { rail_guides(sections, rails) } else { Vec::new() };
+    let guides = if joins.is_some() { rail_guides(sections, rails, &shape.connectors) } else { Vec::new() };
     let pins = Pins { connectors: &shape.connectors, guides: &guides };
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
     let runs = joins.is_some();
@@ -1534,13 +1534,14 @@ pub fn loft_end_frames(sections: &[(Plane, Loop2)], joins: &[bool], shape: &Loft
 
 /// Where each of one or two `rails` meets each closed section as given
 /// ([`crate::loft_rails::rail_points`]), none for a rail that misses a section or for more rails:
-/// the railed loft refuses those with its own message.
-pub(crate) fn rail_guides(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>]) -> Vec<Vec<crate::LoftPoint>> {
+/// the railed loft refuses those with its own message. `connectors` are the loft's own, which a
+/// rail beside them keeps clear of.
+pub(crate) fn rail_guides(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], connectors: &[Vec<crate::LoftPoint>]) -> Vec<Vec<crate::LoftPoint>> {
     if !(1..=2).contains(&rails.len()) {
         return Vec::new();
     }
     let given: Vec<(Plane, &[Seg2])> = sections.iter().map(|(p, l)| (*p, l.segs.as_slice())).collect();
-    crate::loft_rails::rail_points(&given, rails).unwrap_or_default()
+    crate::loft_rails::rail_points(&given, rails, connectors).unwrap_or_default()
 }
 
 /// A loft through regions with matching hole counts. Hole walls are built alongside the
@@ -2131,8 +2132,11 @@ fn smlib_sweep(
     crate::smlib_sweeps::sweep(plane, &pieces, path, translate)
 }
 
-/// The path as a polyline: its first point, then each segment's points (arcs within 0.01 mm of
-/// their chords).
+/// How far a path's polyline may lie from its curves (mm) ([`path_polyline`]).
+pub(crate) const PATH_CHORD: f64 = 1e-2;
+
+/// The path as a polyline: its first point, then each segment's points (within [`PATH_CHORD`]
+/// of its curves).
 pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
     path_polyline_at_planes(path, &[])
 }
@@ -2143,7 +2147,7 @@ pub fn path_polyline_at_planes(path: &[PathSeg], planes: &[(Vec3, Vec3)]) -> Res
     let first = path.first().map(PathSeg::start).ok_or_else(|| KernelError::Invalid("the path needs 1…1000 segments".into()))?;
     let mut pts = vec![first];
     for seg in path {
-        pts.extend(seg.points_after_start_at_planes(1e-2, planes));
+        pts.extend(seg.points_after_start_at_planes(PATH_CHORD, planes));
     }
     Ok(pts)
 }

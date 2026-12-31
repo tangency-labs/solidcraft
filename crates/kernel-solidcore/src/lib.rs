@@ -649,6 +649,7 @@ pub use point_path::drop_path_onto_face;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::guide_rail_points;
 pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
