@@ -135,6 +135,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .replace("panel_bindings::PanelPlugin", "panel_v2_bindings::PanelPluginV2")
         .replace("panel_provider!", "panel_v2_provider!")
         // `State` is one type for both ABIs, so its own helper method needs a name per ABI.
+        .replace("const PANEL_ABI_V2: bool = false;", "const PANEL_ABI_V2: bool = true;")
         .replace("fn panel(&mut self", "fn panel_v2(&mut self")
         .replace("self.panel(", "self.panel_v2(")
         .replace("enabled: None", "enabled: value.enabled.map(|enabled| match enabled { wit::BindableBool::Literal(flag) => model::BindableBool::Literal(flag), wit::BindableBool::Bind(bind) => model::BindableBool::Binding { bind } })");

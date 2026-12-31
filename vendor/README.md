@@ -48,6 +48,13 @@ egui's own LFS storage has. They are left out of `vendor/egui`, with the `filter
 (`crates/eframe/data`, `crates/egui/assets`) are plain files upstream too. Without them egui's
 screenshot tests have nothing to compare against and its `images` example does not build.
 
+### smithay-clipboard stays at 0.7.2
+
+egui-winit's Wayland clipboard. 0.7.3 behaves the same, but needs `smithay-client-toolkit` 0.20: a
+second copy beside winit's 0.19, and with it `wayland-protocols-misc`, which generates code from a
+KDE protocol file under LGPL-2.1-or-later. `Cargo.lock` therefore holds 0.7.2, and
+`deny.toml` refuses that package.
+
 ### Updating egui
 
 ```sh
@@ -183,6 +190,13 @@ SolidCraft changes:
   (the `wp::pointer_gestures` module); drop the example and test targets.
 - `src/event.rs`, `src/changelog/unreleased.md`: the platform notes of both events and the
   changelog entry.
+- `Cargo.toml`, `src/platform_impl/linux/wayland/` (`state.rs`, `types/mod.rs`, `window/mod.rs`,
+  `window/state.rs`; `types/kwin_blur.rs` removed), `src/window.rs`: no KDE background blur.
+  `Window::set_blur` does nothing on Wayland, as on X11 and Windows. SolidCraft never calls it, and
+  the crate behind it (`wayland-protocols-plasma`) generates its code from KDE protocol files under
+  LGPL-2.1-or-later. Keep it out when updating winit.
+- `Cargo.toml`: `tracing` with its `log` feature on Linux and BSD, so winit's warnings reach
+  SolidCraft's log file. Until smithay-clipboard went back to 0.7.2, another package switched it on.
 - `src/platform_impl/windows/event_loop.rs`, `window_state.rs`, `mod.rs`, `src/platform/windows.rs`
   (`set_quiet_window_move`): a process-wide switch with which Windows' modal move and size loop
   (`WM_ENTERSIZEMOVE` … `WM_EXITSIZEMOVE`, entered when the title bar is dragged) no longer makes

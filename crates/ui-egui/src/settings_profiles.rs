@@ -48,6 +48,7 @@ const MAX_ID: usize = 200;
 const PROFILE_KEYS: &[&str] = &[
     "arcball_orbit",
     "arcball_sensitivity",
+    "axis_orbit_keys",
     "browser_bodies_folders",
     "browser_color_tabs",
     "browser_eye_left",
@@ -68,6 +69,7 @@ const PROFILE_KEYS: &[&str] = &[
     "free_orbit",
     "free_orbit_key",
     "free_orbit_upright",
+    "freecad_edge_roll",
     "hidden_toolbar_tabs",
     "hide_constraint_glyphs_zoomed_out",
     "history_in_browser",
@@ -98,6 +100,7 @@ const PROFILE_KEYS: &[&str] = &[
     "navigation_bar",
     "navigator_fit",
     "navigator_position",
+    "navigator_size",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",
@@ -137,6 +140,7 @@ const PROFILE_KEYS: &[&str] = &[
     "sketch_construction_lines",
     "sketch_exit_view",
     "sketch_face_activates_part",
+    "sketch_infer_constraints",
     "sketch_open_look_at",
     "sketch_recent_snap",
     "sketch_snap_to_visible_grid",
@@ -496,7 +500,7 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
         app.keymap.load(s);
     }
     if let Some(f) = doc.get("favourites").and_then(Value::as_array) {
-        app.sbox.pinned = f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+        app.sbox.pinned = crate::shortcut_box::entries(f.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
     }
     if let Some(t) = doc.get("toolbar") {
         app.toolbar_custom.load(t);
