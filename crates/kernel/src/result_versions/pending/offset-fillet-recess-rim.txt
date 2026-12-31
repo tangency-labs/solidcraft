@@ -1,1 +1,0 @@
-offset: an Offset with rounded edges uses the same Fillet, whose rim of a recess no longer cuts into the concave round beside it (#42123)
