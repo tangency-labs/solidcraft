@@ -1778,6 +1778,13 @@ fn supports_past_unmet_strip(
         };
         let drift = match beyond_profile {
             Profile::Line { .. } => section.drift(sine),
+            // a flat spline wall or a cylinder with a hair of taper has no definition to bound
+            // the drift by: it keeps the first-order margin
+            Profile::Circle { .. }
+                if opposite.definition.is_none() || support.definition.is_none() =>
+            {
+                section.drift(sine)
+            }
             Profile::Circle { .. } => {
                 let offsets = [other_offset, offset_beyond];
                 let Some(bound) =
@@ -1832,7 +1839,11 @@ fn supports_past_unmet_strip(
         let Some(other_binormal) = face_binormal(k, target, filleted, other_face, t_mid)? else {
             continue;
         };
-        if !other_profile.leads_into(other_contact, section.to2(m + other_binormal), tol) {
+        let margin = match beyond_profile {
+            Profile::Line { .. } => tol,
+            Profile::Circle { .. } => band.margin,
+        };
+        if !other_profile.leads_into(other_contact, section.to2(m + other_binormal), margin) {
             continue;
         }
         if let Some(slot) = out.get_mut(side) {
