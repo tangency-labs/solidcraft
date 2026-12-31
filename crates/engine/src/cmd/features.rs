@@ -6434,15 +6434,16 @@ fn about_once(moves: &[Value]) -> Vec<Value> {
 /// The edge or round face of the model a move's turn is about (`about`, #17974), kept so the turn
 /// follows it. It needs `axis` and `angle`: the edge gives the line the move turns about, `axis`
 /// the sense of the turn, and with `origin` the line it turns about when the edge is not found.
-fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
+/// Given with a point of that line in the world, as it is now.
+fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<(solidcraft_doc::construct::GeoRef, Vec3)>> {
     let Some(v) = p.get("about") else { return Ok(None) };
-    let Some((geo, ..)) = super::construct::model_axis_param(s, Some(v), cmd)? else {
+    let Some((geo, at, _)) = super::construct::model_axis_param(s, Some(v), cmd)? else {
         return Err(bad(cmd, "`about` must be {edge: [x,y,z], body?} or {face: [x,y,z], body?}"));
     };
     if p.get("axis").and_then(direction3).is_none() || p.get("angle").is_none() {
         return Err(bad(cmd, "`about` needs `axis` and `angle`"));
     }
-    Ok(Some(geo))
+    Ok(Some((geo, at)))
 }
 
 /// What a turn about the bodies' own centre saves (`follow_bodies`): `origin` less the centre of
@@ -6490,7 +6491,7 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let mut origin = point_param(s, p, "origin", cmd)?;
-    let rotate_about = move_turn_about(s, p, cmd)?;
+    let (rotate_about, line_at) = move_turn_about(s, p, cmd)?.unzip();
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
@@ -6517,8 +6518,15 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
         s.flush_deferred_edits();
         let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
-        origin =
-            solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, copy_frames.first(), about, axis).map(point_expr);
+        origin = match (copy_frames.first(), line_at) {
+            // A copy keeps it as seen from the placement it is made of, which can be a second one.
+            (Some(copied_at), Some(at)) => {
+                let placed = solidcraft_doc::mat_mul(&s.active_component_frame(), copied_at);
+                solidcraft_doc::mat_inverse(&placed).map(|inverse| solidcraft_doc::apply_point(&inverse, at))
+            }
+            _ => solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis),
+        }
+        .map(point_expr);
     }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.

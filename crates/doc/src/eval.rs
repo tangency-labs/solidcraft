@@ -13098,14 +13098,6 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
             }
         }
-        FeatureKind::Move { rotate_about: Some(about), copy_frames, .. } => {
-            reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
-            // A copy looks for the placement it was made of among all of them ([`copied_from`]).
-            if !copy_frames.is_empty() {
-                reads.all = true;
-                reads.unlisted = true;
-            }
-        }
         FeatureKind::CapturePosition { moves, joints } => {
             "capture_position".hash(&mut h);
             for m in moves {
@@ -13140,6 +13132,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             return h.finish() | 1;
         }
         _ => {}
+    }
+    // Beside what an arm above reads of the bodies a Move carries or finds through their features.
+    if let FeatureKind::Move { rotate_about: Some(about), copy_frames, .. } = &f.kind {
+        reads.geo_with_anchor(doc, f.component, st, about, &mut h, &mut has_captured_anchor);
+        // A copy looks for the placement it was made of among all of them ([`copied_from`]).
+        if !copy_frames.is_empty() {
+            reads.all = true;
+            reads.unlisted = true;
+        }
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -47843,7 +47844,10 @@ fn move_turn_line(
     let found = cs.and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
     let into_bodies = match (source, copied_at, &found) {
         (Some(source), Some(copied_at), Ok(line)) => {
-            crate::mat_inverse(&copied_from(doc, source, copied_at, &found_frame, on.as_deref(), *line, (origin, axis)))
+            let sources: Vec<&ModelBody> = bodies.iter().filter_map(|n| st.bodies.iter().find(|b| b.name == *n)).collect();
+            let part = on.as_deref().and_then(|path| sources.iter().find_map(|b| Some((*b, placement_on(doc, b, path)?))));
+            let (source, part) = part.map_or((source, None), |(b, path)| (b, Some(path)));
+            crate::mat_inverse(&copied_from(doc, source, copied_at, (comp, &found_frame), part, *line, (origin, axis)))
         }
         _ => source.and_then(|b| crate::mat_inverse(&body_world(doc, b))).map(|inverse| crate::mat_mul(&inverse, &found_frame)),
     };
@@ -47875,44 +47879,64 @@ fn placement_of_axis(doc: &Document, st: &ModelState, cs: &ModelState, about: &c
     Some(doc.first_path(doc.model_body_component(body)))
 }
 
+/// The placement of the component that holds `body` on the way to the placement `path`: `path`
+/// itself or one it is inside. `None` when that component is not on the way.
+fn placement_on<'a>(doc: &Document, body: &ModelBody, path: &'a [u64]) -> Option<&'a [u64]> {
+    let component = doc.model_body_component(body);
+    let component_at = |path: &[u64]| path.last().map_or(Some(0), |id| doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component));
+    (0..=path.len()).rev().filter_map(|n| path.get(..n)).find(|p| component_at(p) == Some(component))
+}
+
 /// The placement of `source` that a turned copy takes its line from, in the frame the line is found
-/// in (`found_frame` in the world).
+/// in: `found` is the component the Move is made in and that frame in the world. `part` is the
+/// placement of `source` that holds the line, `None` for a line on another part.
 ///
-/// The copy stands where `source` stood when it was copied (`copied_at`), so the line of another
-/// part is taken from there (#45276). A line on the copied part itself (`on`, the placement it is
-/// found at) goes with that part when it is moved later, and the copy must not: it is taken from
-/// where the part is now. Two placements of one part have the same edges, so which of the two the
-/// line was picked on is told by the other one still standing at `copied_at`, and once that one has
-/// moved too, by the line saved with the pick (`saved`).
+/// The copy stands where `source` stood when it was copied (`copied_at`), so its line is taken from
+/// there (#45276). That is wrong once the source and the line have moved together, with the part or
+/// a component around both: the copy must not turn about another line then. The line saved with the
+/// pick (`saved`) shows it: a placement that gives the line found now as the saved one is the one
+/// to use, as nothing has changed between the two. When none does, the line has moved by itself.
 fn copied_from(
     doc: &Document,
     source: &ModelBody,
     copied_at: &Mat,
-    found_frame: &Mat,
-    on: Option<&[u64]>,
+    (made_in, found_frame): (u64, &Mat),
+    part: Option<&[u64]>,
     line: (Vec3, Vec3),
     saved: (Vec3, Vec3),
 ) -> Mat {
-    let component = doc.model_body_component(source);
-    let component_at = |path: &[u64]| path.last().map_or(Some(0), |id| doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component));
-    // The part the line is on can hold it in a component of its own.
-    let Some(part) = on.and_then(|path| (0..=path.len()).rev().filter_map(|n| path.get(..n)).find(|p| component_at(p) == Some(component))) else {
-        return *copied_at;
-    };
     let Some(into_found) = crate::mat_inverse(found_frame) else { return *copied_at };
-    let placed = |placement: &Mat| crate::mat_mul(&into_found, &doc.placed_body_frame(source, placement));
-    let Some(now) = doc.path_transform(component, part).map(|m| placed(&m)) else { return *copied_at };
-    let same = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())));
-    if same(&now, copied_at) || doc.placements().iter().any(|(c, path, m)| *c == component && path != part && same(&placed(m), copied_at)) {
+    let component = doc.model_body_component(source);
+    // Where the design has them, as the line is found.
+    let placed: Vec<(Vec<u64>, Mat)> = doc
+        .placements_as_designed()
+        .into_iter()
+        .filter(|(c, ..)| *c == component)
+        .map(|(_, path, m)| (path, crate::mat_mul(&into_found, &doc.placed_body_frame(source, &m))))
+        .collect();
+    let copied_here = |m: &Mat| m.iter().flatten().zip(copied_at.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())));
+    // The copied placement still stands there, and the line is not on that part: no other placement
+    // comes into question, even where one happens to give the saved line.
+    if part.is_none() && placed.iter().any(|(_, m)| copied_here(m)) {
         return *copied_at;
     }
-    // How far the saved line is from the line as each placement has it, at two of its points.
+    // How far the saved line is from the line as a placement has it, at two of its points.
     let off = |frame: &Mat| {
         let Some(inverse) = crate::mat_inverse(frame) else { return f64::INFINITY };
         let (at, along) = (crate::apply_point(&inverse, line.0), crate::apply_vector(&inverse, line.1));
         let far = |p: Vec3| kernel::distance_to_line(at.into(), along.into(), p.into());
         far(saved.0).max(far(saved.0 + saved.1 * 100.0))
     };
+    if let Some(unchanged) = std::iter::once(copied_at).chain(placed.iter().map(|(_, m)| m)).find(|m| off(m) <= 1e-6) {
+        return *unchanged;
+    }
+    let Some(now) = part.and_then(|part| placed.iter().find(|(path, _)| path == part)).map(|(_, m)| *m) else { return *copied_at };
+    // The line is on the copied part and was edited. Two placements of the part have the same edges:
+    // it is the other one's while the copied one still stands where it was. Only the root sees the
+    // two apart, a component finds the edge at the first placement for both.
+    if made_in == 0 && placed.iter().any(|(path, m)| Some(path.as_slice()) != part && copied_here(m)) {
+        return *copied_at;
+    }
     if off(copied_at) < off(&now) { *copied_at } else { now }
 }
 
@@ -47924,12 +47948,11 @@ pub fn move_turn_point(
     st: &ModelState,
     comp: u64,
     bodies: &[crate::BodyName],
-    copied_at: Option<&Mat>,
     about: &crate::construct::GeoRef,
     axis: Vec3,
 ) -> Option<Vec3> {
     let mut lost = None;
-    let found = move_turn_line(doc, st, comp, bodies, copied_at, about, Vec3::ZERO, axis, &mut lost).ok();
+    let found = move_turn_line(doc, st, comp, bodies, None, about, Vec3::ZERO, axis, &mut lost).ok();
     found.filter(|_| lost.is_none()).map(|(at, _)| at)
 }
 
