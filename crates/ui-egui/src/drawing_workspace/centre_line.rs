@@ -17,7 +17,9 @@
 //! holes, is refused, saying why ([`placing_for`]).
 //!
 //! With no set started, a click on one outline of a whole cylinder seen from the side places its
-//! axis at once: the centre line from one rim's centre to the other's ([`place_axis`]).
+//! axis at once: the centre line from one rim's centre to the other's ([`place_axis`]). A straight
+//! outline of part of a cylinder, such as a rounded corner's, is no axis: it is picked as the edge
+//! it runs along, a straight edge like any other ([`as_edge`], #45604).
 //!
 //! A line on an axis or between two edges that its view already has isn't placed again, and the tool
 //! says so ([`check_new`]).
@@ -126,10 +128,12 @@ pub(crate) fn on_sheet(
     }
     if clicked {
         match edge_pick::pick(app, sheet, point, band, true) {
-            Ok(Some((view, pick))) if pick.is_outline() => place_axis(app, &mut draft, view, pick),
-            Ok(Some((view, pick))) => match kind_of(app, view, &pick) {
-                Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
-                None => app.set_status(tr!("ui.drawing_centre_line_tool.not_a_pick").to_owned(), true),
+            Ok(Some((view, pick))) => match as_edge(app, view, pick, point) {
+                pick if pick.is_outline() => place_axis(app, &mut draft, view, pick),
+                pick => match kind_of(app, view, &pick) {
+                    Some(kind) => click_pick(app, &mut draft, (sheet, view), kind, pick),
+                    None => app.set_status(tr!("ui.drawing_centre_line_tool.not_a_pick").to_owned(), true),
+                },
             },
             Ok(None) => super::centre_mark::say_why_nothing(app, objects, point, band),
             Err(error) => app.set_status(error, true),
@@ -137,7 +141,10 @@ pub(crate) fn on_sheet(
     }
     // What a click would take is shaded before the click: a hole or a straight edge of the set's
     // view and kind, not in the set yet, or with no set started, an outline seen from the side.
-    if let Some((on, pick)) = edge_pick::hovered(app, at, sheet, point, band, true)
+    let hovered = edge_pick::hovered(app, at, sheet, point, band, true);
+    // An outline is shaded with no set started whatever it is; a started set asks what it is.
+    let hovered = hovered.map(|(on, pick)| if draft.picks.is_some() { (on, as_edge(app, on, pick, point)) } else { (on, pick) });
+    if let Some((on, pick)) = hovered
         && match (kind_of(app, on, &pick), &draft.picks) {
             (Some(kind), Some(picks)) => picks.view == on && picks.kind == kind && !picks.picked.iter().any(|picked| picked.same(&pick)),
             (Some(_), None) => true,
@@ -150,6 +157,17 @@ pub(crate) fn on_sheet(
         edge_pick::paint_pick(painter, at, picked.shape, &picked.stroke);
     }
     app.drawing_workspace.centre_line = Some(draft);
+}
+
+/// A straight outline of part of a cylinder as the edge it runs along, where the flat face beside
+/// the round meets it, at `point`: a side of the part, not the side of a cylinder with an axis to
+/// draw. Any other pick, or an outline that runs along no edge, as it is.
+fn as_edge(app: &SolveApp, view: u64, pick: Picked, point: Vec2) -> Picked {
+    if !pick.is_outline() || !matches!(pick.shape, Shape::Straight(_)) {
+        return pick;
+    }
+    let read = edge_pick::with_traced(app, view, edge_pick::with_outline(app, view, pick.clone()), point);
+    read.traced_edge().unwrap_or(pick)
 }
 
 /// What a set the pick can join is made of: a hole, or a straight edge (an edge-on rim draws as one

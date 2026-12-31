@@ -3074,7 +3074,7 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
     // Alone.
-    let (mut h, _, _, ring_top) = block_and_torus();
+    let (mut h, _, corner, ring_top) = block_and_torus();
     let before = ids(&h);
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
@@ -3095,7 +3095,7 @@ fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
     // After a rounded corner's outline.
-    let (mut h, _, corner, ring_top) = block_and_torus();
+    let (mut h, _, _, ring_top) = block_and_torus();
     let before = dims(&h);
     click_paper(&mut h, corner.0, corner.1);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the corner's outline is picked");
@@ -4246,8 +4246,8 @@ fn center_line_between_two_clicked_edges_places_a_midline_and_a_bisector() {
 /// One click on a cylinder's outline, seen from the side, places its axis (#32487): the centre line
 /// from one rim's centre to the other's, run past each by the tool's overshoot, in one undo step,
 /// with the tool still in hand. The Ø12 rod's rims are its ends at x = 0 and x = 100 on its axis.
-/// A rounded corner's outline (part of a cylinder) and a torus's are refused, saying why, and so is
-/// an outline clicked into a set already started.
+/// A torus's outline is refused, saying why, and so is a whole cylinder's clicked into a set
+/// already started.
 #[test]
 fn center_line_on_a_cylinder_outline_places_its_axis() {
     let mut h = rod_dimensioning();
@@ -4272,17 +4272,37 @@ fn center_line_on_a_cylinder_outline_places_its_axis() {
     assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.mixed_edges")));
     assert_eq!(centre_records(&h), (0, 0, 0));
 
-    let (mut h, _, corner, ring_top) = block_and_torus();
+    let (mut h, _, _, ring_top) = block_and_torus();
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
     h.frames(4);
     let undo = h.app.session.undo.len();
-    for (what, at) in [("a rounded corner", corner), ("a torus", ring_top)] {
-        h.app.status = None;
-        h.frames(30);
-        click_paper(&mut h, at.0, at.1);
-        assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.not_axis")), "{what}");
-        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{what}: nothing changes");
-    }
+    click_paper(&mut h, ring_top.0, ring_top.1);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.not_axis")));
+    assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "nothing changes");
+}
+
+/// The outline of a rounded corner is a side of the part, not a cylinder's: it runs along the edge
+/// where the flat face meets the round, and pairs with another straight line as that edge does
+/// (#45604). The block is 20 wide with its four upright edges rounded, so its two sides in a front
+/// view are outlines and the line between them is its middle.
+#[test]
+fn center_line_between_two_rounded_corner_outlines_places_the_midline() {
+    use crate::drawing_workspace::{centre_line::picked, edge_pick::hovered_shape};
+    let block = json!({"length": 20, "width": 10, "height": 10, "corner": [-10, -5, 0]});
+    let corners = json!({"edges": [[-10, -5, 5], [10, -5, 5], [-10, 5, 5], [10, 5, 5]], "radius": 3});
+    let mut h = side_on_dimensioning(&[("solid.box", block), ("solid.fillet", corners)], &[(135.0, 180.0), (145.0, 180.0)]);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.centre_line"));
+    h.frames(4);
+    click_paper(&mut h, 135.0, 180.0);
+    assert_eq!((picked(&h.app), centre_records(&h)), (1, (0, 0, 0)), "the outline waits for another line: {:?}", status(&h));
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    h.step(&json!({"move": [paper.left() + paper.width() * 145.0 / 420.0, paper.bottom() - paper.height() * 180.0 / 297.0]})).unwrap();
+    h.frames(2);
+    assert!(hovered_shape(&h.app).is_some(), "the other side is shaded");
+    click_paper(&mut h, 145.0, 180.0);
+    assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 1, 0)), "{:?}", status(&h));
+    let (ends, _) = only_centre_line(&mut h);
+    assert!(ends.iter().zip([[0.0, 0.0], [0.0, 10.0]]).all(|(g, w)| (g[0] - w[0]).abs() < 1e-6 && (g[1] - w[1]).abs() < 1e-6), "{ends:?}");
 }
 
 /// Hidden lines are picked as visible ones are: in a view that draws them dashed, one click on a side
