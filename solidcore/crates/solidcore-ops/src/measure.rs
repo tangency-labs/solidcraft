@@ -7,10 +7,12 @@
 // becomes `Argument` or a named cause when the status goes)
 #![allow(deprecated)]
 
+use solidcore::curve::curve::Curve;
 use solidcore::curve::from_parameters;
 use solidcore::error::query::QueryFailure;
 use solidcore::error::{EntityRef, Failure, Site, TargetEdge};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
 use solidcore::geom::tol::{
@@ -194,11 +196,7 @@ impl TrimmedFace<'_> {
 
 /// The curve of edge `e` of the caller's body `b`; without one, `operation`'s refusal of that
 /// input, naming the edge.
-fn curve_of<'b>(
-    b: &'b Brep,
-    e: EdgeId,
-    operation: &'static str,
-) -> solidcore::Result<&'b solidcore::curve::curve::Curve> {
+fn curve_of<'b>(b: &'b Brep, e: EdgeId, operation: &'static str) -> solidcore::Result<&'b Curve> {
     edge::curve(b, e)?.ok_or_else(|| {
         Failure::new(operation, QueryFailure::EdgeWithoutCurve)
             .at(EntityRef::Edge(e))
@@ -772,6 +770,10 @@ pub struct GapSample {
     pub surface_bound: Option<f64>,
 }
 
+/// An edge as [`Body::curve_on_edges`] reads it: its curve, its interval and whether it is closed
+/// (one vertex at both ends).
+type EdgeSpan<'a> = (&'a Curve, &'a Extent1d, bool);
+
 /// The point of an edge nearest a point ([`Body::edge_closest_point`]), or where it meets a curve
 /// ([`Body::edge_meets_curve`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -866,8 +868,8 @@ pub struct FaceLineHit {
 /// be measured against faces and edges of any body ([`Body::closest_to_curve`]).
 #[derive(Debug)]
 pub struct EdgeCurve {
-    curve: solidcore::curve::curve::Curve,
-    interval: solidcore::geom::extent1d::Extent1d,
+    curve: Curve,
+    interval: Extent1d,
 }
 
 impl Answer for EdgeCurve {}
@@ -1918,8 +1920,61 @@ impl Body {
         interval: [f64; 2],
         tol: f64,
     ) -> Result<bool> {
-        use solidcore::curve::from_parameters::from_parameters;
         use solidcore::intersect::curve_class::p3::curve_within_edge;
+
+        self.curve_against_edges(
+            "curve_on_edges",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| {
+                for &(target, span, closed) in edges {
+                    k.check_cancelled("curve_on_edges")?;
+                    if curve_within_edge(k, curve, (target, span), closed, tol)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
+    /// Whether a trimmed curve lies within `tol` of the given record edges taken together: each
+    /// stretch of it between two of the edges' ends on one of them, so that edges end to end
+    /// cover a curve none of them covers alone, and a gap between them is found.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::curve_on_edges`].
+    pub fn curve_on_edges_together(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        use solidcore::intersect::curve_class::p3::curve_within_edges;
+
+        self.curve_against_edges(
+            "curve_on_edges_together",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| curve_within_edges(k, curve, edges, tol),
+        )
+    }
+
+    /// The kernel's answer `on` for a trimmed record curve and record edges.
+    fn curve_against_edges(
+        &self,
+        call: &'static str,
+        (order, edges): (&Order, &[usize]),
+        (curve, interval): (&solidcore_record::brep::Curve, [f64; 2]),
+        tol: f64,
+        on: impl FnOnce(&Kernel, (&Curve, &Extent1d), &[EdgeSpan<'_>]) -> solidcore::Result<bool>,
+    ) -> Result<bool> {
+        use solidcore::curve::from_parameters::from_parameters;
         use solidcore_record::brep::{check_curve, check_interval, Budget};
 
         if !(tol.is_finite() && tol > 0.0)
@@ -1933,27 +1988,19 @@ impl Body {
             .iter()
             .map(|&i| order::edge(order, i))
             .collect::<Result<Vec<_>>>()?;
-        read_body("curve_on_edges", self, |k, b| {
+        read_body(call, self, |k, b| {
             let curve = from_parameters(k, &curve, interval)?;
+            let mut targets = Vec::new();
             for id in ids {
-                k.check_cancelled("curve_on_edges")?;
                 let e = b.edge(id)?;
                 let Some(target) = e.curve.as_ref() else {
                     continue;
                 };
                 let start = edge::start_vertex(b, id)?;
                 let closed = start.is_some() && start == edge::end_vertex(b, id)?;
-                if curve_within_edge(
-                    k,
-                    (&curve.curve, &curve.interval),
-                    (target, &e.interval),
-                    closed,
-                    tol,
-                )? {
-                    return Ok(true);
-                }
+                targets.push((target, &e.interval, closed));
             }
-            Ok(false)
+            on(k, (&curve.curve, &curve.interval), &targets)
         })
     }
 
@@ -2267,7 +2314,7 @@ impl Body {
         let line =
             solidcore::primitive::api_curves::create_line_segment(point(start)?, point(end)?)
                 .map_err(status)?;
-        let curve = solidcore::curve::curve::Curve::from(line);
+        let curve = Curve::from(line);
         let segment = EdgeCurve {
             interval: curve.natural_interval(),
             curve,
@@ -5707,6 +5754,39 @@ pub(crate) mod tests {
         assert_eq!(
             body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
             Ok(false)
+        );
+    }
+
+    /// A line along a unit box's edge at y = 0, z = 1 is on that edge from x = 0 to 1, and past
+    /// it on neither the edge nor the edge taken together with those it ends at, which stand
+    /// square to it; an edge the body has not is refused.
+    #[test]
+    fn a_curve_past_the_edges_is_not_on_them_together() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let line = |to: f64| Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [to, 0.0, 1.0],
+        };
+        for (to, on) in [(1.0, true), (0.5, true), (1.5, false)] {
+            assert_eq!(
+                body.curve_on_edges(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+            assert_eq!(
+                body.curve_on_edges_together(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+        }
+        assert_eq!(
+            body.curve_on_edges_together(&order, &[all.len()], &line(1.0), [0.0, 1.0], 1e-5),
+            Err(Error::Argument)
         );
     }
 
