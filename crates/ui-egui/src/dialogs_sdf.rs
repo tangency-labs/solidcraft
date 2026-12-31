@@ -76,6 +76,12 @@ pub fn params(f: &SdfExport, path: &str) -> Value {
     })
 }
 
+/// The status once the model folder is written, with the warnings of the export.
+pub(crate) fn report(app: &mut SolveApp, path: &str, result: &Value) {
+    let folder = result.get("path").and_then(Value::as_str).unwrap_or(path);
+    crate::toolbar::exported(app, folder, result, false);
+}
+
 /// Ask where the model goes, then export it. A Gazebo model is a folder, so the save dialog offers
 /// the model's name with no `.sdf` ending and no file type, and the name given is the folder made,
 /// with `model.sdf`, `model.config`, `meshes/` and `textures/` in it. The format is named, as the

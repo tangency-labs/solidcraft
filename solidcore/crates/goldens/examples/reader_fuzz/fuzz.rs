@@ -1390,7 +1390,7 @@ fn sweep(args: &Args) -> i32 {
     for h in handles {
         let _ = h.join();
     }
-    let results = results.lock().map(|g| g.clone()).unwrap_or_default();
+    let results = results.lock().map_or_default(|g| g.clone());
     // summary
     let mut counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut slow: Vec<&Outcome> = Vec::new();
@@ -1480,8 +1480,7 @@ fn repro(args: &Args) -> i32 {
             format!(
                 "bin:{}",
                 p.file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .map_or_default(|f| f.to_string_lossy().into_owned())
             )
         } else {
             s.split("pt_TestFiles/").nth(1).unwrap_or(&s).to_string()

@@ -1,1 +1,0 @@
-exchange: Convert Mesh's Reconstruct takes a band of facets between two circles as its cylinder or cone, not as a sphere, and two such bands on one torus as two, also where few steps go round the axis or the bands turn nearly alike (#35873)

@@ -406,7 +406,7 @@ fn made_by(doc: &Document, mb: &ModelBody, name: &str) -> Option<(usize, String,
 }
 
 /// The id of the feature a face named `name` (`F15:side`) was made by.
-fn feature_id(name: &str) -> Option<u64> {
+pub(crate) fn feature_id(name: &str) -> Option<u64> {
     name.strip_prefix('F')?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
@@ -1435,7 +1435,7 @@ pub(crate) fn evaluate(
         let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m)).copied();
         let placed = |side: Traced| -> Result<Traced> {
             Ok(match offset {
-                Some(m) => Traced::step(kernel::transform_matrix(&side.body, m)?, &[&side]),
+                Some(m) => side.moved(&m)?,
                 None => side,
             })
         };

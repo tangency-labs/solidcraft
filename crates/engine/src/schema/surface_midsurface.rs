@@ -93,6 +93,11 @@ pub struct MidsurfaceParams {
     /// cut in pieces across a carried hole. Default: true.
     #[serde(default)]
     pub stitch: Option<bool>,
+    /// Default true: two sheets that run on into each other across a seam a third ends on are joined
+    /// there, so they face the same way whatever the order they come in. False: sewn in that order,
+    /// as features saved before it keep.
+    #[serde(default)]
+    pub faces_one_way: Option<bool>,
     /// How far the sheet of a freeform wall may lie from the wall's true mid-surface (the centres
     /// of the balls that touch both faces). A freeform wall is two faces, at least one neither a
     /// plane nor a cylinder (a sphere, cone, torus or spline), one the other's offset: its sheet is
@@ -103,9 +108,18 @@ pub struct MidsurfaceParams {
     /// own, 1% of its thickness and at most 0.05 mm. A shell element carries the wall's stiffness at
     /// its mid-surface: a sheet off it by 1% of the thickness changes the wall's bending stiffness by
     /// about 0.1%, and the cap keeps a thick wall's sheet within what an exchanged model's own
-    /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
+    /// tolerance can tell. A round wall whose two faces' axes lie a little apart (a bend's rounds) is
+    /// built when they are no further apart than this. Flat and drafted walls' sheets, and those of
+    /// round walls with one axis, are exact and do not read it.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Carry walls joined by a root fillet to the sharp corner behind it, where their sheets meet
+    /// (sheets that cannot be joined there end at the fillet, and the `warning` says so). False: each
+    /// wall's sheet ends at its fillet. Default: true. A redefine that leaves it out keeps what the
+    /// feature has: a midsurface saved before this has false. Changing it there can move the steps made
+    /// from its sheets to other sheets.
+    #[serde(default)]
+    pub bridge_root_fillets: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -158,15 +172,18 @@ pub struct MidsurfacePair {
     /// `thickest` give its range over the same area.
     pub thickness: f64,
     /// The wall's thinnest over the sheet (the area `thickness` is taken over), mm: `thickness`
-    /// for a flat or round wall. Where that area has a curved edge it is read through points on
-    /// the edge at a sag s of 1e-4 × the body's size (its bounding-box diagonal, mm), never under
-    /// 1e-4 mm: on an arc within s × 2 tan(draft / 2), under a micrometre for most parts. The
-    /// points are a sample, not a bound: on a spline edge with an S-bend the value can be off by
-    /// more. The thickness limits take a pair when its thinnest and thickest both lie within
-    /// them (and the analysis's tolerance).
+    /// for a flat wall or a round one with one axis; for a round wall whose two faces' axes lie a
+    /// little apart, a bound (the radii's difference less how far apart they lie). Where that area
+    /// has a curved edge it is read through points on the edge at a sag s of 1e-4 × the body's size
+    /// (its bounding-box diagonal, mm), never under 1e-4 mm: on an arc within s × 2 tan(draft / 2),
+    /// under a micrometre for most parts. The points are a sample, not a bound: on a spline edge
+    /// with an S-bend the value can be off by more. The thickness limits take a pair when its
+    /// thinnest and thickest both lie within them (and the analysis's tolerance); a round wall whose
+    /// axes lie apart, when its `thickness` does.
     pub thinnest: f64,
     /// The wall's thickest over the sheet (the area `thickness` is taken over), mm: `thickness`
-    /// for a flat or round wall. Read as `thinnest` is. `aspect` is read against it.
+    /// for a flat wall or a round one with one axis, and for one with its axes apart the bound on
+    /// the other side. Read as `thinnest` is. `aspect` is read against it.
     pub thickest: f64,
     /// The angle between the two faces, degrees: 0 for a flat or round wall; more than 0.5 and at
     /// most 10 for a drafted wall (two planes tilted apart, its sheet on the plane bisecting them).
@@ -174,12 +191,15 @@ pub struct MidsurfacePair {
     /// A point (mm, world coordinates) where the wall is `thickness` thick: for a drafted wall
     /// the centroid of its sheet before the joints, where its mean holds; for a flat wall a point
     /// of its mid-plane, for a round one a point of its axis. With `thickness_gradient` it gives
-    /// the thickness anywhere on the sheet.
+    /// the thickness anywhere on the sheet, except of a round wall whose two faces' axes lie apart
+    /// (its `thinnest` and `thickest` differ).
     pub thickness_origin: [f64; 3],
     /// How the thickness changes across the sheet, mm per mm (a vector in world coordinates):
     /// the wall at a point `p` of the sheet (on its plane, such as a mesh node of the
     /// mid-surface) is `thickness + thickness_gradient · (p - thickness_origin)` thick.
-    /// `[0, 0, 0]` for a flat or round wall. For a drafted wall it lies in the sheet, square to
+    /// `[0, 0, 0]` for a flat or round wall. A round wall whose `thinnest` and `thickest` differ
+    /// (its two faces' axes lie apart) is not that thick at every point: the formula then gives only
+    /// the one thickness its sheet is made for, and the two bound the wall. For a drafted wall it lies in the sheet, square to
     /// the line where the two faces' planes meet, pointing the way the wall gets thicker (away
     /// from that line), and is `2 tan(draft / 2)` long: it is linear across the sheet, so this
     /// is exact, and an FE shell model reads its element or node thicknesses from it (the mean
@@ -197,7 +217,7 @@ pub struct MidsurfacePair {
     pub aspect: f64,
     /// `high` (built by default) or `review` (needs a decision: see `notes`).
     pub confidence: String,
-    /// Whether the wall is round (two coaxial cylinders).
+    /// Whether the wall is round (two coaxial cylinders, or two a little off coaxial).
     pub round: bool,
     /// `flat`, `drafted`, `round`, or `freeform`: two faces of any kind (at least one neither a
     /// plane nor a cylinder), read through the balls that touch both. A freeform wall's
@@ -246,6 +266,9 @@ pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
     /// `rim` (the thin end of a paired wall, of any surface kind: accounted for),
+    /// `root_fillet` (a concave cylindrical root fillet between flat or drafted walls whose sharp
+    /// root corner was reconstructed for joining: accounted for in `completeness.bridged` when both
+    /// walls are built and their sheets meet at the sharp joint),
     /// `not_plane_or_cylinder` (a face neither a plane nor a cylinder that no face looks back at
     /// across material within reach),
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
@@ -271,7 +294,7 @@ pub struct MidsurfaceLeftover {
     /// For `too_steep`: the angle between the two faces, degrees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<f64>,
-    /// For `rim`: the pairs (indices into `pairs`) whose walls hold it.
+    /// For `rim` and `root_fillet`: the pairs (indices into `pairs`) whose walls hold or bridge it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pairs: Vec<usize>,
 }
@@ -384,6 +407,10 @@ pub struct MidsurfaceUncovered {
     pub why: String,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// Where each face goes when the confident pairs are built.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceCompleteness {
@@ -393,6 +420,9 @@ pub struct MidsurfaceCompleteness {
     pub paired: usize,
     /// Faces that are the thin ends of those walls.
     pub rims: usize,
+    /// Concave root fillet faces whose built walls meet at a sharp joint (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bridged: usize,
     /// Every other face, with its reason: nothing is left out silently.
     pub uncovered: Vec<MidsurfaceUncovered>,
 }
