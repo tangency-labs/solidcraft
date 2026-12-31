@@ -81,8 +81,8 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
             let from_face = *on_face;
             // A web follows sketch curves only.
-            let source =
-                (!*web).then(|| Field::binary("source", "prefs.source", on_face, ["Sketch", "ui.rib_source_face"]).reveals(&super::RIB_SOURCE_PICKS));
+            let source = (!*web)
+                .then(|| Field::binary("source", "prefs.source", on_face, ["ui.sketch", "ui.rib_source_face"]).reveals(&super::RIB_SOURCE_PICKS));
             if from_face {
                 let mut fields: Vec<_> = source.into_iter().collect();
                 fields.extend([
@@ -104,8 +104,13 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             let by_vector = *direction == 3;
             let mut fields: Vec<_> = source.into_iter().collect();
             fields.push(
-                Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
-                    .reveals(&["Axis"]),
+                Field::choice(
+                    "direction",
+                    "Direction",
+                    direction,
+                    &["ui.rib_direction_in_plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"],
+                )
+                .reveals(&["Axis"]),
             );
             if by_vector {
                 let [x, y, z] = vector;

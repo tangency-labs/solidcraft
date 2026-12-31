@@ -2198,7 +2198,10 @@ fn a_rib_is_made_from_a_point_and_a_direction_in_its_window() {
     for (reversed, ends) in [(false, (30.0, 60.0)), (true, (0.0, 30.0))] {
         let mut h = rib_on_a_face_window();
         let d = h.app.dialog.as_mut().unwrap();
-        assert_eq!(d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(), [("Face", 1), ("ui.rib_start_point", 0), ("Direction", 1)]);
+        assert_eq!(
+            d.inputs.iter().map(|i| (i.label, i.items.len())).collect::<Vec<_>>(),
+            [("ui.rib_face", 1), ("ui.rib_start_point", 0), ("ui.direction", 1)]
+        );
         let Kind::Rib { reverse, .. } = &mut d.kind else { panic!("a rib") };
         *reverse = reversed;
         rib_previewed(&mut h);
@@ -2305,13 +2308,13 @@ fn a_rib_window_keeps_the_picks_of_both_sources() {
     };
     assert_eq!(source(&mut h, false), [("Curves", 0)]);
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "curves are asked for");
-    assert_eq!(source(&mut h, true), [("Face", 1), ("ui.rib_start_point", 0), ("Direction", 1)]);
+    assert_eq!(source(&mut h, true), [("ui.rib_face", 1), ("ui.rib_start_point", 0), ("ui.direction", 1)]);
     // The Source row stays first for both, with the picks under it.
     for face in [false, true] {
         source(&mut h, face);
         let rows = crate::scenario::handles("dialog:row:");
         let y = |name: &str| rows.iter().find(|(n, _)| n == &format!("dialog:row:{name}")).unwrap_or_else(|| panic!("{name}: {rows:?}")).1.y;
-        assert!(y("prefs.source") < y(if face { "Face" } else { "Curves" }), "{face}: {rows:?}");
+        assert!(y("prefs.source") < y(if face { "ui.rib_face" } else { "Curves" }), "{face}: {rows:?}");
     }
     // Without a direction nothing is made.
     let d = h.app.dialog.as_mut().unwrap();
