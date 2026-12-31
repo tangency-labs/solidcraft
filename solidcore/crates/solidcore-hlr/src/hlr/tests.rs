@@ -9738,6 +9738,54 @@ fn a_face_prepared_alone_has_the_silhouettes_the_whole_body_gives_it() {
 }
 
 #[test]
+fn a_faces_silhouettes_are_traced_without_the_other_faces() {
+    // Faces 0 and 1 are the halves of a sphere, 2 and 3 those of a torus, 4 to 6 a cone's side
+    // and caps, 7 a free-form patch.
+    let parts = [
+        sphere(2.),
+        torus(20., 5.),
+        turned(1., 2., 3.),
+        twisted_patch(),
+    ];
+    let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();
+    let (body, _) = Brep { shells }.body();
+    let o = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    let def = super::prepare(&body, &o).unwrap();
+    let (there, view) = (
+        identity(0, [0.; 3]),
+        View::new(Vec3::new(1., 0.3, -0.05), Vec3::new(0., 0., 1.)).unwrap(),
+    );
+    let all = silhouettes(&def, &there, &view, &o).unwrap();
+    let mut most = 0;
+    for face in 0..8 {
+        // The two halves share the silhouettes, which name the first of them.
+        let named = if face < 4 { face / 2 * 2 } else { face };
+        let its: Vec<_> = all.iter().filter(|s| s.face == named).collect();
+        let o = Options {
+            max_tracks: its.len(),
+            ..o
+        };
+        let alone = face_silhouettes_on(&def, face, &there, &view, &o, &Serial).unwrap();
+        // As text: a float's Debug text is exact.
+        assert_eq!(format!("{alone:?}"), format!("{its:?}"), "face {face}");
+        if !its.is_empty() {
+            assert!(matches!(
+                silhouettes(&def, &there, &view, &o),
+                Err(HlrError::Budget("curve"))
+            ));
+        }
+        most = most.max(its.len());
+    }
+    assert!(most > 0 && most < all.len());
+    assert!(face_silhouettes_on(&def, 8, &there, &view, &o, &Serial)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
     let body_of = |parts: &[Brep]| {
         let shells = parts.iter().flat_map(|b| b.shells.clone()).collect();

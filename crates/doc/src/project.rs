@@ -318,6 +318,7 @@ mod cache_test_hooks {
         static MISSES: Cell<usize> = const { Cell::new(0) };
         static BYPASS: Cell<bool> = const { Cell::new(false) };
         static STRETCHES: Cell<usize> = const { Cell::new(0) };
+        static WALL_SILHOUETTES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn bypassed() -> bool {
@@ -342,6 +343,18 @@ mod cache_test_hooks {
         STRETCHES.with(|c| c.set(0));
         let out = f();
         (out, STRETCHES.with(Cell::get))
+    }
+
+    /// The kernel gave `count` silhouettes for one face ([`super::closed_by_silhouettes`]).
+    pub(super) fn note_wall_silhouettes(count: usize) {
+        WALL_SILHOUETTES.with(|c| c.set(c.get() + count));
+    }
+
+    /// `f`'s result, and how many silhouettes it was given for the faces it asked for.
+    pub(super) fn wall_silhouettes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        WALL_SILHOUETTES.with(|c| c.set(0));
+        let out = f();
+        (out, WALL_SILHOUETTES.with(Cell::get))
     }
 
     pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
@@ -6463,7 +6476,9 @@ fn closed_by_silhouettes(
     let reach = if freeform { tol.max(8.0 * def.report.max_trim_chord + size * 1e-7) } else { tol };
     let view = hlr::View { x: plane.x, y: plane.y, d: plane.normal() };
     let placed = hlr::Placement { body: 0, rotation: [Vec3::X, Vec3::Y, Vec3::Z], translation: Vec3::ZERO - plane.origin };
-    let Ok(silhouettes) = hlr::silhouettes(&def, &placed, &view, &opts) else { return outline(geom, names) };
+    let Ok(silhouettes) = hlr::face_silhouettes(&def, face, &placed, &view, &opts) else { return outline(geom, names) };
+    #[cfg(test)]
+    cache_test_hooks::note_wall_silhouettes(silhouettes.len());
     let closes = |p: Vec2| open.iter().any(|q| q.dist(p) <= reach);
     let mut sides = Vec::new();
     for s in silhouettes {
@@ -9349,6 +9364,37 @@ mod projection_cache_tests {
         let [face] = curved.as_slice() else { panic!("{curved:?}") };
         let prepared = body.outline_prepared_for(*face).unwrap();
         assert_eq!((0..body.face_count()).filter(|&f| prepared.prepared_face(f)).collect::<Vec<_>>(), curved);
+    }
+
+    /// The walls of a stepped shaft projected one after the other: the body keeps the walls
+    /// prepared before, and each is still given its own two silhouettes only (#45476).
+    #[test]
+    fn a_curved_face_is_given_no_silhouettes_of_the_faces_projected_before_it() {
+        let mut doc = Document::new("stepped shaft");
+        for (step, radius) in ["5", "4", "3"].into_iter().enumerate() {
+            doc.add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::X),
+                    radius: radius.into(),
+                    height: (20 * (step + 1)).to_string().into(),
+                    operation: if step == 0 { crate::Operation::NewBody } else { crate::Operation::Join },
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        for at in [Vec3::new(10.0, 0.0, 5.0), Vec3::new(30.0, 0.0, 4.0), Vec3::new(50.0, 0.0, 3.0)] {
+            let wall = LinkSource::Face { body: "Body1".into(), at };
+            let project = || resolve(&doc, &BTreeMap::new(), &state, &Plane::XY, LinkKind::Project, &wall).unwrap();
+            let (outline, given) = cache_test_hooks::wall_silhouettes(|| cache_test_hooks::without_cache(project));
+            assert_eq!(outline.geom.len(), 4, "two rims and two silhouettes at {at:?}: {:?}", outline.geom);
+            assert_eq!(given, 2, "silhouettes for the wall at {at:?}");
+        }
     }
 
     /// A body whose outline is left to the mesh for a free-form silhouette the kernel can only
