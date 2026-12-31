@@ -1,0 +1,47 @@
+{
+  "en": {
+    "ui.surface_corner_rip": "Rip"
+  },
+  "ar": {
+    "ui.surface_corner_rip": "شق"
+  },
+  "ca": {
+    "ui.surface_corner_rip": "Estrip"
+  },
+  "cs": {
+    "ui.surface_corner_rip": "Rozříznutí"
+  },
+  "de": {
+    "ui.surface_corner_rip": "Auftrennung"
+  },
+  "es": {
+    "ui.surface_corner_rip": "Desgarro"
+  },
+  "fr": {
+    "ui.surface_corner_rip": "Refente"
+  },
+  "he": {
+    "ui.surface_corner_rip": "חריץ הפרדה"
+  },
+  "ja": {
+    "ui.surface_corner_rip": "切り離し"
+  },
+  "ko": {
+    "ui.surface_corner_rip": "절개"
+  },
+  "lv": {
+    "ui.surface_corner_rip": "Pārgriezums"
+  },
+  "ru": {
+    "ui.surface_corner_rip": "Разрез"
+  },
+  "tr": {
+    "ui.surface_corner_rip": "Yırtık"
+  },
+  "vi": {
+    "ui.surface_corner_rip": "Xẻ"
+  },
+  "zh": {
+    "ui.surface_corner_rip": "切缝"
+  }
+}

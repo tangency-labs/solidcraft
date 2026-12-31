@@ -26,7 +26,7 @@ const FRONT_BAND_FACTOR: f64 = 2.0;
 /// One picked point of a point cloud.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloudPickHit {
-    pub cloud: u64,
+    pub cloud: solidcraft_doc::ids::ObjectId,
     pub cloud_name: String,
     pub index: usize,
     pub point: Vec3,

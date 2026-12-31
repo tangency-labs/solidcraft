@@ -43,7 +43,7 @@ impl Drop for Scratch {
 }
 
 fn cli() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+    crate::cli_support::command()
 }
 
 fn export(design: &Path, out: &Path, extra: &[&str]) -> std::process::Output {
@@ -155,4 +155,26 @@ fn export_snapshot_applies_suppressions_and_edits() {
     assert!(!export(&design, &out, &["--edits", edits.to_str().unwrap()]).status.success());
     assert!(!export(&design, &out, &["--suppress", "Fx"]).status.success());
     assert!(!out.exists());
+}
+
+/// A design a newer SolidCraft saved, with a part this build can't read: the command says so on
+/// stderr and the snapshot lists the same warnings (#41485).
+#[test]
+fn export_snapshot_warns_of_a_design_saved_by_a_newer_version() {
+    let dir = Scratch::new();
+    let (design, out) = (dir.0.join("newer.json"), dir.0.join("out.json"));
+    let newer = json!({"format": "solidcraft/9999", "name": "n", "params": [], "features": [], "future_section": [1]});
+    std::fs::write(&design, newer.to_string()).unwrap();
+    let o = export(&design, &out, &[]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{err}");
+    assert!(err.contains("warning: Saved by a newer SolidCraft") && err.contains("future_section"), "{err}");
+    let snapshot: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    let warnings = snapshot["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+
+    let current = dir.design();
+    assert!(export(&current, &out, &[]).status.success());
+    let snapshot: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert!(snapshot.get("warnings").is_none(), "none for this build's own design");
 }

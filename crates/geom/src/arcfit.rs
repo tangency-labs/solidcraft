@@ -355,9 +355,9 @@ fn homogeneous(s: &Seg2) -> Option<Few<H>> {
 fn split(c: &[H], t: f64) -> (Few<H>, Few<H>) {
     let mut w = Few::of(c.iter().copied());
     let (mut left, mut right) = (w, w);
-    for i in 0..w.n {
+    for (i, l) in left.v.iter_mut().enumerate().take(w.n) {
         let last = w.n - 1 - i;
-        left.v[i] = w.v[0];
+        *l = w.v[0];
         right.v[last] = w.v[last];
         for j in 0..last {
             w.v[j] = std::array::from_fn(|k| w.v[j][k] + (w.v[j + 1][k] - w.v[j][k]) * t);

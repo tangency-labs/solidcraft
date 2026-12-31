@@ -189,7 +189,7 @@ fn view_dxf_keeps_every_occurrence_while_sharing_geometry() {
     let result = export(&mut s, camera(StandardView::Top), "dashed");
     assert_eq!(result["stats"]["bodies"], 3);
     assert_eq!(result["stats"]["shared_meshes"], 1);
-    assert_eq!(result["stats"]["worker_limit"], mesh_lines::WORKERS);
+    assert_eq!(result["stats"]["worker_limit"], mesh_lines::every_core());
     assert!(result["hidden"].as_u64().unwrap() > 0);
     let lines = solidcraft_io::read_dxf(result["dxf"].as_str().unwrap()).unwrap();
     let mut centers = std::collections::BTreeSet::new();
@@ -250,6 +250,56 @@ fn view_dxf_draws_a_holes_rim_once() {
             assert!(off(c).max(off(d)) > 1e-5 || overlap < 1e-4, "drawn twice: {a:?} {b:?} and {c:?} {d:?}");
         }
     }
+}
+
+/// #37109: `tangent_edges: false` leaves out the 1 mm lines across a chamfer where its flat strips
+/// run into the ones around the rounded corners, and nothing else; what isn't said keeps them.
+#[test]
+fn view_dxf_leaves_out_tangent_edges() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":80,"width":60,"height":5,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,2.5],[80,0,2.5],[80,60,2.5],[0,60,2.5]],"radius":5}));
+    let edges = json!([[40, 0, 5], [80, 30, 5], [40, 60, 5], [0, 30, 5]]);
+    run(&mut s, "solid.chamfer", json!({"edges":edges,"distance":1}));
+    let mut c = Camera { target: Vec3::new(40., 30., 0.), fov: 0., distance: 200., ..Default::default() };
+    c.set_view(StandardView::Top);
+    let mut draw = |tangent: Value| {
+        let mut p = json!({"camera":c,"curves":"arcs"});
+        if !tangent.is_null() {
+            p["tangent_edges"] = tangent;
+        }
+        run(&mut s, CMD, p)
+    };
+    let across = |v: &Value| lines(v).iter().filter(|(a, b)| (a.dist(*b) - 1.).abs() < 1e-3).count();
+    let (whole, without) = (draw(Value::Null), draw(json!(false)));
+    assert_eq!(draw(json!(true))["dxf"], whole["dxf"], "as when it isn't given");
+    assert_eq!((across(&whole), across(&without)), (8, 0));
+    // The outline and the chamfer's inner edge stay, each four lines and four arcs.
+    assert_eq!((lines(&whole).len(), lines(&without).len()), (16, 8));
+    assert_eq!(without["visible"].as_u64().unwrap() + 8, whole["visible"].as_u64().unwrap());
+    assert!(s.execute(CMD, &json!({"camera":c,"tangent_edges":"omit"})).is_err());
+}
+
+/// #37109: a tangent edge that is also the outline is still drawn: from above, a plate whose top
+/// edges are rounded ends where the rounding meets its walls.
+#[test]
+fn view_dxf_keeps_a_tangent_edge_on_the_outline() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,10],[40,15,10],[20,30,10],[0,15,10]],"radius":3}));
+    let v = run(&mut s, CMD, json!({"camera":camera(StandardView::Top),"tangent_edges":false}));
+    let lines = lines(&v);
+    // Each side of the outline is drawn, less the corners the roundings meet at.
+    for (axis, at, long) in [(0, -20., 30.), (0, 20., 30.), (1, -15., 40.), (1, 15., 40.)] {
+        let c = |p: Vec2| if axis == 0 { p.x } else { p.y };
+        let drawn: f64 = lines.iter().filter(|(a, b)| (c(*a) - at).abs() < 1e-3 && (c(*b) - at).abs() < 1e-3).map(|(a, b)| a.dist(*b)).sum();
+        assert!(drawn > long - 6.5, "side {axis} {at}: {drawn} mm of {long} in {lines:?}");
+    }
+    // Where the flat top runs into the rounding there is no line.
+    assert!(
+        !lines.iter().any(|(a, b)| [a, b].iter().all(|p| (p.x.abs() - 17.).abs() < 1e-3) || [a, b].iter().all(|p| (p.y.abs() - 12.).abs() < 1e-3)),
+        "{lines:?}"
+    );
 }
 
 /// A bend seen end on draws each of its arcs once. The plate is 2 mm sheet, bent up 60° or 90° on its x = 60

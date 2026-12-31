@@ -16,6 +16,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         cap_mm,
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
         format: false,
@@ -24,7 +25,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
 
 /// `note` reading `text`, in the built-in font, in English.
 fn drawn(note: &Note, text: &str, tip: Option<Vec2>) -> OnPaper {
-    note_group(note, text, tip.as_slice(), LINE_MM, &PaperFonts::new("", "en", true))
+    note_group(note, text, tip.as_slice(), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
 }
 
 fn runs(group: &Group) -> Vec<&TextRun> {
@@ -186,13 +187,15 @@ fn leaders_from_one_side_meet_at_its_landing() {
     let half = width("ROUND", TEXT_MM) / 2.0 + GAP_MM;
     let landing = LANDING_PER_LINE_WIDTH * LINE_MM;
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!(ends, tips);
     let knee = |side: f64| Vec2::new(side * (half + landing), 0.0);
     let text = |side: f64| Vec2::new(side * half, 0.0);
     // Each line starts at its arrowhead's base, an arrowhead's length from the tip towards the knee.
-    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = ARROW else { panic!("a dimension's arrowhead") };
+    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = crate::drawing_dimension_paper::ARROW else {
+        panic!("a dimension's arrowhead")
+    };
     let base = |tip: Vec2, to: Vec2| tip + (to - tip) * (arrow / tip.dist(to));
     let expected = [
         vec![base(tips[0], knee(-1.0)), knee(-1.0), text(-1.0)],
@@ -205,7 +208,7 @@ fn leaders_from_one_side_meet_at_its_landing() {
     }
     // The first from the left is too short to draw: the second draws the landing.
     let short = Vec2::new(-(half + landing + 0.1), 0.0);
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!((ends, on.why.as_deref()), (vec![tips[0]], Some("its leader ends too near its text to draw")));
     assert!(lines.len() == 1 && lines[0].len() == 3 && lines[0][2].dist(text(-1.0)) < 1e-9, "{lines:?}");
@@ -244,7 +247,7 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
 #[test]
 fn a_notes_layout_is_its_groups() {
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, _) = leaders_of(&on.group);
     assert!(on.layout.lines.len() == 3 && on.layout.lines.iter().all(|(role, _)| *role == LineRole::Leader), "{:?}", on.layout);
     for (((_, leader), line), tip) in on.layout.lines.iter().zip(&lines).zip(tips) {
@@ -254,7 +257,7 @@ fn a_notes_layout_is_its_groups() {
     assert_eq!(on.layout.arrows, arrows);
 
     let fonts = PaperFonts::new("", "en", true);
-    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, &fonts);
+    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, EndStyle::default(), &fonts);
     let text = Text::set(Some("ROUND\nedge"), TEXT_MM, &fonts, &TextStyle::default());
     assert!(text.half.y > TEXT_MM, "two lines and a descender: {:?}", text.half);
     let [[a, b, c, d]] = two.layout.text_boxes[..] else { panic!("one box: {:?}", two.layout) };
@@ -280,7 +283,7 @@ fn hostile_places_never_panic() {
     assert!(runs(&empty.group).is_empty());
     let many: Vec<Vec2> = odd.iter().flat_map(|x| odd.map(|y| Vec2::new(*x, y))).collect();
     assert_eq!(drawn(&note([0.0, 0.0], None), "ROUND", None).group.kind, ObjectKind::Note);
-    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, &PaperFonts::new("", "en", true));
+    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
 }
 
@@ -374,4 +377,75 @@ fn a_note_wraps_its_lines_to_its_width() {
     let lines = lines_of(&drawn(&narrow, "A\nDEBURRED EDGES", None).group);
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[1].2 - lines[1].1 > width("SHARP", TEXT_MM) + 0.5, "{lines:?}: DEBURRED stands alone");
+}
+
+/// `a` and `b` are one point.
+fn same(a: Vec2, b: Vec2) -> bool {
+    a.dist(b) < 1e-9
+}
+
+/// A turned note is the level one turned about its place: its runs, its box and its two lines, for
+/// every alignment, wrapped or not, by quarter turns and by others (#34834).
+#[test]
+fn a_turned_note_is_the_level_one_turned_about_its_place() {
+    let at = Vec2::new(100.0, 60.0);
+    for (align, wrap_mm) in [(HAlign::Left, None), (HAlign::Centre, Some(40.0)), (HAlign::Right, None)] {
+        let level = Note { wrap_mm, ..aligned([at.x, at.y], align) };
+        let text = "BREAK ALL SHARP EDGES\nAND DEBURR";
+        let flat = drawn(&level, text, None);
+        for degrees in [30.0, 90.0, 180.0, 270.0, 312.5] {
+            let radians = f64::to_radians(degrees);
+            let (x, y) = (Vec2::from_angle(radians), Vec2::from_angle(radians).perp());
+            let turned = |p: Vec2| at + x * (p.x - at.x) + y * (p.y - at.y);
+            let on = drawn(&Note { rotation: degrees, ..level.clone() }, text, None);
+            assert_eq!(on.why, None);
+            let (was, is) = (runs(&flat.group), runs(&on.group));
+            assert!(was.len() >= 2 && was.len() == is.len(), "{align:?}, {degrees}");
+            for (was, is) in was.iter().zip(is) {
+                assert!(same(turned(was.origin), is.origin), "{align:?}, {degrees}: {:?} {:?}", was.origin, is.origin);
+                assert!(same(Vec2::from_angle(is.angle), x), "{align:?}, {degrees}: runs along {}", is.angle);
+            }
+            for (was, is) in flat.layout.text_boxes[0].iter().zip(on.layout.text_boxes[0]) {
+                assert!(same(turned(*was), is), "{align:?}, {degrees}");
+            }
+        }
+    }
+}
+
+/// A turned note's leader is the level one's too, turned: with the tip turned about the place, every
+/// point of the line, its landing's included, turns with it, whichever side it comes from, and the
+/// landing ends in line with the text a gap from its box.
+#[test]
+fn a_turned_notes_leader_lands_along_its_text() {
+    let at = Vec2::new(100.0, 60.0);
+    let level = aligned([at.x, at.y], HAlign::Centre);
+    let half = width("ROUND", TEXT_MM) / 2.0;
+    // From its left, its right and from above it, where the leader has no landing.
+    for tip in [Vec2::new(60.0, 35.0), Vec2::new(150.0, 75.0), Vec2::new(102.0, 90.0)] {
+        let (flat, _) = leader_of(&drawn(&level, "ROUND", Some(tip)).group).unwrap();
+        for degrees in [45.0, 90.0, 200.0] {
+            let x = Vec2::from_angle(f64::to_radians(degrees));
+            let turned = |p: Vec2| at + x * (p.x - at.x) + x.perp() * (p.y - at.y);
+            let on = drawn(&Note { rotation: degrees, ..level.clone() }, "ROUND", Some(turned(tip)));
+            let (line, end) = leader_of(&on.group).unwrap();
+            assert!(same(end, turned(tip)), "{tip:?}, {degrees}: points at {end:?}");
+            assert_eq!(line.len(), flat.len(), "{tip:?}, {degrees}: {line:?}");
+            for (was, is) in flat.iter().zip(&line) {
+                assert!(same(turned(*was), *is), "{tip:?}, {degrees}: {is:?} for {:?}", turned(*was));
+            }
+            let last = *line.last().unwrap() - at;
+            assert!((last.length() - half - GAP_MM).abs() < 1e-9 && last.cross(x).abs() < 1e-9, "{tip:?}, {degrees}: {last:?}");
+        }
+    }
+}
+
+/// The upright box round a turned note, which tells whether it runs off the paper: at a quarter turn
+/// the text's length stands up the sheet.
+#[test]
+fn a_turned_notes_box_holds_its_text() {
+    let fonts = PaperFonts::new("", "en", true);
+    let long = width("ROUND", TEXT_MM);
+    let up = text_box(&Note { rotation: 90.0, ..aligned([100.0, 60.0], HAlign::Left) }, "ROUND", &fonts).unwrap();
+    assert!(close(up.min.y, 60.0) && close(up.max.y, 60.0 + long), "{up:?}");
+    assert!(close(up.min.x, 100.0 - TEXT_MM / 2.0) && close(up.max.x, 100.0 + TEXT_MM / 2.0), "{up:?}");
 }

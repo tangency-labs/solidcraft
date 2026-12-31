@@ -122,7 +122,8 @@ pub struct ScanAlignResult {
     pub target_kind: String,
     /// Aligned point cloud id, when `target_kind == "cloud"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<u64>,
+    #[schemars(with = "Option<u64>")]
+    pub cloud: Option<solidcraft_doc::ids::ObjectId>,
     /// Aligned occurrence ids, when `target_kind == "occurrences"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub occurrences: Vec<u64>,

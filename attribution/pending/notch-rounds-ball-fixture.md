@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/notch-rounds-ball-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with a notch between two curved walls, their top edges rounded and another edge chamfered, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

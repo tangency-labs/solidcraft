@@ -928,6 +928,59 @@ fn curvature_meets_every_distance_across_a_mirror_knot() {
     }
 }
 
+/// Curvature's rounding bound is each row's own (SolidCraft #32920): the second point of a row
+/// is solved from that row's points, so the same cubic row repeated across the side has the
+/// bound of two rows however many there are. The bound grew threefold a row before (5e4 fold
+/// over ten rows), past `1e-6 d` for most distances on a lofted sheet.
+#[test]
+fn curvature_s_bound_does_not_grow_with_the_rows_across_the_side() {
+    let strip = |n: usize| {
+        let row = |x: f64, y: f64| -> Vec<[f64; 4]> {
+            (0..n)
+                .map(|j| [x, y, 120.0 * j as f64 / (n - 1) as f64, 1.0])
+                .collect()
+        };
+        let mut v = vec![0.0];
+        v.extend((0..n).map(|j| j as f64 / (n - 1) as f64));
+        v.push(1.0);
+        spline(
+            &[
+                row(0.0, 0.0),
+                row(30.0, 8.0),
+                row(60.0, -4.0),
+                row(100.0, 2.4),
+            ],
+            3,
+            1,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &v,
+            false,
+        )
+    };
+    let bound = |s: &Surface| {
+        let SurfaceKind::BSpline(b) = s.kind() else {
+            panic!()
+        };
+        let source = Local::of(b.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+        source
+            .extended(Continuity::Curvature, 0.1)
+            .unwrap()
+            .unwrap()
+            .err
+    };
+    let (two, ten) = (bound(&strip(2)), bound(&strip(10)));
+    assert!(two > 0.0 && ten <= two, "{two:e} against {ten:e}");
+    // and every distance in the range is met, as with Tangent
+    let s = strip(10);
+    for d in [1.0, 5.0, 10.0, 22.0, 40.0] {
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Curvature, d)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .expect("extended");
+        meets(&e, d);
+    }
+}
+
 /// Tangent's first point past the joint is `2 Pn - Pn1`, exactly, on every row (REVIEW2
 /// finding 9): the tangent across the joint carries no rounding of the mirror map.
 #[test]
@@ -1824,6 +1877,68 @@ fn the_ruled_product_form_extends_past_a_second_side() {
     }
 }
 
+/// The surface a ball rolls out at a tight corner (#42251), a ball of radius 0.1 under a round of
+/// 3.6: its rows' weight ratios differ along both seams, each row's own line past them ends within
+/// 0.2, and the product form's degree would double at each seam, to 32. The side's weight divides
+/// out, so all sides reach 4.8 (here and 900 away) on the source's own net and degrees, straight
+/// past the seams along the surface's own tangent there.
+#[test]
+fn a_rolling_balls_corner_extends_past_both_seams_on_its_own_net() {
+    use crate::blend::blend_corner::tight_spec::TightCornerSpec;
+    for origin in [Vec3::ZERO, Vec3::new(500.0, -700.0, 300.0)] {
+        let spec = TightCornerSpec::new(
+            origin,
+            Vec3::new(0.0, 0.0, 1.0),
+            [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            0.1,
+            3.6,
+        )
+        .unwrap();
+        let s = Surface::from(
+            spec.ball_patch_from_points(
+                false,
+                spec.sharp_corner().unwrap(),
+                spec.base_apex().unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let e = s
+            .extended_sides_keeping_parameters(&k(), &BoxSide::ALL, Continuity::Ruled, 4.8)
+            .unwrap();
+        assert!(e.source.abs() <= 0.0, "{}", e.source);
+        assert!(e.extension <= 1e-6 * 4.8, "{}", e.extension);
+        let SurfaceKind::BSpline(b) = e.surface.kind() else {
+            panic!()
+        };
+        let net = b.gw_nurb().unwrap();
+        assert_eq!((net.p(), net.q()), (2, 8));
+        let d = dom(&e.surface);
+        for (joint, far) in [(0.0, d.min().x), (1.0, d.max().x)] {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let at = |u: f64| {
+                    e.surface
+                        .evaluate_point(&k(), Vec2::new(joint + u * (far - joint), t))
+                        .unwrap()
+                };
+                let c = extract_iso_crv(net, t, Direction::U).unwrap();
+                let l = c.derivs(joint, Side::Left, 1).unwrap()[1];
+                let r = c.derivs(joint, Side::Right, 1).unwrap()[1];
+                assert!(
+                    l.distance(r) <= 1e-8 * l.length() + 1e-10,
+                    "{t}: {l:?} {r:?}"
+                );
+                let chord = at(1.0) - at(0.0);
+                for i in 1..8 {
+                    let p = at(f64::from(i) / 8.0) - at(0.0);
+                    let off = p.cross(chord).length();
+                    assert!(off <= 1e-9 * chord.length().max(1.0), "{t}: {off}");
+                }
+            }
+        }
+    }
+}
+
 /// A degree across whose double has no B-spline form here keeps the rows' refusal, naming a
 /// distance that works.
 #[test]
@@ -1959,6 +2074,64 @@ fn a_round_continues_along_its_spine_by_a_span_of_its_definition() {
     assert_eq!(sigma.len(), 3, "{sigma:?}");
     let again = crate::blend::fillet_section::recertify::recertify(&kk, out).unwrap();
     assert!(again <= out.bound(), "{again} vs {}", out.bound());
+}
+
+/// solidcraft#40953: the first ask is made at the speed the net leaves its side with, so a short
+/// way on inside the round's own edge costs no span past that edge's end. The first ask was the
+/// source's whole range, which made and proved the edge once more past its end whatever the
+/// distance: a long round's shell took 19 s for 0.6 s.
+#[test]
+fn a_short_way_along_the_spine_makes_no_span_past_its_end() {
+    use crate::kernel::CancelToken;
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let (mut kk, pb) = round_blend(1, true);
+    // the round up to x = 8 of its 10
+    let (left, _) = pb.split_at(&kk, 0.8, SurfParamType::U).unwrap();
+    let s = Surface::from(left.clone());
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    let source = Local::of(left.net.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+    // the straight spine runs 10 in a unit of u
+    let ask = source.ask_at_speed(1.0).unwrap();
+    assert!((ask - 0.1).abs() < 1e-9, "{ask}");
+    let mut work = |d: f64| {
+        let token = CancelToken::with_fuel(u64::MAX - 1);
+        kk.set_cancel_token(token.clone());
+        let e = s
+            .extended_by_distance(&kk, &d0, BoxSide::UMax, Continuity::Tangent, d)
+            .unwrap()
+            .expect("extended");
+        meets(&e, d);
+        token.polls().unwrap()
+    };
+    // 1 on stays inside the edge; 3 on runs 1 past its end
+    let (inside, past) = (work(1.0), work(3.0));
+    assert!(
+        3 * inside < 2 * past,
+        "{inside} polls inside, {past} past the end"
+    );
+}
+
+/// #38239: a blend proved with room and continued, past a foot or along its spine, has spans or a
+/// bound that were not, so its reader proves it again.
+#[test]
+fn a_continued_round_is_not_proved_with_room() {
+    let (kk, mut pb) = round_blend(1, true);
+    pb.def.proved_with_room = true;
+    let s = Surface::from(pb);
+    let d0 = s.natural_uv_domain_with_nurb(&kk).unwrap();
+    for (side, how) in [
+        (BoxSide::VMax, Continuity::Ruled),
+        (BoxSide::UMax, Continuity::Tangent),
+    ] {
+        let e = s
+            .extended_by_distance(&kk, &d0, side, how, 1.0)
+            .unwrap()
+            .expect("extended");
+        let SurfaceKind::ProceduralBlend(out) = e.surface.kind() else {
+            panic!("not a blend: {:?}", e.surface.kind());
+        };
+        assert!(!out.def.proved_with_room, "{side:?}");
+    }
 }
 
 #[test]
@@ -2741,6 +2914,138 @@ fn other_revolutions_leave_their_sides_round_the_axis() {
             assert_eq!(done, want, "{side:?}: {:?}", e.sides);
         }
     }
+}
+
+/// #30027: the shell's offset of a round a hair larger than its wall, at scale 1000, is a
+/// revolved quarter circle of radius 1e-4 far from the origin, and the shell extends it Ruled
+/// by the wall (3000) past every side. The cup's bottom round (about z, 16999.9999 out, at
+/// height 3000.0001) and, at the crown's corner round's place and size (4999.9999 out, at
+/// 21999.9999), the same quarter circle (the crown's sits under the ceiling, mirrored): its sides
+/// round the axis turn on as a torus's, and along the generator each side runs on straight,
+/// 3000 across at its middle, its far ends at the box's middle and both its edges on the arc's
+/// end tangent within the 1e-6 of the distance an exact extension is allowed: up the wall from
+/// the arc's top `(c + r, h)`, out along the floor from its foot `(c, h - r)`.
+#[test]
+fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
+    use crate::curve::curve::Curve;
+    use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+    let kk = k();
+    let (r, d) = (1e-4, 3000.0);
+    for (c, h) in [(16999.9999, 3000.0001), (4999.9999, 21999.9999)] {
+        let arc = BSplineCurve::create_arc_from_points(
+            Vec3::new(c, 0.0, h),
+            Vec3::new(c, 0.0, h - r),
+            Vec3::new(c + r, 0.0, h),
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let s = revolved(&kk, Curve::from(arc), 90.0);
+        assert_eq!(round_sides(&s), [BoxSide::UMin, BoxSide::UMax]);
+        let e = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, d)
+            .unwrap();
+        for done in e.sides {
+            let SideExtension::Extended(a) = done else {
+                panic!("({c}, {h}): {:?}", e.sides);
+            };
+            assert!(
+                (a.enclosure.mid() - d).abs() <= 1e-6 * d,
+                "({c}, {h}): {a:?}"
+            );
+        }
+        let grown = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
+        let out = |x: Vec3| det::hypot(x.x, x.y);
+        // what an exact extension of 3000 is allowed (1e-6 of it), not the code's own bound
+        let near = 1e-6 * d;
+        for u in [0.0, 0.5, 1.0] {
+            let at = |v: f64| e.surface.evaluate_point(&kk, Point2::new(u, v)).unwrap();
+            let (top, foot) = (at(grown.max().y), at(grown.min().y));
+            let at_uv = format!("({c}, {h}) at u = {u}");
+            assert!((out(top) - (c + r)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((top.z - (h + d)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((out(foot) - (c - d)).abs() <= near, "{at_uv}: {foot:?}");
+            assert!((foot.z - (h - r)).abs() <= near, "{at_uv}: {foot:?}");
+        }
+    }
+}
+
+/// Ruled's bound holds against the construction with the rows' largest end weight ratio
+/// itself, not only with that ratio as one division rounds it. Two straight rational rows,
+/// homogeneous `x` from -1 to 0 and weights 0.15 to 0.14, continued Ruled by `e / h = 1e8`: with
+/// the exact ratio 15 / 14 the weight stays 0.14 and each row ends at `x = 1e8 / 0.14`. The
+/// ratio's rounding leaves a weight leg of 2.8e-17, which `1e8` carries to 2.8e-9 of the
+/// weight and 14.16 of `x`; the bound with that rounding counted is 14.161009, without it 6.3.
+#[test]
+fn ruled_bounds_the_rounding_of_its_weight_ratio() {
+    let s = spline(
+        &[
+            vec![[-1.0, 0.0, 0.0, 0.15], [-1.0, 0.0, 0.15, 0.15]],
+            vec![[0.0, 0.0, 0.0, 0.14], [0.0, 0.0, 0.14, 0.14]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    let SurfaceKind::BSpline(b) = s.kind() else {
+        panic!()
+    };
+    let net = b.gw_nurb().unwrap().clone();
+    let grown = Local::of(&net, BoxSide::UMax).unwrap().ruled(1e8).unwrap();
+    let bound = grown.bound();
+    for (row, z) in grown.rows.iter().zip([0.0, 1.0]) {
+        let h = row.last().unwrap();
+        let at = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        let off = (at - Vec3::new(1e8 / 0.14, 0.0, z)).length();
+        assert!(off > 1.0 && off <= bound, "{off} {bound}");
+    }
+}
+
+/// (#42251) The direction a side is continued in on its own net is worked out from the derivative
+/// along the rows, a difference of terms as large as the net is far from the origin. Every number
+/// of this net, a million away, is exact, so its true continuation is the one at the origin moved
+/// by a million. Taken from the origin, the subtraction put the end 6.2e-6 off, with a bound of
+/// 2.1e-6; about a point of the side it loses next to nothing, and the bound covers it.
+#[test]
+fn ruled_on_its_own_net_bounds_the_rounding_of_the_derivative_far_from_the_origin() {
+    let weights = [1.0, 2.0, 4.0];
+    let grown = |away: f64| {
+        let row = |x: f64, drop: f64| -> Vec<[f64; 4]> {
+            [1.0, 1.5, 2.0]
+                .iter()
+                .zip(weights)
+                .zip([0.0, 0.5, 2.0])
+                .map(|((step, w), y)| {
+                    let w = w - drop * step;
+                    [x * w, y, 0.0, w]
+                })
+                .collect()
+        };
+        let s = spline(
+            &[row(away - 1.0, 1.0 / 2048.0), row(away, 0.0)],
+            1,
+            2,
+            &[0.0, 0.0, 0.3, 0.3],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            true,
+        );
+        let SurfaceKind::BSpline(b) = s.kind() else {
+            panic!()
+        };
+        let source = Local::of(b.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+        let leg = source.ruled_leg().unwrap().unwrap();
+        source.ruled_divided(&leg, 20480.0).unwrap()
+    };
+    let (home, far) = (grown(0.0), grown(1e6));
+    let bound = home.bound() + far.bound();
+    let mut worst = 0.0_f64;
+    for (a, b) in home.rows.iter().zip(&far.rows) {
+        let (a, b) = (a.last().unwrap(), b.last().unwrap());
+        let at = |h: &H| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        worst = worst.max((at(b) - Vec3::new(1e6, 0.0, 0.0) - at(a)).length());
+    }
+    assert!(worst <= bound && bound < 1e-2, "{worst} {bound}");
 }
 
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup
@@ -3743,30 +4048,69 @@ fn a_ball_side_is_met_only_within_the_bisections_stop() {
         &across(goal * (1.0 + 1e-13), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(!solved_length_met(
         &across(goal * (1.0 - 1e-6), 5e-9),
         1e-9,
         goal,
+        0.0,
         false
     ));
     assert!(
-        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, false),
+        !solved_length_met(&across(goal, 1e-3), 1e-9, goal, 0.0, false),
         "measure too coarse"
     );
     assert!(solved_length_met(
         &across(goal * 1.01, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
     assert!(!solved_length_met(
         &across(goal * 0.99, 5e-9),
         1e-9,
         goal,
+        0.0,
         true
     ));
+    // solidcraft#32235: far from the origin (a centre near (100000, -200000, 50000), its
+    // distance and the radius about 2.29e5) a middle 6.5e-12 short of a goal of 3 pi / 4, as
+    // measured on a 60 mm part's corner ball, is within one rounding of the points' coordinates
+    // (5.1e-11) and met; with the points at the origin it is past `MEET` of the goal (2.4e-12)
+    let far_goal = 3.0 * std::f64::consts::FRAC_PI_4;
+    let far = across(far_goal - 6.483702463810914e-12, 6.2e-9);
+    assert!(solved_length_met(&far, 3.36e-10, far_goal, 2.29e5, false));
+    assert!(!solved_length_met(&far, 3.36e-10, far_goal, 0.0, false));
+}
+
+/// A parameter solved on one measure of a length is settled on another that differs from it a
+/// little: the root of `2 e + d` near `e = 1` for the length 2, worked by hand as `1 - d / 2`,
+/// from either side; none where the other measure is past the length at the least step already,
+/// where it stops growing short of it, or where an ask cannot be made.
+#[test]
+fn a_solved_parameter_is_settled_on_the_measured_length() {
+    use super::ball::{settle, Probe};
+    for d in [1.2e-10, -1.2e-10, 3e-7] {
+        let f = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + d)) };
+        let e = settle(&f, 2.0, 1.0, 1e-8).unwrap().unwrap();
+        assert!((2.0 * e + d - 2.0).abs() <= 2.1e-12, "{d}: {e}");
+        assert!((e - (1.0 - 0.5 * d)).abs() <= 1.1e-12, "{d}: {e}");
+    }
+    let past = |e: f64| -> Result<Probe> { Ok(Probe::Value(2.0 * e + 1.2e-10)) };
+    assert_eq!(settle(&past, 2.0, 1.0, 1.0).unwrap(), None);
+    let flat = |_: f64| -> Result<Probe> { Ok(Probe::Value(1.5)) };
+    assert_eq!(settle(&flat, 2.0, 1.0, 1e-8).unwrap(), None);
+    let ends = |e: f64| -> Result<Probe> {
+        Ok(if e > 1.0 {
+            Probe::WeightVanishes
+        } else {
+            Probe::Value(1.9 * e)
+        })
+    };
+    assert_eq!(settle(&ends, 2.0, 1.0, 1e-8).unwrap(), None);
 }
 
 /// The bilinear sheet of the goldens case `extend_bilinear_huge_scale`, its corners 1e9
@@ -4370,4 +4714,396 @@ fn a_torus_extended_natural_past_its_asymptote_refuses_not_exact_without_merging
         };
         assert!(knots_well_formed(grown));
     }
+}
+
+/// The length across side `UMax` of `e`'s face box, from the side to the result's end, at `v`
+/// along it (the middle of the face box narrowed about `v`).
+fn across_at(e: &Extended, v: f64) -> f64 {
+    let d = e.dom;
+    let half = (v - d.min().y).min(d.max().y - v);
+    let at = Extent2d::from_bounds(d.min().x, v - half, d.max().x, v + half);
+    e.surface
+        .length_across_side(&k(), &at, BoxSide::UMax, 1e-10)
+        .unwrap()
+        .enclosure
+        .mid()
+}
+
+/// #32916: one extension step means one distance all along a side exactly where the rows
+/// across it are one row moved. Translated rows (the parabola extruded) meet the distance at
+/// every point of the side; rows that differ (the parabola steepened along the side, a loft)
+/// meet it at the middle only, and are said not to be uniform.
+#[test]
+fn a_side_is_uniform_where_one_step_makes_one_distance_on_every_row() {
+    let kk = k();
+    let s = parabola();
+    assert!(s
+        .distance_is_uniform(&kk, BoxSide::UMax, Continuity::Natural)
+        .unwrap());
+    let e = s
+        .extended_by_distance(&kk, &dom(&s), BoxSide::UMax, Continuity::Natural, 0.5)
+        .unwrap()
+        .expect("extended");
+    for v in [0.1, 0.25, 0.5, 0.75, 0.9] {
+        let l = across_at(&e, v);
+        assert!((l - 0.5).abs() < 1e-6, "{l} at v = {v}");
+    }
+    // the parabola y = x^2 at v = 0 and y = 2 x^2 at v = 1: a loft of two sections
+    let row = |x: f64, y: f64| vec![[x, y, 0.0, 1.0], [x, 2.0 * y, 1.0, 1.0]];
+    let loft = spline(
+        &[row(0.0, 0.0), row(0.5, 0.0), row(1.0, 1.0)],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        false,
+    );
+    assert!(!loft
+        .distance_is_uniform(&kk, BoxSide::UMax, Continuity::Natural)
+        .unwrap());
+    let e = loft
+        .extended_by_distance(&kk, &dom(&loft), BoxSide::UMax, Continuity::Natural, 0.5)
+        .unwrap()
+        .expect("extended");
+    assert!((across_at(&e, 0.5) - 0.5).abs() < 1e-6);
+    let (low, high) = (across_at(&e, 0.1), across_at(&e, 0.9));
+    assert!((low - high).abs() > 1e-3, "{low} and {high}");
+}
+
+/// A torus carried on once is a B-spline with no label (solidcraft#38230). [`TorusForm`] reads the
+/// torus off it and carries it on again on the torus, round its tube past the quarter of the open
+/// turn a B-spline is given: a quarter turn of a tube of radius 2 about a circle of radius 6 leaves
+/// 270 degrees of it open, `3 PI` long. By 0.5 at each end and then 3 (a quarter of what is left is
+/// 2.106), `3 PI - 7` is left. Either way round the parameters run.
+#[test]
+fn a_torus_carried_on_twice_stays_on_its_torus() {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    for swap_uv in [false, true] {
+        let opts = TorusOptions {
+            swap_uv,
+            ..TorusOptions::default()
+        };
+        let anal = Extent2d::from_bounds(0.0, 0.0, 120.0, 90.0);
+        let s = Surface::from(
+            Torus::new(&kk, Vec3::ZERO, Vec3::X, Vec3::Y, anal, 6.0, 2.0, opts).unwrap(),
+        );
+        // a labelled torus is not read
+        assert!(TorusForm::read(&kk, &s).unwrap().is_none());
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } = on
+        else {
+            panic!("not a torus: {on:?}");
+        };
+        let tube: Vec<BoxSide> = BoxSide::ALL
+            .into_iter()
+            .filter(|&side| round_the_axis(&s, side) == Some(false))
+            .collect();
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        let form = TorusForm::read(&kk, &once).unwrap().expect("a torus");
+        for side in BoxSide::ALL {
+            assert_eq!(form.round_the_axis(side), !tube.contains(&side), "{side:?}");
+        }
+        assert!((form.minor() - 2.0).abs() < 1e-9);
+        assert!((form.tube_open_length() - (3.0 * PI - 1.0)).abs() < 1e-9);
+        let twice = form.extended(&kk, &once, &tube, 3.0).unwrap();
+        let SurfaceKind::BSpline(grown) = twice.kind() else {
+            panic!("not a B-spline: {:?}", twice.kind());
+        };
+        let off = |x: Vec3| {
+            let d = x - centre;
+            let h = axis.dot(d);
+            det::hypot((d - axis * h).length() - major, h) - minor
+        };
+        on_its_analytic(grown, &on, off, 1e-11);
+        let again = TorusForm::read(&kk, &twice).unwrap().expect("a torus");
+        assert!((again.tube_open_length() - (3.0 * PI - 7.0)).abs() < 1e-9);
+    }
+}
+
+/// A cylinder or cone carried on once is a B-spline with no label (solidcraft#41816). [`ConeForm`]
+/// reads it off that and carries it on again on the cone, where any B-spline runs on straight; a
+/// run past a quarter of the turn left open is held.
+#[test]
+fn a_cone_carried_on_twice_stays_on_its_cone() {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    for (bottom, top) in [(5.0, 5.0), (5.0, 4.0)] {
+        let mut cone = Cone::create_canonical(&kk, &pl, bottom, top, 6.0, false, false).unwrap();
+        cone.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+            .unwrap();
+        let s = Surface::from(cone);
+        // a labelled one is not read
+        assert!(ConeForm::read(&kk, &s).unwrap().is_none());
+        let on = AnalyticSupport::check(&kk, &s).unwrap().implicit();
+        let Implicit::Cone {
+            origin,
+            axis,
+            radius,
+            tan_angle,
+        } = on
+        else {
+            panic!("not a cone: {on:?}");
+        };
+        let off = |x: Vec3| {
+            let d = x - origin;
+            let h = axis.dot(d);
+            (d - axis * h).length() - (radius + tan_angle * h)
+        };
+        let once = s
+            .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+            .unwrap()
+            .surface;
+        let form = ConeForm::read(&kk, &once).unwrap().expect("a cone");
+        for runs in [
+            &[][..],
+            &[AxisRun {
+                from: pl.origin() + Vec3::X * 5.0,
+                to: pl.origin() - Vec3::Y * 5.0,
+                beyond: 0.1,
+            }],
+        ] {
+            let twice = form.extended(&kk, &once, &BoxSide::ALL, 1.0, runs).unwrap();
+            let SurfaceKind::BSpline(grown) = twice.surface.kind() else {
+                panic!("not a B-spline: {:?}", twice.surface.kind());
+            };
+            on_its_analytic(grown, &on, off, 1e-11);
+            assert!(ConeForm::read(&kk, &twice.surface).unwrap().is_some());
+        }
+    }
+}
+
+/// A wall that is only nearly round is no cone to [`ConeForm`], however near: a cylinder's net with one
+/// end 1e-8 wider in one direction (an ellipse there), or one of its points 1e-8 off. Nor is a loft's
+/// wall between two circles of one radius, the second not straight above the first.
+#[test]
+fn a_nearly_round_wall_is_read_as_no_cone() {
+    use crate::nurbs::math::CPoint;
+    use crate::nurbs::srf_basic::Surface as Net;
+    let kk = k();
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    let mut cylinder = Cone::create_canonical(&kk, &pl, 5.0, 5.0, 6.0, false, false).unwrap();
+    cylinder
+        .adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 200.0, 6.0))
+        .unwrap();
+    let once = Surface::from(cylinder)
+        .extended_sides_keeping_parameters(&kk, &BoxSide::ALL, Continuity::Ruled, 0.5)
+        .unwrap()
+        .surface;
+    let SurfaceKind::BSpline(form) = once.kind() else {
+        panic!("not a B-spline: {:?}", once.kind());
+    };
+    let net = form.gw_nurb().unwrap();
+    let changed = |change: &dyn Fn(usize, usize, &mut CPoint)| {
+        let mut points = net.cpts();
+        for (i, row) in points.iter_mut().enumerate() {
+            for (j, c) in row.iter_mut().enumerate() {
+                change(i, j, c);
+            }
+        }
+        let (p, q) = net.degrees();
+        let (u, v) = (net.u_knots().to_vec(), net.v_knots().to_vec());
+        Surface::from(BSplineSurface::from_gw_nurb(
+            &Net::new(points, p, q, u, v).unwrap(),
+        ))
+    };
+    let read = |s: &Surface| ConeForm::read(&kk, s).unwrap().is_some();
+    assert!(read(&changed(&|_, _, _| {})));
+    assert!(!read(&changed(&|_, _, c| c.x += 2e-9 * (c.x - c.w))));
+    assert!(!read(&changed(&|i, _, c| {
+        if i == 2 {
+            c.y += 1e-8 * c.w;
+        }
+    })));
+    let (_, q) = net.degrees();
+    assert!(!read(&changed(&|i, j, c| {
+        if (if q == 1 { j } else { i }) > 0 {
+            c.x += 0.5 * c.w;
+        }
+    })));
+}
+
+/// [`Surface::distance_is_uniform`] on every kind and side (#32916).
+#[test]
+fn distance_is_uniform_on_every_kind_and_side() {
+    use crate::surface::sphere::{Sphere, SphereOptions};
+    use crate::surface::torus::{Torus, TorusOptions};
+    let kk = k();
+    let modes = [
+        Continuity::Natural,
+        Continuity::Tangent,
+        Continuity::Curvature,
+        Continuity::Ruled,
+    ];
+    let uniform = |s: &Surface, side: BoxSide, how: Continuity| {
+        s.distance_is_uniform(&kk, side, how).unwrap()
+    };
+    // a plane: every side, every continuation (its rows straight, translated square to them)
+    let p = Surface::from(Plane::new(
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        Vec2::new(1.0, 1.0),
+        &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+    ));
+    // a cylinder: every side; a cone (its apex at height 2): along its lines only
+    let pl = Axis2Placement::new(Vec3::new(1.0, 2.0, 3.0), Vec3::X, Vec3::Y);
+    let cone_of = |bot: f64, top: f64| {
+        let mut c = Cone::create_canonical(&kk, &pl, bot, top, 1.0, false, false).unwrap();
+        c.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0))
+            .unwrap();
+        Surface::from(c)
+    };
+    let (cyl, cone) = (cone_of(2.0, 2.0), cone_of(2.0, 1.0));
+    // the parabola and a quarter circle extruded square to their planes, as plain B-splines:
+    // every side (their rows translated square to themselves; the quarter's lines along z
+    // weighted as one: each row's weights the first's times one factor). The parabola swept
+    // at a slant (each row 0.5 along x for 1 up z): rows translated, but not square to their
+    // legs, so their length is not the distance across: not uniform
+    let (para, quarter) = (parabola(), quarter());
+    let row = |x: f64, y: f64| vec![[x, y, 0.0, 1.0], [x + 0.5, y, 1.0, 1.0]];
+    let slanted = spline(
+        &[row(0.0, 0.0), row(0.5, 0.0), row(1.0, 1.0)],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        false,
+    );
+    for side in BoxSide::ALL {
+        let round = round_the_axis(&cone, side).unwrap();
+        for how in modes {
+            assert!(uniform(&p, side, how), "plane {side:?} {how:?}");
+            assert!(uniform(&cyl, side, how), "cylinder {side:?} {how:?}");
+            assert_eq!(uniform(&cone, side, how), !round, "cone {side:?} {how:?}");
+            assert!(uniform(&para, side, how), "parabola {side:?} {how:?}");
+            assert!(uniform(&quarter, side, how), "quarter {side:?} {how:?}");
+            assert!(!uniform(&slanted, side, how), "slanted {side:?} {how:?}");
+        }
+    }
+    // a surface of extrusion of a parabolic arc in z = 0 (on 0..1 by 0..1): swept along z,
+    // every side; swept at a slant along (1, 0, 2), none (its rows meet its sides at a slant).
+    // A quarter circle of radius 10 in z = 0 (rational, its middle weight 1/sqrt 2) swept 20
+    // along z, a right cylinder: every side, read on the generator (its made net's homogeneous
+    // z, 20 w, rounds, so the net alone would not prove it)
+    let extrusion_of = |pw: Vec<CPoint>, along: Vec3| {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::surf_of_extrusion::SurfOfExtrusion;
+        let arc = NurbCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let generator = crate::curve::curve::Curve::from(BSplineCurve::from_nurb(arc, 3, false));
+        let mut e = SurfOfExtrusion::create_canonical(&kk, generator, along).unwrap();
+        e.adjust_step_uv_domain(&kk, &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0))
+            .unwrap();
+        Surface::from(e)
+    };
+    let parabolic = || {
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(1.0, 1.0, 0.0, NOW),
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+        ]
+    };
+    let w = FRAC_1_SQRT_2;
+    let circular = vec![
+        CPoint::new(10.0, 0.0, 0.0, 1.0),
+        CPoint::new(10.0 * w, 10.0 * w, 0.0, w),
+        CPoint::new(0.0, 10.0, 0.0, 1.0),
+    ];
+    let (right, oblique, cylinder) = (
+        extrusion_of(parabolic(), Vec3::new(0.0, 0.0, 2.0)),
+        extrusion_of(parabolic(), Vec3::new(1.0, 0.0, 2.0)),
+        extrusion_of(circular, Vec3::new(0.0, 0.0, 20.0)),
+    );
+    for side in BoxSide::ALL {
+        for how in modes {
+            assert!(uniform(&right, side, how), "extrusion {side:?} {how:?}");
+            assert!(!uniform(&oblique, side, how), "oblique {side:?} {how:?}");
+            assert!(uniform(&cylinder, side, how), "cylinder {side:?} {how:?}");
+        }
+    }
+    // a sphere and a torus, plain and swapped: along the generator, Natural only
+    let sphere = |swap_uv: bool| {
+        let opts = SphereOptions {
+            swap_uv,
+            inside_out: false,
+            circle_nurb: None,
+        };
+        let anal = Extent2d::from_bounds(0.0, -30.0, 90.0, 30.0);
+        Surface::from(Sphere::new(&kk, Vec3::ZERO, Vec3::X, Vec3::Y, anal, 2.0, opts).unwrap())
+    };
+    let torus = |swap_uv: bool| {
+        let opts = TorusOptions {
+            swap_uv,
+            ..TorusOptions::default()
+        };
+        let anal = Extent2d::from_bounds(0.0, 0.0, 90.0, 90.0);
+        Surface::from(Torus::new(&kk, Vec3::ZERO, Vec3::X, Vec3::Y, anal, 5.0, 1.0, opts).unwrap())
+    };
+    for s in [sphere(false), sphere(true), torus(false), torus(true)] {
+        for side in BoxSide::ALL {
+            let along = !round_the_axis(&s, side).unwrap();
+            for how in modes {
+                assert_eq!(
+                    uniform(&s, side, how),
+                    along && how == Continuity::Natural,
+                    "{side:?} {how:?}"
+                );
+            }
+        }
+    }
+    // a line revolved about z on a quarter turn: on the meridian plane y = 0 (a cylinder's
+    // quarter), uniform along it continued Natural; off it, (2, t, t) for t in 0..1, its rows
+    // (the line turned) not square to the parallels (R' = (0, 1, 1) against the circle's
+    // tangent (0, 2, 0) at t = 0): never uniform
+    let revolved = |dy: f64| {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let pw = vec![
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+            CPoint::new(2.0, dy, 1.0, NOW),
+        ];
+        let line = NurbCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let generator = crate::curve::curve::Curve::from(BSplineCurve::from_nurb(line, 3, false));
+        let d = Extent2d::from_bounds(0.0, 0.0, 90.0, 1.0);
+        let mut rev =
+            SurfOfRevolution::new(&kk, generator, Vec3::ZERO, Vec3::X, Vec3::Y, d, false).unwrap();
+        rev.make_nurb(&kk).unwrap();
+        Surface::from(rev)
+    };
+    let (meridian, askew) = (revolved(0.0), revolved(1.0));
+    for side in BoxSide::ALL {
+        let along = !round_the_axis(&meridian, side).unwrap();
+        for how in modes {
+            assert_eq!(
+                uniform(&meridian, side, how),
+                along && how == Continuity::Natural,
+                "meridian {side:?} {how:?}"
+            );
+            assert!(!uniform(&askew, side, how), "askew {side:?} {how:?}");
+        }
+    }
+    // a net one ulp off translated rows: not uniform that way
+    let ulp = f64::from_bits(1.0_f64.to_bits() + 1);
+    let row = |x: f64, y: f64, z1: f64| vec![[x, y, 0.0, 1.0], [x, y, z1, 1.0]];
+    let off = spline(
+        &[row(0.0, 0.0, 1.0), row(0.5, 0.0, 1.0), row(1.0, 1.0, ulp)],
+        2,
+        1,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        false,
+    );
+    assert!(!uniform(&off, BoxSide::UMax, Continuity::Natural));
 }

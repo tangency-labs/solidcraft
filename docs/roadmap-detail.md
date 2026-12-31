@@ -132,7 +132,7 @@ existing command paths.
 M11 precursor: File → Export Current View as DXF exports shown placed bodies and sketches from the current
 camera as a 2D millimetre drawing, with hidden edges omitted or dashed. Vector occlusion splits
 partly hidden edges and includes curved silhouettes. Repeated part meshes and triangle
-hierarchies are shared; bounded desktop preparation and occlusion use up to eight workers.
+hierarchies are shared; desktop meshing and occlusion use every core.
 Curves are approximated; drawing sheets,
 annotations and exact projected curves remain deferred. See [view DXF](view-dxf.md).
 

@@ -1,1 +1,0 @@
-make: a planar patch carries the kernel's working tolerance at any size, not a millionth of its size, so a fine trim of a large patch keeps its short edges (#32867)

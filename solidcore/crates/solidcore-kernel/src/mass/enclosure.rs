@@ -38,8 +38,9 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of constant radius between NURBS faces, its section the ball's circle or a G^n
-//! section of a fixed thumbweight ([`section_enclosable`]), whose map
+//! except a round between NURBS faces, its section circular with a constant or linear
+//! radius, or G^n with constant radius and a fixed or the equal area thumbweight
+//! ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
@@ -66,8 +67,11 @@
 //! root a series `sqrt(f0) sum binom(1/2, k) h^k`, `h = (f - f0) / f0` (exact in degree for
 //! a series with no constant term), where `f0` is proved positive over the cell, else the
 //! cell's range. A face's cells sum to its area times the winding of its loops as walked
-//! (+1 or -1 throughout), so each face's sum enters by its magnitude; the gaps between faces
-//! do not enter an area.
+//! (+1 or -1 throughout), so each face's sum enters by its magnitude. The area of a face on a
+//! plane is that inside its edges: how far the area inside its trims, which the cells sum, can
+//! be from it is bounded ([`flat_edges`]) and enters as a fixed term, as a volume's caps do. On
+//! any other surface, and where an edge's curve has no NURBS data, the area is that inside the
+//! trims, and the gaps to the edges do not enter ([`EnclosureCounts::over_trims`]).
 //!
 //! References: [1] G. F. Corliss, L. B. Rall, Adaptive, self-validating numerical
 //! quadrature, *SIAM J. Sci. Stat. Comput.* 8(5) (1987); [2] K. Makino, M. Berz, Taylor
@@ -100,7 +104,7 @@ use crate::blend::fillet_section::definition_box::rows::{
 };
 use crate::blend::fillet_section::definition_box::{gn_section_face_of, section_enclosable};
 use crate::blend::fillet_section::interval::Ivl;
-use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
+use crate::blend::fillet_section::series::{v_hull, V3, VZ};
 use crate::blend::fillet_section::station::{
     as_b_spline, ders_basis_into, knot, sided_span, span, Nurbs, Partials, MAX_STACK_DEG,
 };
@@ -116,6 +120,8 @@ use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::topology::face::p2 as face2;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
+
+mod flat_edges;
 
 const OP: &str = "mass::enclosure";
 
@@ -196,11 +202,6 @@ fn default_refinement_budget(start: usize) -> usize {
 /// as it is (its parameters are then within a few roundings of each other).
 pub const MAX_DEPTH: u32 = 60;
 
-/// The highest remainder degree a cell on a face read by its definition is evaluated at
-/// ([`Work::order_cap`]): its box's partials are then of order `MAX_S`, the most the rows of
-/// the definition's arc hold over a leaf ([`rows_partials`]).
-const DEFINITION_ORDER: usize = MAX_S - 1;
-
 /// A cell's series are needed one order past `ORDER`: the integrand is built from `X_t` and
 /// `X_sigma`, each one order below `X`.
 const XORD: usize = ORDER + 1;
@@ -214,7 +215,8 @@ const IZ: Ivl = Ivl::new(0.0, 0.0);
 /// What an enclosure cost, machine independent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EnclosureCounts {
-    /// Cells evaluated, strips included.
+    /// Cells evaluated, strips included (the strips beside a flat face's edges, which an area
+    /// carries as a fixed term, are not counted).
     pub cells: usize,
     /// Cells enclosed by their Taylor model.
     pub taylor: usize,
@@ -225,6 +227,9 @@ pub struct EnclosureCounts {
     /// Rounds read on their nets, as every face is on main, because their definitions were
     /// not enclosed where a point or a trim must be proved ([`DEFINITION_REFUSALS`]).
     pub on_net: usize,
+    /// Faces of an area enclosed inside their trims, not up to their edges: those whose net is
+    /// not a plane's, and flat ones with an edge that cannot be read ([`Quantity::Area`]).
+    pub over_trims: usize,
 }
 
 /// Why refinement ended.
@@ -413,7 +418,9 @@ pub enum Quantity {
         /// The power of `Z`.
         z: u8,
     },
-    /// The total area of the body's faces.
+    /// The total area of the body's faces: of one whose net is a plane's (bilinear) the area
+    /// inside its edges, of any other, or with an edge whose curve has no NURBS data, the area
+    /// inside its trims ([`EnclosureCounts::over_trims`] counts these).
     Area,
 }
 
@@ -460,6 +467,13 @@ pub fn enclose_quantity(
 /// of faces has one; a face listed twice counts twice). A sheet's face, void on both sides,
 /// is measured from its upward use; its area, like any face's, is positive whichever of its
 /// uses is upward.
+///
+/// The area of a face on a plane is that inside its edges. Its trims run beside them within the
+/// edges' tolerances, so the enclosure is never narrower than twice the bound on the area
+/// between the two ([`VolumeEnclosure::least`]): a width below it is not reached
+/// ([`EnclosureStop::Floor`]). A face on any other surface, one on a net that is not
+/// bilinear and one with an edge whose curve has no NURBS data are measured inside their trims,
+/// and counted ([`EnclosureCounts::over_trims`]).
 ///
 /// # Errors
 ///
@@ -718,12 +732,9 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// decides; [`VolumeSign::Undecided`] only when the enclosure still holds 0 when
 /// refinement ends ([`VolumeSign::Undecided`] says when).
 ///
-/// The sign is read on the faces' nets first, as stored: a body whose nets decide it costs
-/// what it did before rounds were read by their definitions. Only where the nets leave it
-/// undecided and a face is a round of one radius between NURBS faces
-/// ([`section_enclosable`]) is it read again with the rounds on their definitions
-/// ([`by_definitions`]), which may decide it; where that reading is refused, the nets'
-/// answer stands.
+/// The first pass reads the faces' stored nets for the sign. An undecided body with
+/// an eligible round ([`section_enclosable`]) gets a pass on the rounds' definitions
+/// ([`by_definitions`]). If that pass is refused, the sign remains undecided.
 ///
 /// # Errors
 ///
@@ -732,7 +743,43 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     // each decision a call of this scope (feature `profile`; nothing without it)
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, usize::MAX, None)
+    sign_of(k, b, None, usize::MAX, None)
+}
+
+/// The sign of the volume the closed set of faces `faces` of `b` bounds (a closed shell),
+/// each face counted from its material side as [`volume_sign`] counts it: the part of the
+/// body's volume the faces add. A closed shell bounding its material region from outside adds
+/// the volume it encloses; one bounding a void inside the region takes the void's off, so its
+/// sign is negative unless its faces' sides are swapped. Decided as [`volume_sign`] decides a
+/// body's (the bounding box, and so the moments' centre, is the whole body's).
+///
+/// # Errors
+///
+/// Those of [`volume_sign`], for the faces given: [`SolidError::InvalidInput`] where they are
+/// not closed (an edge whose face sides do not pair in opposite senses) or a face's sides are
+/// not one material region and one void.
+pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), usize::MAX, None)
+}
+
+/// [`faces_volume_sign`] evaluating at most `cells` cells, as [`volume_sign_within_cells`] does
+/// for a whole body.
+///
+/// # Errors
+///
+/// Those of [`faces_volume_sign`]; [`SolidError::Unsupported`] once the faces' starting cells
+/// pass `cells`.
+pub fn faces_volume_sign_within_cells(
+    k: &Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    cells: usize,
+) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), cells, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
@@ -748,19 +795,25 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 pub fn volume_sign_within_cells(k: &Kernel, b: &mut Brep, cells: usize) -> Result<VolumeSign> {
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, cells, None)
+    sign_of(k, b, None, cells, None)
 }
 
 /// [`volume_sign`] within `budget` refinement cells.
 #[cfg(test)]
 fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeSign> {
-    sign_of(k, b, usize::MAX, Some(budget))
+    sign_of(k, b, None, usize::MAX, Some(budget))
 }
 
-/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
-/// nets, then, where they leave it undecided and a face is a round of one radius between
-/// NURBS faces, by the rounds' definitions.
-fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Result<VolumeSign> {
+/// [`volume_sign`] of `b`'s faces (or `only`) within `cap` cells and, where given, `budget`
+/// refinement cells. An undecided sign on the nets can take another pass with eligible rounds
+/// read by their definitions.
+fn sign_of(
+    k: &Kernel,
+    b: &mut Brep,
+    only: Option<&[FaceId]>,
+    cap: usize,
+    budget: Option<usize>,
+) -> Result<VolumeSign> {
     let sign = |w: &mut Work<'_>| {
         if let Some(budget) = budget {
             w.budget = budget;
@@ -768,13 +821,13 @@ fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Resul
         volume_sign_work(w)
     };
     let (on_nets, enclosable) = {
-        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every, None)?;
+        let mut w = Work::over_within(k, &mut *b, VOLUME, only, cap, Nets::Every, None)?;
         (sign(&mut w)?, w.enclosable)
     };
     if !matches!(on_nets, VolumeSign::Undecided(_)) || !enclosable {
         return Ok(on_nets);
     }
-    match by_definitions(k, b, VOLUME, None, cap, sign) {
+    match by_definitions(k, b, VOLUME, only, cap, sign) {
         Ok(by_definitions) => Ok(by_definitions),
         Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
         Err(_) => Ok(on_nets),
@@ -3501,6 +3554,11 @@ fn point_reads_refused() -> bool {
     }
 }
 
+struct DefinitionRows<'a> {
+    rows: core::cell::RefCell<RowFace<'a>>,
+    max_order: usize,
+}
+
 /// The enclosure under construction.
 pub struct Work<'a> {
     k: &'a Kernel,
@@ -3510,11 +3568,11 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of constant radius between NURBS faces, [`section_enclosable`], whose
+    /// encloses (a round between NURBS faces, [`section_enclosable`], whose
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
-    defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
-    /// Whether a face is a round of one radius between NURBS faces
+    defs: Vec<Option<DefinitionRows<'a>>>,
+    /// Whether a face is a round between NURBS faces
     /// ([`section_enclosable`]), which a reading by definitions may read on its definition.
     enclosable: bool,
     /// Where a face read by its definition is refused (not enclosed over a point's or a
@@ -3922,7 +3980,13 @@ impl<'a> Work<'a> {
                     let [on_u, on_v] = fg.trims_on_domain;
                     let along_s = if d.swapped { on_v } else { on_u };
                     let read = along_s && on_the_leader(&d, &fg.cn) && feet_on_supports(&d);
-                    Ok(read.then(|| core::cell::RefCell::new(RowFace::new(d))))
+                    Ok(read.then(|| {
+                        let rows = RowFace::new(d);
+                        DefinitionRows {
+                            max_order: rows.max_partials_order(),
+                            rows: core::cell::RefCell::new(rows),
+                        }
+                    }))
                 }
                 _ => Ok(None),
             })
@@ -3931,7 +3995,14 @@ impl<'a> Work<'a> {
             w.add_loops(face, lps, &mut sides, &mut open_length, &mut zcap)?;
         }
         if w.weight.is_area() {
-            // an area is the faces' alone: no strips or caps close a surface
+            // an area is the faces' alone: no strips or caps close a surface, but a flat
+            // face's edges are where it ends, and its trims run beside them
+            for face in &w.faces {
+                match flat_edges::area_gap(k, b, face.id, &face.cn)? {
+                    Some(gap) => w.fixed = w.fixed + Ivl::new(-gap, gap),
+                    None => w.counts.over_trims += 1,
+                }
+            }
             w.budget = w.refinement_budget();
             return Ok(w);
         }
@@ -4681,7 +4752,7 @@ impl<'a> Work<'a> {
     }
 
     /// Face `face_idx`'s definition, where it is read by one ([`Work::defs`]).
-    fn definition(&self, face_idx: usize) -> Option<&core::cell::RefCell<RowFace<'a>>> {
+    fn definition(&self, face_idx: usize) -> Option<&DefinitionRows<'a>> {
         self.defs.get(face_idx)?.as_ref()
     }
 
@@ -4698,13 +4769,9 @@ impl<'a> Work<'a> {
     }
 
     /// The highest remainder degree a cell on face `face_idx` is evaluated at: [`ORDER`] on
-    /// a net, [`DEFINITION_ORDER`] on a definition.
+    /// a net, one less than the available partials order on a definition.
     fn order_cap(&self, face_idx: usize) -> usize {
-        if self.definition(face_idx).is_some() {
-            DEFINITION_ORDER
-        } else {
-            ORDER
-        }
+        self.definition(face_idx).map_or(ORDER, |d| d.max_order - 1)
     }
 
     /// Face `face_idx`'s definition's partials to order `lk` over the box `u x v` of its
@@ -4727,7 +4794,7 @@ impl<'a> Work<'a> {
     #[allow(clippy::too_many_arguments)]
     fn definition_partials(
         &self,
-        def: &core::cell::RefCell<RowFace<'a>>,
+        def: &DefinitionRows<'a>,
         face_idx: usize,
         (ku, kv): (usize, usize),
         u: Ivl,
@@ -4738,6 +4805,7 @@ impl<'a> Work<'a> {
         let fg = self.faces.get(face_idx).ok_or_else(|| defect(NO_ENTRY))?;
         let cn = &fg.cn;
         let mut d = def
+            .rows
             .try_borrow_mut()
             .map_err(|_| defect("a definition read while it is read"))?;
         let on_domain = |x: Ivl, knots: &[f64], p: usize, n: usize| {

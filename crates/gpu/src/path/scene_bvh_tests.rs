@@ -1,4 +1,7 @@
-use super::{MAX_BVH_DEPTH, Node, PARALLEL_BIN_THRESHOLD, PARALLEL_BVH_THRESHOLD, PreparedKey, PreparedSceneCache, Triangle, build, build_bvh};
+use super::{
+    MAX_BVH_DEPTH, Node, PARALLEL_BIN_THRESHOLD, PARALLEL_BVH_THRESHOLD, PreparedKey, PreparedSceneCache, Triangle, build, build_bvh,
+    origin_from_extent,
+};
 use solidcraft_geom::{Mesh, MeshGeom};
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -356,4 +359,18 @@ fn bench_wt94_bvh_parallel_build() {
         par_ms,
         seq_ms / par_ms.max(1e-6),
     );
+}
+
+/// 18 km wide scene, zoomed at 0.001 mm pixels 900 m from its centre: the grid point (900096 mm) is
+/// too far from the far side to hold the vertex box, the exact camera target is not. The origin is
+/// the target, which keeps a 0.01 mm feature there, not the centre, where f32 steps are 0.0625 mm.
+#[test]
+fn grid_origin_out_of_reach_falls_back_to_the_camera_target_before_the_centre() {
+    let (lo, hi) = (Vec3::new(-9_000_000.0, -1.0, -1.0), Vec3::new(9_000_000.0, 1.0, 1.0));
+    let target = Vec3::new(899_584.0, 0.0, 0.0);
+    assert_eq!(origin_from_extent(Some((lo, hi)), target, 0.001), target);
+    // Within reach, the grid point is kept.
+    let near = Vec3::new(100_000.3, 0.0, 0.0);
+    let origin = origin_from_extent(Some((lo, hi)), near, 0.001);
+    assert!(origin != near && (origin.x - near.x).abs() <= 512.0, "{origin:?}");
 }

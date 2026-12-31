@@ -67,9 +67,9 @@ pub const MAX_CTRL: usize = 1_000_000;
 pub const MAX_COORD: f64 = 1e9;
 /// Highest B-spline degree.
 pub const MAX_DEGREE: usize = 32;
-/// A cone's semi angle, in radians, must be larger than this in size …
-const MIN_SEMI_ANGLE: f64 = 1e-12;
-/// … and smaller than this (π/2 less the same margin).
+/// A cone's semi angle, in radians, must be smaller in size than this (π/2 less a margin for
+/// the trigonometry near it). A zero semi-angle is the cylinder the same formula gives, so it
+/// is read as written.
 const MAX_SEMI_ANGLE: f64 = FRAC_PI_2 - 1e-12;
 
 /// How a parameter of a curve or surface scales from file units: angles by the angle unit,
@@ -950,11 +950,11 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let radius = self.length(p.get(2), "radius")?;
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
-                if radius < 0.0
-                    || !(semi_angle.abs() > MIN_SEMI_ANGLE && semi_angle.abs() < MAX_SEMI_ANGLE)
-                {
+                // ISO 10303-42 rules only the cone's radius (>= 0): a zero semi-angle is the
+                // cylinder the same formula gives, so it is read as written (#33823).
+                if radius < 0.0 || semi_angle.abs() >= MAX_SEMI_ANGLE {
                     return Err(
-                        "cone with a negative radius or a semi angle outside (0, 90°)".into(),
+                        "cone with a negative radius or a semi angle outside (-90°, 90°)".into(),
                     );
                 }
                 Ok(Surface::Cone {

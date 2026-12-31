@@ -28,7 +28,7 @@ macro_rules! sketch_preferences {
             /// Draw the theme's halo colour as a rim under dimension lines, their arrows and fully
             /// constrained sketch lines, so they read on a lit face in the Dark theme (#17575). Off draws
             /// them bare, as before.
-            dimension_rim: bool = true, PAGE_SKETCH => check_tr("prefs.dimension_rim");
+            dimension_rim: bool = true, PAGE_SKETCH => check_id_help("prefs.dimension_rim", "prefs.dimension_rim_tip");
             dimension_step_deg: f64 = 1.0, PAGE_SKETCH, accept(DIMENSION_STEP_DEG);
             /// What the dimension window's arrows, Up/Down and the wheel add to a length (millimetres,
             /// converted to the unit the value is written in) and to an angle (degrees).
@@ -132,6 +132,10 @@ macro_rules! sketch_preferences {
             /// that component first, so the sketch belongs to it (`sketch.create` `activate_part`,
             /// #10215). Off (the default): the sketch belongs to the active component, as before.
             sketch_face_activates_part: bool = false, PAGE_SKETCH;
+            /// How thick sketch curves are drawn, as a multiple of their usual width, so they can be seen
+            /// on any screen (#12374). 1 (the default) is the width they always had. A curve that is
+            /// selected or under the pointer keeps its margin over the plain one.
+            sketch_line_scale: f32 = 1.0, PAGE_SKETCH, accept(SKETCH_LINE_SCALE);
             /// Use the only straight construction line in the preselection as Mirror's reference.
             sketch_mirror_auto_line: bool = true, PAGE_SKETCH;
             /// Move/Copy Sketch Entities has only its X Distance arrow, and a drawn 3D point clicked gets
@@ -145,12 +149,12 @@ macro_rules! sketch_preferences {
             /// Snap a drawing point to where the two most recent centre or midpoint guides cross.
             /// Off: the guides stay visual and the cursor does not move (#8694).
             sketch_recent_snap: bool = false, PAGE_SKETCH;
-            /// A point snaps to the crossings of the lines the grid draws, and to the finer lattice
-            /// between them. Off: the point snaps to the finer lattice only.
+            /// A point snaps to the nearest crossing of the lines the grid draws. Off: the point
+            /// snaps to a lattice ten times finer.
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;
             /// Shift while drawing a Two-Point, Center, Rounded or 3-Point Rectangle makes it a square and adds an Equal
             /// constraint (#18114). Off (the default): Shift prefers a line midpoint there, as it always has.
-            sketch_square_rectangles: bool = false, PAGE_SKETCH => check_tr("prefs.sketch_square_rectangles");
+            sketch_square_rectangles: bool = false, PAGE_SKETCH => check_id_help("prefs.sketch_square_rectangles", "prefs.sketch_square_rectangles_tip");
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its
             /// tooltip names the state (#7245). Off: every sketch has the same icon, as before.
             sketch_state_icons: bool = true, PAGE_SKETCH;
@@ -158,6 +162,10 @@ macro_rules! sketch_preferences {
             /// while it is under constrained, `(+)` while its constraints conflict. Off (the
             /// default): names alone.
             sketch_state_marks: bool = false, PAGE_SKETCH;
+            /// A drawing tool's guidance ("Dimension: pick one or two entities…") appears at the bottom of the
+            /// view while the tool runs (#27902). Off: it is not shown; errors, warnings and the other
+            /// messages still are.
+            sketch_tool_hints: bool = true, PAGE_SKETCH => check_tr("prefs.sketch.tool_hints");
             /// Temporary horizontal/vertical guides from hovered centres and edge midpoints.
             sketch_tracking_guides: bool = true, PAGE_SKETCH;
             /// While a drawing tool waits for a point, hovered sketch points (ends, corners, free

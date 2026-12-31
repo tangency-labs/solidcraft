@@ -40,6 +40,11 @@
 //!   `y'` does not change. So the enclosure holds the area of the exact translated loop. A
 //!   curve with no translation (the point interval 0) is computed as by [`loop_area_sign`].
 //!
+//! - **The loops of a face.** [`pcurve_loop_areas`] encloses each loop's area as far as a
+//!   face's questions ask: each loop's sign, as above, and which loop is the largest
+//!   ([`largest_loop`]), for which the two that contend are narrowed in turn. An enclosure is
+//!   kept within the one before it, so what one step proved the next does not lose.
+//!
 //! Deviations: none (not upstream). Bounded work: at most [`CELL_BUDGET`] cells and
 //! [`MAX_DEPTH`] bisections of one cell, no recursion (a work list ordered by width, then by
 //! insertion), the kernel's cancel token polled every 64 cells.
@@ -51,6 +56,7 @@ use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::knot;
+use crate::eval::Curve2;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::ders_basis_flat;
 use crate::{Result, SolidError};
@@ -79,6 +85,75 @@ pub struct LoopArea {
     pub hi: f64,
     /// Cells evaluated, the starting ones included.
     pub cells: usize,
+}
+
+impl LoopArea {
+    /// Nothing known of the area.
+    const UNKNOWN: LoopArea = LoopArea {
+        lo: f64::NEG_INFINITY,
+        hi: f64::INFINITY,
+        cells: 0,
+    };
+
+    /// Which way the loop runs, where the enclosure proves it: `Some(true)` clockwise (the
+    /// area is below 0), `Some(false)` counter-clockwise, `None` where the enclosure holds 0
+    /// or is not finite.
+    #[must_use]
+    pub fn clockwise(&self) -> Option<bool> {
+        // written so that a NaN end decides nothing
+        if self.lo > 0.0 && self.hi.is_finite() {
+            Some(false)
+        } else if self.hi < 0.0 && self.lo.is_finite() {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// An enclosure of the area's size, `[least, most]`.
+    #[must_use]
+    pub fn size(&self) -> [f64; 2] {
+        match self.clockwise() {
+            Some(false) => [self.lo, self.hi],
+            Some(true) => [-self.hi, -self.lo],
+            None if self.lo.is_nan() || self.hi.is_nan() => [0.0, f64::INFINITY],
+            None => [0.0, self.hi.max(-self.lo)],
+        }
+    }
+}
+
+/// The loop that encloses the most, where the enclosures of the loops' areas prove it: its
+/// least size is above every other loop's most. `None` where they do not, or for no loops.
+#[must_use]
+pub fn largest_loop<'a>(areas: impl IntoIterator<Item = &'a LoopArea>) -> Option<usize> {
+    let (best, rival) = leaders(areas.into_iter().map(LoopArea::size))?;
+    match rival {
+        Some((_, [_, most])) if best.1[0] <= most => None,
+        _ => Some(best.0),
+    }
+}
+
+/// A loop by its index and the enclosure of its size ([`LoopArea::size`]).
+type Measured = (usize, [f64; 2]);
+
+/// The loop of the largest least size (the first of equals), and of the others the one of the
+/// largest most (the first of equals; `None` for a loop alone): the one that may yet enclose
+/// as much. `None` for no loops.
+fn leaders(sizes: impl Iterator<Item = [f64; 2]>) -> Option<(Measured, Option<Measured>)> {
+    let sizes: Vec<Measured> = sizes.enumerate().collect();
+    let first_most = |of: usize, skip: Option<usize>| {
+        sizes
+            .iter()
+            .copied()
+            .filter(|&(i, _)| Some(i) != skip)
+            .rev()
+            .max_by(|a, b| {
+                let end = |s: &Measured| s.1.get(of).copied().unwrap_or(0.0);
+                end(a).total_cmp(&end(b))
+            })
+    };
+    let best = first_most(0, None)?;
+    Some((best, first_most(1, Some(best.0))))
 }
 
 /// A loop's signed area's sign, with the enclosure that decides it (or does not).
@@ -346,6 +421,132 @@ fn memo_key(curves: &[(&NurbsCurve, bool)]) -> Vec<u64> {
     key
 }
 
+/// The control points `(x, y)`, enclosed, of each Bézier piece of `cn` in turn: `None`
+/// unless the curve is clamped, every interior knot has multiplicity `p` exactly (each
+/// span is one Bézier piece, sharing its end points with its neighbours) and every weight
+/// is positive.
+fn bezier_pieces(cn: &NurbsCurve) -> Option<Vec<Vec<[Ivl; 2]>>> {
+    let p = cn.p;
+    if p == 0 || cn.u.len() != cn.n + p + 1 || cn.pw.len() != 4 * cn.n {
+        return None;
+    }
+    // the knots' distinct values with their multiplicities
+    let mut runs: Vec<(f64, usize)> = Vec::new();
+    for &x in &cn.u {
+        match runs.last_mut() {
+            Some((v, m)) if *v == x => *m += 1,
+            Some((v, _)) if *v > x => return None,
+            _ => runs.push((x, 1)),
+        }
+    }
+    let (Some(&(_, m0)), Some(&(_, m1))) = (runs.first(), runs.last()) else {
+        return None;
+    };
+    let interior = runs.get(1..runs.len().checked_sub(1)?)?;
+    if m0 != p + 1 || m1 != p + 1 || interior.iter().any(|&(_, m)| m != p) {
+        return None;
+    }
+    let mut points = Vec::new();
+    for c in cn.pw.chunks_exact(4) {
+        let [x, y, _, w] = c else { return None };
+        if !w.is_finite() || *w <= 0.0 {
+            return None;
+        }
+        points.push([Ivl::from(*x) / Ivl::from(*w), Ivl::from(*y) / Ivl::from(*w)]);
+    }
+    let mut pieces = Vec::new();
+    for j in 0..=interior.len() {
+        let first = j.checked_mul(p)?;
+        pieces.push(points.get(first..=first.checked_add(p)?)?.to_vec());
+    }
+    Some(pieces)
+}
+
+/// The largest of `values`' upper ends less the least of their lower ends, rounded up.
+fn spread(values: &[Ivl]) -> Ivl {
+    let hi = values.iter().fold(f64::NEG_INFINITY, |m, v| m.max(v.hi));
+    let lo = values.iter().fold(f64::INFINITY, |m, v| m.min(v.lo));
+    Ivl::from(hi) - Ivl::from(lo)
+}
+
+/// The sign of the signed area of [`loop_area_sign`]'s loop (`true` above 0), from the
+/// control polygons of the curves' Bézier pieces alone, or `None` where they do not
+/// decide it or a curve is not a chain of Bézier pieces with positive weights
+/// ([`bezier_pieces`]). Not upstream.
+///
+/// A rational Bézier piece of degree `p` with positive weights lies in the convex hull of
+/// its control points and starts and ends at its first and last. Its `oint (x - x0) dy` is
+/// that of its chord, plus the signed area its curve and the chord back enclose: the
+/// integral of their winding number, 0 outside the hull. A line meets the piece at most `p`
+/// times (unless the piece lies on it, enclosing nothing) and the chord at most once, and
+/// every turn round a point crosses each line through it twice, so the winding number is at
+/// most `floor((p + 1) / 2)`; the enclosed area is at most that times the area of the hull,
+/// which lies within both the control points' box and their box along the chord. So the
+/// loop's area is the polygon through every piece's ends (exact, in rounded intervals) plus
+/// at most the sum of those bounds. A sign this decides is the sign of the loop's area, the
+/// one [`loop_area_sign`] certifies: on a loop of many smooth pieces (a helical trim on a
+/// cylinder, 25 rational quartic pieces) it is decided from the control points, where the
+/// certificate takes an eighth-order Taylor model on every span.
+#[must_use]
+pub fn bezier_hull_area_sign(curves: &[(&NurbsCurve, bool)]) -> Option<bool> {
+    // every piece's control points in the loop's direction, and its degree
+    let mut chain: Vec<(Vec<[Ivl; 2]>, usize)> = Vec::new();
+    for &(cn, forwards) in curves {
+        let mut pieces = bezier_pieces(cn)?;
+        if !forwards {
+            pieces.reverse();
+            for piece in &mut pieces {
+                piece.reverse();
+            }
+        }
+        chain.extend(pieces.into_iter().map(|piece| (piece, cn.p)));
+    }
+    let x0 = Ivl::from(chain.first()?.0.first()?[0].mid());
+    let half = Ivl::from(0.5);
+    let mut polygon = Ivl::from(0.0);
+    let mut slack = Ivl::from(0.0);
+    let mut previous_end: Option<[Ivl; 2]> = chain.last().and_then(|(c, _)| c.last().copied());
+    for (points, p) in &chain {
+        let (&start, &end) = (points.first()?, points.last()?);
+        // the chord, and the closing segment from the previous piece's end to its start
+        for (a, z) in [(previous_end?, start), (start, end)] {
+            polygon = polygon + ((a[0] - x0) + (z[0] - x0)) * (z[1] - a[1]) * half;
+        }
+        previous_end = Some(end);
+        let xs: Vec<Ivl> = points.iter().map(|q| q[0]).collect();
+        let ys: Vec<Ivl> = points.iter().map(|q| q[1]).collect();
+        let mut hull = (spread(&xs) * spread(&ys)).hi;
+        // the box along the chord `d`: `s = (q - start).d`, `t = (q - start) x d`, its area
+        // `spread(s) spread(t) / |d|^2`
+        let d = [end[0] - start[0], end[1] - start[1]];
+        let dd = d[0] * d[0] + d[1] * d[1];
+        if dd.lo > 0.0 {
+            let s: Vec<Ivl> = points
+                .iter()
+                .map(|q| (q[0] - start[0]) * d[0] + (q[1] - start[1]) * d[1])
+                .collect();
+            let t: Vec<Ivl> = points
+                .iter()
+                .map(|q| (q[0] - start[0]) * d[1] - (q[1] - start[1]) * d[0])
+                .collect();
+            hull = hull.min((spread(&s) * spread(&t) / dd).hi);
+        }
+        let turns = (*p as f64 / 2.0).ceil();
+        slack = slack + Ivl::from(turns) * Ivl::from(hull);
+    }
+    let area = polygon + Ivl::new(-slack.hi, slack.hi);
+    if !(area.lo.is_finite() && area.hi.is_finite()) {
+        return None;
+    }
+    if area.lo > 0.0 {
+        Some(true)
+    } else if area.hi < 0.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The certified signed area of the closed loop of `curves` (each `(curve, forwards)`) and
 /// the straight segments joining each curve's end to the next one's start, and its sign
 /// (see the module). A loop the kernel certified before is answered from its memo
@@ -405,115 +606,371 @@ fn shifted(p: [Ivl; 2], s: (Ivl, Ivl)) -> [Ivl; 2] {
     ]
 }
 
+/// The curves' part of the loop's area enclosed with no cells, where every curve is a
+/// polyline (degree 1) or a chain of conic arcs (degree 2, each interior knot at least
+/// double, so each span's three control points are its own), clamped, every weight
+/// positive: `None` for any other curve. Each span runs from its first control point `A` to
+/// its last `C`; its integral is the chord's, `((A_x - x0) + (C_x - x0)) (C_y - A_y) / 2`,
+/// plus the area between the arc and the chord. A conic arc of positive weights lies in its
+/// control triangle `A B C`, so the region between it and its chord does too, traversed in
+/// the triangle's sense: that area lies between 0 and the triangle's signed area
+/// `((B - A) x (C - A)) / 2`. A line's span has none. A curve taken backwards negates its
+/// part; `shift(i)` translates curve `i`, as in [`area_sign`]. Everything is enclosed in
+/// rounded intervals, so the enclosure holds the exact area.
+fn chords_and_bulges(
+    curves: &[(&NurbsCurve, bool)],
+    shift: &impl Fn(usize) -> (Ivl, Ivl),
+    x0: Ivl,
+) -> Option<Ivl> {
+    let half = Ivl::from(0.5);
+    let mut sum = Ivl::from(0.0);
+    for (i, &(cn, forwards)) in curves.iter().enumerate() {
+        let p = cn.p;
+        let spans_whole = cn.n.checked_sub(1).and_then(|m| m.checked_rem(p));
+        if !(p == 1 || p == 2)
+            || cn.n < p + 1
+            || cn.pw.len() != 4 * cn.n
+            || cn.u.len() != cn.n + p + 1
+            || spans_whole != Some(0)
+        {
+            return None;
+        }
+        // clamped, and every interior knot of multiplicity exactly p: the curve is
+        // continuous, and an arc's spans are its control triples
+        let (first, last) = (*cn.u.first()?, *cn.u.last()?);
+        let interior_end = cn.u.len().checked_sub(p + 1)?;
+        let head = cn.u.get(..=p)?;
+        let tail = cn.u.get(interior_end..)?;
+        let interior = cn.u.get(p + 1..interior_end)?;
+        if head.iter().any(|&x| x != first) || tail.iter().any(|&x| x != last) {
+            return None;
+        }
+        if interior.chunk_by(|a, b| a == b).any(|run| run.len() != p) {
+            return None;
+        }
+        let (sx, sy) = shift(i);
+        let mut points = Vec::new();
+        for c in cn.pw.chunks_exact(4) {
+            let &[x, y, _, w] = c else {
+                return None;
+            };
+            if !(w > 0.0 && w.is_finite()) {
+                return None;
+            }
+            let w = Ivl::from(w);
+            points.push([Ivl::from(x) / w + sx, Ivl::from(y) / w + sy]);
+        }
+        let mut part = Ivl::from(0.0);
+        // each span from its first control point `a` (index s) to its last `c` (s + p),
+        // through `b` (s + 1) for an arc
+        let mut s = 0_usize;
+        let mut a = *points.get(s)?;
+        loop {
+            let next = s.checked_add(p)?;
+            let Some(&c) = points.get(next) else {
+                break;
+            };
+            part = part + ((a[0] - x0) + (c[0] - x0)) * (c[1] - a[1]) * half;
+            if p == 2 {
+                let b = *points.get(s.checked_add(1)?)?;
+                let t = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) * half;
+                part = part + Ivl::new(t.lo.min(0.0), t.hi.max(0.0));
+            }
+            a = c;
+            s = next;
+        }
+        if !forwards {
+            part = Ivl::new(-part.hi, -part.lo);
+        }
+        sum = sum + part;
+    }
+    (sum.lo.is_finite() && sum.hi.is_finite()).then_some(sum)
+}
+
 /// [`lifted_loop_area_sign`]; [`loop_area_sign`] with no shifts.
 fn area_sign(
     k: &Kernel,
     curves: &[(&NurbsCurve, bool)],
     shifts: &[(Ivl, Ivl)],
 ) -> Result<LoopAreaSign> {
-    let zero = Ivl::from(0.0);
-    let shift = |i: usize| shifts.get(i).copied().unwrap_or((zero, zero));
-    if curves.is_empty() {
-        return Err(SolidError::invalid_input(OP, "a loop with no curves"));
-    }
-    // each curve's start and end in the loop's direction
-    let mut loop_ends = Vec::new();
-    for (i, &(cn, forwards)) in curves.iter().enumerate() {
-        let (s, e) = ends(cn)?;
-        let (s, e) = (shifted(s, shift(i)), shifted(e, shift(i)));
-        loop_ends.push(if forwards { (s, e) } else { (e, s) });
-    }
-    let x0 = Ivl::from(loop_ends.first().map_or(f64::NAN, |(s, _)| s[0].mid()));
-    if x0.lo.is_nan() {
-        return Ok(LoopAreaSign::Undecided(LoopArea {
-            lo: f64::NEG_INFINITY,
-            hi: f64::INFINITY,
-            cells: 0,
-        }));
-    }
+    let mut enclosure = Enclosure::new(curves, shifts, 0.0)?;
+    enclosure.decide(k)?;
+    let area = enclosure.area;
+    Ok(match area.clockwise() {
+        Some(false) => LoopAreaSign::Positive(area),
+        Some(true) => LoopAreaSign::Negative(area),
+        None => LoopAreaSign::Undecided(area),
+    })
+}
 
-    // the closing segments, from each curve's end to the next one's start
-    let mut fixed = Ivl::from(0.0);
-    for ((_, p), (q, _)) in loop_ends.iter().zip(loop_ends.iter().cycle().skip(1)) {
-        fixed = fixed + ((p[0] - x0) + (q[0] - x0)) * (q[1] - p[1]) * Ivl::from(0.5);
-    }
+/// A loop whose area [`loop_areas`] encloses.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AreaLoop<'a> {
+    /// The loop's curves in turn, each with whether the loop runs it forwards.
+    pub(crate) curves: &'a [(&'a NurbsCurve, bool)],
+    /// How far the area meant may lie from the area of `curves`, which stand for the loop only
+    /// to within that much (0 for curves that are the loop). The enclosure holds both.
+    pub(crate) slack: f64,
+}
 
-    let mut cells: Vec<Cell> = Vec::new();
-    let mut alive: Vec<bool> = Vec::new();
-    let mut heap: BinaryHeap<(u64, Reverse<usize>)> = BinaryHeap::new();
-    let push = |cells: &mut Vec<Cell>,
-                alive: &mut Vec<bool>,
-                heap: &mut BinaryHeap<(u64, Reverse<usize>)>,
-                curve: usize,
-                span: usize,
-                a: f64,
-                b: f64,
-                depth: u32|
-     -> Result<()> {
-        let (cn, forwards) = curves
-            .get(curve)
-            .copied()
-            .ok_or_else(|| SolidError::invalid_input(OP, "a cell of no curve"))?;
-        // (x + sx) - x0 = x - (x0 - sx)
-        let sx = shift(curve).0;
-        let x0 = if sx == zero { x0 } else { x0 - sx };
-        let mut enc = piece_integral(cn, span, a, b, x0)?;
-        if !forwards {
-            enc = Ivl::new(-enc.hi, -enc.lo);
+/// The narrowest an enclosure is taken to in telling two loops' sizes apart, or a loop's sign
+/// from its slack, relative to the size: some thousand roundings. Below it cutting cells adds
+/// rounding and takes none away, so two loops this near one size (two equal holes) are left
+/// untold instead of cut to [`CELL_BUDGET`]. It bounds work alone: what is told is told by the
+/// enclosures.
+const RESOLVED: f64 = 1.0 / (1_u64 << 42) as f64;
+
+/// The signed areas of the loops of one face, each enclosed as far as the face's questions
+/// ask: which way each loop runs ([`LoopArea::clockwise`], decided as by [`loop_area_sign`],
+/// from the same cells) and which one encloses the most ([`largest_loop`]). The loop that
+/// leads and the one that may yet enclose as much are narrowed in turn, the wider first,
+/// until the first leads for certain, or until neither narrows further ([`CELL_BUDGET`],
+/// [`RESOLVED`]).
+///
+/// # Errors
+///
+/// As [`loop_area_sign`], and [`SolidError::InvalidInput`] for a slack below 0 or not finite.
+pub(crate) fn loop_areas(k: &Kernel, loops: &[AreaLoop<'_>]) -> Result<Vec<LoopArea>> {
+    let mut all = Vec::new();
+    for l in loops {
+        k.check_cancelled(OP)?;
+        let mut enclosure = Enclosure::new(l.curves, &[], l.slack)?;
+        enclosure.decide(k)?;
+        all.push(enclosure);
+    }
+    // each turn cuts a cell of one loop or ends the search
+    while let Some((best, Some(rival))) = leaders(all.iter().map(|e| e.area.size())) {
+        if best.1[0] > rival.1[1] {
+            break;
         }
-        let w = enc.hi - enc.lo;
-        // the widest first; an unbounded or undefined one before every bounded one
-        let key = if w >= 0.0 { w } else { f64::INFINITY };
-        heap.push((key.to_bits(), Reverse(cells.len())));
-        cells.push(Cell {
-            curve,
-            span,
-            a,
-            b,
-            depth,
-            enc,
-        });
-        alive.push(true);
-        Ok(())
-    };
-    for (ci, &(cn, _)) in curves.iter().enumerate() {
-        for (span, a, b) in curve_spans(cn) {
-            push(&mut cells, &mut alive, &mut heap, ci, span, a, b, 0)?;
+        let width = |s: &Measured| s.1[1] - s.1[0];
+        let mut pair = [best, rival];
+        if width(&rival) > width(&best) {
+            pair.reverse();
         }
-    }
-
-    let total = |cells: &[Cell], alive: &[bool]| {
-        let mut sum = fixed;
-        for (c, &on) in cells.iter().zip(alive) {
-            if on {
-                sum = sum + c.enc;
+        let mut narrowed = false;
+        for (i, _) in pair {
+            if let Some(e) = all.get_mut(i) {
+                if !e.resolved() && e.narrow(k)? {
+                    narrowed = true;
+                    break;
+                }
             }
         }
-        sum
+        if !narrowed {
+            break;
+        }
+    }
+    Ok(all.into_iter().map(|e| e.area).collect())
+}
+
+/// A trim curve in the parameter plane as the certificate's curve.
+fn trim_curve(curve: &Curve2) -> Result<NurbsCurve> {
+    let (u, n, pw) = match curve {
+        Curve2::Spline { knots, points } => (
+            knots,
+            points.len(),
+            points.iter().flat_map(|&[x, y]| [x, y, 0.0, 1.0]).collect(),
+        ),
+        Curve2::RationalSpline { knots, homogeneous } => (
+            knots,
+            homogeneous.len(),
+            homogeneous
+                .iter()
+                .flat_map(|&[xw, yw, w]| [xw, yw, 0.0, w])
+                .collect(),
+        ),
     };
-    loop {
-        let t = total(&cells, &alive);
-        let area = LoopArea {
-            lo: t.lo,
-            hi: t.hi,
-            cells: cells.len(),
+    let p = u
+        .len()
+        .checked_sub(n)
+        .and_then(|d| d.checked_sub(1))
+        .ok_or_else(|| SolidError::invalid_input(OP, "pcurve degree"))?;
+    let u = u.clone();
+    Ok(NurbsCurve { p, n, u, pw })
+}
+
+/// The certificate's curves of a loop of pcurves, each with its forward sense.
+fn trim_curves(pcurves: &[(&Curve2, bool)]) -> Result<Vec<(NurbsCurve, bool)>> {
+    let curve = |&(c, forwards): &(&Curve2, bool)| Ok((trim_curve(c)?, forwards));
+    pcurves.iter().map(curve).collect()
+}
+
+/// Whether a loop of pcurves, each with its forward sense, winds clockwise, by
+/// [`loop_area_sign`]. `None` where the sign is not decided.
+///
+/// # Errors
+///
+/// As [`loop_area_sign`], and [`SolidError::InvalidInput`] for a pcurve of no degree.
+pub fn pcurves_wind_clockwise(k: &Kernel, pcurves: &[(&Curve2, bool)]) -> Result<Option<bool>> {
+    let trims = trim_curves(pcurves)?;
+    let curves: Vec<(&NurbsCurve, bool)> = trims.iter().map(|(c, f)| (c, *f)).collect();
+    Ok(match loop_area_sign(k, &curves)? {
+        LoopAreaSign::Positive(_) => Some(false),
+        LoopAreaSign::Negative(_) => Some(true),
+        LoopAreaSign::Undecided(_) => None,
+    })
+}
+
+/// The signed areas of the loops of one face, each loop its pcurves in turn (each with its
+/// forward sense) and how far the area meant may lie from theirs (0 where they are the loop).
+/// Each is enclosed as far as the face's questions ask: which way each loop runs
+/// ([`LoopArea::clockwise`], the sign [`loop_area_sign`] gives) and which one encloses the most
+/// ([`largest_loop`]).
+///
+/// # Errors
+///
+/// As [`pcurves_wind_clockwise`], and [`SolidError::InvalidInput`] for a slack below 0 or not
+/// finite.
+pub fn pcurve_loop_areas(
+    k: &Kernel,
+    loops: &[(Vec<(&Curve2, bool)>, f64)],
+) -> Result<Vec<LoopArea>> {
+    let mut trims = Vec::new();
+    for (pcurves, slack) in loops {
+        trims.push((trim_curves(pcurves)?, *slack));
+    }
+    let uses: Vec<(Vec<(&NurbsCurve, bool)>, f64)> = trims
+        .iter()
+        .map(|(curves, slack)| (curves.iter().map(|(c, f)| (c, *f)).collect(), *slack))
+        .collect();
+    let loops: Vec<AreaLoop<'_>> = uses
+        .iter()
+        .map(|(curves, slack)| AreaLoop {
+            curves,
+            slack: *slack,
+        })
+        .collect();
+    loop_areas(k, &loops)
+}
+
+/// The enclosure of one loop's area, narrowed cell by cell (see the module).
+struct Enclosure<'a> {
+    curves: &'a [(&'a NurbsCurve, bool)],
+    shifts: &'a [(Ivl, Ivl)],
+    /// The abscissa the integrand is taken about; NaN where the loop's first point is, and
+    /// nothing is known of its area.
+    x0: Ivl,
+    /// How far the area meant may lie from the curves' ([`AreaLoop::slack`]).
+    slack: f64,
+    /// The closing segments' part of the area, and the slack.
+    fixed: Ivl,
+    cells: Vec<Cell>,
+    /// Whether each cell is one of the enclosure's, not cut into two others.
+    alive: Vec<bool>,
+    /// The living cells, the widest first.
+    heap: BinaryHeap<(u64, Reverse<usize>)>,
+    /// The enclosure as narrowed so far.
+    area: LoopArea,
+}
+
+impl<'a> Enclosure<'a> {
+    /// The loop's area enclosed with no cells ([`chords_and_bulges`]), where its curves are
+    /// lines and conic arcs; unknown otherwise.
+    fn new(
+        curves: &'a [(&'a NurbsCurve, bool)],
+        shifts: &'a [(Ivl, Ivl)],
+        slack: f64,
+    ) -> Result<Self> {
+        if curves.is_empty() {
+            return Err(SolidError::invalid_input(OP, "a loop with no curves"));
+        }
+        if !slack.is_finite() || slack < 0.0 {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a slack below 0 or not finite",
+            ));
+        }
+        let mut enclosure = Enclosure {
+            curves,
+            shifts,
+            x0: Ivl::whole(),
+            slack,
+            fixed: Ivl::new(-slack, slack),
+            cells: Vec::new(),
+            alive: Vec::new(),
+            heap: BinaryHeap::new(),
+            area: LoopArea::UNKNOWN,
         };
-        // written so that a NaN end decides nothing
-        if t.lo > 0.0 && t.hi.is_finite() {
-            return Ok(LoopAreaSign::Positive(area));
+        // each curve's start and end in the loop's direction
+        let mut loop_ends = Vec::new();
+        for (i, &(cn, forwards)) in curves.iter().enumerate() {
+            let (s, e) = ends(cn)?;
+            let shift = enclosure.shift(i);
+            let (s, e) = (shifted(s, shift), shifted(e, shift));
+            loop_ends.push(if forwards { (s, e) } else { (e, s) });
         }
-        if t.hi < 0.0 && t.lo.is_finite() {
-            return Ok(LoopAreaSign::Negative(area));
+        let x0 = Ivl::from(loop_ends.first().map_or(f64::NAN, |(s, _)| s[0].mid()));
+        enclosure.x0 = x0;
+        if x0.lo.is_nan() {
+            return Ok(enclosure);
         }
-        if cells.len() >= CELL_BUDGET {
-            return Ok(LoopAreaSign::Undecided(area));
+        // the closing segments, from each curve's end to the next one's start
+        let mut fixed = enclosure.fixed;
+        for ((_, p), (q, _)) in loop_ends.iter().zip(loop_ends.iter().cycle().skip(1)) {
+            fixed = fixed + ((p[0] - x0) + (q[0] - x0)) * (q[1] - p[1]) * Ivl::from(0.5);
+        }
+        enclosure.fixed = fixed;
+        // a loop of lines and conic arcs, each in its control triangle
+        if let Some(quick) = chords_and_bulges(curves, &|i| enclosure.shift(i), x0) {
+            let t = fixed + quick;
+            enclosure.area = LoopArea {
+                lo: t.lo,
+                hi: t.hi,
+                cells: 0,
+            };
+        }
+        Ok(enclosure)
+    }
+
+    /// The translation of curve `i`.
+    fn shift(&self, i: usize) -> (Ivl, Ivl) {
+        let zero = Ivl::from(0.0);
+        self.shifts.get(i).copied().unwrap_or((zero, zero))
+    }
+
+    /// Whether the enclosure is as narrow, beside its slack, as [`RESOLVED`] asks.
+    fn resolved(&self) -> bool {
+        let LoopArea { lo, hi, .. } = self.area;
+        // strictly, so that an unbounded enclosure is not
+        hi - lo - 2.0 * self.slack < RESOLVED * self.area.size()[1]
+    }
+
+    /// Narrowed until the area's sign is decided, or no further: with a slack, no further than
+    /// [`Self::resolved`], since a slack that holds 0 holds it however narrow the rest is.
+    fn decide(&mut self, k: &Kernel) -> Result<()> {
+        while self.area.clockwise().is_none()
+            && !(self.slack > 0.0 && self.resolved())
+            && self.narrow(k)?
+        {}
+        Ok(())
+    }
+
+    /// One step narrower: the starting cells, one for each knot span of each curve, then the
+    /// widest cell cut in two. `false` where nothing is left to cut or the budget is spent.
+    fn narrow(&mut self, k: &Kernel) -> Result<bool> {
+        if self.x0.lo.is_nan() || self.cells.len() >= CELL_BUDGET {
+            return Ok(false);
+        }
+        if self.cells.is_empty() {
+            for (curve, &(cn, _)) in self.curves.iter().enumerate() {
+                for (span, a, b) in curve_spans(cn) {
+                    self.push(curve, span, [a, b], 0)?;
+                    // a curve may have more spans than the budget has cells
+                    if self.cells.len() % 1024 == 0 {
+                        k.check_cancelled(OP)?;
+                    }
+                }
+            }
+            self.total();
+            return Ok(!self.cells.is_empty());
         }
         // cut the widest cell that can be cut
         let cut = loop {
-            let Some((_, Reverse(i))) = heap.pop() else {
+            let Some((_, Reverse(i))) = self.heap.pop() else {
                 break None;
             };
-            let Some(c) = cells.get(i).copied() else {
+            let Some(c) = self.cells.get(i).copied() else {
                 continue;
             };
             let tm = 0.5 * (c.a + c.b);
@@ -522,34 +979,68 @@ fn area_sign(
             }
         };
         let Some((i, c, tm)) = cut else {
-            return Ok(LoopAreaSign::Undecided(area));
+            return Ok(false);
         };
-        if let Some(on) = alive.get_mut(i) {
+        if let Some(on) = self.alive.get_mut(i) {
             *on = false;
         }
-        push(
-            &mut cells,
-            &mut alive,
-            &mut heap,
-            c.curve,
-            c.span,
-            c.a,
-            tm,
-            c.depth + 1,
-        )?;
-        push(
-            &mut cells,
-            &mut alive,
-            &mut heap,
-            c.curve,
-            c.span,
-            tm,
-            c.b,
-            c.depth + 1,
-        )?;
-        if cells.len() % 64 < 2 {
+        self.push(c.curve, c.span, [c.a, tm], c.depth + 1)?;
+        self.push(c.curve, c.span, [tm, c.b], c.depth + 1)?;
+        if self.cells.len() % 64 < 2 {
             k.check_cancelled(OP)?;
         }
+        self.total();
+        Ok(true)
+    }
+
+    /// The cell `[a, b]` of `curve`'s piece `span`, enclosed.
+    fn push(&mut self, curve: usize, span: usize, [a, b]: [f64; 2], depth: u32) -> Result<()> {
+        let (cn, forwards) = self
+            .curves
+            .get(curve)
+            .copied()
+            .ok_or_else(|| SolidError::invalid_input(OP, "a cell of no curve"))?;
+        // (x + sx) - x0 = x - (x0 - sx)
+        let sx = self.shift(curve).0;
+        let x0 = if sx == Ivl::from(0.0) {
+            self.x0
+        } else {
+            self.x0 - sx
+        };
+        let mut enc = piece_integral(cn, span, a, b, x0)?;
+        if !forwards {
+            enc = Ivl::new(-enc.hi, -enc.lo);
+        }
+        let w = enc.hi - enc.lo;
+        // the widest first; an unbounded or undefined one before every bounded one
+        let key = if w >= 0.0 { w } else { f64::INFINITY };
+        self.heap.push((key.to_bits(), Reverse(self.cells.len())));
+        self.cells.push(Cell {
+            curve,
+            span,
+            a,
+            b,
+            depth,
+            enc,
+        });
+        self.alive.push(true);
+        Ok(())
+    }
+
+    /// The enclosure taken from the living cells, and no wider than it was: the starting cells
+    /// of an unevenly parameterised arc may be unbounded where its control triangles are not.
+    fn total(&mut self) {
+        let mut sum = self.fixed;
+        for (c, &on) in self.cells.iter().zip(&self.alive) {
+            if on {
+                sum = sum + c.enc;
+            }
+        }
+        self.area = LoopArea {
+            lo: sum.lo.max(self.area.lo),
+            hi: sum.hi.min(self.area.hi),
+            cells: self.cells.len(),
+        };
     }
 }
 
@@ -630,6 +1121,134 @@ mod tests {
         assert!(polynomial_derivs_at(&quarter_arc(0.0, 0.0, 1.0), 2, 0.5).is_none());
     }
 
+    /// The whole circle of radius `r` about the origin as one rational quadratic of `pieces`
+    /// Bézier pieces of equal turn (interior knots of multiplicity 2), counter-clockwise
+    /// from (r, 0).
+    fn circle(r: f64, pieces: usize) -> NurbsCurve {
+        let half = std::f64::consts::PI / pieces as f64;
+        let (mut pw, mut u) = (Vec::new(), vec![0.0; 3]);
+        for i in 0..pieces {
+            let a = 2.0 * half * i as f64;
+            let (cos, sin) = (crate::math::det::cos, crate::math::det::sin);
+            let (w, m) = (cos(half), r / cos(half));
+            pw.extend([r * cos(a), r * sin(a), 0.0, 1.0]);
+            pw.extend([m * cos(a + half) * w, m * sin(a + half) * w, 0.0, w]);
+            u.extend(if i + 1 < pieces {
+                [(i + 1) as f64; 2].to_vec()
+            } else {
+                vec![pieces as f64; 3]
+            });
+        }
+        pw.extend([r, 0.0, 0.0, 1.0]);
+        NurbsCurve {
+            p: 2,
+            n: 2 * pieces + 1,
+            u,
+            pw,
+        }
+    }
+
+    /// The control polygons decide a square and a circle of eight Bézier pieces both ways,
+    /// and give no sign for the circle in four pieces (each piece's box along its chord, r^2,
+    /// against the circle's pi r^2), a curve whose interior knot is simple (its spans are not
+    /// Bézier pieces) or a far thin annulus whose pieces' hulls are wider than its area: the
+    /// certificate decides those.
+    #[test]
+    fn control_polygons_decide_where_their_hulls_are_thin() {
+        for o in [0.0, 1e6] {
+            let c = [[o, o], [o + 4.0, o], [o + 4.0, o + 4.0], [o, o + 4.0]];
+            let sides: Vec<NurbsCurve> = (0..4).map(|i| segment(c[i], c[(i + 1) % 4])).collect();
+            let ccw: Vec<(&NurbsCurve, bool)> = sides.iter().map(|s| (s, true)).collect();
+            assert_eq!(bezier_hull_area_sign(&ccw), Some(true));
+            let cw: Vec<(&NurbsCurve, bool)> = sides.iter().rev().map(|s| (s, false)).collect();
+            assert_eq!(bezier_hull_area_sign(&cw), Some(false));
+        }
+        let round = circle(3.0, 8);
+        assert_eq!(bezier_hull_area_sign(&[(&round, true)]), Some(true));
+        assert_eq!(bezier_hull_area_sign(&[(&round, false)]), Some(false));
+        assert_eq!(bezier_hull_area_sign(&[(&circle(3.0, 4), true)]), None);
+
+        let mut smooth = circle(3.0, 4);
+        smooth.u = vec![0.0, 0.0, 0.0, 1.0, 1.5, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        assert_eq!(bezier_hull_area_sign(&[(&smooth, true)]), None);
+
+        let (r, t) = (1e4, 1e-3);
+        let (outer, inner) = (quarter_arc(0.0, 0.0, r + t), quarter_arc(0.0, 0.0, r));
+        let bottom = segment([r, 0.0], [r + t, 0.0]);
+        let left = segment([0.0, r + t], [0.0, r]);
+        let thin = [
+            (&bottom, true),
+            (&outer, true),
+            (&left, true),
+            (&inner, false),
+        ];
+        assert_eq!(bezier_hull_area_sign(&thin), None);
+    }
+
+    /// Wherever the control polygons decide a loop's sign it is the certified one: loops of
+    /// four bulging rational quadratic sides (each side's middle control point pushed out
+    /// or in, weights from 0.2 to 5), the bulges growing until the sides cross and the
+    /// loop's area nears 0 or changes sign, both ways round.
+    #[test]
+    fn a_sign_the_control_polygons_decide_is_the_certified_one() {
+        let k = Kernel::default();
+        let corners = [[0.0, 0.0], [5.0, 0.5], [4.5, 4.0], [-0.5, 3.5]];
+        let (mut decided, mut tried) = (0, 0);
+        for bulge in [-3.0, -2.0, -1.2, -0.6, -0.1, 0.0, 0.3, 0.9, 1.6, 2.5, 4.0] {
+            for w in [0.2, 0.7, 1.0, 2.0, 5.0] {
+                let sides: Vec<NurbsCurve> = (0..4)
+                    .map(|i| {
+                        let (a, z): ([f64; 2], [f64; 2]) = (corners[i], corners[(i + 1) % 4]);
+                        // outward is to the right of a counter-clockwise side
+                        let m = [
+                            0.5 * (a[0] + z[0]) + bulge * (z[1] - a[1]),
+                            0.5 * (a[1] + z[1]) - bulge * (z[0] - a[0]),
+                        ];
+                        NurbsCurve {
+                            p: 2,
+                            n: 3,
+                            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                            pw: vec![
+                                a[0],
+                                a[1],
+                                0.0,
+                                1.0,
+                                m[0] * w,
+                                m[1] * w,
+                                0.0,
+                                w,
+                                z[0],
+                                z[1],
+                                0.0,
+                                1.0,
+                            ],
+                        }
+                    })
+                    .collect();
+                for forwards in [true, false] {
+                    let lp: Vec<(&NurbsCurve, bool)> = if forwards {
+                        sides.iter().map(|s| (s, true)).collect()
+                    } else {
+                        sides.iter().rev().map(|s| (s, false)).collect()
+                    };
+                    tried += 1;
+                    let Some(positive) = bezier_hull_area_sign(&lp) else {
+                        continue;
+                    };
+                    decided += 1;
+                    match loop_area_sign(&k, &lp).unwrap() {
+                        LoopAreaSign::Positive(_) => assert!(positive, "{bulge} {w}"),
+                        LoopAreaSign::Negative(_) => assert!(!positive, "{bulge} {w}"),
+                        LoopAreaSign::Undecided(a) => {
+                            panic!("decided where the certificate is not: {bulge} {w} {a:?}")
+                        }
+                    }
+                }
+            }
+        }
+        assert!(decided > 0 && decided < tried, "{decided} of {tried}");
+    }
+
     /// A square decides positive counter-clockwise and negative clockwise, its enclosure
     /// holding +-16, the same far from the origin.
     #[test]
@@ -688,6 +1307,77 @@ mod tests {
         }
     }
 
+    /// A circle of radius 3 far from the origin, as four quarter arcs and as one curve of
+    /// four arcs (double interior knots), decides from its chords and arcs' triangles with no
+    /// cell, its enclosure holding `9 pi`, either way round; a polyline square too.
+    #[test]
+    fn a_circle_of_conic_arcs_decides_with_no_cell() {
+        let k = Kernel::default();
+        let (cx, cy, r) = (1e3, -2e3, 3.0);
+        let area = std::f64::consts::PI * r * r;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        // the quarter arcs from angle 0 round to 360, each turned a quarter from the last
+        let corners = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)];
+        let arc = |q: usize| {
+            let (ax, ay) = corners[q];
+            let (bx, by) = corners[(q + 1) % 4];
+            NurbsCurve {
+                p: 2,
+                n: 3,
+                u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                pw: vec![
+                    cx + r * ax,
+                    cy + r * ay,
+                    0.0,
+                    1.0,
+                    (cx + r * (ax + bx)) * w,
+                    (cy + r * (ay + by)) * w,
+                    0.0,
+                    w,
+                    cx + r * bx,
+                    cy + r * by,
+                    0.0,
+                    1.0,
+                ],
+            }
+        };
+        let arcs: Vec<NurbsCurve> = (0..4).map(arc).collect();
+        let mut pw = Vec::new();
+        for (q, a) in arcs.iter().enumerate() {
+            pw.extend_from_slice(&a.pw[if q == 0 { 0 } else { 4 }..]);
+        }
+        let whole = NurbsCurve {
+            p: 2,
+            n: 9,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0],
+            pw,
+        };
+        let ccw: Vec<(&NurbsCurve, bool)> = arcs.iter().map(|a| (a, true)).collect();
+        let cw: Vec<(&NurbsCurve, bool)> = arcs.iter().rev().map(|a| (a, false)).collect();
+        for (lp, sign) in [
+            (ccw, 1.0),
+            (cw, -1.0),
+            (vec![(&whole, true)], 1.0),
+            (vec![(&whole, false)], -1.0),
+        ] {
+            match area_sign(&k, &lp, &[]).unwrap() {
+                LoopAreaSign::Positive(a) if sign > 0.0 => {
+                    assert!(holds(&a, area) && a.cells == 0, "{a:?}");
+                }
+                LoopAreaSign::Negative(a) if sign < 0.0 => {
+                    assert!(holds(&a, -area) && a.cells == 0, "{a:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // a knot of multiplicity one in an arc chain is left to the cells
+        let mut single = whole.clone();
+        single.u = vec![0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.5, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let x0 = Ivl::from(0.0);
+        let zero = Ivl::from(0.0);
+        assert!(chords_and_bulges(&[(&single, true)], &|_| (zero, zero), x0).is_none());
+    }
+
     /// Loops of area 0 never decide: a curve and its way back, and a figure of eight of two
     /// equal squares of opposite sense. Their enclosures hold 0.
     #[test]
@@ -713,6 +1403,111 @@ mod tests {
         match loop_area_sign(&k, &eight).unwrap() {
             LoopAreaSign::Undecided(a) => assert!(holds(&a, 0.0), "{a:?}"),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// The loops of one face: a ring of radii 3 and 3 - 1e-6 (its circles' areas 19 mm^2 apart by
+    /// 2e-5 mm^2) with a hole of radius 1 and a slit. Each area's enclosure holds the circle's (its
+    /// control points are the circle's to rounding), its sign is the one [`loop_area_sign`]
+    /// certifies, the slit has none, and the outer circle is the largest wherever it stands, the
+    /// inner one's parameter crowded fifty times towards its arcs' ends. Two
+    /// circles of one size are not told apart, and stop at [`RESOLVED`], not at the budget.
+    #[test]
+    fn the_loops_of_a_face_are_told_apart() {
+        let k = Kernel::default();
+        let pi = std::f64::consts::PI;
+        let (big, mut near, hole) = (circle(3.0, 4), circle(3.0 - 1e-6, 4), circle(1.0, 4));
+        // the same circle: each arc's weights scaled by 1, 50 and 2500, on from the last arc's
+        let mut scale = 1.0;
+        for point in near.pw.chunks_exact_mut(4) {
+            for x in point {
+                *x *= scale;
+            }
+            scale *= 50.0;
+        }
+        let (outer, inner, small) = ([(&big, true)], [(&near, false)], [(&hole, false)]);
+        let slit = [(&big, true), (&big, false)];
+        let at = |curves| AreaLoop { curves, slack: 0.0 };
+        let mut loops = vec![
+            at(&outer[..]),
+            at(&inner[..]),
+            at(&small[..]),
+            at(&slit[..]),
+        ];
+        for turn in 0..4 {
+            let areas = loop_areas(&k, &loops).unwrap();
+            assert_eq!(largest_loop(&areas), Some((4 - turn) % 4), "{areas:?}");
+            for (l, a) in loops.iter().zip(&areas) {
+                let sign = match loop_area_sign(&k, l.curves).unwrap() {
+                    LoopAreaSign::Positive(_) => Some(false),
+                    LoopAreaSign::Negative(_) => Some(true),
+                    LoopAreaSign::Undecided(_) => None,
+                };
+                assert_eq!(a.clockwise(), sign, "{a:?}");
+            }
+            let place = |i: usize| areas[(i + 4 - turn) % 4];
+            for (i, area) in [
+                (0, 9.0 * pi),
+                (1, -pi * (3.0 - 1e-6) * (3.0 - 1e-6)),
+                (2, -pi),
+                (3, 0.0),
+            ] {
+                let a = place(i);
+                assert!(
+                    a.lo - 1e-13 <= area && area <= a.hi + 1e-13,
+                    "loop {i}: {a:?} against {area}"
+                );
+            }
+            loops.rotate_left(1);
+        }
+        let same = loop_areas(&k, &[at(&outer), at(&outer)]).unwrap();
+        assert_eq!(largest_loop(&same), None);
+        assert!(same.iter().all(|a| a.cells < CELL_BUDGET / 8), "{same:?}");
+        assert_eq!(largest_loop(&same[..1]), Some(0), "a loop alone");
+        assert_eq!(largest_loop(&[]), None, "no loops");
+    }
+
+    /// A slack is part of the enclosure: a unit square whose area is known to within 0.25 still
+    /// runs counter-clockwise and still encloses more than one of 0.5 known exactly, but not
+    /// certainly more than one of 0.8; known to within 1 it says nothing of its way, and no cell
+    /// is cut for it.
+    #[test]
+    fn a_slack_widens_the_enclosure() {
+        let k = Kernel::default();
+        let square = |side: f64| {
+            let c = [[0.0, 0.0], [side, 0.0], [side, side], [0.0, side]];
+            (0..4)
+                .map(|i| segment(c[i], c[(i + 1) % 4]))
+                .collect::<Vec<_>>()
+        };
+        let sides = [square(1.0), square(0.5_f64.sqrt()), square(0.8_f64.sqrt())];
+        let uses = sides
+            .each_ref()
+            .map(|s| s.iter().map(|c| (c, true)).collect::<Vec<_>>());
+        let areas = |of: usize, slack: f64| {
+            let loops = [(0, slack), (of, 0.0)].map(|(i, slack)| AreaLoop {
+                curves: &uses[i],
+                slack,
+            });
+            loop_areas(&k, &loops).unwrap()
+        };
+        let half = areas(1, 0.25);
+        assert!(
+            half[0].lo <= 0.75 && 1.25 <= half[0].hi && half[0].lo > 0.7499,
+            "{half:?}"
+        );
+        assert_eq!(half[0].clockwise(), Some(false));
+        assert_eq!(largest_loop(&half), Some(0));
+        assert_eq!(largest_loop(&areas(2, 0.25)), None);
+        let unknown = areas(1, 1.0)[0];
+        assert_eq!(unknown.clockwise(), None);
+        assert!(unknown.cells <= 4, "{unknown:?}");
+        for slack in [-1.0, f64::NAN, f64::INFINITY] {
+            let one = [AreaLoop {
+                curves: &uses[0],
+                slack,
+            }];
+            assert!(loop_areas(&k, &one).is_err(), "a slack of {slack}");
         }
     }
 

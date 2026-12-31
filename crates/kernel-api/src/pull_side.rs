@@ -28,8 +28,11 @@ pub enum Lie {
     Along,
     /// A plane square to the pull.
     Across,
-    /// A cylinder, cone or torus whose axis lies in the plane, or a sphere centred on it: the
-    /// plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
+    /// pull centred on the plane (cut along its tube's core circle) with its material inside its
+    /// tube, or a sphere centred on it: the plane cuts it through its axis or centre, so its two
+    /// halves pull apart freely. A hole or an inside round among them ([`Catch::Hole`]) has no
+    /// draft of its own: it is left as drawn, and may need a core.
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
@@ -59,7 +62,11 @@ pub enum Catch {
     /// top of a window through a wall). Found along one ray, so a face only partly over
     /// material can be missed.
     Overhang,
-    /// A cylinder across the pull with the material outside it: a hole or an inside round.
+    /// A cylinder square to the pull or at a slant to it, with the material outside it: a hole
+    /// or an inside round; or a cone, torus or sphere the plane cuts through its axis or centre
+    /// with the material outside it (a torus about an axis in the plane: one about the pull with
+    /// its material outside its tube, a groove round a post, is [`Lie::Other`] and caught by
+    /// nothing).
     Hole,
     /// An outside cylinder across the pull (a boss, a lug) with part of it facing straight back
     /// at the plane.
@@ -108,6 +115,26 @@ pub struct FaceFacts {
     /// kernel gives no box for the body.
     pub plane: Option<usize>,
     /// A cylinder tangent to two parallel planes on opposite sides of it that it meets along
-    /// edges: a full-round end, not a corner round.
+    /// edges, itself or with the other pieces of its surface (a round split at its seam): a
+    /// full-round end, not a corner round.
     pub full_round: bool,
+}
+
+/// Whether a face's outward normal turns more than an angle from a pull's direction anywhere
+/// on it, as a kernel proves it ([`crate::Measures::normals_past`]): for telling a face that
+/// truly leans back past a threshold from one whose proved range of normals
+/// ([`FaceFacts::normals`]) only reaches past it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NormalsPast {
+    /// It does at `point`, a point of the face, and on a piece of the face about it.
+    Somewhere {
+        /// The point.
+        point: Vec3,
+    },
+    /// Nowhere on the face.
+    Nowhere,
+    /// Neither is proved: normals that reach the angle exactly, a range of normals that
+    /// straddles it on a surface read only by that range, a surface it can't bound, its work
+    /// bound.
+    Unknown,
 }

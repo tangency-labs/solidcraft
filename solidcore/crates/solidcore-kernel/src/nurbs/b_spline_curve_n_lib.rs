@@ -367,6 +367,38 @@ fn make_unit_ortho_into(v: Vec3, y_ref: Option<Vec3>, x: &mut Vec3, y: &mut Vec3
     }
 }
 
+/// The frames that take an end's tangent `current` to `target` for
+/// `DeformToEndPointTargets`: `from` with `x` along `current` and `y` towards `target`, `to`
+/// with `x` along `target` and `y` the `from` one turned with it in their plane, by the same
+/// angle. Upstream built `to`'s `y` from `current` and negated it, which is the same where
+/// the two directions differ; where they are the same direction both `y` are the one
+/// arbitrary perpendicular, and the negated one turned the end over about its tangent
+/// (#33565). A frame that cannot be built (a tangent of no length) is left as upstream
+/// leaves it. Each frame's plane is chosen with the other tangent at unit length: a short
+/// tangent read as given fails the frame's parallel test and gives the arbitrary
+/// perpendicular, which can lie square to both, and the `y` turned with it is then zero.
+fn tangent_frames(current: Vec3, target: Vec3, from: &mut [Vec3; 3], to: &mut [Vec3; 3]) {
+    let built = current.make_unit_ortho_vectors(Some(target)).is_ok()
+        && target.make_unit_ortho_vectors(Some(current)).is_ok();
+    let unit = |v: Vec3| {
+        let length = v.length();
+        if length > 0.0 {
+            v * (1.0 / length)
+        } else {
+            v
+        }
+    };
+    let [from_x, from_y, from_z] = from;
+    let [to_x, to_y, to_z] = to;
+    make_unit_ortho_into(current, Some(unit(target)), from_x, from_y, from_z);
+    make_unit_ortho_into(target, Some(unit(current)), to_x, to_y, to_z);
+    *to_y = if built {
+        from_x.dot(*to_x) * *from_y - from_y.dot(*to_x) * *from_x
+    } else {
+        -*to_y
+    };
+}
+
 /// The NLib continuity flag of a curve extension (`SM_G1` -> `NL_G1`, `SM_G1G2` ->
 /// `NL_G2`, `SM_CINFINITY` -> `NL_CMAX`); `SM_ERR` for any other continuity.
 fn extension_continuity(continuity: ContinuityType, operation: &'static str) -> Result<Continuity> {
@@ -2445,51 +2477,36 @@ impl BSplineCurve {
         let curr_cpts = curr.cpts();
         let start_from_origin = cpt_at(curr_cpts, 0, OP)?.to_euclid();
         let start_to_origin = tgt_start.unwrap_or(start_from_origin);
-        let (mut start_from_x, mut start_to_x) =
-            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-        let (mut start_from_y, mut start_to_y) =
-            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let (mut start_from_z, mut start_to_z) =
-            (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+        let axes = [
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        ];
+        let (mut start_from, mut start_to) = (axes, axes);
 
-        // when asked to manage start tangent values
+        // when asked to manage start tangent values: the tangent the end has is along its
+        // first two points themselves (for a rational curve not along the difference of the
+        // weighted ones, which upstream took, #33565)
         if let Some(tgt) = start_tan {
-            let pt0 = cpt_at(curr_cpts, 0, OP)?.drop_w();
-            let pt1 = cpt_at(curr_cpts, 1, OP)?.drop_w();
-            let start_tan_cur = Vec3::new(pt1.x - pt0.x, pt1.y - pt0.y, pt1.z - pt0.z);
-            make_unit_ortho_into(
-                start_tan_cur,
-                Some(tgt),
-                &mut start_from_x,
-                &mut start_from_y,
-                &mut start_from_z,
-            );
-            make_unit_ortho_into(
-                tgt,
-                Some(start_tan_cur),
-                &mut start_to_x,
-                &mut start_to_y,
-                &mut start_to_z,
-            );
-            start_to_y = -start_to_y;
+            let pt0 = cpt_at(curr_cpts, 0, OP)?.to_euclid();
+            let pt1 = cpt_at(curr_cpts, 1, OP)?.to_euclid();
+            tangent_frames(pt1 - pt0, tgt, &mut start_from, &mut start_to);
         }
 
         // start Displacement transform
         let disp_start_transform = Axis2Placement::from_to(
-            &Axis2Placement::new(start_from_origin, start_from_x, start_from_y),
-            &Axis2Placement::new(start_to_origin, start_to_x, start_to_y),
+            &Axis2Placement::new(start_from_origin, start_from[0], start_from[1]),
+            &Axis2Placement::new(start_to_origin, start_to[0], start_to[1]),
         );
 
         // 2. Build EndTransform
         let end_from_origin = cpt_at(curr_cpts, curr_cpt_index, OP)?.to_euclid();
         let end_to_origin = tgt_end.unwrap_or(end_from_origin);
-        let (mut end_from_x, mut end_to_x) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-        let (mut end_from_y, mut end_to_y) = (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let (mut end_from_z, mut end_to_z) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.0, 0.0, 1.0));
+        let (mut end_from, mut end_to) = (axes, axes);
 
         // when asked to manage end tangent values
         if let Some(tgt) = end_tan {
-            let pt_n = cpt_at(curr_cpts, curr_cpt_index, OP)?.drop_w();
+            let pt_n = cpt_at(curr_cpts, curr_cpt_index, OP)?.to_euclid();
             let pt_n1 = cpt_at(
                 curr_cpts,
                 curr_cpt_index
@@ -2497,29 +2514,14 @@ impl BSplineCurve {
                     .ok_or_else(|| invalid(OP, "control point index out of range"))?,
                 OP,
             )?
-            .drop_w();
-            let end_tan_cur = Vec3::new(pt_n.x - pt_n1.x, pt_n.y - pt_n1.y, pt_n.z - pt_n1.z);
-            make_unit_ortho_into(
-                end_tan_cur,
-                Some(tgt),
-                &mut end_from_x,
-                &mut end_from_y,
-                &mut end_from_z,
-            );
-            make_unit_ortho_into(
-                tgt,
-                Some(end_tan_cur),
-                &mut end_to_x,
-                &mut end_to_y,
-                &mut end_to_z,
-            );
-            end_to_y = -end_to_y;
+            .to_euclid();
+            tangent_frames(pt_n - pt_n1, tgt, &mut end_from, &mut end_to);
         }
 
         // end Displacement transform
         let disp_end_transform = Axis2Placement::from_to(
-            &Axis2Placement::new(end_from_origin, end_from_x, end_from_y),
-            &Axis2Placement::new(end_to_origin, end_to_x, end_to_y),
+            &Axis2Placement::new(end_from_origin, end_from[0], end_from[1]),
+            &Axis2Placement::new(end_to_origin, end_to[0], end_to[1]),
         );
 
         // 3./4. Set all DispCrv Reg1 / Reg3 CPts from displacements
@@ -4108,6 +4110,110 @@ mod tests {
             let t = ivl.evaluate(f64::from(i) / 64.0);
             let delta = curve.evaluate_point(&k, t).unwrap() - original.evaluate_point(t).unwrap();
             assert!((38.0 * delta).length() < 1e-12);
+        }
+    }
+
+    /// #33565, both cases. Asking for the tangent the start already has, while moving it, only
+    /// moves the end region: the curve keeps bending the way it did there (the "to" frame was
+    /// the "from" one turned over, so cross(C', C'') changed sign). And a rational end's
+    /// tangent is along its first two points themselves, so the tangent asked is the one the
+    /// result has (it was 37.6 degrees off, turned from the weighted points' difference).
+    #[test]
+    fn deform_keeps_the_side_of_a_kept_tangent_and_reads_a_rational_tangent_from_its_points() {
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0, 1.0, 1.0];
+        let curve = |pts: &[[f64; 3]]| {
+            let cpts = pts
+                .iter()
+                .map(|[x, y, w]| CPoint::new(x * w, y * w, 0.0, if *w == 1.0 { NOW } else { *w }))
+                .collect();
+            BSplineCurve::from_nurb(Curve::new(cpts, 3, knots.clone()).unwrap(), 3, false)
+        };
+        let start = |c: &BSplineCurve| c.evaluate(0.0, 2, false, false).unwrap();
+        let unit = |v: Vec3| v / v.length();
+
+        let mut c = curve(&[
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [2.0, 1.5, 1.0],
+            [3.0, 1.5, 1.0],
+            [4.0, 1.0, 1.0],
+            [5.0, 0.0, 1.0],
+        ]);
+        let before = start(&c);
+        let bend = before[1].cross(before[2]).z;
+        assert!((bend + 121.5).abs() < 1e-9, "{bend}");
+        let end = c.ends().unwrap().end;
+        c.deform_to_end_point_targets(
+            Some(Vec3::new(0.0, 0.1, 0.0)),
+            None,
+            Some(Vec3::new(1.0, 1.0, 0.0)),
+            InValueType::Specified,
+            None,
+            InValueType::Same,
+        )
+        .unwrap();
+        let after = start(&c);
+        assert!((after[0] - Vec3::new(0.0, 0.1, 0.0)).length() < 1e-12);
+        assert!((unit(after[1]) - unit(before[1])).length() < 1e-12);
+        // the end region only moved: the same derivatives, so the same bend
+        assert!((after[1] - before[1]).length() < 1e-9, "{:?}", after[1]);
+        assert!((after[2] - before[2]).length() < 1e-9, "{:?}", after[2]);
+        assert!((c.ends().unwrap().end - end).length() < 1e-12);
+
+        let mut r = curve(&[
+            [5.0, 5.0, 1.0],
+            [6.0, 5.0, 3.0],
+            [7.0, 6.0, 1.0],
+            [8.0, 6.0, 1.0],
+            [9.0, 5.0, 1.0],
+            [10.0, 5.0, 1.0],
+        ]);
+        assert!((unit(start(&r)[1]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-12);
+        r.deform_to_end_point_targets(
+            None,
+            None,
+            Some(Vec3::new(0.0, 1.0, 0.0)),
+            InValueType::Specified,
+            None,
+            InValueType::Same,
+        )
+        .unwrap();
+        let tangent = unit(start(&r)[1]);
+        assert!(
+            (tangent - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-12,
+            "{tangent:?}"
+        );
+        assert!((start(&r)[0] - Vec3::new(5.0, 5.0, 0.0)).length() < 1e-12);
+
+        // a target tangent too short to set the frame's plane as given, square to the
+        // tangent and off the plane of the arbitrary perpendicular: the end turns, at both
+        // ends, onto it, and is not flattened onto a line
+        for at_start in [true, false] {
+            let mut t = curve(&[
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+                [2.0, 1.0, 1.0],
+                [3.0, 1.0, 1.0],
+                [4.0, 0.0, 1.0],
+                [5.0, 0.0, 1.0],
+            ]);
+            let tiny = Some(Vec3::new(0.0, 0.0, 1e-12));
+            let (start_t, end_t) = if at_start { (tiny, None) } else { (None, tiny) };
+            let (start_kind, end_kind) = if at_start {
+                (InValueType::Specified, InValueType::Same)
+            } else {
+                (InValueType::Same, InValueType::Specified)
+            };
+            t.deform_to_end_point_targets(None, None, start_t, start_kind, end_t, end_kind)
+                .unwrap();
+            let u = if at_start { 0.0 } else { 1.0 };
+            let d = t.evaluate(u, 2, false, false).unwrap();
+            assert!(
+                (unit(d[1]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
+                "{at_start}: {:?}",
+                d[1]
+            );
+            assert!(d[1].cross(d[2]).length() > 1.0, "{at_start}: {:?}", d[2]);
         }
     }
 

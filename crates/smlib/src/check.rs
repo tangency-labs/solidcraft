@@ -61,7 +61,7 @@ impl Brep {
     /// that covers it is proven to reach no topology it does not bound. Every other test is
     /// [`Brep::check`]'s.
     pub fn check_stitched(&self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_scoped(self.core(), level, false, solidcore_ops::check::ValidityScope::Stitched)
+        core::check_scoped(self.core(), level, solidcore_ops::check::ValidityScope::Stitched)
     }
 
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
@@ -83,11 +83,26 @@ impl Brep {
         core::face_flat_corners(self.core(), face)
     }
 
+    /// Whether a UV trim has a span that reads as one point by its face's surface at the middle
+    /// of the trim. [`Brep::check`] also asks that the span is one point on the surface itself,
+    /// so it can pass a trim this names.
+    pub fn has_trim_pole_at_middle(&self) -> Result<bool> {
+        core::has_trim_pole_at_middle(self.core())
+    }
+
     /// [`Brep::check`] of a body nobody else reads, which it takes: the token over this thread's
     /// work ([`crate::stop`]) stops it ([`crate::Error::Cancelled`]). A check left part way may
     /// leave the body's caches half-built, so it runs only on a body it consumes.
+    ///
+    /// The check runs on this body itself, with no copy of it: nothing reads it afterwards.
     pub fn check_owned(self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_with(self.core(), level, true)
+        core::check_owned(self.body, level)
+    }
+
+    /// [`Brep::check_stitched`] on a body nobody else reads, which it takes: stopped by the token
+    /// over this thread's work ([`crate::stop`]) just like [`Brep::check_owned`].
+    pub fn check_owned_stitched(self, level: CheckLevel) -> Result<CheckReport> {
+        core::check_owned_scoped(self.body, level, solidcore_ops::check::ValidityScope::Stitched)
     }
 }
 
@@ -101,11 +116,14 @@ mod tests {
     fn a_stopped_token_stops_an_owned_check_and_never_a_shared_one() {
         let b = Brep::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
         let mine = b.try_clone().unwrap();
+        let mine_stitched = b.try_clone().unwrap();
         let stop = crate::stop::Stop::new();
         stop.stop();
         let shared = stop.within(|| b.check(CheckLevel::All));
         assert!(shared.is_ok_and(|r| r.is_valid()));
         let owned = stop.within(|| mine.check_owned(CheckLevel::All));
+        let owned_stitched = stop.within(|| mine_stitched.check_owned_stitched(CheckLevel::All));
+        assert!(matches!(owned_stitched, Err(crate::Error::Cancelled(_))));
         assert!(matches!(owned, Err(crate::Error::Cancelled("check"))), "{owned:?}");
         let mine = b.try_clone().unwrap();
         assert!(mine.check_owned(CheckLevel::All).is_ok_and(|r| r.is_valid()), "no token, no stop");

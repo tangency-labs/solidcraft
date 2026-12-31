@@ -42,6 +42,11 @@ pub struct RouteAnchor {
     /// spans can slide. Read only where the route holds lengths.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slides: bool,
+    /// A flat cable's face normal at this anchor, in the component's own frame: it turns with
+    /// the part. Unit length. Read only on a route with a ribbon [`RouteSection`]
+    /// (`format/pending/route-ribbon-section.rs`). `None`: the ribbon's face is held elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<Vec3>,
     /// The linked sources the anchor was made against: for every link that keeps a
     /// component the occurrence path places, the link's component and the source
     /// fingerprint as the document last read it. A link gone, a fingerprint changed, or a
@@ -103,6 +108,10 @@ pub struct CableRoute {
     /// no shape is solved for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<f64>>,
+    /// The cable's cross-section when it is not round: a flat cable's width and thickness
+    /// (`format/pending/route-ribbon-section.rs`). `None`: a round cable of [`Self::od`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<RouteSection>,
     /// The installation the user accepted (`route.accept`): the cable's solved shape where the
     /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
     /// so a later solve follows the cable the user installed instead of starting cold — a fold
@@ -110,6 +119,44 @@ pub struct CableRoute {
     /// accepted, or the route was edited past it (its anchors or lengths changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<AcceptedInstallation>,
+    /// The rounded-edge support the cable was installed against (`route.create`'s `guide`,
+    /// the parameters `route.check` reads), kept so solving, accepting and the Cable body
+    /// keep the cable around the corner as the parts move — pushed, never pulled. `None`:
+    /// the cable is solved free of supports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<RouteSupport>,
+}
+
+/// A saved route's rounded-edge support: the guide its cable was installed against. The
+/// parameters are kept as the part they sit on sees them — the exact instance path, the
+/// component it expects at the leaf, the point and directions in that component's own
+/// frame, and the linked sources the support was made against — so a part deleted,
+/// suppressed, reparented or replaced leaves the support broken and named, and the cable is
+/// never silently bent by a stale corner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteSupport {
+    pub occurrence: Vec<u64>,
+    pub component: u64,
+    /// The edge's point before rounding, in the occurrence's own frame.
+    pub point: Vec3,
+    /// Across the edge from the support towards the far side, in the occurrence's own frame.
+    pub along: Vec3,
+    /// Out of the support face, in the occurrence's own frame.
+    pub normal: Vec3,
+    /// The corner's rounding, in mm.
+    pub radius: f64,
+    pub sources: Vec<RouteSource>,
+}
+
+/// A cable's cross-section that is not round.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RouteSection {
+    /// A flat cable (a ribbon, such as a flat flexible cable): `width` across its face and
+    /// `thickness` through it, in mm. It bends over its face; a bend in its own plane
+    /// (edgewise) is what `route.check` flags, and it twists between the anchors that hold its
+    /// face ([`RouteAnchor::normal`]).
+    Ribbon { width: f64, thickness: f64 },
 }
 
 /// The installation a route's user accepted, as it stood where it was accepted.
@@ -207,7 +254,7 @@ impl Document {
     pub fn cable_body_reads_changed_route(&self, other: &Document) -> bool {
         let route = |d: &Document, id: u64| d.cable_routes.iter().find(|r| r.id == id).cloned();
         self.features.iter().chain(&other.features).any(|f| match f.kind {
-            crate::FeatureKind::CableBody { route: id } => route(self, id) != route(other, id),
+            crate::FeatureKind::CableBody { route: id, .. } => route(self, id) != route(other, id),
             _ => false,
         })
     }

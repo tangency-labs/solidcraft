@@ -6,6 +6,7 @@
 //! The picture also carries the model's footprint, for the shadow the app draws on its grid: the
 //! model dropped onto its lowest level, as a small grey mask in a private PNG chunk. Other
 //! readers skip the chunk, and a picture without one simply casts no shadow.
+mod coarse;
 use crate::Session;
 use cad_values::Vec3;
 use solidcraft_geom::{Mesh, Vec3Geom};
@@ -52,12 +53,89 @@ pub struct Picture {
     pub shadow: Option<Vec<u8>>,
 }
 
+/// The renderer failed while it drew a picture (a graphics driver was reset, say). That says
+/// nothing about the design: the same picture may well be drawn later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawFailed;
+
 /// The design's picture: the shown bodies, or the shown sketches of a design without bodies.
-/// `None` for a design with neither, or one too large to draw.
+/// `None` for a design with neither, or one too large to draw, and where drawing failed.
 pub fn render(s: &Session) -> Option<Picture> {
-    let (scene, camera) = scene(s, SIZE, None)?;
+    try_render(s).ok().flatten()
+}
+
+/// [`render`], with a design that has no picture told from one whose drawing failed.
+///
+/// # Errors
+///
+/// The installed renderer gave an error or panicked.
+pub fn try_render(s: &Session) -> Result<Option<Picture>, DrawFailed> {
+    let Some((scene, camera)) = scene(s, SIZE, None) else { return Ok(None) };
     let shadow = solidcraft_viewport::footprint(&scene, &camera, FOOTPRINT);
-    Some(Picture { rgba: draw(scene, &camera, SIZE)?, shadow })
+    Ok(draw(scene, &camera, SIZE)?.map(|rgba| Picture { rgba, shadow }))
+}
+
+/// Generate a library picture at one detail level. Decide before creating the scene or
+/// rasterizing anything. A cold assembly too large to place for a thumbnail is reduced
+/// directly from its definitions instead.
+pub fn library_picture(s: &Session, placed: usize, fits: impl FnOnce(&Scene, &Camera) -> bool) -> Option<Picture> {
+    if !s.pending_moves.is_empty() || !s.drag_moves().is_empty() {
+        return None;
+    }
+    let world = match s.cached_world_state() {
+        // With the world already available, count only visible bodies as the full renderer does.
+        Some(world) => world,
+        None if placed > MAX_BODIES || s.doc.occurrences.len() > MAX_UNPLACED => return coarse::library_picture(s, fits),
+        None => s.world_state().ok()?,
+    };
+    if over_budget(s, &world, MAX_TRIANGLES) { coarse::library_picture(s, fits) } else { render(s) }
+}
+
+fn over_budget(s: &Session, world: &solidcraft_doc::ModelState, limit: usize) -> bool {
+    let mut bodies = 0;
+    let mut triangles = 0usize;
+    let mut cold = Vec::new();
+    let mut faces = 0usize;
+    for body in &world.bodies {
+        if !s.body_visible(&body.name) {
+            continue;
+        }
+        bodies += 1;
+        if bodies > MAX_BODIES {
+            return true;
+        }
+        if s.display_opacity(&body.name) <= 0.0 {
+            continue;
+        }
+        let count = body
+            .reference_body()
+            .triangle_mesh()
+            .map(|(_, triangles)| triangles.len())
+            .or_else(|| body.mesh_in_place_made().then(|| body.mesh_in_place().0.triangle_count()));
+        if let Some(count) = count {
+            triangles = triangles.saturating_add(count);
+            if triangles > limit {
+                return true;
+            }
+        } else {
+            // Avoid building full edit meshes for detailed, unmeshed STEP parts.
+            faces = faces.saturating_add(body.body.face_count());
+            if faces > 8192 {
+                return true;
+            }
+            cold.push(body);
+        }
+    }
+    // Only materialize an unknown mesh if the available counts didn't decide the route.
+    // The ordinary scene reuses these meshes. Never build a transformed copy to count it.
+    let began = Instant::now();
+    for body in cold {
+        triangles = triangles.saturating_add(body.mesh_in_place().0.triangle_count());
+        if triangles > limit || began.elapsed() > MESHING {
+            return true;
+        }
+    }
+    false
 }
 
 /// The same picture of `meshes` that are not a session's: a file previewed while it loads, from
@@ -71,7 +149,7 @@ pub fn render_meshes(meshes: Vec<SceneMesh>, fits: impl FnOnce(&Scene, &Camera) 
         return None;
     }
     let shadow = solidcraft_viewport::footprint(&scene, &camera, FOOTPRINT);
-    Some(Picture { rgba: draw(scene, &camera, SIZE)?, shadow })
+    Some(Picture { rgba: draw(scene, &camera, SIZE).ok()??, shadow })
 }
 
 /// [`render`] as the PNG a save keeps.
@@ -141,23 +219,37 @@ fn read_grey(bytes: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn exported(s: &Session, bodies: &[String]) -> Option<Vec<u8>> {
     let size = [EXPORT_SIZE; 2];
     let (scene, camera) = scene(s, size, Some(bodies))?;
-    solidcraft_viewport::png(EXPORT_SIZE, EXPORT_SIZE, draw(scene, &camera, size)?)
+    solidcraft_viewport::png(EXPORT_SIZE, EXPORT_SIZE, draw(scene, &camera, size).ok()??)
 }
 
 /// `scene` over transparent pixels, by the renderer the host installed (the GPU), or by the CPU
 /// rasterizer in a process with none (a headless run), so that every save has its picture. A GPU
 /// picture that fails, even by a panic inside wgpu, only leaves the save
-/// without its picture (#24983).
-fn draw(mut scene: Scene, camera: &Camera, [width, height]: [usize; 2]) -> Option<Vec<u8>> {
-    let rgba = match crate::capture::installed() {
+/// without its picture (#24983). `None` where nothing shows in it.
+fn draw(scene: Scene, camera: &Camera, size: [usize; 2]) -> Result<Option<Vec<u8>>, DrawFailed> {
+    draw_with(crate::capture::installed().as_deref(), scene, camera, size)
+}
+
+/// [`draw`] with `renderer` instead of the installed one.
+fn draw_with(
+    renderer: Option<&crate::capture::Renderer>,
+    mut scene: Scene,
+    camera: &Camera,
+    [width, height]: [usize; 2],
+) -> Result<Option<Vec<u8>>, DrawFailed> {
+    // Not supersampled: every save draws one, and saving must not take longer for it. The GPU
+    // still multisamples it as every picture.
+    scene.supersample = Some(1);
+    let rgba = match renderer {
         Some(renderer) => {
-            let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
-            let picture = || crate::capture::rgba_transparent_with(Some(&*renderer), &mut scene, camera, w, h);
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(picture)).ok()?.ok()?.rgba
+            let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height)) else { return Ok(None) };
+            let picture = || crate::capture::rgba_transparent_with(Some(renderer), &mut scene, camera, w, h);
+            let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(picture));
+            drawn.ok().and_then(Result::ok).ok_or(DrawFailed)?.rgba
         }
         None => solidcraft_viewport::render_transparent(&scene, camera, width, height).rgba,
     };
-    rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != 0).then_some(rgba)
+    Ok(rgba.iter().skip(3).step_by(4).any(|alpha| *alpha != 0).then_some(rgba))
 }
 
 /// What the picture shows and the camera that frames it. `exported` names the bodies a mesh
@@ -196,11 +288,11 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
         }
         // Counted on the definition's own mesh first, so that no placed copy is made of a model
         // too large to draw.
-        triangles = triangles.saturating_add(body.mesh_in_place().0.triangles.len());
+        triangles = triangles.saturating_add(body.try_mesh_in_place().ok()?.0.triangles.len());
         if triangles > MAX_TRIANGLES {
             return None;
         }
-        let mesh: Arc<Mesh> = body.mesh_uncached();
+        let mesh: Arc<Mesh> = body.mesh_uncached().ok()?;
         let channel = |x: f32| (x.clamp(0., 1.) * 255.).round() as u8;
         let color = s.doc.body_color(body).map_or(crate::view::colors::BODY, |[r, g, b]| Rgb(channel(r), channel(g), channel(b)));
         let face_colors =
@@ -215,6 +307,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
                     width: EDGE_WIDTH,
                     on_top: false,
                     motion_slot: 0,
+                    sides: None,
                 });
             }
         }
@@ -223,6 +316,7 @@ fn scene(s: &Session, size: [usize; 2], exported: Option<&[String]>) -> Option<(
             color,
             face_colors,
             finish: None,
+            turns: Vec::new(),
             opacity,
             shown,
             closed: body.is_closed(),
@@ -266,7 +360,7 @@ fn warm_meshes(bodies: &[(&solidcraft_doc::ModelBody, f32)], began: Instant) {
 
 /// The shown sketches' curves, for a design with no body to show.
 fn sketch_lines(s: &Session) -> Option<Vec<SceneLine>> {
-    let guides = crate::view::Guides { grid: false, axes: false };
+    let guides = crate::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: crate::view::GridLadder::DEFAULT };
     let mut lines = crate::view::scene_with_guides(s, &Camera::default(), &[], guides).ok()?.lines;
     for line in &mut lines {
         line.width = SKETCH_WIDTH;
@@ -331,6 +425,55 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn library_checks_known_triangles_before_rendering() {
+        let s = boxed(20, 10, 5);
+        let world = s.world_state().unwrap();
+        let body = &world.bodies[0];
+        assert!(body.cached_mesh().is_none());
+        assert!(over_budget(&s, &world, 0), "unknown counts are included before choosing the renderer");
+        let count = body.cached_mesh().unwrap().triangles.len();
+        assert!(over_budget(&s, &world, count - 1));
+        assert!(!over_budget(&s, &world, count));
+    }
+
+    #[test]
+    fn simplified_library_picture_only_draws_shown_bodies() {
+        let mut s = boxed(20, 10, 5);
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":100,"body_name":"Hidden"})).unwrap();
+        s.execute("browser.visibility", &json!({"items":["Hidden"],"visible":false})).unwrap();
+        let mut checked = false;
+        coarse::library_picture(&s, |scene, _| {
+            assert_eq!(scene.meshes.len(), 1);
+            assert_eq!(scene.meshes[0].mesh.triangles.len(), 12);
+            checked = true;
+            false
+        });
+        assert!(checked);
+        assert!(library_picture(&Session::default(), 0, |_, _| true).is_none());
+    }
+
+    /// (#36829 review) A renderer that gives an error, or panics, is told from a picture with nothing in it: only
+    /// the second says that the design has none.
+    #[test]
+    fn a_failed_renderer_is_not_an_empty_picture() {
+        use crate::capture::{Picture as Drawn, Renderer};
+        let by = |renderer: &Renderer| {
+            let (scene, camera) = scene(&boxed(10, 20, 30), [4, 2], None).unwrap();
+            draw_with(Some(renderer), scene, &camera, [4, 2])
+        };
+        let error: &Renderer = &|_, _, _, _| Err("the device was lost".into());
+        let panic: &Renderer = &|_, _, _, _| panic!("inside the driver");
+        assert_eq!((by(error), by(panic)), (Err(DrawFailed), Err(DrawFailed)));
+        // Black over black and white over white: nothing is drawn.
+        let empty: &Renderer = &|scene, _, w, h| {
+            let backdrop = scene.background.map_or(0, |(top, _)| top.0);
+            let pixel = [backdrop, backdrop, backdrop, 255];
+            Ok(Drawn { rgba: pixel.repeat((w * h) as usize), renderer: "test" })
+        };
+        assert_eq!(by(empty), Ok(None));
     }
 
     #[test]

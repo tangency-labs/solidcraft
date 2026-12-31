@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.same_surface`, `select.edge_loop`,
+//! `select.sharp_edges` and `select.parallel_edges`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -87,13 +87,17 @@ impl JsonSchema for SelectItem {
             "description": "What to select, by `type`. Keys a type doesn't read are ignored. A face or edge needs `body` and an `index` or a `point` (both are accepted); the engine finds the other.",
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
+                variant("cut_face", "The cut face of a body that a Section Analysis on show has at a point (world mm, on the plane): `plane` is the section plane's id. Not a face of the body: commands that change faces don't take it.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
+                variant("cut_edge", "An edge around such a cut face, by a point on it: for measuring, not an edge of the body.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
+                variant("cut_vertex", "A corner of such a cut face, at a point: for measuring, not a vertex of the body.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
                 variant("occurrence", "A placed component, by its path of occurrence ids.", serde_json::json!({"path": {"type": "array", "items": count()}}), &["path"]),
                 variant("feature", "A timeline feature, by id.", serde_json::json!({"id": count()}), &["id"]),
                 variant("sketch_curve", "A curve of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),
-                variant("sketch_point", "A point of the active sketch, by id.", serde_json::json!({"id": text()}), &["id"]),
+                variant("sketch_point", "A point of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),
                 variant("sketch_midpoint", "The midpoint of a line of the active sketch, by id.", serde_json::json!({"id": text()}), &["id"]),
                 variant("external_sketch_curve", "A curve of another sketch.", serde_json::json!({"sketch": count(), "id": text()}), &["sketch", "id"]),
                 variant("external_sketch_point", "A point of another sketch.", serde_json::json!({"sketch": count(), "id": text()}), &["sketch", "id"]),
@@ -154,6 +158,47 @@ pub struct SameLookParams {
     pub face: Option<usize>,
 }
 
+/// Select every face of a body that lies on the same kind of surface as one of its faces (that face
+/// included), whatever its size, place or radius: all the cylinders of a plate with holes, say. The
+/// kind is the one the kernel holds the face on, never read off the mesh. `body` and `face` name the
+/// face together, or `kind` names the kind. Without `face` and `kind` the selected faces give them:
+/// several selected faces each add their own kind on their own body. Without `body`, `kind` searches
+/// the bodies selected, or whose faces are. When nothing is of that kind, nothing is selected. A mesh
+/// body is refused, as is more than 10,000 faces. What it selects is `select.set`'s own reply. Not an
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SameSurfaceParams {
+    /// The name of a solid or surface body in the design. Default: the bodies of the selection.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The index of a face of `body`, which must be named too. Default: the selected faces.
+    #[serde(default)]
+    pub face: Option<usize>,
+    /// The kind of surface to select, instead of a `face` that shows it.
+    #[serde(default)]
+    pub kind: Option<SurfaceType>,
+}
+
+/// A kind of surface, as Select Same Surface Type tells faces apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A flat face.
+    Plane,
+    /// A round face of one radius: a hole, a shaft, a fillet along a straight edge.
+    Cylinder,
+    /// A face that narrows evenly round an axis: a countersink, a chamfer round a hole.
+    Cone,
+    /// Part of a ball.
+    Sphere,
+    /// Part of a ring: a fillet round a hole or a shaft.
+    Torus,
+    /// Any other surface, such as a loft's walls or a flat face the kernel holds as a spline.
+    Freeform,
+}
+
 /// Select every straight edge of a solid body that runs parallel to one straight edge of it (the
 /// edge itself included): four on a box. Directions are the edges' exact lines, never the mesh,
 /// and parallel means within a hundredth of a degree, either way along. `edge` is an edge index of
@@ -192,6 +237,50 @@ pub struct SharpEdgesParams {
     /// Add to the current selection instead of replacing it. Default: false.
     #[serde(default)]
     pub add: Option<bool>,
+    /// Which of the sharp edges: `convex` (an outward corner, the edges to break or round),
+    /// `concave` (an inward corner, where faces meet in a valley) or `any`. Sharp edges that
+    /// cannot be classified are in neither and are listed as `unclassified`. Default: any.
+    #[serde(default)]
+    pub convexity: Option<EdgeConvexity>,
+}
+
+/// What `select.sharp_edges` returns: what `select.set` returns, and with a `convexity` the sharp
+/// edges it could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SharpEdgesResult {
+    /// How many items are selected now.
+    pub selected: usize,
+    /// With `convexity` `convex` or `concave`: the sharp edges the kernel could not classify as
+    /// outward or inward (an edge that bounds no two distinct faces, such as a seam of one face or
+    /// an edge of three or more, one whose adjacent faces cannot be evaluated or disagree, one
+    /// whose sampled stations are all smooth or reverse direction, or one whose query failed). They
+    /// are in neither selection. Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unclassified: Vec<UnclassifiedEdge>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A sharp edge `convexity` could not classify.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UnclassifiedEdge {
+    /// The body it belongs to.
+    pub body: String,
+    /// Its index, as `model.edges` lists it.
+    pub edge: usize,
+}
+
+/// Which side of a sharp edge the material is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConvexity {
+    /// An outward corner: the faces' material is on the inside of the turn.
+    Convex,
+    /// An inward corner, where the faces meet in a valley.
+    Concave,
+    /// Both (the default).
+    Any,
 }
 
 /// Select the closed loop of edges around a face that holds one edge (#18094): the edges of that
@@ -199,7 +288,9 @@ pub struct SharpEdgesParams {
 /// name the edge together; without them, the last selected edge. `face` says which of the edge's
 /// faces gives the loop. Without it, a flat face comes before a curved one (a fillet or a hole's
 /// wall), then a face with more than one loop (the edge bounds a pocket, a hole or a boss on it),
-/// then the face with the lowest index. The loop follows the face, so a vertex where three or more
+/// then the face with the lowest index. A free edge of a sheet, with only one face, gives without
+/// `face` the loop of free edges round the opening it bounds, across as many faces as it takes, as
+/// Patch closes it. The loop follows the face, so a vertex where three or more
 /// edges meet does not make the choice ambiguous. A mesh body has no edge loops and is refused.
 /// Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -210,7 +301,8 @@ pub struct EdgeLoopParams {
     pub body: Option<String>,
     /// The index of an edge of that body. Given with `body`; default: the last selected edge.
     pub edge: Option<usize>,
-    /// The index of the face whose loop is selected: one of the edge's faces.
+    /// The index of the face whose loop is selected: one of the edge's faces. Give it to take the
+    /// loop round a sheet's face from one of its free edges.
     pub face: Option<usize>,
     /// Add the loop to the current selection instead of replacing it. Default: false.
     pub add: Option<bool>,
@@ -221,7 +313,7 @@ pub struct EdgeLoopParams {
 pub struct EdgeLoopResult {
     /// How many items are selected now.
     pub selected: usize,
-    /// The face whose loop was selected.
+    /// The face whose loop was selected; for a sheet's opening, the face of the edge given.
     pub face: usize,
     /// The loop's edges, in the order the loop runs, each once.
     pub edges: Vec<usize>,

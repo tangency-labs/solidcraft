@@ -36,6 +36,7 @@ struct PlanKey {
     groups: usize,
     under_feature: bool,
     show_hidden: bool,
+    sketch_contents: bool,
 }
 
 impl PlanKey {
@@ -50,6 +51,7 @@ impl PlanKey {
             groups: doc.timeline_groups.len(),
             under_feature,
             show_hidden: app.tree.history_show_hidden,
+            sketch_contents: app.preferences.history_sketch_contents,
         }
     }
 }
@@ -84,7 +86,8 @@ pub(super) struct RowPlan {
     index_of: HashMap<u64, usize>,
     /// The folder each feature is in (`group_for`), by timeline position.
     pub group_of: Vec<Option<ObjectId>>,
-    /// Whether the sketch at each timeline position has patterns or projections to fold.
+    /// Whether the sketch at each timeline position has patterns or groups to fold, or
+    /// projections with "Show sketch contents" on.
     pub has_patterns: Vec<bool>,
     /// The first folder with each id: the one `groups.iter().find` would give.
     by_id: HashMap<ObjectId, usize>,
@@ -182,11 +185,12 @@ impl RowPlan {
         }
         let group_of: Vec<Option<ObjectId>> = features.iter().map(|feature| member_of.get(&feature.0).copied()).collect();
         // `doc.sketch(id)` reads the first feature with the id.
+        let links = app.preferences.history_sketch_contents;
         let has_patterns = features
             .iter()
             .map(|feature| {
                 index_of.get(&feature.0).and_then(|index| doc.features.get(*index)).is_some_and(
-                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || !sketch.groups.is_empty() || sketch.links.iter().any(crate::sketch_link_tree::listed)),
+                    |feature| matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } if !sketch.patterns.is_empty() || !sketch.groups.is_empty() || (links && sketch.links.iter().any(crate::sketch_link_tree::listed))),
                 )
             })
             .collect();

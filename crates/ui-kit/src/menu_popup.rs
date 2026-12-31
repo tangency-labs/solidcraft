@@ -381,16 +381,21 @@ fn draw_level(
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
+                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), speed);
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
-                        crate::add_plain_number(ui, drag, |text| {
+                        let mut response = crate::add_plain_number(ui, drag, |text| {
                             text.chars()
                                 .filter(|c| !c.is_whitespace())
                                 .map(|c| if c == '\u{2212}' { '-' } else { c })
                                 .collect::<String>()
                                 .parse()
                                 .ok()
-                        })
+                        });
+                        if step_changed {
+                            response.mark_changed();
+                        }
+                        response
                     })
                 })
                 .inner;
@@ -1004,7 +1009,7 @@ impl Menu {
                 let current = levels(items, &state.path);
                 if let (Some(rows), Some(cursor)) = (current.last(), state.cursor.last_mut()) {
                     let enabled: Vec<_> = rows.iter().take(MAX_ROWS).map(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
-                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)) {
+                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
                         *cursor = enabled.iter().position(|enabled| *enabled);
                     }
                     let used = ctx.input(|input| {
@@ -1039,12 +1044,9 @@ impl Menu {
         let margin = Self::frame().total_margin().sum();
         let root_width = width(ctx, items, screen);
         let root_height = height(items).min((screen.height() - Tokens::get().space_8).max(1.0));
+        let usable = screen.with_max_y((screen.bottom() - Tokens::get().space_4).max(screen.top()));
         let (at, root_bottom) = match anchor {
-            MenuAnchor::Point(point) => {
-                let bottom = (screen.bottom() - Tokens::get().space_4).max(screen.top());
-                let usable = Rect::from_min_max(screen.min, pos2(screen.right(), bottom));
-                (place(point, Vec2::ZERO, vec2(root_width + margin.x, root_height), usable), bottom)
-            }
+            MenuAnchor::Point(point) => (place(point, Vec2::ZERO, vec2(root_width + margin.x, root_height), usable), usable.bottom()),
             MenuAnchor::Rect(rect) => {
                 let below_top = rect.bottom().clamp(screen.top(), screen.bottom());
                 let above_bottom = rect.top().clamp(screen.top(), screen.bottom());
@@ -1084,12 +1086,12 @@ impl Menu {
         for (depth, rows) in lists.iter().enumerate() {
             let picked_before = output.picked.clone();
             let content_width = width(ctx, rows, screen);
-            let estimated = vec2(content_width + margin.x, height(rows).min(screen.height()));
+            let estimated = vec2(content_width + margin.x, height(rows).min(usable.height()));
             let position = if depth == 0 {
                 at
             } else {
                 let Some(rect) = previous_anchor else { break };
-                Self::flyout_at(screen, rect, estimated, leftward)
+                Self::flyout_at(usable, rect, estimated, leftward)
             };
             let area_id = key.with(("level", depth));
             let cursor = state.cursor.get(depth).copied().flatten();
@@ -1099,7 +1101,7 @@ impl Menu {
                 }
                 ui.set_width(content_width);
                 ui.spacing_mut().item_spacing.y = 0.0;
-                let bottom = if depth == 0 { root_bottom } else { screen.bottom() - Tokens::get().space_4 };
+                let bottom = if depth == 0 { root_bottom } else { usable.bottom() };
                 let room = (bottom - position.y - margin.y).max(0.0);
                 let reveal = state.scroll_cursor.then_some(cursor).flatten().filter(|index| *index < rows.len()).map(|index| {
                     let top = height(&rows[..index]) - margin.y;

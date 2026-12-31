@@ -42,6 +42,11 @@
 //!   vector shorter than the degree (where upstream writes outside the array), which
 //!   [`make_compatible`] returns. `k` (the highest surface index) is the slice length
 //!   minus one; an empty slice returns `InvalidInput`.
+//! - `N_SrfRemoveAllKnots` closes the gap a removed knot leaves by moving every later
+//!   control point and error entry down one place, each removal anew. Here they stay
+//!   where they are and their place leaves a list of the places in use (`Live`), so one
+//!   removal moves list entries and not rows of the net; the net is gathered once at the
+//!   end. The values read and written are upstream's.
 //! - Every array access is bounds checked; where upstream would index outside its
 //!   arrays (invalid surfaces) the functions return [`SolidError::InvalidInput`].
 //! - `N_SrfRemoveAllKnots` loops forever when a removal step leaves its state
@@ -49,6 +54,8 @@
 //!   error bound in u with no removable v knot sends every `NL_UVDIR` step to v);
 //!   [`remove_all_knots`] detects exactly that and returns
 //!   [`SolidError::NotConverged`].
+
+use std::borrow::Cow;
 
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
@@ -62,7 +69,8 @@ use super::p1::{
     at, at2, degree, insert_knots, ix, oob, put, put2, sx, twice, zeros1, zeros2, Local,
 };
 use super::p2::{
-    elevate_degree, remove_knot_conditional_with_status, remove_one_knot, REMOVAL_PARAM_TOL,
+    elevate_degree, remove_knot_conditional_with_status, remove_one_knot, remove_one_knot_on,
+    REMOVAL_PARAM_TOL,
 };
 
 /// Upstream `NOREM`: the error bound marking a knot that cannot be removed.
@@ -110,15 +118,70 @@ fn knots(sur: &Surface, d: Direction) -> &[f64] {
     }
 }
 
+/// The rows (`[0]`) and columns (`[1]`) of an array that are still in use, in order:
+/// index `i` of upstream's array is place `live[i]` (the module's deviations).
+type Live = [Vec<usize>; 2];
+
+/// Every place of an array with highest indices `n` and `m`.
+fn all_live(n: isize, m: isize, op: &'static str) -> Result<Live> {
+    Ok([(0..=ix(n, op)?).collect(), (0..=ix(m, op)?).collect()])
+}
+
+/// Takes index `i` of `live` out of use, or its last one where `i` is above it (which
+/// is what upstream's move and its lowered count leave).
+fn retire(live: &mut Vec<usize>, i: isize, op: &'static str) -> Result<()> {
+    let last = live.len().checked_sub(1).ok_or_else(|| oob(op))?;
+    let above = live
+        .get_mut(ix(i, op)?.min(last)..)
+        .ok_or_else(|| oob(op))?;
+    above.copy_within(1.., 0);
+    live.truncate(last);
+    Ok(())
+}
+
+/// The place of `(i, j)`.
+fn place(live: &Live, i: isize, j: isize, op: &'static str) -> Result<(isize, isize)> {
+    let [rows, cols] = live;
+    Ok((sx(at(rows, i, op)?, op)?, sx(at(cols, j, op)?, op)?))
+}
+
+/// The control net being worked on: the points of the surface, not moved, and their
+/// places in use.
+struct Net<'a> {
+    pts: Cow<'a, [Vec<CPoint>]>,
+    live: Live,
+}
+
+impl Net<'_> {
+    /// `Pw[i][j]`; outside the net in use, the error `sur` (which has its size) gives.
+    fn at(&self, sur: &Surface, i: usize, j: usize, op: &'static str) -> Result<CPoint> {
+        match (self.live[0].get(i), self.live[1].get(j)) {
+            (Some(&a), Some(&b)) => {
+                let c = self.pts.get(a).and_then(|row| row.get(b));
+                c.copied().ok_or_else(|| oob(op))
+            }
+            _ => sur.cpt(i, j).and_then(|_| Err(oob(op))),
+        }
+    }
+}
+
 /// Control point `line` across, `idx` along `d`.
-fn qget(sur: &Surface, d: Direction, line: isize, idx: isize, op: &'static str) -> Result<CPoint> {
+fn qget(
+    net: &Net<'_>,
+    sur: &Surface,
+    d: Direction,
+    line: isize,
+    idx: isize,
+    op: &'static str,
+) -> Result<CPoint> {
     let (i, j) = uv(d, idx, line);
-    sur.cpt(ix(i, op)?, ix(j, op)?)
+    net.at(sur, ix(i, op)?, ix(j, op)?, op)
 }
 
 /// Sets control point `line` across, `idx` along `d`.
 fn qset(
-    sur: &mut Surface,
+    net: &mut Net<'_>,
+    sur: &Surface,
     d: Direction,
     line: isize,
     idx: isize,
@@ -126,19 +189,51 @@ fn qset(
     op: &'static str,
 ) -> Result<()> {
     let (i, j) = uv(d, idx, line);
-    *sur.cpt_mut(ix(i, op)?, ix(j, op)?)? = c;
-    Ok(())
+    net.at(sur, ix(i, op)?, ix(j, op)?, op)?;
+    let (a, b) = place(&net.live, i, j, op)?;
+    put2(net.pts.to_mut(), a, b, c, op)
 }
 
-/// `w[i][j]` with `(i, j) = uv(d, a, b)`.
-fn eget(w: &[Vec<f64>], d: Direction, a: isize, b: isize, op: &'static str) -> Result<f64> {
+/// The places of the error entries per span pair, with the degrees `[p, q]` and the
+/// net's highest indices `[n, m]`.
+///
+/// (Upstream moves the entries down along one direction only on the lines the net has
+/// in the other, `degree..=n`: an entry outside those, which only knots that are not
+/// clamped let a step reach, keeps upstream's own index along that direction.)
+struct Spans {
+    live: Live,
+    deg: [isize; 2],
+    hi: [isize; 2],
+}
+
+impl Spans {
+    /// The place of the entry `(i, j)`.
+    fn place(&self, i: isize, j: isize, op: &'static str) -> Result<(isize, isize)> {
+        let ([p, q], [n, m]) = (self.deg, self.hi);
+        let (a, b) = place(&self.live, i, j, op)?;
+        let a = if (q..=m).contains(&j) { a } else { i };
+        Ok((a, if (p..=n).contains(&i) { b } else { j }))
+    }
+}
+
+/// `w[i][j]` with `(i, j) = uv(d, a, b)`, at its place.
+fn eget(
+    w: &[Vec<f64>],
+    live: &Spans,
+    d: Direction,
+    a: isize,
+    b: isize,
+    op: &'static str,
+) -> Result<f64> {
     let (i, j) = uv(d, a, b);
+    let (i, j) = live.place(i, j, op)?;
     at2(w, i, j, op)
 }
 
-/// `w[i][j] = x` with `(i, j) = uv(d, a, b)`.
+/// `w[i][j] = x` with `(i, j) = uv(d, a, b)`, at its place.
 fn eput(
     w: &mut [Vec<f64>],
+    live: &Spans,
     d: Direction,
     a: isize,
     b: isize,
@@ -146,6 +241,7 @@ fn eput(
     op: &'static str,
 ) -> Result<()> {
     let (i, j) = uv(d, a, b);
+    let (i, j) = live.place(i, j, op)?;
     put2(w, i, j, x, op)
 }
 
@@ -178,9 +274,12 @@ fn span_maxima(
 }
 
 /// State of `N_SrfRemoveAllKnots` shared by both removal directions.
-struct RemoveAll {
-    /// The working surface (upstream `surQ`).
+struct RemoveAll<'a> {
+    /// The working surface (upstream `surQ`): its knots and sizes. Its net is `net`.
     sq: Surface,
+    net: Net<'a>,
+    /// The places of `er` and `te` in use.
+    spans: Spans,
     /// Requested direction(s).
     dir: Direction,
     /// Removal tolerance (scaled for rational surfaces).
@@ -250,9 +349,9 @@ pub(super) fn remove_knots_kept(
         q,
         r,
         s,
+        pw,
         u: up,
         v: vp,
-        ..
     } = Local::of(sur, op)?;
     let (ns, ms) = (n, m);
 
@@ -272,6 +371,15 @@ pub(super) fn remove_knots_kept(
     let b = n.max(m);
     let mut w = RemoveAll {
         sq: sur.clone(),
+        net: Net {
+            pts: pw,
+            live: all_live(n, m, op)?,
+        },
+        spans: Spans {
+            live: all_live(r, s, op)?,
+            deg: [p, q],
+            hi: [n, m],
+        },
         dir,
         tol,
         rational,
@@ -423,7 +531,16 @@ pub(super) fn remove_knots_kept(
     // Compact surface.
     let x = w.sq.indices();
     if sx(x.n, op)? < ns || sx(x.m, op)? < ms {
-        w.sq.compress();
+        // (the net in use, gathered from its places, and the knots in use)
+        let [rows, cols] = &w.net.live;
+        let gather = |&a: &usize| {
+            let row = w.net.pts.get(a)?;
+            cols.iter().map(|&b| row.get(b).copied()).collect()
+        };
+        let net: Option<Vec<Vec<CPoint>>> = rows.iter().map(gather).collect();
+        let net = net.ok_or_else(|| oob(op))?;
+        let (u, v) = (w.sq.u_knots().to_vec(), w.sq.v_knots().to_vec());
+        w.sq.set_cpts_and_knots(net, u, v)?;
         w.error = None;
     }
 
@@ -433,7 +550,7 @@ pub(super) fn remove_knots_kept(
     }
 }
 
-impl RemoveAll {
+impl RemoveAll<'_> {
     /// `bru` / `brv`.
     fn br(&self, d: Direction) -> &[f64] {
         if d == Direction::U {
@@ -543,8 +660,8 @@ impl RemoveAll {
                     let tmp = at(&self.max, i - rd + k, op)? * bd;
                     for j in odeg..(ork - odeg) {
                         if at(kno, j, op)? != at(kno, j + 1, op)? {
-                            let t = eget(&self.er, d, i, j, op)? + tmp;
-                            eput(&mut self.te, d, i, j, t, op)?;
+                            let t = eget(&self.er, &self.spans, d, i, j, op)? + tmp;
+                            eput(&mut self.te, &self.spans, d, i, j, t, op)?;
                             if t > self.tol {
                                 rmf = false;
                                 break 'rows;
@@ -570,8 +687,8 @@ impl RemoveAll {
                     if at(kn, i, op)? != at(kn, i + 1, op)?
                         && at(kno, j, op)? != at(kno, j + 1, op)?
                     {
-                        let t = eget(&self.te, d, i, j, op)?;
-                        eput(&mut self.er, d, i, j, t, op)?;
+                        let t = eget(&self.te, &self.spans, d, i, j, op)?;
+                        eput(&mut self.er, &self.spans, d, i, j, t, op)?;
                     }
                 }
             }
@@ -611,11 +728,11 @@ impl RemoveAll {
             let mut ii: isize = 1;
             let mut jj = last - off;
 
-            put(rw, 0, qget(&self.sq, d, line, off, op)?, op)?;
+            put(rw, 0, qget(&self.net, &self.sq, d, line, off, op)?, op)?;
             put(
                 rw,
                 last + 1 - off,
-                qget(&self.sq, d, line, last + 1, op)?,
+                qget(&self.net, &self.sq, d, line, last + 1, op)?,
                 op,
             )?;
 
@@ -623,14 +740,14 @@ impl RemoveAll {
             while j - i > 0 {
                 let c = CPoint::combine2(
                     at(&self.alf, i - first, op)?,
-                    qget(&self.sq, d, line, i, op)?,
+                    qget(&self.net, &self.sq, d, line, i, op)?,
                     at(&self.oma, i - first, op)?,
                     at(rw, ii - 1, op)?,
                 );
                 put(rw, ii, c, op)?;
                 let c = CPoint::combine2(
                     at(&self.bet, j - first, op)?,
-                    qget(&self.sq, d, line, j, op)?,
+                    qget(&self.net, &self.sq, d, line, j, op)?,
                     at(&self.omb, j - first, op)?,
                     at(rw, jj + 1, op)?,
                 );
@@ -690,8 +807,24 @@ impl RemoveAll {
             let mut i = first;
             let mut j = last;
             while j - i > 0 {
-                qset(&mut self.sq, d, line, i, at(rw, i - off, op)?, op)?;
-                qset(&mut self.sq, d, line, j, at(rw, j - off, op)?, op)?;
+                qset(
+                    &mut self.net,
+                    &self.sq,
+                    d,
+                    line,
+                    i,
+                    at(rw, i - off, op)?,
+                    op,
+                )?;
+                qset(
+                    &mut self.net,
+                    &self.sq,
+                    d,
+                    line,
+                    j,
+                    at(rw, j - off, op)?,
+                    op,
+                )?;
                 i += 1;
                 j -= 1;
             }
@@ -703,10 +836,10 @@ impl RemoveAll {
             for j in odeg..(ork - odeg) {
                 if at(kno, j, op)? != at(kno, j + 1, op)? {
                     let x = max2(
-                        eget(&self.er, d, rd - 1, j, op)?,
-                        eget(&self.er, d, rd, j, op)?,
+                        eget(&self.er, &self.spans, d, rd - 1, j, op)?,
+                        eget(&self.er, &self.spans, d, rd, j, op)?,
                     );
-                    eput(&mut self.er, d, rd - 1, j, x, op)?;
+                    eput(&mut self.er, &self.spans, d, rd - 1, j, x, op)?;
                 }
             }
         }
@@ -728,18 +861,11 @@ impl RemoveAll {
             };
             let x = at(kn, i, op)?;
             put(kn, i - 1, x, op)?;
-            for j in odeg..=ohi {
-                let x = eget(&self.er, d, i, j, op)?;
-                eput(&mut self.er, d, i - 1, j, x, op)?;
-            }
         }
-
-        for line in 0..=ohi {
-            for i in (fout + 1)..=hi {
-                let c = qget(&self.sq, d, line, i, op)?;
-                qset(&mut self.sq, d, line, i - 1, c, op)?;
-            }
-        }
+        // (the error entries and the control points above keep their places: see `Live`)
+        retire(self.spans.live.get_mut(kd).ok_or_else(|| oob(op))?, rd, op)?;
+        retire(self.net.live.get_mut(kd).ok_or_else(|| oob(op))?, fout, op)?;
+        *self.spans.hi.get_mut(kd).ok_or_else(|| oob(op))? -= 1;
 
         let mut x = self.sq.indices();
         if d == Direction::U {
@@ -767,12 +893,12 @@ impl RemoveAll {
         for i in k..=l {
             let kn = knots(&self.sq, d);
             if at(kn, i, op)? != at(kn, i + 1, op)? && at(self.br(d), i, op)? != NO_REMOVAL {
-                let mr = remove_one_knot(
+                let mr = remove_one_knot_on(
                     &self.sq,
+                    |a, b| self.net.at(&self.sq, a, b, op),
                     ix(i, op)?,
                     ix(at(self.sr(d), i, op)?, op)?,
-                    0,
-                    ix(ohi, op)?,
+                    0..=ix(ohi, op)?,
                     d,
                     at(self.br(d), i, op)?,
                 )?;
@@ -785,12 +911,12 @@ impl RemoveAll {
             for j in (odeg + 1)..(ork - odeg) {
                 let kno = knots(&self.sq, o);
                 if at(kno, j, op)? != at(kno, j + 1, op)? && at(self.br(o), j, op)? != NO_REMOVAL {
-                    let mr = remove_one_knot(
+                    let mr = remove_one_knot_on(
                         &self.sq,
+                        |a, b| self.net.at(&self.sq, a, b, op),
                         ix(j, op)?,
                         ix(at(self.sr(o), j, op)?, op)?,
-                        ix(first, op)?,
-                        ix(last, op)?,
+                        ix(first, op)?..=ix(last, op)?,
                         o,
                         at(self.br(o), j, op)?,
                     )?;
@@ -953,8 +1079,11 @@ fn merge_knots(sur: &mut [Surface], d: Direction) -> Result<Vec<Vec<f64>>> {
 /// surface join as a rational one (weights `1.0` on the non-rational one). Any `dir`
 /// other than [`Direction::U`] joins in v.
 ///
-/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` differ;
-/// errors of the degree elevation; `InvalidInput` for invalid surfaces and for a
+/// Knots across `dir` that differ between the two are merged first ([`make_compatible`]
+/// across).
+///
+/// Errors: [`NurbsFailure::Input`] when the net sizes or degrees across `dir` still
+/// differ; errors of the degree elevation and of the knot merge; `InvalidInput` for invalid surfaces and for a
 /// surface whose control points mix rational and non-rational.
 pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<Surface> {
     const OP: &str = "nurbs::srf_tool::p3::join";
@@ -976,6 +1105,24 @@ pub fn join(sur1: &Surface, sur2: &Surface, dir: Direction, tol: f64) -> Result<
         (tr(sur1), tr(sur2))
     } else {
         (sur1.clone(), sur2.clone())
+    };
+
+    // Not upstream (SCX catalogue 134): the joined net takes its knots across the joint
+    // from `sur1`, so `sur2`'s must be the same. Upstream checked only the counts and
+    // degrees there, and a `sur2` with other knots across came out moved. Pieces over the
+    // same interval across whose knots there differ are made compatible across first
+    // (knots merged by insertion, which does not move either surface); pieces that agree
+    // are joined as they are, and pieces over other intervals across are refused below
+    // as before.
+    let (ka, kb) = (a.u_knots(), b.u_knots());
+    let same_span = ka.first() == kb.first() && ka.last() == kb.last();
+    let (a, b) = if ka == kb || !same_span {
+        (a, b)
+    } else {
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U)?;
+        let [a, b] = pair;
+        (a, b)
     };
 
     // Check for errors, compute indexes, and raise degree if required.
@@ -1089,6 +1236,50 @@ mod tests {
         Surface::new(net, 3, 2, u, v).unwrap()
     }
 
+    /// SCX catalogue 134: two pieces of one surface that meet along a joint, each with a
+    /// knot across inserted that the other lacks (the first at u 0.5, the second at u 0.2).
+    /// Knot insertion does not move a surface, so the pieces still meet exactly and their
+    /// join is the surface they were cut from. Before, the join took the first piece's
+    /// knots across for both (same counts, other values), and the second half came out
+    /// moved. Joined in u (the transposed pieces) the same holds.
+    #[test]
+    fn a_join_keeps_both_pieces_when_their_knots_across_differ() {
+        let s = sample();
+        for dir in [Direction::V, Direction::U] {
+            let (across, t) = if dir == Direction::V {
+                (Direction::U, 0.3)
+            } else {
+                (Direction::V, 0.4)
+            };
+            let (a, b) = super::super::p1::split(&s, t, dir).unwrap();
+            let a = insert_knots(&a, &[0.5], across).unwrap();
+            let b = insert_knots(&b, &[0.2], across).unwrap();
+            let joined = join(&a, &b, dir, 1e-9).unwrap();
+            let d = max_dist(&s, &joined);
+            assert!(
+                d < 1e-9,
+                "{dir:?}: the joined surface is {d} off the surface cut"
+            );
+        }
+    }
+
+    /// `BSplineSurface::join_surface` (the fillet's piece joins and the seam heal's
+    /// re-seam) makes its two pieces compatible across before it calls `join`. After that
+    /// their knots across are equal bit for bit, also where two knots lay within the
+    /// knot-merge tolerance of each other, so `join` takes its old path for them and
+    /// their results do not move.
+    #[test]
+    fn pieces_made_compatible_across_have_equal_knots_there() {
+        let s = sample();
+        let (a, b) = super::super::p1::split(&s, 0.3, Direction::V).unwrap();
+        let a = insert_knots(&a, &[0.5, 0.7], Direction::U).unwrap();
+        let b = insert_knots(&b, &[0.2, 0.7 + 1e-12], Direction::U).unwrap();
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U).unwrap();
+        assert_eq!(pair[0].u_knots(), pair[1].u_knots());
+        assert_eq!(pair[0].p(), pair[1].p());
+    }
+
     fn max_dist(a: &Surface, b: &Surface) -> f64 {
         let mut d: f64 = 0.0;
         for k in 0..=10 {
@@ -1122,6 +1313,132 @@ mod tests {
         assert_eq!(rv.m(), s.m());
         // Nothing removable at a zero tolerance on the original.
         assert_eq!(remove_all_knots(&s, 0.0, Direction::UV).unwrap(), s);
+    }
+
+    /// Knot insertion does not move a surface, so removing the inserted knots gives back
+    /// the net and the knots they were inserted into; with knots kept, those of the
+    /// surface with only the kept ones inserted. Knots are taken from both directions in
+    /// turn here, so a control point read at another place than its own would show as
+    /// another net.
+    #[test]
+    fn removal_gives_back_the_net_the_knots_were_inserted_into() {
+        let (xu, xv) = (
+            [0.1, 0.2, 0.2, 0.55, 0.7, 0.7, 0.7, 0.9],
+            [0.2, 0.25, 0.6, 0.8, 0.8],
+        );
+        let (ku, kv) = ([0.2, 0.7], [0.8]);
+        let both = |s: &Surface, u: &[f64], v: &[f64]| {
+            let mut s = s.clone();
+            for (knots, d) in [(u, Direction::U), (v, Direction::V)] {
+                if !knots.is_empty() {
+                    s = insert_knots(&s, knots, d).unwrap();
+                }
+            }
+            s
+        };
+        for rational in [false, true] {
+            let mut s = sample();
+            if rational {
+                let weigh = |(k, c): (usize, &CPoint)| {
+                    let w = 1.0 + 0.125 * f64::from(u8::try_from(k % 5).unwrap());
+                    CPoint::new(c.x * w, c.y * w, c.z * w, w)
+                };
+                let net = s
+                    .rows()
+                    .map(|row| row.iter().enumerate().map(weigh).collect());
+                s = Surface::new(
+                    net.collect(),
+                    3,
+                    2,
+                    s.u_knots().to_vec(),
+                    s.v_knots().to_vec(),
+                )
+                .unwrap();
+            }
+            let fine = both(&s, &xu, &xv);
+            for (dir, keep, left_u, left_v) in [
+                (Direction::UV, [None, None], &[][..], &[][..]),
+                (Direction::U, [None, None], &[], &xv[..]),
+                (Direction::V, [None, None], &xu[..], &[]),
+                (
+                    Direction::UV,
+                    [Some(&ku[..]), None],
+                    &[0.2, 0.2, 0.7, 0.7, 0.7],
+                    &[],
+                ),
+                (
+                    Direction::UV,
+                    [Some(&ku[..]), Some(&kv[..])],
+                    &[0.2, 0.2, 0.7, 0.7, 0.7],
+                    &[0.8, 0.8],
+                ),
+            ] {
+                let want = both(&s, left_u, left_v);
+                let got = remove_knots_kept(&fine, keep, 1e-9, dir, "test").unwrap();
+                assert_eq!(got.u_knots(), want.u_knots(), "{dir:?} rational {rational}");
+                assert_eq!(got.v_knots(), want.v_knots(), "{dir:?} rational {rational}");
+                let off = got
+                    .rows()
+                    .flatten()
+                    .zip(want.rows().flatten())
+                    .map(|(a, b)| {
+                        let w = if rational { a.w - b.w } else { 0.0 };
+                        (a.x - b.x)
+                            .abs()
+                            .max((a.y - b.y).abs())
+                            .max((a.z - b.z).abs())
+                            .max(w.abs())
+                    });
+                assert!(
+                    off.fold(0.0, f64::max) < 1e-9,
+                    "{dir:?} rational {rational}"
+                );
+                assert_eq!(got.rows().flatten().count(), want.rows().flatten().count());
+            }
+        }
+    }
+
+    /// The error of a removal stays on the spans it changed. Degree 1 along the removal
+    /// with the knots 0 to 4 and the points `(i, z[i])`: taking the knot `i` out moves the
+    /// surface by what `z[i]` is off the chord of its neighbours, 0.625 at 1, 0.6875 at 2
+    /// and 0.75 at 3. Within 1 the knot 1 goes first. That leaves 2 off the chord from 0
+    /// to 3 by 0.5, on a span 0.625 off already: above 1 together, so 2 stays. And 3 goes,
+    /// as its spans hold no error. Across, degree 3 (so the two degrees differ), along u
+    /// and transposed along v.
+    #[test]
+    fn a_removal_adds_its_error_to_the_spans_it_changed_and_no_others() {
+        let z = [0.0, 0.625, 2.5, 3.0, 2.0];
+        let along = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0];
+        let across = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let at = |i: usize, j: usize| {
+            let (x, y) = (u8::try_from(i).unwrap(), u8::try_from(j).unwrap());
+            CPoint::new(
+                f64::from(x),
+                f64::from(y),
+                z.get(i).copied().unwrap_or(0.0),
+                NOW,
+            )
+        };
+        for d in [Direction::U, Direction::V] {
+            let s = if d == Direction::U {
+                let net = (0..5).map(|i| (0..4).map(|j| at(i, j)).collect()).collect();
+                Surface::new(net, 1, 3, along.clone(), across.clone()).unwrap()
+            } else {
+                let net = (0..4).map(|j| (0..5).map(|i| at(i, j)).collect()).collect();
+                Surface::new(net, 3, 1, across.clone(), along.clone()).unwrap()
+            };
+            let r = remove_all_knots(&s, 1.0, d).unwrap();
+            let (knots, line) = if d == Direction::U {
+                (
+                    r.u_knots(),
+                    r.rows().map(|row| row[1].z).collect::<Vec<_>>(),
+                )
+            } else {
+                (r.v_knots(), r.row(1).unwrap().iter().map(|c| c.z).collect())
+            };
+            assert_eq!(knots, [0.0, 0.0, 2.0, 4.0, 4.0], "{d:?}");
+            assert_eq!(line, [0.0, 2.5, 2.0], "{d:?}");
+        }
     }
 
     #[test]

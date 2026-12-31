@@ -165,7 +165,8 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("ui.center_arc_follows_cursor_tip"),
                     &mut app.preferences.center_arc_follows_cursor,
                 );
-                check(ui, "sketch_construction_lines", "prefs.sketch_construction_lines", None, &mut app.preferences.sketch_construction_lines);
+                check(ui, "sketch_construction_lines", "prefs.sketch_construction_lines", None, &mut app.preferences.sketch_construction_lines)
+                    .backing_on_hover_text(tr!(app, "prefs.sketch_construction_lines_tip"));
                 check(
                     ui,
                     "construction_line_classic",
@@ -173,7 +174,8 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.construction_line_classic_note"),
                     &mut app.preferences.construction_line_classic,
                 );
-                check(ui, "sketch_mirror_auto_line", "prefs.sketch_mirror_auto_line", None, &mut app.preferences.sketch_mirror_auto_line);
+                check(ui, "sketch_mirror_auto_line", "prefs.sketch_mirror_auto_line", None, &mut app.preferences.sketch_mirror_auto_line)
+                    .backing_on_hover_text(tr!(app, "prefs.sketch_mirror_auto_line_tip"));
                 check(
                     ui,
                     "region_pick_takes_holes",
@@ -238,7 +240,10 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     &mut app.preferences.ribbon_click_ends_tool,
                 );
                 let mut auto = app.session.auto_project;
-                if check(ui, "auto_project", "ui.project_face_edges_sketch", None, &mut auto).changed() {
+                if check(ui, "auto_project", "ui.project_face_edges_sketch", None, &mut auto)
+                    .backing_on_hover_text(tr!(app, "ui.project_face_edges_sketch_tip"))
+                    .changed()
+                {
                     let _ = app.run("sketch.auto_project", json!({"value": auto}));
                 }
                 check(
@@ -269,6 +274,7 @@ fn drawing(app: &mut SolveApp, ui: &mut egui::Ui) {
                     Some("prefs.sketch.cursor_coordinates_note"),
                     &mut app.preferences.sketch_cursor_coordinates,
                 );
+                setting::sketch_tool_hints(app, ui).backing_on_hover_text(tr!("prefs.sketch.tool_hints_note"));
             });
         });
         if let Some(child) = detached {
@@ -450,10 +456,26 @@ fn marks(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         check(ui, "sketch_state_marks", "prefs.sketch_state_marks", Some("prefs.sketch_state_marks_note"), &mut app.preferences.sketch_state_marks);
         // Larger constraint glyphs, readable at any zoom (#10794).
-        let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.constraint_glyph_size"));
+        let label_width = ui_kit::ContentWidth::label(ui, tr!(app, "prefs.constraint_glyph_size"))
+            .max(ui_kit::ContentWidth::label(ui, tr!(app, "prefs.sketch_line_thickness")) + t.space_16 + t.space_4);
         ui_kit::settings_form(ui, label_width, |ui| {
             setting::constraint_glyph_scale(app, ui).backing_on_hover_text(tr!(app, "prefs.constraint_glyph_size_note"));
+            sketch_line_thickness(app, ui);
         });
+    });
+}
+
+/// How thick sketch curves are drawn, in percent, for screens the usual width is hard to see on (#12374).
+fn sketch_line_thickness(app: &mut SolveApp, ui: &mut egui::Ui) {
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.sketch_line_thickness"), tr!(app, "prefs.sketch_line_thickness_note"), |ui| {
+        let scales = crate::prefs::SKETCH_LINE_SCALE;
+        let mut percent = app.preferences.sketch_line_scale * 100.0;
+        let options = ui_kit::Slider { step: Some(25.0), format: |v| format!("{v:.0}%"), ..Default::default() };
+        let response = ui_kit::slider(ui, &mut percent, scales.start() * 100.0..=scales.end() * 100.0, options);
+        if response.changed() {
+            app.preferences.sketch_line_scale = (percent / 100.0).clamp(*scales.start(), *scales.end());
+        }
+        crate::scenario::publish_rect("prefs:sketch_line_thickness", response.rect);
     });
 }
 
@@ -528,7 +550,8 @@ fn selecting(app: &mut SolveApp, ui: &mut egui::Ui) {
                 (&[ctrl, click], toggle),
             ],
         );
-        check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points);
+        check(ui, "prefer_free_sketch_points", "prefs.sketch.prefer_free_points", None, &mut app.preferences.prefer_free_sketch_points)
+            .backing_on_hover_text(tr!(app, "prefs.sketch.prefer_free_points_tip"));
         check(
             ui,
             "select_hidden_edges",

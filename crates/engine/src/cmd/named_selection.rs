@@ -6,7 +6,8 @@
 use serde_json::{Value, json};
 
 use super::CommandSpec;
-use crate::params::bad;
+use crate::cut_face::NOT_KEPT;
+use crate::params::{bad, vec3};
 use crate::schema::named_selection::{
     SelectionApplied, SelectionApplyParams, SelectionDeleteParams, SelectionDeleted, SelectionListParams, SelectionListResult, SelectionRenameParams,
     SelectionRenamed, SelectionSaveParams, SelectionSaved, SelectionUpdateParams,
@@ -85,7 +86,8 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
             .collect(),
     };
     if items.is_empty() {
-        return Err(bad(cmd, "nothing to keep: select something first, or give `items`"));
+        let cut = p.get("items").is_none() && s.selection.iter().any(|x| x.cut().is_some());
+        return Err(bad(cmd, if cut { NOT_KEPT } else { "nothing to keep: select something first, or give `items`" }));
     }
     if items.len() > MAX_ITEMS {
         return Err(bad(cmd, format!("a named selection holds at most {MAX_ITEMS} items")));
@@ -94,7 +96,52 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
         held_by_a_file(it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
     let items = items.into_iter().map(|it| completed(s, it, cmd)).collect::<Result<Vec<_>>>()?;
+    for (k, it) in items.iter().enumerate() {
+        selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
+    }
+    // An item given twice is kept once, as `select.set` selects it once (#41338).
+    let mut listed = std::collections::HashSet::new();
+    let items = items.into_iter().filter(|it| listed.insert(selected_as(s, it))).collect();
     Ok(with_references(s, items))
+}
+
+/// What `select.set` makes of an item, as text to compare items by; the item itself where it makes
+/// nothing of it (one marked `gone`, whose body's name another body may have now).
+fn selected_as(s: &Session, item: &Value) -> String {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return item.to_string();
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+    }
+    super::edit::selection_item(s, probe).ok().and_then(|sel| serde_json::to_string(&sel).ok()).unwrap_or_else(|| item.to_string())
+}
+
+/// An item is kept only when `select.set` would take it now, so applying the selection later does
+/// not skip it for what was wrong when it was saved: a type that is no item, a body that is not
+/// there, a placement that is not there, a drawing object that is not in the drawing open. An
+/// item an earlier apply marked `gone` is kept as it is.
+fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+        o.remove("gone");
+    }
+    match super::edit::selection_item(s, probe).map_err(|e| e.to_string())? {
+        Sel::Occurrence { path } => s.occurrence_bodies(&path, true).map(|_| ()).map_err(|e| e.to_string()),
+        // Only an object of the drawing open is one `select.set` takes.
+        Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
+        Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
+        Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => Err(NOT_KEPT.to_string()),
+        other => match other.body_name() {
+            Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
+            _ => Ok(()),
+        },
+    }
 }
 
 /// How deep an item's values may nest: a selection item nests 3 deep, and a design file holds
@@ -154,10 +201,11 @@ fn with_references(s: &Session, items: Vec<Value>) -> Vec<Value> {
             };
             let Some(b) = it.get(body_key).and_then(Value::as_str).and_then(|b| state.body(b)) else { return it };
             let index = it.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-            let name = match (kind, index) {
-                _ if b.body.is_mesh() || it.get("point").is_none() || it.get("name").is_some() => None,
-                ("face", Some(i)) => solidcraft_doc::naming::face_names(b).get(i).cloned(),
-                ("edge", Some(i)) => solidcraft_doc::naming::edge_names(b).get(i).cloned(),
+            let name = match (kind, index, it.get("point")) {
+                (_, _, None) => None,
+                _ if b.body.is_mesh() || it.get("name").is_some() => None,
+                ("face", Some(i), Some(p)) => vec3(p).and_then(|p| b.picked_face_name(i, p)),
+                ("edge", Some(i), Some(p)) => vec3(p).and_then(|p| b.picked_edge_name(i, p)),
                 _ => None,
             };
             if let Some(o) = it.as_object_mut() {
@@ -208,6 +256,60 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
         let point = solidcraft_doc::naming::find_edge(b, name, near).ok()?;
         Some(json!({"type": "edge", "body": body_name, "point": point}))
     }
+}
+
+/// Whether a saved item names a timeline feature (a feature, or a construction plane, point or
+/// axis picked with its feature id) that is no longer in the design.
+fn feature_is_gone(s: &Session, it: &Value) -> bool {
+    let id = match it.get("type").and_then(Value::as_str) {
+        Some("feature") => it.get("id"),
+        Some("plane" | "construction_point" | "axis") => it.get("feature"),
+        _ => None,
+    };
+    id.and_then(Value::as_u64).is_some_and(|id| s.doc.feature(id).is_none())
+}
+
+impl Session {
+    /// Selections that can name STEP faces. A mixed selection is never exported in part.
+    pub fn named_face_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
+        self.doc
+            .named_selections
+            .iter()
+            .filter(|group| !group.items.is_empty() && group.items.iter().all(|item| item.get("type").and_then(Value::as_str) == Some("face")))
+    }
+}
+
+/// Resolve the same references as Apply, without changing the live selection. Read the
+/// current persistent name after resolution: a rebuild may have renumbered the faces.
+pub(super) fn step_face_names(s: &Session, bodies: &[String], names: &mut solidcraft_io::StepFaceNames) -> Result<()> {
+    let cmd = "file.export_step";
+    let state = s.world_state()?;
+    let mut any = false;
+    for group in s.named_face_selections() {
+        for item in &group.items {
+            let missing = || bad(cmd, format!("a face in named selection `{}` is missing or is not a solid face. Update the selection", group.name));
+            let body = item.get("body").and_then(Value::as_str).ok_or_else(missing)?;
+            if !bodies.is_empty() && !bodies.iter().any(|b| b == body) {
+                continue;
+            }
+            let placed = state.body(body).filter(|b| !b.body.is_mesh()).ok_or_else(missing)?;
+            let face = found(&state, item.clone()).ok_or_else(missing)?;
+            let index = face.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(missing)?;
+            let refs = solidcraft_doc::naming::face_names(placed);
+            let reference = refs.get(index).ok_or_else(missing)?;
+            let by_face = names.entry(body.to_owned()).or_default();
+            if let Some(other) = by_face.insert(reference.clone(), group.name.clone())
+                && other != group.name
+            {
+                return Err(bad(cmd, format!("face {reference} on {body} has two STEP names, `{other}` and `{}`. Choose one name", group.name)));
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return Err(bad(cmd, "no named selection of faces on the bodies to export"));
+    }
+    Ok(())
 }
 
 /// What the items are, in words: "3 components, 2 bodies, 1 face".
@@ -291,13 +393,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.apply";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let items = s.doc.named_selections.get(index_of(s, name, cmd)?).map(|x| x.items.clone()).unwrap_or_default();
-    s.selection.clear();
+    s.clear_selection();
     // One item at a time, so an item that is gone (a deleted body or placement, a face an edit
     // removed) is skipped and the rest are still selected.
     let state = s.world_state()?;
     let mut skipped = 0;
     for it in items {
-        let picked = found(&state, it).map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
+        let picked = (if feature_is_gone(s, &it) { None } else { found(&state, it) })
+            .map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
         if !matches!(picked, Some(Ok(_))) {
             skipped += 1;
         }
@@ -359,4 +462,39 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn list(s: &mut Session, _p: &Value) -> Result<Value> {
     reply("named_selection.list", SelectionListResult { selections: s.doc.named_selections.clone(), param_warnings: Vec::new() })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// #41338: an item given twice was kept twice and counted as two. It is kept once, in the
+    /// order given, however it is written; two bodies, or a body and its face, stay two items.
+    #[test]
+    fn an_item_given_twice_is_kept_once() {
+        let mut s = Session::default();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": name}))
+                .unwrap();
+        }
+        let body = |name: &str| json!({"type": "body", "name": name});
+        let face = json!({"type": "face", "body": "A", "index": 0});
+        for (items, kept) in [
+            (json!([body("A"), body("A")]), vec!["body"]),
+            (json!([body("B"), body("A"), body("B")]), vec!["body", "body"]),
+            (json!([face, body("A"), face]), vec!["face", "body"]),
+        ] {
+            let saved = s.execute("named_selection.save", &json!({"items": items})).unwrap();
+            assert_eq!(saved["count"], kept.len(), "{items}: {saved}");
+            let stored = s.doc.named_selections.last().unwrap().items.clone();
+            assert_eq!(stored.iter().map(|it| it["type"].as_str().unwrap()).collect::<Vec<_>>(), kept, "{items}");
+            assert_eq!(stored[0]["type"], items[0]["type"], "{items}: the first stays first");
+            let applied = s.execute("named_selection.apply", &json!({"selection": saved["selection"]})).unwrap();
+            assert_eq!((&applied["selected"], &applied["skipped"]), (&json!(kept.len()), &json!(0)), "{items}: {applied}");
+        }
+        let updated = s.execute("named_selection.update", &json!({"selection": s.doc.named_selections[0].name, "items": [body("B"), body("B")]}));
+        assert_eq!(updated.unwrap()["count"], 1);
+    }
 }

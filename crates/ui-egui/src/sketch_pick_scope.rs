@@ -61,9 +61,12 @@ pub(crate) fn inside(app: &SolveApp, hit: &Hit) -> bool {
         | Hit::Face { .. }
         | Hit::Plane { .. }
         | Hit::ConstructionPoint { .. }
+        | Hit::CutFace { .. }
+        | Hit::CutEdge { .. }
+        | Hit::CutVertex { .. }
         | Hit::PointCloudPoint { .. } => false,
         // The handles of a dialog that is open; `applies` leaves those dialogs alone anyway.
-        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => true,
+        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. } => true,
     }
 }
 

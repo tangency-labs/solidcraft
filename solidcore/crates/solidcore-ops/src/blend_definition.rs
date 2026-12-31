@@ -6,6 +6,7 @@
 use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::convert::{
     adopt_definitions, adopt_unchecked_definitions, face_definition, offset_record_bound,
+    offset_record_bound_as_read,
 };
 use solidcore::{Brep, SolidError};
 use solidcore_record::brep::blend::{BlendDefinition, OffsetDefinitionRecord};
@@ -82,6 +83,28 @@ pub fn offset_bound(
     })
 }
 
+/// The bound to write for the offset face `definition` whose net goes to a record as `net`,
+/// through arrays that carry a rational net's points divided by their weights: one that holds for
+/// the numbers a reader of them has (`offset_record_bound_as_read`).
+///
+/// # Errors
+///
+/// [`Error::Argument`] for a net that is no spline; [`Error::Cancelled`].
+pub fn offset_bound_as_read(
+    definition: &OffsetDefinitionRecord,
+    net: &solidcore_record::brep::Surface,
+) -> Result<f64> {
+    let net = solidcore_convert::blend::net(net).ok_or(Error::Argument)?;
+    let solidcore::surface::procedural_blend::record::FaceDefinition::Offset(definition) =
+        solidcore_convert::blend::blend(&BlendDefinition::Offset(Box::new(definition.clone())))
+    else {
+        return Err(Error::Argument);
+    };
+    crate::session::run("offset_bound_as_read", |k| {
+        offset_record_bound_as_read(k, &definition, &net)
+    })
+}
+
 /// [`adopt`] for faces built with "Certify geometry" off: a procedural blend is given its
 /// definition with its stated bound, marked and never refused for want of a proof
 /// (`adopt_unchecked_definitions`); any other definition as [`adopt`] gives it.
@@ -121,7 +144,7 @@ impl crate::session::Answer for Vec<(usize, FaceProof)> {}
 /// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off;
 /// or a weld bead's face in a shaped end's zone, whose bound is stated, never proved
 /// ([`is_unproved_bead`]).
-fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
+pub(crate) fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
             s.kind(),

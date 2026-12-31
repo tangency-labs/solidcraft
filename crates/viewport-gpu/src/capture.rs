@@ -14,26 +14,52 @@ use std::sync::{Arc, Mutex};
 
 use cad_values::Vec3;
 use solidcraft_viewport::hatch::Hatch;
-use solidcraft_viewport::surface::OpaqueSurface;
-use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, UpAxis};
+use solidcraft_viewport::surface::{OpaqueSurface, is_brushed};
+use solidcraft_viewport::{AnalysisMode, Camera, Rgb, SECTION_CAP, Scene, SceneMesh, Turn, UpAxis};
 
 use crate::view::{AccessMap, DrawStats, Frame, GpuScene, GpuTarget, Material, Palette, PaletteIndex, Renderer, analysis_colors, analysis_uniform};
 use crate::{GpuError, Result, caught, error_scopes};
 
 /// A finish's key: the parameters a palette entry's finish is matched by, so the same finish
 /// takes the same entry and another one takes an entry of its own.
-type FinishKey = (u64, u64, u64);
+type FinishKey = ([u64; 3], Option<([u64; 6], bool)>);
 
-/// The key a surface's finish is matched by.
-fn finish_key(surface: &OpaqueSurface) -> FinishKey {
-    (surface.metallic().to_bits(), surface.roughness().to_bits(), surface.dielectric_ior().to_bits())
+/// A face's finish and, where it is brushed, the axis it is turned about.
+type Finish<'a> = (&'a OpaqueSurface, Option<Turn>);
+
+/// The key a finish is matched by.
+fn finish_key((surface, turn): Finish) -> FinishKey {
+    let turn = turn.map(|t| ([t.at.x, t.at.y, t.at.z, t.along.x, t.along.y, t.along.z].map(f64::to_bits), t.sphere));
+    ([surface.metallic(), surface.roughness(), surface.dielectric_ior()].map(f64::to_bits), turn)
+}
+
+/// The finish as a palette entry carries it.
+fn material((surface, turn): Finish) -> Material {
+    Material { turn: turn.map(|t| [t.at.to_f32(), t.along.to_f32()]), sphere: turn.is_some_and(|t| t.sphere), ..Material::of(surface) }
+}
+
+/// The axis `m`'s face `face` is turned about, when its finish `surface` is a brushed one.
+fn turn_of(turns: &HashMap<u32, Turn>, face: Option<u32>, surface: &OpaqueSurface) -> Option<Turn> {
+    is_brushed(surface.metallic(), surface.roughness()).then(|| turns.get(&face?).copied()).flatten()
 }
 
 /// The colour format pictures are drawn in: sRGB bytes as they are, like the viewport's usual
 /// (non-sRGB) target.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Samples per pixel (MSAA), as the desktop viewport's default; 1 where the device has no 4×.
+/// Samples per pixel (MSAA) on a software adapter, as the desktop viewport's default; 1 where
+/// the device has no 4×.
 pub const SAMPLES: u32 = 4;
+/// Samples per pixel (MSAA) a hardware adapter draws pictures with: the most of these it has.
+/// Pictures are drawn once, not every frame, so they take the best anti-aliasing the device
+/// offers, whatever the viewport's own Anti-aliasing setting (posts and docs use them).
+pub const BEST_SAMPLES: [u32; 3] = [8, 4, 2];
+/// How many times the picture's pixels each way a hardware adapter draws it before filtering it
+/// down (the viewport's Supersampling, [`Frame::ssaa`]); 1 on a software adapter, where it would
+/// make every agent screenshot about four times slower. A scene's own
+/// [`Scene::supersample`] overrides it.
+pub const SUPERSAMPLE: u32 = 2;
+/// The largest supersampling factor a picture takes ([`Scene::supersample`]).
+pub const MAX_SUPERSAMPLE: u32 = 2;
 /// The largest picture side (pixels); the device's texture limit may lower it.
 pub const MAX_SIDE: u32 = 8192;
 /// The background of a scene without one of its own: the light theme's viewport gradient.
@@ -48,6 +74,8 @@ pub struct Capturer {
     /// The adapter is a GPU driver running on the CPU (llvmpipe, lavapipe, WARP).
     software: bool,
     samples: u32,
+    /// Supersampling factor of single pictures whose scene doesn't say ([`SUPERSAMPLE`]).
+    supersample: u32,
     /// The depth format: 32-bit float (reversed depth) where the device has it ([`crate::depth_format`]).
     depth: wgpu::TextureFormat,
     max_side: u32,
@@ -88,7 +116,21 @@ impl Capturer {
     /// As [`Capturer::new`], drawing with the depth format `depth` (with a stencil): the fallback
     /// `Depth24PlusStencil8` on a device that has a float one too, to compare the two.
     pub fn with_depth(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, depth: wgpu::TextureFormat) -> Result<Self> {
-        Self::with_samples(adapter, device, queue, depth, SAMPLES)
+        let flags = |f: wgpu::TextureFormat| adapter.get_texture_format_features(f).flags;
+        let supported = |n: u32| flags(FORMAT).sample_count_supported(n) && flags(depth).sample_count_supported(n);
+        let samples = best_samples(adapter.get_info().device_type == wgpu::DeviceType::Cpu, supported);
+        // A device can list a count for the picture's formats and still refuse a pipeline at it
+        // (an AMD Radeon iGPU on Vulkan refuses 8x): then the next count down, as the viewport
+        // falls back, down to 4x and then none.
+        let mut tried = samples;
+        let mut result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, samples);
+        for fallback in [SAMPLES, 1].into_iter().filter(|&n| n < samples) {
+            let Err(GpuError::Pipeline(e)) = &result else { break };
+            log::info!("pictures are drawn at {fallback}x: the device refused {tried}x ({e})");
+            tried = fallback;
+            result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, fallback);
+        }
+        result
     }
 
     /// As [`Capturer::with_depth`], with `samples` per pixel (1: no multisampling, as a device or
@@ -106,6 +148,7 @@ impl Capturer {
             adapter: adapter.get_info().name,
             software: adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             samples,
+            supersample: if adapter.get_info().device_type == wgpu::DeviceType::Cpu { 1 } else { SUPERSAMPLE },
             depth,
             max_side,
             state: Mutex::new(State {
@@ -207,6 +250,21 @@ impl Capturer {
         self.samples
     }
 
+    /// How many times its pixels each way a single picture whose scene doesn't say
+    /// ([`Scene::supersample`]) is drawn before it is filtered down (1: not supersampled).
+    /// Within the device's texture limit and memory budget, as the viewport's Supersampling: a
+    /// picture too large for it is drawn at its own size. Capture sequences (videos) are not
+    /// supersampled.
+    pub fn supersample(&self) -> u32 {
+        self.supersample
+    }
+
+    /// The supersampling factor `scene` is drawn with: its own, within 1 to [`MAX_SUPERSAMPLE`],
+    /// else [`Capturer::supersample`].
+    pub fn supersample_of(&self, scene: &Scene) -> u32 {
+        scene.supersample.map_or(self.supersample, |f| f.clamp(1, MAX_SUPERSAMPLE))
+    }
+
     /// `scene` seen by `cam`, `width` × `height` pixels: straight RGBA, rows top to bottom.
     pub fn rgba(&self, scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Vec<u8>> {
         self.rgba_highlighted(scene, None, cam, width, height)
@@ -258,6 +316,8 @@ impl Capturer {
         };
         let mut frame = frame(scene, cam, [width, height], state.key, access);
         frame.ao_radius = ao_radius;
+        // Drawn larger and filtered down, as the viewport's Supersampling draws its frame.
+        frame.ssaa = self.supersample_of(scene) as f32;
         // Always a highlight scene of the picture's own, empty without one: the renderer keeps
         // its last highlight scene while the slot is empty (as the viewport does until the next
         // is built), so the previous picture's highlight would show in this one.
@@ -581,6 +641,16 @@ impl Drop for CaptureSequence {
     }
 }
 
+/// The samples per pixel pictures are drawn with: [`SAMPLES`] on a software adapter (as the
+/// viewport's default), else the most of [`BEST_SAMPLES`] the device draws (`supported`); 1 when
+/// it draws none of them.
+fn best_samples(software: bool, supported: impl Fn(u32) -> bool) -> u32 {
+    if software {
+        return if supported(SAMPLES) { SAMPLES } else { 1 };
+    }
+    BEST_SAMPLES.into_iter().find(|&n| supported(n)).unwrap_or(1)
+}
+
 /// What a picture asked of a closed capturer fails with ([`Capturer::close`]).
 fn closed() -> GpuError {
     GpuError::Render("the GPU device for pictures is closed".into())
@@ -684,10 +754,15 @@ fn palette_colour(m: &SceneMesh, c: Rgb) -> [u8; 4] {
     [c.0, c.1, c.2, (m.alpha() * 255.0).round().clamp(0.0, 255.0) as u8]
 }
 
-/// The slots a body is drawn in: its own colour and finish, and each of its faces' own.
-fn slots(m: &SceneMesh) -> Vec<([u8; 4], Option<&OpaqueSurface>)> {
-    std::iter::once((palette_colour(m, m.color), m.finish.as_ref()))
-        .chain(m.face_colors.iter().map(|(_, c, s)| (palette_colour(m, *c), s.as_ref())))
+/// The slots a body is drawn in: its own colour and finish, each of its faces' own, and each
+/// turned face's with its axis.
+fn slots<'a>(m: &'a SceneMesh) -> Vec<([u8; 4], Option<Finish<'a>>)> {
+    let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
+    let own: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+    let slot = |face: Option<u32>, c: Rgb, s: Option<&'a OpaqueSurface>| (palette_colour(m, c), s.map(|s| (s, turn_of(&turns, face, s))));
+    std::iter::once(slot(None, m.color, m.finish.as_ref()))
+        .chain(m.face_colors.iter().map(|(f, c, s)| slot(Some(*f), *c, s.as_ref())))
+        .chain(m.turns.iter().filter(|(f, _)| !own.contains_key(f)).map(|(f, _)| slot(Some(*f), m.color, m.finish.as_ref())))
         .collect()
 }
 
@@ -697,7 +772,9 @@ fn frame(scene: &Scene, cam: &Camera, [width, height]: [u32; 2], key: u64, acces
     frame_with_slot(scene, cam, [width, height], key, Arc::new(Mutex::new(Some(scene_geometry(scene)))), access)
 }
 
-fn frame_with_slot(
+/// Build a camera frame using the caller's upload slot so a model view can navigate
+/// a captured scene without rebuilding its geometry each time.
+pub fn frame_with_slot(
     scene: &Scene,
     cam: &Camera,
     [width, height]: [u32; 2],
@@ -717,6 +794,8 @@ fn frame_with_slot(
         slot,
         sketch_key: 0,
         sketch_slot: empty(),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: key,
         hl_slot: Arc::new(Mutex::new(Some(Default::default()))),
         pv_key: 0,
@@ -778,7 +857,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
     let mut stable: Vec<[u8; 4]> = Vec::new();
     let mut hatches: Vec<(PaletteIndex, Hatch, u32)> = Vec::new();
     // The finishes the stable entries carry.
-    let mut finishes: Vec<(PaletteIndex, &OpaqueSurface)> = Vec::new();
+    let mut finishes: Vec<(PaletteIndex, Finish)> = Vec::new();
     if by_part {
         for m in &scene.meshes {
             let slot = slot_of(m.motion_slot);
@@ -807,7 +886,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         }
     }
     for (i, surface) in finishes {
-        palette.set_material(i, Material::of(surface));
+        palette.set_material(i, material(surface));
     }
     let mut sc = GpuScene::with_palette(palette);
     // The entries the colours with a finish take: the same colour and finish share one.
@@ -817,9 +896,12 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         // Each face with a look of its own: its colour and its finish (a face without one takes
         // the body's).
         let faces: HashMap<u32, (Rgb, Option<&OpaqueSurface>)> = m.face_colors.iter().map(|(f, c, s)| (*f, (*c, s.as_ref()))).collect();
+        let turns: HashMap<u32, Turn> = m.turns.iter().copied().collect();
         let mesh = &m.mesh;
         for (ti, t) in mesh.triangles.iter().enumerate() {
-            let (colour, finish) = mesh.tri_face.get(ti).copied().and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let face = mesh.tri_face.get(ti).copied();
+            let (colour, finish) = face.and_then(|f| faces.get(&f).copied()).unwrap_or((m.color, m.finish.as_ref()));
+            let finish = finish.map(|s| (s, turn_of(&turns, face, s)));
             let rgba = palette_colour(m, colour);
             let key = (rgba, finish.map(finish_key), slot);
             let col = match own.get(mi).and_then(|o| o.get(&key)) {
@@ -834,7 +916,7 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
                             let i = palette.own_entry(rgba);
                             match i {
                                 Some(i) => {
-                                    palette.set_material(i, Material::of(surface));
+                                    palette.set_material(i, material(surface));
                                     if slot != crate::view::UNMOVED_SLOT {
                                         palette.set_motion(i, slot);
                                     }
@@ -886,6 +968,15 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
         let slot = slot_of(l.motion_slot);
         let rgba = [l.color.0, l.color.1, l.color.2, alpha(l.alpha)];
         let col = if slot != crate::view::UNMOVED_SLOT { Arc::make_mut(&mut sc.palette).intern_moved(rgba, slot) } else { sc.color(rgba) };
+        // An edge of a solid body: left out where the body hides it.
+        if let Some(sides) = &l.sides {
+            Arc::make_mut(&mut sc.palette).set_solid(col, true);
+            let word = crate::view::sided_width(sides, true);
+            for w in l.points.windows(2) {
+                sc.lifted_line_word(w[0].to_f32(), w[1].to_f32(), col, word);
+            }
+            continue;
+        }
         for w in l.points.windows(2) {
             sc.line(w[0].to_f32(), w[1].to_f32(), col, l.width as f32, l.on_top);
         }
@@ -1048,6 +1139,7 @@ mod tests {
             color: Rgb(200, 30, 30),
             face_colors: Vec::new(),
             finish: None,
+            turns: Vec::new(),
             opacity,
             shown: 1.0,
             closed: true,
@@ -1072,6 +1164,109 @@ mod tests {
         assert_eq!(color(&almost, &almost.tris).map(|c| c[3]), Some(255));
         let trace = geometry(0.0);
         assert_eq!(color(&trace, &trace.glass).map(|c| c[3]), Some(13), "0.05 of 255");
+    }
+
+    /// Pictures take the best anti-aliasing the device draws: up to 8x on a hardware adapter,
+    /// whatever the viewport's setting, and the viewport's default 4x on a software one (agent
+    /// screenshots stay as fast as before); 1 only when the device multisamples none of them.
+    #[test]
+    fn pictures_take_the_most_samples_the_device_draws() {
+        let only = |counts: &'static [u32]| move |n: u32| counts.contains(&n);
+        assert_eq!(best_samples(false, only(&[1, 2, 4, 8])), 8);
+        assert_eq!(best_samples(false, only(&[1, 4])), 4, "a device without 8x");
+        assert_eq!(best_samples(false, only(&[1, 2])), 2);
+        assert_eq!(best_samples(false, only(&[1])), 1);
+        assert_eq!(best_samples(true, only(&[1, 2, 4, 8])), SAMPLES, "a software adapter keeps 4x");
+        assert_eq!(best_samples(true, only(&[1])), 1);
+    }
+
+    /// A brushed face's palette entry carries the axis it is turned about (#29067), also when the
+    /// section is hatched by part; faces about one axis share an entry, and a finish that is not
+    /// brushed has no axis.
+    #[test]
+    fn a_brushed_face_is_drawn_about_its_turn_axis() {
+        let mut mesh = Mesh::default();
+        for f in 0..4u32 {
+            let at = mesh.positions.len() as u32;
+            mesh.positions.extend([Vec3::ZERO, Vec3::X, Vec3::Y]);
+            mesh.normals.extend([Vec3::Z; 3]);
+            mesh.triangles.push([at, at + 1, at + 2]);
+            mesh.tri_face.push(f);
+        }
+        let mesh = Arc::new(mesh);
+        let steel = |roughness: f64| OpaqueSurface::new(Vec3::new(0.5, 0.5, 0.5), 1.0, roughness, 1.5).unwrap();
+        let ball = Turn { at: Vec3::new(1.0, 2.0, 3.0), along: Vec3::Z, sphere: true };
+        let lug = Turn { at: Vec3::ZERO, along: Vec3::X, sphere: false };
+        let body = |roughness: f64| SceneMesh {
+            finish: Some(steel(roughness)),
+            turns: vec![(0, ball), (1, lug), (2, lug)],
+            ..SceneMesh::solid(mesh.clone(), Rgb(90, 90, 90))
+        };
+        let turns = |m: SceneMesh, by_part: bool| {
+            let mut scene = Scene { meshes: vec![m], ..Default::default() };
+            if by_part {
+                scene.part_hatch = Some([Rgb(0, 0, 0); solidcraft_viewport::hatch::HATCH_COLOURS]);
+                scene.clip = vec![(Vec3::X, 10.0)];
+            }
+            let palette = scene_geometry(&scene).palette;
+            palette.materials().iter().filter(|m| m.pbr).map(|m| (m.turn, m.sphere)).collect::<Vec<_>>()
+        };
+        for by_part in [false, true] {
+            let mut drawn = turns(body(0.4), by_part);
+            drawn.sort_by_key(|(turn, sphere)| (turn.is_none(), !sphere));
+            let want = [(Some([[1.0, 2.0, 3.0], [0.0, 0.0, 1.0]]), true), (Some([[0.0; 3], [1.0, 0.0, 0.0]]), false), (None, false)];
+            assert_eq!(drawn, want, "hatched by part: {by_part}");
+            assert_eq!(turns(body(0.1), by_part), [(None, false)], "a polished body has no grooves");
+        }
+    }
+
+    /// Pictures are supersampled 2x on a hardware adapter and not on a software one, unless the
+    /// scene says (kept within 1 to 2); a supersampled picture comes back at the size asked for,
+    /// its edges blended.
+    #[test]
+    fn a_scene_chooses_its_supersampling_and_the_adapter_the_default() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let start = if capturer.renderer() == "gpu-software" { 1 } else { SUPERSAMPLE };
+        assert_eq!(capturer.supersample(), start);
+        let with = |f: Option<u32>| Scene { supersample: f, ..Default::default() };
+        assert_eq!(capturer.supersample_of(&with(None)), start);
+        assert_eq!(capturer.supersample_of(&with(Some(1))), 1);
+        assert_eq!(capturer.supersample_of(&with(Some(2))), 2);
+        assert_eq!(capturer.supersample_of(&with(Some(0))), 1);
+        assert_eq!(capturer.supersample_of(&with(Some(9))), MAX_SUPERSAMPLE);
+        // A triangle's slanted edges: drawn 2x and filtered down, more of their pixels are
+        // partly covered (more distinct shades) than drawn at 1x.
+        let triangle = |f: u32| {
+            let scene = Scene {
+                meshes: vec![SceneMesh {
+                    mesh: sheet(),
+                    color: Rgb(30, 30, 200),
+                    face_colors: Vec::new(),
+                    finish: None,
+                    turns: Vec::new(),
+                    opacity: 1.0,
+                    shown: 1.0,
+                    closed: false,
+                    hatch: Default::default(),
+                    values: None,
+                    motion_slot: 0,
+                }],
+                radius: 2.0,
+                supersample: Some(f),
+                ..Default::default()
+            };
+            let cam = Camera { target: Vec3::new(0.0, 0.0, 0.0), distance: 6.0, ..Camera::default() };
+            capturer.rgba(&scene, &cam, 64, 48).unwrap()
+        };
+        let (one, two) = (triangle(1), triangle(2));
+        assert_eq!(two.len(), 64 * 48 * 4, "drawn larger, returned at the size asked for");
+        let shades = |rgba: &[u8]| rgba.chunks(4).map(|p| (p[0], p[1], p[2])).collect::<std::collections::HashSet<_>>().len();
+        assert_ne!(one, two, "supersampling changes the picture");
+        assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
     }
 
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
@@ -1460,7 +1655,9 @@ mod tests {
             slotted(&unslotted, &|k, p| if k == 0 { red_moves(p) } else { blue_moves(p) }, &|k, n| if k == 0 { tilt(n) } else { n }),
             none(),
         );
-        assert!(reds(&expected) > 50 && blues(&expected) > 50, "both bodies show where they are moved to");
+        // Each body is about 55 to 75 px of its colour: 30 tells a body that is drawn from one that is not. (Its edge line takes
+        // more of the face where edges draw whole over it on Metal, which left 50 of 56 blue.)
+        assert!(reds(&expected) > 30 && blues(&expected) > 30, "both bodies show where they are moved to");
         // Built where they are, and moved by their slots' motions.
         let both = crate::view::Motions::new([(3, red_rows), (5, blue_rows)]);
         let moved = picture(2, slotted(&built, &still, &still), both);
@@ -1468,13 +1665,71 @@ mod tests {
         assert!(off <= 8, "{off} pixels differ from the bodies built where their motions move them");
         // The same scene, a motion for blue alone: red is where it was built, outside the view.
         let only_blue = picture(2, slotted(&built, &still, &still), crate::view::Motions::new([(5, blue_rows)]));
-        assert!(reds(&only_blue) == 0 && blues(&only_blue) > 50, "a slot without a motion leaves its body where it was built");
+        assert!(reds(&only_blue) == 0 && blues(&only_blue) > 30, "a slot without a motion leaves its body where it was built");
         // No motions: blue where it was built too.
         let unmoved = picture(2, slotted(&built, &still, &still), none());
         let as_built = picture(3, slotted(&unslotted, &still, &still), none());
-        assert!(reds(&unmoved) == 0 && blues(&unmoved) > 50);
+        assert!(reds(&unmoved) == 0 && blues(&unmoved) > 30);
         assert_eq!(differ(&as_built, &unmoved), 0, "a frame without motions draws every body where it was built");
         assert!(differ(&unmoved, &only_blue) > 20, "the motion shows");
+    }
+
+    /// A picture laid on a body (a weld bead's texture, [`crate::view::GpuImage::moved_by`]) moves
+    /// with it: where the frame's motion moves the body, the picture covers it as it covers the
+    /// body built there, and none of it stays where the body was. A picture that names no motion
+    /// stays where it is.
+    #[test]
+    fn a_picture_on_a_body_is_drawn_where_its_motion_moves_it() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let red = [200, 30, 30, 255];
+        // Built below the middle of the view, and moved up and to the side of it.
+        let at = [-0.6, 0.0, -1.0];
+        let shift = [1.0, 0.0, 1.6];
+        let there = |p: [f32; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+        let motion: crate::view::MotionRows = [[1.0, 0.0, 0.0, shift[0]], [0.0, 1.0, 0.0, shift[1]], [0.0, 0.0, 1.0, shift[2]]];
+        // The body in green all over: its picture's four pixels are.
+        let textured = |put: &dyn Fn([f32; 3]) -> [f32; 3], slot: u32, picture_slot: u32| {
+            let scene = slotted(&[(at, red, slot)], &|_, p| put(p), &|_, n| n);
+            let corners = [[-1.0, 0.0, -0.5], [0.2, 0.0, -0.5], [-0.4, 0.0, 0.6]].map(|p: [f32; 3]| put([p[0] + at[0], p[1] + at[1], p[2] + at[2]]));
+            if let Some(sc) = scene.lock().unwrap().as_mut() {
+                sc.images.push(crate::view::GpuImage {
+                    id: 9,
+                    version: 1,
+                    size: [2, 2],
+                    rgba: Arc::new([0, 200, 0, 255].repeat(4)),
+                    corners: [[0.0; 3]; 4],
+                    opacity: 1.0,
+                    region: Some(Arc::new(vec![corners.map(|[x, y, z]| [x, y, z, 0.5, 0.5])])),
+                    moved_by: vec![picture_slot],
+                    tiled: true,
+                });
+            }
+            scene
+        };
+        let cam = Camera { distance: 6.0, ..Camera::default() };
+        let size = [64, 64];
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut picture = |key: u64, slot: crate::view::SceneSlot, motions: crate::view::Motions| {
+            let mut f = frame(&Scene::default(), &cam, size, key, None);
+            f.slot = slot;
+            f.motions = motions;
+            capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0
+        };
+        let count = |rgba: &[u8], over: usize, under: usize| rgba.chunks(4).filter(|p| p[over] > p[under].saturating_add(60)).count();
+        let greens = |rgba: &[u8]| count(rgba, 1, 0);
+        let reds = |rgba: &[u8]| count(rgba, 0, 1);
+        let moves = || crate::view::Motions::new([(3, motion)]);
+        let expected = picture(1, textured(&there, 0, 0), crate::view::Motions::default());
+        assert!(greens(&expected) > 50 && reds(&expected) == 0, "the picture covers the body built there");
+        let moved = picture(2, textured(&|p| p, 3, 3), moves());
+        let off = expected.chunks(4).zip(moved.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(off <= 4, "{off} pixels differ from the body and its picture built where the motion moves them");
+        let left = picture(3, textured(&|p| p, 3, 0), moves());
+        // (More than 30: the body's edge line draws whole over it on Metal, which leaves 50 of 56 red.)
+        assert!(reds(&left) > 30 && greens(&left) > 50, "a picture that names no motion stays where it was built");
     }
 
     /// A part drawn as placements of shared triangles moves with the motion its palette entry
@@ -1588,6 +1843,7 @@ mod tests {
             color: Rgb(200, 30, 30),
             face_colors: vec![(0, Rgb(0, 255, 0), None)],
             finish: None,
+            turns: Vec::new(),
             opacity: 0.5,
             shown: 1.0,
             closed: true,
@@ -1615,8 +1871,9 @@ mod tests {
         let shift = Vec3::new(0.6, 0.0, 0.3);
         let shifted = Arc::new(Mesh { positions: wide.positions.iter().map(|p| *p + shift).collect(), ..(*wide).clone() });
         let cam = Camera { distance: 6.0, ..Camera::default() };
-        let expected =
-            capturer.rgba(&Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], ..Default::default() }, &cam, 64, 64).unwrap();
+        // At 1x supersampling, as sequence frames are drawn (a still is supersampled on hardware).
+        let still = Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], supersample: Some(1), ..Default::default() };
+        let expected = capturer.rgba(&still, &cam, 64, 64).unwrap();
         let mut base_mesh = SceneMesh::solid(wide, Rgb(200, 30, 30));
         base_mesh.motion_slot = 1;
         let base_scene = Scene { meshes: vec![base_mesh], ..Default::default() };

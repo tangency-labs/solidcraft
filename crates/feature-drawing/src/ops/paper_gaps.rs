@@ -18,6 +18,12 @@ pub fn centre_cross(centre: [f64; 2], radius: f64, overshoot: f64) -> Option<[[[
     crate::paper_gaps::centre_cross(centre, radius, overshoot)
 }
 
+/// [`centre_cross`] with each arm its own overshoot, by +x, +y, -x and -y: from the -x end to the +x
+/// end, then from -y to +y.
+pub fn centre_cross_ends(centre: [f64; 2], radius: f64, overshoot: [f64; 4]) -> Option<[[[f64; 2]; 2]; 2]> {
+    crate::paper_gaps::centre_cross_ends(centre, radius, overshoot)
+}
+
 /// Cut a straight paper stroke around line crossings and convex text boxes.
 ///
 /// # Errors
@@ -50,4 +56,12 @@ pub fn cut_arc(
 /// coincide.
 pub fn extend(a: [f64; 2], b: [f64; 2], overshoot: f64) -> crate::Result<([f64; 2], [f64; 2])> {
     crate::paper_gaps::extend(a, b, overshoot)
+}
+
+/// [`extend`] with its own overshoot past each end: past `a`, then past `b`.
+///
+/// # Errors
+/// As [`extend`], for either overshoot.
+pub fn extend_ends(a: [f64; 2], b: [f64; 2], overshoot: [f64; 2]) -> crate::Result<([f64; 2], [f64; 2])> {
+    crate::paper_gaps::extend_ends(a, b, overshoot)
 }

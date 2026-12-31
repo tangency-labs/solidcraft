@@ -6,6 +6,7 @@
 //! exactly, and only the band next to the boundary is irregular (cut-cell meshing).
 
 use crate::ring::Ring;
+use cad_geom::label_place::segment_meets_box_xy as segment_meets_box;
 
 use super::cdt;
 use super::motorcycle::Trace;
@@ -373,32 +374,6 @@ fn clear_cells(gx: &[f64], gy: &[f64], segs: &[([f64; 2], [f64; 2])], rects: &Re
         }
     }
     Some(keep)
-}
-
-/// Whether the segment `a`–`b` meets the closed box `lo`–`hi` (Liang–Barsky clipping).
-fn segment_meets_box(a: [f64; 2], b: [f64; 2], lo: [f64; 2], hi: [f64; 2]) -> bool {
-    let (mut t0, mut t1) = (0.0f64, 1.0f64);
-    for (((ad, bd), lod), hid) in a.into_iter().zip(b).zip(lo).zip(hi) {
-        let delta = bd - ad;
-        for (p, q) in [(-delta, ad - lod), (delta, hid - ad)] {
-            if p == 0.0 {
-                if q < 0.0 {
-                    return false;
-                }
-            } else {
-                let r = q / p;
-                if p < 0.0 {
-                    t0 = t0.max(r);
-                } else {
-                    t1 = t1.min(r);
-                }
-                if t0 > t1 {
-                    return false;
-                }
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]

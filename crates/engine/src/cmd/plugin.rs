@@ -216,6 +216,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Its entries resolve at once, as an inspected package's do.
         s.plugin_state.packages.insert(manifest.id.clone(), folder.to_string_lossy().into_owned());
+        // A failed run of what was installed before says nothing about this package.
+        s.plugin_state.run_failures.clear(&manifest.id);
     }
     let runtime = manifest.runtime.as_ref();
     let keys = |kind: craft_plugin::shader::ShaderKind| -> Vec<String> {
@@ -286,12 +288,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(guard) = &p.form_guard {
-        let entry = package
-            .manifest
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.entries.iter().find(|e| e.name == p.entry))
-            .ok_or_else(|| bad("plugin.run", "unknown entry"))?;
+        let entry = match package.manifest.runtime.as_ref() {
+            // A bad entry name is a bad parameter here, as it was before the entry's name was told.
+            Some(rt) => plugin::declared_entry(rt, &p.entry).map_err(|e| bad("plugin.run", e.to_string()))?,
+            None => return Err(bad("plugin.run", "the plugin has no runtime, so no entries to run")),
+        };
         let revision = s.design_revision();
         let errors = plugin::form_errors(s, &entry.input_schema, &p.params);
         let changed = guard.document_id != s.document_id || guard.revision != revision;
@@ -458,7 +459,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
+    let p: ImportParams = crate::schema::read("file.import", p)?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
         .ok_or_else(|| bad("file.import", "no installed, enabled importer plugin reads this file"))?;
@@ -578,7 +579,9 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
     let p: RemoveParams = serde_json::from_value(p.clone()).map_err(|e| bad("plugin.remove", e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        serde_json::to_value(plugin::remove(_s, &p.id, p.remove_user_data)?).map_err(|e| bad("plugin.remove", e.to_string()))
+        let removed = plugin::remove(_s, &p.id, p.remove_user_data)?;
+        _s.plugin_state.run_failures.clear(&p.id);
+        serde_json::to_value(removed).map_err(|e| bad("plugin.remove", e.to_string()))
     }
     #[cfg(target_arch = "wasm32")]
     {

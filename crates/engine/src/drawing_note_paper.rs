@@ -3,8 +3,9 @@
 //! with no alignment, saved before them, is centred as a block with its lines starting at its left edge),
 //! at its own cap height or a dimension's, set in the drawing's lettering by the dimension's text
 //! rule ([`Text::set`]), with its own line breaks, and broken between words to its wrap width when it
-//! sets one (#25829). A note that points at the model has a leader
-//! from where each thing it points at is now to its text, ending in a dimension's arrowhead, with a
+//! sets one (#25829), and all of it turned about the place by the note's rotation (#34834), its
+//! leaders' landings with it. A note that points at the model has a leader
+//! from where each thing it points at is now to its text, ending as its sheet's dimensions end, with a
 //! landing on the side of the text it comes from: drawn once on each side, where the other leaders
 //! from that side meet it. A lost reference has no leader; the text stays where it is. A note on a
 //! view is centred on the view, as the view's lines are, and the scene moves it to the view's
@@ -20,18 +21,18 @@ use solidcraft_feature_drawing::leader;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::HAlign;
 use solidcraft_geom::drawing_view::ViewFrame;
-use solidcraft_geom::paper::annotate::{LANDING_PER_LINE_WIDTH, Leader};
+use solidcraft_geom::paper::annotate::{EndStyle, LANDING_PER_LINE_WIDTH, Leader};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
 
-use crate::drawing_dimension_paper::{ARROW, GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, placed};
+use crate::drawing_dimension_paper::{GAP_MM, Layout, LineRole, OnPaper, TEXT_MM, Text, Turn, placed, terminator};
 
 /// `note`, reading `text` (its content with its fields read), at its place (from its sheet's corner,
 /// or from its view's centre as its view's lines are), in lines `line_mm` wide, a leader ending at
 /// each of `tips`, the ends it points at that are found: its group, and where its leaders, their
 /// arrowheads and its text's box sit.
-pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, lettering: &PaperFonts) -> OnPaper {
+pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, ends: EndStyle, lettering: &PaperFonts) -> OnPaper {
     let cap_mm = note.cap_mm.unwrap_or(TEXT_MM);
     let text = Text::set_within(Some(text), cap_mm, note.wrap_mm, lettering, &style(note));
     // A note is its text: one whose text can't be set draws nothing, leaders included, and says why,
@@ -40,15 +41,16 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, letterin
         let group = Group { object: note.id, kind: ObjectKind::Note, items: Vec::new() };
         return OnPaper { group, fonts: Vec::new(), why: text.why, pending: false, layout: Layout::default() };
     }
-    // The text's box stands from its place by the alignment, level with it; its leaders, its landings
-    // and its group are laid out from the box.
-    let centre = box_centre(note, text.half);
+    // The text's box stands from its place by the alignment, level with it or turned about it; its
+    // leaders, its landings and its group are laid out from the box.
+    let turn = Turn::of(note.rotation);
+    let (centre, dir) = (box_centre(note, text.half), turn.on(Vec2::X));
     let mut why = text.why;
     let (mut items, mut layout) = (Vec::new(), Layout::default());
     // Whether a leader has drawn the landing on the text's left and on its right.
     let mut landed = [false; 2];
     for tip in tips {
-        let Some(drawn) = leader(*tip, centre, text.half, line_mm, &mut landed) else {
+        let Some(drawn) = leader(*tip, centre, turn, text.half, line_mm, ends, &mut landed) else {
             why = why.or_else(|| Some("its leader ends too near its text to draw".to_string()));
             continue;
         };
@@ -59,9 +61,9 @@ pub fn note_group(note: &Note, text: &str, tips: &[Vec2], line_mm: f64, letterin
         items.extend(drawn);
     }
     if !text.runs.is_empty() {
-        layout.text_boxes.push(crate::drawing_dimension_paper::text_box(centre, Vec2::X, text.half));
+        layout.text_boxes.push(crate::drawing_dimension_paper::text_box(centre, dir, text.half));
     }
-    items.extend(placed(text.runs, text.half, cap_mm, centre, Vec2::X));
+    items.extend(placed(text.runs, text.half, cap_mm, centre, dir));
     OnPaper { group: Group { object: note.id, kind: ObjectKind::Note, items }, fonts: text.fonts, why, pending: text.pending, layout }
 }
 
@@ -97,7 +99,7 @@ fn style(note: &Note) -> TextStyle {
 }
 
 /// The middle of the box a text `half` in size takes round `note`'s place by its alignment: the box
-/// starts at the place for left, is centred on it, or ends at it for right. The one rule the group, its
+/// starts at the place for left, is centred on it, or ends at it for right, along the way it reads. The one rule the group, its
 /// leaders and [`text_box`] share.
 fn box_centre(note: &Note, half: Vec2) -> Vec2 {
     let reach = match note.align {
@@ -105,7 +107,8 @@ fn box_centre(note: &Note, half: Vec2) -> Vec2 {
         Some(HAlign::Centre) | None => 0.0,
         Some(HAlign::Right) => -half.x,
     };
-    Vec2::new(note.at[0] + reach, note.at[1])
+    let place = Vec2::new(note.at[0], note.at[1]);
+    place + Turn::of(note.rotation).on(Vec2::new(reach, 0.0))
 }
 
 /// The height of a view label's capitals for ISO drawings: the ISO 3098-2 height after a
@@ -132,35 +135,47 @@ pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -
     (OnPaper { group, fonts: text.fonts, why: text.why, pending: text.pending, layout: Layout::default() }, text.half)
 }
 
-/// The box `note`'s text, reading `text`, takes at its place by its alignment (from its sheet's corner, or from
+/// The upright box round `note`'s text, reading `text`, at its place by its alignment (from its sheet's corner, or from
 /// its view's centre), set in `lettering` as [`note_group`] sets it; None while it isn't set.
 pub fn text_box(note: &Note, text: &str, lettering: &PaperFonts) -> Option<Aabb2> {
     let set = Text::set_within(Some(text), note.cap_mm.unwrap_or(TEXT_MM), note.wrap_mm, lettering, &style(note));
     if set.runs.is_empty() {
         return None;
     }
-    let centre = box_centre(note, set.half);
-    Some(Aabb2 { min: centre - set.half, max: centre + set.half })
+    let dir = Turn::of(note.rotation).on(Vec2::X);
+    Some(crate::drawing_dimension_paper::text_box(box_centre(note, set.half), dir, set.half).into_iter().collect())
 }
 
-/// A leader from `tip` to the text `half` in size round `centre`. From beside the text it ends with a
+/// A leader from `tip` to the text `half` in size round `centre`, turned by `turn` about it: the sides
+/// and the landings below are the text's own. From beside the text it ends with a
 /// landing on the side it comes from, unless one is drawn there (`landed`, left then right): then it
 /// ends where that landing starts. From over or under it, where a landing would run back through it,
 /// straight to the nearer side. None when it is too short for its arrowhead.
-fn leader(tip: Vec2, centre: Vec2, half: Vec2, line_mm: f64, landed: &mut [bool; 2]) -> Option<Vec<Item>> {
+fn leader(tip: Vec2, centre: Vec2, turn: Turn, half: Vec2, line_mm: f64, ends: EndStyle, landed: &mut [bool; 2]) -> Option<Vec<Item>> {
+    let level = turn == Turn::default();
+    // The tip as the text sees it: laid out level round the same centre, and turned back on paper.
+    let seen = if level { tip } else { centre + turn.back(tip - centre) };
     let landing = LANDING_PER_LINE_WIDTH * line_mm;
     let beside = half.x + GAP_MM;
     let (left, right) = (centre.x - beside, centre.x + beside);
-    let (end, landing_mm) = if tip.x < left - landing {
+    let (end, landing_mm) = if seen.x < left - landing {
         (left - landing, Some(landing))
-    } else if tip.x > right + landing {
+    } else if seen.x > right + landing {
         (right + landing, Some(landing))
     } else {
-        (if tip.x < centre.x { left } else { right }, None)
+        (if seen.x < centre.x { left } else { right }, None)
     };
-    let side = landed.get_mut(usize::from(tip.x > centre.x))?;
+    let side = landed.get_mut(usize::from(seen.x > centre.x))?;
     let landing_mm = landing_mm.filter(|_| !*side);
-    let items = Leader { points: vec![tip, Vec2::new(end, centre.y)], landing_mm, terminator: ARROW, width_mm: line_mm }.items().ok()?;
+    // [`Leader`] draws its landing level, so a turned text's is its line's last piece.
+    let (points, level_landing) = if level {
+        (vec![tip, Vec2::new(end, centre.y)], landing_mm)
+    } else {
+        let on_paper = |x: f64| centre + turn.on(Vec2::new(x - centre.x, 0.0));
+        let way = if seen.x < centre.x { 1.0 } else { -1.0 };
+        (std::iter::once(tip).chain([Some(end), landing_mm.map(|mm| end + way * mm)].into_iter().flatten().map(on_paper)).collect(), None)
+    };
+    let items = Leader { points, landing_mm: level_landing, terminator: terminator(ends, line_mm), width_mm: line_mm }.items().ok()?;
     *side |= landing_mm.is_some();
     Some(items)
 }

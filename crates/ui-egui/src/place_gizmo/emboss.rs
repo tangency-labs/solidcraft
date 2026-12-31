@@ -366,7 +366,8 @@ fn read(app: &SolveApp, text: &str, kind: ValueKind) -> f64 {
 /// left by half a step keeps its text, a typed value or an expression: the profiles have not
 /// moved that way.
 fn write_length(app: &SolveApp, field: &mut String, mm: f64) {
-    let (doc, step) = (&app.session.doc, crate::canvas::snap_step(app.cam.half_height()));
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, 0.0);
+    let (doc, step) = (&app.session.doc, crate::canvas::snap_step(app.cam.half_height(), grid_ctx));
     let free = crate::tool_modifiers::manipulator_free();
     if (read(app, field, ValueKind::Length) - mm).abs() < step * if free { STILL } else { 0.5 } {
         return;

@@ -610,7 +610,7 @@ fn the_frames_turn_about_no_axis_along_the_path() {
         },
     ];
     for piece in pieces {
-        let w = worst(piece, &plain);
+        let w = worst(piece.clone(), &plain);
         assert!(w < 1e-9, "{piece:?}: {w}");
     }
     let turning = Laws {
@@ -810,4 +810,33 @@ fn the_caller_s_twist_and_scale_limits_refuse_past_them() {
         assert!(format!("{err:?}").contains("end scale outside"), "{err:?}");
     }
     stations(&k, &path, Vec3::X, &limited(-4.0 * TAU, 100.0), &at).unwrap();
+}
+
+/// C(t)=(20t,6t-2t^3,0) starts at zero curvature but is regular everywhere.
+/// Its tangent angle decreases from atan(0.3) to zero, so its total turn is
+/// atan(0.3), between 16 and 17 degrees: fractions must choose 17 intervals.
+#[test]
+fn a_spline_starting_at_zero_curvature_gets_stations() {
+    use solidcore::nurbs::{crv_basic::Curve as NurbCurve, math::NOW};
+    use solidcore::sweep::stations::fractions;
+
+    let curve = NurbCurve::new(
+        vec![
+            CPoint::new(0.0, 0.0, 0.0, NOW),
+            CPoint::new(20.0 / 3.0, 2.0, 0.0, NOW),
+            CPoint::new(40.0 / 3.0, 4.0, 0.0, NOW),
+            CPoint::new(20.0, 4.0, 0.0, NOW),
+        ],
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let path = Path {
+        pieces: vec![Piece::Spline(curve)],
+    };
+    let at = fractions(&path, &Laws::default()).unwrap();
+    assert_eq!(at.len(), 18);
+    for (i, u) in at.iter().enumerate() {
+        assert!((u - i as f64 / 17.0).abs() < 1e-14);
+    }
 }

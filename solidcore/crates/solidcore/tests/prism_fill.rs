@@ -69,6 +69,7 @@ struct Case {
     face: Contour,
     second_face: Option<Contour>,
     depth: Option<f64>,
+    run_out: Option<f64>,
 }
 
 impl Default for Case {
@@ -80,6 +81,7 @@ impl Default for Case {
             face: Contour::Flat,
             second_face: None,
             depth: None,
+            run_out: None,
         }
     }
 }
@@ -103,6 +105,7 @@ fn run(c: &Case) -> Result<Filled> {
         face: c.face,
         second_face: c.second_face,
         depth: c.depth,
+        run_out: c.run_out,
     };
     fill(&Kernel::default(), &section, &options)
 }
@@ -2328,4 +2331,104 @@ fn a_two_level_fit_the_blends_cannot_take_is_not_offered() {
         }
     );
     assert_eq!(fit, None);
+}
+
+/// A fillet's corner: the root at the origin, the legs `z` up the left wall (x = 0) and along
+/// the right one (y = 0), the face outside up and to the right.
+fn fillet_corner(z: f64) -> Case {
+    channel(
+        vec![line(p(0.0, z), p(0.0, 0.0))],
+        vec![line(p(z, 0.0), p(0.0, 0.0))],
+    )
+}
+
+#[test]
+fn a_run_out_blends_a_fillet_s_flat_face_into_both_legs() {
+    let (z, o) = (6.0, 2.0);
+    let filled = section(&Case {
+        run_out: Some(o),
+        ..fillet_corner(z)
+    });
+    // each run-out: the circle tangent to its leg's side `o` past the toe and to the chord, here
+    // of radius o (√2 + 1), meeting the chord `o` from the toe a quarter of a half turn round
+    let r = o * (2.0_f64.sqrt() + 1.0);
+    let corner = 0.5 * o * r * (1.0 - 1.0 / 2.0_f64.sqrt());
+    let sliver = 0.5 * r * r * (PI / 4.0 - det::sin(PI / 4.0));
+    close(
+        filled.region.signed_area().unwrap().value,
+        0.5 * z * z + 2.0 * (corner - sliver),
+    );
+    // the loop: two legs, and toe, side, run-out, chord, run-out, side, toe
+    assert_eq!(filled.region.outer.segs.len(), 7);
+    // it runs out to (0, z + o) and (z + o, 0), on the parts' faces
+    for end in [p(0.0, z + o), p(z + o, 0.0)] {
+        assert!(
+            filled
+                .region
+                .outer
+                .segs
+                .iter()
+                .any(|s| s.start().distance(end) < 1e-9),
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_out_blends_a_convex_or_concave_fillet_face_and_grows_it() {
+    let z = 6.0;
+    for face in [
+        Contour::Convex { height: 1.0 },
+        Contour::Concave { depth: 1.0 },
+    ] {
+        let sharp = area(&Case {
+            face,
+            ..fillet_corner(z)
+        });
+        let blended = area(&Case {
+            face,
+            run_out: Some(1.5),
+            ..fillet_corner(z)
+        });
+        assert!(blended > sharp, "{face:?}: {blended} <= {sharp}");
+    }
+}
+
+#[test]
+fn a_run_out_past_half_the_face_or_on_blended_toes_is_refused() {
+    // a flat face's run-out meets the chord `o` from its toe: past half the chord (z / √2) it
+    // would cross the other's
+    let (why, fit) = refused(&Case {
+        run_out: Some(5.0),
+        ..fillet_corner(6.0)
+    });
+    assert_eq!(
+        why,
+        FillFailure::BlendedToesOffChord {
+            side: FillSide::Face
+        }
+    );
+    assert_eq!(fit, None);
+    for (face, o) in [
+        (
+            Contour::ConvexBlended {
+                height: 1.0,
+                overlap: 1.0,
+            },
+            1.0,
+        ),
+        (Contour::Flat, 0.0),
+        (Contour::Flat, f64::NAN),
+    ] {
+        let err = run(&Case {
+            face,
+            run_out: Some(o),
+            ..fillet_corner(6.0)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, SolidError::InvalidInput { .. }),
+            "{face:?} {o}: {err:?}"
+        );
+    }
 }

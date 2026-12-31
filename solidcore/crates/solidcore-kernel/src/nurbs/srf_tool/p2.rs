@@ -7,6 +7,7 @@
 //! |----------------------------------------------|------------------------------|
 //! | [`remove_knot_conditional`], [`KnotRemoval`] | `N_SrfRemoveKnotConditional` |
 //! | [`remove_one_knot`]                          | `N_SrfRemoveOneKnot`         |
+//! | `remove_one_knot_on` (module)                | `N_SrfRemoveOneKnot`'s body  |
 //! | [`elevate_degree`]                           | `N_SrfElevateDegree`         |
 //! | [`REMOVAL_PARAM_TOL`]                        | `sto` (file-private)         |
 //!
@@ -44,6 +45,7 @@ use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::math::max2;
 use crate::nurbs::basis_basic::find_global_max;
 use crate::nurbs::bezier::{elevation_matrix, srf_elevate_degree};
+use crate::nurbs::crv_tool::p1::{knots_well_spaced, ElevationPlan};
 use crate::nurbs::geom::dist_cpt_cpt_homo;
 use crate::nurbs::knots::{KnotVector, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
@@ -491,7 +493,23 @@ pub fn remove_one_knot(
     dir: Direction,
     mr: f64,
 ) -> Result<f64> {
+    remove_one_knot_on(sur, |a, b| sur.cpt(a, b), r, s, f..=l, dir, mr)
+}
+
+/// [`remove_one_knot`] for the lines `lines`, with the knots and degrees of `sur` and
+/// its control point `Pw[a][b]` read as `net(a, b)` (the knot removal keeps its net
+/// outside the surface).
+pub(super) fn remove_one_knot_on(
+    sur: &Surface,
+    net: impl Fn(usize, usize) -> Result<CPoint>,
+    r: usize,
+    s: usize,
+    lines: std::ops::RangeInclusive<usize>,
+    dir: Direction,
+    mr: f64,
+) -> Result<f64> {
     const OP: &str = "nurbs::srf_tool::p2::remove_one_knot";
+    let (f, l) = lines.into_inner();
     // Local notation; the net is read in place below (upstream reads `Pw` directly),
     // not copied and transposed.
     let idx = sur.indices();
@@ -523,7 +541,7 @@ pub fn remove_one_knot(
         } else {
             (row, i)
         };
-        at(sur.row(ix(a, OP)?).map_err(|_| oob(OP))?, b, OP)
+        net(ix(a, OP)?, ix(b, OP)?).map_err(|_| oob(OP))
     };
 
     let first = r - deg;
@@ -647,6 +665,17 @@ pub fn elevate_degree(sur: &Surface, t: usize, dir: Direction) -> Result<Surface
     let (qlines, kq) = if t == 0 {
         // No elevation required: copy.
         (lines.into_owned(), kn.to_vec())
+    } else if !knots_well_spaced(kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?, degu) {
+        // A very short span: every row as a curve, by blossoms
+        // (`Curve::elevate_degree`).
+        let knots = kn.get(..=ix(rk, OP)?).ok_or_else(|| oob(OP))?;
+        let plan = ElevationPlan::new(knots, degu, t, OP)?;
+        let row_len = ix(hi, OP)? + 1;
+        let mut rows = Vec::new();
+        for row in lines.iter() {
+            rows.push(plan.apply(knots, row.get(..row_len).ok_or_else(|| oob(OP))?, OP)?);
+        }
+        (rows, plan.knots().to_vec())
     } else {
         elevate_rows(
             &lines,
@@ -983,6 +1012,36 @@ mod tests {
         assert_eq!(ev.q(), 4);
         assert_eq!(ev.m(), 3 + 2 * 2);
         assert!(max_dist(&s, &ev) < 1e-12);
+    }
+
+    /// Elevation in either direction keeps the surface when two knots are a few
+    /// ulps apart (the curve case: `Curve::elevate_degree`).
+    #[test]
+    fn elevate_keeps_the_surface_when_knots_are_ulps_apart() {
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let net: Net = (0..7)
+            .map(|i| {
+                (0..7)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        CPoint::new(x, y, det::sin(x * 1.3 - y * 0.7), NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        let s = Surface::new(net, 3, 3, u.clone(), u).unwrap();
+        for dir in [Direction::U, Direction::V] {
+            for t in 1..=3 {
+                let e = elevate_degree(&s, t, dir).unwrap();
+                assert!(
+                    max_dist(&s, &e) < 1e-12,
+                    "{dir:?} by {t}: {}",
+                    max_dist(&s, &e)
+                );
+            }
+        }
     }
 
     #[test]

@@ -1,30 +1,18 @@
-//! Parts List: placing a parts list on a sheet (`drawing.table.add`) and the tool card that edits
-//! a placed one (`drawing.table.edit`). The card keeps what is typed in a draft, which the table's
-//! own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what differs in one
-//! edit, so each is one undo step.
+//! Parts List: the tool card that edits a placed parts list (`drawing.table.edit`); placing one is
+//! [`super::table_place`]'s, shared with the revision table. The card keeps what is typed in a draft,
+//! which the table's own rule ([`Table::validate`]) checks whenever it changes; Apply and OK send what
+//! differs in one edit, so each is one undo step.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
-    doc::{
-        drawing::{
-            Sheet,
-            table::{Corner, Kind, Place},
-        },
-        ids,
-    },
-    geom::{
-        Aabb2,
-        table::{BALLOONED, Heading, Table},
-    },
+    doc::{drawing::table::Kind, ids},
+    geom::table::{BALLOONED, Heading, Table},
+    paper_words,
 };
-use solidcraft_kernel::api::record::Vec2;
-use solidcraft_kernel::points::point_distance;
-use solidcraft_theme::Tokens;
 
 use super::{Tool, close_panel};
 use crate::{
     SolveApp,
     drawing_parts_list_tool_panel::{self, ColumnFields, ListFields},
-    drawing_sheet_page::OnScreen,
     ui_kit,
 };
 
@@ -37,6 +25,8 @@ pub(super) struct Draft {
     /// 0: the heading at the top; 1: at the bottom.
     heading: usize,
     row_height: String,
+    padding_horizontal: String,
+    padding_vertical: String,
     /// One per column of the saved list, in its order.
     columns: Vec<ColumnDraft>,
     /// The definition the fields make, or why they make none.
@@ -58,6 +48,8 @@ impl Draft {
             saved: saved.clone(),
             heading: usize::from(saved.heading == Heading::Bottom),
             row_height: saved.row_height_mm.to_string(),
+            padding_horizontal: saved.padding_horizontal_mm.to_string(),
+            padding_vertical: saved.padding_vertical_mm.to_string(),
             columns,
             checked: Ok(saved.clone()),
         }
@@ -69,6 +61,8 @@ impl Draft {
         let mut table = self.saved.clone();
         table.heading = if self.heading == 1 { Heading::Bottom } else { Heading::Top };
         table.row_height_mm = millimetres(&self.row_height)?;
+        table.padding_horizontal_mm = millimetres(&self.padding_horizontal)?;
+        table.padding_vertical_mm = millimetres(&self.padding_vertical)?;
         for (column, field) in table.columns.iter_mut().zip(&self.columns).filter(|(column, _)| column.name != BALLOONED) {
             column.printed = field.shown;
             column.width_mm = if field.width.trim().is_empty() { None } else { Some(millimetres(&field.width)?) };
@@ -78,8 +72,8 @@ impl Draft {
     }
 
     /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
-    fn typed(&self) -> (usize, String, Vec<ColumnDraft>) {
-        (self.heading, self.row_height.clone(), self.columns.clone())
+    fn typed(&self) -> (usize, [String; 3], Vec<ColumnDraft>) {
+        (self.heading, [&self.row_height, &self.padding_horizontal, &self.padding_vertical].map(String::clone), self.columns.clone())
     }
 
     /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that differ.
@@ -90,6 +84,12 @@ impl Draft {
         }
         if table.row_height_mm != self.saved.row_height_mm {
             set.insert("row_height_mm".into(), json!(table.row_height_mm));
+        }
+        if table.padding_horizontal_mm != self.saved.padding_horizontal_mm {
+            set.insert("padding_horizontal_mm".into(), json!(table.padding_horizontal_mm));
+        }
+        if table.padding_vertical_mm != self.saved.padding_vertical_mm {
+            set.insert("padding_vertical_mm".into(), json!(table.padding_vertical_mm));
         }
         if table.columns != self.saved.columns {
             set.insert("columns".into(), json!(table.columns));
@@ -102,8 +102,7 @@ impl Draft {
 /// reads its size with it too.
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
-    let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    ui_kit::parse_number(text.strip_suffix("mm").unwrap_or(text)).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how
@@ -116,13 +115,14 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         let drawing = app.session.drawing("drawing.inspect").ok()?;
         let table = drawing.tables.by_id(id)?;
         let Kind::PartsList(list) = &table.kind else { return None };
-        Some((id, table.table.clone(), list.hardware))
+        Some((id, table.table.clone(), list.hardware, drawing.language.clone()))
     });
-    let Some((id, saved, hardware)) = saved else {
+    let Some((id, saved, hardware, language)) = saved else {
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
-        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()) == Some(ui_kit::Action::Cancel) {
+        // Finish, Escape or the close button: each list was made at its click.
+        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()).is_some() {
             close_panel(app);
         }
         return;
@@ -133,19 +133,26 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     // The box changes the list at once, as it did before the card had fields (PR 20112): its own
     // undo step, outside Cancel, Apply and OK.
     let mut ticked = hardware;
+    // Each heading as the sheet prints it: a built-in one in the drawing's language (#19884).
+    let headings: Vec<_> = saved.columns.iter().map(|column| paper_words::resolve(&language, &column.heading)).collect();
+    let mut renumber = false;
     let columns = saved
         .columns
         .iter()
+        .zip(&headings)
         .zip(&mut draft.columns)
-        .filter(|(column, _)| column.name != BALLOONED)
-        .map(|(column, field)| ColumnFields { name: &column.name, heading: &column.heading, shown: &mut field.shown, width: &mut field.width })
+        .filter(|((column, _), _)| column.name != BALLOONED)
+        .map(|((column, heading), field)| ColumnFields { name: &column.name, heading, shown: &mut field.shown, width: &mut field.width })
         .collect();
     let list = ListFields {
         model: &model,
         heading: &mut draft.heading,
         row_height: &mut draft.row_height,
+        padding_horizontal: &mut draft.padding_horizontal,
+        padding_vertical: &mut draft.padding_vertical,
         columns,
         hardware: &mut ticked,
+        renumber: &mut renumber,
         refused: draft.checked.as_ref().err().map(String::as_str),
     };
     let answer = drawing_parts_list_tool_panel::editing(app, ctx, title, list);
@@ -155,7 +162,12 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     if ticked != hardware
         && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": {"list": {"press_in_hardware": ticked}}}))
     {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.table.edit", &error);
+    }
+    // Renumber runs the command the list's own menu runs, with the same table: its own undo step, outside
+    // Cancel, Apply and OK. A refusal goes to the status line, as for any command run.
+    if renumber {
+        let _ = app.run("drawing.parts_list.renumber", json!({"table": ids::encode(id)}));
     }
     match answer {
         Some(ui_kit::Action::Cancel) => {
@@ -168,7 +180,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
                 && let Err(error) = app.run("drawing.table.edit", json!({"table": ids::encode(id), "set": set}))
             {
                 // The card stays open with what was typed, and the status says why.
-                app.set_status(error, true);
+                super::say_refused(app, "drawing.table.edit", &error);
             } else if action == ui_kit::Action::Ok {
                 close_panel(app);
             }
@@ -177,63 +189,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     }
 }
 
-/// The placing tool at paper point `point` of `sheet`: a mark where the list's corner goes, on a
-/// corner of the sheet's drawing space when the point is within `band` millimetres of one. A click
-/// places the list there, anchored to that corner or free, and opens its panel.
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: &Sheet, point: Vec2, band: f64, clicked: bool) {
-    // The space anchored lists sit in: the drawing border's inside, or the paper without one.
-    let snapped = sheet.drawing_space().ok().and_then(|space| snap(space, point, band));
-    let (corner, mark) = snapped.unwrap_or((Corner::TopLeft, point));
-    paint_mark(painter, at.screen(mark), corner, snapped.is_some());
-    if !clicked {
-        return;
-    }
-    let place = match snapped {
-        Some((corner, _)) => Place::Anchor { corner, offset_mm: [0.0, 0.0] },
-        None => Place::At([point.x, point.y]),
-    };
-    match app.run("drawing.table.add", json!({"sheet": ids::encode(sheet.id), "kind": "parts_list", "set": {"place": place}})) {
-        Ok(reply) => match reply["table"].as_str().and_then(ids::decode) {
-            Some(id) => super::edit_object(app, "parts_list", id),
-            None => {
-                close_panel(app);
-            }
-        },
-        Err(error) => app.set_status(error, true),
-    }
-}
-
-/// The corner of `space` nearest `point`, if it is within `band`. The distance is the kernel's
-/// ([`point_distance`] in the sheet's plane); a point it refuses is near no corner.
-fn snap(space: Aabb2, point: Vec2, band: f64) -> Option<(Corner, Vec2)> {
-    [
-        (Corner::TopLeft, Vec2::new(space.min.x, space.max.y)),
-        (Corner::TopRight, space.max),
-        (Corner::BottomLeft, space.min),
-        (Corner::BottomRight, Vec2::new(space.max.x, space.min.y)),
-    ]
-    .into_iter()
-    .filter_map(|(corner, at)| Some((corner, at, point_distance([at.x, at.y, 0.0], [point.x, point.y, 0.0]).ok()?.value)))
-    .filter(|(_, _, distance)| *distance <= band)
-    .min_by(|a, b| a.2.total_cmp(&b.2))
-    .map(|(corner, at, _)| (corner, at))
-}
-
-/// Two short lines from `at` along the edges a list grows along from its `corner`; thicker, with a
-/// dot, when the corner snapped.
-fn paint_mark(painter: &egui::Painter, at: egui::Pos2, corner: Corner, snapped: bool) {
-    let t = Tokens::get();
-    // Screen y grows down: a list anchored at a top corner grows down the screen.
-    let (right, down) = match corner {
-        Corner::TopLeft => (1.0, 1.0),
-        Corner::TopRight => (-1.0, 1.0),
-        Corner::BottomLeft => (1.0, -1.0),
-        Corner::BottomRight => (-1.0, -1.0),
-    };
-    let stroke = egui::Stroke::new(if snapped { t.space_2 } else { 1.0 }, t.accent);
-    painter.line_segment([at, at + egui::vec2(right * t.space_16, 0.0)], stroke);
-    painter.line_segment([at, at + egui::vec2(0.0, down * t.space_16)], stroke);
-    if snapped {
-        painter.circle_filled(at, t.space_4, t.accent);
-    }
+/// What each number field here reads `typed` as, for `typed_number_tests`.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("text height", millimetres(typed).ok())]
 }
