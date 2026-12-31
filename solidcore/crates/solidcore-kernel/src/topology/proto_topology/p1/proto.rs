@@ -757,11 +757,7 @@ fn are_connected_vertex_edge<O: Copy + PartialEq>(
     }
 
     let vtx = topology.edge_other_vertex(edge, vtx)?;
-    if vtx == Some(vertex) {
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(vtx == Some(vertex))
 }
 
 /// Whether two topology objects are neighbours in their B-rep
@@ -1074,6 +1070,9 @@ pub struct VertexDefinition<O> {
     /// ([`VertexDefinition::kept_on_seam_in`]). `None` before that, and when both
     /// classifications or neither are on a seam.
     seam_kept: Option<(i32, Point3)>,
+    /// Not upstream (#38419): whether this definition took the place of two crossings' it
+    /// lies between ([`ProtoTopologyManager::add_vertex_definition_from_pcs`]).
+    joins_crossings: bool,
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingError`): how far along its
@@ -1441,6 +1440,7 @@ impl<O: ClassObject> VertexDefinition<O> {
             first_curve: None,
             absorbed_hull: Vec::new(),
             seam_kept: None,
+            joins_crossings: false,
         };
 
         if !vd.pc1.are_parameters_set() {
@@ -1588,6 +1588,17 @@ impl<O: ClassObject> VertexDefinition<O> {
     #[must_use]
     pub const fn gap(&self) -> f64 {
         self.gap
+    }
+
+    /// Not upstream (#38419): whether this definition took the place of two crossings'.
+    #[must_use]
+    pub(crate) const fn joins_crossings(&self) -> bool {
+        self.joins_crossings
+    }
+
+    /// Not upstream (#38419): notes that this definition took the place of two crossings'.
+    pub(crate) fn set_joins_crossings(&mut self) {
+        self.joins_crossings = true;
     }
 
     /// The vertex made in B-rep `which` (1, else 2) by the imprint
@@ -5542,6 +5553,17 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             return Ok((false, false));
         }
 
+        // Not upstream (#39719): on one proto vertex, a scrap of a curve and a ring that starts
+        // and ends beside it are two edges. The midpoint drop above asks only whether the
+        // definition's midpoint is on the incoming curve, which holds for every scrap at the
+        // ring's ends: the ring was listed as a second definition of the scrap's edge,
+        // reparametrised onto its interval, and went where the scrap went.
+        if start == end
+            && self.midpoint_leaves_definition(k, geometry, d, start, tgt_curve, tgt_domain, tol)?
+        {
+            return Ok((false, false));
+        }
+
         // when ED->SrcTopos are the same as the TgtInterval->MidPt->Objects
         let identical =
             mid_pc1.object() == Some(d.src_topo1) && mid_pc2.object() == Some(d.src_topo2);
@@ -5585,6 +5607,38 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             }
         }
         Ok((true, identical))
+    }
+
+    /// Not upstream (#39719): whether the midpoint of `tgt_curve` over `tgt_domain` is proved
+    /// farther than `tol` from every point of the definition `d`, whose edge starts and ends at
+    /// the proto vertex `pv`: farther from `pv`'s position than the definition's certified hull
+    /// reaches, by more than `tol`. `false` for a curve without a hull and for a midpoint that
+    /// cannot be evaluated.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a missing curve or a deleted proto vertex.
+    fn midpoint_leaves_definition(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        d: &EdgeDefinition<O>,
+        pv: Option<ProtoVertexId>,
+        tgt_curve: Option<O>,
+        tgt_domain: &Extent1d,
+        tol: f64,
+    ) -> Result<bool> {
+        let centre = self.pv(pv)?.position();
+        let curve = curve_of(geometry, d.xsect_curve_3d)?;
+        let Some(hull) = curve.piece_hull_points(&d.xsect_interval) else {
+            return Ok(false);
+        };
+        // (each hull point's error is per coordinate: twice it covers the distance's)
+        let reach = hull.iter().fold(0.0, |far, (p, err)| {
+            max2(far, p.distance(centre) * (1.0 + gamma(8)) + 2.0 * err)
+        });
+        let mid = eval_point_or_no(k, curve_of(geometry, tgt_curve)?, tgt_domain.mid())?;
+        Ok(mid.is_some_and(|m| m.distance(centre) > reach + tol))
     }
 
     /// Not upstream (#18475): whether the midpoint of the definition `d`'s interval lies

@@ -4165,7 +4165,7 @@ fn offset_net(
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
         // the exact offset at the net's Greville points, a row of them per item
-        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |wk, i| -> Result<Vec<Vec3>> {
+        let grid_row = |wk: &Kernel, i: usize| -> Result<Vec<Vec3>> {
             wk.check_cancelled(OP)?;
             let &u = gu
                 .get(i)
@@ -4190,7 +4190,14 @@ fn offset_net(
                 row.push(pt);
             }
             Ok(row)
-        })?;
+        };
+        // A small interpolation grid needs less work than dispatching rows
+        // to worker kernels. Keep the same row and error order on both paths.
+        let grid: Vec<Vec<Vec3>> = if nu_g.saturating_mul(nv_g) <= 256 {
+            (0..nu_g).map(|i| grid_row(k, i)).collect::<Result<_>>()?
+        } else {
+            each_beside(k, nu_g, grid_row)?
+        };
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
@@ -6272,6 +6279,49 @@ pub fn least_wall_at(
         return Ok(None);
     }
     largest_wall(k, &region, d.signum()).map(Some)
+}
+
+/// [`least_wall`] restricted to the part of `uv_box` that `face` covers: patches
+/// [`FaceRegion::place`] proves outside are skipped and only points inside `face`
+/// ([`FaceRegion::contains`]) are sampled. `None` when `uv_box` is empty, `d` is zero, no
+/// patch overlaps `face`, or no point on `face` bends toward `d`.
+///
+/// # Errors
+///
+/// Those of [`least_wall`].
+pub fn least_wall_on(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+    face: &dyn FaceRegion,
+) -> Result<Option<f64>> {
+    if !d.is_finite() {
+        return Err(invalid("a distance or resolution that is not finite"));
+    }
+    let pieces = patches_in(s, uv_box)?;
+    if pieces.is_empty() || !positive(d.abs()) {
+        return Ok(None);
+    }
+    let mut kept: Vec<(&Piece, bool)> = Vec::new();
+    for piece in &pieces {
+        k.check_cancelled(OP)?;
+        let place = if face.needs_reach() {
+            Place::Unknown
+        } else {
+            face.place(placed(piece.range, piece.slack()), &Reach::NONE)
+        };
+        match place {
+            Place::Outside => {}
+            Place::Inside => kept.push((piece, true)),
+            Place::Unknown => kept.push((piece, false)),
+        }
+    }
+    if kept.is_empty() {
+        return Ok(None);
+    }
+    let wall = largest_wall_among(&kept, d.signum(), face, None)?;
+    Ok(wall.radius.is_finite().then_some(wall.radius))
 }
 
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
