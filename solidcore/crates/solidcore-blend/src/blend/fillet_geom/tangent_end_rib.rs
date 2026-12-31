@@ -2907,8 +2907,9 @@ mod tests {
             assert!(worst <= tol, "{worst:e}");
         }
         // (tangency-labs/solidcraft#45272) the plane starts a hair before the tangent end, as
-        // far as a rail's own rounding: `sigma0 + (sigma1 − sigma0)`, rounded once, is then
-        // past the domain's end at about every second place, and the rib was refused there
+        // far as a rail's own rounding: at some of these places (the eighth is the first)
+        // `sigma0 + (sigma1 − sigma0)`, rounded once, is past the domain's end, and the rib was
+        // refused there
         let step = across * (1.0 / across.length());
         for i in 1..=16 {
             let before = f64::from(i) * 3.0e-14;
