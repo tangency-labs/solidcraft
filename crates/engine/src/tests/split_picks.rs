@@ -523,6 +523,23 @@ fn a_kept_side_that_falls_into_two_fails_without_the_point() {
     }
 }
 
+/// Before the first edit of a design from 0.78.0 its split alone is evaluated. What is before the split has its results
+/// from the session.
+#[test]
+fn an_older_design_is_evaluated_from_its_split_on() {
+    for (file, split) in [("split-name-picked-0.78.0.sc", 1), ("split-piece-kept-0.78.0.sc", 2)] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        let model = crate::cmd::split_picks::evaluated_between(&s, split, split);
+        // None where opening had evaluated the split already.
+        assert!(model.last_recomputed <= 1, "{file}: {}", model.last_recomputed);
+        let result = &model.results[split];
+        let record = result.state.name_kept_by(result.id).unwrap();
+        assert!(result.name == "Split" && record.iter().any(|(_, entry)| entry == "picked"), "{file}: {record:?}");
+    }
+}
+
 /// A second gap takes the end off the picked prong. The faces that told the prong are on two pieces then, and the
 /// point decides: the name doesn't go with the end face.
 #[test]
