@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -7236,6 +7236,43 @@ mod tests {
             let st = s.world_state().unwrap();
             assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
         }
+    }
+
+    /// Several holes patched in one step (#15922): edges on loops apart from each other are a patch
+    /// each, whatever order they are picked in, in the order of the loops' first picks. A loop that
+    /// is not whole refuses the step, and so do points to pass through, which name no loop.
+    #[test]
+    fn a_patch_on_the_edges_of_several_holes_fills_each() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 15], "radius": 5}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 10], "p1": [28, 20]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [52, 14]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"profiles": [0], "body_name": "Plate"}));
+        let areas = |s: &mut Session| -> Vec<(String, f64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap().iter();
+            bodies.map(|b| (b["name"].as_str().unwrap().to_string(), b["area_mm2"].as_f64().unwrap())).filter(|(name, _)| name != "Plate").collect()
+        };
+        assert_eq!(s.world_state().unwrap().body("Plate").unwrap().body.edges(0.1).unwrap().len(), 13);
+
+        let mut edges = json!([[20, 15, 0], [40, 12, 0], [24, 20, 0], [15, 15, 0], [52, 12, 0], [28, 15, 0], [46, 10, 0], [24, 10, 0], [46, 14, 0]]);
+        let with_points = json!({"body": "Plate", "edges": edges, "points": [[24, 15, 1]]});
+        let said = s.execute("surface.patch", &with_points).unwrap_err().to_string();
+        assert!(said.contains("one loop of edges"), "{said}");
+        let made = run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "body_names": ["Square", "Slot", "Round"]}));
+        assert_eq!(made["created_bodies"], json!(["Square", "Slot", "Round"]));
+        for ((name, got), (want, area)) in areas(&mut s).into_iter().zip([("Square", 80.0), ("Slot", 48.0), ("Round", 25.0 * std::f64::consts::PI)]) {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
+        }
+
+        edges.as_array_mut().unwrap().pop();
+        let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
+        assert!(said.contains("do not form a closed loop"), "{said}");
+        assert_eq!(areas(&mut s).len(), 3);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
@@ -21512,6 +21549,102 @@ mod tests {
         (s, reply)
     }
 
+    /// The lofted floor of #37173 with a hole of `sides` sides in it (four: the issue's 101.6 x 76.2
+    /// rectangle; else on a circle of radius 45), filled by a Patch, `Fill`, with `crown`.
+    fn crowned_floor(sides: usize, continuity: &str, crown: f64) -> Session {
+        let mut s = Session::default();
+        let sections = [
+            (-127.0, [-60.033418, -33.048077, -25.4, -27.276923, -28.866582]),
+            (-63.5, [-72.733418, -48.923077, -44.45, -49.501923, -54.266582]),
+            (0.0, [-72.733418, -52.098077, -50.8, -59.026923, -66.966582]),
+            (63.5, [-60.033418, -42.573077, -44.45, -55.851923, -66.966582]),
+            (127.0, [-34.633418, -20.348077, -25.4, -39.976923, -54.266582]),
+        ];
+        for (k, (offset, heights)) in sections.iter().enumerate() {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": format!("Section {k}")}));
+            let points: Vec<[f64; 2]> = heights.iter().zip([-127.0, -63.5, 0.0, 63.5, 127.0]).map(|(h, x)| [x, *h]).collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..5).map(|k| json!({"sketch": format!("Section {k}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Floor"}));
+        let hole: Vec<[f64; 2]> = if sides == 4 {
+            vec![[-50.8, -38.1], [50.8, -38.1], [50.8, 38.1], [-50.8, 38.1]]
+        } else {
+            let at = |k: usize| std::f64::consts::TAU * k as f64 / sides as f64 + 0.4;
+            (0..sides).map(|k| [45.0 * at(k).det_cos(), 45.0 * at(k).det_sin()]).collect()
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.line", json!({"points": hole, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!([[114.3, 114.3, 54.257497], [-114.3, -114.3, 57.629503]]);
+        run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": keep}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Floor"}));
+        let inside = |m: &Value| [0, 1].iter().all(|k| m[k].as_f64().unwrap().abs() < 100.0);
+        let rim: Vec<Value> = edges["edges"].as_array().unwrap().iter().map(|e| e["mid"].clone()).filter(inside).collect();
+        assert_eq!(rim.len(), sides);
+        run(&mut s, "surface.patch", json!({"body": "Floor", "edges": rim, "continuity": continuity, "crown": crown, "body_name": "Fill"}));
+        s
+    }
+
+    /// The area of `Floor` with `Fill` stitched into it, which must be the two areas' sum, with only
+    /// the floor's four outer edges open: the patch still meets every edge of the hole.
+    fn stitched_into_the_floor(s: &mut Session, what: &str) {
+        let parts = area(s, "Floor") + area(s, "Fill");
+        run(s, "surface.stitch", json!({"bodies": ["Floor", "Fill"]}));
+        let said = s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join(" ");
+        assert!(said.contains("remains open (boundary edges: 4)"), "{what}: {said}");
+        let whole = area(s, "Floor");
+        assert!((whole - parts).abs() < 1e-6 * parts, "{what}: {whole} against {parts}");
+    }
+
+    /// A Patch with a crown over a lofted floor's hole stitches into the floor (#37173).
+    /// The hole's edges break where the loft's spans join, and from a crown of 0.08 on, or -0.1, the
+    /// patch had creases of 1.3 degrees and more across those breaks, which Stitch refused. At 0.05
+    /// they stay under the degree Stitch takes, and the patch is the one 0.72.1 made, by its area.
+    #[test]
+    fn a_crowned_patch_on_a_lofted_floor_stitches() {
+        let mut s = crowned_floor(4, "g1", 0.05);
+        let made = area(&s, "Fill");
+        assert!((made - 7940.4936973131435).abs() < 1e-8, "the patch at crown 0.05 changed: {made}");
+        stitched_into_the_floor(&mut s, "crown 0.05");
+        for crown in [0.08, 0.1, 0.2, -0.1] {
+            let mut s = crowned_floor(4, "g1", crown);
+            stitched_into_the_floor(&mut s, &format!("crown {crown}"));
+        }
+    }
+
+    /// `patch-crown-floor-0.72.1.sc` was saved by the SolidCraft 0.72.1 release CLI: the floor above
+    /// with a crown of 0.1. Opened, its patch is shown as saved, the rebuild beside the window says it
+    /// came out differently and keeps it, and Undo shows the patch without creases, which stitches.
+    #[test]
+    fn a_creased_patch_saved_by_0_72_1_is_kept_until_it_is_rebuilt() {
+        let saved = 8308.070099980632;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-crown-floor-0.72.1.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "shown as 0.72.1 saved it: {}", area(&s, "Fill"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "kept as saved: {}", area(&s, "Fill"));
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = area(&s, "Fill");
+        assert!((rebuilt - saved).abs() < 1e-3 * saved, "hardly another size: {rebuilt} against {saved}");
+        stitched_into_the_floor(&mut s, "rebuilt");
+    }
+
+    /// The same over holes of three, five and six sides, the last two made of a piece to each corner,
+    /// held to the floor's edges, tangent planes and curvature.
+    #[test]
+    fn crowned_patches_of_any_count_of_sides_stitch_into_a_lofted_floor() {
+        for sides in [3, 4, 5, 6] {
+            for continuity in ["g0", "g1", "g2"] {
+                let mut s = crowned_floor(sides, continuity, 0.15);
+                stitched_into_the_floor(&mut s, &format!("{sides} sides, {continuity}"));
+            }
+        }
+    }
+
     /// `surface.patch crown`: a fitted patch's middle is fuller by `crown` times the loop's size,
     /// the rim still meets the body's own edges (it stitches), and a planar loop is the plane it
     /// always was. Hostile crowns are refused.
@@ -23509,6 +23642,45 @@ mod tests {
         let want = 3116.0 + 21.0 * std::f64::consts::PI;
         let got = area(&s, "A");
         assert!((got - want).abs() < 1e-2, "got={got}, want={want}");
+    }
+
+    /// #44302: a flat floor crossing a half-cylinder wall at its sides while stopping short in the
+    /// middle is extended across the gap by mutual Surface Trim with Extend and Stitch on, leaving
+    /// no open slot along the floor-to-wall seam in either pick order.
+    #[test]
+    fn mutual_trim_with_extend_and_stitch_closes_slot_on_curved_wall() {
+        let want_area = 0.5 * std::f64::consts::PI * 20.0 * 20.0 + 20.0 * std::f64::consts::PI * 20.0;
+        for (body, with, keep, keep_with) in [("Floor", "Wall", [0, 5, 0], [0, 20, 10]), ("Wall", "Floor", [0, 20, 10], [0, 5, 0])] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "F", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Floor"}));
+            run(&mut s, "sketch.create", json!({"name": "W", "plane": {"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.arc.three_point", json!({"start": [-20, 0], "through": [0, 20], "end": [20, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["a1"], "distance": 30, "body_name": "Wall"}));
+
+            let reply = run(
+                &mut s,
+                "surface.trim",
+                json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": true, "stitch": true}),
+            );
+            assert!(reply["warning"].is_null(), "{body}/{with}: unexpected warning {reply}");
+            let got = area(&s, body);
+            assert!((got - want_area).abs() < 1e-2, "{body}/{with}: got {got}, want {want_area}");
+            let check = run(&mut s, "inspect.check_body", json!({"body": body}));
+            let findings = check["bodies"][0]["findings"].as_array().unwrap();
+            assert_eq!(check["bodies"][0]["errors"].as_u64(), Some(0), "{body}/{with}: {check}");
+            assert_eq!(findings.len(), 4, "{body}/{with}: expected only 4 outer perimeter open edges: {check}");
+            assert!(
+                findings.iter().all(|f| {
+                    let at = f["at"].as_array().unwrap();
+                    !(at[1].as_f64().unwrap() > 1.0 && at[2].as_f64().unwrap().abs() < 1e-3)
+                }),
+                "{body}/{with}: no open edge should remain along the floor-wall seam: {check}"
+            );
+        }
     }
 }
 
