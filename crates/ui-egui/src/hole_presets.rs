@@ -49,13 +49,25 @@ struct ThreadOptions {
     /// A drill other than the tap maker's for the size; none: the tap maker's.
     #[serde(skip_serializing_if = "Option::is_none")]
     drill: Option<String>,
+    /// The tolerance class of the Class row (`6H`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    class: Option<String>,
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ThreadOptions {
     fn default() -> Self {
-        Self { handedness: "right".into(), full_length: true, depth: None, modeled: false, ease_out: None, drill: None, unknown: BTreeMap::new() }
+        Self {
+            handedness: "right".into(),
+            full_length: true,
+            depth: None,
+            modeled: false,
+            ease_out: None,
+            drill: None,
+            class: None,
+            unknown: BTreeMap::new(),
+        }
     }
 }
 
@@ -80,6 +92,14 @@ struct Clearance {
     /// have none and save the same bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     head_sized: bool,
+}
+
+/// The seat on the far side, where the hole comes out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum FarSeat {
+    Counterbore { diameter: String, depth: String },
+    Countersink { diameter: String, angle: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,6 +127,14 @@ struct Preset {
     /// and a preset without one, have none and save the same bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allowance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    far: Option<FarSeat>,
+    /// A counterbore's bridge layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge: Option<String>,
+    /// A countersink's head clearance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_clearance: Option<String>,
 }
 
 fn valid_text(text: &str, max: usize) -> bool {
@@ -130,6 +158,19 @@ impl Preset {
         if expressions.into_iter().any(|text| !valid_text(text, MAX_EXPRESSION))
             || self.allowance.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || (self.allowance.is_some() && self.tapped && self.thread_options.modeled)
+        {
+            return Err("hole_presets.invalid_parameters");
+        }
+        let far = match &self.far {
+            Some(FarSeat::Counterbore { diameter, depth }) => [Some(diameter), Some(depth)],
+            Some(FarSeat::Countersink { diameter, angle }) => [Some(diameter), Some(angle)],
+            None => [None, None],
+        };
+        if far
+            .into_iter()
+            .chain([self.bridge.as_ref(), self.head_clearance.as_ref(), self.thread_options.class.as_ref()])
+            .flatten()
+            .any(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
         {
             return Err("hole_presets.invalid_parameters");
         }
@@ -187,7 +228,10 @@ impl Preset {
     /// takes this design's unit), the thread or clearance options as the command takes them,
     /// and no geometry references.
     fn capture(d: &Dialog, name: &str, doc: &Document) -> Result<Self, &'static str> {
-        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
+        // A parameter pulled in the model (#41261) is saved by its name, not with its new value.
+        let mut named = d.kind.clone();
+        crate::hole_params::settle(&mut named);
+        let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &named else {
             return Err("hole_presets.invalid_parameters");
         };
         if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
@@ -258,6 +302,7 @@ impl Preset {
                         _ => None,
                     },
                     drill: opts.drill.as_deref().filter(|d| !d.trim().is_empty()).map(|d| portable_length(d, true)).transpose()?,
+                    class: opts.thread_class.clone(),
                     unknown: BTreeMap::new(),
                 }
             } else {
@@ -285,6 +330,19 @@ impl Preset {
             // None on a modelled thread, which takes none (the dialog sends none there either).
             allowance: Some(opts.allowance.trim())
                 .filter(|text| !text.is_empty() && !(opts.tapped && opts.modeled))
+                .map(|text| portable_length(text, true))
+                .transpose()?,
+            far: match opts.far {
+                1 => Some(FarSeat::Counterbore {
+                    diameter: portable_length(&opts.far_diameter, true)?,
+                    depth: portable_length(&opts.far_depth, true)?,
+                }),
+                2 => Some(FarSeat::Countersink { diameter: portable_length(&opts.far_diameter, true)?, angle: opts.far_angle.clone() }),
+                _ => None,
+            },
+            bridge: Some(opts.bridge.trim()).filter(|text| *kind == 1 && !text.is_empty()).map(|text| portable_length(text, true)).transpose()?,
+            head_clearance: Some(opts.head_clearance.trim())
+                .filter(|text| *kind == 2 && !text.is_empty())
                 .map(|text| portable_length(text, true))
                 .transpose()?,
         };
@@ -323,7 +381,15 @@ impl Preset {
             Style::Countersink => length(&self.cs_diameter) && angle(&self.cs_angle),
             Style::Simple | Style::Drilled => true,
         };
+        let far_valid = match &self.far {
+            Some(FarSeat::Counterbore { diameter, depth }) => length(diameter) && length(depth),
+            Some(FarSeat::Countersink { diameter, angle: a }) => length(diameter) && angle(a),
+            None => true,
+        };
         if !style_valid
+            || !far_valid
+            || self.bridge.as_deref().is_some_and(|text| !length(text))
+            || self.head_clearance.as_deref().is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(|v| v.is_finite() && v >= 0.0))
             || (!self.tapped && self.clearance.is_none() && !length(&self.diameter))
             || self.clearance.as_ref().and_then(|c| c.diameter.as_deref()).is_some_and(|text| !length(text))
             || (self.extent == Extent::Distance && !length(&self.depth))
@@ -380,11 +446,27 @@ impl Preset {
         // parameter is not sent for it (#36051).
         opts.clearance_follows = None;
         opts.allowance = self.allowance.clone().unwrap_or_default();
+        opts.thread_class.clone_from(&self.thread_options.class);
+        opts.bridge = self.bridge.clone().unwrap_or_default();
+        opts.head_clearance = self.head_clearance.clone().unwrap_or_default();
+        opts.far = match &self.far {
+            Some(FarSeat::Counterbore { diameter, depth }) => {
+                opts.far_diameter.clone_from(diameter);
+                opts.far_depth.clone_from(depth);
+                1
+            }
+            Some(FarSeat::Countersink { diameter, angle }) => {
+                opts.far_diameter.clone_from(diameter);
+                opts.far_angle.clone_from(angle);
+                2
+            }
+            None => 0,
+        };
         opts.head = 0;
         opts.head_filled = None;
         opts.recess_record = None;
         opts.clearance_drafts.clear();
-        opts.recess_drafts = Default::default();
+        *opts.recess_drafts = Default::default();
         if let Some(clearance) = &self.clearance {
             opts.clearance_size.clone_from(&clearance.size);
             opts.clearance_fit =
@@ -495,12 +577,17 @@ impl Library {
         Ok(())
     }
 
-    fn rename(&mut self, old: &str, new: &str) -> Result<(), &'static str> {
+    fn rename_matching(&mut self, old: &str, new: &str, expected: Option<&serde_json::Value>) -> Result<(), &'static str> {
         let new = new.trim();
         if !valid_name(new) {
             return Err("hole_presets.invalid_name");
         }
         let index = self.find(old).ok_or("hole_presets.missing")?;
+        if let Some(expected) = expected
+            && !self.0.get(index).is_some_and(|item| crate::tool_form::presets::same_record(item, expected))
+        {
+            return Err("hole_presets.missing");
+        }
         if self.find(new).is_some_and(|other| other != index) {
             return Err("hole_presets.name_exists");
         }
@@ -538,24 +625,34 @@ pub(crate) fn remember_last(app: &mut crate::SolveApp, d: &Dialog) {
     if let Ok(preset) = Preset::capture(d, LAST_HOLE, &app.session.doc)
         && preset.validate_active(&app.session.doc).is_ok()
     {
-        app.preferences.hole_last = LastHole(Some(preset));
+        crate::prefs::remember_send_choice(app, |p| p.hole_last = LastHole(Some(preset.clone())));
     }
 }
 
-/// A new Hole dialog's Options: Remember the last hole's settings (`hole_remember`), a mode of
-/// the Hole tool kept for the next time. An edit, or Edit Holes on a folder, changes holes already
-/// made, so its dialog has no such option.
+/// The Hole dialog's Options, modes of the Hole tool kept for the next time: Remember the last
+/// hole's settings (`hole_remember`) for a new Hole only, as an edit, or Edit Holes on a folder,
+/// changes holes already made; and, with Single placement, Snap to sketch points off the face
+/// (`hole_off_face_points`), in an edit too, where a pick places the hole again.
 pub(crate) fn options(app: &mut crate::SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, d: &Dialog) {
-    if !matches!(d.kind, Kind::Hole { .. }) || d.editing.is_some() {
-        return;
-    }
+    let Kind::Hole { opts, .. } = &d.kind else { return };
     use crate::tool_form::Field;
-    host.show([Field::section(
-        "hole_options",
-        "Options",
-        true,
-        vec![Field::toggle("remember_hole", tr!("hole.remember_last"), &mut app.preferences.hole_remember).with_help(tr!("hole.remember_last_tip"))],
-    )]);
+    let (mut off_face, mut remember) = (app.preferences.hole_off_face_points, app.preferences.hole_remember);
+    let mut rows = Vec::new();
+    if !opts.multiple && !crate::hole_folder::active(d) {
+        rows.push(Field::toggle("hole_off_face_points", tr!("hole.off_face_points"), &mut off_face).with_help(tr!("hole.off_face_points_tip")));
+    }
+    if d.editing.is_none() {
+        rows.push(Field::toggle("remember_hole", tr!("hole.remember_last"), &mut remember).with_help(tr!("hole.remember_last_tip")));
+    }
+    if !rows.is_empty() {
+        host.show([Field::section("hole_options", "Options", true, rows)]);
+    }
+    if off_face != app.preferences.hole_off_face_points {
+        crate::prefs::remember_send_choice(app, |p| p.hole_off_face_points = off_face);
+    }
+    if remember != app.preferences.hole_remember {
+        crate::prefs::remember_send_choice(app, |p| p.hole_remember = remember);
+    }
 }
 
 /// A new Hole dialog, with `hole_remember` on, starts from the last hole's settings: its picks
@@ -599,7 +696,7 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
             active: library.find(&state.selected),
             selected: &state.selected,
             modified: library.modified(&state.selected, d, doc),
-            confirming: state.confirming_delete,
+            confirming: state.confirming_delete.is_some(),
             error: state.error.filter(|_| state.prompt.is_none()),
         },
     );
@@ -609,28 +706,40 @@ pub(crate) fn rows(host: &mut impl crate::dialogs::tool_body::ToolBody, d: &mut 
         state.selected = selected;
         state.error = library.find(&state.selected).and_then(|index| library.0.get(index)).and_then(|item| item.recall(d).err());
         state.prompt = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.overwrite {
         state.error = library.overwrite(&state.selected, d, doc).err();
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.save || intent.rename {
-        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename });
+        let target = intent
+            .rename
+            .then(|| library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok()))
+            .flatten();
+        state.prompt = Some(NamePrompt { name: if intent.rename { state.selected.clone() } else { String::new() }, renaming: intent.rename, target });
         state.error = None;
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     if intent.delete {
-        state.confirming_delete = true;
+        state.confirming_delete = library.find(&state.selected).and_then(|i| library.0.get(i)).and_then(|item| serde_json::to_value(item).ok());
         state.error = None;
     }
     if intent.confirm {
-        if let Some(index) = library.find(&state.selected) {
+        let matched = state.confirming_delete.as_ref().and_then(|expected| {
+            let index = library.find(&state.selected)?;
+            let item = library.0.get(index)?;
+            crate::tool_form::presets::same_record(item, expected).then_some(index)
+        });
+        if let Some(index) = matched {
             library.0.remove(index);
+            *state = PersonalState::default();
+        } else {
+            state.confirming_delete = None;
+            state.error = Some("hole_presets.missing");
         }
-        *state = PersonalState::default();
     } else if intent.cancel {
-        state.confirming_delete = false;
+        state.confirming_delete = None;
     }
     d.personal_presets = Some(state);
 }
@@ -670,7 +779,11 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
     if closed || action == ui_kit::Action::Cancel {
         state.error = None;
     } else if action == ui_kit::Action::Ok {
-        state.error = if prompt.renaming { library.rename(&state.selected, &prompt.name).err() } else { library.save(d, &prompt.name, doc).err() };
+        state.error = if prompt.renaming {
+            library.rename_matching(&state.selected, &prompt.name, prompt.target.as_ref()).err()
+        } else {
+            library.save(d, &prompt.name, doc).err()
+        };
         if state.error.is_none() {
             state.selected = prompt.name.trim().into();
         } else {
@@ -686,6 +799,46 @@ pub(crate) fn name_prompt(ctx: &egui::Context, d: &mut Dialog, library: &mut Lib
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hole_presets_recall_the_far_seat_class_bridge_and_head_clearance() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let fresh = || Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let choices = |d: &Dialog| {
+            let Kind::Hole { opts, .. } = &d.kind else { panic!("expected Hole") };
+            let far = [opts.far_diameter.clone(), opts.far_depth.clone(), opts.far_angle.clone()];
+            (opts.far, far, opts.bridge.clone(), opts.head_clearance.clone(), opts.thread_class.clone())
+        };
+        let plain = Preset::capture(&fresh(), "Plain", &doc).unwrap();
+        for (recess, far_seat) in [(1, 2), (2, 1)] {
+            let mut dialog = fresh();
+            let Kind::Hole { kind, opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+            *kind = recess;
+            (opts.all, opts.tapped, opts.thread, opts.thread_class) = (true, true, "M6".into(), Some("6H".into()));
+            (opts.far, opts.far_diameter) = (far_seat, "13 mm".into());
+            (opts.far_depth, opts.far_angle) = ("4 mm".into(), "100 deg".into());
+            if recess == 1 {
+                opts.bridge = "0.2 mm".into();
+            } else {
+                opts.head_clearance = "1.5 mm".into();
+            }
+            let preset = Preset::capture(&dialog, "Seated", &doc).unwrap();
+            assert!(!preset.same_parameters(&plain));
+            let stored = serde_json::from_value::<Preset>(serde_json::to_value(&preset).unwrap()).unwrap();
+            stored.validate_active(&doc).unwrap();
+            let mut recalled = fresh();
+            stored.recall(&mut recalled).unwrap();
+            let (far, sizes, bridge, head_clearance, class) = choices(&recalled);
+            let (_, typed, ..) = choices(&dialog);
+            assert_eq!((far, &sizes[0], &sizes[far_seat]), (far_seat, &typed[0], &typed[far_seat]));
+            assert_eq!((bridge.as_str(), head_clearance.as_str()), if recess == 1 { ("0.2 mm", "") } else { ("", "1.5 mm") });
+            assert_eq!(class.as_deref(), Some("6H"));
+            plain.recall(&mut dialog).unwrap();
+            let (far, _, bridge, head_clearance, class) = choices(&dialog);
+            assert_eq!((far, bridge.as_str(), head_clearance.as_str(), class), (0, "", "", None), "a preset without them takes them off");
+        }
+    }
 
     #[test]
     fn hole_presets_recall_preserves_current_reference_distances() {
@@ -704,6 +857,22 @@ mod tests {
         let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
         assert_eq!(*opts.refs, *references);
         assert_eq!(dialog.inputs, inputs);
+    }
+
+    /// A parameter pulled in the model stands in the window as its name with its new value
+    /// (#41261). The preset keeps the name, as one saved before the pull does.
+    #[test]
+    fn hole_presets_keep_the_name_of_a_pulled_parameter() {
+        let mut harness = crate::scenario::Harness::new();
+        harness.app.run("parameters.add", serde_json::json!({"name": "bore", "expression": "6 mm"})).unwrap();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut dialog.kind else { panic!("expected Hole") };
+        *diameter = "10 mm".into();
+        crate::hole_params::write(&mut dialog.kind, "diameter", "bore");
+        let Kind::Hole { diameter, .. } = &dialog.kind else { panic!("expected Hole") };
+        assert_eq!(diameter, "bore = 10 mm");
+        let preset = Preset::capture(&dialog, "Named", &harness.app.session.doc).unwrap();
+        assert_eq!(preset.diameter, "bore");
     }
 
     /// A clearance preset keeps the bolt size, the fit and a diameter typed over the table's;
@@ -1034,5 +1203,28 @@ mod tests {
         preset.thread_options.ease_out = None;
         preset.thread_options.drill = Some("7.5 mm".into());
         assert!(preset.validate().is_ok() && preset.validate_active(&doc).is_err(), "M8 takes 6.647 to 6.8 mm");
+    }
+
+    /// Pending rename and delete are bound to the record snapshot captured when they opened: if
+    /// another tab replaces the entry under the same name, the pending action refuses (#33554).
+    #[test]
+    fn pending_rename_and_delete_refuse_a_replaced_hole_preset() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut d1 = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut d1.kind else { panic!("expected Hole") };
+        *diameter = "4 mm".into();
+        let mut d2 = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let Kind::Hole { diameter, .. } = &mut d2.kind else { panic!("expected Hole") };
+        *diameter = "8 mm".into();
+        let mut library = Library::default();
+        library.save(&d1, "Bolt", &doc).unwrap();
+        let snapshot = serde_json::to_value(&library.0[0]).unwrap();
+        // Another tab deletes "Bolt" and saves a different preset under the same name.
+        library.0.clear();
+        library.save(&d2, "Bolt", &doc).unwrap();
+        assert_eq!(library.rename_matching("Bolt", "Renamed", Some(&snapshot)), Err("hole_presets.missing"));
+        assert!(library.find("Bolt").is_some() && library.find("Renamed").is_none());
+        assert!(!crate::tool_form::presets::same_record(&library.0[0], &snapshot));
     }
 }
