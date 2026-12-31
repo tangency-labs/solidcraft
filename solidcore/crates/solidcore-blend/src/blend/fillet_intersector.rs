@@ -437,17 +437,21 @@ fn nearest_on(k: &Kernel, curve: &Curve, point: Point3, guess: f64) -> Result<Op
     Ok(Some((at, (curve.evaluate_point(k, at)? - point).length())))
 }
 
-/// `step` of a refinement that may end without it (#45191): `None` where the geometry refused it.
+/// `step` of a refinement that may end without it (#45191): `None` where it was refused, with the
+/// error in the log of tries under `path`, as the caller's result does not carry it.
 ///
 /// # Errors
 ///
 /// Those that are not about the geometry and no fallback may hide
 /// ([`SolidError::is_unported_or_cancelled`], [`SolidError::is_port_failure`]).
-fn unless_refused<T>(step: Result<T>) -> Result<Option<T>> {
+fn unless_refused<T>(path: &'static str, step: Result<T>) -> Result<Option<T>> {
     match step {
         Ok(made) => Ok(Some(made)),
         Err(e) if e.is_port_failure() || e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
+        Err(e) => {
+            solidcore_kernel::attempts::begin(path).failed(&e);
+            Ok(None)
+        }
     }
 }
 
@@ -2631,9 +2635,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         {
             let first = RideBuild {
                 built,
-                deviations: out.deviations.split_off(deviations),
-                curve_types: out.curve_types.split_off(curve_types),
+                deviations: out.deviations.iter().skip(deviations).copied().collect(),
+                curve_types: out.curve_types.iter().skip(curve_types).copied().collect(),
             };
+            out.deviations.truncate(deviations);
+            out.curve_types.truncate(curve_types);
             let best = self.refine_ride(solver, k, pseudo, first, pnts, knots)?;
             out.deviations.extend(best.deviations);
             out.curve_types.extend(best.curve_types);
@@ -2737,7 +2743,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             mut splits,
             worst: mut nearest,
             mut unmeasured,
-        }) = unless_refused(measured)?
+        }) = unless_refused("blend.refine_ride.measure", measured)?
         else {
             return Ok(best);
         };
@@ -2747,19 +2753,21 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                 break;
             }
             let more = self.add_skin_stations(solver, k, pnts, knots, splits, station_cap);
-            let Some(Some((more, more_knots))) = unless_refused(more)? else {
+            let Some(Some((more, more_knots))) =
+                unless_refused("blend.refine_ride.stations", more)?
+            else {
                 break;
             };
             (pnts, knots) = (more, more_knots);
             let mut out = TsectCurves::default();
             let built = self.build_flush_geometry(solver, k, pseudo, &pnts, &knots, &mut out);
-            let Some(built) = unless_refused(built)? else {
+            let Some(built) = unless_refused("blend.refine_ride.build", built)? else {
                 // (the refused build may have marked the solver as failed, which `best` is not)
                 solver.set_status(FilStatus::Unprocessed)?;
                 break;
             };
             let measured = self.ride_splits(solver, k, &pnts, &built, &mut mid_sections);
-            let Some(check) = unless_refused(measured)? else {
+            let Some(check) = unless_refused("blend.refine_ride.measure", measured)? else {
                 break;
             };
             splits = check.splits;
@@ -2807,7 +2815,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             let mid = if let Some(kept) = mid_sections.get(&key) {
                 kept.clone()
             } else {
-                let found = unless_refused(self.try_solve_mid_point(solver, k, pj, pj1, 0.5))?;
+                let found = self.try_solve_mid_point(solver, k, pj, pj1, 0.5);
+                let found = unless_refused("blend.refine_ride.section", found)?;
                 let Some(mid) = found.flatten() else {
                     check.unmeasured += 1;
                     continue;
