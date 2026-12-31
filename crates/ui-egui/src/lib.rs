@@ -389,6 +389,7 @@ pub mod pen_offer;
 pub(crate) mod pen_wheel;
 pub mod pencil;
 pub mod personal_sheet_rules;
+pub(crate) mod pick_frame;
 pub(crate) mod pick_index;
 pub(crate) mod pick_policy;
 pub(crate) mod place_gizmo;
@@ -2873,7 +2874,7 @@ impl SolveApp {
             timeline::stop_playback(self);
         }
         let selection_changed = self.session.selection != selected_before
-            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.invert" | "select.all");
+            || matches!(id, "select.set" | "select.clear" | "select.same_look" | "select.same_surface" | "select.invert" | "select.all");
         if done.is_ok() && selection_changed {
             self.tree.clear_folder_pick();
             if id == "select.set" {
