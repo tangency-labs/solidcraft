@@ -1,1 +1,0 @@
-make: the first or last piece of a face's trim, too short to show which way it runs, keeps the direction its tangents give instead of being laid along the face's edge, so a cut that a circle leaves close beside a ball's centre builds where it was refused (#32271)

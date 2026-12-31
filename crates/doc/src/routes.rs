@@ -119,6 +119,33 @@ pub struct CableRoute {
     /// accepted, or the route was edited past it (its anchors or lengths changed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted: Option<AcceptedInstallation>,
+    /// The rounded-edge support the cable was installed against (`route.create`'s `guide`,
+    /// the parameters `route.check` reads), kept so solving, accepting and the Cable body
+    /// keep the cable around the corner as the parts move — pushed, never pulled. `None`:
+    /// the cable is solved free of supports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<RouteSupport>,
+}
+
+/// A saved route's rounded-edge support: the guide its cable was installed against. The
+/// parameters are kept as the part they sit on sees them — the exact instance path, the
+/// component it expects at the leaf, the point and directions in that component's own
+/// frame, and the linked sources the support was made against — so a part deleted,
+/// suppressed, reparented or replaced leaves the support broken and named, and the cable is
+/// never silently bent by a stale corner.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RouteSupport {
+    pub occurrence: Vec<u64>,
+    pub component: u64,
+    /// The edge's point before rounding, in the occurrence's own frame.
+    pub point: Vec3,
+    /// Across the edge from the support towards the far side, in the occurrence's own frame.
+    pub along: Vec3,
+    /// Out of the support face, in the occurrence's own frame.
+    pub normal: Vec3,
+    /// The corner's rounding, in mm.
+    pub radius: f64,
+    pub sources: Vec<RouteSource>,
 }
 
 /// A cable's cross-section that is not round.
