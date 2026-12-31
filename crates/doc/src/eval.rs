@@ -20874,26 +20874,34 @@ fn separate_touching(
 
 /// The pairs of `pieces` (positions) that touch though `touches` (the pieces each touches, as
 /// the record says) doesn't list them: their least distance on the exact faces and edges is
-/// within the larger of their record tolerances. A distance only the meshes give is not trusted
-/// to say they touch.
+/// within what makes two places one. A record's tolerance is its intersection tolerance, twice
+/// how far its geometry may stand from the place it stands for, so that is half the larger of the
+/// two, or the kernel's zone tolerance where that is more (never past the record's own): round
+/// faces 0.000015 mm apart are apart, as flat-sided ones are (#39797). A distance only the
+/// meshes give is not trusted to say they touch.
 fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[usize; 2]>> {
     let mut out = Vec::new();
+    let zone = kernel::profiles::zone_tolerance().unwrap_or(0.0);
     for [a, b] in kernel::overlapping_piece_pairs(pieces) {
         if touches.get(a).is_some_and(|t| t.contains(&b)) {
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        if bodies_touch(pa, pb)? {
+        let recorded = pa.tolerance().max(pb.tolerance());
+        if bodies_touch_within(pa, pb, recorded.min(zone.max(recorded / 2.0)))? {
             out.push([a, b]);
         }
     }
     Ok(out)
 }
 
-/// Exact contact within the bodies' record tolerances. Without face
-/// boxes the full closest-face query is needed.
+/// Exact contact within the bodies' record tolerances.
 fn bodies_touch(a: &Body, b: &Body) -> Result<bool> {
-    let tol = a.tolerance().max(b.tolerance());
+    bodies_touch_within(a, b, a.tolerance().max(b.tolerance()))
+}
+
+/// Exact contact within `tol`. Without face boxes the full closest-face query is needed.
+fn bodies_touch_within(a: &Body, b: &Body, tol: f64) -> Result<bool> {
     if let Some(touching) = a.touches_within(b, tol)? {
         return Ok(touching);
     }
