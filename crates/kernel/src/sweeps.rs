@@ -177,6 +177,7 @@ fn renamed(what: &str, made: Arc<dyn HeldBody>, numbers: Option<&[Vec<usize>]>, 
             joins: std::sync::OnceLock::new(),
             display_holes: Arc::default(),
             folded: b.folded.clone(),
+            creases_read: b.creases_read,
         }),
     )
 }

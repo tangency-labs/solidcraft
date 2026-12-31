@@ -5879,7 +5879,7 @@ fn whole_edge_keeps_corners_tangent_arcs_and_authored_splits_apart() {
 }
 
 /// Points along edge `e` of `body` (its polyline within 1 µm), each end included.
-fn edge_points(body: &Body, e: usize) -> Vec<Vec3> {
+pub(crate) fn edge_points(body: &Body, e: usize) -> Vec<Vec3> {
     body.edge_polyline(e, 1e-3).unwrap().unwrap_or_default()
 }
 
@@ -5950,6 +5950,12 @@ fn a_mitred_elbows_seam_is_two_edges_where_its_tubes_are_tangent() {
 /// Two tubes of radius 40 mitred on x + z = 80: the upright one, and the level one along x,
 /// each as `upright` and `level` give them, joined.
 pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
+    let [low, high] = mitred_tubes(upright, level);
+    boolean(&low, &high, BoolOp::Union).unwrap().unwrap()
+}
+
+/// The two tubes of [`mitred_elbow`], each cut at the mitre and not yet joined.
+pub(crate) fn mitred_tubes(upright: &Body, level: &Body) -> [Body; 2] {
     let outline = Loop2 {
         segs: vec![
             Seg2::Line { a: Vec2::new(-50.0, 130.0), b: Vec2::new(90.0, -10.0) },
@@ -5961,7 +5967,7 @@ pub(crate) fn mitred_elbow(upright: &Body, level: &Body) -> Body {
     let beyond = extrude(&plane, &[Region2 { outer: outline, holes: vec![] }], -60.0, 60.0).unwrap().pop().unwrap();
     let low = boolean(upright, &beyond, BoolOp::Cut).unwrap().unwrap();
     let high = boolean(level, &beyond, BoolOp::Intersect).unwrap().unwrap();
-    boolean(&low, &high, BoolOp::Union).unwrap().unwrap()
+    [low, high]
 }
 
 /// What a chamfer of `d` changes at each half of the mitre of two tubes of radius `r`, axes z and -x, mitred

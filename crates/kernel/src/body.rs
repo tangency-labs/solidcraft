@@ -1459,6 +1459,7 @@ impl Body {
             joins: held.joins.clone(),
             display_holes: std::sync::Arc::clone(&held.display_holes),
             folded: held.folded.clone(),
+            creases_read: held.creases_read,
         }));
         Ok(out)
     }
