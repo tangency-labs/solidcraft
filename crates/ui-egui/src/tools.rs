@@ -65,6 +65,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.dimension_style",
+            reason: "shows the dimensions given in another style",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "canvas.check_dimensions",
             reason: "adds up the lengths a program gives it and changes nothing",
         })

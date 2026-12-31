@@ -102,6 +102,94 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
 }
 
+/// Two straight distances from one corner, and a slanted one, a radius and an angle.
+fn mixed_dimensions() -> (Session, [String; 2], [(String, &'static str); 3]) {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 20]], "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, 20], "radius": 8}));
+    let mut add = |p: Value| run(&mut s, "sketch.dimension", p)["param"].as_str().expect("a driving dimension").to_owned();
+    let straight = [
+        add(json!({"entities": ["l1.start", "l2.end"], "orientation": "horizontal"})),
+        add(json!({"entities": ["l1.start", "l2.end"], "orientation": "vertical"})),
+    ];
+    let others = [
+        (add(json!({"entities": ["l1.start", "c1.center"], "orientation": "aligned"})), "slanted"),
+        (add(json!({"entities": ["c1"], "type": "radius"})), "a radius"),
+        (add(json!({"entities": ["l1", "l2"], "type": "angle", "driven": false})), "an angle"),
+    ];
+    (s, straight, others)
+}
+
+#[test]
+fn dimension_style_sets_several_in_one_undo_step_and_is_saved() {
+    let (mut s, straight, _) = mixed_dimensions();
+    let before = s.doc.to_json();
+    assert!(!before.contains("\"ordinate\""), "a normal dimension saves nothing new");
+    let steps = s.undo.len();
+    let out = run(&mut s, "sketch.dimension_style", json!({"dimensions": straight, "style": "ordinate"}));
+    assert_eq!((out["changed"].as_bool(), out["dimensions"].as_array().map(Vec::len)), (Some(true), Some(2)));
+    assert_eq!(s.undo.len(), steps + 1);
+    // One of them put somewhere by hand, then saved and opened again.
+    run(&mut s, "sketch.dimension_text", json!({"dimension": straight[0], "at": [14, 35]}));
+    let saved = sketch(&s);
+    let sid = s.active_sketch.expect("active");
+    let opened = solidcraft_doc::format::read(&s.doc.to_json()).expect("opens").sketch(sid).expect("the sketch").clone();
+    assert_eq!(opened.constraints, saved.constraints);
+    assert_eq!(saved.constraints.iter().filter(|c| c.ordinate.is_some()).count(), 2);
+    let kept = |sk: &Sketch, i: usize| {
+        let c = sk.constraints.iter().find(|c| c.param.as_deref() == Some(straight[i].as_str())).expect("dimension");
+        (c.text, solidcraft_sketch::ordinate_number(sk, c, Default::default()).and_then(|n| n.placed))
+    };
+    let (text, placed) = kept(&saved, 0);
+    assert!(placed.expect("placed").dist(cad_values::Vec2::new(14.0, 35.0)) < 1e-9 && text.is_none(), "{placed:?} {text:?}");
+    assert_eq!(kept(&saved, 1).1, None, "the other stays in its automatic place");
+    // Reset puts it back in its row, and Normal leaves nothing behind.
+    run(&mut s, "sketch.dimension_text", json!({"dimension": straight[0], "reset": true}));
+    assert_eq!(kept(&sketch(&s), 0).1, None);
+    run(&mut s, "sketch.dimension_style", json!({"dimensions": straight, "style": "normal"}));
+    assert_eq!(s.doc.to_json(), before);
+    for _ in 0..4 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn dimension_style_refuses_what_cannot_be_ordinate_and_changes_none() {
+    let (mut s, straight, others) = mixed_dimensions();
+    let before = s.doc.to_json();
+    for (other, what) in &others {
+        let refused = s.execute("sketch.dimension_style", &json!({"dimensions": [straight[0], other], "style": "ordinate"}));
+        let why = refused.expect_err("refused").to_string();
+        assert!(why.contains(other.as_str()) && why.contains(what), "{why}");
+    }
+    for bad in [json!({"dimensions": [], "style": "ordinate"}), json!({"dimensions": ["nope"], "style": "normal"})] {
+        assert!(s.execute("sketch.dimension_style", &bad).is_err(), "{bad}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// The first dimension with a value scales the drawing, and how far a hand-placed ordinate value
+/// is from its point with it.
+#[test]
+fn a_placed_ordinate_value_scales_with_its_sketch() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [50, 20]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.start", "l2.end"], "orientation": "vertical", "driven": true}));
+    let id = sketch(&s).constraints.iter().find(|c| c.kind.is_dimension()).expect("dimension").id.clone();
+    run(&mut s, "sketch.dimension_style", json!({"dimensions": [id], "style": "ordinate"}));
+    run(&mut s, "sketch.dimension_text", json!({"dimension": id, "at": [-15, 22]}));
+    let off = |s: &Session| {
+        let sk = sketch(s);
+        let n = sk.constraints.iter().find_map(|c| solidcraft_sketch::ordinate_number(&sk, c, Default::default())).expect("ordinate");
+        n.placed.expect("placed") - n.ends[1]
+    };
+    let was = off(&s);
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 80, "scale_sketch": true}));
+    assert!(off(&s).dist(was * 2.0) < 1e-6, "{was:?} {:?}", off(&s));
+}
+
 /// Two lines that meet at a corner divide the plane around it into four sectors (the lines
 /// taken as extended past their ends): the text placed in one dimensions that sector's angle,
 /// and the arc is drawn there, in either of the two sectors past the corner that measure the

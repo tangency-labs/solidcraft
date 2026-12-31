@@ -102,6 +102,7 @@ fn open(app: &mut SolveApp, size: Size, at: Vec2, screen: Pos2) -> bool {
                 marks: vec![],
                 extension_segs: 0,
                 at,
+                straight: None,
             },
             true,
         );

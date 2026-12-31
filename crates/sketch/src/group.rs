@@ -1385,6 +1385,7 @@ impl Sketch {
             driven: false,
             driven_param: None,
             text: None,
+            ordinate: None,
             tolerance: None,
             role: Default::default(),
             count: None,

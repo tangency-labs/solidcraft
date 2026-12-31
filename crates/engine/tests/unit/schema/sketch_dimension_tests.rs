@@ -1,7 +1,7 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{DimensionResult, DimensionToleranceParams, SketchDimensionParams};
+use super::{DimensionResult, DimensionStyleParams, DimensionToleranceParams, SketchDimensionParams};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, issues, output_schema_for};
@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "value",
         ],
     );
+    assert_keys(input_schema_for::<DimensionStyleParams>(), &["dimensions", "sketch", "style"]);
     assert_keys(input_schema_for::<DimensionToleranceParams>(), &["count", "dimension", "role", "sketch", "tolerance"]);
     // Only `entities` is required, and the type leaves it to the handler's message.
     let schema = input_schema_for::<SketchDimensionParams>();
