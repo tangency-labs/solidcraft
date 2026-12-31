@@ -10105,14 +10105,18 @@ mod glass_tests {
             frame.key = key;
             render_frame(&mut renderer, &device, &queue, &frame, true).as_chunks::<4>().0.iter().map(|p| i64::from(p[0])).sum()
         };
+        // The faces go back by `slope_gain` of the frame's own pixels, and a line keeps the half of
+        // its width that lies in front plus that push: at `fine` a plain 1.4 px line shows
+        // (0.7 + 0.5) / 1.4 = 86 % on every backend. At 2x it is still whole on Metal, whose gain is 2.
+        let fine = 2.0 * crate::view::slope_gain(device.adapter_info().backend);
         for tilt in [0.0, 45.0, 70.0, 80.0] {
-            for ssaa in [1.0, 2.0] {
+            for ssaa in [1.0, 2.0, fine] {
                 let bare = drawn(tilt, ssaa, Line::None);
                 let whole = bare - drawn(tilt, ssaa, Line::OnTop);
                 assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
                 let raised = bare - drawn(tilt, ssaa, Line::Raised);
                 assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
-                if tilt > 60.0 && ssaa > 1.0 {
+                if tilt > 60.0 && ssaa >= fine {
                     let plain = bare - drawn(tilt, ssaa, Line::Plain);
                     assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
                 }
