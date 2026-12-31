@@ -43174,6 +43174,45 @@ fn both_sides_of_a_tube_sawn_square_are_listed_as_long_as_their_beads_w644() {
     }
 }
 
+/// That tube and post with a web on a plate picked in the same weld, the web 6 thick from y 27 to 33 and its side at 27
+/// clicked: the web's bead lies before it on the arrow side, behind it on the other side and on both with both sides. It
+/// was laid before the web each time, twice with both sides.
+#[test]
+fn a_web_picked_with_a_tube_sawn_square_is_welded_on_the_side_asked_for() {
+    let round = |from: [f64; 3], way: [f64; 3], r: f64, long: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, long).unwrap();
+    let post = round([0.0; 3], UP, 20.0, 100.0);
+    let along = [1.0, 0.0, 0.0];
+    let bore = round([19.0, 0.0, 50.0], along, 11.0, 62.0);
+    let tube = solidcraft_kernel::boolean(&round([20.0, 0.0, 50.0], along, 15.0, 60.0), &bore, BoolOp::Cut).unwrap().unwrap();
+    let (plate, web) = (block([200.0, 0.0, 0.0], [260.0, 60.0, 10.0]), block([200.0, 27.0, 10.0], [260.0, 33.0, 50.0]));
+    let parts = [("post", &post), ("tube", &tube), ("plate", &plate), ("web", &web)];
+    let rim = [20.0, 0.0, 65.0];
+    let line = vec![
+        edge_pick("tube", tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0, rim),
+        face_pick_at(&web, "web", [230.0, 27.0, 30.0]),
+        face_pick_at(&plate, "plate", [230.0, 10.0, 10.0]),
+    ];
+    // (the beads round the tube, before the web and behind it)
+    for (side, both, want) in [("arrow", false, [2, 1, 0]), ("other", false, [2, 0, 1]), ("arrow", true, [4, 1, 1])] {
+        let s = saved("fillet", &[("a", 2.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.symbol_standard, s.side, s.both_sides) = ("flat".into(), "iso2553_2019_a".into(), side.into(), both);
+        });
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{side}, both {both}: {e}"));
+        let mut count = [0; 3];
+        for bead in &got.bodies {
+            let (lo, hi) = span_of(std::slice::from_ref(bead));
+            count[if hi[0] < 100.0 {
+                0
+            } else if lo[1] < 27.0 {
+                1
+            } else {
+                2
+            }] += 1;
+        }
+        assert_eq!(count, want, "{side}, both {both}: {:?}", got.notices);
+    }
+}
+
 /// B19-8, TRIAGE 10 (AlexanderMech, 22 Dec): a rod in a corner, its side, the floor and the wall picked in any
 /// order: a bead along both, as each has alone (a3 on a 20 mm rod: 23.230 between the rod, the plate and the
 /// line from toe to toe), and none where the floor and the wall meet behind it, in two parts or in one.

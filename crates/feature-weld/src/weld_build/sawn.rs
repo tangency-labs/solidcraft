@@ -286,23 +286,26 @@ pub(super) fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], curved: bool) ->
     }
     Some(arrow().map(|mut built| {
         match other() {
-            Ok(mut far) => {
-                // (where the beads stop, the weld list has each side's own length: not the bar's whole rim)
-                lengths::courses_measured(&mut built);
-                lengths::courses_measured(&mut far);
-                built.bodies.extend(far.bodies);
-                for notice in far.notices {
-                    // (the Weld panel shows one side's courses, the arrow side's)
-                    let of_path = matches!(notice, WeldNotice::PathLength { .. } | WeldNotice::JointPaths { .. });
-                    if of_path || (!built.notices.contains(&notice) && !matches!(notice, WeldNotice::PathCourse { .. })) {
-                        built.notices.push(notice);
-                    }
-                }
-            }
+            Ok(far) => add(&mut built, far),
             Err(why) => built.notices.push(WeldNotice::OtherSideNotBuilt { why: why.to_string() }),
         }
         built
     }))
+}
+
+/// The beads and notices of `far` with those of `built`.
+fn add(built: &mut BuiltWeld, mut far: BuiltWeld) {
+    // (where the beads stop, the weld list has each side's own length: not the bar's whole rim)
+    lengths::courses_measured(built);
+    lengths::courses_measured(&mut far);
+    built.bodies.extend(far.bodies);
+    for notice in far.notices {
+        // (the Weld panel shows one side's courses, the arrow side's)
+        let of_path = matches!(notice, WeldNotice::PathLength { .. } | WeldNotice::JointPaths { .. });
+        if of_path || (!built.notices.contains(&notice) && !matches!(notice, WeldNotice::PathCourse { .. })) {
+            built.notices.push(notice);
+        }
+    }
 }
 
 /// Whether the picks of a fillet name sawn ends alone, each bead running closed round its bar, whole.
@@ -329,7 +332,7 @@ pub(super) fn no_other_side(line: &[Picked], parts: &[(&str, &Body)]) -> Option<
     (!all.is_empty()).then(|| all.iter().any(|x| x.behind.is_none()).then_some(NO_INSIDE))
 }
 
-/// One side of [`fillet`]: `behind`, round each tube's other skin.
+/// One side of [`fillet`]: `behind`, round each tube's other skin, and on the other side of the other joints picked.
 /// shortcut: a saved start is not read, From/To and lengths start where the coped bar's do; upgrade when
 /// the Weld panel's start handle is asked for here.
 fn laid(
@@ -391,6 +394,7 @@ fn laid(
         picks.extend(roots.into_iter().map(|(e, p)| at(bar, true, e, p)));
     }
     // the picks of other joints, found again on a bar that has changed
+    let mut others: Vec<WeldPick> = Vec::new();
     for (p, _) in line.iter().zip(used).filter(|(_, used)| !**used) {
         let (Some(q), body) = (p.at, now[p.part].1) else { continue };
         let index = if !all.iter().any(|x| x.parts[0] == p.part) {
@@ -400,8 +404,15 @@ fn laid(
         } else {
             body.face_within(q.into(), TOUCH).ok().flatten()
         };
-        picks.push(at(p.part, p.edge, index.ok_or(NOT_CLOSED)?, q));
+        others.push(at(p.part, p.edge, index.ok_or(NOT_CLOSED)?, q));
     }
+    // (a tube's other side is asked for by its other skin, theirs by the weld's side: built apart)
+    let apart = if behind {
+        others
+    } else {
+        picks.append(&mut others);
+        Vec::new()
+    };
     let mut asked = s.clone();
     asked.picks.insert("line".to_owned(), picks);
     asked.picks.remove("start");
@@ -410,19 +421,24 @@ fn laid(
         return Err(IN_LENGTHS);
     }
     // (every edge that can carry a bead is picked: nothing to look for on round the bar)
-    asked.all_around &= !(stops && used.iter().all(|used| *used));
+    asked.all_around &= !(stops && (behind || used.iter().all(|used| *used)));
     if partly_off::grows(s, stops) {
         told.extend(carried::grown(&mut asked, gap, thin, leg));
     }
     let _asking = Asking::start(&now);
-    super::build_parts(&asked, &now, None, curved).map(|(mut built, _)| {
-        if stops {
-            // (the model's own rim runs on past the beads' ends)
-            let courses = lengths::courses(&asked, &now, curved, &built);
-            built.notices.retain(|n| !matches!(n, WeldNotice::PathCourse { .. }));
-            built.notices.extend(courses);
-        }
-        built.notices.extend(told);
-        built
-    })
+    let (mut built, _) = super::build_parts(&asked, &now, None, curved)?;
+    if stops {
+        // (the model's own rim runs on past the beads' ends)
+        let courses = lengths::courses(&asked, &now, curved, &built);
+        built.notices.retain(|n| !matches!(n, WeldNotice::PathCourse { .. }));
+        built.notices.extend(courses);
+    }
+    built.notices.extend(told);
+    if !apart.is_empty() {
+        let mut theirs = WeldSettings { side: "other".into(), ..s.clone() };
+        theirs.picks.insert("line".to_owned(), apart);
+        theirs.picks.remove("start");
+        add(&mut built, super::build_parts(&theirs, &now, None, curved)?.0);
+    }
+    Ok(built)
 }
