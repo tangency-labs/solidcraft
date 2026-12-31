@@ -922,6 +922,7 @@ pub use surface_replace::replace_matched_face_with;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
 pub use surface_ruled::RuledMode;
+pub use surface_ruled::ruled_chain_edge_direction;
 pub use surface_ruled::ruled_far_handles;
 pub use surface_ruled::ruled_surface;
 pub use surface_ruled::ruled_surface_noted;

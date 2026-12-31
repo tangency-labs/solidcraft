@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinEnds, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -245,6 +245,9 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
+const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
+const WALL_END_LABELS: [&str; 4] = ["ui.extrude_ends_none", "ui.extrude_ends_start", "ui.extrude_ends_far", "ui.extrude_ends_both"];
 /// What a section plane keeps: the side against its normal, the other side, or a slice about it.
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
@@ -429,6 +432,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 wall_side: usize,
                 /// The thickness outside, with Two Sides.
                 wall2: String,
+                /// The closed ends: an index into [`WALL_ENDS`].
+                wall_ends: usize,
             },
             Revolve {
                 angle: String,
@@ -655,15 +660,14 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Cut to a box instead of by the plane, and that box.
                 to_box: Box<section_box::Form>,
             },
-            /// Measure one or two picked items (vertices, edges, faces), the spacing of several round
-            /// ones or the area inside several edges: the result of the last measurement and the items it was for.
+            /// Measure one or two items, a length total, hole spacing or an enclosed area.
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
                 /// Show signed offsets along the axes of the part that owns both faces.
                 part_axes: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
-                /// a row or round a bolt circle (#10170). Off, a third pick starts over.
+                /// a row or round a bolt circle (#10170).
                 spacing: bool,
                 /// Picks add up past two, to measure the area inside the edges of a closed loop
                 /// (#37717). One of this and `spacing` is on at a time.
@@ -1921,6 +1925,7 @@ impl Dialog {
                     wall: length_default(s, "2"),
                     wall_side: 0,
                     wall2: length_default(s, "1"),
+                    wall_ends: 0,
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
@@ -3950,7 +3955,11 @@ impl Dialog {
     }
 
     /// A pick in the viewport (already accepted by the active input).
-    pub fn pick(&mut self, s: &Session, mut sel: Sel) {
+    pub fn pick(&mut self, s: &Session, sel: Sel) {
+        self.pick_with_add(s, sel, false);
+    }
+
+    pub(crate) fn pick_with_add(&mut self, s: &Session, mut sel: Sel, add: bool) {
         self.drag_undo.picked();
         if transform_face::take_pivot(s, self, &sel) {
             return;
@@ -4145,6 +4154,7 @@ impl Dialog {
                 }
             }
         }
+        let previous_count = inp.items.len();
         // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
         // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
         // and the input takes several picks while they are its picks.
@@ -4165,14 +4175,21 @@ impl Dialog {
             inp.toggle(picked);
         }
         self.focus = true;
-        // A measurement is between two items: a third pick starts over from the last one. With
-        // the panel's spacing or area option on, picks add up instead, as far as one measurement
-        // takes.
-        let most =
-            if matches!(self.kind, Kind::Measure { spacing: true, .. } | Kind::Measure { enclosed: true, .. }) { MEASURE_SEVERAL_ITEMS } else { 2 };
-        if matches!(self.kind, Kind::Measure { .. }) && inp.items.len() > most {
-            let keep = inp.items.split_off(inp.items.len() - 1);
-            inp.items = keep;
+        // A plain third pick starts over. The add key extends a length selection, and
+        // removing one of its curves keeps the others even when more than two remain.
+        if let Kind::Measure { spacing, enclosed, .. } = &self.kind
+            && inp.items.len() > 2
+        {
+            let lengths = (add || inp.items.len() < previous_count) && crate::quick_measure::length_selection(&inp.items);
+            if lengths && inp.items.len() > MEASURE_SEVERAL_ITEMS && inp.items.len() > previous_count {
+                // A toggle appends new picks. Reject just that addition, keeping the previous total.
+                inp.items.truncate(previous_count);
+                self.error = Some(tr!("measure.length_limit", limit = &MEASURE_SEVERAL_ITEMS.to_string()));
+                return;
+            }
+            if !lengths && (inp.items.len() > MEASURE_SEVERAL_ITEMS || !(*spacing || *enclosed)) {
+                inp.items = inp.items.split_off(inp.items.len() - 1);
+            }
         }
         let picked_at = self.active;
         if !inp.multi && !inp.items.is_empty() && self.active + 1 < count {
@@ -8930,8 +8947,39 @@ fn fill_cells_between(
     out
 }
 
-/// The most picks Measure keeps with its spacing or area option on: what `inspect.measure` takes.
+/// The most picks Measure keeps for a length total, spacing or area: what `inspect.measure` takes.
 const MEASURE_SEVERAL_ITEMS: usize = 64;
+
+/// The centres of an open chain of arcs may also form a row or bolt circle.
+/// Only prefer length when the picked arcs themselves join end to end.
+fn open_arc_total(s: &Session, items: &[Sel], measured: &Value) -> Option<f64> {
+    let lengths: Vec<_> = measured["items"].as_array()?.iter().map(|it| it["arc_length"].as_f64()).collect::<Option<_>>()?;
+    let st = crate::open_meshing::session_world(s);
+    let sketch_ends = |sketch: u64, id: &str| {
+        let ss = st.sketch(sketch)?;
+        let sk = &ss.sketch;
+        let (a, b) = sk.curves.get(sk.curve_index(id)?)?.kind.ends()?;
+        Some([ss.plane.to_world(sk.point(a)?), ss.plane.to_world(sk.point(b)?)])
+    };
+    let mut ends = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = match item {
+            Sel::Edge { body, index, .. } => {
+                let body = &st.body(body)?.body;
+                let [a, b] = body.topology().edge_vertices(*index)?;
+                [body.vertex_point(a as usize)?, body.vertex_point(b as usize)?]
+            }
+            Sel::SketchCurve { id, sketch: None } => sketch_ends(curves_sketch_in(s, std::slice::from_ref(id), None)?, id)?,
+            Sel::SketchCurve { id, sketch: Some(sketch) } | Sel::ExternalSketchCurve { id, sketch } => sketch_ends(*sketch, id)?,
+            _ => return None,
+        };
+        ends.push(pair.map(|p| [p.x, p.y, p.z]));
+    }
+    const JOIN_MM: f64 = 1e-6;
+    let path = cad_geom::chain::chain(&ends, &lengths, JOIN_MM)?;
+    let [a, b] = path.ends.map(Vec3::from);
+    (a.dist(b) > JOIN_MM && path.length.is_finite()).then_some(path.length)
+}
 
 /// Measure again when the picked items or the design changed (a parameter edited, undo, a script
 /// or an agent) or the section a picked cut face is part of, as the quick readout does: the panel
@@ -8939,7 +8987,7 @@ const MEASURE_SEVERAL_ITEMS: usize = 64;
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
     let now = Some((measured_design(&app.session), crate::cut_face::cut_by(&app.session, &items)));
-    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
+    if let Kind::Measure { result, of, at, labels, spacing, enclosed, .. } = &mut d.kind
         && (*of != items || *at != now)
     {
         // Another measurement: its labels start in their own places.
@@ -8948,7 +8996,28 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
         }
         // A cut face still being looked for is measured once it is found.
         let ready = !crate::cut_face::awaited(app, &items);
-        *result = (ready && !items.is_empty()).then(|| app.session.measure_items(&items));
+        *result = (ready && !items.is_empty()).then(|| {
+            let measured = app.session.measure_items(&items);
+            // An explicit request keeps its own result or refusal. A closed loop can
+            // also have spacing, so leave both answers available to the panel.
+            if *spacing
+                || *enclosed
+                || !(3..=MEASURE_SEVERAL_ITEMS).contains(&items.len())
+                || measured.get("enclosed").is_some()
+                || !crate::quick_measure::length_selection(&items)
+            {
+                return measured;
+            }
+            if measured.get("error").is_some() {
+                return crate::quick_measure::length_total(&app.session, &items).unwrap_or(measured);
+            }
+            if measured["spacing"].is_object()
+                && let Some(total) = open_arc_total(&app.session, &items, &measured)
+            {
+                return json!({"count": items.len(), "total_length_mm": total});
+            }
+            measured
+        });
         *of = items;
         *at = now.filter(|_| ready);
     }
@@ -10866,8 +10935,8 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
-    /// Scale To size: the picks `present` was measured for.
-    scale_picks: Option<Vec<Sel>>,
+    /// Scale To size: the design's revision and the picks `present` was measured for.
+    scale_measured: Option<(u64, Vec<Sel>)>,
     /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
     scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
@@ -13183,6 +13252,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             wall,
             wall_side,
             wall2,
+            wall_ends,
             ..
         } => {
             need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
@@ -13265,7 +13335,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
             if *thin && one_sketch_of_areas {
                 let (sketch, indices) = profiles();
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -13296,7 +13366,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Some(id) if has_all(id) => id,
                     _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
                 };
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -17100,6 +17170,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
                 wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
+                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|e| ThinEnds::parse(e) == Some(t.close_ends)).unwrap_or(0)),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {
