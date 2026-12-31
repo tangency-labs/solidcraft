@@ -604,6 +604,7 @@ impl Document {
                 return false;
             };
             let old_doc = before_doc.unwrap_or(doc);
+            let mut moved = false;
             let mut certificate = || -> Result<(u64, Option<FaceCertificate>)> {
                 let missing = || {
                     let what = if linked { "linked face" } else { "face" };
@@ -657,6 +658,15 @@ impl Document {
                 } else {
                     indices
                 };
+                // A face with a number for its name is the one it was when it still lies on the
+                // same surface, in a file that names no faces: only there does the update match
+                // the numbered faces (`linked_face_numbers`).
+                if linked && ["face", "within"].iter().any(|of| name.starts_with(&format!("F{feature}:{of}:"))) {
+                    let was = crate::naming::faces_with_stem(old, &target.name);
+                    let same = |now: &usize| was.iter().any(|was| crate::linked_face_numbers::one_surface(&old.body, *was, &new.body, *now));
+                    let matched = doc.feature(feature).is_some_and(|f| f.link_faces.iter().all(Vec::is_empty));
+                    moved = !matched || !indices.iter().all(same);
+                }
                 let mut certificate = None;
                 for index in indices {
                     if !matches!(new.body.face_sources().and_then(|sources| sources.get(index)), Some(Some(solidcraft_kernel::FaceSource::Imported { producer: Some(id), .. })) if *id == feature)
@@ -676,7 +686,7 @@ impl Document {
                     target.certificate = certificate;
                     target.name = name;
                     target.origin_feature = feature;
-                    if linked && target.name.starts_with(&format!("F{feature}:face:")) {
+                    if moved {
                         warnings.push(format!("{label} refers to a linked face by its place in the file; check its attachment after this update"));
                     } else if linked && crate::naming::is_tie_numbered_link_face(&target.name, feature) {
                         warnings.push(format!(
@@ -1058,6 +1068,7 @@ impl Document {
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
+        author: u64,
         name: Option<&str>,
         at: cad_values::Vec3,
         saved: &Plane,
@@ -1074,7 +1085,7 @@ impl Document {
         ) {
             return None;
         }
-        if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
+        if anchor.component != author || anchor.path != anchor.author_path || anchor.placement.is_some() {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
@@ -1085,6 +1096,10 @@ impl Document {
         if self.model_body_component(body) != anchor.component {
             return None;
         }
+        // Resolve both paths to reject deleted or reparented occurrences. The equal
+        // component and paths above establish the same definition frame without requiring
+        // inverse(frame) * frame to round to exact identity for rotated occurrences.
+        anchor.source_to_author(self, author, body).ok()?;
         // The feature the certificate names is still of the kind that makes such a face.
         let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
             crate::config::FaceCertificate::Box { .. } => {
@@ -1161,7 +1176,7 @@ impl Document {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some((saved, *at))) {
                         Ok(found) => found,
-                        Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
+                        Err(error) => doc.old_cap_plane(anchor, author, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
@@ -1708,6 +1723,17 @@ impl Document {
         let (indices, note) = match facing {
             Some(saved) => self.attachment_face_indices(anchor, author, state, body, saved)?,
             None => self.anchored_face_indices(state, body, &anchor.target)?,
+        };
+        // The attachment keeps its face. Where the point it was picked at lies on another
+        // feature's face now (a join that made one face of two parted again), it says so.
+        let moved_off = facing.and_then(|(_, at)| {
+            let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+            let other = crate::name_lookup::face_at_pick_instead(body, &indices, crate::apply_point(&to_body, at))?;
+            Some(crate::name_lookup::picked_on_another("face", &anchor.target.name, crate::naming::face_names(body).get(other)?))
+        });
+        let note = match (note, moved_off) {
+            (Some(note), Some(moved_off)) => Some(format!("{note}; {moved_off}")),
+            (note, moved_off) => note.or(moved_off),
         };
         let first = indices.first().copied().ok_or_else(|| DocError::Unknown("attached face no longer exists".into()))?;
         let certificate = anchor.target.certificate.as_ref();

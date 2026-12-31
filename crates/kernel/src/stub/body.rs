@@ -624,6 +624,14 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
+    }
+
     /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
     ///
     /// # Errors
@@ -1665,6 +1673,10 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it intersects no bodies.
     pub fn meets(&self, _other: &Body) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
         refused("whether two bodies meet")
     }
 
