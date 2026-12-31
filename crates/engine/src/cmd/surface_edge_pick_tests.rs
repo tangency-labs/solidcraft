@@ -609,8 +609,9 @@ fn strip_from_hole(long: &str, holes: &[f64], at: f64, pick: [f64; 3]) -> Sessio
 
 /// A hole is often picked just where its edge starts and ends, which is no corner: the pick is on that
 /// hole. Holes at 30 and 70: made longer, the plate would carry the pick to the second, but the
-/// strip is still on the first, and says nothing. Holes at 120 to 180: the number of the one at 140,
-/// the fifth edge by x, is the one at 180's in a plate 400 long, which is used, as before, and said.
+/// strip is still on the first, and says nothing. Holes at 120 to 180: the strip stays on the one at
+/// 140 in a plate 400 long too, found by its circle (#37049). A design that holds that hole by its
+/// number, the fifth edge by x, has the one at 180 there, which is used, as before, and said.
 #[test]
 fn a_pick_where_a_hole_starts_is_on_that_hole() {
     for pick in [[35.0, 30.0, 0.0], [30.0, 35.0, 0.0]] {
@@ -622,9 +623,18 @@ fn a_pick_where_a_hole_starts_is_on_that_hole() {
     }
     for (pick, text) in [([145.0, 30.0, 0.0], "[145, 30, 0]"), ([140.0, 35.0, 0.0], "[140, 35, 0]")] {
         let mut s = strip_from_hole("200 mm", &[120.0, 140.0, 160.0, 180.0], 140.0, pick);
+        let mut by_number = numbered(&s, 5);
         set(&mut s, "W", "400 mm");
-        assert!((bounds(&mut s, "Strip")[3] - 185.0).abs() < 1e-3);
-        let said = said_last(&mut s);
+        let [near, _, _, far, _, _] = bounds(&mut s, "Strip");
+        assert!((near - 135.0).abs() < 1e-3 && (far - 145.0).abs() < 1e-3, "{pick:?}: {near} to {far}");
+        assert_eq!(said_last(&mut s), "", "{pick:?}");
+        let far = bounds(&mut by_number, "Strip")[3];
+        assert!((far - 145.0).abs() < 1e-3, "{pick:?}, by its number, as saved: to {far}");
+        assert_eq!(said_last(&mut by_number), "", "{pick:?}");
+        set(&mut by_number, "W", "400 mm");
+        let far = bounds(&mut by_number, "Strip")[3];
+        assert!((far - 185.0).abs() < 1e-3, "{pick:?}, by its number: to {far}");
+        let said = said_last(&mut by_number);
         assert!(said.starts_with(&format!("may be on a different edge than was picked: {text} (now the edge through [")), "{said}");
     }
 }
