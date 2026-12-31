@@ -11388,6 +11388,60 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn over_budget_pinned_snapshot_skips_body_clones_but_keeps_the_change() {
+    use super::{CacheEntry, CachedEval, Change, EvalCache, ImportChange, KeptSlot};
+    let block = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+    let mut known = block("known", 1.0);
+    known.names = crate::naming::NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+    let unknown = block("unknown", 2.0);
+    let mut a = block("A", 3.0);
+    let mut b = block("B", 4.0);
+    a.names = crate::naming::NameCell::same(&known);
+    b.names = crate::naming::NameCell::same(&unknown);
+    let state = Arc::new(ModelState { bodies: vec![a, b], ..Default::default() });
+    let pinned = unknown.body.retained_bytes();
+    assert!(pinned > 0);
+    let whole = CachedEval {
+        error: None,
+        error_code: None,
+        warning: None,
+        import_report: None,
+        repair: None,
+        lost_projections: None,
+        refused_faces: None,
+        tries_cut: false,
+        ms: 1.0,
+        state: state.clone(),
+        unchecked: None,
+        results: None,
+    };
+    let entry = || {
+        let change = whole.with(Change::Import(ImportChange { bodies: Arc::from([]), threads: Arc::from([]), blocked: Arc::from([]) }));
+        CacheEntry { key: 1, feature: 2, whole: whole.clone(), bytes: 1, cache_whole: true, change: Some((3, change)) }
+    };
+    let cache = std::sync::Mutex::new(EvalCache::with_budget(pinned));
+    let kept = KeptSlot(Some(Arc::new(KeptResults::default())));
+    let (_, clones) = body_clones(|| entry().put(&cache, &kept));
+    assert_eq!(clones, 0);
+    assert_eq!(kept.0.as_ref().unwrap().len(), 1);
+    assert!(cache.lock().unwrap().change(3).is_some());
+    assert!(cache.lock().unwrap().state(1).is_none());
+    cache.lock().unwrap().set_budget(pinned + 1);
+    entry().put(&cache, &kept);
+    let stored = cache.lock().unwrap().state(1).unwrap().state;
+    assert_eq!(super::pinned_ancestor_bytes(&stored), pinned);
+    assert_eq!(stored.bodies.len(), 2);
+    assert!(!stored.bodies[0].names.retains_ancestors());
+    assert!(stored.bodies[1].names.retains_ancestors());
+    assert!(state.bodies.iter().all(|body| body.names.retains_ancestors()));
+    for (before, after) in state.bodies.iter().zip(&stored.bodies) {
+        assert_eq!(before.name, after.name);
+        assert!(before.body.same_shape(&after.body));
+    }
+    assert_eq!(crate::naming::face_names(&state.bodies[0]), crate::naming::face_names(&stored.bodies[0]));
+}
+
+#[test]
 fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
     let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
     let source = post(500.0);

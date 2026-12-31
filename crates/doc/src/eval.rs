@@ -4936,35 +4936,38 @@ fn exact_size(state: &mut ModelState) {
     state.frame_members.shrink_to_fit();
 }
 
-/// Returns a cache-safe copy of `state` whose bodies detach `NamingOrigin` / `copy_of` chains
-/// whenever exact face names can be materialized without meshing. What the bodies that could not
-/// be detached still pin of earlier `ModelState`s is [`ancestry::Ancestry::pinned`].
-fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
+/// A flag for each visible body that can release its naming ancestors. An empty
+/// list means the snapshot needs no copy, including for cut and section data.
+fn cache_detachments(state: &ModelState) -> Vec<bool> {
     let needs_copy = state
         .bodies
         .iter()
         .any(|b| b.names.retains_ancestors() || b.cuts.try_lock().is_ok_and(|c| !c.is_empty()) || b.sections.try_lock().is_ok_and(|s| !s.is_empty()));
-    if needs_copy {
-        let mut detached = (**state).clone();
-        for b in &mut detached.bodies {
-            b.cuts = Arc::default();
-            b.sections = Arc::default();
+    if needs_copy { state.bodies.iter().map(crate::naming::resolve_for_cache).collect() } else { Vec::new() }
+}
+
+/// Apply the same decisions used for the byte charge, only once the state fits.
+fn detach_state_for_cache(state: &Arc<ModelState>, detach: &[bool]) -> Arc<ModelState> {
+    if detach.is_empty() {
+        return state.clone();
+    }
+    let mut detached = (**state).clone();
+    for (b, &release) in detached.bodies.iter_mut().zip(detach) {
+        b.cuts = Arc::default();
+        b.sections = Arc::default();
+        if release {
             let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
-            if let Some(cell) = crate::naming::try_detach_for_cache(b) {
-                b.names = cell;
-                if !keep_made {
-                    b.made = crate::lineage::Made::Before;
-                }
+            b.names = crate::naming::detach_resolved(b);
+            if !keep_made {
+                b.made = crate::lineage::Made::Before;
             }
         }
-        Arc::new(detached)
-    } else {
-        state.clone()
     }
+    Arc::new(detached)
 }
 
 /// Retained body bytes of earlier `ModelState`s still reachable through un-detached `NameCell`
-/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned`]
+/// origins or `copy_of` chains on `state`, by walking them all: what [`ancestry::Ancestry::pinned_after`]
 /// gives without walking them again for every state (the tests check they agree).
 #[cfg(test)]
 fn pinned_ancestor_bytes(state: &ModelState) -> usize {
@@ -5022,13 +5025,20 @@ impl CacheEntry {
         if !self.cache_whole {
             return;
         }
-        let whole = self.whole.with(detach_state_for_cache(&self.whole.state));
-        // The whole result holds every body of its state, those earlier features made too: it
-        // pays for one once no other kept result that holds it does.
-        let display = whole.state.display_units();
+        let detach = cache_detachments(&self.whole.state);
+        let (pinned, budget) = {
+            let Ok(mut m) = cache.lock() else { return };
+            (m.ancestry.pinned_after(&self.whole.state, &detach), m.states.budget)
+        };
+        let total = self.bytes.saturating_add(pinned);
+        // A state without pinned ancestors is eligible even when it alone exceeds the budget.
+        let fits = |budget: usize| pinned == 0 || total <= budget;
+        let ms = self.whole.ms;
+        // A rejected state can still contribute its change. Avoid cloning its
+        // bodies, allocating empty section caches and collecting its display units.
+        let whole = fits(budget).then(|| self.whole.with(detach_state_for_cache(&self.whole.state, &detach)));
+        let display = whole.as_ref().map(|w| w.state.display_units()).unwrap_or_default();
         if let Ok(mut m) = cache.lock() {
-            let ms = whole.ms;
-            let pinned_bytes = m.ancestry.pinned(&whole.state);
             if let Some((k, change)) = self.change {
                 let bytes = change.state.retained_bytes();
                 if matches!(change.state, Change::Import(_)) && change.error.is_none() {
@@ -5038,12 +5048,11 @@ impl CacheEntry {
                     m.changes.put_with_display(k, change, bytes, ms, &display);
                 }
             }
-            let total_bytes = self.bytes.saturating_add(pinned_bytes);
-            // Never pin an un-detached multi-state ancestor chain past the cache budget:
-            // `Store::put` keeps at least one entry, which would otherwise retain an entire
-            // superseded timeline through `NamingOrigin::before`.
-            if pinned_bytes == 0 || total_bytes <= m.states.budget {
-                m.states.put_with_display(self.key, whole, total_bytes, ms, &display);
+            // A shared cache's budget can change while preparing the copy.
+            if fits(m.states.budget)
+                && let Some(whole) = whole
+            {
+                m.states.put_with_display(self.key, whole, total, ms, &display);
             }
         }
     }
