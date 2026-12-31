@@ -1,1 +1,0 @@
-exchange: rational STEP curves keep their knots when their local speed resolves short edges, and rescale when their homogeneous controls require it

@@ -10,6 +10,9 @@
 macro_rules! navigation_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// X, Y or Z pressed during a mouse orbit drag turns the model about that axis alone while
+            /// the key is held (#5398). Off by default.
+            axis_orbit_keys: bool = false, PAGE_NAVIGATION;
             /// Browser-only wheel classification; native platforms keep their scroll phases.
             browser_scroll_wheel: BrowserScrollWheel = BrowserScrollWheel::Automatic, PAGE_NAVIGATION;
             /// The browser's one-time question to make a smooth mouse wheel zoom was answered "don't ask again".
@@ -22,6 +25,8 @@ macro_rules! navigation_preferences {
             level_key: String = "none".into(), PAGE_NAVIGATION;
             /// Which corner of the 3D viewport shows the view navigator (#28233). Top right by default.
             navigator_position: NavigatorPosition = NavigatorPosition::default(), PAGE_NAVIGATION;
+            /// How large the view navigator is drawn, set in its right-click menu (#38988).
+            navigator_size: NavigatorSize = NavigatorSize::default(), PAGE_NAVIGATION;
             /// Independent tool orders for the model and sketch context rings.
             radial_tools: crate::radial_context::Config = Default::default(), PAGE_NAVIGATION;
         }
