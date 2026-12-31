@@ -1533,8 +1533,9 @@ fn shown_apart(s: &Session, doc: &Document, placed: &Document, id: u64, body: &s
         let Some(own) = raw.body(body) else {
             // A further placement of a body, by its name in the world, where evaluation places it.
             let names = solidcraft_doc::WorldNames::new(doc, &raw);
+            let owners = doc.model_body_components(&raw);
             return doc.placements_as_designed().into_iter().find_map(|(component, path, at)| {
-                let mut inside = raw.bodies.iter().filter(|b| doc.model_body_component(b) == component);
+                let mut inside = raw.bodies.iter().zip(&owners).filter(|(_, owner)| **owner == component).map(|(b, _)| b);
                 let own = inside.find(|b| names.name(&b.name, component, &path) == body)?;
                 let at = doc.model_body_offset(own).map_or(at, |offset| solidcraft_doc::mat_mul(&at, offset));
                 Some(solidcraft_doc::mat_mul(&inverse, &at))
