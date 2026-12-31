@@ -2764,6 +2764,14 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
     refused("chamfer max why")
 }
 
+/// `fillet_max`, with what the search found when nothing builds.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_max_why(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn, _hint: Option<f64>) -> Result<FitSearch> {
+    refused("fillet max why")
+}
+
 /// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
 pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
     false

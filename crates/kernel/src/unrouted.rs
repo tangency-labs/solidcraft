@@ -1014,6 +1014,12 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
     solidcraft_kernel_solidcore::chamfer_max_why(body, edges, distance, hint)
 }
 
+/// [`solidcraft_kernel_solidcore::fillet_max_why`], refused as [`chamfer_max_why`].
+pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
+    crate::held_kernel::only_solidcore(&[body], "largest fillet")?;
+    solidcraft_kernel_solidcore::fillet_max_why(body, edges, radius, turn, hint)
+}
+
 /// [`solidcraft_kernel_solidcore::chamfer_sides_max_why`], refused as [`chamfer_max_why`].
 pub fn chamfer_sides_max_why(
     body: &Body,
