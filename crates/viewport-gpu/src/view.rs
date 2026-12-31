@@ -5043,8 +5043,30 @@ impl Renderer {
             )
         };
         let see_through_tris = || {
+            let (hl_ds, hl_push) = split_push(highlight_depth(t.depth));
+            let hl_push = face_push(hl_push);
             (
-                pipeline("sc_tris_hl", "vs_tri", "fs_tri", tri_layout(), highlight_depth(t.depth), alpha),
+                create_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("sc_tris_hl"),
+                    layout: Some(&solid_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_tri"),
+                        buffers: &[Some(tri_layout())],
+                        compilation_options: push_options(&hl_push),
+                    },
+                    primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+                    depth_stencil: hl_ds,
+                    multisample: wgpu::MultisampleState { count: t.samples.max(1), mask: !0, alpha_to_coverage_enabled: false },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_hl_opaque"),
+                        targets: &[Some(wgpu::ColorTargetState { format: t.format, blend: alpha, write_mask: wgpu::ColorWrites::ALL })],
+                        compilation_options: Default::default(),
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                }),
                 pipeline("sc_trans", "vs_tri", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha),
                 pipeline("sc_faded", "vs_tri", "fs_tri", tri_layout(), pushed(wgpu::CompareFunction::LessEqual, false, SEE_THROUGH_BIAS), alpha),
                 glass("sc_glass_far", wgpu::Face::Front),
@@ -5052,14 +5074,14 @@ impl Renderer {
                 pipeline("sc_ghost", "vs_tri", "fs_tri", tri_layout(), pushed(wgpu::CompareFunction::LessEqual, false, GHOST_BIAS), alpha),
                 pipeline("sc_xray", "vs_tri", "fs_tri", tri_layout(), depth(wgpu::CompareFunction::Always, false), alpha),
                 see_through_instanced(TriSource::Instanced, ""),
-                solid("sc_tris_hl_instanced", "fs_tri", None, highlight_depth(t.depth), TriSource::Instanced),
-                solid("sc_tris_hl_planned", "fs_tri", None, highlight_depth(t.depth), TriSource::Planned),
+                solid("sc_tris_hl_instanced", "fs_hl_opaque", None, highlight_depth(t.depth), TriSource::Instanced),
+                solid("sc_tris_hl_planned", "fs_hl_opaque", None, highlight_depth(t.depth), TriSource::Planned),
             )
         };
         let see_through_flat = || {
             (
                 see_through_instanced(TriSource::InstancedFlat, "_flat"),
-                solid("sc_tris_hl_instanced_flat", "fs_tri", None, highlight_depth(t.depth), TriSource::InstancedFlat),
+                solid("sc_tris_hl_instanced_flat", "fs_hl_opaque", None, highlight_depth(t.depth), TriSource::InstancedFlat),
             )
         };
         let pbr = || {
@@ -12114,5 +12136,85 @@ mod glass_tests {
         assert_eq!(lit_style_line(halo), (PaletteIndex(5), lifted_width(6.0, [[0.0; 3]; 2])), "a lifted halo, faces unknown");
         let only_lit = spilled_lines(&sc, Spill { lit: true, ..Spill::default() }).expect("they spill");
         assert!(only_lit.1.is_empty(), "lit hidden edges that fit stay in their segment buffer");
+    }
+
+    /// #45925: opaque hovered and selected highlights sample the blurred AO map just like the
+    /// unhighlighted model, so contact shading in corners does not disappear when a body or
+    /// subassembly is hovered or selected.
+    #[test]
+    fn highlighted_and_selected_opaque_bodies_keep_ambient_occlusion() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        const SIZE: u32 = 64;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = Renderer::new(
+            &device,
+            GpuTarget { format, depth: Some(crate::depth_format(&device, true)), samples: 1, tess: false, oit: false, edges: false },
+            None,
+        );
+        // Two perpendicular plates forming an inside corner facing the camera along +Z/+Y.
+        let mut scene = GpuScene::default();
+        let gray = scene.color([200, 200, 200, 255]);
+        let mut block = BlockBuilder::default();
+        let quad = |b: &mut BlockBuilder, p: [[f32; 3]; 4], n: [f32; 3], c: PaletteIndex| {
+            b.triangle([p[0], p[1], p[2]], [n; 3], c, TriClass::Opaque);
+            b.triangle([p[0], p[2], p[3]], [n; 3], c, TriClass::Opaque);
+        };
+        quad(&mut block, [[-6.0, -6.0, 0.0], [6.0, -6.0, 0.0], [6.0, 6.0, 0.0], [-6.0, 6.0, 0.0]], [0.0, 0.0, 1.0], gray);
+        let floor_verts = 0..6u32;
+        quad(&mut block, [[-6.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, 0.0, 6.0], [-6.0, 0.0, 6.0]], [0.0, -1.0, 0.0], gray);
+        scene.blocks.push(SceneBlock { key: 1, bytes: block.freeze() });
+        let mut cam =
+            solidcraft_viewport::Camera { distance: 14.0, yaw: -0.4, pitch: 0.55, up: solidcraft_viewport::UpAxis::Z, ..Default::default() };
+        cam.target.z = 1.5;
+        let vp = cam.view_proj(1.0, 12.0).to_f32();
+        let back = cam.back().to_f32();
+        let eye = cam.eye().to_f32();
+        let render_with = |renderer: &mut Renderer, hl: GpuScene, hl_key: u64, ao_radius: f32, selection_all: bool| {
+            let mut frame = test_frame(scene.clone(), 1.0);
+            frame.key = 10;
+            frame.view_proj = vp;
+            frame.back = back;
+            frame.eye = [eye[0], eye[1], eye[2], 0.0];
+            frame.ao_radius = ao_radius;
+            frame.hover_tint = [0.08, 0.08, 0.08];
+            frame.selection_tint = [0.22, 0.52, 0.92];
+            frame.selection_all = selection_all;
+            frame.hl_key = hl_key;
+            frame.hl_slot = Arc::new(Mutex::new(Some(hl)));
+            let pixels = render_frame_kind(renderer, &device, &queue, &frame, true, false, wgpu::Color::TRANSPARENT);
+            // Average luma of the rendered floor strip near the inside crease.
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in 20..44 {
+                for x in 16..48 {
+                    let i = ((y * SIZE + x) * 4) as usize;
+                    if pixels[i + 3] > 200 {
+                        sum += u64::from(pixels[i]) + u64::from(pixels[i + 1]) + u64::from(pixels[i + 2]);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count > 50, "expected shaded pixels in view");
+            sum as f64 / count as f64
+        };
+        let mut hover_hl = GpuScene::default();
+        hover_hl.hover_blocks.push(BlockTris { block: 1, tris: vec![floor_verts.clone()], vertices: floor_verts.clone() });
+        let hover_no_ao = render_with(&mut renderer, hover_hl.clone(), 1, 0.0, false);
+        let hover_with_ao = render_with(&mut renderer, hover_hl, 2, 2.5, false);
+        assert!(hover_with_ao + 1.0 < hover_no_ao, "hovered block should keep AO darkening: ao={hover_with_ao:.2} vs no_ao={hover_no_ao:.2}");
+
+        let mut sel_hl = GpuScene::default();
+        sel_hl.selected_blocks.push(BlockTris { block: 1, tris: vec![floor_verts.clone()], vertices: floor_verts });
+        let sel_no_ao = render_with(&mut renderer, sel_hl.clone(), 3, 0.0, false);
+        let sel_with_ao = render_with(&mut renderer, sel_hl, 4, 2.5, false);
+        assert!(sel_with_ao + 1.0 < sel_no_ao, "selected block should keep AO darkening: ao={sel_with_ao:.2} vs no_ao={sel_no_ao:.2}");
+
+        let all_no_ao = render_with(&mut renderer, GpuScene::default(), 5, 0.0, true);
+        let all_with_ao = render_with(&mut renderer, GpuScene::default(), 6, 2.5, true);
+        assert!(all_with_ao + 1.0 < all_no_ao, "select-all shading should keep AO darkening: ao={all_with_ao:.2} vs no_ao={all_no_ao:.2}");
     }
 }

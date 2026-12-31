@@ -645,12 +645,12 @@ fn solid_shaded(i: TOut, front: bool, k: f32, ndv: f32, fw: f32) -> vec4<f32> {
         }
     }
     // Every shown body is selected: an exact copy of what the highlight pipeline's one-body tint
-    // computes (`fs_hl_selected`: `lit_color(i, 1.0, vec4(u.sel.rgb, i.c.a), false)`), so the two
-    // tints agree instead of merely looking similar. One uniform, no per-body highlight entry.
+    // computes (`fs_hl_selected`: `lit_color(i, occlusion(i), vec4(u.sel.rgb, i.c.a), false)`), so
+    // the two tints agree instead of merely looking similar. One uniform, no per-body highlight entry.
     // A branch on a uniform, not `select()`, which would light every fragment twice.
     var c: vec4<f32>;
     if (u.sel.w > 0.5) {
-        c = lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
+        c = lit_color(i, occlusion(i), vec4<f32>(u.sel.rgb, i.c.a), false);
     } else {
         c = lit(i, occlusion(i));
     }
@@ -1010,8 +1010,9 @@ fn fs_tri(i: TOut) -> @location(0) vec4<f32> {
 
 fn hover_color(i: TOut) -> vec4<f32> {
     if (clipped(i.wp)) { discard; }
-    // An opaque body keeps its finish under the hover; a faded or see-through one stays plain.
-    return lit_color(i, 1.0, vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), i.c.a > 0.99);
+    // An opaque body keeps its finish and ambient occlusion under the hover; a faded or see-through one stays plain.
+    let opaque = i.c.a > 0.99;
+    return lit_color(i, select(1.0, occlusion(i), opaque), vec4<f32>(i.c.rgb + u.tint.rgb, i.c.a), opaque);
 }
 
 /// A hovered body or face, lit over the model in a lifted colour.
@@ -1030,8 +1031,25 @@ fn fs_hl_hover_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0)
 @fragment
 fn fs_hl_selected(i: TOut) -> @location(0) vec4<f32> {
     if (clipped(i.wp)) { discard; }
-    // The selection colour stays flat and plain, so it reads the same on every finish.
-    return lit_color(i, 1.0, vec4<f32>(u.sel.rgb, i.c.a), false);
+    // The selection colour stays flat and plain, while opaque surfaces keep their ambient occlusion.
+    return lit_color(i, select(1.0, occlusion(i), i.c.a > 0.99), vec4<f32>(u.sel.rgb, i.c.a), false);
+}
+
+/// A highlighted body or face drawn in its palette colour: opaque surfaces keep ambient occlusion.
+fn hl_opaque(i: TOut) -> vec4<f32> {
+    if (clipped(i.wp)) { discard; }
+    return lit_color(i, select(1.0, occlusion(i), i.c.a > 0.99), i.c, false);
+}
+
+@fragment
+fn fs_hl_opaque(i: TOut) -> @location(0) vec4<f32> {
+    return hl_opaque(i);
+}
+
+@fragment
+fn fs_hl_opaque_flat(i: FOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let t = flat_fragment(i, front);
+    return hl_opaque(t);
 }
 
 /// Reference planes: shaded like `fs_tri`, but never cut by the section plane.
