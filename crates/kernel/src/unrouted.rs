@@ -914,18 +914,6 @@ pub fn sweep_smooth(plane: &Plane, region: &Region2, path: &[PathSeg], tolerance
     solidcraft_kernel_solidcore::sweep_smooth(plane, region, path, tolerance, ends)
 }
 
-/// [`solidcraft_kernel_solidcore::patch_edges_report`], refused on a body another kernel holds.
-pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    crate::held_kernel::only_solidcore(&[body], "patch")?;
-    solidcraft_kernel_solidcore::patch_edges_report(body, at, spec)
-}
-
-/// [`solidcraft_kernel_solidcore::patch_edges_across`], as [`patch_edges_report`].
-pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    crate::held_kernel::only_solidcore(bodies, "patch")?;
-    solidcraft_kernel_solidcore::patch_edges_across(bodies, at, spec)
-}
-
 /// [`solidcraft_kernel_solidcore::paired_riser_rounds`]. On a body another kernel holds the fillet's
 /// own refusal stands: the pair is solidcore's second try at what it refused.
 pub fn paired_riser_rounds(refused: KernelError, body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {

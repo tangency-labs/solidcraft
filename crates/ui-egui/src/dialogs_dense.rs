@@ -1423,6 +1423,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 wall,
                 wall_side,
                 wall2,
+                wall_ends,
                 ..
             } = &mut d.kind
             else {
@@ -1440,6 +1441,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let location_tip = extrude_tip("Wall Location", tr!("ui.extrude_location_tip"));
             let wall_tip = extrude_tip("Wall Thickness", tr!("ui.extrude_wall_tip"));
             let outside_tip = extrude_tip("Thickness Outside", tr!("ui.extrude_outside_tip"));
+            let ends_tip = extrude_tip("ui.extrude_close_ends", tr!("ui.extrude_close_ends_tip"));
             let mut options = vec![Field::toggle("thin", "Thin Extrude", thin).with_help(&thin_tip)];
             if *direction != 2 {
                 options.push(Field::toggle("reverse", "Reverse Direction", &mut reverse).with_help(&reverse_tip));
@@ -1452,6 +1454,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 if second_wall {
                     options.push(Field::positive("wall2", "Thickness Outside", wall2, "").with_help(&outside_tip));
                 }
+                options.push(Field::choice("ex_wall_ends", "ui.extrude_close_ends", wall_ends, &WALL_END_LABELS).with_help(&ends_tip));
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));
@@ -2329,8 +2332,8 @@ fn scale_type_switched(kind: &mut Kind, was: usize) {
     }
 }
 
-/// Scale's To size opens at the size the picked bodies have, and follows the picks: a size nobody
-/// changed becomes the new bodies', one that was typed stays.
+/// Scale's To size opens at the size the picked bodies have, and follows the picks and the design: a
+/// size nobody changed becomes the one the bodies have now, one that was typed stays.
 fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
     let Kind::Scale { by: super::SCALE_TO_SIZE, size, present, .. } = &mut d.kind else { return };
     // A field left empty follows the picks again.
@@ -2338,7 +2341,8 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         *typed = !size.trim().is_empty() && (*typed || size != present);
     }
     let picks = selection::items(&d.inputs, 0);
-    if d.mode_drafts.scale_picks.as_deref() == Some(picks) {
+    let revision = app.session.revision;
+    if d.mode_drafts.scale_measured.as_ref().is_some_and(|(at, of)| *at == revision && of == picks) {
         return;
     }
     // Bodies that can't be sized together show no size here; the command says why.
@@ -2352,7 +2356,7 @@ fn show_scale_size(app: &SolveApp, d: &mut Dialog) {
         }
         *present = now;
     }
-    d.mode_drafts.scale_picks = Some(picks.to_vec());
+    d.mode_drafts.scale_measured = Some((revision, picks.to_vec()));
 }
 
 /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
