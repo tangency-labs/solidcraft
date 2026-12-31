@@ -706,6 +706,8 @@ const START_PROBE_MM: f64 = 0.1;
 /// "Goes into a body" is decided where the extrude starts: just past the profile in the
 /// direction it grows, or halfway along it. With the halfway point alone, a cut dragged far
 /// past a body's far side read as a Join (#1257).
+/// An extrude To Object that comes to the picked face from the open is asked halfway to that face
+/// (`reach_from_the_open`), not halfway to the pick (#45707).
 ///
 /// Faces picked in the world are probed in the placed model; one that cannot be placed is the
 /// error.
@@ -860,6 +862,14 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // Halfway to a To pick can lie inside a body the extrude only comes up to: it is then asked
+    // halfway to where it meets the picked face.
+    let d = match p.get("to").and_then(vec3) {
+        Some(to) if !inside(base + n * near(d)) && inside(base + n * (d * 0.5)) => {
+            reach_from_the_open(s, st, grouped.is_none().then_some(frame), base, n * d.signum(), to).map_or(d, |reach| reach * d.signum())
+        }
+        _ => d,
+    };
     // To Next ends at the first face in its way: only what lies right in front of the profile
     // tells a cut from an addition.
     if to_next_given(p) {
@@ -898,6 +908,48 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn auto_operation_point_tests() -> usize {
     AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
+}
+
+/// How far an extrude To Object goes from its start `base` along `travel` before it first meets
+/// the face picked at `to`, when it comes to that face from the open. A pick on a round or
+/// slanted face says nothing of that by its own height: one on the upper half of a lying shaft is
+/// higher than the shaft's middle, so for a profile under the shaft halfway to it lies inside the
+/// shaft, and a post up to the shaft read as a Cut (#45707).
+///
+/// `None` when the pick's height stands: on no face, on a mesh body, on an edge whose level is the
+/// end, on a face the line from `base` misses, or on one it meets from inside the material (a
+/// bore's wall, a part's far side), where the extrude goes through the body to get there.
+///
+/// `st` is seen from the component `frame`, as the evaluator finds the face; `None` for the
+/// placed model, where grouped faces are picked.
+fn reach_from_the_open(s: &Session, st: &solidcraft_doc::ModelState, frame: Option<u64>, base: Vec3, travel: Vec3, to: Vec3) -> Option<f64> {
+    let seen = match frame {
+        Some(component) => solidcraft_doc::state_in_frame(&s.doc, st, component).ok()?,
+        None => std::borrow::Cow::Borrowed(st),
+    };
+    let hit = super::face::face_at_state(&seen, to, None).ok().flatten().filter(super::face::FaceHit::near)?;
+    let body = &seen.body(&hit.body)?.body;
+    if body.is_mesh() {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(base, travel)?;
+    let on_edge = solidcraft_kernel::comb_edge_near(body, to).ok()?.is_some_and(|(off, _)| off <= hit.tolerance());
+    if on_edge && solidcraft_doc::to_end_is_flat(&seen, &plane, to) {
+        return None;
+    }
+    // A round side can be several faces of one surface, as on many imported shafts: the half that
+    // faces the profile is met first, whichever half was picked.
+    let picked = hit.face as usize;
+    let surface = solidcraft_kernel::face_surface(body, picked);
+    let region = body.exact_bounds().ok()?;
+    let is_picked = |face: usize| {
+        let same = |a, b| solidcraft_kernel::same_surface(a, &b, body.tolerance(), &region);
+        face == picked || surface.as_ref().zip(solidcraft_kernel::face_surface(body, face)).is_some_and(|(a, b)| same(a, b))
+    };
+    let hits = body.face_hits_by_ray(base.into(), travel.into()).ok()?;
+    let reach = hits.iter().find(|h| h.distance > body.tolerance() && is_picked(h.face))?.distance;
+    let before = base + travel * (reach - (reach * 0.5).min(START_PROBE_MM));
+    matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside)).then_some(reach)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
