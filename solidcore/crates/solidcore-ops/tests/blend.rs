@@ -54800,6 +54800,31 @@ fn chamfered_together_and_in_turn(body: &Body, picks: &[[f64; 3]], sizes: &[f64]
     [&together, &in_turn].map(|made| volume(made) - before)
 }
 
+/// A round bar of radius `big` along x with two upright pins of `radii` through its axis, their
+/// rims `gap` apart, and a point on each rim.
+#[allow(clippy::disallowed_methods)] // the test's own shape
+fn bar_with_two_pins(big: f64, radii: [f64; 2], gap: f64) -> (Body, Vec<[f64; 3]>) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let mut body = make_cylinder([0.0; 3], big, 80.0).unwrap();
+    // z to x, x to -z
+    body.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let at = [30.0, 30.0 + radii[0] + gap + radii[1]];
+    let mut picks = Vec::new();
+    for (x, r) in at.into_iter().zip(radii) {
+        let pin = make_cylinder([x, 0.0, 0.0], r, big + 10.0).unwrap();
+        body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
+        picks.push([x, r, (big * big - r * r).sqrt()]);
+    }
+    (body, picks)
+}
+
 /// #45217: two pins on a round bar of radius 15 along x, their rims nearer than four times the
 /// chamfer, came out with one offset each, a third too small, as if a chamfer of 1 reached 2 from
 /// its rim. It reaches 1.065 at most, so rims 3.7 and even 2.4 apart leave two chamfers of 1 their
@@ -54809,8 +54834,6 @@ fn chamfered_together_and_in_turn(body: &Body, picks: &[[f64; 3]], sizes: &[f64]
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own shape and numbers
 fn two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked() {
-    use solidcore_ops::boolean::{boolean, BooleanOp};
-
     all_fixes();
     let big = 15.0_f64;
     // the two ways round the rim, by the pin's angle and by the ellipse's, come to the same
@@ -54825,22 +54848,7 @@ fn two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked() {
         ([6.0, 6.0], [1.0, 1.0], 2.4),
         ([5.0, 6.0], [0.8, 1.5], 3.2),
     ] {
-        let mut body = make_cylinder([0.0; 3], big, 80.0).unwrap();
-        // z to x, x to -z
-        body.transform(&[
-            [0.0, 0.0, -1.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ])
-        .unwrap();
-        let at = [30.0, 30.0 + radii[0] + gap + radii[1]];
-        let mut picks = Vec::new();
-        for (x, r) in at.into_iter().zip(radii) {
-            let pin = make_cylinder([x, 0.0, 0.0], r, big + 10.0).unwrap();
-            body = boolean(body, pin, BooleanOp::Union).unwrap().unwrap();
-            picks.push([x, r, (big * big - r * r).sqrt()]);
-        }
+        let (body, picks) = bar_with_two_pins(big, radii, gap);
         let want: f64 = radii
             .iter()
             .zip(sizes)
@@ -54852,6 +54860,31 @@ fn two_pin_rims_nearer_than_four_chamfers_are_as_wide_as_asked() {
             (together - in_turn).abs() < 1e-2,
             "{gap}: {together} {in_turn}"
         );
+    }
+}
+
+/// #37481: the bar and pins of [`two_pin_rims_chamfered_together_match_each_alone`] with the pins
+/// closer together. On the line between them a chamfer reaches just its size, so two of 1.2 leave
+/// 0.1 between them at a gap of 2.5. A pin gains 11.0387 at 0.827 and 23.7728 at 1.2
+/// ([`post_foot_adds`]); with one offset each it gained a third less.
+#[test]
+fn two_pins_a_little_over_two_chamfers_apart_are_chamfered_as_wide_as_asked() {
+    all_fixes();
+    let (big, r) = (12.224_774_050_643_182, 4.972_966_415_941_464);
+    for (d, gaps) in [(0.827, [2.5, 3.0].as_slice()), (1.2, &[2.5, 3.0, 3.5, 4.0])] {
+        let want = 2.0 * post_foot_adds(big, [r, r], d);
+        for &gap in gaps {
+            let (body, picks) = bar_with_two_pins(big, [r, r], gap);
+            let [together, in_turn] = chamfered_together_and_in_turn(&body, &picks, &[d, d]);
+            assert!(
+                (together - want).abs() < 1e-2,
+                "{d} at {gap}: {together} {want}"
+            );
+            assert!(
+                (together - in_turn).abs() < 1e-2,
+                "{d} at {gap}: {together} {in_turn}"
+            );
+        }
     }
 }
 
@@ -54940,21 +54973,14 @@ fn two_oval_feet_close_together_on_a_hub_are_chamfered_as_wide_as_asked() {
     assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
 }
 
-/// #45217: a tube of radii 10.5 and 6.5 whose top slopes by 0.4, both its rims chamfered 1.2. The
-/// rims lie one inside the other, 4 apart at the nearest. On a slope a chamfer reaches `1.2 sqrt(1 +
-/// 0.4^2) = 1.292` from its rim at most, so there is room for both: they take 45.7518 and 31.3662
-/// ([`slanted_rim_loses`]), where they came out with one offset each.
-#[test]
-#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
-fn both_rims_of_a_tube_with_a_slanted_top_are_chamfered_as_wide_as_asked() {
+/// A tube along z of radii `outer` and `inner`, all that is over the plane `z = slope x` cut off.
+fn tube_with_a_slanted_top(outer: f64, inner: f64, slope: f64) -> Body {
     use solidcore_ops::boolean::{boolean, BooleanOp};
 
-    all_fixes();
-    let (outer, inner, slope, d) = (10.5, 6.5, 0.4, 1.2);
     let tube = make_cylinder([0.0, 0.0, -20.0], outer, 40.0).unwrap();
     let bore = make_cylinder([0.0, 0.0, -25.0], inner, 50.0).unwrap();
     let tube = boolean(tube, bore, BooleanOp::Subtract).unwrap().unwrap();
-    // all that is over the plane z = slope x
+    // all that is over the plane
     let corners = [
         [-20.0, -20.0, -20.0 * slope],
         [20.0, -20.0, 20.0 * slope],
@@ -54976,12 +55002,48 @@ fn both_rims_of_a_tube_with_a_slanted_top_are_chamfered_as_wide_as_asked() {
         true,
     )
     .unwrap();
-    let tube = boolean(tube, over, BooleanOp::Subtract).unwrap().unwrap();
+    boolean(tube, over, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// #45217: a tube of radii 10.5 and 6.5 whose top slopes by 0.4, both its rims chamfered 1.2. The
+/// rims lie one inside the other, 4 apart at the nearest. On a slope a chamfer reaches `1.2 sqrt(1 +
+/// 0.4^2) = 1.292` from its rim at most, so there is room for both: they take 45.7518 and 31.3662
+/// ([`slanted_rim_loses`]), where they came out with one offset each.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own shape and numbers
+fn both_rims_of_a_tube_with_a_slanted_top_are_chamfered_as_wide_as_asked() {
+    all_fixes();
+    let (outer, inner, slope, d) = (10.5, 6.5, 0.4, 1.2);
+    let tube = tube_with_a_slanted_top(outer, inner, slope);
     let picks = [[0.0, outer, 0.0], [0.0, inner, 0.0]];
     let want = slanted_rim_loses(outer, slope, d, false) + slanted_rim_loses(inner, slope, d, true);
     let [together, in_turn] = chamfered_together_and_in_turn(&tube, &picks, &[d, d]);
     assert!((together + want).abs() < 1e-2, "{together} {want}");
     assert!((together - in_turn).abs() < 1e-2, "{together} {in_turn}");
+}
+
+/// #37481: the same with an outer radius of 10 and a top sloping by 1/2 and by 1/10. Round a bore
+/// of radius 5 a chamfer of 1 takes 47.4175 and 47.1245 from both rims, and round one of radius 8
+/// a chamfer of 0.4 takes 9.1042 and 9.0479 ([`slanted_rim_loses`]).
+#[test]
+fn both_rims_of_a_thin_tube_with_a_slanted_top_are_chamfered_as_wide_as_asked() {
+    all_fixes();
+    let outer = 10.0;
+    for (inner, d) in [(5.0, 1.0), (8.0, 0.4)] {
+        for slope in [0.5, 0.1] {
+            let tube = tube_with_a_slanted_top(outer, inner, slope);
+            let picks = [[0.0, outer, 0.0], [0.0, inner, 0.0]];
+            let want = slanted_rim_loses(outer, slope, d, false)
+                + slanted_rim_loses(inner, slope, d, true);
+            let [together, in_turn] = chamfered_together_and_in_turn(&tube, &picks, &[d, d]);
+            let at = format!("bore {inner}, slope {slope}");
+            assert!((together + want).abs() < 1e-2, "{at}: {together} {want}");
+            assert!(
+                (together - in_turn).abs() < 1e-2,
+                "{at}: {together} {in_turn}"
+            );
+        }
+    }
 }
 
 /// What a chamfer adds at the foot of a round pin of radius `r` that leans on a plate, `wall` along
