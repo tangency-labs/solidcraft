@@ -979,12 +979,13 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
 /// The ways a refused selection may still heal, asked after every other,
 /// [`delete_faces_grown`]'s larger selections included, so none that heals without them changes:
 /// the outline of a flat face made anew ([`heal_rebounding`]), the openings closed on the faces
-/// they lie in ([`heal_openings`]), and a chamfer all the way round
-/// ([`heal_ring_of_chamfers`]). `None` where none heals; a stop is passed on, and so is
+/// they lie in ([`heal_openings`]), a chamfer all the way round
+/// ([`heal_ring_of_chamfers`]) and a step between two parallel tops levelled
+/// ([`heal_level_step`]). `None` where none heals; a stop is passed on, and so is
 /// the refusal of a pick whose gap would close over a hole ([`clear_of_the_rest`], #39189), which the
-/// two last ways check too.
+/// later ways check too.
 fn heal_last(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
-    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 3] = [heal_rebounding, heal_openings, heal_ring_of_chamfers];
+    let ways: [fn(&Body, &[usize]) -> Result<Option<Body>>; 4] = [heal_rebounding, heal_openings, heal_ring_of_chamfers, heal_level_step];
     if stopped() {
         // the refusal is the stop
         return Ok(None);
@@ -1056,6 +1057,57 @@ fn heal_ring_of_chamfers(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
         Some(healed) => without_slits(body, clear_of_the_rest(body, healed)?),
         None => Ok(None),
     }
+}
+
+/// The riser of a step between two parallel flat tops, picked alone (#44293). Neither top can
+/// run on across the gap, as both are beside it at different heights, so no loop of the gap lies
+/// on a neighbour's plane. The lower top moves out to the higher one's plane, which levels the
+/// step as the planar healer does where the riser is picked with other faces. `None` where the
+/// selection is not such a riser, or the move does not take off exactly the picked faces.
+fn heal_level_step(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
+    let rec = crate::native::shared_brep_record(body)?;
+    let del: BTreeSet<usize> = faces.iter().copied().collect();
+    let Some(neighbours) = neighbours_of(&rec, &del) else { return Ok(None) };
+    let plane = |f: usize| match surf_of(&rec, f) {
+        Some(Surf::Plane { n, d }) => Some((n, d)),
+        _ => None,
+    };
+    let tol = body.size().max(1e-9) * 1e-7;
+    let array = |v: Vec3| [v.x, v.y, v.z];
+    let Some(risers) = del.iter().map(|&f| plane(f).map(|(n, d)| (array(n), d))).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let beside: Vec<_> = neighbours.iter().filter_map(|&f| plane(f).map(|(m, e)| (f, array(m), e))).collect();
+    let corners: Vec<[f64; 3]> = del
+        .iter()
+        .flat_map(|&f| crate::offset::face_edges(&rec, f))
+        .filter_map(|e| rec.edges.get(e as usize))
+        .flat_map(|e| e.vertices)
+        .filter_map(|v| rec.vertices.get(v as usize))
+        .map(|v| v.point)
+        .collect();
+    let Some((low, rise)) = solidcore_ops::level_step::level_step(&risers, &beside, &corners, tol) else { return Ok(None) };
+    // A face across one of the lower top's edges on its plane is more of that top, as Split Face
+    // leaves it: raising only this piece would stand a new step along the line.
+    let at = |f: usize| plane(f).map(|(m, e)| (array(m), e));
+    let Some(across) = neighbours_of(&rec, &BTreeSet::from([low])) else { return Ok(None) };
+    let across: Vec<_> = across.into_iter().filter_map(at).collect();
+    if at(low).is_none_or(|top| solidcore_ops::level_step::any_level(top, &across, tol)) {
+        return Ok(None);
+    }
+    let Some(healed) = crate::offset_faces_numbered(body, &[low], rise)? else { return Ok(None) };
+    let Some(history) = healed.history() else { return Ok(None) };
+    let kept: BTreeSet<usize> = history
+        .faces
+        .iter()
+        .flat_map(|f| &f.origins)
+        .filter_map(|o| match *o {
+            FaceOrigin::Face { operand: 0, face } => Some(face),
+            _ => None,
+        })
+        .collect();
+    if !(0..rec.faces.len()).all(|f| del.contains(&f) != kept.contains(&f)) {
+        return Ok(None);
+    }
+    clear_of_the_rest(body, healed).map(Some)
 }
 
 /// The heal of a selection that takes every edge round a flat face it keeps (the six cones of a
@@ -7812,5 +7864,59 @@ mod tests {
             assert_eq!(upper_y.len(), 1, "{what}: {upper_y:?}");
             assert_eq!(crate::with_same_surface(&after, &upper_y), upper_y, "{what}: the +Y side's upper piece alone");
         }
+    }
+
+    /// #44293: the riser of a 0.05 mm step between two flat tops, picked alone on an imported
+    /// part, levels the step at the higher top: the 60 × 40 block is 20.05 high. Picked from
+    /// either side, and with growing on, which adds no face to the pick.
+    #[test]
+    fn a_step_between_two_flat_tops_is_levelled_by_its_riser_alone() {
+        for high_side in [30.0, 0.0] {
+            let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+            let pad = box_solid(Vec3::new(high_side, 0.0, 0.0), Vec3::new(high_side + 30.0, 40.0, 20.05)).unwrap();
+            let stepped = step_roundtrip(&boolean(&block, &pad, BoolOp::Union).unwrap().unwrap());
+            let riser = picked_faces(&stepped, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+            let healed = delete_faces(&stepped, &riser).unwrap();
+            assert_eq!((healed.face_count(), healed.edge_count()), (6, 12));
+            assert!(crate::failing_check(&healed).unwrap().passed());
+            let measured = healed.volume_at(1e-8).unwrap();
+            assert!((measured - 48_120.0).abs() < 1e-6, "{measured}");
+
+            let grown = super::delete_faces_grown(&stepped, &riser).unwrap();
+            assert!(grown.added.is_empty(), "{:?}", grown.added);
+            assert_eq!(grown.body.face_count(), 6);
+        }
+    }
+
+    /// A lower top split across the step's direction (Split Face): raising the piece beside the
+    /// riser alone would stand a new step along the split line, so the pick is refused.
+    #[test]
+    fn a_step_whose_lower_top_is_split_across_is_refused() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let pad = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 21.0)).unwrap();
+        let stepped = boolean(&block, &pad, BoolOp::Union).unwrap().unwrap();
+        let top = picked_faces(&stepped, &[Vec3::new(15.0, 20.0, 20.0)]);
+        let across = crate::splitface::SplitTool::Plane(solidcore_record::Plane { origin: Vec3::new(15.0, 0.0, 0.0), ..solidcore_record::Plane::YZ });
+        let split = crate::split_faces(&stepped, &top, &across).unwrap();
+        let riser = picked_faces(&split, &[Vec3::new(30.0, 20.0, 20.5)]);
+
+        assert!(delete_faces(&split, &riser).is_err());
+    }
+
+    /// A rib raised across a block leaves two low tops on one plane: levelling the step on one
+    /// side of it takes that side's riser and leaves the other side's step as it was.
+    #[test]
+    fn levelling_one_step_of_a_rib_leaves_the_other() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(90.0, 40.0, 20.0)).unwrap();
+        let rib = box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.05)).unwrap();
+        let ribbed = boolean(&block, &rib, BoolOp::Union).unwrap().unwrap();
+        let riser = picked_faces(&ribbed, &[Vec3::new(30.0, 20.0, 20.025)]);
+
+        let healed = delete_faces(&ribbed, &riser).unwrap();
+        assert_eq!(healed.face_count(), 8);
+        assert!(crate::failing_check(&healed).unwrap().passed());
+        let measured = healed.volume_at(1e-8).unwrap();
+        assert!((measured - 72_120.0).abs() < 1e-6, "{measured}");
     }
 }

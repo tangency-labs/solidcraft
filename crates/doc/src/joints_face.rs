@@ -115,6 +115,7 @@ fn face_by_name<'a>(doc: &Document, st: &'a ModelState, component: u64, pick: Ve
     // design shows it (#41827).
     let owner = doc.model_body_component(body);
     super::LOOKED_EVERYWHERE.with_borrow_mut(|owners| owners.get_or_insert_default().push(owner));
+    super::FOUND_ON_ANOTHER_PART.set(super::FOUND_ON_ANOTHER_PART.get() + 1);
     let own = doc.model_body_offset(body).copied().unwrap_or(IDENTITY);
     let offset = mat_mul(&seen_from(doc, component, owner).ok_or_else(|| gone(name))?, &own);
     if offset == IDENTITY {
