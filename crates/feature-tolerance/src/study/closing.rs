@@ -1,7 +1,8 @@
 //! The dimension a chain of variables closes with.
 
 use super::refusal::name_refusal;
-use super::{ClosingRefusal, Equation, EquationKind, Limit, Range, Requirement, Variable, Violation};
+use super::shared_effect::Shared;
+use super::{ClosingRefusal, ClosingSpread, Equation, EquationKind, Limit, Planning, Range, Requirement, Variable, Violation};
 
 /// A dimension that results from others, such as a gap.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,6 +34,8 @@ pub struct Influence {
     pub variable: usize,
     /// How far the closing dimension moves for each mm of the variable.
     pub sensitivity: f64,
+    /// How far `sensitivity` may be from the exact one for the decimals typed in.
+    pub sensitivity_rounding: f64,
     /// The variable's limit at which the closing dimension is lowest. It is highest at the other.
     pub min_at: Limit,
     /// How far the variable moves the closing dimension from nominal to its minimum.
@@ -48,6 +51,10 @@ pub struct ClosingResult {
     /// The limits of the requirement that the worst case passes: none, one or both, the lower one
     /// first. Always empty without a requirement.
     pub violations: Vec<Violation>,
+    /// How it spreads in production, unless only the limits of all its variables are known.
+    pub spread: Option<ClosingSpread>,
+    /// The range to plan with, when the study has a planning factor and this dimension a spread.
+    pub planning: Option<Planning>,
 }
 
 impl ClosingDimension {
@@ -58,12 +65,19 @@ impl ClosingDimension {
         self.requirement.as_ref().map_or(Ok(()), |r| r.check().map_err(ClosingRefusal::Requirement))
     }
 
-    pub(super) fn evaluate(&self, variables: &[Variable]) -> Result<ClosingResult, ClosingRefusal> {
+    pub(super) fn evaluate(
+        &self,
+        variables: &[Variable],
+        shared: &Shared<'_>,
+        planning_factor: Option<f64>,
+    ) -> Result<ClosingResult, ClosingRefusal> {
         let closing = self.equation.closing(variables)?;
         if self.requirement.is_some_and(|r| r.overflows(&closing)) {
             return Err(ClosingRefusal::Overflow);
         }
         let violations = self.requirement.map_or_else(Vec::new, |r| r.violations(&closing));
-        Ok(ClosingResult { closing, violations })
+        let spread = ClosingSpread::of(&closing, self.requirement, variables, shared)?;
+        let planning = spread.as_ref().zip(planning_factor).map(|(spread, factor)| Planning::of(&closing, spread, factor)).transpose()?;
+        Ok(ClosingResult { closing, violations, spread, planning })
     }
 }

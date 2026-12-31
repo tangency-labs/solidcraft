@@ -4,7 +4,9 @@
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
-use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_VARIABLES, RequirementRefusal};
+use super::{
+    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_SHARED_EFFECTS, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal,
+};
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StudyRefusal {
@@ -20,6 +22,12 @@ pub enum StudyRefusal {
     Variable { index: usize, name: String, why: VariableRefusal },
     #[error("{}: {why}", measure(*.index, .name))]
     Closing { index: usize, name: String, why: ClosingRefusal },
+    #[error("{}: {why}", effect(*.index, .name))]
+    SharedEffect { index: usize, name: String, why: SharedEffectRefusal },
+    #[error("`shared_effects` accepts at most {MAX_SHARED_EFFECTS} items")]
+    TooManySharedEffects,
+    #[error("`planning_factor` must be from 1 to {MAX_PLANNING_FACTOR}")]
+    PlanningFactor,
 }
 
 /// Why a name is refused.
@@ -43,6 +51,8 @@ pub enum VariableRefusal {
     Limits,
     #[error("the lower limit ({lower}) must be <= the upper limit ({upper})")]
     LimitsCrossed { lower: f64, upper: f64 },
+    #[error("`process`: {0}")]
+    Process(ProcessRefusal),
     #[error("the sizes at the limits overflowed finite double precision")]
     Overflow,
 }
@@ -91,6 +101,12 @@ pub fn row(index: usize, name: &str) -> String {
 #[must_use]
 pub fn measure(index: usize, name: &str) -> String {
     if name.trim().is_empty() { format!("measure {}", index.saturating_add(1)) } else { format!("measure `{}`", shown(name)) }
+}
+
+/// A shared effect as messages name it: ``shared effect `Same clamping` ``.
+#[must_use]
+pub fn effect(index: usize, name: &str) -> String {
+    if name.trim().is_empty() { format!("shared effect {}", index.saturating_add(1)) } else { format!("shared effect `{}`", shown(name)) }
 }
 
 /// A name as messages show it: cut short when it is longer than a name may be.

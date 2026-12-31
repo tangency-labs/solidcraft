@@ -2,7 +2,7 @@
 
 use cad_geom::linear_range::{self, Input, linear_range};
 
-use super::EquationKind;
+use super::{EquationKind, Unbuilt};
 use crate::study::{Closing, ClosingRefusal, Influence, Limit, Range, Variable};
 
 /// Most terms of one equation.
@@ -58,11 +58,24 @@ impl EquationKind for Linear {
                 .map(|share| Influence {
                     variable: share.input,
                     sensitivity: share.coefficient,
+                    sensitivity_rounding: share.rounding,
                     min_at: if share.coefficient < 0.0 { Limit::Upper } else { Limit::Lower },
                     to_min: share.to_min,
                     to_max: share.to_max,
                 })
                 .collect(),
         })
+    }
+    /// A sum always has a value, so parts always go together: a gap below 0 is a requirement's to
+    /// judge.
+    fn value(&self, closing: &Closing, sizes: &[f64]) -> Result<f64, Unbuilt> {
+        // A variable that cancels has no part in the sum, whatever its size.
+        let mut moving = closing.influences.iter().filter(|i| i.sensitivity != 0.0);
+        let sum = moving.try_fold(self.constant, |sum, i| Some(sum + i.sensitivity * sizes.get(i.variable)?));
+        sum.filter(|value| value.is_finite()).ok_or(Unbuilt::Unsolved)
+    }
+
+    fn steps(&self) -> usize {
+        self.terms.len()
     }
 }

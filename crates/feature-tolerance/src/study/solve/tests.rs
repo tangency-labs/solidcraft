@@ -10,6 +10,8 @@ fn study(variables: Vec<Variable>, coefficients: &[f64], min: Option<f64>, max: 
             equation: Equation::Linear(Linear { terms, constant: 0.0 }),
             requirement: Some(Requirement { min, max }),
         }],
+        shared_effects: Vec::new(),
+        planning_factor: None,
     }
 }
 

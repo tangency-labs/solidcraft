@@ -116,7 +116,7 @@ fn in_equation(equation: &Equation, variable: usize) -> bool {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceSolveParams { definition, find, variable, measure } =
         serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let mut lengths = Lengths::new(s);
+    let mut lengths = Lengths::of(s);
     // The reader names the command it was written for.
     let (study, _) = tolerance_study::read(&definition, &mut lengths).map_err(|e| match e {
         EngineError::BadParams { msg, .. } => bad(CMD, msg),

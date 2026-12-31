@@ -47,11 +47,7 @@ const APP_ELEMENTS: &[Element] = &[
     }),
     element!("visual_style_dropdown", "dialog:row:Visual style", Some("dialog:Visual style"), |ui, s| {
         row(ui, "Visual style", |ui| {
-            let options: Vec<_> = crate::navigation_slots::VISUAL_STYLES
-                .iter()
-                .enumerate()
-                .map(|(index, (_, label))| (*label, crate::navigation_slots::visual_style_icon(index as u8)))
-                .collect();
+            let options = crate::navigation_slots::visual_style_options();
             dropdown_icons(ui, "gallery_visual_style", &mut s.selected, &options);
         });
     }),
@@ -97,12 +93,12 @@ fn visual_style_dropdown_specimen_selects_real_options_and_paints_their_icons() 
         for _ in 0..3 {
             crate::ui_kit::test_support::frame(&ctx, vec![], &mut draw);
         }
-        for (index, (_, label)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+        for (index, (label, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
             let trigger = solidcraft_ui_registry::handle_at("dialog:Visual style").unwrap();
             crate::ui_kit::test_support::frame(&ctx, crate::ui_kit::test_support::pointer(trigger, true), &mut draw);
             crate::ui_kit::test_support::frame(&ctx, crate::ui_kit::test_support::pointer(trigger, false), &mut draw);
             crate::ui_kit::test_support::frame(&ctx, vec![], &mut draw);
-            for (option, (_, name)) in crate::navigation_slots::VISUAL_STYLES.into_iter().enumerate() {
+            for (option, (name, _)) in crate::navigation_slots::visual_style_options().into_iter().enumerate() {
                 let rect = solidcraft_ui_registry::rect_of(&format!("dialog:Visual style:{name}")).unwrap();
                 let icon = crate::navigation_slots::visual_style_icon(option as u8);
                 let painted = solidcraft_ui_registry::rect_of(&format!("dialog:dropdown_icon:{icon}")).unwrap();
@@ -293,14 +289,14 @@ fn confirm_radial_and_history_rows_keep_multitone_artwork() {
             ("FormFeature", Some("form")),
             ("ExtrudeFeature", None),
         ] {
-            for (surface, side) in [("history_names", 15), ("history_icons", 19)] {
+            for (surface, side) in [("history_names", 18), ("history_icons", 19)] {
                 cases.push((surface, "extrude", kind, "MODEL", ramp, side));
             }
         }
         // Surface feature names without the Surface prefix use the same alias rule
         // as the browser's timeline::icon_of assignments.
-        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 15));
-        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 15));
+        cases.push(("history_names", "surface_extrude", "ExtrudeFeature", "MODEL", Some("surface"), 18));
+        cases.push(("history_names", "continuity", "MatchFeature", "MODEL", Some("surface"), 18));
         let mut dominant_accents: std::collections::HashMap<&str, std::collections::HashSet<egui::Color32>> = std::collections::HashMap::new();
         for (surface, icon, kind, tab, ramp, side) in cases {
             let ctx = crate::fonts::test_context();

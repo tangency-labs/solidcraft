@@ -42,6 +42,44 @@ fn tolerance_study_replies_with_its_schema() {
     }
 }
 
+/// Every kind of process, and a prediction with and without expected failures.
+#[test]
+fn every_process_keeps_to_the_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    for (requirement, process) in [
+        (json!({"lower": "0 mm"}), json!({"normal": {"std_dev": "0.003 mm", "mean_offset": "1 um"}})),
+        (json!(null), json!({"bounded": {"shape": "uniform", "lower": "9.99 mm", "upper": "10.01 mm"}})),
+        (json!({"upper": "1 mm"}), json!("limits_only")),
+        (json!(null), json!({"from_limits": {"shape": "triangular"}})),
+    ] {
+        let mut p = request(&json!({"deviations": {"lower": "0", "upper": "0.01"}}), &requirement);
+        p["definition"]["variables"][0]["process"] = process;
+        p["definition"]["default_process"] = json!({"normal": {"cp": 1.33}});
+        assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+        let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+        assert!(r["measures"][0]["prediction"].is_object(), "{r}");
+        assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+    }
+}
+
+#[test]
+fn shared_effects_drift_and_a_planning_factor_keep_to_the_schemas() {
+    let (input, output) = (input_schema_for::<ToleranceStudyParams>(), output_schema_for::<ToleranceStudyReply>());
+    let (input, output) = (input.as_value(), output.as_value());
+    let mut p = request(&json!({"deviations": {"lower": "0", "upper": "0.03"}}), &json!({"lower": "0 mm"}));
+    let acts_on = json!([{"variable": "bore", "factor": 1}, {"variable": "pin", "factor": -0.5}]);
+    p["definition"]["shared_effects"] = json!([{"name": "Setup", "std_dev": "0.002 mm", "acts_on": acts_on}]);
+    p["definition"]["variables"][0]["process"] = json!({"normal": {"std_dev": "0.005 mm", "drift": "1 um"}});
+    p["definition"]["variables"][1]["process"] = json!({"from_limits": {"shift_share": 0.25}});
+    p["definition"]["planning_factor"] = json!(1.5);
+    assert!(conforms(input, input, &p), "{p} doesn't match {input}");
+    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &p).unwrap();
+    assert_eq!(r["measures"][0]["prediction"]["variance_shares"][2]["shared_effect"], "Setup");
+    assert!(r["measures"][0]["planning"].is_object(), "{r}");
+    assert!(conforms(output, output, &r), "{r} doesn't match {output}");
+}
+
 /// `inspect.tolerance_stack` ignores a field it does not know unless keys are checked strictly. Here
 /// that would leave a limit unchecked, so it is refused in every mode, at every level.
 #[test]

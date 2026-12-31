@@ -324,6 +324,11 @@ pub(crate) mod thread_engagement {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod tolerance_simulation {
+    #[path = "tolerance_simulation_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod tolerance_solve {
     #[path = "tolerance_solve_tests.rs"]
     mod tests;
@@ -336,6 +341,11 @@ pub(crate) mod tolerance_stack {
 #[path = "."]
 pub(crate) mod tolerance_study {
     #[path = "tolerance_study_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod undercuts {
+    #[path = "undercuts_tests.rs"]
     mod tests;
 }
 #[path = "."]
