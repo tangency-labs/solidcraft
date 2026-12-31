@@ -45,6 +45,8 @@ enum Gives {
     Direction { u: bool },
     /// A place and all three directions. A plane's own U can still be set by a pick.
     Frame { u: bool },
+    /// A pivot that is only a point: it goes with the directions its handles showed.
+    Handles,
 }
 
 impl Gives {
@@ -212,8 +214,7 @@ fn side(app: &SolveApp, d: &Dialog, i: usize) -> Result<Side, String> {
     let place = sel_point(app, d, Some(pick));
     let Some(found) = (if own { source.picked } else { picked(app, d, input, pick) }) else {
         let at = place.ok_or_else(invalid)?;
-        // A pivot that is only a point goes with the directions its handles showed.
-        let (axes, gives) = if i == 1 { (source.axes, Gives::Frame { u: false }) } else { (IDENTITY, Gives::Place) };
+        let (axes, gives) = if i == 1 { (source.axes, Gives::Handles) } else { (IDENTITY, Gives::Place) };
         return Ok(Side { frame: at_point(axes, at), at, gives, open: false });
     };
     let u = items(d, i + 2).first().filter(|_| found.gives.takes_u());
@@ -240,6 +241,7 @@ pub(super) fn placed(app: &SolveApp, d: &Dialog, mut p: Value) -> Result<Value, 
     let [from, to] = sides(app, d);
     let (from, to) = (from?, to?);
     let on = axes(d, &to);
+    let handles = from.gives == Gives::Handles;
     let turn = |angle: &str| {
         // The move is kept as numbers, so a parameter here would lose its link.
         if !super::is_fixed(angle) {
@@ -251,7 +253,10 @@ pub(super) fn placed(app: &SolveApp, d: &Dialog, mut p: Value) -> Result<Value, 
         if !on.contains(&true) {
             return Err(tr!("align.enable_axis").to_string());
         }
-        AlignFrame::motion(from, to, flipped(d), angle, on).map_err(|e| e.to_string())
+        // A picked rim or face lies on the destination, face to face, as in Align. The handles stand
+        // for no side of the part: they go onto the destination's own axes, so the part stays upright.
+        let same_way = flipped(d) != handles;
+        AlignFrame::motion(from, to, same_way, angle, on).map_err(|e| e.to_string())
     };
     match on {
         [true, true, true, false, false, false] => p["translate"] = point_delta(to.at - from.at),

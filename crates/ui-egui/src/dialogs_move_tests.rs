@@ -7191,13 +7191,62 @@ fn a_bare_point_moves_a_part_from_its_pivot_without_turning_it() {
     assert!(!painted(&h, tr!("move.from_pivot_point")) && painted(&h, tr!("move.from_pivot_open")));
     let m = transform(&h.app, &move_cmds(&h)[0].1).unwrap();
     assert!((apply_point(&m, pivot) - BOSS).len() < 1e-5);
-    assert!(apply_vector(&m, Vec3::Z).dot(Vec3::new(0.211309, -0.365998, 0.906308)) < -1.0 + 1e-6, "the frames meet face to face, as in Align");
+    let facing = |m: &Mat| apply_vector(m, Vec3::Z).dot(Vec3::new(0.211309, -0.365998, 0.906308));
+    assert!(facing(&m) > 1.0 - 1e-6, "the handles' W goes onto the rim's: the part stands on it");
+    h.app.dialog.as_mut().unwrap().extra.insert("from_pivot_flip".into(), json!(true));
+    let over = transform(&h.app, &move_cmds(&h)[0].1).unwrap();
+    assert!((apply_point(&over, pivot) - BOSS).len() < 1e-5 && facing(&over) < -1.0 + 1e-6, "Flip turns it over there");
     // The move is kept as numbers, so a parameter in Angle would lose its link.
     let d = h.app.dialog.as_mut().unwrap();
     if let Kind::Move { angle, .. } = &mut d.kind {
         *angle = "tilt".into();
     }
     assert_eq!(crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err(), tr!("move.from_pivot_parameters"));
+}
+
+/// The handles of a pivot that is only a point go onto the axes of a destination with a whole frame,
+/// each onto its own, and a flat face gets the part standing on it.
+#[test]
+fn a_bare_pivots_handles_go_onto_the_destinations_axes() {
+    let mut h = boss_and_cover(true);
+    let base = crate::dialogs_assembly::placement_of_body(&h.app.session, "Base").unwrap();
+    let cover = crate::dialogs_assembly::placement_of_body(&h.app.session, "Cover").unwrap();
+    let (o, x, z) = (Vec3::new(30.0, 90.0, 5.0), Vec3::new(0.0, 0.6, 0.8), Vec3::new(1.0, 0.0, 0.0));
+    let seat = json!({"name": "Seat", "occurrence": 0, "frame": {"origin": [o.x, o.y, o.z], "x": [x.x, x.y, x.z], "z": [z.x, z.y, z.z]}});
+    h.app.run("joint.origin", seat).unwrap();
+    h.app
+        .run("occurrence.move", json!({"occurrence": base[0], "axis": [1, 2, 3], "angle": "70 deg", "translate": [15, 5, 25], "move_grounded": true}))
+        .unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.settle();
+    let world = h.app.session.occurrence_placement(&base).unwrap().world;
+    let row = |i: usize| Vec3::new(world[i][0], world[i][1], world[i][2]);
+    let frames =
+        [(Sel::JointOrigin { name: "Seat".into() }, o, [x, z.cross(x), z]), (Sel::Occurrence { path: base }, row(3), [row(0), row(1), row(2)])];
+    cover_from_pivot(&mut h, Sel::Occurrence { path: cover }, None, ["0", "0 deg"]);
+    let d = h.app.dialog.as_ref().unwrap();
+    let pivot = sel_point(&h.app, d, items(d, 1).first()).unwrap();
+    for (to, at, [u, v, w]) in frames {
+        for flip in [false, true] {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs[2].items = vec![to.clone()];
+            d.extra.insert("from_pivot_flip".into(), json!(flip));
+            let m = made(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            assert!((apply_point(&m, pivot) - at).len() < 1e-6, "{to:?}");
+            let side = if flip { -1.0 } else { 1.0 };
+            for (axis, onto) in [(Vec3::X, u), (Vec3::Y, v * side), (Vec3::Z, w * side)] {
+                assert!((apply_vector(&m, axis) - onto).len() < 1e-9, "{to:?} flip {flip}: {axis:?} onto {onto:?}");
+            }
+        }
+    }
+    h.app.dialog.as_mut().unwrap().extra.insert("from_pivot_flip".into(), json!(false));
+    let normal = apply_vector(&world, Vec3::new(0.211309, -0.365998, 0.906308));
+    let spot = apply_point(&world, BOSS + Vec3::new(0.866025, 0.5, 0.0) * 12.0);
+    let face = crate::dialogs::face_sel(&h.app.session, spot).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![face];
+    let m = made(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!((apply_point(&m, pivot) - apply_point(&world, BOSS)).len() < 1e-5, "the ring's middle");
+    assert!(apply_vector(&m, Vec3::Z).dot(normal) > 1.0 - 1e-6);
 }
 
 /// Where OK puts the cover, taken back with one Undo.
