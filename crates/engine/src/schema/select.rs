@@ -92,6 +92,8 @@ impl JsonSchema for SelectItem {
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),
                 variant("cut_face", "The cut face of a body that a Section Analysis on show has at a point (world mm, on the plane): `plane` is the section plane's id. Not a face of the body: commands that change faces don't take it.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
+                variant("cut_edge", "An edge around such a cut face, by a point on it: for measuring, not an edge of the body.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
+                variant("cut_vertex", "A corner of such a cut face, at a point: for measuring, not a vertex of the body.", serde_json::json!({"body": text(), "plane": serde_json::json!({"type": "integer", "minimum": 1}), "point": point()}), &["body", "plane", "point"]),
                 variant("occurrence", "A placed component, by its path of occurrence ids.", serde_json::json!({"path": {"type": "array", "items": count()}}), &["path"]),
                 variant("feature", "A timeline feature, by id.", serde_json::json!({"id": count()}), &["id"]),
                 variant("sketch_curve", "A curve of the active sketch, by id; `sketch` names the sketch it is in.", serde_json::json!({"id": text(), "sketch": {"type": ["integer", "null"], "minimum": 0}}), &["id"]),
@@ -245,7 +247,9 @@ pub enum EdgeConvexity {
 /// name the edge together; without them, the last selected edge. `face` says which of the edge's
 /// faces gives the loop. Without it, a flat face comes before a curved one (a fillet or a hole's
 /// wall), then a face with more than one loop (the edge bounds a pocket, a hole or a boss on it),
-/// then the face with the lowest index. The loop follows the face, so a vertex where three or more
+/// then the face with the lowest index. A free edge of a sheet, with only one face, gives without
+/// `face` the loop of free edges round the opening it bounds, across as many faces as it takes, as
+/// Patch closes it. The loop follows the face, so a vertex where three or more
 /// edges meet does not make the choice ambiguous. A mesh body has no edge loops and is refused.
 /// Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -256,7 +260,8 @@ pub struct EdgeLoopParams {
     pub body: Option<String>,
     /// The index of an edge of that body. Given with `body`; default: the last selected edge.
     pub edge: Option<usize>,
-    /// The index of the face whose loop is selected: one of the edge's faces.
+    /// The index of the face whose loop is selected: one of the edge's faces. Give it to take the
+    /// loop round a sheet's face from one of its free edges.
     pub face: Option<usize>,
     /// Add the loop to the current selection instead of replacing it. Default: false.
     pub add: Option<bool>,
@@ -267,7 +272,7 @@ pub struct EdgeLoopParams {
 pub struct EdgeLoopResult {
     /// How many items are selected now.
     pub selected: usize,
-    /// The face whose loop was selected.
+    /// The face whose loop was selected; for a sheet's opening, the face of the edge given.
     pub face: usize,
     /// The loop's edges, in the order the loop runs, each once.
     pub edges: Vec<usize>,

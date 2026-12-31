@@ -60,6 +60,17 @@
 //! Not upstream (WR-599, the fork's tangency-labs/smlib@16bf1cb): after each face merge
 //! `boolean_post_process` runs `HasSeamProblem` on the merged face and `SplitAtSeam` when a
 //! seam is crossed or missing.
+//! Not upstream (#40674): where that `HasSeamProblem` finds an edge nearly missing the merged
+//! face's seam, the edges of the face that gave up its surface are tested again once the
+//! merged face is on both their sides, and one of them stays as the face's seam only where its
+//! curve lies on the kept surface's seam (`edge::is_topological_unless_on_seam`); beside it,
+//! it is removed like any slit and the seam completed (WR-599). `IsTopological` kept it for
+//! its trims, which are made on the seam for an edge within the tolerance of it. An edge is
+//! replaced only where the seam test of the merge reports a near miss on the merged face, and
+//! then where its ends or points along it lie beside the seam by the seam test's floor at
+//! their size. A boolean that has moved its operands about the origin reads that size where
+//! the body lies in the model (`Kernel::size_in_model`); the offset construction moves its
+//! bodies itself (`arrangement_frame`, solidcore-offset) and reads it at the moved place.
 //! Not upstream (WR-586, #483): the temporary origin shift's failed boxes and translations
 //! propagate, a failed second translation restores the first operand, and inverse
 //! transforms attempt all surviving operands before returning their first error. A
@@ -80,7 +91,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::boolean::topology_intersector::p1::Relations;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::{ignored, EntityRef, Result, SolidError};
 use crate::geom::a_object::{self, BooleanOperation};
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -196,14 +207,6 @@ impl<T> MergeState<T> {
     }
 }
 
-fn ignore_failure<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
-}
-
 /// What `SmMerge::FixFoundFaceCoincidence` does before it merges coincident surfaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaceCoincidenceCheck {
@@ -278,7 +281,9 @@ pub fn finish_face_coincidence(
 /// only when their surfaces are. Plane, cone (a cylinder is a cone of semi-angle 0),
 /// sphere and torus pairs are decided from their definitions within the larger face
 /// tolerance ([`crate::surface::surface::p2::Surface::same_analytic_surface`]), two planes and every other kind keep
-/// the sector's answer.
+/// the sector's answer. A plane and a cylinder that stay together only along a strip keep it too,
+/// unless the operation is done again with such pairs apart
+/// ([`crate::kernel::ContactReadings::along_all_over`], tangency-labs/solidcraft#41541).
 ///
 /// # Errors
 ///
@@ -301,6 +306,16 @@ pub fn faces_coincide(
     // The larger face tolerance, and the two faces together: where the surfaces must agree.
     let (tol, region) =
         crate::query::face::p1::surface_comparison_extent(k, brep, face, other, other_face)?;
+    // A flat side a hair inside a bore stays by its wall along a strip only.
+    let along = crate::boolean::wall_strips::plane_lies_along_wall(
+        k,
+        (brep, face),
+        (other, other_face),
+        tol,
+    )?;
+    if along == Some(false) {
+        return Ok(k.contact_readings().coincides_in_part());
+    }
     // Two quadrics of one kind part where the sector cannot see: decided from their
     // definitions. The sector decides the rest: two planes (their gap is what its step-off
     // measures), two different kinds (tangent, they can stay within the tolerance over a
@@ -308,7 +323,10 @@ pub fn faces_coincide(
     // (offset, B-spline, extrusion, revolution), where the sampled check is not exact enough
     // to overrule it (offset against offset reads the faces of the golden case
     // `round_merge_deleted_surface_user_problemShell15_face8_inset` as apart and moves it).
-    Ok(a.same_analytic_surface(b, tol, &region).unwrap_or(true))
+    // Two walls that lean apart by a hair are one where both faces reach (#36787), as the
+    // intersector paired them.
+    Ok(a.same_analytic_surface(b, tol, &region).unwrap_or(true)
+        || crate::query::face::p1::faces_share_one_wall(k, brep, face, other, other_face)?)
 }
 
 /// Classify an other-operand face use into a primary region. A single primary
@@ -464,7 +482,7 @@ pub(crate) fn recheck_wrong_void_region(
         let Some(&mate) = mates.get(&e) else {
             continue;
         };
-        let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
+        let Some(Some(eu_id)) = ignored(edge::find_radial_sector_at_edge(
             k,
             (&mut *brep).into(),
             mate,
@@ -521,13 +539,12 @@ pub(crate) fn recheck_wrong_void_region(
         let Some(curve) = edge.curve.as_ref() else {
             continue;
         };
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         let q = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        let Some(pc) = ignored(classify_point_editing_disabled(
             k, q, brep, point, 0.0, false,
         ))?
         else {
@@ -546,11 +563,11 @@ pub(crate) fn recheck_wrong_void_region(
             }
         }
     }
-    if let Some(point) = ignore_failure(crate::topology::face::p2::calculate_an_internal_point(
+    if let Some(point) = ignored(crate::topology::face::p2::calculate_an_internal_point(
         k, other, other_face,
     ))? {
         let q = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
-        if let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        if let Some(pc) = ignored(classify_point_editing_disabled(
             k, q, brep, point, 0.0, false,
         ))? {
             if pc.point_class() == PointClassType::Region {
@@ -639,13 +656,12 @@ pub(crate) fn face_inside_region(
     for iu in 0..5u32 {
         for iv in 0..5u32 {
             let (fu, fv) = ((f64::from(iu) + 0.5) / 5.0, (f64::from(iv) + 0.5) / 5.0);
-            let Some(point) =
-                ignore_failure(surface.evaluate_point(k, uv_domain.evaluate(fu, fv)))?
+            let Some(point) = ignored(surface.evaluate_point(k, uv_domain.evaluate(fu, fv)))?
             else {
                 continue;
             };
             let mut pc = PointClassification::new(tau);
-            let on_face = ignore_failure(point_3d_classify_at(
+            let on_face = ignored(point_3d_classify_at(
                 k,
                 &mut scratch,
                 f,
@@ -661,7 +677,7 @@ pub(crate) fn face_inside_region(
             if !on_face {
                 continue;
             }
-            let Some(located) = ignore_failure(classify_point_editing_disabled(
+            let Some(located) = ignored(classify_point_editing_disabled(
                 k,
                 query,
                 target,
@@ -737,7 +753,7 @@ fn find_brep_region_of_other_face_inner(
             let mut region = witness.region;
             if region.is_none() {
                 let query = BrepQuery::of_brep(brep);
-                let located = ignore_failure(classify_point_editing_disabled(
+                let located = ignored(classify_point_editing_disabled(
                     k,
                     &query,
                     brep,
@@ -778,7 +794,7 @@ fn find_brep_region_of_other_face_inner(
             let Some(&mate) = brep_mates.get(&e) else {
                 continue;
             };
-            let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
+            let Some(Some(eu_id)) = ignored(edge::find_radial_sector_at_edge(
                 k,
                 (&mut *brep).into(),
                 mate,
@@ -817,7 +833,7 @@ fn find_brep_region_of_other_face_inner(
         let Some(&mate) = brep_mates.get(&e) else {
             continue;
         };
-        let Some(sector) = ignore_failure(edge::find_radial_sector_between(
+        let Some(sector) = ignored(edge::find_radial_sector_between(
             k,
             brep,
             mate,
@@ -894,14 +910,13 @@ fn find_brep_region_of_other_face_inner(
             .curve
             .as_ref()
             .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         let query = query.get_or_insert_with(|| BrepQuery::of_brep(brep));
         // (the classification's construction tolerance, the edge's, is not read)
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
+        let Some(pc) = ignored(classify_point_editing_disabled(
             k, query, brep, point, 0.0, false,
         ))?
         else {
@@ -974,18 +989,14 @@ pub(crate) fn classify_unmated_other_face_with_query(
             .curve
             .as_ref()
             .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve))?;
-        let Some(point) =
-            ignore_failure(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
+        let Some(point) = ignored(curve.evaluate_point(k, edge.interval.evaluate(0.456789)))?
         else {
             continue;
         };
         if let Some(region) = single_region {
             return Ok(Some((region, point)));
         }
-        let Some(pc) = ignore_failure(classify_point_editing_disabled(
-            k, query, brep, point, 0.0, false,
-        ))?
-        else {
+        let Some(pc) = ignored(classify_point_unedited(k, query, brep, point, 0.0, false))? else {
             continue;
         };
         if pc.point_class() != PointClassType::Region {
@@ -1027,6 +1038,36 @@ pub(crate) fn classify_point_editing_disabled(
     let result = query.point_3d_classify(k, b, point, tolerance, boundary);
     b.set_editing_enabled(editing);
     result
+}
+
+/// Not upstream: [`classify_point_editing_disabled`] on an operand no face of the other has been
+/// copied into yet, so its record of the infinite region is right. A point clear of the whole of
+/// `b` ([`BrepQuery::is_clear_of`]) is in that region and no ray is fired from it: a ray can be
+/// misread, and one point can class a whole solid. Of two fitted solids that are each other's
+/// mirror image, 0.28 mm apart, the ray from a point on an edge of the one met the same edge of the
+/// other, the point was read as inside it, and the union dropped a solid without an error.
+///
+/// # Errors
+///
+/// Those of [`classify_point_editing_disabled`]; a cancellation.
+pub(crate) fn classify_point_unedited(
+    k: &Kernel,
+    query: &BrepQuery<'_>,
+    b: &mut Brep,
+    point: Point3,
+    tolerance: f64,
+    boundary: bool,
+) -> Result<PointClassification<EntityRef>> {
+    if let Some(outside) = b.infinite_region() {
+        if query.is_clear_of(k, b, point, tolerance)? {
+            let mut pc = PointClassification::new(tolerance);
+            pc.set_class_object(PointClassType::Region, Some(EntityRef::Region(outside)));
+            pc.set_deviation(0.0);
+            pc.set_pre_snap_param(crate::math::BIG_DOUBLE);
+            return Ok(pc);
+        }
+    }
+    classify_point_editing_disabled(k, query, b, point, tolerance, boundary)
 }
 
 /// `pRegion->IsVoid()` as a C++ condition (`UNSURE` is non-zero, so true).
@@ -1222,6 +1263,10 @@ pub fn boolean_post_process_with_notifications(
     // WR-459: the input's faces, and each face a merge below makes of one of them: the
     // merged face is that input face continued, whichever of the two ids it keeps.
     let mut kept_faces = relations.kept_faces.clone();
+    // #40674: the edges of the faces that gave up their surface in a merge below whose
+    // merged face nearly missed its seam, and how many more merges may queue such edges.
+    let mut taken_in_seams: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut seam_retests_left = brep.face_list().len();
     let mut next = 0;
     while let Some(&e) = edges.get(next) {
         next += 1;
@@ -1253,7 +1298,11 @@ pub fn boolean_post_process_with_notifications(
         // face keep theirs and lie that far off the merged face (a vertex-face gap the check
         // refuses), and the shape moves by as much (two rounds a ten-thousandth of a degree
         // apart became one cylinder, its far end 50 times the angle off).
-        let topological = edge::is_topological_without_growth(k, brep, e)?;
+        let topological = if taken_in_seams.contains(&e) {
+            edge::is_topological_unless_on_seam(k, brep, e)?
+        } else {
+            edge::is_topological_without_growth(k, brep, e)?
+        };
         if !topological.is_topological {
             continue;
         }
@@ -1295,16 +1344,23 @@ pub fn boolean_post_process_with_notifications(
         let f0 = face_of(first)?;
         let f1 = face_of(third)?;
         // Surface identity is represented by its owning face in this arena model.
+        let mut gave_up = Vec::new();
         if f0 != f1 {
             // (upstream raises the kept face's tolerance by the distance past a tenth of it:
             // the cover's gain keeps the distance within that, so nothing is raised)
-            let domain = brep
+            let kept = brep
                 .face(keep)?
                 .surface
                 .as_ref()
-                .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))?
-                .natural_uv_domain_with_nurb(k)?;
+                .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::FaceWithoutSurface))?;
+            let on_plane = matches!(kept.kind(), crate::surface::surface::SurfaceKind::Plane(_));
+            let domain = kept.natural_uv_domain_with_nurb(k)?;
             crate::topology::face::p2::set_uv_domain(brep, keep, &domain)?;
+            // (#40674: the other face gives up its surface, and its seam with it; a plane
+            // has no seam to lie beside)
+            if !on_plane {
+                gave_up = face_edges(brep, if keep == f0 { f1 } else { f0 })?;
+            }
         }
         let a = edge::vertex(brep, e)?;
         let b = edge::other_vertex(brep, e, a)?;
@@ -1347,13 +1403,54 @@ pub fn boolean_post_process_with_notifications(
                 matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_))
             });
         if !is_plane {
+            // #40674: a seam taken in from beside the kept seam ended on a closed rim, at the
+            // rim's own vertex. The completion below ends the kept seam on that vertex.
+            if taken_in_seams.contains(&e) {
+                for v in [a, b].into_iter().flatten() {
+                    if brep.vertex(v).is_ok() {
+                        seat_rim_vertex_on_seam(k, brep, notifications.as_deref_mut(), keep, v)?;
+                    }
+                }
+            }
             let before_seam: BTreeSet<EdgeId> = face_edges(brep, keep)?.into_iter().collect();
-            crate::topology::face::p1::complete_merged_face_seam(
+            let problem = crate::topology::face::p1::complete_merged_face_seam(
                 k,
                 brep,
                 notifications.as_deref_mut(),
                 keep,
             )?;
+            // Not upstream (#40674): the seam test finds an edge nearly missing the merged
+            // face's seam (the check's test 36 would refuse the face as it is). A seam edge
+            // of the face that gave up its surface is the merged face's only where it lies on
+            // the kept surface's seam. So each edge that face brought in and that has the
+            // merged face on both its sides now is checked for that, like the slits below,
+            // also where it has been checked before (as a seam of its own face, or between
+            // two faces that are one only now). So an edge is replaced only where this seam
+            // test reports a near miss. It and the test of the edge read a point's size where
+            // the body lies in the model (`Kernel::size_in_model`) while a boolean has it
+            // moved about the origin; not in the offset construction, which moves its bodies
+            // itself and sets no way back (`arrangement_frame`, solidcore-offset).
+            //
+            // What ends the loop (#26436): only a merge of two different faces queues edges
+            // here, each such merge once, and no more of them do than the body had faces when
+            // the clean-up began. A merge takes one face away, so the faces the operands
+            // brought never need more; the completion can make faces of its own (a face cut
+            // along a seam), and merges that only those keep going queue nothing more here,
+            // which leaves their seams to the check, as before #40674.
+            if !gave_up.is_empty()
+                && seam_retests_left > 0
+                && problem.near_miss != crate::nurbs::b_spline_surface::p1::SurfParamType::Neither
+            {
+                seam_retests_left -= 1;
+                for face_edge in gave_up {
+                    if brep.edge(face_edge).is_ok() && edge_has_single_face(brep, face_edge)? {
+                        taken_in_seams.insert(face_edge);
+                        queued.insert(face_edge);
+                        edges.push(face_edge);
+                        left_inside_face.insert(face_edge);
+                    }
+                }
+            }
             // #26436: the seam the completion has just put in has the merged face on both its
             // sides too, but it is the face's own seam, not an operand edge left inside it.
             // Queued, it was removed again (the loop split, its orientation walked), the
@@ -1437,7 +1534,7 @@ pub fn boolean_post_process_with_notifications(
                     brep.geometry_owner_key(EntityRef::Edge(e)),
                 ));
             }
-            if let Some(survivor) = ignore_failure(
+            if let Some(survivor) = ignored(
                 crate::topology::brep::p5::delete_topological_vertex_joining(
                     k,
                     brep,
@@ -1516,6 +1613,131 @@ pub fn boolean_post_process_with_notifications(
         }
     }
     Ok(())
+}
+
+/// Not upstream (#40674): `v`, the one vertex of a closed circular edge and of nothing else,
+/// put where the seam of `face`'s surface crosses that circle, when it lies beside the seam
+/// within its tolerance: the circle is turned about its own axis until it starts there, and
+/// the UV trims of its uses are dropped, to be made again from the turned curve. The circle
+/// as a set of points stays, only where its parameter starts moves, by less than the
+/// vertex's tolerance.
+///
+/// The end of a seam taken in from the face that gave up its surface is such a vertex: that
+/// seam ran beside the kept one, and the rim it ended on starts where it ended. The kept
+/// seam, completed, ends on the nearest vertex, so it would end beside itself by that hair,
+/// and the rim's trim would start that far past the seam (a wall offset from such a face did
+/// not close). Left alone: a vertex with any other edge (moving it would move that edge's
+/// end), a rim that is no circle (no turn maps it onto itself) or does not run once round it,
+/// a vertex already on the seam, one more than half its tolerance from where it would stand
+/// (the bound [`face_corner_to_move_to`] moves a vertex within), and a rim the turn does not
+/// bring onto the seam closer than it was.
+///
+/// # Errors
+/// Those of the vertex's edge walk, of the surface's `DropPoint`, `IsOnSeam` and point, of the
+/// curve's `IsArc`, `Transform` and point, and of dropping a UV trim.
+fn seat_rim_vertex_on_seam(
+    k: &Kernel,
+    brep: &mut Brep,
+    notifications: Option<&mut edge::NotifyEnv<'_>>,
+    face: FaceId,
+    v: VertexId,
+) -> Result<()> {
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let [rim] = vertex::edges(brep, v, None)?[..] else {
+        return Ok(());
+    };
+    if !edge::is_closed(brep, rim)? {
+        return Ok(());
+    }
+    let (point, tolerance) = {
+        let record = brep.vertex(v)?;
+        (record.point, record.tolerance)
+    };
+    let Some(surface) = brep.face(face)?.surface.as_ref() else {
+        return Ok(());
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let dropped =
+        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+    if !dropped.success {
+        return Ok(());
+    }
+    let seam = surface.is_on_seam(k, dropped.result_uv, Some(tolerance))?;
+    let (true, SurfParamType::U | SurfParamType::V, Some(&across)) =
+        (seam.on_seam, seam.seam_dir, seam.cross_seam_uvs.first())
+    else {
+        return Ok(());
+    };
+    let on_seam = surface.evaluate_point(k, across)?;
+    let edge_record = brep.edge(rim)?;
+    let start = edge_record.interval.min();
+    let Some(curve) = edge_record.curve.as_ref() else {
+        return Ok(());
+    };
+    // Only a rim that runs once round its circle and ends where it starts: one that an
+    // operation left a hair short of its period starts where that left it.
+    let end = edge_record.interval.max();
+    let open = (curve.evaluate_point(k, end)? - curve.evaluate_point(k, start)?).length();
+    if open.is_nan() || open >= 1000.0 * crate::math::EFF_ZERO {
+        return Ok(());
+    }
+    let Some((frame, radius, ..)) = curve.is_arc(k, vertex::IS_LINE_SAMPLES, tolerance / 1000.0)?
+    else {
+        return Ok(());
+    };
+    // The point of the circle nearest the seam point, and the turn about the circle's axis
+    // that brings the vertex there.
+    let (centre, axis) = (frame.origin(), frame.z_axis());
+    let spoke = |p: Point3| {
+        let off = p - centre;
+        off - axis * off.dot(axis)
+    };
+    let (from, to) = (spoke(point), spoke(on_seam));
+    if from.length() < radius / 2.0 || to.length() < radius / 2.0 {
+        return Ok(());
+    }
+    let target = centre + to * (radius / to.length());
+    let before = (point - on_seam).length();
+    // Written to leave: a NaN distance moves nothing.
+    if !(before > 0.0 && (target - point).length() <= tolerance / 2.0) {
+        return Ok(());
+    }
+    let angle = crate::math::det::atan2(axis.dot(from.cross(to)), from.dot(to));
+    let mut turn = Axis2Placement::IDENTITY;
+    turn.rotate_about_axis_at_point(angle, centre, axis);
+    let mut turned = curve.clone();
+    turned.transform(k, &turn, None)?;
+    let moved = turned.evaluate_point(k, start)?;
+    let after = (moved - on_seam).length();
+    if after.is_nan() || after >= before {
+        return Ok(());
+    }
+    // The edge's own curve is turned, as the copy was: it keeps its owner and identity.
+    if let Some(own) = brep.edge_mut(rim)?.curve.as_mut() {
+        own.transform(k, &turn, None)?;
+    }
+    for edgeuse in edge::edgeuses(brep, rim, None, None)? {
+        eu::delete_uv_trim_curve(brep, edgeuse)?;
+    }
+    match notifications {
+        Some(env) => {
+            let this = (env.key_of)(EntityRef::Vertex(v));
+            vertex::set_point(
+                brep,
+                v,
+                moved,
+                env.records,
+                env.attributes,
+                env.context.as_deref_mut(),
+                this,
+                &|vu| (env.key_of)(EntityRef::Vertexuse(vu)),
+            )?;
+        }
+        None => brep.vertex_mut(v)?.point = moved,
+    }
+    reset_vertex_face_gaps(brep, v)
 }
 
 /// Not upstream (#3090, #16532): where `v` should stand when it lies more than the B-rep's
@@ -2404,21 +2626,55 @@ mod tests {
                 entity: EntityRef::Face(FaceId::from_index(0)),
             },
         ] {
-            assert_eq!(ignore_failure::<()>(Err(error.clone())), Err(error));
+            assert_eq!(ignored::<()>(Err(error.clone())), Err(error));
         }
     }
 
     #[test]
     fn cancellation_status_survives_ignored_merge_failure() {
         let cancelled = SolidError::cancelled("boolean-region-classification");
-        assert_eq!(ignore_failure::<()>(Err(cancelled.clone())), Err(cancelled));
-        assert_eq!(ignore_failure(Ok(7)), Ok(Some(7)));
+        assert_eq!(ignored::<()>(Err(cancelled.clone())), Err(cancelled));
+        assert_eq!(ignored(Ok(7)), Ok(Some(7)));
         assert_eq!(
-            ignore_failure::<()>(Err(SolidError::sm_err("ordinary-classification-failure"))),
+            ignored::<()>(Err(SolidError::sm_err("ordinary-classification-failure"))),
             Ok(None)
         );
         let unported = SolidError::unported("callee", "unit");
-        assert_eq!(ignore_failure::<()>(Err(unported.clone())), Err(unported));
+        assert_eq!(ignored::<()>(Err(unported.clone())), Err(unported));
+    }
+
+    /// Beside a cylinder of radius 5 about z from z = 0 to 20, at y = 1 and z = 5, a line along x
+    /// runs through it. The points at x = -30 and 30 are clear of its box (-5 to 5) and take the
+    /// infinite region from the box: no solve reaches a face, so none is kept. The one at x = 0 is
+    /// inside, the one at (4.9, 4.9, 5) inside the box and 6.93 from the axis: rays class both.
+    #[test]
+    fn a_point_clear_of_the_box_is_outside_without_a_ray_k360() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Vec3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let outside = b.infinite_region().map(EntityRef::Region);
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let tolerance = crate::math::EFF_ZERO;
+        for x in [-30.0, 30.0] {
+            let at = Vec3::new(x, 1.0, 5.0);
+            let pc = classify_point_unedited(&k, &query, &mut b, at, tolerance, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "x {x}");
+            assert_eq!(pc.object(), outside, "x {x}");
+        }
+        assert!(
+            query.face_caches().kept_faces().is_empty(),
+            "a ray was fired"
+        );
+        for (at, inside) in [
+            (Vec3::new(0.0, 1.0, 5.0), true),
+            (Vec3::new(4.9, 4.9, 5.0), false),
+        ] {
+            let pc = classify_point_unedited(&k, &query, &mut b, at, tolerance, true).unwrap();
+            assert_eq!(pc.point_class(), PointClassType::Region, "{at:?}");
+            assert_eq!(pc.object() != outside, inside, "{at:?}");
+        }
     }
 
     #[test]
