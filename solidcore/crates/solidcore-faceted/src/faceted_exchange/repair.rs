@@ -465,7 +465,8 @@ fn attempt(
     // 1. Corners a hair apart made one, and facets given twice put right; nothing else moves.
     stop()?;
     let ((points, mut tris), became) =
-        weld_mapped(positions, triangles, SAME_CORNER, &mut || false).map_err(|why| weld_refused(&why))?;
+        weld_mapped(positions, triangles, SAME_CORNER, &mut || false)
+            .map_err(|why| weld_refused(&why))?;
     // A piece closed as given that the weld takes out whole (a needle shorter than
     // [`SAME_CORNER`]: the weld drops two of its facets and the other two are then the same
     // facet each way, both dropped) is held out and the rest repaired again.
