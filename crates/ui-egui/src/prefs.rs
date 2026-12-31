@@ -179,6 +179,7 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+pub(crate) mod axis_orbit;
 #[cfg(test)]
 #[path = "prefs_button_job_lists_tests.rs"]
 mod button_job_lists_tests;
@@ -741,6 +742,8 @@ pub const DIMENSION_STEP_DEG: std::ops::RangeInclusive<f64> = 0.001..=180.0;
 
 /// How far a sketch dimension's text may be scaled (Preferences › Sketch › Dimension text size).
 pub const DIMENSION_TEXT_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.5;
+/// The `sketch_line_scale` values Preferences › Sketch offers and sketch curves honour (#12374).
+pub const SKETCH_LINE_SCALE: std::ops::RangeInclusive<f32> = 1.0..=3.0;
 
 /// The widths Preferences › Appearance offers for the edge under the pointer, in points (#22042).
 pub const HOVER_EDGE_WIDTH: std::ops::RangeInclusive<f32> = 1.0..=6.0;
@@ -1245,6 +1248,26 @@ pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) ->
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
+
+/// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
+/// outside the accepted range (a hand edit).
+fn sketch_line_scale(p: &Prefs) -> f32 {
+    if accepted::sketch_line_scale(p) { p.sketch_line_scale } else { 1.0 }
+}
+
+/// How wide a sketch curve is drawn whose usual width is `usual`.
+pub fn sketch_line_width(p: &Prefs, usual: f32) -> f32 {
+    usual * sketch_line_scale(p)
+}
+
+/// How wide a highlight over a sketch curve is drawn whose usual width is `usual`: as much wider
+/// as the curve beneath it is, so the highlight always covers it.
+pub fn sketch_highlight_width(p: &Prefs, usual: f32) -> f32 {
+    usual + SKETCH_CURVE_WIDTH * (sketch_line_scale(p) - 1.0)
+}
+
+/// The usual width of a sketch's own solid curves, in points.
+pub const SKETCH_CURVE_WIDTH: f32 = 2.0;
 
 /// How wide the edge under the pointer is drawn: the preference, or 2 when a saved value is
 /// outside the accepted range (a hand edit).
@@ -2146,15 +2169,22 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
 /// search box. The choice applies at once, like the other preferences.
 fn ui_font_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     let builtin = tr!("sketch_text.builtin_font", family = "IBM Plex Sans");
-    let current = if app.preferences.ui_font.trim().is_empty() { builtin.clone() } else { app.preferences.ui_font.clone() };
+    let current = if app.preferences.ui_font.trim().is_empty() {
+        builtin.clone()
+    } else {
+        crate::sketch_text::shown_family(&app.preferences.ui_font).to_owned()
+    };
     let families = crate::sketch_text::families(ui.ctx());
     let mut values = vec![(String::new(), builtin.clone(), "prefs:font_builtin".to_string())];
     if let Some(families) = &families {
-        values.extend(families.iter().map(|family| (family.clone(), family.clone(), format!("prefs:font:{family}"))));
+        values.extend(
+            families.iter().map(|family| (family.clone(), crate::sketch_text::shown_family(family).to_owned(), format!("prefs:font:{family}"))),
+        );
     }
     let options: Vec<_> = values.iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle: Some(handle) }).collect();
     let chosen = ui_kit::named_control(ui, app.tr_label("Interface font"), |ui| {
-        let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface);
+        let mut preview =
+            crate::font_preview::FontDropdownPreview::new(ui.ctx(), crate::font_preview::BuiltinFont::Interface, app.preferences.ui_font.trim());
         ui_kit::searchable_dropdown_with_painter(
             ui,
             "pref_ui_font",
@@ -3260,6 +3290,7 @@ impl solidcraft_ui_kit::prefs_navigation_page::PrefsHost for SolveApp {
     }
     fn orbit_key_rows(&mut self, ui: &mut egui::Ui) {
         level_key::row(self, ui, &Tokens::get());
+        axis_orbit::row(self, ui);
     }
     fn platform_delivers(&self, option: solidcraft_ui_kit::prefs_navigation_page::PlatformOption) -> bool {
         use solidcraft_ui_kit::prefs_navigation_page::PlatformOption;
@@ -4937,6 +4968,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::sketch_line_scale(&p) {
+        p.sketch_line_scale = Prefs::default().sketch_line_scale;
+    }
     if !accepted::hover_edge_width(&p) {
         p.hover_edge_width = Prefs::default().hover_edge_width;
     }
@@ -5376,6 +5410,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::sketch_line_scale(&new) {
+        return Err("`sketch_line_scale` must be 1…3".into());
     }
     if !accepted::hover_edge_width(&new) {
         return Err("`hover_edge_width` must be 1…6".into());
@@ -8882,6 +8919,7 @@ mod tests {
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
+            ("sketch_line_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
             ("sketch_state_marks", json!(true), PAGE_SKETCH),
@@ -14256,6 +14294,34 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:space_mouse_buttons:viewport").is_some());
     }
 
+    /// #38987: while the driver's profile turns axes off, a note above the axis table names the
+    /// motions to switch on there, whichever motions the rows read; with every axis on there is no note.
+    #[test]
+    fn mouse3d_axes_name_the_motions_the_drivers_profile_turns_off() {
+        use crate::space_mouse::DriverMapping;
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.space_mouse.mapping = Some(DriverMapping::default());
+        h.call("ui.resize", json!({"width":1600,"height":4000}));
+        h.call("ui.prefs", json!({"language":"en","open":"3D mouse"}));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("prefs:space_mouse_axes_off").is_none());
+
+        let mut mapping = DriverMapping::default();
+        mapping.axes[4].enabled = false;
+        mapping.axes[5].enabled = false;
+        h.app.space_mouse.mapping = Some(mapping);
+        // Rows 5 and 6 are off; row 6 reads the motion of row 1, and row 1 that of row 6.
+        h.app.preferences.space_mouse_axis_source = [5, 1, 2, 3, 4, 0];
+        h.frames(4);
+        let note = crate::scenario::rect_of("prefs:space_mouse_axes_off").expect("a note");
+        let table = crate::scenario::rect_of("dialog:table:space_mouse_axes:viewport").expect("the axis table");
+        assert!(note.bottom() <= table.top() + 1.0, "{note:?} is above {table:?}");
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let texts: Vec<&str> = nodes.iter().filter_map(|(_, node)| node.value().or(node.label())).collect();
+        assert!(texts.iter().any(|text| text.contains("Rotation Y, Rotation Z.")), "{texts:?}");
+    }
+
     #[test]
     fn navigation_dropdown_escape_retains_live_edits_then_cancels_the_snapshot() {
         for theme in ["light", "dark"] {
@@ -16200,6 +16266,24 @@ mod tests {
         assert_eq!(migrate(lenient(&json!({"drag_arrow_scale": 40.0}))).drag_arrow_scale, 1.0);
     }
 
+    /// Sketch curves keep their width unless a larger one is chosen (#12374); `ui.prefs` takes only
+    /// the offered range, and a hand-edited file out of it reads as the default.
+    #[test]
+    fn sketch_line_thickness_defaults_to_the_old_width_and_stays_in_range() {
+        assert_eq!(Prefs::default().sketch_line_scale, 1.0);
+        assert_eq!(super::sketch_line_width(&Prefs::default(), 1.2), 1.2);
+        assert_eq!(super::sketch_highlight_width(&Prefs::default(), 3.5), 3.5);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"sketch_line_scale": 2.0})).unwrap();
+        for bad in [0.5, 3.5, -1.0] {
+            assert!(set(&mut app, &json!({"sketch_line_scale": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.sketch_line_scale, 2.0, "a refused value changes nothing");
+        assert_eq!(migrate(lenient(&json!({"sketch_line_scale": 40.0}))).sketch_line_scale, 1.0);
+        let by_hand = Prefs { sketch_line_scale: f32::NAN, ..Default::default() };
+        assert_eq!(super::sketch_line_width(&by_hand, 2.0), 2.0);
+    }
+
     /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
     /// speed does, so a view change never takes minutes.
     #[test]
@@ -17137,24 +17221,31 @@ mod perspective_fov_tests {
         h.call("ui.prefs", json!({"button": "ok"}));
     }
 
-    /// Tools › Drag arrow size is typed in percent, as it is shown (#38924): 150 is one and a half
-    /// times, and a value past the end keeps to 200 %.
+    /// A size shown in percent is typed in percent (#38924): 150 is one and a half times, and a
+    /// value past the end keeps to it, 200 % for the drag arrows and 300 % for the constraint glyphs.
     #[test]
-    fn the_drag_arrow_size_is_typed_in_percent() {
+    fn sizes_shown_in_percent_are_typed_in_percent() {
+        type Size = fn(&Prefs) -> f32;
+        let sizes: [(&str, &str, Size, f32); 2] = [
+            ("Tools", "prefs:drag_arrow_size", |p| p.drag_arrow_scale, 2.0),
+            ("Sketch", "prefs:constraint_glyph_size", |p| p.constraint_glyph_scale, 3.0),
+        ];
         let mut h = crate::scenario::Harness::new();
-        for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", 2.0), ("1", 1.0)] {
-            h.call("ui.prefs", json!({"open": "Tools"}));
-            h.frames(4);
-            reveal_preference(&mut h, "prefs:drag_arrow_size");
-            let control = crate::scenario::rect_of("prefs:drag_arrow_size").expect("the size slider");
-            let value = pos2(control.right() - 10.0, control.center().y);
-            press(&mut h, value, true);
-            press(&mut h, value, false);
-            h.app.synthetic.push(Event::Text(typed.into()));
-            h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
-            h.frames(3);
-            assert_eq!(h.app.preferences.drag_arrow_scale, scale, "typed {typed}");
-            h.call("ui.prefs", json!({"button": "ok"}));
+        for (page, handle, size, largest) in sizes {
+            for (typed, scale) in [("150", 1.5), ("125%", 1.25), ("900", largest), ("1", 1.0)] {
+                h.call("ui.prefs", json!({"open": page}));
+                h.frames(4);
+                reveal_preference(&mut h, handle);
+                let control = crate::scenario::rect_of(handle).expect("the size slider");
+                let value = pos2(control.right() - 10.0, control.center().y);
+                press(&mut h, value, true);
+                press(&mut h, value, false);
+                h.app.synthetic.push(Event::Text(typed.into()));
+                h.app.synthetic.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+                h.frames(3);
+                assert_eq!(size(&h.app.preferences), scale, "{handle}: typed {typed}");
+                h.call("ui.prefs", json!({"button": "ok"}));
+            }
         }
     }
 

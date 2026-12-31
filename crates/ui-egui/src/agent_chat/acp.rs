@@ -38,6 +38,10 @@ pub enum ConfigParse {
     Invalid,
     Snapshot(Vec<ConfigOption>),
 }
+
+/// The most choices an option other than the model keeps.
+const CONFIG_CHOICES_CAP: usize = 128;
+
 pub fn config_options(v: &Value) -> ConfigParse {
     let Some(raw_list) = v.get("configOptions") else {
         return ConfigParse::Absent;
@@ -65,17 +69,28 @@ pub fn config_options(v: &Value) -> ConfigParse {
         if !ids.insert(id.to_string()) {
             continue;
         }
+        let mut option = ConfigOption {
+            id: id.into(),
+            name: x.get("name").and_then(Value::as_str).unwrap_or(id).chars().take(256).collect(),
+            description: x.get("description").and_then(Value::as_str).unwrap_or("").chars().take(1024).collect(),
+            category: x.get("category").and_then(Value::as_str).unwrap_or("").chars().take(128).collect(),
+            current_value: current_value.into(),
+            options: Vec::new(),
+        };
+        // The model picker has a search box and folds its providers, so it takes as many models as an
+        // API's list. Every other option is a plain menu.
+        let cap = if super::is_model_option(&option) { super::MODEL_LIST_CAP } else { CONFIG_CHOICES_CAP };
         let mut choices = Vec::new();
         let mut values = std::collections::HashSet::new();
-        'items: for item in raw.iter().take(128) {
-            if choices.len() >= 128 {
+        'items: for item in raw.iter().take(cap) {
+            if choices.len() >= cap {
                 break;
             }
             let group =
                 item.get("name").and_then(Value::as_str).or_else(|| item.get("group").and_then(Value::as_str)).map(|s| s.chars().take(256).collect());
             if let Some(cs) = item.get("options").and_then(Value::as_array) {
-                for c in cs.iter().take(128) {
-                    if choices.len() >= 128 {
+                for c in cs.iter().take(cap) {
+                    if choices.len() >= cap {
                         break 'items;
                     }
                     let Some(value) = c.get("value").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 256) else {
@@ -108,14 +123,8 @@ pub fn config_options(v: &Value) -> ConfigParse {
         if choices.is_empty() {
             return ConfigParse::Invalid;
         }
-        out.push(ConfigOption {
-            id: id.into(),
-            name: x.get("name").and_then(Value::as_str).unwrap_or(id).chars().take(256).collect(),
-            description: x.get("description").and_then(Value::as_str).unwrap_or("").chars().take(1024).collect(),
-            category: x.get("category").and_then(Value::as_str).unwrap_or("").chars().take(128).collect(),
-            current_value: current_value.into(),
-            options: choices,
-        });
+        option.options = choices;
+        out.push(option);
     }
     ConfigParse::Snapshot(out)
 }
@@ -279,9 +288,9 @@ pub fn plan_text(call: &Value) -> Option<String> {
 /// The MCP server the agent starts to reach the design: `solidcraft-cli mcp --connect` bridged to
 /// this app's control port. `cli` is usually SolidCraft's own executable, with `--cli` first in
 /// `cli_args` ([`super::bridge_cli`]). The server finds the port's token in the token file the app wrote
-/// (docs/control-protocol.md), so the token never travels through the agent, and it keeps its
-/// folder limits (docs/mcp.md): only folders the user explicitly allowed in `allow_paths`, never
-/// `--allow-any-path`.
+/// (docs/control-protocol.md), so the token never travels through the agent. It is limited to the
+/// folders in `allow_paths`, or has no limit when there are none: an agent program works under its own
+/// permissions (`server_folders`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpBridge {
     pub cli: std::path::PathBuf,
@@ -301,7 +310,18 @@ impl McpBridge {
             .token_path(self.port)
             .and_then(|path| path.parent().map(std::path::Path::to_path_buf))
             .and_then(absolute_path);
-        let mut args = self.mcp_args();
+        json!({
+            "name": BRIDGE_NAME,
+            "command": self.cli.to_string_lossy(),
+            "args": self.mcp_args(),
+            "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
+        })
+    }
+    /// The arguments that start the MCP server, whoever starts it: [`Self::cli_args`], `mcp
+    /// --connect`, then the folders it is limited to. A server started without any has no limit.
+    pub fn mcp_args(&self) -> Vec<String> {
+        let mut args = self.cli_args.clone();
+        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
         for dir in &self.allow_paths {
             let text = dir.to_string_lossy();
             let trimmed = text.trim();
@@ -310,17 +330,6 @@ impl McpBridge {
                 args.push(trimmed.to_string());
             }
         }
-        json!({
-            "name": BRIDGE_NAME,
-            "command": self.cli.to_string_lossy(),
-            "args": args,
-            "env": bridge_env(std::env::var_os("XDG_DATA_HOME"), control_dir),
-        })
-    }
-    /// The arguments that start the MCP server: [`Self::cli_args`], then `mcp --connect`.
-    pub fn mcp_args(&self) -> Vec<String> {
-        let mut args = self.cli_args.clone();
-        args.extend(["mcp".to_string(), "--connect".to_string(), format!("127.0.0.1:{}", self.port)]);
         args
     }
     /// The same bridge for an agent inside WSL: the CLI as WSL sees it. It still runs on the
@@ -649,7 +658,7 @@ pub fn models(session: &Value) -> Option<(String, Vec<ModelInfo>)> {
         .get("availableModels")?
         .as_array()?
         .iter()
-        .take(200)
+        .take(super::MODEL_LIST_CAP)
         .filter_map(|x| {
             let id = x.get("modelId").or_else(|| x.get("id"))?.as_str()?.to_string();
             let name = x.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).unwrap_or(&id).to_string();
@@ -1622,6 +1631,28 @@ mod tests {
         assert_eq!(config_options(&json!({})), ConfigParse::Absent);
         assert_eq!(config_options(&json!({"configOptions":null})), ConfigParse::Invalid);
         assert_eq!(config_options(&json!({"configOptions":[{"type":"select","id":"broken"}]})), ConfigParse::Invalid);
+    }
+
+    /// #14369: OpenCode reported 192 models, and those after the 128th were missing from the list.
+    #[test]
+    fn every_model_an_agent_reports_is_listed_up_to_the_cap_of_an_apis_list() {
+        let cap = super::super::MODEL_LIST_CAP;
+        let listed = |id: &str, category: &str, count: usize, grouped: bool| {
+            let choices: Vec<_> = (0..count).map(|n| json!({"value": format!("p/{n}"), "name": format!("P/{n}")})).collect();
+            let choices = if grouped { json!([{"group": "P", "options": choices}]) } else { json!(choices) };
+            let option = json!({"id": id, "category": category, "type": "select", "currentValue": "p/0", "options": choices});
+            let ConfigParse::Snapshot(options) = config_options(&json!({"configOptions": [option]})) else { panic!("{id} is not read") };
+            (options[0].options.len(), options[0].options.last().map(|c| c.value.clone()))
+        };
+        for grouped in [false, true] {
+            assert_eq!(listed("model", "model", 192, grouped), (192, Some("p/191".into())));
+            assert_eq!(listed("vendor.llm", "model", 192, grouped), (192, Some("p/191".into())));
+            assert_eq!(listed("model", "", cap + 5, grouped).0, cap);
+            assert_eq!(listed("effort", "thought_level", 192, grouped).0, CONFIG_CHOICES_CAP);
+        }
+        let available: Vec<_> = (0..cap + 5).map(|n| json!({"modelId": format!("p/{n}")})).collect();
+        let (_, models) = models(&json!({"models": {"currentModelId": "p/0", "availableModels": available}})).unwrap();
+        assert_eq!(models.len(), cap);
     }
 
     #[test]
