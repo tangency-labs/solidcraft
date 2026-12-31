@@ -1897,6 +1897,64 @@ fn coincident_takes_a_point_of_another_sketch_lying_on_an_axis() {
     assert!(centre.dist(Vec2::new(30.0, 0.0)) < 1e-6, "the centre went to the point, not onto the axis: {centre:?} {:?}", sk.constraints);
 }
 
+/// #7705: a plane seen edge-on is a line in the view. Coincident holds a line's end on it, the
+/// Dimension tool measures to it, and moving the plane takes both along. A plane seen at an angle
+/// is an area: a click on it is no pick.
+#[test]
+fn a_plane_seen_edge_on_takes_a_constraint_and_a_dimension() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("construct.plane.offset", json!({"base":"YZ","offset":10,"name":"Side"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[24,-2],[30,9]],"infer":false})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let end = |h: &crate::scenario::Harness, id: &str| {
+        let sk = &h.app.session.doc.sketch(sid).unwrap();
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let click = |h: &mut crate::scenario::Harness, at: [f64; 3]| {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    };
+    // The drawn square's middle is on the plane, seen from above and at an angle.
+    let square = |h: &crate::scenario::Harness| {
+        let quads = crate::viewport::construction_quads(&h.app);
+        let (.., q) = quads.iter().find(|(name, ..)| name == "Side").expect("the plane is drawn");
+        let mid = (q[0] + q[2]) * 0.5;
+        [mid.x, mid.y, mid.z]
+    };
+
+    h.call("ui.view", json!({"view":"home"}));
+    h.app.cam.distance = 80.0;
+    h.app.cam.target = cad_values::Vec3::new(15., 3., 0.);
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    let at = square(&h);
+    click(&mut h, at);
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "seen at an angle it is no line");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 80.0;
+    h.app.cam.target = cad_values::Vec3::new(15., 3., 0.);
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    click(&mut h, [24., -2., 0.]);
+    let at = square(&h);
+    click(&mut h, at);
+    assert!((end(&h, "l1.start").x - 10.0).abs() < 1e-6, "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the line on the plane and the constraint are one step");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    h.app.run("sketch.dimension", json!({"entities":["l1.end",{"plane":"Side"}],"value":15,"text_at":[18,12]})).unwrap();
+    assert!((end(&h, "l1.end").x - 25.0).abs() < 1e-6);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("timeline.edit", json!({"feature":"Side","set":{"plane.distance":"14"}})).unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let x = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap().x;
+    assert!((x("l1.start") - 14.0).abs() < 1e-6 && (x("l1.end") - 29.0).abs() < 1e-6, "both follow the plane");
+}
+
 /// With the snap suppress modifier held (Alt by default), a rectangle corner clicked over a line
 /// takes no snap and is not tied to the line.
 #[test]

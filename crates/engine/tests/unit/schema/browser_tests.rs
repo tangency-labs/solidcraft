@@ -178,6 +178,7 @@ fn browser_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<BrowserUngroupParams>(), &["group"]);
     assert_keys(input_schema_for::<BrowserRenameGroupParams>(), &["group", "name"]);
     assert_keys(input_schema_for::<BrowserMoveParams>(), &["before", "component", "folder", "group", "items"]);
+    assert_keys(input_schema_for::<super::BrowserNameOrderParams>(), &["direction", "path"]);
     assert_keys(input_schema_for::<BrowserOrderParams>(), &["component", "folder", "order"]);
     assert_keys(
         input_schema_for::<BrowserVisibilityParams>(),
@@ -227,6 +228,8 @@ fn browser_strict_keeps_todays_errors() {
         ("browser.move", json!({"folder": "bodies", "items": ["A"], "group": "g"})),
         ("browser.move", json!({"folder": "bodies", "items": ["A"], "before": true})),
         ("browser.move", json!({"folder": "origin", "items": ["A"]})),
+        ("browser.name_order", json!({"path": deep, "direction":"ascending"})),
+        ("browser.name_order", json!({"path": [], "direction":"unknown"})),
         ("browser.order", json!({})),
         ("browser.order", json!({"folder": "origin"})),
         ("browser.order", json!({"folder": "bodies", "order": null})),
@@ -351,6 +354,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_origin: vec!["X".into()],
         hidden_sketches: vec![4],
         hidden_sketch_copies: [(5, [vec![3, 4]].into())].into(),
+        placement_orders: Default::default(),
         shown_sketches: vec![5],
         hidden_joints: vec![6],
         hidden_weld_symbols: vec![10],
@@ -417,9 +421,16 @@ fn browser_commands_reply_with_their_schemas() {
     let top = run("browser.move", json!({"folder": "bodies", "items": ["C"], "group": null}), output_schema_for::<BrowserMoved>());
     assert_eq!(top["group"], Value::Null, "{top}");
     run("browser.order", json!({"folder": "bodies", "order": ["C", outer]}), output_schema_for::<BrowserOrdered>());
+    run("browser.name_order", json!({"path": [], "direction":"ascending"}), output_schema_for::<BrowserOrdered>());
+    run("browser.name_order", json!({"path": [], "direction":"manual"}), output_schema_for::<BrowserOrdered>());
     let cleared = run("browser.order", json!({"folder": "bodies"}), output_schema_for::<BrowserOrdered>());
     assert_eq!(cleared, json!({}), "{cleared}");
     run("browser.ungroup", json!({"group": inner["group"]}), output_schema_for::<BrowserUngrouped>());
+
+    let any = || schemars::json_schema!(true);
+    run("sketch.create", json!({"plane": "XY", "name": "Drawn"}), any());
+    run("sketch.finish", json!({}), any());
+    run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Level"}), any());
 
     let visibility = output_schema_for::<BrowserVisibilityResult>;
     for p in [
@@ -433,6 +444,8 @@ fn browser_commands_reply_with_their_schemas() {
         json!({"visible": false, "paths": [[occ]]}),
         json!({"visible": true, "paths": [[occ]], "isolate": true}),
         json!({"visible": true, "items": ["B"], "isolate": true}),
+        json!({"visible": true, "items": ["Drawn"], "isolate": true}),
+        json!({"visible": true, "items": ["Level"], "isolate": true}),
     ] {
         let r = run("browser.visibility", p.clone(), visibility());
         assert!(r["visibility"].is_object(), "{p}: {r}");

@@ -5928,6 +5928,109 @@ fn chamfers_past_a_second_strip_are_not_made_one_flat() {
     assert!((left - want).abs() < 1e-6, "{left} vs {want}: {made:?}");
 }
 
+/// Two chamfers whose bands overlap on one narrow flat strip and one of which runs past a second
+/// narrow convex strip onto a wider flat face beyond it build both flats with the exact volume of
+/// the section clipped by both chamfers (tangency-labs/solidcraft#37478).
+#[test]
+fn chamfers_past_a_second_strip_build_both_flats() {
+    all_fixes();
+    let block = [
+        (3.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+    ];
+    let b = prism(&block, 20.0);
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    )
+    .expect("two chamfers running past a second narrow convex strip should build");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = b.volume(1e-12).unwrap();
+    let want = 7_807.841_837_903_571;
+    assert!((left - want).abs() < 1e-6, "{left} vs {want}");
+}
+
+/// A chamfer beside a swallowed strip may step across multiple consecutive narrow convex strips
+/// until its chamfer plane lands on a flat face beyond them.
+#[test]
+fn chamfers_past_two_narrow_convex_strips_build_both_flats() {
+    all_fixes();
+    let block = [
+        (3.2, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+        (2.0, 0.25),
+    ];
+    let b = prism(&block, 20.0);
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    )
+    .expect("two chamfers running past two narrow convex strips should build");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = b.volume(1e-12).unwrap();
+    let want = 7_827.324_865_041_077;
+    assert!((left - want).abs() < 1e-6, "{left} vs {want}");
+}
+
+/// When the second narrow face ends at a concave corner (a wall rising outward), the chamfer
+/// beside the swallowed strip does not cross the concave far edge into the wall.
+#[test]
+fn chamfers_past_a_second_strip_do_not_cross_a_concave_far_edge() {
+    all_fixes();
+    let block = [
+        (3.0, -6.0),
+        (20.0, -6.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+        (3.0, 0.0),
+    ];
+    let b = prism(&block, 20.0);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    let made = blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    );
+    assert!(
+        made.is_err(),
+        "chamfer should not cross a concave far edge into a standing wall"
+    );
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9);
+}
+
 /// The cylinder of radius `r` about the z axis from height `z` along `up` for `h`, its seam
 /// at the angle `seam`.
 #[allow(clippy::disallowed_methods)] // the test's shape, not ops computing geometry
