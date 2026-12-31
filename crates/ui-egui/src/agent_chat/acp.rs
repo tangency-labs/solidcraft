@@ -288,9 +288,9 @@ pub fn plan_text(call: &Value) -> Option<String> {
 /// The MCP server the agent starts to reach the design: `solidcraft-cli mcp --connect` bridged to
 /// this app's control port. `cli` is usually SolidCraft's own executable, with `--cli` first in
 /// `cli_args` ([`super::bridge_cli`]). The server finds the port's token in the token file the app wrote
-/// (docs/control-protocol.md), so the token never travels through the agent, and it keeps its
-/// folder limits (docs/mcp.md): only folders the user explicitly allowed in `allow_paths`, never
-/// `--allow-any-path`.
+/// (docs/control-protocol.md), so the token never travels through the agent. It is limited to the
+/// folders in `allow_paths`, or has no limit when there are none: an agent program works under its own
+/// permissions (`server_folders`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct McpBridge {
     pub cli: std::path::PathBuf,

@@ -1622,6 +1622,15 @@ the crease's turn. Where the flat meets the plane of the face beyond before the 
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
 
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
+
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where
@@ -1810,10 +1819,7 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
-  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
-  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
-  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across
