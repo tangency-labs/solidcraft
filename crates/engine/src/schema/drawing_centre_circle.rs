@@ -33,11 +33,16 @@ impl JsonSchema for CircleId {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct AddParams {
+    /// An existing view id (priority), saved Browser name, printed label text, or structural label in the open drawing; text is trimmed, case-sensitive, and must identify exactly one view across all forms.
     pub view: ViewIdParam,
     /// Each hole's circular rim edge: three or more for a pitch circle, one or more for the
     /// centre marks the holes make.
     pub holes: Vec<EdgeParam>,
     pub overshoot_mm: f64,
+    /// Start a pitch circle's radial centre lines at the circle's centre, out through each hole,
+    /// instead of drawing them across the holes alone. One or two holes make no such lines.
+    #[serde(default)]
+    pub from_centre: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -52,7 +57,12 @@ pub struct CircleParams {
 #[schemars(deny_unknown_fields)]
 pub struct EditParams {
     pub circle: CircleId,
-    pub overshoot_mm: f64,
+    /// Left out: as it is.
+    #[serde(default)]
+    pub overshoot_mm: Option<f64>,
+    /// Whether the radial lines start at the circle's centre. Left out: as it is.
+    #[serde(default)]
+    pub from_centre: Option<bool>,
 }
 
 /// A hole the circle goes through: its centre in the design frame and its radius.

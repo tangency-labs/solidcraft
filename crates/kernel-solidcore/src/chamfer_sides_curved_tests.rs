@@ -265,6 +265,113 @@ fn cone_rim() {
     assert!(rel(base - volume(&out), removed) < 3e-3, "{} vs {removed}", base - volume(&out));
 }
 
+/// A frustum of radius 6 falling to 3 over 4 up, standing on XY. Its top rim's faces meet at
+/// `w` with `cos w = -0.6`, `sin w = 0.8`, so a chamfer 1 along one face at `a` from it is
+/// `t = sin a / sin(w + a) = sin a / (0.8 cos a - 0.6 sin a)` along the other.
+fn steep_frustum() -> Body {
+    let region = Region2 { outer: Loop2::circle_from(Vec2::ZERO, 6.0, 0.0), holes: vec![] };
+    extrude_tapered(&Plane::XY, &region, 4.0, 1.0, (-0.75f64).det_atan(), crate::DraftCorner::default()).unwrap()
+}
+
+/// The second setback of a chamfer 1 along one face of a wedge `w` (above) at `a` from it.
+fn other_setback(a: f64) -> f64 {
+    a.det_sin() / (0.8 * a.det_cos() - 0.6 * a.det_sin())
+}
+
+/// A cone's rim chamfered by an angle so small that the other setback is under a thousand edge
+/// tolerances (0.0022 and 0.011), and just over (0.022): each is the angle asked. The section is
+/// a triangle turned about the axis, down the cone along `(0.6, -0.8)`.
+#[test]
+fn a_cone_rim_keeps_a_small_angle() {
+    let f = steep_frustum();
+    let base = volume(&f);
+    let rim = Vec3::new(3.0, 0.0, 4.0);
+    for degrees in [0.1f64, 0.5, 1.0] {
+        let a = degrees.to_radians();
+        let t = other_setback(a);
+        for (flip, triangle) in [(false, [(3.0, 4.0), (2.0, 4.0), (3.0 + 0.6 * t, 4.0 - 0.8 * t)]), (true, [(3.0, 4.0), (3.6, 3.2), (3.0 - t, 4.0)])]
+        {
+            let out = chamfer_sides(&f, &[rim], 1.0, ChamferSide::Angle(a), flip).unwrap();
+            sound(&out);
+            let (got, want) = (base - volume(&out), ring(triangle));
+            assert!((got - want).abs() < 1e-5, "{degrees} {flip}: {got} vs {want}");
+        }
+    }
+}
+
+/// The same cone standing on a plate: the concave rim at its foot, of the same wedge, fills the
+/// ring between the plate, 1 out from the rim, and the cone.
+#[test]
+fn a_cone_s_foot_keeps_a_small_angle() {
+    let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 5.0)).unwrap();
+    let region = Region2 { outer: Loop2::circle_from(Vec2::new(20.0, 20.0), 6.0, 0.0), holes: vec![] };
+    let up = Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY };
+    let boss = extrude_tapered(&up, &region, 4.0, 1.0, (-0.75f64).det_atan(), crate::DraftCorner::default()).unwrap();
+    let b = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+    let base = volume(&b);
+    let a = 0.1f64.to_radians();
+    let t = other_setback(a);
+    let out = chamfer_sides(&b, &[Vec3::new(26.0, 20.0, 5.0)], 1.0, ChamferSide::Angle(a), false).unwrap();
+    sound(&out);
+    let (got, want) = (volume(&out) - base, ring([(6.0, 5.0), (7.0, 5.0), (6.0 - 0.6 * t, 5.0 + 0.8 * t)]));
+    assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+}
+
+/// A cone with its tip at the centre of a ball of radius 5, inside it: they meet on the circle of
+/// radius 3 at height 4. Chamfered 2 down the cone, to `(1.8, 2.4)`, 3 along it from the tip, at
+/// `a` from it: the chamfer's line meets the ball `l` on, `9 + 6 l cos a + l^2 = 25`. What is
+/// left is the cone below the foot, the frustum up to the ball at `(rho, z)` and the ball's cap
+/// above it, of height `h = 5 - z`; the whole was `50 pi / 3`.
+#[test]
+fn a_cone_in_a_ball_keeps_a_small_angle() {
+    let ball = crate::build::sphere(Vec3::ZERO, 5.0).unwrap();
+    let cone = crate::build::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0.0, 0.0], [6.0, 8.0], [0.0, 8.0]]).pop().unwrap();
+    let b = boolean(&ball, &cone, BoolOp::Intersect).unwrap().unwrap();
+    let base = volume(&b);
+    for degrees in [0.114591f64, 0.229183, 0.343773, 0.429715, 0.859407] {
+        let a = degrees.to_radians();
+        let (sin, cos) = (a.det_sin(), a.det_cos());
+        let l = -3.0 * cos + (9.0 * cos * cos + 16.0).sqrt();
+        let (rho, z) = (1.8 + l * (0.6 * cos - 0.8 * sin), 2.4 + l * (0.8 * cos + 0.6 * sin));
+        let h = 5.0 - z;
+        let left = PI / 3.0 * (1.8 * 1.8 * 2.4 + (z - 2.4) * (1.8 * 1.8 + 1.8 * rho + rho * rho) + h * h * (15.0 - h));
+        let out = chamfer_sides(&b, &[Vec3::new(3.0, 0.0, 4.0)], 2.0, ChamferSide::Angle(a), true).unwrap();
+        sound(&out);
+        let (got, want) = (base - volume(&out), 50.0 * PI / 3.0 - left);
+        assert!((got - want).abs() < 1e-5, "{degrees}: {got} vs {want}");
+    }
+}
+
+/// A cylinder of radius `r` and height `1.2 r` under a cone falling from `r` to `r / 2` over
+/// `0.8 r`. Their seams differ, so the rim where they meet is two arcs, whose measured wedges
+/// need not agree to the last bits: both are chamfered at the one wedge they have.
+///
+/// Up the cone the faces run along `(-2.5, 4) / L`, `L = sqrt(22.25)`, and down the cylinder
+/// along `(0, -1)`, in radius and height. The chamfer `c` up the cone and `y` down the cylinder
+/// takes the triangle `(r, z)`, `(r, z - y)`, `(r - 2.5 c / L, z + 4 c / L)` turned about the
+/// axis: of area `1.25 c y / L`, its centre at the radius `r - 2.5 c / (3 L)`.
+#[test]
+fn a_rim_of_two_arcs_between_a_cylinder_and_a_cone_keeps_a_short_setback() {
+    let l = 22.25f64.sqrt();
+    for r in [5.0, 10.0] {
+        let z = 1.2 * r;
+        let cylinder = crate::build::cylinder(Vec3::ZERO, Vec3::Z, r, z).unwrap();
+        let section = [[0.0, 0.0], [r, 0.0], [r / 2.0, 0.8 * r], [0.0, 0.8 * r]];
+        let cone = crate::build::revolve_about_axis(Vec3::new(0.0, 0.0, z), -Vec3::Z, &section).pop().unwrap();
+        let b = boolean(&cylinder, &cone, BoolOp::Union).unwrap().unwrap();
+        let base = volume(&b);
+        let pick = Vec3::new(r * 0.5f64.det_cos(), r * 0.5f64.det_sin(), z);
+        // 0.25 up the cone (the face facing up), and flipped, 0.25 down the cylinder
+        for (flip, c, y) in [(false, 0.25, 0.00125), (true, 0.00125, 0.25)] {
+            let out = chamfer_sides(&b, &[pick], 0.25, ChamferSide::Distance(0.00125), flip).unwrap();
+            sound(&out);
+            let want = ring([(r, z), (r, z - y), (r - 2.5 * c / l, z + 4.0 * c / l)]);
+            let got = base - volume(&out);
+            assert!((got - want).abs() < 1e-5, "{r} {flip}: {got} vs {want}");
+        }
+    }
+}
+
 /// A cylinder's seam is smooth: no edge there to chamfer. (The rim chamfers too large for the
 /// faces, past the bottom, past the wall and of an elliptical rim are the rig's
 /// fillets/2893-chamfer-* cases; the seam's place is the kernel's, so it stays here.)

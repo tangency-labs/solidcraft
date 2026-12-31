@@ -1,1 +1,0 @@
-offset: Surface Extend's sewing splits an edge exactly on its own knot where a vertex of another piece lies there, as Stitch now does, and cuts twice where two vertices would snap to one knot (#27981)

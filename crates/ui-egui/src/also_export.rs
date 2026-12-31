@@ -38,6 +38,7 @@ struct Job {
     copy: Session,
     formats: Vec<&'static str>,
     writer: Option<&'static str>,
+    flat_faces: Option<&'static str>,
     language: String,
     #[cfg(not(target_arch = "wasm32"))]
     files: solidcraft_engine::io::vfs::ThreadContext,
@@ -55,10 +56,13 @@ pub(crate) fn after_save(app: &mut SolveApp, copy: Session, params: Option<&Valu
     let Some(path) = copy.path.clone().filter(|_| !formats.is_empty() && !cfg!(target_arch = "wasm32")) else { return };
     // STEP as File › Export writes it: cadmpeg's writer while that preference is on.
     let writer = app.preferences.cadmpeg_export.then_some("cadmpeg");
+    // STL and 3MF with the Flat faces last chosen in Save As Mesh; Shaped is the export's default.
+    let flat_faces = (app.preferences.save_mesh_flat_faces == "compact").then_some("compact");
     let job = Job {
         copy,
         formats,
         writer,
+        flat_faces,
         language: app.preferences.language.clone(),
         #[cfg(not(target_arch = "wasm32"))]
         files: solidcraft_engine::io::vfs::ThreadContext::current(),
@@ -78,10 +82,10 @@ fn start(path: String, job: Job) -> Running {
     {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
-        let Job { mut copy, formats, writer, language, files } = job;
+        let Job { mut copy, formats, writer, flat_faces, language, files } = job;
         let spawned = std::thread::Builder::new().name("also-export".into()).spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
-            let written = files.run(|| solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer));
+            let written = files.run(|| solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
             let _ = tx.send(written);
         });
         Running { path, done: spawned.ok().map(|_| rx), waiting: None }
@@ -142,7 +146,6 @@ fn take_up(app: &mut SolveApp, wait: bool) {
 }
 
 /// Wait for every export being written and take them up, as [`tick`] does once each is done.
-#[cfg(test)]
 pub(crate) fn finish(app: &mut SolveApp) {
     take_up(app, true);
 }

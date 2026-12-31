@@ -1,10 +1,11 @@
-//! The studio the modeling viewport lights finished faces with: dark walls, a lighter floor, a
-//! softbox over the part and two upright strip lights ([`studio`]), drawn once on the CPU and
+//! The studio the modeling viewport lights finished faces with: a soft grey room with a light
+//! floor, a large softbox above on the left, a fill, a backdrop strip and a narrow side strip
+//! ([`studio`]), drawn once on the CPU and
 //! prefiltered for image-based lighting (split-sum): a specular map whose mip `k` is the studio
 //! seen through a GGX lobe of perceptual roughness `k / (SPECULAR_LEVELS - 1)`, and a small diffuse
 //! irradiance map (cosine-weighted), plus the GGX environment-BRDF table (`dfg`) the shader weights
-//! them with. A face looking up gets about unit light, upright faces a quarter to a half of it, and
-//! a metal reflects bright panels against dark walls, so a part reads by its shading (#19994).
+//! them with. A face looking up gets about unit light, upright faces less, and a metal reflects
+//! soft bright panels against a darker room, so a part reads by its shading (#19994).
 //!
 //! Both maps are equirectangular in the shader's frame, the view's (x right, y up, z toward the
 //! eye): a direction `(x, y, z)` sits at `u = 0.5 + atan2(x, -z) / 2π`, `v = acos(y) / π`.
@@ -172,50 +173,139 @@ fn irradiance(source: &Equirect, width: usize) -> Equirect {
     Equirect { width, rgb }
 }
 
-/// The studio's dark walls (above the horizon) and its grey floor, lit by the panels.
-const STUDIO_WALL: f32 = 0.05;
-const STUDIO_FLOOR: f32 = 0.3;
-/// The softbox over the part, on the ceiling plane y = 1 (x right, z toward the eye): x from -0.8
-/// to 0.8, z from -0.6 to 0.9, so it leans toward the eye; and its radiance.
-const SOFTBOX: ([f32; 2], [f32; 2], f32) = ([-0.8, 0.8], [-0.6, 0.9], 1.58);
-/// Upright panels: azimuth centre and half width (degrees from the eye's direction, + to the
-/// right), elevation range (degrees) and radiance. A key strip in front on the left, and a wide
-/// backdrop behind the part, which flat faces seen from above reflect, and the floor the key
-/// strip lights, which gives upright curves a light band.
-const PANELS: [(f32, f32, [f32; 2], f32); 3] = [(-71.0, 9.0, [-5.0, 55.0], 2.1), (180.0, 70.0, [8.0, 60.0], 0.5), (-55.0, 30.0, [-60.0, -12.0], 0.3)];
-/// Panel edges fade over this much (in the panel's own measure) so the mirror map has no stair steps.
-const SOFT: f32 = 0.03;
+/// Which studio lights the view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Light {
+    /// The soft grey room with its softboxes.
+    Studio = 1,
+    /// The dark room of the classic look ([`classic_radiance`]).
+    Classic = 2,
+}
 
-/// 1 inside `lo..hi`, 0 outside, fading over `soft` at each end.
-fn inside(t: f32, [lo, hi]: [f32; 2], soft: f32) -> f32 {
-    let ramp = |e: f32| (e / soft + 0.5).clamp(0.0, 1.0);
-    ramp(t - lo) * ramp(hi - t)
+impl Light {
+    /// The light the switches of the shader's sky (`FrameCallback::sky`'s last number) ask for;
+    /// `None` where no face is lit by a studio.
+    pub fn of(switches: f32) -> Option<Light> {
+        let bits = switches as u32;
+        (bits & 2 != 0).then_some(if bits & 8 != 0 { Light::Classic } else { Light::Studio })
+    }
+}
+
+/// The classic studio: dark walls (above the horizon) and a grey floor, lit by hard-edged panels.
+const CLASSIC_WALL: f32 = 0.05;
+const CLASSIC_FLOOR: f32 = 0.3;
+/// Its softbox over the part, on the ceiling plane y = 1 (x right, z toward the eye): the ranges of
+/// x and z, and its radiance.
+const CLASSIC_SOFTBOX: ([f32; 2], [f32; 2], f32) = ([-0.8, 0.8], [-0.6, 0.9], 1.58);
+/// Its upright panels: azimuth centre and half width (degrees from the eye's direction, + to the
+/// right), elevation range (degrees) and radiance.
+const CLASSIC_PANELS: [(f32, f32, [f32; 2], f32); 3] =
+    [(-71.0, 9.0, [-5.0, 55.0], 2.1), (180.0, 70.0, [8.0, 60.0], 0.5), (-55.0, 30.0, [-60.0, -12.0], 0.3)];
+/// Their edges fade over this much (in the panel's own measure) so the mirror map has no stair steps.
+const CLASSIC_SOFT: f32 = 0.03;
+
+/// The radiance the classic studio shows along the unit direction `d`.
+fn classic_radiance(d: [f32; 3]) -> [f32; 3] {
+    let inside = |t: f32, [lo, hi]: [f32; 2], soft: f32| {
+        let ramp = |e: f32| (e / soft + 0.5).clamp(0.0, 1.0);
+        ramp(t - lo) * ramp(hi - t)
+    };
+    let mut l = if d[1] < 0.0 { CLASSIC_FLOOR } else { CLASSIC_WALL };
+    if d[1] > 1e-3 {
+        let (x, z) = (d[0] / d[1], d[2] / d[1]);
+        l += CLASSIC_SOFTBOX.2 * inside(x, CLASSIC_SOFTBOX.0, CLASSIC_SOFT * 4.0) * inside(z, CLASSIC_SOFTBOX.1, CLASSIC_SOFT * 4.0);
+    }
+    // The map runs once round from behind the part, so the angles follow from the place in it.
+    let (u, v) = uv(d);
+    let (azimuth, elevation) = (360.0 - 360.0 * u, 90.0 - 180.0 * v);
+    for (centre, half, el, glow) in CLASSIC_PANELS {
+        let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
+        l += glow * inside(off, [-half, half], CLASSIC_SOFT * 60.0) * inside(elevation, el, CLASSIC_SOFT * 60.0);
+    }
+    [l; 3]
+}
+
+/// The room around the part: grey at the ceiling, brighter toward the horizon, a light floor that
+/// darkens straight below. Walls and ceiling are a little cool, the floor a little warm.
+const CEILING: f32 = 0.16;
+const HORIZON: f32 = 0.75;
+const FLOOR_EDGE: f32 = 0.52;
+const FLOOR_BELOW: f32 = 0.12;
+const ROOM_TINT: [f32; 3] = [0.96, 0.99, 1.04];
+const FLOOR_TINT: [f32; 3] = [1.02, 1.0, 0.97];
+/// Scales the whole studio so a face looking up at the eye's side gets about unit light
+/// ([`irradiance`] of 0.97 at (0, 1, 0.15)), and shows its assigned colour.
+const STUDIO_GAIN: f32 = 0.73;
+
+/// A rectangular light facing the part.
+struct SoftBox {
+    /// The direction its centre is in.
+    toward: [f32; 3],
+    /// Half its width and height, as tangents of the angle from its centre.
+    half: [f32; 2],
+    /// Its edges fade over this much to either side, in the same measure, so a highlight is soft.
+    soft: f32,
+    radiance: f32,
+    tint: [f32; 3],
+}
+
+const WARM: [f32; 3] = [1.03, 1.0, 0.95];
+const COOL: [f32; 3] = [0.95, 0.99, 1.05];
+
+/// The large key light above on the left, a cool fill on the right, a low strip behind the part,
+/// which flat faces seen from above reflect, and a narrow strip on the left that gives upright
+/// curves a light band.
+const SOFTBOXES: [SoftBox; 4] = [
+    SoftBox { toward: [-0.55, 0.9, 0.35], half: [0.62, 0.5], soft: 0.16, radiance: 3.6, tint: WARM },
+    SoftBox { toward: [0.95, 0.35, 0.1], half: [0.22, 0.75], soft: 0.1, radiance: 1.5, tint: COOL },
+    SoftBox { toward: [0.1, 0.5, -1.0], half: [1.1, 0.28], soft: 0.15, radiance: 1.1, tint: COOL },
+    SoftBox { toward: [-1.0, 0.1, 0.5], half: [0.12, 0.7], soft: 0.06, radiance: 1.6, tint: WARM },
+];
+
+/// 0 below `lo`, 1 above `hi`, smooth between (WGSL's `smoothstep`).
+fn smoothstep(lo: f32, hi: f32, t: f32) -> f32 {
+    let t = ((t - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+impl SoftBox {
+    /// How much of its light is seen along the unit direction `d` (0 to 1).
+    fn seen(&self, d: [f32; 3]) -> f32 {
+        let centre = normalized(self.toward);
+        let facing = dot(d, centre);
+        if facing <= 1e-3 {
+            return 0.0;
+        }
+        let across = normalized(cross([0.0, 1.0, 0.0], centre));
+        let side = |axis: [f32; 3], half: f32| 1.0 - smoothstep(half - self.soft, half + self.soft, (dot(d, axis) / facing).abs());
+        side(across, self.half[0]) * side(cross(centre, across), self.half[1])
+    }
 }
 
 /// The radiance the studio shows along the unit direction `d` (the view's frame, see the module).
-fn studio_radiance(d: [f32; 3]) -> f32 {
-    let mut l = if d[1] < 0.0 { STUDIO_FLOOR } else { STUDIO_WALL };
-    if d[1] > 1e-3 {
-        let (x, z) = (d[0] / d[1], d[2] / d[1]);
-        l += SOFTBOX.2 * inside(x, SOFTBOX.0, SOFT * 4.0) * inside(z, SOFTBOX.1, SOFT * 4.0);
-    }
-    let azimuth = d[0].atan2(d[2]).to_degrees();
-    let elevation = d[1].clamp(-1.0, 1.0).asin().to_degrees();
-    for (centre, half, el, glow) in PANELS {
-        let off = (azimuth - centre + 540.0).rem_euclid(360.0) - 180.0;
-        l += glow * inside(off, [-half, half], SOFT * 60.0) * inside(elevation, el, SOFT * 60.0);
-    }
-    l
+fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
+    let wall = HORIZON + (CEILING - HORIZON) * d[1].max(0.0).powf(0.6);
+    let floor = FLOOR_EDGE + (FLOOR_BELOW - FLOOR_EDGE) * (-d[1]).max(0.0).sqrt();
+    let above = smoothstep(-0.06, 0.06, d[1]);
+    let lights = SOFTBOXES.each_ref().map(|b| (b.radiance * b.seen(d), b.tint));
+    std::array::from_fn(|c| {
+        let room = above * wall * ROOM_TINT[c] + (1.0 - above) * floor * FLOOR_TINT[c];
+        STUDIO_GAIN * (room + lights.iter().map(|(l, tint)| l * tint[c]).sum::<f32>())
+    })
 }
 
 /// The studio as an equirectangular map in the view's frame, each texel the mean of 2 × 2 samples.
-fn studio() -> Equirect {
+fn studio(light: Light) -> Equirect {
+    let radiance = match light {
+        Light::Studio => studio_radiance,
+        Light::Classic => classic_radiance,
+    };
     let fine = 2 * STUDIO_WIDTH;
     let mut rgb = Vec::with_capacity(STUDIO_WIDTH * STUDIO_WIDTH / 2);
     for y in 0..STUDIO_WIDTH / 2 {
         for x in 0..STUDIO_WIDTH {
-            let l = [(0, 0), (1, 0), (0, 1), (1, 1)].iter().map(|(i, j)| studio_radiance(direction(2 * x + i, 2 * y + j, fine))).sum::<f32>() / 4.0;
-            rgb.push([l; 3]);
+            let seen = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(i, j)| radiance(direction(2 * x + i, 2 * y + j, fine)));
+            rgb.push(std::array::from_fn(|c| seen.iter().map(|l| l[c]).sum::<f32>() / 4.0));
         }
     }
     Equirect { width: STUDIO_WIDTH, rgb }
@@ -307,6 +397,7 @@ fn half_bytes(rgb: &[[f32; 3]]) -> Vec<u8> {
 
 /// What the studio's textures hold: the specular mips, the irradiance map and the BRDF table.
 pub(crate) struct Tables {
+    light: Light,
     levels: Vec<Equirect>,
     diffuse: Equirect,
     dfg: Vec<[f32; 3]>,
@@ -315,13 +406,23 @@ pub(crate) struct Tables {
 /// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
 /// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
-    let (levels, diffuse) = prefilter(studio());
-    Tables { levels, diffuse, dfg: dfg() }
+    let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
+    let (levels, diffuse) = prefilter(studio(light));
+    Tables { light, levels, diffuse, dfg: dfg() }
+}
+
+/// Whether [`tables`] builds the classic light ([`expect_classic`]).
+static CLASSIC_FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The look the next renderer is expected to draw first, so its light is built beside its pipelines
+/// and not in its first frame. Only a hint: a frame in the other look builds that light itself.
+pub fn expect_classic(classic: bool) {
+    CLASSIC_FIRST.store(classic, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The prefiltered studio and the environment-BRDF table on the GPU, with the sampler that
-/// reads them. The textures are made with the viewport (zero until written) and filled once,
-/// the first time a queue is at hand ([`Environment::upload`]).
+/// reads them. The textures are made with the viewport (zero until written) and filled the first
+/// time a queue is at hand and when the light changes ([`Environment::upload`]).
 #[derive(Clone)]
 pub(crate) struct Environment {
     specular_t: wgpu::Texture,
@@ -331,7 +432,8 @@ pub(crate) struct Environment {
     pub diffuse: wgpu::TextureView,
     pub dfg: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
-    uploaded: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The [`Light`] in the maps, 0 before the first upload.
+    lit: std::sync::Arc<std::sync::atomic::AtomicU8>,
     ready: std::sync::Arc<std::sync::Mutex<Option<Tables>>>,
 }
 
@@ -369,7 +471,7 @@ impl Environment {
             diffuse_t,
             dfg_t,
             sampler,
-            uploaded: Default::default(),
+            lit: Default::default(),
             ready: Default::default(),
         }
     }
@@ -381,13 +483,18 @@ impl Environment {
         }
     }
 
-    /// Write the tables, once (later calls return at once): those [`Environment::set`] handed
-    /// over, else built now.
-    pub fn upload(&self, queue: &wgpu::Queue) {
-        if self.uploaded.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    /// Write the maps of `light`, once (calls with the light they hold return at once): the tables
+    /// [`Environment::set`] handed over, else built now, as when the look is changed.
+    pub fn upload(&self, queue: &wgpu::Queue, light: Light) {
+        let before = self.lit.swap(light as u8, std::sync::atomic::Ordering::Relaxed);
+        if before == light as u8 {
             return;
         }
-        let Tables { levels, diffuse, dfg } = self.ready.lock().ok().and_then(|mut r| r.take()).unwrap_or_else(tables);
+        let (maps, table) = match self.ready.lock().ok().and_then(|mut r| r.take()) {
+            Some(t) => ((light == t.light).then_some((t.levels, t.diffuse)), Some(t.dfg)),
+            None => (None, None),
+        };
+        let (levels, diffuse) = maps.unwrap_or_else(|| prefilter(studio(light)));
         let write = |t: &wgpu::Texture, mip: u32, width: usize, height: usize, rgb: &[[f32; 3]]| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: t, mip_level: mip, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
@@ -400,7 +507,10 @@ impl Environment {
             write(&self.specular_t, k as u32, level.width, level.height(), &level.rgb);
         }
         write(&self.diffuse_t, 0, diffuse.width, diffuse.height(), &diffuse.rgb);
-        write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &dfg);
+        // The table is the same in every light.
+        if before == 0 {
+            write(&self.dfg_t, 0, DFG_SIZE, DFG_SIZE, &table.unwrap_or_else(dfg));
+        }
     }
 
     /// The group-0 layout entries for the studio (bindings 3 to 6).
@@ -467,6 +577,32 @@ mod tests {
     }
 
     #[test]
+    fn the_shader_knows_a_model_edge_by_its_width() {
+        let width = format!("{:?}", crate::view::EDGE_WIDTH);
+        assert!(crate::view::SHADER.contains(&format!("const MODEL_EDGE: f32 = {width};")));
+        assert!(include_str!("view/edges.rs").contains(&format!("bitcast<u32>({width})")), "the instanced edges'");
+    }
+
+    #[test]
+    fn the_switches_name_the_light() {
+        assert_eq!([0.0, 1.0, 8.0, 9.0].map(Light::of), [None; 4], "no face is lit by a studio");
+        assert_eq!([2.0, 3.0, 6.0].map(Light::of), [Some(Light::Studio); 3]);
+        assert_eq!([10.0, 11.0].map(Light::of), [Some(Light::Classic); 2]);
+    }
+
+    /// The light this studio had when it was the only one: the values its test pinned.
+    #[test]
+    fn the_classic_studio_keeps_its_light() {
+        let (_, diffuse) = prefilter(studio(Light::Classic));
+        let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
+        let up = at([0.0, 1.0, 0.0]);
+        let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
+        assert!((0.9..1.1).contains(&up), "{up}");
+        assert!(sides.iter().all(|s| (0.25..0.6).contains(s)), "{sides:?}");
+        assert!(at([0.0, -1.0, 0.0]) < 0.4);
+    }
+
+    #[test]
     fn half_floats_round_trip_typical_radiance() {
         for (f, bits) in [(0.0f32, 0u16), (1.0, 0x3c00), (0.5, 0x3800), (2.0, 0x4000), (1e9, 0x7bff)] {
             assert_eq!(half(f), bits, "{f}");
@@ -487,16 +623,19 @@ mod tests {
     #[test]
     fn the_studio_lights_a_part_from_above_and_leaves_its_sides_darker() {
         // A face looking up gets about unit light, so PBR Neutral shows it in its assigned colour;
-        // upright faces the eye can see get a third to a half of that, the bottom less (#19994: the
-        // old room lit every side alike, 0.92 to 0.98, and parts looked flat and self-lit).
-        let (_, diffuse) = prefilter(studio());
+        // upright faces get at least a fifth less, the bottom least (#19994: the first room lit
+        // every side alike, 0.92 to 0.98, and parts looked flat and self-lit). The key light is on
+        // the left, so a box's two visible sides differ too: the left gets half as much again.
+        let (_, diffuse) = prefilter(studio(Light::Studio));
         let at = |d: [f32; 3]| diffuse.sample(normalized(d))[0];
         let up = at([0.0, 1.0, 0.0]);
         let sides = [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]].map(at);
         let down = at([0.0, -1.0, 0.0]);
         eprintln!("STUDIO up {up} sides {sides:?} down {down}");
         assert!((0.9..1.1).contains(&up), "{up}");
-        assert!(sides.iter().all(|s| (0.25..0.6).contains(s)), "{sides:?}");
+        assert!(sides.iter().all(|s| (0.25..0.8 * up).contains(s)), "{sides:?}");
+        let [_, right, left] = sides;
+        assert!(left > 1.5 * right, "{sides:?}");
         assert!(down < 0.4, "{down}");
     }
 
@@ -505,7 +644,7 @@ mod tests {
         // Metals look like metal when what they reflect has contrast: panels many times the walls.
         // An upright mirror in the iso view looks about 35° below the horizon, at the floor, which
         // stays above black so its edges still read.
-        let (levels, _) = prefilter(studio());
+        let (levels, _) = prefilter(studio(Light::Studio));
         let mirror = &levels[0].rgb;
         let (lo, hi) = mirror.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| (lo.min(p[0]), hi.max(p[0])));
         let e = (-35f32).to_radians();
@@ -546,7 +685,7 @@ mod tests {
 
     #[test]
     fn the_studio_prefilters_to_finite_levels() {
-        let (levels, diffuse) = prefilter(studio());
+        let (levels, diffuse) = prefilter(studio(Light::Studio));
         assert_eq!(levels.first().map(|l| l.width), Some(SPECULAR_WIDTH));
         assert!(levels.iter().chain([&diffuse]).all(|l| l.rgb.iter().flatten().all(|c| c.is_finite() && *c >= 0.0)));
     }

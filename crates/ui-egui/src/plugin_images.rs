@@ -32,6 +32,92 @@ const MAX_BYTES: u64 = images::MAX_BYTES as u64;
 /// The most images one package may name.
 const MAX_IMAGES: usize = images::MAX_IMAGES;
 
+/// The most pictures of plugin panels kept at once, for all panels.
+const MAX_PANEL_PICTURES: usize = 64;
+
+/// A PNG picture of the package at `dir` for its kit `image` controls, decoded. The path comes
+/// from the plugin's tree or its data, so it is checked as other package artwork is, the same on
+/// every system ([`solidcraft_engine::plugin::swatches::read_artwork`]): plain names separated by
+/// `/` (no `..`, `\\`, drive or root), no link, inside the package, at most 512 KiB, and at most
+/// 1024 pixels on a side.
+fn package_picture(dir: &Path, rel: &str) -> Result<egui::ColorImage, String> {
+    use solidcraft_engine::plugin::swatches;
+    if !rel.ends_with(".png") {
+        return Err("only .png files are allowed".into());
+    }
+    let image = swatches::decode_image(rel, &swatches::read_artwork(dir, rel)?)?;
+    Ok(egui::ColorImage::from_rgba_unmultiplied(image.size, &image.rgba))
+}
+
+/// Which picture: the package's folder, its approval (another one once the package is replaced),
+/// and the path in it.
+type PictureKey = (std::path::PathBuf, String, String);
+
+enum Picture {
+    /// Being read on a thread of its own.
+    Reading,
+    /// Read, and not yet a texture.
+    Read(egui::ColorImage),
+    Ready(egui::TextureHandle),
+    /// Not a usable picture: logged once, and not read again.
+    Refused,
+}
+
+/// The pictures plugin panels show, each with the pass it was last drawn in. Kept per egui
+/// context, as textures are.
+#[derive(Default)]
+struct PanelPictures(std::collections::HashMap<PictureKey, (u64, Picture)>);
+
+/// The picture `rel` of the package at `dir` as a texture. `None` while a thread reads and decodes
+/// it (the window draws again when it is done), and when it can't be used. When as many as
+/// [`MAX_PANEL_PICTURES`] are kept, the one drawn longest ago gives way; with all of them on
+/// screen, a further one is not read.
+pub(crate) fn panel_picture(ctx: &egui::Context, dir: &Path, approval: &str, rel: &str) -> Option<egui::TextureHandle> {
+    type Shared = std::sync::Arc<std::sync::Mutex<PanelPictures>>;
+    let shared = ctx.data_mut(|data| data.get_temp_mut_or_default::<Shared>(egui::Id::unique("plugin-panel-pictures")).clone());
+    let now = ctx.cumulative_pass_nr();
+    let key: PictureKey = (dir.to_path_buf(), approval.to_owned(), rel.to_owned());
+    let mut pictures = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((drawn, picture)) = pictures.0.get_mut(&key) {
+        *drawn = now;
+        if let Picture::Read(image) = picture {
+            let texture = ctx.load_texture(format!("plugin-picture:{rel}"), std::mem::take(image), egui::TextureOptions::LINEAR);
+            *picture = Picture::Ready(texture);
+        }
+        return match picture {
+            Picture::Ready(texture) => Some(texture.clone()),
+            _ => None,
+        };
+    }
+    if pictures.0.len() >= MAX_PANEL_PICTURES {
+        // One being read stays, so no more than that many threads ever run.
+        let idle = pictures.0.iter().filter(|(_, (drawn, picture))| drawn + 1 < now && !matches!(picture, Picture::Reading));
+        let oldest = idle.min_by_key(|(_, (drawn, _))| *drawn).map(|(key, _)| key.clone())?;
+        pictures.0.remove(&oldest);
+    }
+    pictures.0.insert(key.clone(), (now, Picture::Reading));
+    drop(pictures);
+    let (ctx, done, to_read) = (ctx.clone(), shared.clone(), key.clone());
+    let read = move || {
+        let picture = match package_picture(&to_read.0, &to_read.2) {
+            Ok(image) => Picture::Read(image),
+            Err(why) => {
+                log::warn!("plugin {}: picture {}: {why}", to_read.0.display(), to_read.2);
+                Picture::Refused
+            }
+        };
+        if let Some(kept) = done.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.get_mut(&to_read) {
+            kept.1 = picture;
+        }
+        ctx.request_repaint();
+    };
+    if let Err(error) = std::thread::Builder::new().name("plugin-picture".into()).spawn(read) {
+        log::warn!("could not read a plugin picture: {error}");
+        shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.insert(key, (now, Picture::Refused));
+    }
+    None
+}
+
 /// Every image the entries' schemas name, read from the package at `dir`: each relative path
 /// with the icon name it is drawn by. Paths that are not usable are left out.
 #[cfg(test)]

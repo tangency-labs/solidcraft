@@ -362,7 +362,8 @@ fn differenced(
             "the net's differences are not bounded",
         ));
     }
-    Ok((BSplineSurface::from_gw_nurb(&out), shift))
+    // on the net's own knots: the window and the ends measured were read on those
+    Ok((BSplineSurface::keeping_knots(&out), shift))
 }
 
 /// A rational Bezier piece in homogeneous coordinates `(w x, w y, w z, w)`.

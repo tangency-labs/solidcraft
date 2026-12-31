@@ -100,7 +100,7 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<UnfoldParams>(), &keys(&["body", "fixed"]));
     assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "keep_body", "rule", "skip"]));
-    assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "new_rule", "rule", "skip"]));
+    assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "keep_radii", "new_rule", "rule", "skip"]));
     assert_keys(input_schema_for::<MeasureBodyParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<PathFlangeParams>(), &keys(&["body", "curves", "edge", "radius", "sketch"]));
     assert_keys(input_schema_for::<FlatPatternParams>(), &["body", "summary"]);
@@ -1011,12 +1011,12 @@ fn path_flange_replies_match_the_output_schema() {
 }
 
 /// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
-/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+/// their path), following `$ref`, `anyOf`, `oneOf`, `properties` and `items`.
 fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
     if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
         return undescribed(root, &root["$defs"][name], v, path, out);
     }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+    if let Some(branches) = node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Value::as_array) {
         // The branch that describes the most of `v`.
         let mut best: Option<Vec<String>> = None;
         for b in branches {
@@ -1047,33 +1047,34 @@ fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<
     }
 }
 
-/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet
-/// and the panel of a bore into a rim included.
+/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet, the
+/// panel of a bore into a rim and the cuts of tear reliefs (#39391) included.
 #[test]
 fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
     let schema = output_schema_for::<FlatPatternResult>();
     let schema = schema.as_value();
-    // A 90° roll between two flat panels: a contour flange along a line, an arc and a line.
-    let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    // A 90° roll between two flat panels: a contour flange along a line, an arc and a line. The
+    // arc's radius is past five thicknesses, so it stays a roll (a tighter one is a bend, #34077).
+    let h = 13.0 * std::f64::consts::FRAC_1_SQRT_2;
     let mut rolled = Session::default();
     for (id, p) in [
         ("sheet.manage_rules", json!({"name": "R", "thickness": 2, "k_factor": 0.5, "bend_radius": 2, "active": true})),
         ("sketch.create", json!({"plane": "XY", "name": "Arc"})),
         ("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]})),
-        ("sketch.arc.three_point", json!({"start": [30, 0], "end": [40, -10], "through": [30.0 + h, -10.0 + h], "id": "a1"})),
-        ("sketch.line", json!({"points": [[40, -10], [40, -30]], "ids": ["l2"]})),
+        ("sketch.arc.three_point", json!({"start": [30, 0], "end": [43, -13], "through": [30.0 + h, -13.0 + h], "id": "a1"})),
+        ("sketch.line", json!({"points": [[43, -13], [43, -33]], "ids": ["l2"]})),
         ("sketch.finish", json!({})),
         ("sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1", "l2"], "distance": 50, "rule": "R"})),
     ] {
         quiet(&mut rolled, id, p);
     }
-    for (what, mut s) in [("rolled", rolled), ("worked", worked_sheet())] {
+    // A flange set back from both ends of its edge, torn there.
+    let mut torn = sheet();
+    let flange = json!({"edges": [[50, 0, 2.5]], "height": 20, "start_setback": 10, "end_setback": 10, "bend_relief_shape": "tear"});
+    quiet(&mut torn, "sheet.flange", flange);
+    for (what, mut s, list, count) in [("rolled", rolled, "roll_table", 1), ("worked", worked_sheet(), "bores", 1), ("torn", torn, "slits", 2)] {
         let f = quiet(&mut s, "sheet.flat_pattern", json!({}));
-        if what == "rolled" {
-            assert_eq!(f["roll_table"].as_array().map(Vec::len), Some(1), "{f}");
-        } else {
-            assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
-        }
+        assert_eq!(f[list].as_array().map(Vec::len), Some(count), "{what}: {f}");
         let mut missing = Vec::new();
         undescribed(schema, schema, &f, "$", &mut missing);
         assert_eq!(missing, Vec::<String>::new(), "{what}: {f}");
@@ -1122,7 +1123,7 @@ fn flat_pattern_replies_match_the_output_schema() {
     assert!((circles[0]["radius"].as_f64().unwrap_or_default() - 3.0).abs() < 1e-9, "{f}");
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1), "{f}");
     assert_eq!((&f["pockets"][0]["side"], &f["pockets"][0]["depth_mm"]), (&json!("bottom"), &json!(1.0)), "{f}");
-    assert!(f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
+    assert!(f["pockets"][0]["outline_shape"].is_object() && f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
     let perforation = &f["perforations"][0];
     let count = perforation["count"].as_f64().unwrap_or_default();
     assert!(count > 0.0, "{f}");

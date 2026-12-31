@@ -1,1 +1,0 @@
-blend: a fillet or chamfer that runs past the edge of a flat face builds where the edge it follows is split in two on the stretch past that edge, as on a pocket near a plate's side read from STEP (#32012), and so does the fillet of an open hole's rim read from STEP whose longer arc is just over half a turn (#31895)

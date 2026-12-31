@@ -202,14 +202,14 @@ fn raised_file_limits_let_larger_step_and_design_files_be_read() {
     assert_eq!(limits::effective(), FileLimits::DEFAULT);
     for path in [&step, &design, &glb, &igs] {
         let error = s.execute("doc.open", &json!({"path": path})).unwrap_err().to_string();
-        assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+        assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     }
     // The mesh file and the point cloud file are refused the same way: before they are read, and
     // with the message that says how to raise the limit.
     let error = s.execute("file.insert_mesh", &json!({"path": stl})).unwrap_err().to_string();
-    assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+    assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     let error = s.execute("pointcloud.insert", &json!({"path": cloud})).unwrap_err().to_string();
-    assert!(error.contains("too large") && error.contains("Largest file to open") && error.contains("--max-file-size"), "{error}");
+    assert!(error.contains("too large") && error.contains("File size limits") && error.contains("--max-file-size"), "{error}");
     // The preference raises both limits; the design is now read (and refused only for not being one).
     limits::set_preferred(FileLimits { step: GB, design: GB }).unwrap();
     assert_eq!((limits::max_step_bytes(), limits::max_design_bytes()), (1 << 30, 1 << 30));
@@ -268,7 +268,7 @@ fn a_drawing_over_its_limit_is_refused_with_its_size_and_the_limit() {
                 error.contains("file too large (65 MB;") && error.contains("the limit for DXF and SVG drawings is 64 MB"),
                 "{cmd} {name}: {error}"
             );
-            assert!(error.contains("Largest file to open and --max-file-size don't change it"), "{cmd} {name}: {error}");
+            assert!(error.contains("File size limits and --max-file-size don't change it"), "{cmd} {name}: {error}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -302,4 +302,30 @@ fn a_step_file_too_large_for_the_memory_opens_with_a_warning() {
         "{reply}"
     );
     let _ = std::fs::remove_file(path);
+}
+
+/// #36728: `long-plain-edge-open-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI after
+/// `file.insert_step` of the block of
+/// `a_spline_top_split_by_a_plain_edge_that_needs_its_5000_points_imports_closed` (kernel-solidcore's
+/// STEP tests): 100 x 50 mm under the top z = 10 + 0.003 x², which one edge of 5,000 control points
+/// splits. 0.69.0 left out the two faces on that edge and saved the other five as an open sheet. The
+/// part is linked to its file, so the design now shows the solid and says it came out differently:
+/// 7 faces in the kernel, 6 as measured (the split top is one smooth face), and
+/// 50 x (10 x 100 + 0.003 x 100³ / 3) = 100,000 mm³.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_part_with_a_long_plain_edge_saved_open_by_0_69_0_opens_as_the_solid() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/long-plain-edge-open-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    super::run(&mut s, "doc.open", json!({"path": path}));
+    let saved = super::run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((&saved["body_count"], &saved["bodies"][0]["faces"]), (&json!(1), &json!(5)), "shown as 0.69.0 saved it at first: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("split top came out differently") && said.contains("shown as rebuilt"), "{said}");
+    let now = super::run(&mut s, "inspect.measure", json!({}));
+    let body = &now["bodies"][0];
+    assert_eq!((&now["body_count"], &body["closed"], &body["faces"]), (&json!(1), &json!(true), &json!(6)), "{now}");
+    assert_eq!(&body["kernel"]["faces"], &json!(7), "{now}");
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 100_000.0).abs() < 1e-9 * 100_000.0, "volume {volume}");
 }
