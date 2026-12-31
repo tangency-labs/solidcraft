@@ -1653,6 +1653,10 @@ pub struct SketchCopy {
     pub delta: Mat,
 }
 
+/// What a fillet with [`FilletFit::Reduce`](crate::FilletFit::Reduce) that does not build says first
+/// in a design whose kernel has no search for the radius that fits.
+const NO_REDUCE_YET: &str = "Reduce isn't available in this design yet";
+
 /// A constant fillet of `edges`; with [`FilletFit::Reduce`](crate::FilletFit::Reduce), a radius too
 /// large for the geometry around them is reduced where it doesn't fit, to the largest that works
 /// for each group of edges sharing a face; the radius per edge is returned. With
@@ -1710,10 +1714,12 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why))? {
+            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why)) {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b, gone)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
-                None => Err(kernel::KernelError::TooLarge(why)),
+                Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
+                Ok(None) => Err(kernel::KernelError::TooLarge(why)),
+                Err(kernel::KernelError::Refused { .. }) => Err(kernel::KernelError::TooLarge(format!("{NO_REDUCE_YET}: {why}"))),
+                Err(e) => Err(e),
             }
         }
         // A round can fail for its size without being refused as too large (it would swallow a boss
@@ -1722,6 +1728,9 @@ fn fillet_as_fitted(
             match kernel::fillet_max_each_removing(body, edges, r, turn, None) {
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
+                Err(kernel::KernelError::Refused { .. }) => {
+                    Err(kernel::KernelError::Failed(format!("{NO_REDUCE_YET}: {}", e.failed_words().unwrap_or_default())))
+                }
                 Ok(None) | Err(_) => Err(e),
             }
         }
@@ -7507,6 +7516,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         inactive_pattern_pieces: _,
         made_component,
         link_faces,
+        link_face_numbers,
         link_threads,
         require_sheet_faces,
         touching,
@@ -7563,6 +7573,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *pattern_names_by_place == b.pattern_names_by_place
         && *made_component == b.made_component
         && *link_faces == b.link_faces
+        && *link_face_numbers == b.link_face_numbers
         && *link_threads == b.link_threads
         && *require_sheet_faces == b.require_sheet_faces
         && *touching == b.touching
@@ -12149,7 +12160,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     }
     match &f.kind {
         // A path along a body's edges is read where that body is placed relative to the feature.
-        FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
+        FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, orientation, .. } => {
+            if let Some(on) = orientation.faces() {
+                reads.placed_body(st, &on.body.0);
+            }
             if let Some(body) = path_body {
                 reads.placed_body(st, &body.0);
                 read_mapped_sketch(&mut reads, sketch.0);
@@ -12164,7 +12178,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, .. } => {
+        FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, orientation, .. } => {
+            if let Some(on) = orientation.faces() {
+                reads.placed_body(st, &on.body.0);
+            }
             if let Some(body) = path_body {
                 reads.placed_body(st, &body.0);
                 read_mapped_sketch(&mut reads, sketch.0);
@@ -17340,6 +17357,47 @@ mod largest_fit_tests {
         let refused = chamfer_with(&BTreeMap::new(), &body, &[edge], 5.0, &sixteen, &None, false).unwrap_err().to_string();
         let words = "the operation failed: the chamfer is larger than the faces beside its edges allow; the largest that fits is ";
         assert!(refused.starts_with(words) && refused.ends_with(" times the distances given"), "{refused}");
+    }
+
+    /// A chamfer that the kernel which holds the body refuses as too large, naming 2.5 as the largest
+    /// that builds, keeps that size in its words, equal, by two distances or by an angle: solidcore,
+    /// whose search would name a size it built, is not asked about another kernel's body.
+    #[test]
+    fn a_chamfer_too_large_for_the_designs_kernel_keeps_the_size_it_names() {
+        use kernel::api::{BackendError, BackendId, ChamferSide, FirstFace, HeldBody, HeldKernel, Primitive};
+        use std::sync::Arc;
+        type Made = Option<std::result::Result<Arc<dyn HeldBody>, BackendError>>;
+        /// The probe, refusing every chamfer as too large with 2.5 as the largest that builds.
+        #[derive(Debug)]
+        struct NarrowChamfers;
+        fn too_large() -> Made {
+            Some(Err(BackendError::TooLarge { why: "the chamfer leaves its face".into(), largest: Some(2.5) }))
+        }
+        impl HeldKernel for NarrowChamfers {
+            fn backend(&self) -> BackendId {
+                BackendId(solidcraft_kernel_probe::NAME)
+            }
+            fn primitive(&self, p: &Primitive) -> Made {
+                solidcraft_kernel_probe::ProbeKernel.primitive(p)
+            }
+            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64) -> Made {
+                too_large()
+            }
+            fn chamfer_sides_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace) -> Made {
+                too_large()
+            }
+        }
+        let refused = |distance2: Option<&str>, angle: Option<&str>| {
+            kernel::held_kernel::WorkKernel::only(Arc::new(NarrowChamfers)).run(|| {
+                let block = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+                assert!(held_elsewhere(&block));
+                let [distance2, angle] = [distance2, angle].map(|e| e.map(crate::Expr::new));
+                chamfer_with(&BTreeMap::new(), &block, &[Vec3::new(5.0, 0.0, 30.0)], 5.0, &distance2, &angle, false).unwrap_err().to_string()
+            })
+        };
+        for refused in [refused(None, None), refused(Some("4 mm"), None), refused(None, Some("45 deg"))] {
+            assert_eq!(refused, "the operation failed: the chamfer leaves its face; the largest distance that fits is 2.5 mm");
+        }
     }
 
     /// A refusal naming 0 mm as the largest radius that fits names no size at all: the clause is
@@ -29620,31 +29678,22 @@ fn import_copy_refusal(f: &Feature) -> DocError {
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
-/// A sweep's options from its stored orientation, its twist and end scale expressions (none: no
-/// twist, scale 1) and its guide rails as polylines (see [`rail_polylines`]). Out-of-range values
+/// A sweep's options from its turn along the path ([`sweep_faces::turn`]), its end scale expression
+/// (none: scale 1) and its guide rails as polylines (see [`rail_polylines`]). Out-of-range values
 /// are refused by the kernel.
 pub(crate) fn sweep_control(
     vals: &BTreeMap<String, Value>,
-    orientation: &crate::SweepOrientation,
-    twist: &Option<crate::Expr>,
+    turn: &Turn,
     scale: &Option<crate::Expr>,
     rails: Vec<Vec<Vec3>>,
     rail_fit: crate::RailFit,
 ) -> Result<kernel::SweepOptions> {
-    let orientation = match *orientation {
-        crate::SweepOrientation::Perpendicular => kernel::SweepOrientation::Perpendicular,
-        crate::SweepOrientation::Parallel => kernel::SweepOrientation::Parallel,
-        crate::SweepOrientation::Direction(d) => kernel::SweepOrientation::Direction(d.0),
-    };
-    let twist = match twist {
-        Some(t) => val(vals, t, Kind::Angle)?,
-        None => 0.0,
-    };
     let scale = match scale {
         Some(k) => val(vals, k, Kind::Unitless)?,
         None => 1.0,
     };
-    let ctl = kernel::SweepOptions { orientation, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
+    let Turn { orientation, lean, twist } = turn.clone();
+    let ctl = kernel::SweepOptions { orientation, lean, twist, scale, rails, rail_fit: kernel_rail_fit(rail_fit) };
     ctl.check()?;
     Ok(ctl)
 }
@@ -35368,6 +35417,8 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                     | FeatureKind::Rest { .. }
                     | FeatureKind::SurfaceTrim { .. }
                     | FeatureKind::SurfaceExtend { .. }
+                    | FeatureKind::Sweep { .. }
+                    | FeatureKind::SurfaceSweep { .. }
             )
             || matches!(&f.kind, FeatureKind::SplitFace { faces, face_bodies, .. } if face_bodies.is_empty() && k == faces.len())
             || matches!(&f.kind, FeatureKind::SurfaceMorph { faces, .. } if k >= faces.len())
@@ -40663,11 +40714,15 @@ pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::BoundarySide;
+#[path = "eval_sweep_faces.rs"]
+mod sweep_faces;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub use surface::boundary_notice;
+pub use surface::keep_ruled_chain_side;
 pub use surface::{patch_picks_kept, surface_edge_picks};
 pub use surface::{refined_symmetric_uses_half_walls, trying_faces_for};
+pub(crate) use sweep_faces::{PathOn, Turn};
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -42534,6 +42589,18 @@ fn fit_left_to_certified_run() -> bool {
     kernel::rigor::certified_retry_follows()
 }
 
+/// Whether a kernel other than solidcore holds `body`: solidcore builds no size to compare with there.
+fn held_elsewhere(body: &kernel::Body) -> bool {
+    body.held_body().is_some_and(|held| held.backend().0 != kernel::api::route::SOLIDCORE)
+}
+
+/// The refusal of a chamfer as too large by the kernel that holds the body ([`held_elsewhere`]), with
+/// the size it names. The size comes without its kind, and is worded as a radius on the way here
+/// ([`kernel::api::BackendError::TooLarge`]): a chamfer has a distance.
+fn too_large_elsewhere(why: &str) -> kernel::KernelError {
+    kernel::KernelError::TooLarge(why.replace("the largest radius that fits is ", "the largest distance that fits is "))
+}
+
 /// A chamfer, equal or by its second distance or angle, its first distance along the face `first`
 /// says.
 fn chamfer_with(
@@ -42553,6 +42620,7 @@ fn chamfer_with(
     };
     Ok(match side {
         Some(s) => match kernel::chamfer_sides_carrying_face(b, edges, d, s, first) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             // SMLib can fail a two-sided chamfer too large for the faces beside its edges inside
             // the blend as an operation instead of refusing it as too large (#18545): where a
             // smaller scale of its sizes builds, it is refused naming that scale. The cause is
@@ -42614,6 +42682,7 @@ fn chamfer_with(
             other => other?,
         },
         None => match kernel::chamfer_carrying_face(b, edges, d) {
+            Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             Err(kernel::KernelError::TooLarge(why)) if !REFUSAL_UNREAD.get() => {
                 let hint = kernel::named_fit(&why);
                 return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
@@ -43146,6 +43215,17 @@ fn merged_piece_now(doc: &Document, st: &ModelState, f: &Feature, name: &str) ->
     if st.body(source).is_some() { Some(source.clone()) } else { joined_into(doc, st, f, source).map(str::to_string) }
 }
 
+/// Why a Combine that cuts `target` with `piece`, or intersects the two, can't be made: `piece` was
+/// a joined mirror's own piece, and is part of `target` since it merged with `source`, the body it
+/// is the image of (#19104).
+fn merged_piece_is_the_target(piece: &str, source: &str, target: &str) -> DocError {
+    let since = if source == target { String::new() } else { format!(", and is part of `{target}` now") };
+    DocError::Invalid(format!(
+        "`{piece}` is no separate body any more: it touches `{source}`, the body it was mirrored from, so the two became one{since}. \
+         `{target}` can't be combined with a part of itself: make the two stand apart again, or take `{piece}` out of this Combine"
+    ))
+}
+
 /// The bodies `kind` works on one after another, where it takes a list of them: a body listed
 /// twice would be worked on twice.
 fn listed_bodies(kind: &mut FeatureKind) -> Option<&mut Vec<crate::BodyName>> {
@@ -43322,6 +43402,15 @@ fn eval_feature_on_any(
                 for name in std::iter::once(&mut *target).chain(tools.iter_mut()) {
                     if let Some(now) = merged_piece_now(doc, st, f, name) {
                         *name = now.into();
+                    }
+                }
+                if !matches!(operation, Operation::Join | Operation::NewBody) {
+                    let named = std::iter::once(old_target).filter(|_| tools.contains(target));
+                    let of_tools = old_tools.iter().zip(tools.iter()).filter(|(_, now)| *now == target).map(|(old, _)| old);
+                    for name in named.chain(of_tools) {
+                        if let Some(source) = st.merged_mirror_pieces.get(name.0.as_str()).filter(|_| st.body(name).is_none()) {
+                            return Err(merged_piece_is_the_target(name, source, target));
+                        }
                     }
                 }
                 if matches!(operation, Operation::Join | Operation::NewBody)
@@ -44762,20 +44851,29 @@ fn eval_feature_kind(
                                 };
                             }
                         };
-                        // (what can't be asked of it is no reason to refuse it)
+                        // (what can't be asked of it is no reason to refuse it, but on a kernel without the
+                        // stepped shell, where nobody would be told)
+                        let untold = kernel::held_kernel::held_to().is_some_and(|work| work.name() != kernel::api::route::SOLIDCORE);
                         let thin = match crate::shell_outward::thin_beside(&mb.body, &cut, &open_whole, out, inn) {
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            Err(_) if untold => return Err(crate::shell_outward::not_whole_yet(None, None)),
                             asked => asked.unwrap_or_default(),
                         };
                         // On a small part the flats beside an opened round can run on over it instead.
                         let over = match crate::shell_outward::runs_over(&mb.body, &cut, &open_whole, out) {
                             Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                            Err(_) if untold => return Err(crate::shell_outward::not_whole_yet(None, None)),
                             asked => asked.unwrap_or_default(),
                         };
                         if thin.is_some() || over.is_some() {
                             match stepped() {
                                 Ok(Some(made)) => return Ok(made),
                                 Err(stop) if rebuild_stopped(&stop) => return Err(stop),
+                                // The design's own kernel has no such shell, so nobody can say whether this
+                                // wall could have been whole: refused rather than kept as it is.
+                                Err(DocError::Kernel(kernel::KernelError::Refused { .. })) => {
+                                    return Err(crate::shell_outward::not_whole_yet(thin, over));
+                                }
                                 _ => {}
                             }
                         }
@@ -46974,9 +47072,13 @@ fn eval_feature_kind(
                 });
                 let body = was.map_or(body, |was| &was.body);
                 let imported = kernel::rigor::with_fast_blend_faces(body.clone().with_import_certificate(&digest, f.id)?);
-                let b = match b.face_numbers.as_ref().filter(|_| was.is_none()) {
-                    Some(numbers) => crate::lineage::imported_tool(imported, f.id, carried, source, numbers),
-                    None => crate::lineage::linked_tool_from(imported, f.id, carried, source),
+                // Its faces' places in the file, and the numbers an update of the file kept for them.
+                let listed = b.face_numbers.as_deref().filter(|_| was.is_none());
+                let numbers = f.link_face_numbers.for_file(&digest).get(k).filter(|n| !n.is_empty());
+                let b = if listed.is_some() || numbers.is_some() {
+                    crate::lineage::imported_tool(imported, f.id, carried, source, listed, numbers)
+                } else {
+                    crate::lineage::linked_tool_from(imported, f.id, carried, source)
                 };
                 for record in f.link_threads.get(k).into_iter().flatten() {
                     if !record.axis_point.is_finite()
@@ -48296,14 +48398,17 @@ fn slot_body_state(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u6
 
 /// The move of `tool` from its own frame into the one its face point is kept in, as the feature
 /// moves it to cut there: Surface Trim's tool point is in the frame of the feature's component, as
-/// is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
+/// are the points on the faces a sweep is square to, and is Surface Extend's target point in a design saved before #32918, and the tool point of a Split
 /// Face of one body is in that body's frame (#30986). `None` where the point is on the body's own.
 fn slot_body_frame(doc: &Document, st: &ModelState, kind: &FeatureKind, comp: u64, tool: &ModelBody) -> Result<Option<Mat>> {
     if doc.occurrences.is_empty() && doc.body_offsets.is_empty() {
         return Ok(None);
     }
     match kind {
-        FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. } => {
+        FeatureKind::SurfaceTrim { .. }
+        | FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }
+        | FeatureKind::Sweep { .. }
+        | FeatureKind::SurfaceSweep { .. } => {
             let frame = doc.component_transform(comp);
             let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
             Ok(Some(body_frame_in(doc, comp, &frame, &inverse, &[], tool)))
@@ -48476,6 +48581,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         kind,
         FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::SurfaceExtend { .. }
     ) || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
+        || kind.sweep_faces().is_some()
         || thread_target_bodies(doc, st, kind)?.is_some()
     {
         let mut names = Vec::with_capacity(pts.len());

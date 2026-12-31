@@ -276,7 +276,8 @@ impl From<BackendError> for KernelError {
             }
             BackendError::Internal(m) => KernelError::Internal(m),
             BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
-            e @ BackendError::Cancelled(_) => KernelError::Failed(e.to_string()),
+            // A stop, not the kernel's answer about the input; the same words as a failure's.
+            e @ BackendError::Cancelled(_) => KernelError::Stopped(e.to_string()),
             e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
             BackendError::NoRoom { why: m, .. }
             | BackendError::Numerical(m)
@@ -304,6 +305,9 @@ mod tests {
         assert_eq!(words(BackendError::from(crossing.clone()).into()), words(crossing));
         assert_eq!(words(KernelError::Failed("no section".into())), "the operation failed: no section");
         assert_eq!(words(KernelError::Stopped("walls: cancelled".into())), "the operation failed: walls: cancelled");
+        let cancelled = KernelError::from(BackendError::Cancelled("shell".into()));
+        assert_eq!(cancelled, KernelError::Stopped("shell cancelled".into()), "a kernel's stop is a stop, not a failure");
+        assert_eq!(words(cancelled), "the operation failed: shell cancelled");
         let wrapper = KernelError::Wrapper { call: "SMLib chamfer: operation".into(), error: call.clone(), note: "; try a smaller size".into() };
         assert_eq!(words(wrapper.clone()), "the operation failed: SMLib chamfer: operation: SMLib status 1001; try a smaller size");
         assert_eq!(words(KernelError::TooLarge("the round leaves the face".into())), "the operation failed: the round leaves the face");
