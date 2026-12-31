@@ -3482,6 +3482,45 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_server_is_said_in_the_chosen_language_before_the_systems_own_words() {
+        // #45718: the window showed only the network's own text, in the system's language.
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+                _ => {}
+            }
+        }
+        let (mut app, _, _, _) = ticket_app(false, None);
+        app.preferences.language = "pl".into();
+        let _polish = solidcraft_ui_text::scope("pl");
+        let ctx = crate::fonts::test_context();
+        let mut draft = draft_for(&app, None, None);
+        let mut t = ticket::new_ticket(&mut app, &draft, None);
+        t.form.title = "Fillet fails".into();
+        t.form.description = "It refused".into();
+        let id = t.id;
+        let report = ticket::outgoing(&draft, &t);
+        draft.ticket = Some(Box::new(t));
+        app.issue_report.draft = Some(draft);
+        tickets::send_for(&mut app, report, id);
+        frames_until(&mut app, &ctx, |a| a.tickets.sending.is_none());
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut painted = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
+            painted.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut painted));
+        }
+        let at = |needle: &str| painted.iter().position(|t| t.contains(needle));
+        let ours = at("Nie można połączyć się z serwerem.");
+        let theirs = at("network unreachable");
+        assert!(ours.is_some() && theirs.is_some() && ours < theirs, "{painted:?}");
+    }
+
+    #[test]
     fn ticket_report_that_could_not_be_sent_goes_back_to_its_form_with_what_was_typed() {
         // #26540: after a failed send the window offered only Retry and Copy details. Back to the
         // form shows what was typed again and the kept copy stays, so closing loses nothing;
