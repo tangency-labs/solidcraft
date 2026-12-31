@@ -237,6 +237,8 @@ impl Tokens {
             sketch_locked: Color32::from_rgb(0, 140, 60),
             // The error red (`error`).
             sketch_conflict: Color32::from_rgb(214, 54, 54),
+            // A highlighter's yellow, deep enough to stand out on the light view.
+            sketch_note: Color32::from_rgb(255, 200, 0),
             // Sketch dimensions in a muted lavender of their own (driven: a lighter grey-violet),
             // the owner's pick of 12-04, still apart from the blue and black curves for every
             // colour vision mode (#7861).
@@ -465,6 +467,7 @@ impl Tokens {
         t.construction_geom = icon_primary(strokes::CONSTRUCTION_PRIMARY[1]);
         t.error = Color32::from_rgb(240, 100, 96);
         t.sketch_conflict = t.error;
+        t.sketch_note = Color32::from_rgb(255, 214, 0);
         t.warning = Color32::from_rgb(236, 170, 70);
         t.icon = Color32::from_rgb(208, 214, 226);
         t.timeline = Color32::from_rgb(33, 37, 45);

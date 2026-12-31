@@ -308,7 +308,7 @@ pub struct ColoredComponentsParams {
 }
 
 /// `true` or `false`; anything else, `null` included, is the handler's own message.
-fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+pub(super) fn enabled_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     match Value::deserialize(d)? {
         Value::Bool(b) => Ok(Some(b)),
         _ => Err(D::Error::custom(whole("enabled must be a boolean"))),
@@ -1399,6 +1399,10 @@ pub struct DocumentSketch {
     pub curves: usize,
     /// How many profiles it closes.
     pub profiles: usize,
+    /// How many of its curves and points have a note a person wrote (`sketch.note.list` reads
+    /// them); left out when none has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<usize>,
     /// Whether it is shown.
     pub visible: bool,
     /// With `sketch_counts`: where it lies.
@@ -2274,6 +2278,9 @@ pub struct SketchCurve {
     /// For a linked curve: the link that owns it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
+    /// What a person wrote on it, for reference (`sketch.note.set`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A fit spline's tangent handle (#6502).
@@ -2363,6 +2370,9 @@ pub struct SketchPoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fixed_by: Option<PointFixedBy>,
     pub fully_constrained: bool,
+    /// What a person wrote on it, for reference (`sketch.note.set`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// The expressions that place a point, over the design's parameters.
@@ -2450,6 +2460,9 @@ pub struct SketchWire {
     /// For a control point spline: its degree and control points; left out otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control: Option<WireControlInfo>,
+    /// What a person wrote on it, for reference (`sketch.note.set`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A control point spline of a 3D sketch: the B-spline over its control points.

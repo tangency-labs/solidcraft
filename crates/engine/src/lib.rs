@@ -2378,6 +2378,9 @@ pub struct Session {
     /// Every face is coloured by the surface label the kernel stores it on (`inspect.surface_types`);
     /// view state only, kept per view like the component colours.
     pub surface_types: bool,
+    /// Sketch curves and points with a note are highlighted (`inspect.sketch_notes`); view state
+    /// only, kept per view like the component colours.
+    pub sketch_notes: bool,
     /// Surface analysis shading the model (zebra, draft, curvature map).
     pub analysis: Option<SurfaceAnalysis>,
     /// The seams `inspect.continuity` last measured, for the viewport to shade. View state: not
@@ -3123,6 +3126,7 @@ pub struct InspectState {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub colored_components: Option<()>,
     pub surface_types: bool,
+    pub sketch_notes: bool,
     pub section: SectionState,
     pub analysis: Option<SurfaceAnalysis>,
     pub continuity: Vec<ContinuitySeam>,
@@ -3139,6 +3143,7 @@ impl Session {
             moves: self.pending_moves.clone(),
             colored_components: self.colored_components,
             surface_types: self.surface_types,
+            sketch_notes: self.sketch_notes,
             section: self.section_state(),
             analysis: self.analysis,
             continuity: self.continuity.clone(),
@@ -3153,6 +3158,7 @@ impl Session {
         let current = Arc::ptr_eq(&state.source, &self.doc);
         self.colored_components = state.colored_components;
         self.surface_types = state.surface_types;
+        self.sketch_notes = state.sketch_notes;
         // Passive view swaps restore the complete cut without publishing a display edit or
         // changing the shared window's status ordering on every tile paint.
         let SectionState { planes, hidden, hatch, folder, slices, sources } = state.section;
@@ -3700,6 +3706,7 @@ impl Session {
             section_hatch: true,
             colored_components: None,
             surface_types: false,
+            sketch_notes: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -8584,6 +8591,7 @@ impl Session {
             section_hatch: true,
             colored_components: None,
             surface_types: false,
+            sketch_notes: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),
@@ -8709,6 +8717,7 @@ impl Session {
         copy.section_hatch = self.section_hatch;
         copy.isocurves.clone_from(&self.isocurves);
         copy.surface_types = self.surface_types;
+        copy.sketch_notes = self.sketch_notes;
         copy.colored_components = self.colored_components;
         copy
     }
@@ -8897,6 +8906,7 @@ impl Session {
             section_hatch: true,
             colored_components: None,
             surface_types: false,
+            sketch_notes: false,
             analysis: None,
             continuity: Vec::new(),
             isocurves: Vec::new(),

@@ -363,6 +363,10 @@ fn detach_linked(sk: &mut Sketch, ci: usize, cmd: &str) -> Result<usize> {
         cut_from: Some(src.id.clone()),
     });
     let copy = sk.curves.len() - 1;
+    // The hidden source has nothing to point at: its note goes on with the copy.
+    if let Some(note) = sk.notes.remove(&src.id) {
+        sk.notes.insert(id, note);
+    }
     for (p, q) in joins {
         add_c(sk, ConstraintKind::Coincident { p, q })?;
     }

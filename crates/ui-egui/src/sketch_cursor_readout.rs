@@ -80,8 +80,9 @@ pub(crate) fn paint(painter: &egui::Painter, start: Pos2, text: String) -> egui:
 
 /// Draw the readout for a pointer at `at` (None: the pointer is not over the model), where a
 /// tool's readout starts: down and right of the pointer, clear of the arrow and the tool badge.
+/// A sketch note read there takes its place.
 pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: Option<Pos2>) {
-    let Some(at) = at else { return };
+    let Some(at) = at.filter(|_| crate::sketch_notes::pointed(app).is_none()) else { return };
     let Some(p) = idle_point(app, proj, at) else { return };
     let rect = paint(painter, at + crate::tool_cursor::READOUT, text(app, p));
     crate::scenario::publish_rect("viewport:cursor_readout", rect);

@@ -1375,6 +1375,9 @@ pub struct Tokens {
     /// constraint's glyph or dimension, while the constraints conflict (#7244). The error red by
     /// default; a theme file that sets `error` but not this key takes its `error`.
     pub sketch_conflict: Color32,
+    /// The mark under sketch curves and points that have a note, wider than the curve so that it
+    /// keeps its own colour, and the line to the box the note is read and written in.
+    pub sketch_note: Color32,
     /// Sketch dimensions: driving, driven (reference). Each theme gives them a colour of their
     /// own, apart from the sketch curves they measure (#7861).
     pub dimension: Color32,
@@ -1807,6 +1810,7 @@ impl Tokens {
             sketch_fixed: view.sketch_fixed,
             sketch_locked: view.sketch_locked,
             sketch_conflict: view.sketch_conflict,
+            sketch_note: view.sketch_note,
             dimension: view.dimension,
             dimension_driven: view.dimension_driven,
             sketch_point: view.sketch_point,

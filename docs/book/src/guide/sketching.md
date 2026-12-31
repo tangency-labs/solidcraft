@@ -1002,6 +1002,14 @@ by others, still holding) keep their usual look. Preferences › Sketch › **Co
 the conflict colour** (on by default) turns this off: then only the glyphs and dimensions of the
 failing constraints are red, as in earlier versions.
 
+A curve or point can carry a note: why a line is where it is, what a hole must fit. Select it and
+choose **Sketch Note** from its right-click menu or the Sketch tab's Inspect panel. Rest the pointer
+on it to read the note; select it to open the note beside it, where a click edits the text. Enter or
+a click elsewhere keeps it, Esc leaves it as it was, and an emptied note is deleted. **Highlight
+Sketch Notes** in the Inspect panel marks everything that has one, in the theme's `sketch_note`
+colour. Notes change nothing in the model. They are saved with the design, and an agent working on it
+is shown them.
+
 With **Constraints** visible and no tool or dialog open, the Sketch Palette offers
 **Select redundant constraints** when the solver finds individual geometric constraints
 implied by others. For example, two horizontal lines are already parallel. Select the

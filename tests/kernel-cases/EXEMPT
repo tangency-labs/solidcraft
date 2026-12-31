@@ -433,6 +433,7 @@ inspect.overhang.report           read-only query: tested in crates/engine/tests
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
 inspect.section.measure           exact read query: solidcore-kernel prism::section_measure, solidcore-ops prism tests and crates/engine/src/tests.rs section measure
 inspect.silhouette                display analysis: outline
+inspect.sketch_notes              display: marks what has a sketch note, crates/engine/src/cmd/sketch_note_tests.rs
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
 inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
@@ -781,6 +782,9 @@ sketch.move                       2D sketch only (the sketch solver and engine t
 sketch.move3d                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.move_ink                   stroke translation and rotation: tested in crates/ui-egui/tests/scenarios/brush_3d.json
 sketch.move_points                2D sketch only; crates/engine/src/cmd/sketch_ux_tests.rs: move_points_moves_each_point_to_its_own_target and move_points_refuses_a_near_that_two_points_answer
+sketch.note.delete                notes on sketch curves and points: no geometry, tested in crates/engine/src/cmd/sketch_note_tests.rs
+sketch.note.list                  notes on sketch curves and points: no geometry, tested in crates/engine/src/cmd/sketch_note_tests.rs
+sketch.note.set                   notes on sketch curves and points: no geometry, tested in crates/engine/src/cmd/sketch_note_tests.rs
 sketch.offset                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.offset.break               2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.paste                      2D sketch only (the sketch solver and engine tests); no kernel operation

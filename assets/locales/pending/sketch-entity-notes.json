@@ -1,0 +1,92 @@
+{
+  "en": {
+    "cmd.inspect.sketch_notes": "Highlight Sketch Notes",
+    "cmd.sketch.note.delete": "Delete Sketch Note",
+    "cmd.sketch.note.list": "List Sketch Notes",
+    "cmd.sketch.note.set": "Sketch Note",
+    "help.inspect.sketch_notes": "Marks every sketch curve and point that has a note, so you can see where notes were left.",
+    "help.sketch.note.set": "Writes a note on the selected line, curve or point. It is for reading only and changes nothing in the sketch. Point at the geometry to read the note, select it to edit it.",
+    "ui.sketch_note.hint": "Write a note",
+    "ui.sketch_note.select_first": "Select one sketch curve or point first"
+  },
+  "ar": {
+    "cmd.inspect.sketch_notes": "تمييز ملاحظات الرسم",
+    "cmd.sketch.note.delete": "حذف ملاحظة الرسم",
+    "cmd.sketch.note.list": "سرد ملاحظات الرسم",
+    "cmd.sketch.note.set": "ملاحظة رسم",
+    "help.inspect.sketch_notes": "يميّز كل منحنى ونقطة في الرسم لها ملاحظة، لترى أين تُركت الملاحظات.",
+    "help.sketch.note.set": "يكتب ملاحظة على الخط أو المنحنى أو النقطة المحددة. هي للقراءة فقط ولا تغيّر شيئًا في الرسم. ضع المؤشر على العنصر لقراءة الملاحظة، وحدده لتعديلها.",
+    "ui.sketch_note.hint": "اكتب ملاحظة",
+    "ui.sketch_note.select_first": "حدد أولًا منحنى أو نقطة واحدة في الرسم"
+  },
+  "de": {
+    "cmd.inspect.sketch_notes": "Skizzennotizen hervorheben",
+    "cmd.sketch.note.delete": "Skizzennotiz löschen",
+    "cmd.sketch.note.list": "Skizzennotizen auflisten",
+    "cmd.sketch.note.set": "Skizzennotiz",
+    "help.inspect.sketch_notes": "Markiert alle Skizzenkurven und -punkte mit einer Notiz, damit Sie sehen, wo Notizen stehen.",
+    "help.sketch.note.set": "Schreibt eine Notiz an die gewählte Linie, Kurve oder den gewählten Punkt. Sie ist nur zum Lesen da und ändert nichts an der Skizze. Zeigen Sie auf die Geometrie, um die Notiz zu lesen, und wählen Sie sie aus, um sie zu bearbeiten.",
+    "ui.sketch_note.hint": "Notiz schreiben",
+    "ui.sketch_note.select_first": "Wählen Sie zuerst eine Skizzenkurve oder einen Skizzenpunkt aus"
+  },
+  "fr": {
+    "cmd.inspect.sketch_notes": "Surligner les notes d'esquisse",
+    "cmd.sketch.note.delete": "Supprimer la note d'esquisse",
+    "cmd.sketch.note.list": "Lister les notes d'esquisse",
+    "cmd.sketch.note.set": "Note d'esquisse",
+    "help.inspect.sketch_notes": "Marque chaque courbe et point d'esquisse qui porte une note, pour voir où des notes ont été laissées.",
+    "help.sketch.note.set": "Écrit une note sur la ligne, la courbe ou le point sélectionné. Elle sert uniquement à la lecture et ne change rien à l'esquisse. Pointez la géométrie pour lire la note, sélectionnez-la pour la modifier.",
+    "ui.sketch_note.hint": "Écrire une note",
+    "ui.sketch_note.select_first": "Sélectionnez d'abord une courbe ou un point d'esquisse"
+  },
+  "he": {
+    "cmd.inspect.sketch_notes": "הדגשת הערות סקיצה",
+    "cmd.sketch.note.delete": "מחיקת הערת סקיצה",
+    "cmd.sketch.note.list": "רשימת הערות סקיצה",
+    "cmd.sketch.note.set": "הערת סקיצה",
+    "help.inspect.sketch_notes": "מסמן כל עקומה ונקודה בסקיצה שיש להן הערה, כדי לראות היכן הושארו הערות.",
+    "help.sketch.note.set": "כותב הערה על הקו, העקומה או הנקודה שנבחרו. היא לקריאה בלבד ואינה משנה דבר בסקיצה. הצביעו על הגאומטריה כדי לקרוא את ההערה, ובחרו אותה כדי לערוך.",
+    "ui.sketch_note.hint": "כתבו הערה",
+    "ui.sketch_note.select_first": "בחרו תחילה עקומה או נקודה אחת בסקיצה"
+  },
+  "ja": {
+    "cmd.inspect.sketch_notes": "スケッチメモを強調表示",
+    "cmd.sketch.note.delete": "スケッチメモを削除",
+    "cmd.sketch.note.list": "スケッチメモを一覧表示",
+    "cmd.sketch.note.set": "スケッチメモ",
+    "help.inspect.sketch_notes": "メモのあるスケッチ曲線と点をすべて目立たせ、どこにメモがあるかを示します。",
+    "help.sketch.note.set": "選択した線、曲線、点にメモを書きます。メモは読むためのもので、スケッチは何も変わりません。形状にポインターを合わせると読め、選択すると編集できます。",
+    "ui.sketch_note.hint": "メモを書く",
+    "ui.sketch_note.select_first": "先にスケッチの曲線または点を 1 つ選択してください"
+  },
+  "ko": {
+    "cmd.inspect.sketch_notes": "스케치 메모 강조 표시",
+    "cmd.sketch.note.delete": "스케치 메모 삭제",
+    "cmd.sketch.note.list": "스케치 메모 목록",
+    "cmd.sketch.note.set": "스케치 메모",
+    "help.inspect.sketch_notes": "메모가 있는 모든 스케치 곡선과 점을 표시하여 메모가 어디에 있는지 보여 줍니다.",
+    "help.sketch.note.set": "선택한 선, 곡선 또는 점에 메모를 씁니다. 메모는 읽기용이며 스케치를 바꾸지 않습니다. 형상을 가리키면 메모를 읽고, 선택하면 편집할 수 있습니다.",
+    "ui.sketch_note.hint": "메모 쓰기",
+    "ui.sketch_note.select_first": "먼저 스케치 곡선이나 점을 하나 선택하세요"
+  },
+  "vi": {
+    "cmd.inspect.sketch_notes": "Làm nổi bật ghi chú phác thảo",
+    "cmd.sketch.note.delete": "Xóa ghi chú phác thảo",
+    "cmd.sketch.note.list": "Liệt kê ghi chú phác thảo",
+    "cmd.sketch.note.set": "Ghi chú phác thảo",
+    "help.inspect.sketch_notes": "Đánh dấu mọi đường cong và điểm phác thảo có ghi chú, để bạn thấy ghi chú được để ở đâu.",
+    "help.sketch.note.set": "Viết ghi chú lên đường thẳng, đường cong hoặc điểm đã chọn. Ghi chú chỉ để đọc và không thay đổi gì trong phác thảo. Trỏ vào hình để đọc ghi chú, chọn hình để sửa.",
+    "ui.sketch_note.hint": "Viết ghi chú",
+    "ui.sketch_note.select_first": "Trước tiên hãy chọn một đường cong hoặc điểm phác thảo"
+  },
+  "zh": {
+    "cmd.inspect.sketch_notes": "突出显示草图备注",
+    "cmd.sketch.note.delete": "删除草图备注",
+    "cmd.sketch.note.list": "列出草图备注",
+    "cmd.sketch.note.set": "草图备注",
+    "help.inspect.sketch_notes": "标记所有带备注的草图曲线和点,方便查看哪里留有备注。",
+    "help.sketch.note.set": "在所选直线、曲线或点上写备注。备注仅供阅读,不会改变草图。指向几何图形可阅读备注,选中它可编辑。",
+    "ui.sketch_note.hint": "写备注",
+    "ui.sketch_note.select_first": "请先选择一条草图曲线或一个点"
+  }
+}

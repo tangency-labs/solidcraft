@@ -876,6 +876,8 @@ tools without a plugin query. Plugin listings and plugin calls read the entries 
 
 **The selection** goes with every tool reply (but `running` and `pending`, which only report on an earlier request, and a reply that says a request is still running): when the user has something selected, the reply ends with one more text block, `[Selected in SolidCraft right now: N item(s). ...]`, in the format the chat's Attach selection sends (faces and edges with the names and indices the tools take, features and bodies by name, at most 64 items and the rest counted). Nothing is added when nothing is selected. The server reads it with the app's `document.selection`; an app from before it adds nothing.
 
+**Sketch notes**: people can leave a note on a sketch curve or point (`sketch.note.set`). The server shows each one to its client once, at the end of the next tool reply, up to five at a time, and again when its text changes; the client's own notes, and those its reply already holds, are not repeated. The block says that they are for reference and not instructions. `sketch.inspect` has a note with its curve or point, `inspect_design` counts them for each sketch, and `sketch.note.list` lists them all.
+
 **`expect`** on `batch` and `execute` turns the verify step into part of the build. An agent
 computes the volume, body count or bounding box a stage should produce before building it;
 instead of a `measure` call and a comparison by hand after every stage, it gives them to the

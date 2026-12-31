@@ -240,6 +240,7 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
         .filter(|&p| !sk.curves.iter().any(|c| c.kind.point_ids().contains(&p)) && !sk.constraints.iter().any(|k| k.kind.refers_to_point(p)))
         .collect();
     sk.remove_points(&loose);
+    super::sketch_note::merge(sk, &kept_id, &gone_ids);
     Ok((kept_id, gone_ids))
 }
 

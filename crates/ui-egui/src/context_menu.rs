@@ -3459,6 +3459,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let Some(link) = crate::dialogs_helix::selected(app) {
         v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));
     }
+    if ents.len() == 1 && crate::sketch_notes::selected(app).is_some() {
+        v.push(cmd(app, solidcraft_engine::cmd::sketch_note::WRITE, "Sketch Note"));
+    }
     v.push(cmd(app, "sketch.move", "Move/Copy"));
     v.push(cmd(app, "sketch.transform", "Transform"));
     // Points switch too (#18448): a construction point is reference geometry a Hole leaves out.

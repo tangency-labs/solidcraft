@@ -199,6 +199,7 @@
     "sketch_group": "#000000",
     "sketch_centerline": "#000000",
     "sketch_conflict": "#000000",
+    "sketch_note": "#000000",
     "sketch_construction": "#000000",
     "sketch_fixed": "#000000",
     "sketch_halo": "#ffffff",

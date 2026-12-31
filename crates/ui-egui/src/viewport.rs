@@ -607,6 +607,8 @@ pub struct ViewportState {
     pub edit_feature: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// The box a sketch curve's or point's note is read and written in (`sketch_notes`).
+    pub(crate) sketch_note: Option<crate::sketch_notes::Open>,
     /// Single sketch curve selected by a pen or finger: its quick size label.
     pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
@@ -1823,6 +1825,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     preview_plane.map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
     app.preferences.sketch_conflict_colour.hash(&mut h);
+    crate::sketch_notes::hash_marks(app, &mut h);
     // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
     // not edit it sees which one is.
     app.session.active_sketch.hash(&mut h);
@@ -6400,6 +6403,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
         let conflict = if active { Conflict::of(app, &ss.sketch, &ss.report) } else { Conflict::default() };
         let mut owners = Vec::new();
+        let noted = crate::sketch_notes::marked(app, sid);
+        let mut marks = Vec::new();
         // The sketch's own colour (#18115) is read from the design: the solved copy may hold an
         // older one, as a colour rebuilds nothing. None while the sketch is edited, in any view.
         let own = app.session.doc.sketch_color(sid).filter(|_| app.session.active_sketch != Some(sid));
@@ -6429,6 +6434,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
+            if noted.is_some_and(|notes| owners.get(k).and_then(|&curve| ss.sketch.curves.get(curve)).is_some_and(|c| notes.contains_key(&c.id))) {
+                marks.push(pts);
+            }
             strokes.push((segs, sc.color(colour), if cons { thin } else { solid }, haloed));
         }
         // A shown sketch's curves are drawn on top of the model, x-rayed through every body, the
@@ -6436,7 +6444,17 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // or on the plane a feature's preview grows from, stays in sight. Its profile fill stays
         // depth-tested.
         let halo = sc.color(c4(tk.sketch_halo));
+        // What has a note, drawn as a highlighter does: under the curve, which keeps the colour
+        // that tells its state.
+        marks.extend(ss.sketch.wires.iter().filter(|w| noted.is_some_and(|notes| notes.contains_key(&w.id))).map(|w| w.pts.clone()));
+        let mark = sc.color(c4(tk.sketch_note));
+        let mark_width = crate::prefs::sketch_highlight_width(&app.preferences, SKETCH_NOTE_WIDTH);
         for m in &frames {
+            for pair in marks.iter().flat_map(|pts| pts.windows(2)) {
+                if let [a, b] = pair {
+                    sc.line(at(m, *a), at(m, *b), mark, mark_width, true);
+                }
+            }
             for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
                 for (a, b) in segs {
                     sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, true);
@@ -11503,6 +11521,8 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
 
 /// How much wider a sketch curve's halo is than the curve (#4862): a 1 px rim each side.
 const SKETCH_HALO_WIDTH: f32 = 2.0;
+/// How wide the mark under a sketch curve with a note is (logical pixels).
+const SKETCH_NOTE_WIDTH: f32 = 8.0;
 
 /// The preview bodies lit with a dialog row: an Endplate Connector's plate and a Frame Member's
 /// members of the row under the pointer (or marked by a click), and the one under the pointer in
@@ -14777,6 +14797,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Surface Types: what the kernel holds for the face under a resting pointer.
     if inside && !navigating && !held {
         crate::surface_types_view::face_tooltip(app, &resp);
+        crate::sketch_notes::tooltip(app, &resp);
     }
     let rotating = app.preferences.navigation.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
@@ -16692,6 +16713,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
+    crate::sketch_notes::show(app, ui, &painter, &proj);
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());
     }
@@ -18843,8 +18865,10 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.rect_filled(Rect::from_center_size(end, vec2(5.0, 5.0)), 0.0, t.sketch_point_free);
         }
     }
+    let noted = crate::sketch_notes::marked(app, sid);
     for (i, p) in sk.points.iter().enumerate() {
-        if !visible.takes(p) && !selected_handles.contains(&i) {
+        let noted = noted.is_some_and(|notes| notes.contains_key(&p.id));
+        if !visible.takes(p) && !selected_handles.contains(&i) && !noted {
             continue;
         }
         let hidden = (sk.view.hide_points && i != 0) || (sk.view.hide_projected && p.link.is_some());
@@ -18864,6 +18888,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         } else {
             t.sketch_point_free
         };
+        if noted {
+            painter.circle_filled(sp, SKETCH_NOTE_WIDTH, t.sketch_note);
+        }
         if i == 0 {
             painter.circle(sp, 3.5, Color32::from_rgb(240, 200, 60), Stroke::new(1.0, t.body_edge));
         } else if virtual_corners.binary_search(&i).is_ok() || p.construction {

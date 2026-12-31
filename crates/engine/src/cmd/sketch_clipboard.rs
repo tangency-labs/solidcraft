@@ -742,6 +742,7 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         fresh.curves.clear();
         fresh.constraints.clear();
         fresh.diametral_tapers.clear();
+        fresh.notes.clear();
         fresh.patterns.clear();
         fresh.groups.clear();
         fresh.links.clear();

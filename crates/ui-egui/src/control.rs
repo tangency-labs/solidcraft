@@ -1585,19 +1585,15 @@ fn with<T: DeserializeOwned>(p: &Value, f: impl FnOnce(T) -> Outcome) -> Outcome
 /// Active viewport selection in `selection`, plus (for external callers only) any validated,
 /// referenced pills in the Assistant composer under `picked_context`.
 fn document_selection(app: &mut SolveApp, in_chat_turn: bool) -> Value {
-    let viewport = solidcraft_engine::selection_context::selection_reply(&mut app.session);
+    let mut reply = solidcraft_engine::selection_context::document_reply(&mut app.session);
     if in_chat_turn {
-        return json!({"selection": viewport});
+        return reply;
     }
     let picked = crate::agent_chat::composer_context_json(app);
-    if picked.is_empty() {
-        json!({"selection": viewport})
-    } else {
-        json!({
-            "selection": viewport,
-            "picked_context": picked,
-        })
+    if !picked.is_empty() {
+        reply["picked_context"] = json!(picked);
     }
+    reply
 }
 
 fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in_chat_turn: bool) -> Outcome {
@@ -3166,7 +3162,7 @@ fn dispatch_background(
         "document.revision" => wrap(session.execute("document.revision", p).map_err(|e| e.to_string())),
         "document.export" => wrap(crate::documents::export(session)),
         "document.saved" => wrap(crate::documents::saved(session, p)),
-        "document.selection" => ok(json!({"selection": solidcraft_engine::selection_context::selection_reply(session)})),
+        "document.selection" => ok(solidcraft_engine::selection_context::document_reply(session)),
         "engine.commands" => wrap(execute_background(session, cam, big_operation, sketch_last_views, bg, "engine.commands", json!({}))),
         "ui.render" => with(p, |q: params::Render| ui_render_background(session, cam, bg, q)),
         "ui.view" => with(p, |q: params::View| ui_view_background(session, cam, bg, q)),

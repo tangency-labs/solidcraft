@@ -16,6 +16,7 @@ Edit an existing design through its parameters instead of rebuilding it. Every s
 3. **Feature inputs:** `call_command parameters.list {"filter":"feature"}` gives every feature input as an object such as `{"name":"d9","expression":"(6) / 2","feature":"Cylinder1","input":"Radius"}`. `inspect_design` leaves these out.
    - Match sketch dimensions by expression.
    - If that is ambiguous, `sketch.inspect {sketch}` that one sketch, which also shows its points in world coordinates.
+   - A `note` on a curve or point is what a person wrote about it, such as what it must fit. Keep to it when you change that geometry, or say why you can't. Write one only when asked.
 4. **Baseline:** `measure {}`, so you can predict every change against it.
 
 `timeline.inspect {feature}` is only for two cases:

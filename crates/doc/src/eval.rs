@@ -7375,12 +7375,13 @@ fn quantize(sk: &mut solidcraft_sketch::Sketch) {
 
 /// The stored solve as a cache key: on the [`QUANTUM`] grid, without the editor state
 /// (see [`solidcraft_sketch::Sketch::clear_id_counters`]), and without the sketch's own colour
-/// (#18115) and its texts' colours, which only display reads, from the design
-/// (`Document::sketch_color`): a new colour rebuilds nothing.
+/// (#18115), its texts' colours and its notes, which only display reads, from the design
+/// (`Document::sketch_color`): a new colour or note rebuilds nothing.
 fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
     quantize(sk);
     sk.clear_id_counters();
     sk.view.color = None;
+    sk.notes.clear();
     for link in &mut sk.links {
         if let solidcraft_sketch::LinkSource::Text { color, .. } = &mut link.source {
             *color = None;

@@ -314,7 +314,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
 
 /// Where the text box stands: up and to the right of the anchor, as the callout does; to its left
 /// when the tool's panel lies there, so the box is never under it; and inside the view.
-fn editor_pos(app: &SolveApp, at: Pos2, size: egui::Vec2) -> Pos2 {
+pub(crate) fn editor_pos(app: &SolveApp, at: Pos2, size: egui::Vec2) -> Pos2 {
     let right = at + vec2(14.0, -14.0 - size.y);
     let pos = match app.viewport.dialog_rect {
         Some(panel) if Rect::from_min_size(right, size).intersects(panel) => at + vec2(-14.0 - size.x, -14.0 - size.y),
