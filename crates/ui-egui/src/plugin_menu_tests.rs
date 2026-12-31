@@ -5093,7 +5093,12 @@ mod native {
         }
         settle(&mut h);
         h.frames(2);
-        let state = |h: &crate::scenario::Harness| h.app.session.plugin_panels()[0].data.get("/jobs/0/state").cloned();
+        let state = |h: &crate::scenario::Harness| {
+            let mut data = h.app.session.plugin_panels()[0].data.clone();
+            // The window shows what a run wrote from its next frame on; no frame is drawn here.
+            data.merge_frame();
+            data.get("/jobs/0/state").cloned()
+        };
         assert_eq!(state(&h), Some(UiValue::Text("posted".into())));
         let timers = &h.app.session.plugin_state.timers;
         assert_eq!(timers.len(), 1, "{timers:?}");
