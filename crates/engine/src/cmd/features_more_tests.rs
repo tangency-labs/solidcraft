@@ -15518,9 +15518,10 @@ fn an_elliptic_quarter_saved_by_0_69_0_opens_without_a_shape_change() {
 /// 0.69.0 release CLI. That CLI represents the ellipse arc as a rational conic:
 /// fixed ends (15, 0), (0, 10), apex (15, 10), rho = sqrt(2) - 1.
 /// Smooth requires 1/radius = major/minor² = 15/100, hence radius 100/15.
-/// The release already solves this conic to radius 6.666657, so promotion to an
-/// analytic elliptical arc may fall within the open comparison's tolerance.
-/// Either a matching rebuild is silent, or it keeps the saved body and offers Undo.
+/// The release solves the arc to radius 6.666657. The sketch is solved again on opening,
+/// which moves the arc by about 9e-6 mm, and opening says so of the sketch `S`, as 0.79.0
+/// does. The body stays the saved one within the open comparison's tolerance, and nothing
+/// is said of it.
 #[test]
 fn an_ellipse_with_smooth_saved_by_0_69_0_opens_with_its_saved_body() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ellipse-smooth-0.69.0.sc");
@@ -15532,7 +15533,8 @@ fn an_ellipse_with_smooth_saved_by_0_69_0_opens_with_its_saved_body() {
     let said = opened.settle_recheck(true).join(" ");
     let shown = opened.model.state().body("Smooth").expect("shown body").clone();
     assert_eq!(crate::cmd::open_saved_model::difference(&saved, Some(&shown)), None, "kept as saved");
-    assert!(said.is_empty(), "the rebuild matches the saved body within the open tolerance: {said}");
+    assert!(said.starts_with("S came out differently") && said.contains("(moved by up to "), "the sketch, solved again: {said}");
+    assert!(!said.contains("Smooth") && !said.contains("Undo"), "nothing is said of the body: {said}");
 }
 
 /// Opens `fixture`, saved with its model by a build of main from just before #32517, where a face
