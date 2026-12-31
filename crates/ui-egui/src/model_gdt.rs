@@ -215,9 +215,14 @@ fn start_plane(app: &SolveApp) -> (DialogKind, Vec<SelInput>) {
     let mut tool = Tool::new(Kind::Frame);
     tool.what = What::Plane;
     tool.component = component(app, &tool, &[]);
-    let mut on = SelInput::new("ui.model_gdt.plane_on", ON, false).tip("ui.model_gdt.plane_on_tip");
+    let mut on = plane_on();
     on.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Plane { .. } | Sel::Face { .. })).take(1).cloned().collect();
     (DialogKind::ModelGdt(Box::new(tool)), vec![on])
+}
+
+/// On: what an annotation plane lies on.
+fn plane_on() -> SelInput {
+    SelInput::new("ui.model_gdt.plane_on", ON, false).tip("ui.model_gdt.plane_on_tip")
 }
 
 /// In Annotate mode, a new one goes on the mode's plane; Plane can still choose another.
@@ -402,13 +407,12 @@ pub(crate) fn edit_plane(app: &mut SolveApp, id: u64) {
     if !app.session.selection.is_empty() {
         let _ = app.run("select.clear", json!({}));
     }
-    app.start(PLANE);
-    if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, DialogKind::ModelGdt(_))) {
-        for input in &mut d.inputs {
-            input.items.clear();
-        }
-        d.kind = DialogKind::ModelGdt(Box::new(tool));
+    if app.dialog.is_some() {
+        crate::dialogs::cancel(app);
     }
+    app.tool = None;
+    // Opened here, not by the ribbon's button, which also enters Annotate mode.
+    app.dialog = Some(Dialog::new(DialogKind::ModelGdt(Box::new(tool)), vec![plane_on()]));
 }
 
 /// Delete placed frame or datum `id`, one undo step. A datum's frames stay, and need attention.
