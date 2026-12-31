@@ -8100,9 +8100,9 @@ pub struct Feature {
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
     /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
     /// name. A split whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it keeps)
-    /// records the piece at the point when it was picked, with a second entry `[id, "picked"]` (#45358); without
-    /// that entry the point decides (`lineage::picked_split_piece`). Where several planes cut at once, the piece
-    /// that keeps the name is recorded by its sides (`sides:+-`, `lineage::trim_name_record`).
+    /// records the piece at the point when it was picked (#45358, `lineage::split_pick`): its side of the tool,
+    /// `[id, "picked"]`, which way each plane that cuts looked then, and of several pieces on that side the
+    /// faces only it has. Without the second entry the point decides.
     /// A join an older build made has it stored as its design opens, where the saved bodies tell
     /// which piece kept the name (#37253).
     #[serde(default, skip_serializing_if = "Option::is_none")]

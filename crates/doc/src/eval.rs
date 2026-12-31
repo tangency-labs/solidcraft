@@ -45252,9 +45252,9 @@ fn eval_feature_kind(
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
             if let Some(trim) = plane_trim {
-                let cells = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
+                let (cells, looks) = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
                 if let Some(piece) = &trim.keep_piece {
-                    let (kept, record) = plane_trim::retain(cells, piece, &mb, st, f)?;
+                    let (kept, record) = plane_trim::retain(cells, looks, piece, &mb, st, f)?;
                     if let Some(record) = record {
                         st.name_kept_by.insert(f.id, record);
                     }
@@ -45263,7 +45263,8 @@ fn eval_feature_kind(
                     }
                 } else {
                     let (mut parts, mut pieces) = plane_trim::preview_pieces(cells)?;
-                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), Some(&pieces))?;
+                    let cut = crate::lineage::SplitCut::by_planes(pieces.iter().map(|piece| piece.sides.as_slice()), looks);
+                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), &cut)?;
                     if let Some(ordered) = pieces.get_mut(..=first) {
                         ordered.rotate_right(1);
                     }
@@ -45366,7 +45367,10 @@ fn eval_feature_kind(
                 Ok(pieces)
             };
             let mut split_sheets = None;
+            // Which way the plane looks, where one cuts.
+            let mut looks = Vec::new();
             let mut by_plane = |plane: &Plane, description: &str| -> Result<Vec<Traced>> {
+                looks = vec![plane.normal()];
                 if let Some((index, sheet)) = st.surface_sheets.iter().enumerate().find(|(_, s)| s.body == mb.name)
                     && let Some(halves) = crate::sheet_surface_split::by_plane(sheet, &mb, &square_to_axes(plane))?
                 {
@@ -45515,10 +45519,14 @@ fn eval_feature_kind(
             if parts.len() < 2 {
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
-            let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
+            // Several bodies in turn can leave more pieces than two, and what cuts a surface body into its
+            // regions gives them in the kernel's order: neither has two fixed sides.
+            let two_sides = parts.len() == 2 && (!mb.is_surface() || !looks.is_empty());
+            let (mut parts, sides) = if split_sheets.is_some() { (parts, vec![0, 1]) } else { split_side_lumps(&mb.body, parts) };
+            let cut = crate::lineage::SplitCut::two_sides(if two_sides { sides.as_slice() } else { &[] }, looks);
             let as_ordered = by_solid.get() && keep_name_at.is_none();
             if !as_ordered
-                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), None)? != 0
+                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), &cut)? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
             {
                 sheets.swap(0, 1);
@@ -51027,11 +51035,13 @@ fn passed_by_once_each(mut parts: Vec<Body>) -> Vec<Body> {
 /// body had is taken apart, so the pieces of a join stay together as a cut keeps them. The
 /// first piece of each side keeps that side's place and the further pieces come after them all,
 /// so the names a split gave its sides before stay on the same pieces. A side whose pieces
-/// cannot be worked out stays one body.
-fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
+/// cannot be worked out stays one body. The second list has the place in `parts` of each piece's side.
+fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> (Vec<Traced>, Vec<usize>) {
     let had = whole.lumps().map_or(1, |l| l.len());
     let (mut sides, mut further) = (Vec::with_capacity(parts.len()), Vec::new());
-    for part in parts {
+    let (mut of, mut of_further) = (Vec::with_capacity(parts.len()), Vec::new());
+    for (side, part) in parts.into_iter().enumerate() {
+        of.push(side);
         let pieces = part.body.lumps().unwrap_or_default();
         if pieces.len() <= had {
             sides.push(part);
@@ -51042,38 +51052,26 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
         let mut it = pieces.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe });
         sides.extend(it.next());
         further.extend(it);
+        of_further.resize(further.len(), side);
     }
     sides.extend(further);
-    sides
+    of.extend(of_further);
+    (sides, of)
 }
 
 /// Put the piece of `source` that keeps its name first, preserving the order of the others, and give
-/// the place it had: the piece that was at the saved `point` when it was picked
-/// ([`crate::lineage::picked_split_piece`]), the one there now where that is not recorded or, without a
-/// point, the piece [`crate::lineage::kept_split_piece`] finds. It is noted in `st` for the session to store.
-/// Where several planes cut at once, `by_planes` gives the sides each piece is on.
+/// the place it had: the piece picked by the saved `point` ([`crate::lineage::split_pick`]) or, without one,
+/// the piece [`crate::lineage::kept_split_piece`] finds. It is noted in `st` for the session to store.
 fn put_name_keeping_piece_first(
     st: &mut ModelState,
     f: &Feature,
     source: &ModelBody,
     parts: &mut [Traced],
     point: Option<&crate::Position>,
-    by_planes: Option<&[crate::PlaneTrimPiece]>,
+    cut: &crate::lineage::SplitCut,
 ) -> Result<usize> {
     let (at, record) = if let Some(point) = point {
-        let picked = match by_planes {
-            Some(pieces) => crate::lineage::picked_trim_piece(parts, pieces, source, st, f),
-            None => crate::lineage::picked_split_piece(parts, source, st, f),
-        };
-        let at = match picked {
-            Some(at) => at,
-            None => named_split_piece(parts, point.0)?,
-        };
-        let record = match by_planes {
-            Some(pieces) => crate::lineage::trim_name_record(parts, pieces, source, st, at),
-            None => Some(crate::lineage::split_pick_record(parts, source, st, at)),
-        };
-        (at, record)
+        crate::lineage::split_pick(parts, cut, source, st, f, |parts| named_split_piece(parts, point.0))?
     } else {
         let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
         (at, Some(vec![record]))

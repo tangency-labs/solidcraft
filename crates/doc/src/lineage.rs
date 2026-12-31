@@ -2611,15 +2611,6 @@ fn first_largest(pieces: &[&crate::ModelBody], what: &str) -> Option<usize> {
 /// ([`kept_split_piece`]). No face name has this form.
 const SPLIT_PLACE: &str = "piece:";
 
-/// The second entry of the record of a Split Body whose piece was picked by a point: the first names the
-/// piece at the point when the pick was made (#45358). Without it the record says nothing of the point.
-/// No face name has this form.
-const SPLIT_PICKED: &str = "picked";
-
-/// The form of the record of a piece picked by a point where several planes cut at once: its side of each,
-/// `+` where the plane's normal points, as in `sides:+-` ([`trim_name_record`]). No face name has this form.
-const SPLIT_SIDES: &str = "sides:";
-
 /// The piece of `parts`, what Split Body `f` cut `source` into, that keeps the body's name (#39553),
 /// with what [`crate::Feature::name_kept_by`] records of it. The first time it is the largest. From
 /// then on it is the piece the record names, whatever an upstream edit does to the sizes. `None`
@@ -2638,15 +2629,151 @@ pub(crate) fn kept_split_piece(
     f: &crate::Feature,
 ) -> Option<(usize, (u64, String))> {
     let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
+    let own = || faces_of_parts(parts, source, before);
     if record.is_empty() {
         let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
         let at = first_largest(&pieces.iter().collect::<Vec<_>>(), &f.name)?;
-        return Some((at, split_piece_entry(parts, source, before, at)));
+        let face = if parts.len() > 2 { own_face(&own(), at) } else { None };
+        return Some((at, (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))));
     }
     // A split cuts one body, so its one entry is that body's, also where another feature than the
     // recorded one makes the body now: its history was removed, or came in with Break Link.
     let entry = record.first()?;
-    Some((recorded_split_piece(parts, source, before, &entry.1)?, entry.clone()))
+    let at = match entry.1.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
+        Some(place) => Some(place).filter(|place| *place < parts.len()),
+        None => {
+            let own = own();
+            let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
+            with.next().filter(|_| with.next().is_none())
+        }
+    }?;
+    Some((at, entry.clone()))
+}
+
+/// The second entry of the record of a Split Body whose piece was picked by a point ([`split_pick`]). Without
+/// it the record says nothing of the point. No face name has this form, nor that of the next two.
+const SPLIT_PICKED: &str = "picked";
+
+/// How the record of a picked piece gives its side of each plane, where a plane trim cuts: `+` where the
+/// plane's normal points, as in `sides:+-`.
+const SPLIT_SIDES: &str = "sides:";
+
+/// How the record of a picked piece says which way a plane that cuts looked then, in hundredths of its
+/// normal: `looks:100,0,0`. That is enough to tell a plane turned over, and the last digits of a normal, which
+/// can differ between machines, are not in the file.
+const SPLIT_LOOKS: &str = "looks:";
+
+/// How many faces of its own the record of a picked piece names at most.
+const SPLIT_FACES: usize = 8;
+
+/// How a Split Body's tool cut the body, for the record of the piece its point picks ([`split_pick`]).
+pub(crate) struct SplitCut {
+    /// The side of the tool that each piece is on. Empty where the tool gives the pieces in no fixed order:
+    /// several bodies in turn, and a surface body's regions.
+    sides: Vec<String>,
+    /// Which way each plane that cuts looks, in the frame of the body. None where something else cuts.
+    looks: Vec<Vec3>,
+}
+
+impl SplitCut {
+    /// A tool with two sides, which it gives in a fixed order, with the side (0 or 1) of each piece.
+    pub(crate) fn two_sides(sides: &[usize], looks: Vec<Vec3>) -> SplitCut {
+        SplitCut { sides: sides.iter().map(|side| format!("{SPLIT_PLACE}{side}")).collect(), looks }
+    }
+
+    /// The planes of a plane trim, with the sides of each piece.
+    pub(crate) fn by_planes<'a>(sides: impl Iterator<Item = &'a [bool]>, looks: Vec<Vec3>) -> SplitCut {
+        let entry = |sides: &[bool]| format!("{SPLIT_SIDES}{}", sides.iter().map(|side| if *side { '+' } else { '-' }).collect::<String>());
+        SplitCut { sides: sides.map(entry).collect(), looks }
+    }
+
+    /// The places of the pieces on `side`.
+    fn beside(&self, side: &str) -> Vec<usize> {
+        self.sides.iter().enumerate().filter(|(_, of)| *of == side).map(|(at, _)| at).collect()
+    }
+}
+
+/// The piece of `parts`, what `cut` made of `source`, that Split Body `f` picks by a point, and what
+/// [`crate::Feature::name_kept_by`] stores of it (#45358). Where a record says which piece was at the point when
+/// it was picked, it is that one, wherever the point lies now. The point decides, by `at_point`, where
+/// nothing is recorded, where a plane looks the other way than it did then, and where no one piece is the
+/// recorded one. The record stays as it is then: once the plane is turned back it holds again.
+///
+/// The record is the piece's side of the tool, that it was picked, and which way each plane looked. Of several
+/// pieces on that side only faces the body had can tell it, since the kernel lists them in an order of its
+/// own: those that it alone of them has. They must agree, or a face that went over to another piece would
+/// take the pick with it. Without such a face, or without fixed sides, there is no record.
+pub(crate) fn split_pick(
+    parts: &[Traced],
+    cut: &SplitCut,
+    source: &crate::ModelBody,
+    before: &crate::ModelState,
+    f: &crate::Feature,
+    at_point: impl FnOnce(&[Traced]) -> crate::Result<usize>,
+) -> crate::Result<(usize, Option<Vec<(u64, String)>>)> {
+    if let Some(record) = f.name_kept_by.as_ref().filter(|record| is_pick(record)) {
+        let at = match recorded_pick(parts, cut, source, before, record) {
+            Some(at) => at,
+            None => at_point(parts)?,
+        };
+        return Ok((at, Some(record.clone())));
+    }
+    let at = at_point(parts)?;
+    Ok((at, pick_record(parts, cut, source, before, at)))
+}
+
+/// Whether Split Body `f` has its piece picked by a point, and no record yet of the piece that was at the
+/// point when it was picked (#45358): it is one just made or edited, or an older build saved it.
+pub fn split_pick_unrecorded(f: &crate::Feature) -> bool {
+    let crate::FeatureKind::Split { keep_name_at, plane_trim, .. } = &f.kind else { return false };
+    let kept = || plane_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).is_some_and(|piece| piece.at.is_some());
+    (keep_name_at.is_some() || kept()) && !f.name_kept_by.as_deref().is_some_and(is_pick)
+}
+
+/// Whether `record` is of a piece picked by a point.
+fn is_pick(record: &[(u64, String)]) -> bool {
+    record.iter().any(|(_, entry)| entry == SPLIT_PICKED)
+}
+
+/// What [`split_pick`] stores of the piece at `at`.
+fn pick_record(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Option<Vec<(u64, String)>> {
+    let side = cut.sides.get(at)?;
+    let mut entries = vec![side.clone(), SPLIT_PICKED.to_string()];
+    entries.extend(cut.looks.iter().map(|way| looks_entry(*way)));
+    let beside = cut.beside(side);
+    if beside.len() > 1 {
+        let held = faces_of_parts(parts, source, before);
+        let others = |face: &String| beside.iter().any(|k| *k != at && held.get(*k).is_some_and(|faces| faces.contains(face)));
+        let named = entries.len();
+        entries.extend(held.get(at)?.iter().filter(|face| !others(face)).take(SPLIT_FACES).cloned());
+        if entries.len() == named {
+            return None;
+        }
+    }
+    Some(entries.into_iter().map(|entry| (source.feature, entry)).collect())
+}
+
+/// The place in `parts` of the piece that `record` says was picked ([`split_pick`]).
+fn recorded_pick(parts: &[Traced], cut: &SplitCut, source: &crate::ModelBody, before: &crate::ModelState, record: &[(u64, String)]) -> Option<usize> {
+    let ((_, side), rest) = record.split_first()?;
+    let rest = rest.iter().map(|(_, entry)| entry.as_str()).filter(|entry| *entry != SPLIT_PICKED);
+    let (looked, faces): (Vec<&str>, Vec<&str>) = rest.partition(|entry| entry.starts_with(SPLIT_LOOKS));
+    let as_then = |(then, now): (&&str, &Vec3)| looked_way(then).is_some_and(|then| !cad_geom::facing::opposed(then, *now));
+    if looked.len() != cut.looks.len() || !looked.iter().zip(&cut.looks).all(as_then) {
+        return None;
+    }
+    let beside = cut.beside(side);
+    if faces.is_empty() {
+        return beside.first().copied().filter(|_| beside.len() == 1);
+    }
+    let held = faces_of_parts(parts, source, before);
+    let holder = |face: &&str| {
+        let mut with = beside.iter().copied().filter(|at| held.get(*at).is_some_and(|faces| faces.contains(*face)));
+        with.next().filter(|_| with.next().is_none())
+    };
+    let mut on = faces.iter().filter_map(holder);
+    let at = on.next()?;
+    on.all(|other| other == at).then_some(at)
 }
 
 /// The faces of `source`, a body of the model `before`, that each of `parts` holds.
@@ -2655,100 +2782,17 @@ fn faces_of_parts(parts: &[Traced], source: &crate::ModelBody, before: &crate::M
     parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
 }
 
-/// What records the piece at `at` of `parts` ([`kept_split_piece`]).
-fn split_piece_entry(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> (u64, String) {
-    let face = if parts.len() > 2 { own_face(&faces_of_parts(parts, source, before), at) } else { None };
-    (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))
+/// The entry of a record for a plane that looks `way` ([`SPLIT_LOOKS`]).
+fn looks_entry(way: Vec3) -> String {
+    // Adding 0 takes the sign off a part that rounds to nothing.
+    let hundredths = |part: f64| (part * 100.0).round() + 0.0;
+    format!("{SPLIT_LOOKS}{},{},{}", hundredths(way.x), hundredths(way.y), hundredths(way.z))
 }
 
-/// The place in `parts` of the one `piece` records ([`split_piece_entry`]).
-fn recorded_split_piece(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, piece: &str) -> Option<usize> {
-    if let Some(place) = piece.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
-        return Some(place).filter(|place| *place < parts.len());
-    }
-    let own = faces_of_parts(parts, source, before);
-    let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(piece)).map(|(at, _)| at);
-    with.next().filter(|_| with.next().is_none())
-}
-
-/// Whether Split Body `f` has its piece picked by a point, and no record yet of the piece that was at the
-/// point when it was picked (#45358): it is one just made or edited, or an older build saved it.
-pub fn split_pick_unrecorded(f: &crate::Feature) -> bool {
-    let crate::FeatureKind::Split { keep_name_at, plane_trim, .. } = &f.kind else { return false };
-    let kept = || plane_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).is_some_and(|piece| piece.at.is_some());
-    (keep_name_at.is_some() || kept()) && picked_piece(f).is_none()
-}
-
-/// The piece that the record of `f` says was picked by its point.
-fn picked_piece(f: &crate::Feature) -> Option<&str> {
-    let record = f.name_kept_by.as_deref()?;
-    record.iter().any(|(_, entry)| entry == SPLIT_PICKED).then(|| record.first()).flatten().map(|(_, piece)| piece.as_str())
-}
-
-/// The piece of `parts`, what Split Body `f` cut `source` into, that was at its point when the pick was
-/// made (#45358), wherever the point lies now. `None` where that is not recorded or no piece matches: the
-/// point decides then.
-pub(crate) fn picked_split_piece(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, f: &crate::Feature) -> Option<usize> {
-    recorded_split_piece(parts, source, before, picked_piece(f)?)
-}
-
-/// What [`crate::Feature::name_kept_by`] stores of the piece at `at`, which has the point.
-pub(crate) fn split_pick_record(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Vec<(u64, String)> {
-    vec![split_piece_entry(parts, source, before, at), (source.feature, SPLIT_PICKED.into())]
-}
-
-/// [`split_pick_record`] of the one piece a plane trim keeps, among the `parts` on its sides of the planes. The
-/// kernel lists those in an order of its own, so only a face the body had tells it: `None` where the piece
-/// has none that the others lack.
-pub(crate) fn trim_pick_record(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Option<Vec<(u64, String)>> {
-    let face = own_face(&faces_of_parts(parts, source, before), at)?;
-    Some(vec![(source.feature, face), (source.feature, SPLIT_PICKED.into())])
-}
-
-/// [`split_pick_record`] where several planes cut at once, into `parts` on the sides `pieces` give. The place of
-/// a piece in that list is another one once the body reaches past a further plane, so it is known by its
-/// sides. Where several are on the same ones, a third entry has a face of the body that only this one of them
-/// has, and without such a face there is no record.
-pub(crate) fn trim_name_record(
-    parts: &[Traced],
-    pieces: &[crate::PlaneTrimPiece],
-    source: &crate::ModelBody,
-    before: &crate::ModelState,
-    at: usize,
-) -> Option<Vec<(u64, String)>> {
-    let sides = sides_entry(pieces.get(at)?);
-    let (first, beside) = parts_on_sides(parts, pieces, &sides)?;
-    let face = if beside.len() > 1 { Some(own_face(&faces_of_parts(beside, source, before), at.checked_sub(first)?)?) } else { None };
-    let entries = [sides, SPLIT_PICKED.into()].into_iter().chain(face);
-    Some(entries.map(|entry| (source.feature, entry)).collect())
-}
-
-/// [`picked_split_piece`] where several planes cut at once ([`trim_name_record`]).
-pub(crate) fn picked_trim_piece(
-    parts: &[Traced],
-    pieces: &[crate::PlaneTrimPiece],
-    source: &crate::ModelBody,
-    before: &crate::ModelState,
-    f: &crate::Feature,
-) -> Option<usize> {
-    let (first, beside) = parts_on_sides(parts, pieces, picked_piece(f)?)?;
-    match f.name_kept_by.as_deref()?.get(2) {
-        Some((_, face)) => Some(first + recorded_split_piece(beside, source, before, face)?),
-        None => Some(first).filter(|_| beside.len() == 1),
-    }
-}
-
-/// How a record gives the sides of `piece` ([`SPLIT_SIDES`]).
-fn sides_entry(piece: &crate::PlaneTrimPiece) -> String {
-    let sides: String = piece.sides.iter().map(|side| if *side { '+' } else { '-' }).collect();
-    format!("{SPLIT_SIDES}{sides}")
-}
-
-/// The `parts` on the sides that `entry` gives, which are listed one after another, and the place of the first.
-fn parts_on_sides<'a>(parts: &'a [Traced], pieces: &[crate::PlaneTrimPiece], entry: &str) -> Option<(usize, &'a [Traced])> {
-    let first = pieces.iter().position(|piece| sides_entry(piece) == entry)?;
-    let count = pieces.iter().filter(|piece| sides_entry(piece) == entry).count();
-    Some((first, parts.get(first..first + count)?))
+/// Which way the plane of `entry` looked ([`looks_entry`]).
+fn looked_way(entry: &str) -> Option<Vec3> {
+    let mut parts = entry.strip_prefix(SPLIT_LOOKS)?.split(',').map(|part| part.parse::<f64>().ok());
+    Some(Vec3::new(parts.next()??, parts.next()??, parts.next()??))
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in
