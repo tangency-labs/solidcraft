@@ -1320,6 +1320,10 @@ fn max_gap_sample_at(
     // get max gap sample - forces lazy evaluation
     let sample = *gf.max_gap_sample(k, false)?;
     let longest = (sample.this_param().x, sample.other_param());
+    // (a swept wall's exact surface is its definition, which its net only stands for)
+    if sample.length() <= xsect_tol || surface.procedural_sweep().is_some() {
+        return Ok(longest);
+    }
     let extruded;
     let net = match surface.kind() {
         crate::surface::surface::SurfaceKind::BSpline(net) => net,
@@ -1330,10 +1334,6 @@ fn max_gap_sample_at(
         }
         _ => return Ok(longest),
     };
-    // (a swept wall's exact surface is its definition, which its net only stands for)
-    if sample.length() <= xsect_tol || surface.procedural_sweep().is_some() {
-        return Ok(longest);
-    }
     // (not upstream: the samples out of tolerance are measured to the net's boundary as well,
     // where the edges of its faces lie, and the longest is taken of what is left)
     let sides = boundary_curves(k, net)?;
