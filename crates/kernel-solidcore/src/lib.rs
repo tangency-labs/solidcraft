@@ -479,6 +479,7 @@ pub use distance::BodyDistance;
 pub use distance::DistanceShape;
 pub use distance::Members;
 pub use distance::WHOLE_BODY_PROBE_FACES;
+pub use distance::axis_farthest;
 pub use distance::body_distance;
 pub use distance::body_distance_from_mesh;
 pub use distance::edges_closest;

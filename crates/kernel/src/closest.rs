@@ -1,7 +1,7 @@
 //! The router's closest point on a body ([`point_closest`]): where a point comes nearest a body's
 //! chosen faces or edges, by the kernel [`which`] names for queries. solidcore's measure is the one
-//! implementation; the stub build keeps its stand-in (`stub::body::point_closest`). The farthest
-//! point of a body ([`point_farthest`]) goes the same way.
+//! implementation; the stub build keeps its stand-in (`stub::body::point_closest`). The points of
+//! a body farthest from a point ([`point_farthest`]) and an axis ([`axis_farthest`]) go the same way.
 
 use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
@@ -27,5 +27,17 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
 pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
     match which(OpKind::Query) {
         Which::Solidcore => solidcraft_kernel_solidcore::point_farthest(p, b),
+    }
+}
+
+/// The point of `b` farthest from the axis through `on` along `axis` (any length but 0), so how
+/// far out `b` reaches about it; `from` is the point of the axis level with it. `None` where
+/// [`point_farthest`] is.
+///
+/// # Errors
+/// An axis of no length, and [`point_farthest`]'s.
+pub fn axis_farthest(on: Vec3, axis: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
+    match which(OpKind::Query) {
+        Which::Solidcore => solidcraft_kernel_solidcore::axis_farthest(on, axis, b),
     }
 }

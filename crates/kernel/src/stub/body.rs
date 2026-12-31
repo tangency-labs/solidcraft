@@ -2705,6 +2705,14 @@ pub fn point_farthest(_p: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
     refused("farthest point")
 }
 
+/// The point of `b` farthest from the axis through `on` along `axis`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn axis_farthest(_on: Vec3, _axis: Vec3, _b: &Body) -> Result<Option<BodyDistance>> {
+    refused("farthest point from an axis")
+}
+
 /// The points of `body`'s members `to` and of the segment closest to each other.
 ///
 /// # Errors

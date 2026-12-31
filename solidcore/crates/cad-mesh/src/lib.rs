@@ -242,6 +242,22 @@ impl Mesh {
         Some(facets)
     }
 
+    /// Face `f` alone, for painting it: its triangles with their corners and normals.
+    #[must_use]
+    pub fn only_face(&self, f: u32) -> Mesh {
+        let (triangles, tri_face) = (self.triangles.iter().copied())
+            .zip(self.tri_face.iter().copied())
+            .filter(|(_, face)| *face == f)
+            .unzip();
+        Mesh {
+            positions: self.positions.clone(),
+            normals: self.normals.clone(),
+            triangles,
+            tri_face,
+            ..Mesh::default()
+        }
+    }
+
     /// Each side of the triangles once, by its two corners: a side two triangles share is one
     /// entry, though a display mesh may give every triangle corners of its own, and a side of no
     /// length is left out. Triangles with an index out of range are skipped.
@@ -325,6 +341,26 @@ mod tests {
             sharp_edges: vec![true],
             edge_faces: vec![vec![6, 7], vec![7]],
             ..Mesh::default()
+        }
+    }
+
+    /// Two triangles of faces 7 and 3 on four corners: each face alone has its own triangle on the
+    /// same corners, and a face the mesh has not is empty.
+    #[test]
+    fn one_face_alone_keeps_its_triangles_and_corners() {
+        let mut mesh = fixture();
+        mesh.positions.push(Vec3::Z);
+        mesh.normals.push(Vec3::X);
+        mesh.triangles.push([1, 2, 3]);
+        mesh.tri_face.push(3);
+        for (face, corners) in [(7, [[0, 1, 2]].as_slice()), (3, &[[1, 2, 3]]), (4, &[])] {
+            let alone = mesh.only_face(face);
+            assert_eq!(
+                (&alone.positions, &alone.normals),
+                (&mesh.positions, &mesh.normals)
+            );
+            assert_eq!(alone.triangles, corners);
+            assert!(alone.tri_face.iter().all(|f| *f == face) && alone.edges.is_empty());
         }
     }
 

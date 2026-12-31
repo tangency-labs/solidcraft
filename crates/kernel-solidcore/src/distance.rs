@@ -927,6 +927,20 @@ pub fn point_farthest(p: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
     Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
 }
 
+/// The point of `b` farthest from the axis through `on` along `axis`, found as
+/// [`point_farthest`]'s; `from` is the point of the axis level with it. `None` where that is.
+///
+/// # Errors
+///
+/// [`KernelError::Failed`] for an axis of no length, a B-rep body the kernel can't take or a
+/// search it refuses.
+pub fn axis_farthest(on: Vec3, axis: Vec3, b: &Body) -> Result<Option<BodyDistance>> {
+    let Some(form) = exact_body(b)? else { return Ok(None) };
+    let (ops, _) = &*form;
+    let found = ops.farthest_from_axis([on.x, on.y, on.z], [axis.x, axis.y, axis.z]).map_err(|e| failed(&e))?;
+    Ok(found.map(|c| BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true, unproved: 0.0 }))
+}
+
 /// For each of `points`, its distance to every face of `b`, in face order, as [`point_closest`]
 /// measures them one by one. All of it is one kernel call, so the body is copied once and not for
 /// each face and point (#38879). `None` for a mesh body.
