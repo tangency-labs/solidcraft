@@ -658,11 +658,6 @@ impl FaceIndex {
         FaceIndex { faces }
     }
 
-    /// The face a point lies on (within `tol`) and its distance to the point.
-    fn face_and_dist_at(&self, p: Vec3, tol: f64) -> Option<(f64, usize)> {
-        self.face_and_dist_at_with_normal(p, None, tol)
-    }
-
     /// The face a point lies on (within `tol`) and its distance to the point, preferring a face
     /// whose triangle normal agrees with `normal` when candidates tie within coplanar tolerance
     /// (for example back-to-back zero-width sheet-metal tear-relief walls).
@@ -694,11 +689,6 @@ impl FaceIndex {
             (Some((da, ia)), Some((d, _))) if da <= d + tie_tol => Some((da, ia)),
             (_, any) => any,
         }
-    }
-
-    /// The face a point lies on (within `tol`).
-    fn face_at(&self, p: Vec3, tol: f64) -> Option<usize> {
-        self.face_and_dist_at(p, tol).map(|(_, i)| i)
     }
 
     /// The face a point lies on (within `tol`), breaking near-ties using `normal`.
@@ -2396,70 +2386,6 @@ pub fn has_tie_numbered_link_face(name: &str, feature: u64) -> bool {
     clean.split('|').any(|part| is_tie_numbered_link_face(part, feature))
 }
 
-/// The names the faces of `imported` have in `part`, by body, then face (empty where not known):
-/// `imported` are the bodies read back from the STEP text `part`'s solid bodies were written to
-/// (a linked design), where they stand in it. Each takes the names of the solid of `part` that
-/// most of its faces lie on, face by face: the same geometry, so a point well inside a face lies
-/// on the face it was written from (and on a face of another solid only where two touch). Of
-/// solids that hold as many (two alike in one place), the one the file names it after.
-pub fn carried_face_names(part: &ModelState, imported: &[solidcraft_kernel::ImportedBody]) -> Vec<Vec<String>> {
-    let solids: Vec<&ModelBody> = part.bodies.iter().filter(|b| !b.body.is_mesh()).collect();
-    let indices: Vec<OnceLock<Option<FaceIndex>>> = solids.iter().map(|_| OnceLock::new()).collect();
-    let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
-        // Exact B-rep match: when records were preserved directly without a STEP round-trip,
-        // face indices agree 1:1 with no tessellation or spatial lookup needed.
-        if let Some(exact) = solids.iter().filter(|b| b.body.same_content(&read.body)).max_by_key(|b| b.name == read.name) {
-            if exact.names.cached_names().is_none() && exact.names.origin.is_none() && exact.names.copy_of.is_none() {
-                return (0..exact.body.face_count()).map(|k| format!("{}:face:{k}", exact.name)).collect();
-            }
-            return face_names(exact).as_ref().clone();
-        }
-        let probe = ModelBody::new(String::new(), read.body.clone(), 0);
-        let points: Vec<Option<Vec3>> = face_spots(&probe).into_iter().map(|s| s.map(|s| s.point)).collect();
-        let best = solids
-            .iter()
-            .zip(&indices)
-            .filter_map(|(b, index)| {
-                let tol = (b.body.size() * 2e-3).max(1e-3);
-                let near = b.outline_bounds().inflated(tol);
-                if !points.iter().flatten().any(|p| near.contains(*p)) {
-                    return None;
-                }
-                // Like face_name_at_body, a body too large to index is left unnamed.
-                let index = index
-                    .get_or_init(|| {
-                        let mesh = b.mesh();
-                        (mesh.triangles.len() <= 2_000_000 && face_count(b) <= 50_000).then(|| FaceIndex::new(&mesh, face_count(b)))
-                    })
-                    .as_ref()?;
-                let hits: Vec<Option<usize>> = points.iter().map(|p| p.and_then(|p| index.face_at(p, tol))).collect();
-                Some((hits.iter().flatten().count(), *b, hits))
-            })
-            .filter(|(n, ..)| *n > 0)
-            .max_by_key(|(n, b, _)| (*n, b.name == read.name));
-        let Some((_, b, hits)) = best else { return Vec::new() };
-        let names = face_names(b);
-        hits.into_iter().map(|h| h.and_then(|i| names.get(i).cloned()).unwrap_or_default()).collect()
-    };
-    // By the number the import names each face by.
-    let carry = |read: &solidcraft_kernel::ImportedBody| -> Vec<String> {
-        let names = carry(read);
-        let Some(numbers) = read.face_numbers.as_ref().filter(|n| n.len() == names.len()) else { return names };
-        // (a face the import left out leaves its number unused)
-        let mut listed = vec![String::new(); numbers.iter().max().map_or(0, |last| last.saturating_add(1))];
-        for (name, &number) in names.into_iter().zip(numbers) {
-            if let Some(slot) = listed.get_mut(number) {
-                *slot = name;
-            }
-        }
-        listed
-    };
-    if imported.len() <= 1 {
-        return imported.iter().map(carry).collect();
-    }
-    solidcraft_kernel::map_on_threads(imported, 16, carry).into_iter().map(Option::unwrap_or_default).collect()
-}
-
 /// Where a face is, for a script: a point that lies on it and picks it, and the plane, cylinder,
 /// cone, sphere or torus it is part of (when it is one).
 #[derive(Clone, Copy, Debug)]
@@ -3295,43 +3221,6 @@ mod tests {
         let body2_faces = face_names(&mb2);
         assert!(body2_faces.contains(&names[0]), "expected a face belonging to Body2, got '{}'", names[0]);
         Ok(())
-    }
-
-    #[test]
-    fn carried_face_names_matches_exact_brep_records_without_meshing() {
-        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
-        let b = solidcraft_kernel::cylinder(Vec3::new(30.0, 0.0, 0.0), Vec3::Z, 4.0, 12.0).unwrap();
-        let mut plate = ModelBody::new("Plate".into(), a.clone(), 1);
-        plate.names = NameCell::known(Arc::new((0..a.face_count()).map(|k| format!("F1:face:{k}")).collect()));
-        let mut pin = ModelBody::new("Pin".into(), b.clone(), 2);
-        pin.names = NameCell::known(Arc::new((0..b.face_count()).map(|k| format!("F2:face:{k}")).collect()));
-        let st = ModelState::default().with_bodies(vec![plate, pin]);
-        assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()));
-        let inputs = [
-            solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() },
-            solidcraft_kernel::NativeRecordBody { name: "Pin".into(), body: &b, issues: Vec::new() },
-        ];
-        let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
-        let carried = carried_face_names(&st, &imp.bodies);
-        assert_eq!(carried.len(), 2);
-        assert_eq!(carried[0], *face_names(&st.bodies[0]));
-        assert_eq!(carried[1], *face_names(&st.bodies[1]));
-        assert!(st.bodies.iter().all(|mb| mb.cached_mesh().is_none()), "exact-record matching must not trigger reference meshing");
-    }
-
-    /// #42564: the names stand at the faces' numbers in the file, also where the import left one out.
-    #[test]
-    fn carried_names_stand_at_the_numbers_of_the_file() {
-        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 5.0)).unwrap();
-        let mut plate = ModelBody::new("Plate".into(), a.clone(), 1);
-        plate.names = NameCell::known(Arc::new((0..6).map(|k| format!("F1:face:{k}")).collect()));
-        let st = ModelState::default().with_bodies(vec![plate]);
-        let inputs = [solidcraft_kernel::NativeRecordBody { name: "Plate".into(), body: &a, issues: Vec::new() }];
-        let (_, imp) = solidcraft_kernel::records_from_bodies("Part", &inputs).unwrap();
-        let mut bodies = imp.bodies.to_vec();
-        bodies[0].face_numbers = Some(vec![4, 5, 7, 0, 1, 2]);
-        let carried = carried_face_names(&st, &bodies);
-        assert_eq!(carried[0], ["F1:face:3", "F1:face:4", "F1:face:5", "", "F1:face:0", "F1:face:1", "", "F1:face:2"]);
     }
 
     fn naive_edge_names(b: &ModelBody) -> Vec<String> {
