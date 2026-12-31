@@ -139,6 +139,13 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+A Surface Extrude, Revolve or Sweep names a wall swept from a spline, an ellipse or a conic after
+that curve (`F<feature>:side:<curve>`), as it names a line's. A Surface Revolve through less than a
+full turn does not: its walls' start and end edges are told apart only by where they lie, and
+changing the angle can swap them, so its free-form walls keep the names geometry gives them. One
+saved before (`Feature::free_form_side_history`) still names that wall from geometry: after the
+face of another body it lies on, where it lies on one, else by its place, as later features'
+stored names mean.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved

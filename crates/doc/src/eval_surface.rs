@@ -1446,7 +1446,7 @@ pub(super) fn eval(
                     Err(_) => walls(&regions, &corners)?,
                 };
                 let chains: Vec<Vec<Seg2>> = regions.into_iter().flat_map(|r| std::iter::once(r.outer).chain(r.holes)).map(|lp| lp.segs).collect();
-                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+                push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body));
                 return Ok(());
             }
             let chains = sheet_chains(&ss, profiles.as_ref(), curves, *omit_construction)?;
@@ -1466,7 +1466,7 @@ pub(super) fn eval(
             // always the first side, including when the curve turns past a coordinate axis.
             let rim_anchor =
                 chains.first().and_then(|chain| chain.first()).and_then(|seg| source_edge(&body, &ss.plane.offset(base), seg, "base".into()));
-            let traced = crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body);
+            let traced = crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form: f.free_form_side_history }.tool(body);
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody { rim_anchor, ..ModelBody::traced_new(name, traced, f.id) });
             Ok(())
@@ -1519,7 +1519,12 @@ pub(super) fn eval(
             } else {
                 kernel::revolve_sheet_legacy_sides(&ss.plane, &chains, o, d, start, sweep)?
             };
-            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains }.tool(body));
+            // A revolve through less than a full turn leaves each wall's start and end edges told
+            // apart only by where they lie, and changing the angle can swap them (a circle's do), so
+            // its free-form walls keep the names geometry gives them: a sketch on an end face of the
+            // sheet thickened is refused, as before, rather than moved to the other end.
+            let free_form = f.free_form_side_history && sweep.abs() >= std::f64::consts::TAU;
+            push_sheet(st, f, crate::lineage::ChainRoles { sketch: &ss, chains: &chains, free_form }.tool(body));
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
@@ -1615,7 +1620,7 @@ pub(super) fn eval(
                     let ctl = crate::eval::sweep_control(vals, &turn, scale, rails, *rail_fit)?;
                     sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)
                 })?;
-                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+                let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains, free_form: f.free_form_side_history }.tool(body);
                 push_sheet(st, f, traced);
                 stays_a_surface(st, *stays_surface && *edge_path_stays);
                 return Ok(());
@@ -1665,7 +1670,7 @@ pub(super) fn eval(
                     })?
                 }
             };
-            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
+            let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains, free_form: f.free_form_side_history }.tool(body);
             push_sheet(st, f, traced);
             stays_a_surface(st, *stays_surface);
             Ok(())

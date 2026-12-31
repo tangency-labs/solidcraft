@@ -1284,6 +1284,95 @@ fn a_flat_face_of_a_surface_body_holds_a_sketch_that_follows_it() {
     }
 }
 
+/// A flat face of a sheet thickened from a Surface Extrude or Sweep of a spline holds a sketch, as
+/// one made from a line does. Such a wall was named from geometry (`F<feature>:face:0`, not exact),
+/// so Create Sketch refused the flat faces of the thickened sheet ("its history can't tell it apart
+/// from other faces"). A fit spline through (-40, 25), (10, 40), (50, 30) on XY, extruded `h`
+/// (30 mm) or swept along a line from the origin up `h`, thickened 5 as a new body: its top is the
+/// plane z = h, picked at (10.14, 37.5) of the band between the spline and its offset.
+///
+/// Each wall is named after its spline, `F<feature>:side:s1`, exact. A sketch picked on the top
+/// attaches to it; a circle of radius 1 extruded 2 from it is a cylinder of 2π mm³; when `h` moves
+/// to 38 mm the sketch follows the top, after a reopen too.
+#[test]
+fn a_flat_face_of_a_sheet_thickened_from_a_spline_holds_a_sketch_that_follows_it() {
+    for kind in ["extrude", "sweep"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "30 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-40, 25], [10, 40], [50, 30]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let made = if kind == "extrude" {
+            run(&mut s, "surface.extrude", json!({"sketch": "Profile", "curves": ["s1"], "distance": "h", "body_name": "Sheet"}))
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+            // On XZ the sketch's y runs along world -Z: -h is up.
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, "-h"]], "ids": ["up"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let path = json!({"sketch": "Profile", "curves": ["s1"], "path_sketch": "Path", "path": ["up"], "body_name": "Sheet"});
+            run(&mut s, "surface.sweep", path)
+        };
+        let feature = made["feature"].as_u64().unwrap();
+        let faces = run(&mut s, "model.faces", json!({"body": "Sheet"}));
+        assert_eq!(faces["faces"][0]["name"], json!(format!("F{feature}:side:s1")), "{kind}: {faces}");
+        assert_eq!(faces["faces"][0]["exact"], json!(true), "{kind}: {faces}");
+        run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 5, "operation": "new_body", "body_name": "Wall"}));
+        let at = Vec3::new(10.14, 37.5, 30.);
+        let made = s.execute("sketch.create", &json!({"plane": {"face": [at.x, at.y, at.z]}, "name": "OnWall", "project_edges": false}));
+        let made = made.unwrap_or_else(|error| panic!("{kind}: {error}"));
+        assert_eq!(made["attachment"], json!("exact_face"), "{kind}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        let local = [(at - plane.origin).dot(plane.x), (at - plane.origin).dot(plane.y)];
+        run(&mut s, "sketch.circle.center", json!({"center": local, "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": id, "distance": 2, "operation": "new", "body_name": "Boss"}));
+        let on_top = |s: &Session, h: f64, when: &str| {
+            assert_eq!(s.model.result(id).unwrap().error, None, "{kind} {when}");
+            let sketch = s.model.state().sketch(id).unwrap().plane;
+            assert!(sketch.normal().z.abs() > 1. - 1e-9, "{kind} {when}: {sketch:?}");
+            assert!((sketch.origin.z - h).abs() < 1e-6, "{kind} {when}: {sketch:?}");
+            let volume = exact_volume(s, "Boss");
+            assert!((volume - 2. * std::f64::consts::PI).abs() < 1e-6, "{kind} {when}: {volume}");
+        };
+        on_top(&s, 30., "as made");
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "38 mm"}));
+        on_top(&s, 38., "after the change");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        on_top(&reopened, 38., "reopened");
+    }
+}
+
+/// A Surface Revolve through less than a full turn leaves its wall's start and end edges told
+/// apart only by where they lie, and changing the angle can swap them, which would move a sketch on
+/// one end face of the thickened sheet to the other. So the same spline revolved 90° about the line
+/// y = -10 keeps the name geometry gives its wall (`F<feature>:face:0`, not exact), and Create
+/// Sketch refuses the end face of the sheet thickened 5 (the plane y = -10, through the band's
+/// point turned to it, 47.5 from the axis), as before. Turned a full 360°, the wall has no end
+/// edges and is named after its spline, `F<feature>:side:s1`, exact.
+#[test]
+fn a_spline_revolved_part_way_keeps_its_wall_name_from_geometry_and_a_full_turn_names_it_after_the_spline() {
+    for (angle, exact) in [("90 deg", false), ("360 deg", true)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[-40, 25], [10, 40], [50, 30]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[-80, -10], [80, -10]], "ids": ["ax"], "construction": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let revolve = json!({"sketch": "Profile", "curves": ["s1"], "axis": "ax", "angle": angle, "body_name": "Sheet"});
+        let feature = run(&mut s, "surface.revolve", revolve)["feature"].as_u64().unwrap();
+        let faces = run(&mut s, "model.faces", json!({"body": "Sheet"}));
+        let name = if exact { format!("F{feature}:side:s1") } else { format!("F{feature}:face:0") };
+        assert_eq!(faces["faces"][0]["name"], json!(name), "{angle}: {faces}");
+        assert_eq!(faces["faces"][0]["exact"], json!(exact), "{angle}: {faces}");
+        if !exact {
+            run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 5, "operation": "new_body", "body_name": "Wall"}));
+            let refused = s.execute("sketch.create", &json!({"plane": {"face": [10.14, -10., 47.5]}, "name": "OnEnd"}));
+            let error = refused.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("can't keep an attachment"), "{angle}: {error}");
+        }
+    }
+}
+
 /// A flat face of a Boundary Surface through a curve network holds a sketch as a Patch's does. Its
 /// face was named from geometry, so Create Sketch refused it ("its history can't tell it apart from
 /// other faces"). Three networks lie at height `h` over the square 0..20: four lines of a loop
