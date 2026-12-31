@@ -1996,24 +1996,33 @@ fn on_face(
     let lies_on = |p: Vec3| -> Result<bool> {
         Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
     };
-    let record = crate::kernel::brep_record(&target.body).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
+    if target.body.is_mesh() {
+        let why = solidcraft_kernel::api::KernelError::Invalid("native B-rep: mesh bodies are source blobs, not B-rep".into());
+        return Err(DocError::Invalid(format!("dropped curve: {why}")));
+    }
+    // An edge that can't be read is refused, never left out: a curve that crosses it would be kept.
+    let unread = || DocError::Invalid("dropped curve: an edge of the face can't be read".into());
+    let loops = target.body.topology().face_edge_loops(face as usize).ok_or_else(unread)?;
+    let edges: std::collections::BTreeSet<u32> = loops.into_iter().flatten().map(|(e, _)| e).collect();
     // Each edge as the curve `crossings` searches: that query takes a curve over its record's own
     // range, which is a line's t in [0, 1] between its two points, so a line edge is given as the
     // line between its own ends (its interval can run past 1, and the part past 1 would go
     // unsearched). A circle's own range is its whole turn and a spline's its whole knot range,
     // which hold the edge: a crossing past the edge only cuts a part in two, which changes no
     // answer.
-    let boundary: Vec<solidcraft_kernel::api::record::brep::Curve> = solidcraft_kernel::face_edge_indices(&target.body, face as usize)
+    let boundary = edges
         .into_iter()
-        .filter_map(|e| record.edges.get(e))
-        .map(|edge| match edge.parameters() {
-            solidcraft_kernel::api::record::brep::Curve::Line { start, end } => {
-                let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
-                solidcraft_kernel::api::record::brep::Curve::Line { start: at(edge.interval[0]), end: at(edge.interval[1]) }
-            }
-            curve => curve.clone(),
+        .map(|e| {
+            let solidcraft_kernel::api::EdgeExact { curve, form, interval } = target.body.edge_exact(e as usize).ok_or_else(unread)?;
+            Ok(match form.unwrap_or(curve) {
+                solidcraft_kernel::api::record::brep::Curve::Line { start, end } => {
+                    let at = |t: f64| std::array::from_fn::<f64, 3, _>(|i| start[i] + t * (end[i] - start[i]));
+                    solidcraft_kernel::api::record::brep::Curve::Line { start: at(interval[0]), end: at(interval[1]) }
+                }
+                curve => curve,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
