@@ -42,6 +42,7 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
 
     crate::decode::validated(name, format, &mut ir, bytes, max_bytes, &mut warnings)?;
+    crate::copy_names::name_copies(&mut ir);
 
     // Write it as STEP AP214.
     let plan = cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
@@ -54,7 +55,7 @@ fn restate(name: &str, bytes: &[u8], max_bytes: u64, format: &str, decoded: Deco
     warnings.extend(losses.iter().map(|l| format!("{}: {}", l.code, l.message)));
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| e.to_string())?;
-    let step = String::from_utf8(out).map_err(|e| e.to_string())?;
+    let step = crate::copy_names::number_copies(String::from_utf8(out).map_err(|e| e.to_string())?);
     Ok((name_unnamed_products(step, name), warnings))
 }
 

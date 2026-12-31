@@ -872,6 +872,11 @@ fn stored_zip(entries: &[(&str, &str)]) -> Vec<u8> {
 /// from the angle `start`, where the cylinder's seam and vertices are; the solid stands `up` mm
 /// higher by a placement of its own in the shape.
 fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
+    slanted_cylinder_in(CUT_DOCUMENT, start, up)
+}
+
+/// [`slanted_cylinder`] as the shape of the object "Cut" in `document`.
+fn slanted_cylinder_in(document: &str, start: f64, up: f64) -> Vec<u8> {
     use std::f64::consts::{FRAC_1_SQRT_2 as S, SQRT_2, TAU};
     let (n, c) = cad_geom::det::sin_cos(start);
     let (x, y, height, turned) = (5.0 * c, 5.0 * n, 10.0 + 5.0 * c, start + TAU);
@@ -900,18 +905,11 @@ fn slanted_cylinder(start: f64, up: f64) -> Vec<u8> {
     ];
     let curves = [round.clone(), format!("8 {start:?} {turned:?}\n3 0 0 10 {slant} {:?} 5", 5.0 * SQRT_2), format!("1 {x:?} {y:?} 0 0 0 1")];
     let surfaces = ["1 0 0 0 0 0 1 1 0 0 0 1 0".to_string(), format!("1 0 0 10 {slant}"), round];
-    freecad_part(&format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
+    freecad_part_in(document, &format!("Locations 1\n1\n1 0 0 0\n0 1 0 0\n0 0 1 {up:?}"), &curves, &surfaces, &shapes)
 }
 
-/// A FreeCAD part of one stored shape, the last of `shapes`, on `curves` and `surfaces`.
-fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
-    let brep = [
-        format!("\nCASCADE Topology V1, (c) Matra-Datavision\n{locations}\nCurve2ds 0\nCurves {}\n{}", curves.len(), curves.join("\n")),
-        format!("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces {}\n{}", surfaces.len(), surfaces.join("\n")),
-        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
-    ]
-    .join("\n");
-    let document = r#"<?xml version='1.0' encoding='utf-8'?>
+/// The document of a FreeCAD part with one object, "Cut", and its stored shape.
+const CUT_DOCUMENT: &str = r#"<?xml version='1.0' encoding='utf-8'?>
 <Document SchemaVersion="4" ProgramVersion="0.21" FileVersion="1">
  <Properties Count="0"></Properties>
  <Objects Count="1"><Object type="Part::Feature" name="Cut" id="1"/></Objects>
@@ -920,6 +918,20 @@ fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes:
   <Property name="Shape" type="Part::PropertyPartShape"><Part file="PartShape.brp"/></Property>
  </Properties></Object></ObjectData>
 </Document>"#;
+
+/// A FreeCAD part of one stored shape, the last of `shapes`, on `curves` and `surfaces`.
+fn freecad_part(locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
+    freecad_part_in(CUT_DOCUMENT, locations, curves, surfaces, shapes)
+}
+
+/// [`freecad_part`] with `document` as its `Document.xml`.
+fn freecad_part_in(document: &str, locations: &str, curves: &[String], surfaces: &[String], shapes: &[String]) -> Vec<u8> {
+    let brep = [
+        format!("\nCASCADE Topology V1, (c) Matra-Datavision\n{locations}\nCurve2ds 0\nCurves {}\n{}", curves.len(), curves.join("\n")),
+        format!("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces {}\n{}", surfaces.len(), surfaces.join("\n")),
+        format!("Triangulations 0\n\nTShapes {}\n{}\n\n+1 0 \n", shapes.len(), shapes.join("\n")),
+    ]
+    .join("\n");
     stored_zip(&[("Document.xml", document), ("PartShape.brp", &brep)])
 }
 
@@ -1495,6 +1507,97 @@ fn product_names_come_in_trimmed() {
     assert_eq!(tree_of(&theirs), tree_of(&ours));
     let tree = tree_of(&theirs);
     assert!(tree.get(1).is_some_and(|l| l.starts_with("1 cylinder_placed [") && l.contains("/cylinder_placed|")), "{tree:?}");
+}
+
+/// Labels that say nothing about a copy: SolidCraft's STEP reader passes over them, and the copy is
+/// numbered after its part.
+const SAYS_NOTHING: [&str; 7] = ["Body001", "Solid (2)", "42", "none", "(spare)", "Two-step processor housing", "Unnamed"];
+
+/// A FreeCAD file whose object "Cut" ([`slanted_cylinder`]) is placed by links: three single ones
+/// (`Link002` without a label), an array of three with its elements as objects (one relabelled,
+/// one with a blank label), an array of two without, one in a group, and one for each label of
+/// [`SAYS_NOTHING`] and "Bodywork".
+fn linked_copies() -> Vec<u8> {
+    let label = |text: &str| format!(r#"<Property name="Label" type="App::PropertyString"><String value="{text}"/></Property>"#);
+    let list = |names: &[&str]| {
+        let links: String = names.iter().map(|n| format!(r#"<Link value="{n}"/>"#)).collect();
+        format!(r#"<Property name="ElementList" type="App::PropertyLinkList"><LinkList count="{}">{links}</LinkList></Property>"#, names.len())
+    };
+    let cut = || r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name="Cut"/></Property>"#.to_string();
+    let shape = r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="PartShape.brp"/></Property>"#.to_string();
+    let unlisted = r#"<Property name="ShowElement" type="App::PropertyBool"><Bool value="false"/></Property>"#.to_string();
+    let two = r#"<Property name="ElementCount" type="App::PropertyIntegerConstraint"><Integer value="2"/></Property>"#.to_string();
+    let link = |name: &str, text: &str| ("App::Link", name.to_string(), vec![label(text), cut()]);
+    let element = |name: &str, text: &str| ("App::LinkElement", name.to_string(), vec![label(text), cut()]);
+    let mut objects = vec![
+        ("Part::Feature", "Cut".to_string(), vec![label("Cut"), shape]),
+        link("Link", "Left foot"),
+        link("Link001", "Hülse Ø8 &amp; Co"),
+        ("App::Link", "Link002".to_string(), vec![cut()]),
+        ("App::Link", "Row".to_string(), vec![label("Row of feet"), cut(), list(&["Row_i0", "Row_i1", "Row_i2"])]),
+        element("Row_i0", "Row_i0"),
+        element("Row_i1", "Spare"),
+        element("Row_i2", " "),
+        ("App::Link", "Flat".to_string(), vec![label("Pair"), cut(), unlisted, two]),
+        ("App::LinkGroup", "Group".to_string(), vec![label("Kit"), list(&["Link003"])]),
+        link("Link003", "In the kit"),
+    ];
+    objects.extend(SAYS_NOTHING.iter().chain(&["Bodywork"]).enumerate().map(|(i, text)| link(&format!("Word{i}"), text)));
+    let count = objects.len();
+    let listing: String =
+        objects.iter().enumerate().map(|(i, (kind, name, _))| format!(r#"<Object type="{kind}" name="{name}" id="{}"/>"#, i + 1)).collect();
+    let data: String = objects
+        .iter()
+        .map(|(_, name, p)| format!(r#"<Object name="{name}"><Properties Count="{}">{}</Properties></Object>"#, p.len(), p.concat()))
+        .collect();
+    let document = format!(
+        r#"<?xml version='1.0' encoding='utf-8'?>
+<Document SchemaVersion="4" ProgramVersion="0.21" FileVersion="1">
+ <Properties Count="0"></Properties>
+ <Objects Count="{count}">{listing}</Objects>
+ <ObjectData Count="{count}">{data}</ObjectData>
+</Document>"#
+    );
+    slanted_cylinder_in(&document, 0.0, 0.0)
+}
+
+/// Each linked copy in a FreeCAD file is named after its label, the name FreeCAD's tree shows, by
+/// both routes: a relabelled link, one with letters outside ASCII, an array's elements, a group and
+/// a link in it. An object with no label gives its internal name, and a label that says nothing
+/// leaves the copy to be numbered after its part. Nothing is named by cadmpeg's internal ids
+/// (#45433).
+#[test]
+fn freecad_copies_are_named_by_their_labels() {
+    fn copies(nodes: &[solidcraft_kernel::StepNode], imp: &solidcraft_kernel::StepImport, out: &mut Vec<(String, Option<String>)>) {
+        for n in nodes {
+            out.push((n.name.clone(), n.occurrence.clone()));
+            for b in n.bodies.iter().filter_map(|b| imp.bodies.get(*b)) {
+                assert_eq!(b.instance, n.occurrence, "the body of {}", n.name);
+            }
+            copies(&n.children, imp, out);
+        }
+    }
+    let file = linked_copies();
+    let mut want: Vec<(&str, Option<&str>)> =
+        ["Left foot", "Hülse Ø8 & Co", "Link002", "Row_i0", "Spare", "Row of feet", "Pair", "Pair"].map(|n| ("Cut", Some(n))).to_vec();
+    want.extend(SAYS_NOTHING.map(|_| ("Cut", None)));
+    want.extend([("Cut", Some("Bodywork")), ("Cut", Some("Cut")), ("Kit", Some("Kit")), ("Cut", Some("In the kit"))]);
+    let want: Vec<(String, Option<String>)> = want.into_iter().map(|(part, copy)| (part.to_string(), copy.map(str::to_string))).collect();
+
+    // The STEP route: the file is the one root, and the copies are under it.
+    let (step, _) = staged::restate_as_step("copies.FCStd", &file, DEFAULT_MAX_BYTES).unwrap();
+    assert!(!step.contains("fcstd:"), "{}", step.lines().filter(|l| l.contains("fcstd:")).collect::<Vec<_>>().join("\n"));
+    let by_step = solidcraft_kernel::step_import(&step).unwrap();
+    let [root] = by_step.tree.as_slice() else { panic!("{:?}", by_step.tree) };
+    let mut named = Vec::new();
+    copies(&root.children, &by_step, &mut named);
+    assert_eq!(named, want, "the STEP route");
+
+    let imported = import(&file, Format::FreeCad, &ImportOptions::new("copies.FCStd")).unwrap();
+    let by_records = solidcraft_kernel::records_import(&imported.records).unwrap();
+    let mut named = Vec::new();
+    copies(&by_records.tree, &by_records, &mut named);
+    assert_eq!(named, want, "the records");
 }
 
 /// A product cadmpeg's STEP writer has no name for is named after the file, written as a STEP

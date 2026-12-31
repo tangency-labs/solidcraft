@@ -73,6 +73,7 @@ pub(crate) fn placed(
         visits: 0,
         level: 0,
         full: false,
+        named_copies: ir.native.namespace("fcstd").is_some(),
         warnings,
     };
     for (i, u) in read.iter().enumerate() {
@@ -191,6 +192,9 @@ struct Walk<'a, 'w> {
     level: usize,
     /// The body limit was reached and said so.
     full: bool,
+    /// The file's occurrences have names people gave them ([`crate::copy_names`]), which the
+    /// design shows; other formats' are numbered after their part.
+    named_copies: bool,
     warnings: &'w mut Vec<String>,
 }
 
@@ -251,9 +255,12 @@ impl Walk<'_, '_> {
         let external = stored.is_some_and(|d| matches!(d.storage, Storage::External(_)));
         let definition = stored.filter(|_| !external);
         let name = definition.map_or_else(|| o.name.as_deref().unwrap_or_default().trim().to_string(), product_name);
+        let given = o.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        let shown = given.filter(|_| self.named_copies).and_then(crate::copy_names::shown_name);
+        let instance = if self.named_copies { shown.clone() } else { given.map(str::to_string) };
         let mut node = StepNode {
             name: name.clone(),
-            occurrence: None,
+            occurrence: shown,
             transform: IDENTITY,
             metadata: Default::default(),
             bodies: Vec::new(),
@@ -327,7 +334,7 @@ impl Walk<'_, '_> {
                         let placed = RecordBody {
                             name: if u.record.name.is_empty() { name.clone() } else { u.record.name.clone() },
                             path: path.clone(),
-                            instance: o.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string),
+                            instance: instance.clone(),
                             hidden: hidden || u.record.hidden,
                             placement: (placement != IDENTITY).then_some(placement),
                             ..part

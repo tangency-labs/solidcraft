@@ -24,6 +24,7 @@
 
 mod assembly;
 mod cadir;
+mod copy_names;
 mod creo;
 mod decode;
 mod export_build;

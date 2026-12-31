@@ -46,6 +46,7 @@ pub(crate) fn records_of(
         .map(|(code, l)| format!("{code}: {}", l.message))
         .collect();
     decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
+    crate::copy_names::name_copies(&mut ir);
 
     let product = crate::creo::stem(name).unwrap_or_else(|| name.to_string());
     let system = system(&ir);
