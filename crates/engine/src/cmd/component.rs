@@ -22,9 +22,9 @@ use crate::schema::component::{
     HistoryVisibilityParams, HistoryVisibilityResult, ListParams, ListResult, MirrorComponentsParams, MirrorComponentsResult, MoveBodiesParams,
     MoveBodiesResult, MoveFeaturesParams, MoveFeaturesResult, MoveParams, MoveResult, MoveSketchesParams, MoveSketchesResult,
     MoveSketchesToPartsParams, MoveSketchesToPartsResult, NamesOrCount, OccurrenceAlignParams, OccurrenceAlignResult, OccurrencePropertiesParams,
-    OccurrencePropertiesResult, PasteNewParams, PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult, RenameParams,
-    RenameResult, ReparentItemsParams, ReparentItemsResult, RevertPositionParams, RevertPositionResult, SetColorParams, SetColorResult, UnlockParams,
-    UnlockResult,
+    OccurrencePropertiesResult, PasteNewParams, PasteNewResult, PlacementEntry, PlacementInfo, PropertiesParams, PropertiesResult,
+    RenameOccurrenceParams, RenameOccurrenceResult, RenameParams, RenameResult, ReparentItemsParams, ReparentItemsResult, RevertPositionParams,
+    RevertPositionResult, SetColorParams, SetColorResult, UnlockParams, UnlockResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -51,6 +51,7 @@ const CAPTURE_POSITION_CONTRACT: TypedContract<CapturePositionParams> = TypedCon
 const COPY_CONTRACT: TypedContract<CopyParams> = TypedContract::new();
 const DRAG_CONTRACT: TypedContract<DragParams> = TypedContract::new();
 const GROUND_CONTRACT: TypedContract<GroundParams> = TypedContract::new();
+const RENAME_OCCURRENCE_CONTRACT: TypedContract<RenameOccurrenceParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<MoveParams> = TypedContract::new();
 /// How close `occurrence.move` with `until_contact` stops to touching, by default (mm).
 const UNTIL_CONTACT_TOLERANCE: f64 = 0.01;
@@ -62,6 +63,8 @@ const REVERT_POSITION_CONTRACT: TypedContract<RevertPositionParams> = TypedContr
 
 #[path = "component_align.rs"]
 pub(crate) mod align;
+#[path = "component_body_history.rs"]
+mod body_history;
 #[path = "component_drag.rs"]
 mod drag;
 #[path = "component_foreign.rs"]
@@ -125,9 +128,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FROM_BODIES_CONTRACT)
         .output(output_schema_for::<FromBodiesResult>)
         .params(
-            "bodies: [names] → one new component per body in the active component, named after it; a Body Transfer feature \
-             moves each body into its component and keeps it where it is in the world. All or none, in one undo step; refused \
-             while the timeline is rolled back → components: [{component, body, feature}] in the order of bodies",
+            "bodies: [names], history?: bool (default false) → one new component per body in the active component, named after it; a \
+             Body Transfer feature moves each body into its component and keeps it where it is in the world. With `history`, the \
+             features that built the body, and the sketches and construction geometry only they use, move into its component \
+             instead; a body whose history something else depends on moves as without it, and `notices` says why. All or none, in \
+             one undo step; refused while the timeline is rolled back → components: [{component, body, feature?, history?: [names]}] \
+             in the order of bodies, notices?",
         ),
     CommandSpec::new("component.activate", "Activate Component", crate::checked!("component.activate", activate))
         .icon("activate")
@@ -184,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              same placement row by row: three rows, the translation in the last column of each",
         ),
     CommandSpec::new("component.properties", "Component Physical Properties", crate::checked!("component.properties", properties::component))
-        .icon("measure").noundo()
+        .icon("mass_properties").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
         .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
@@ -194,10 +200,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
         .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
     CommandSpec::new("body.mass", "Include in Mass", crate::checked!("body.mass", properties::body_mass))
-        .icon("measure")
+        .icon("mass_properties")
         .contract(&properties::BODY_MASS_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
         .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; mass?: kg (one body; null takes it off): the body weighs that instead of its volume times its material's density, in all of those and the joint tools, its centre of mass its shape's and its inertia scaled with it; include or mass or both; saved in the design"),
+    CommandSpec::new("body.visual_style", "Body Visual Style", crate::checked!("body.visual_style", properties::body_visual_style))
+        .icon("style")
+        .contract(&properties::BODY_VISUAL_STYLE_CONTRACT)
+        .output(output_schema_for::<crate::schema::component::BodyVisualStyleResult>)
+        .params("body: name, or bodies: [names], style: inherit|shaded_with_edges|shaded|wireframe|shaded_with_hidden_edges → bodies, style. Saves the style on each body. Use inherit to follow the view again"),
     CommandSpec::new("body.edge_lines", "Edge Lines", crate::checked!("body.edge_lines", properties::body_edge_lines))
         .icon("eye")
         .contract(&properties::BODY_EDGE_LINES_CONTRACT)
@@ -209,12 +220,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
         .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
     CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
-        .icon("measure")
+        .icon("mass_properties")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::PhysicalOverrideResult>)
         .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies"),
     CommandSpec::new("occurrence.properties", "Occurrence Physical Properties", crate::checked!("occurrence.properties", properties::occurrence))
-        .icon("measure").noundo()
+        .icon("mass_properties").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
         .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (a point in mm, or a point or axis picked or named, as in component.properties); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
@@ -362,6 +373,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GROUND_CONTRACT)
         .output(output_schema_for::<GroundResult>)
         .params("occurrence; path?: exact placement (only checked); grounded?: bool (default toggles) → grounded; transform: placement within its parent; moved: names of occurrences whose world placement changed; errors, conflicts: joint issues in the assembly solve"),
+    CommandSpec::new("occurrence.rename", "Rename Instance", crate::checked!("occurrence.rename", rename_occurrence))
+        .icon("rename")
+        .contract(&RENAME_OCCURRENCE_CONTRACT)
+        .output(output_schema_for::<RenameOccurrenceResult>)
+        .params(
+            "occurrence: id or name; name: 1 to 128 characters, trimmed (one another placement or component has takes the next free \
+             number; a bare number or `root` is refused). Names this placement only: its component and the other placements keep \
+             theirs. One inside a component placed more than once has the name in every copy of it. Named `Component:3`, it follows component.rename \
+             again. Refused for a placement a linked design keeps → occurrence, name",
+        ),
     CommandSpec::new("occurrence.reparent", "Move to Component", reparent::reparent).icon("move").params(
         "occurrence; path?: exact placement; parent: component id or name (0 or \"root\" for the design); parent_path?: the parent's \
          placement to place it by (default: its only one, else the active one; every instance of the parent gets it). The placement \
@@ -889,12 +910,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// is not taken twice: the placement gets the first free number instead, as a new one would, since
 /// commands find a placement by its name.
 pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str) {
-    let number = |name: &str| {
-        name.strip_prefix(old)
-            .and_then(|r| r.strip_prefix(':'))
-            .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_string)
-    };
+    let number = |name: &str| placement_number(old, name).map(str::to_string);
     let mut taken: std::collections::HashSet<String> =
         d.occurrences.iter().filter(|o| o.component != id || number(&o.name).is_none()).map(|o| o.name.clone()).collect();
     // `taken` only grows, so every number below `free` stays taken: the search carries on from it.
@@ -936,6 +952,61 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_project::follow_placed_renames(d, &st, &placed, None);
     }
     reply(RenameResult { component: id, name: name.to_string(), param_warnings: Vec::new() })
+}
+
+/// The number of a placement still named after its component (`Block:2` of `Block`), which
+/// follows the component's name; `None` for one with a name of its own.
+fn placement_number<'a>(component: &str, placement: &'a str) -> Option<&'a str> {
+    let number = placement.strip_prefix(component)?.strip_prefix(':')?;
+    (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(number)
+}
+
+impl Session {
+    /// Whether placement `occurrence` has a name of its own, as an import or `occurrence.rename`
+    /// gives it, which `component.rename` leaves alone.
+    pub fn occurrence_has_own_name(&self, occurrence: u64) -> bool {
+        self.doc
+            .occurrences
+            .iter()
+            .find(|o| o.id == occurrence)
+            .is_some_and(|o| self.doc.components.iter().find(|c| c.id == o.component).is_some_and(|c| placement_number(&c.name, &o.name).is_none()))
+    }
+}
+
+/// `occurrence.rename`: a new name for one placement.
+fn rename_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "occurrence.rename";
+    let id = occurrence(s, p, cmd)?;
+    // Its name is the linked design's, which Update Links writes again.
+    if let Some(why) = super::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
+    }
+    let name = str_(p, "name")
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.chars().count() <= 128)
+        .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
+    let part = s.doc.occurrences.iter().find(|o| o.id == id).filter(|o| o.name != name).map(|o| o.component);
+    // Commands read a number as an id, also one a later placement gets, and `root` as the design.
+    if part.is_some() && (name.parse::<u64>().is_ok() || name.eq_ignore_ascii_case("root")) {
+        return Err(bad(cmd, format!("`{name}` can't name an instance: commands read it as an id. Add a letter or a word to it")));
+    }
+    // They find a placement by its name, or by its component's when that is placed once, so
+    // neither may be another one's.
+    let taken = |n: &str| {
+        part.is_some_and(|part| {
+            s.doc.occurrences.iter().any(|o| o.id != id && o.name == n) || s.doc.components.iter().any(|c| c.id != part && c.name == n)
+        })
+    };
+    let name = if taken(name) { solidcraft_doc::copy_name(name, taken) } else { name.to_string() };
+    let st = s.model.state();
+    let placed = s.doc.body_frames_with_source(&st);
+    let d = s.doc_mut();
+    if let Some(o) = d.occurrences.iter_mut().find(|o| o.id == id) {
+        o.name.clone_from(&name);
+        // A sketch projecting a body of this placement keeps it.
+        super::sketch_project::follow_placed_renames(d, &st, &placed, None);
+    }
+    reply(RenameOccurrenceResult { occurrence: id, name, param_warnings: Vec::new() })
 }
 
 /// `component.delete`: removes a component, or each of a list, with its subcomponents, occurrences
@@ -1350,6 +1421,43 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// What a pattern places the copy `id` from, nearest first: its seed, then that one's seed when
+/// it is itself a copy, up to an occurrence no pattern placed. Empty for anything else.
+fn pattern_chain(seeds: &BTreeMap<u64, u64>, id: u64) -> Vec<u64> {
+    std::iter::successors(Some(id), |at| seeds.get(at).copied().filter(|seed| seed != at)).skip(1).take(seeds.len()).collect()
+}
+
+/// Whether a joint that is not suppressed names the occurrence `id`: the joint solve places it.
+fn jointed(s: &Session, id: u64) -> bool {
+    let ids = BTreeSet::from([id]);
+    s.doc.assembly.joints.iter().any(|j| !j.suppressed && j.uses_any_occurrence(&ids))
+}
+
+/// A copy a component pattern places, as a refusal to move it on its own: the pattern would put it
+/// straight back. A copy moved with what it is placed from (`moving`) goes where that takes it, and
+/// one a joint holds is the joint solve's to place.
+fn placed_by_pattern(s: &Session, id: u64, moving: &BTreeSet<u64>, cmd: &str) -> Result<()> {
+    let chain = pattern_chain(&s.doc.pattern_occurrence_seeds(), id);
+    let Some(&original) = chain.last() else { return Ok(()) };
+    if jointed(s, id) || chain.iter().any(|from| moving.contains(from)) {
+        return Ok(());
+    }
+    let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+    Err(bad(cmd, format!("{} is a copy a pattern places: move {} instead, or edit the pattern", name(id), name(original))))
+}
+
+impl Session {
+    /// `paths` without the pattern copies chosen together with what their pattern places them from:
+    /// the pattern takes those along, and moving one as well is refused. For a front end that
+    /// moves several placements with one `occurrence.move` each.
+    pub fn without_carried_copies(&self, paths: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+        let seeds = self.doc.pattern_occurrence_seeds();
+        let chosen: BTreeSet<u64> = paths.iter().filter_map(|path| path.last().copied()).collect();
+        let carried = |id: u64| !jointed(self, id) && pattern_chain(&seeds, id).iter().any(|from| chosen.contains(from));
+        paths.into_iter().filter(|path| !path.last().is_some_and(|&id| carried(id))).collect()
+    }
+}
+
 /// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
 /// occurrence given or the component's first: at that one's transform, a pending move included,
 /// or with `in_place` where it is in the world.
@@ -1567,6 +1675,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
     mirror::placed_by_mirror(s, id, cmd)?;
+    placed_by_pattern(s, id, &BTreeSet::new(), cmd)?;
     if p.get("until_contact").is_some_and(|u| !u.is_null()) {
         return move_until_contact(s, p, id, cmd);
     }
@@ -2737,7 +2846,12 @@ pub fn pin_picked_placements(s: &Session, kind: &mut FeatureKind) {
 /// before the feature when an edit picks again). Placements are the design's as shown: the
 /// uncaptured moves count, the exploded view does not.
 pub fn pin_picked_placements_in(s: &Session, kind: &mut FeatureKind, own: u64, state: &solidcraft_doc::ModelState) {
-    let FeatureKind::Extrude { extent, .. } = kind else { return };
+    // A surface extrude keeps the placements its From Object was picked at, as a solid one does.
+    let extent = match kind {
+        FeatureKind::Extrude { extent, .. } => extent,
+        FeatureKind::SurfaceExtrude { extent, .. } if extent.from.is_some() => extent,
+        _ => return,
+    };
     extent.picked_placements.clear();
     if (extent.to.is_none() && extent.from.is_none() && extent.to2.is_none()) || s.doc.occurrences.is_empty() {
         return;
@@ -2763,7 +2877,7 @@ fn repin_after_move(s: &mut Session, occurrence: u64) {
         .doc
         .features
         .iter()
-        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. }
+        .filter(|f| matches!(&f.kind, FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. }
             if !extent.picked_placements.is_empty() && (f.component == component || extent.picked_placements.iter().any(|p| p.component == component))))
         .map(|f| f.id)
         .collect();

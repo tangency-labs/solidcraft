@@ -1,5 +1,5 @@
-//! Pasting components as independent copies, and what was copied in another design, computed off
-//! the window thread (#35940). A copy of a large assembly evaluates every copied feature and
+//! Pasting components as independent copies, what was copied in another design, and copied features
+//! (#43814), computed off the window thread (#35940). A copy of a large assembly evaluates every copied feature and
 //! checks every copied body against its original: most of a minute for four hundred parts, during
 //! which the window did not answer.
 //!
@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcraft_engine::{ForeignCopy, Sel};
+use solidcraft_engine::{CopiedFeatures, ForeignCopy, Sel};
 
 use crate::SolveApp;
 
@@ -20,6 +20,8 @@ use crate::SolveApp;
 pub(crate) const HERE: &str = "component.paste_new";
 /// Paste what another design copied.
 pub(crate) const FROM_DESIGN: &str = "component.paste_from_design";
+/// Paste copied features at the history marker (#43814). It selects nothing.
+pub(crate) const FEATURES: &str = "timeline.paste";
 
 /// One Paste whose copies compute, or wait their turn.
 pub(crate) struct Paste {
@@ -32,7 +34,7 @@ pub(crate) struct Paste {
     made: Vec<Sel>,
     /// What a copy leaves behind (a joint to a part not copied, an image): said with the paste.
     notices: Vec<String>,
-    /// The browser group the pasted bodies go into, as `browser.move` takes it.
+    /// The browser group the pasted bodies or sketches go into, as `browser.move` takes it.
     group: Option<Value>,
 }
 
@@ -42,10 +44,18 @@ enum What {
     Here { coming: Vec<(u64, String)>, pasted: Vec<String> },
     /// What another design copied: its own copy of it, as another may be copied meanwhile.
     Foreign(Arc<ForeignCopy>),
+    /// Features: what this design had copied and what another had, as another copy may be made
+    /// meanwhile.
+    Features { copied: Box<CopiedFeatures>, foreign: Option<Arc<ForeignCopy>> },
 }
 
 /// Whether `id` is a paste this module runs.
 pub(crate) fn runs(id: &str) -> bool {
+    selects(id) || id == FEATURES
+}
+
+/// Whether the paste `id` selects what it pasted, whatever was picked before.
+pub(crate) fn selects(id: &str) -> bool {
     id == HERE || id == FROM_DESIGN
 }
 
@@ -76,19 +86,26 @@ pub(crate) fn still_ahead(app: &SolveApp, ahead: &[u64]) -> bool {
 pub(crate) fn components(app: &mut SolveApp, asked: Vec<Value>, names: Vec<String>, into: Vec<u64>) -> bool {
     let asked: Vec<(u64, Value)> = asked.into_iter().map(|params| (crate::operations::serial(), params)).collect();
     let coming = asked.iter().map(|(serial, _)| *serial).zip(names).collect();
-    start(app, HERE, asked, What::Here { coming, pasted: Vec::new() }, into)
+    start(app, HERE, asked, What::Here { coming, pasted: Vec::new() }, into, None)
 }
 
 /// Paste what another design copied with the parameters `params`, into the placement `into`.
 /// False when it failed at once.
 pub(crate) fn foreign(app: &mut SolveApp, copy: Arc<ForeignCopy>, params: Value, into: Vec<u64>) -> bool {
-    start(app, FROM_DESIGN, vec![(crate::operations::serial(), params)], What::Foreign(copy), into)
+    start(app, FROM_DESIGN, vec![(crate::operations::serial(), params)], What::Foreign(copy), into, None)
 }
 
-fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, into: Vec<u64>) -> bool {
+/// Paste copied features with the parameters `params`: those `foreign` copied in another design, or
+/// this design's. The pasted sketches go into `group` ([`Paste::group`]). False when it failed at once.
+pub(crate) fn features(app: &mut SolveApp, foreign: Option<Arc<ForeignCopy>>, params: Value, group: Option<Value>) -> bool {
+    let copied = Box::new(app.session.copied_features());
+    start(app, FEATURES, vec![(crate::operations::serial(), params)], What::Features { copied, foreign }, Vec::new(), group)
+}
+
+fn start(app: &mut SolveApp, id: &str, asked: Vec<(u64, Value)>, what: What, into: Vec<u64>, group: Option<Value>) -> bool {
     forget_dropped(app);
     let waiting = asked.iter().map(|(serial, _)| *serial).collect();
-    app.pastes.push(Paste { waiting, what, into, made: Vec::new(), notices: Vec::new(), group: None });
+    app.pastes.push(Paste { waiting, what, into, made: Vec::new(), notices: Vec::new(), group });
     // The window waits a moment for the first copy alone. A small part is done within that moment, and
     // waited for one after another, 240 of them held the window for 11 s. Those that wait their turn
     // are waited for as any command is, those done within that moment together in one frame
@@ -117,10 +134,21 @@ fn at(app: &SolveApp, serial: u64) -> Option<usize> {
 }
 
 /// Before the operation `serial` starts, or starts again for a design changed meanwhile: what it
-/// pastes is what was copied when it was asked for.
-pub(crate) fn prepare(app: &mut SolveApp, serial: u64) {
-    if let Some(Paste { what: What::Foreign(copy), .. }) = at(app, serial).and_then(|at| app.pastes.get(at)) {
-        app.session.foreign_copy = Some(copy.clone());
+/// pastes is what was copied when it was asked for. The features this design has copied by now, to
+/// put back once it has started: the next Paste pastes those.
+pub(crate) fn prepare(app: &mut SolveApp, serial: u64) -> Option<CopiedFeatures> {
+    match &at(app, serial).and_then(|at| app.pastes.get(at))?.what {
+        What::Here { .. } => None,
+        What::Foreign(copy) => {
+            app.session.foreign_copy = Some(copy.clone());
+            None
+        }
+        What::Features { copied, foreign } => {
+            if foreign.is_some() {
+                app.session.foreign_copy.clone_from(foreign);
+            }
+            Some(app.session.replace_copied_features((**copied).clone()))
+        }
     }
 }
 
@@ -157,6 +185,13 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
         }
         return;
     };
+    if matches!(paste.what, What::Features { .. }) {
+        // What it left out is said already, as after any other command.
+        if let Some(group) = paste.group {
+            sketches_into_group(app, out, group);
+        }
+        return;
+    }
     paste.waiting.retain(|waiting| *waiting != serial);
     if let What::Here { coming, pasted } = &mut paste.what {
         pasted.extend(coming.extract_if(.., |(of, _)| *of == serial).map(|(_, name)| name));
@@ -168,6 +203,33 @@ pub(crate) fn finished(app: &mut SolveApp, serial: u64, result: &Result<Value, S
     } else {
         app.pastes.insert(at, paste);
     }
+}
+
+/// The sketches among the features pasted (`out`, the command's reply) go into the browser group.
+fn sketches_into_group(app: &mut SolveApp, out: &Value, mut group: Value) {
+    let pasted = out.get("pasted").and_then(Value::as_array).into_iter().flatten().filter_map(|made| made.get("id").and_then(Value::as_u64));
+    let sketches: Vec<_> = pasted
+        .filter_map(|id| app.session.doc.feature(id))
+        .filter(|made| matches!(made.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. }))
+        .map(|made| (made.id.to_string(), made.name.clone()))
+        .collect();
+    if sketches.is_empty() {
+        return;
+    }
+    let (ids, names): (Vec<String>, Vec<String>) = sketches.into_iter().unzip();
+    group["items"] = json!(ids);
+    if let Err(why) = app.run("browser.move", group) {
+        // The group went while the paste computed: the sketches are in, outside it.
+        let said = not_into_group(&format!("Pasted {}", names.join(", ")), &why);
+        app.set_status(said, true);
+    }
+}
+
+/// `done`, but not into the browser group, and `why`.
+fn not_into_group(done: &str, why: &str) -> String {
+    let done = crate::i18n::tr_diagnostic(done);
+    let why = crate::friendly_error("browser.move", why);
+    tr!("clipboard.not_into_group", done = &done, why = &why)
 }
 
 /// Forget the pastes whose computation was dropped (Cancel), and say what [`dropped`] has to say.
@@ -227,6 +289,8 @@ impl Paste {
         match &self.what {
             What::Here { pasted, .. } => format!("Pasted a new copy of {}", pasted.join(", ")),
             What::Foreign(copy) if bodies.is_empty() => format!("Pasted independent copies of the components copied in {}", copy.design),
+            // Said by the command itself.
+            What::Features { .. } => String::new(),
             What::Foreign(_) => format!("Pasted {} as imported bodies (without their history)", bodies.join(", ")),
         }
     }
@@ -251,9 +315,7 @@ impl Paste {
             group["items"] = json!(bodies);
             if let Err(why) = app.run("browser.move", group) {
                 // The group went while the paste computed: the bodies are in, outside it.
-                let done = crate::i18n::tr_diagnostic(&self.done());
-                let why = crate::friendly_error("browser.move", &why);
-                return (tr!("clipboard.not_into_group", done = &done, why = &why), true);
+                return (not_into_group(&self.done(), &why), true);
             }
         }
         (self.said(), false)
