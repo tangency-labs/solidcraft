@@ -234,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
-        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place; an axis, direction, origin or translation equal to the saved one, in the component's coordinates as timeline.inspect prints it, is kept as saved, any other is read as the command reads it), world?: bool (default false: true reads every one in the world, also where it matches the saved numbers) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), failing?: [{feature, error}] lists later features that worked before the edit and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, warning? (also says which values were kept as saved, or read in the world within 1e-9 of the saved ones, where the two readings differ)"),
+        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place; an axis, direction, origin or translation equal to the saved one, in the component's coordinates as timeline.inspect prints it, is kept as saved, any other is read as the command reads it), world?: bool (default false: true reads every one in the world, also where it matches the saved numbers) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), failing?: [{feature, error}] lists later features that worked before the edit and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, warning? (also says which values were kept as saved, or read in the world within 1e-9 of the saved ones, where the two readings differ), notice?: {message, contact, action} (a join kept pieces that only touch as separate bodies: why, and the command that makes them one body)"),
     CommandSpec::new("timeline.dependents", "Feature Dependents", crate::checked!("timeline.dependents", dependents))
         .icon("graph")
         .noundo()
@@ -260,7 +260,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
          expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a hole's `clearance: null` (or a `thread` given) drops its bolt record: a hole that followed a bolt parameter keeps the size it has now, and a recess its screw head sized is cut at its field's size, without the allowance, as taking the head off in Edit Hole does; a size given (`diameter`, `hole.cb_diameter`, `far.cb_diameter`) is the hole's own, even at the text it had; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
-         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors",
+         failing?: [{feature, error}] lists features that worked before the change and now fail, failing_joints?: [{joint, name, why}] lists the joints and mates that solved before and cannot now, as joint.solve lists them in errors, \
+         notice?: {message, contact, action} (a join kept pieces that only touch as separate bodies: why, and the command that makes them one body)",
     ),
     CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
         .icon("fillet")
@@ -282,6 +283,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
+         notice?: {message, contact, action} (a join kept pieces that only touch as separate bodies: why, and the command that makes them one body), \
          report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm), \
          created_bodies?, changed_bodies?, removed_bodies? (the bodies the feature made, changed and removed, from the model just before and \
          just after it; left out when the feature is rolled back, suppressed or fails); \
@@ -2790,6 +2792,7 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(|r| r.info_note(&s.doc)),
+        notice: super::features::kept_separate_notice(s, f.id),
         report: feature_report(s, &f.kind, f.id),
         created_bodies,
         changed_bodies,
@@ -3971,6 +3974,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 restored: 0,
                 failing: Vec::new(),
                 note,
+                notice: None,
                 failing_joints: Vec::new(),
                 param_warnings: Vec::new(),
             },
@@ -3999,6 +4003,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             failing: super::newly_failing_features(s, &worked),
             note: note(s),
             failing_joints: Vec::new(),
+            notice: super::features::kept_separate_notice(s, id),
             param_warnings: Vec::new(),
         },
     )
@@ -8246,6 +8251,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         failing: super::newly_failing_features(s, &worked),
         warning,
         note,
+        notice: if rolled_back { None } else { super::features::kept_separate_notice(s, id) },
         // The ends an Endplate Connector's constructor left out, and why.
         left_out: r.get("left_out").and_then(|l| serde_json::from_value(l.clone()).ok()).unwrap_or_default(),
         failing_joints: Vec::new(),

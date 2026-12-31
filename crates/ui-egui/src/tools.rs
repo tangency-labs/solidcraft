@@ -71,8 +71,20 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.section.curves",
+            reason: "a query for scripts and agents: it returns the cut's curves, and has no button or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "browser.name_order",
             reason: "sorts Browser rows using the placement path and direction supplied by the menu",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "browser.see_through",
+            reason: "switches how the selected parts are drawn",
         })
     },
     || {
