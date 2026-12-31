@@ -353,7 +353,7 @@ fn follow_bodies(s: &mut Session, before: &Document, copies: &CopiesBefore) -> W
         };
         s.copies_made.insert(id, now);
     }
-    let deleted = copies.iter().filter(|(id, _)| doc.feature(**id).is_none());
+    let deleted = copies.iter().filter(|(id, _)| doc.feature(**id).is_none() && !before.feature(**id).is_some_and(Feature::repeats_features));
     let mut gone: BTreeSet<String> = deleted.flat_map(|(_, (was, _))| was.iter().flat_map(|was| was.keys().cloned())).collect();
     // (each with all its copies and those of them that were there)
     let mut made: Vec<(&Feature, Pairs, BTreeSet<String>)> = Vec::new();
@@ -373,7 +373,10 @@ fn follow_bodies(s: &mut Session, before: &Document, copies: &CopiesBefore) -> W
         if f.suppressed || !s.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale) {
             continue;
         }
-        let known = super::copy_sources_of(s, Some(f.id), &f.kind).and_then(|sources| super::copy_pairs_for(s, f.id, &sources));
+        // (copies of features are numbered anew when there are more or fewer: the name of an old one may be another's now, so
+        // which are new is told by where they are)
+        let sources = super::copy_sources_of(s, Some(f.id), &f.kind).filter(|_| !f.repeats_features());
+        let known = sources.and_then(|sources| super::copy_pairs_for(s, f.id, &sources));
         let Some(pairs) = known else {
             if let Some(was) = before.feature(f.id) {
                 follow_renamed(s, was, f);
