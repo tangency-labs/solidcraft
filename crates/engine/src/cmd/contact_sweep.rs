@@ -566,15 +566,19 @@ fn placed_otherwise(p: &Mat, q: &Mat) -> bool {
 /// Whether frames `to` place two bodies as `from` did but for one rigid motion of both: neither
 /// moved, or one carries the other (a carriage and the screws in it). How deep the two pass into
 /// each other, and the volume they share, are then the same. Compared with the tolerance of
-/// [`placed_otherwise`]; `false` when it can't be told.
-fn carried_together(from: (&Mat, &Mat), to: (&Mat, &Mat)) -> bool {
+/// [`placed_otherwise`], and by where the second body, in the box `local` of its own frame, stands
+/// seen from the first: no corner of it more than 1e-6 mm away, as a turn too small for the frames'
+/// numbers to tell moves what is far from the frame's origin. `false` when it can't be told.
+fn carried_together(from: (&Mat, &Mat), to: (&Mat, &Mat), local: &Aabb3) -> bool {
     if same_bits(from.0, to.0) && same_bits(from.1, to.1) {
         return true;
     }
     let (Some(a_from), Some(a_to)) = (mat_inverse(from.0), mat_inverse(to.0)) else { return false };
     let finite = |m: &Mat| m.iter().flatten().all(|v| v.is_finite());
     let (p, q) = (mat_mul(&a_from, from.1), mat_mul(&a_to, to.1));
-    finite(&p) && finite(&q) && !placed_otherwise(&p, &q) && solidcraft_kernel::affine::is_rigid(&mat_mul(to.0, &a_from), 1e-9, 1e-9)
+    // The furthest any point of the box moves is how far one of its corners does.
+    let stays = || box_corners(*local).into_iter().all(|corner| apply_point(&p, corner).dist(apply_point(&q, corner)) <= 1e-6);
+    finite(&p) && finite(&q) && !placed_otherwise(&p, &q) && stays() && solidcraft_kernel::affine::is_rigid(&mat_mul(to.0, &a_from), 1e-9, 1e-9)
 }
 
 /// Where the bodies of a contact geometry reach at the two ends of a drive: the box around them all, around
@@ -959,12 +963,18 @@ pub(super) fn intersection_volume(
 /// around them. One implementation for the checks that prefilter pairs by exact boxes apart.
 pub(super) fn world_box(local: Aabb3, frame: &Mat) -> Aabb3 {
     let mut world = Aabb3::EMPTY;
-    for c in 0..8 {
-        let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
-        let corner = Vec3::new(pick(1, local.min.x, local.max.x), pick(2, local.min.y, local.max.y), pick(4, local.min.z, local.max.z));
-        world.add(solidcraft_doc::apply_point(frame, corner));
+    for corner in box_corners(local) {
+        world.add(apply_point(frame, corner));
     }
     world
+}
+
+/// The eight corners of a box.
+fn box_corners(b: Aabb3) -> [Vec3; 8] {
+    std::array::from_fn(|c| {
+        let pick = |bit: usize, lo: f64, hi: f64| if c & bit == 0 { lo } else { hi };
+        Vec3::new(pick(1, b.min.x, b.max.x), pick(2, b.min.y, b.max.y), pick(4, b.min.z, b.max.z))
+    })
 }
 
 /// Where a body stands in the world of `doc`: the occurrences of its path, one after the other,
@@ -1910,8 +1920,11 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        let known =
-            self.shared.try_borrow().ok().and_then(|m| m.get(&(ia, ib)).filter(|(xa, xb, _)| carried_together((xa, xb), (&fa, &fb))).map(|k| k.2));
+        let known = self
+            .shared
+            .try_borrow()
+            .ok()
+            .and_then(|m| m.get(&(ia, ib)).filter(|(xa, xb, _)| carried_together((xa, xb), (&fa, &fb), &bb.exact_box)).map(|k| k.2));
         if let Some(volume) = known {
             return Ok(volume);
         }
@@ -1928,16 +1941,26 @@ impl ContactGeometry {
     /// Bracket the depth of the bodies of pair `i` in the given placement. A pair whose bodies
     /// stand to each other as they stood when it was last measured ([`carried_together`]) is
     /// answered as it was then (two parts held still while another moves, or a part and the one
-    /// that carries it): its work is counted all the same.
+    /// that carries it), and the work that took is counted again. Not where the boxes of the two, as
+    /// they stand now, are apart or overlap by no more than the tolerance: the kernel tells such a
+    /// pair by its boxes, for no work, so it is asked.
     fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
             return Err(limit("invalid contact geometry pair"));
         };
         let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
+        let searched = || {
+            let (xa, xb) = (world_box(ba.exact_box, fa), world_box(bb.exact_box, fb));
+            xa.meets(&xb) && xa.may_penetrate(&xb, tol)
+        };
+        // One told by its boxes says nothing of the work where the boxes overlap: used only as it stood.
+        let as_it_stood = |xa: &Mat, xb: &Mat, cost: usize| {
+            (same_bits(xa, fa) && same_bits(xb, fb)) || (cost > 0 && carried_together((xa, xb), (fa, fb), &bb.exact_box) && searched())
+        };
         if let Some((depth, cost)) = self.measured.try_borrow().ok().and_then(|m| {
             m.get(&(*a, *b))
-                .filter(|(xa, xb, depth, _)| depth.tolerance.to_bits() == tol.to_bits() && carried_together((xa, xb), (fa, fb)))
+                .filter(|(xa, xb, depth, cost)| depth.tolerance.to_bits() == tol.to_bits() && as_it_stood(xa, xb, *cost))
                 .map(|k| (k.2, k.3))
         }) {
             if cost > budget.saturating_sub(*work) {
@@ -1964,7 +1987,11 @@ impl ContactGeometry {
             }
             _ => return Err(limit("unsupported contact depth result")),
         };
-        if let Ok(mut m) = self.measured.try_borrow_mut() {
+        // A pair told by its boxes does not push out the measure of one that took work: carried back
+        // to where the boxes overlap, it is answered by that.
+        if let Ok(mut m) = self.measured.try_borrow_mut()
+            && (cost > 0 || m.get(&(*a, *b)).is_none_or(|kept| kept.3 == 0))
+        {
             m.insert((*a, *b), (*fa, *fb, depth, cost));
         }
         Ok(depth)

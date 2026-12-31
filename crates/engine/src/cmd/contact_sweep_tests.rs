@@ -1557,36 +1557,80 @@ fn a_pair_carried_together_is_measured_once() {
     run(&mut s, "contact.create", json!({"occurrences": ["Table", "Post"]}));
     let g = ContactGeometry::new(&s).unwrap();
     run(&mut s, "contact.enable_sets", json!({"enabled": false}));
-    let check = |s: &Session, volume: f64, what: &str| {
-        let new = g.hits(s, &mut 0, usize::MAX, true).unwrap();
-        let old = uncached(&g, |fresh| fresh.hits(s, &mut 0, usize::MAX, true)).unwrap();
-        assert_eq!((new.0.len(), new.1), (old.0.len(), old.1), "{what}");
-        assert_eq!(new.0.len(), usize::from(volume > 0.0), "{what}");
-        assert!((g.pair_volume(0, &s.doc, &mut 9).unwrap() - volume).abs() < 1e-6, "{what}");
+    // The post, 10 mm square, stands `deep` mm in the table. The work of the answer, and of a fresh one.
+    let check = |s: &Session, deep: f64, what: &str| {
+        let (mut work, mut fresh_work) = (0, 0);
+        let new = g.hits(s, &mut work, usize::MAX, true).unwrap();
+        let old = uncached(&g, |fresh| fresh.hits(s, &mut fresh_work, usize::MAX, true)).unwrap();
+        assert_eq!((new.0.len(), new.1), (1, true), "{what}");
+        assert_eq!((old.0.len(), old.1), (1, true), "{what}, fresh");
+        for found in [&new.0[0], &old.0[0]] {
+            assert!((found.2 - deep).abs() < 0.05, "{what}: {} mm deep, not {deep}", found.2);
+        }
+        assert!((g.pair_volume(0, &s.doc, &mut 9).unwrap() - 100.0 * deep).abs() < 1e-6, "{what}");
+        (work, fresh_work)
     };
     let intersected = || INTERSECTED.with(Cell::get);
     let (depths, volumes) = (measured(), intersected());
-    for k in 0..12 {
+    let (first, fresh) = check(&s, 5.0, "at the start");
+    assert!(first > 0 && first == fresh, "{first} and {fresh}");
+    for k in 1..12 {
         run(&mut s, "joint.drive", json!({"joint": "Turn", "value": format!("{} deg", 17 * k)}));
-        check(&s, 500.0, &format!("turned {k} times"));
+        assert_eq!(check(&s, 5.0, &format!("turned {k} times")).0, first, "the work of the first measure, turned {k} times");
     }
     assert_eq!((measured() - depths, intersected() - volumes), (1, 1), "carried");
     let (depths, volumes) = (measured(), intersected());
     for lift in [1.0, 2.0, 3.0] {
         run(&mut s, "joint.drive", json!({"joint": "Lift", "value": lift}));
-        check(&s, 100.0 * (5.0 - lift), &format!("lifted {lift}"));
+        let (work, fresh) = check(&s, 5.0 - lift, &format!("lifted {lift}"));
+        assert_eq!(work, fresh, "lifted {lift}");
     }
     assert_eq!((measured() - depths, intersected() - volumes), (3, 3), "lifted");
 }
 
+/// Two blocks 1 mm apart on a turning table: turned by 45 degrees their boxes overlap and the pair is
+/// measured, along the axes the boxes tell it. That takes no work, whatever the measure did, and does
+/// not lose the measure.
+#[test]
+fn a_carried_pair_is_charged_nothing_where_its_boxes_tell_it() {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([-100.0, -100.0, -20.0], [100.0, 100.0, -10.0], "new")]);
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base", "grounded": true}));
+    part(&mut s, "Left", &[block([0.0, 0.0, 0.0], [10.0, 10.0, 10.0], "new")]);
+    part(&mut s, "Right", &[block([11.0, 0.0, 0.0], [21.0, 10.0, 10.0], "new")]);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Base", "b": "Left", "at": at, "name": "Turn"}));
+    run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Left", "b": "Right", "name": "Held"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Left", "Right"]}));
+    let g = ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    let before = measured();
+    let mut works = Vec::new();
+    for deg in [0, 45, 0, 45, 0] {
+        run(&mut s, "joint.drive", json!({"joint": "Turn", "value": format!("{deg} deg")}));
+        let (mut work, mut fresh_work) = (0, 0);
+        assert!(g.hits(&s, &mut work, usize::MAX, true).unwrap().0.is_empty(), "{deg}");
+        uncached(&g, |fresh| fresh.hits(&s, &mut fresh_work, usize::MAX, true)).unwrap();
+        assert_eq!(work, fresh_work, "{deg}");
+        // With no work left, it is refused only where a fresh one is.
+        assert_eq!(g.hits(&s, &mut 0, 0, true).is_ok(), deg == 0, "{deg}");
+        works.push(work);
+    }
+    assert!(works[1] > 0);
+    assert_eq!(works, [0, works[1], 0, works[1], 0]);
+    assert_eq!(measured() - before, 1);
+}
+
 /// Two frames count as carried together only for one rigid motion of both, never for a stretch, a
-/// move of one alone, or a number that is not finite.
+/// move of one alone, a turn that moves what is far from the origin, or a number that is not finite.
 #[test]
 fn only_one_rigid_motion_of_both_carries_a_pair() {
     let turn = |deg: f64, at: [f64; 3]| solidcraft_kernel::affine::rotation(at, [1.0, 2.0, 3.0], deg.to_radians()).unwrap();
     let (a, b) = (turn(20.0, [5.0, 0.0, 0.0]), turn(-70.0, [0.0, 300.0, 9.0]));
     let by = |m: &Mat| (mat_mul(m, &a), mat_mul(m, &b));
-    let carried = |to: &(Mat, Mat)| super::carried_together((&a, &b), (&to.0, &to.1));
+    let cube = |at: f64| Aabb3 { min: Vec3::new(at, 0.0, 0.0), max: Vec3::new(at + 10.0, 10.0, 10.0) };
+    let near = cube(0.0);
+    let carried = |to: &(Mat, Mat)| super::carried_together((&a, &b), (&to.0, &to.1), &near);
     assert!(carried(&(a, b)));
     assert!(carried(&by(&turn(133.0, [400.0, -20.0, 7.0]))));
     let mut stretch = IDENTITY;
@@ -1595,11 +1639,15 @@ fn only_one_rigid_motion_of_both_carries_a_pair() {
     let mut off = b;
     off[3][0] += 1e-6;
     assert!(!carried(&(a, off)));
+    // 5e-10 of a radian: 5e-9 mm at 10 mm from the origin, 0.05 mm at 1e8 mm.
+    let turned = mat_mul(&b, &solidcraft_kernel::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], 5e-10).unwrap());
+    assert!(carried(&(a, turned)));
+    assert!(!super::carried_together((&a, &b), (&a, &turned), &cube(1e8)));
     for bad in [f64::NAN, f64::INFINITY, 1e300] {
         let mut m = b;
         m[3][1] = bad;
         assert!(!carried(&(a, m)), "{bad}");
-        assert!(!super::carried_together((&a, &m), (&by(&turn(9.0, [0.0; 3])).0, &m)), "{bad}");
+        assert!(!super::carried_together((&a, &m), (&by(&turn(9.0, [0.0; 3])).0, &m), &near), "{bad}");
     }
 }
 
