@@ -221,11 +221,17 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
             unsupported(format!("{} is closed: Tangent or Curvature continuity on a closed curve; set it to Position", label(curve)))
         }
         R::ConditionsBothWays => unsupported("continuity conditions on curves of both directions with fewer than two curves in one of them".into()),
-        R::CurvatureBothWays => unsupported("curvature (G2) continuity on curves of both directions; use Tangent there".into()),
-        R::CreasedCorner { u: uc, v: vc, degrees } => invalid(format!(
-            "the faces along {} and {} meet at {degrees:.2}° where the two curves cross: no surface is tangent to both faces there; set one of the two curves to Position",
+        R::CreasedCorner { u: uc, v: vc, at, degrees } => invalid(format!(
+            "the faces along {} and {} meet at {degrees:.2}° where the two curves cross, at {}: no surface is tangent to both faces there; set one of the two curves to Position",
             label(uc),
-            label(vc)
+            label(vc),
+            point_text(Vec3::from(at))
+        )),
+        R::CornerBends { u: uc, v: vc, at, difference } => invalid(format!(
+            "the faces along {} and {} bend differently where the two curves cross, at {}: their curvatures differ by up to {difference:.5} /mm there, and no surface has both; set one of the two curves to Tangent",
+            label(uc),
+            label(vc),
+            point_text(Vec3::from(at))
         )),
         R::CornerNotFitted { u: uc, v: vc, off } => unsupported(format!(
             "the surface where {} and {} meet (off by {off:.2e} at the best fit) can't be fitted closely enough: their faces bend too differently there",
@@ -323,8 +329,8 @@ fn edge_chain(body: &Body, at: &[Vec3]) -> Result<crate::surfaces::Chain> {
 /// of edges) are rings round a tube: the surface is closed round them, its face on one seam edge
 /// (the first curve across); closed curves both ways, a direction of closed and open curves, and
 /// continuity on a closed curve are refused (#34061). Conditions on curves of both directions
-/// need two curves each way and G1 only, and are refused where the two faces at a corner have
-/// no common tangent plane.
+/// need two curves each way, and are refused where the two faces at a corner have no common
+/// tangent plane or, with G2 on both, bend differently there (#40199).
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
     boundary_surface_noted(u, v).map(|(body, _)| body)
 }
@@ -335,6 +341,26 @@ fn side_note(n: SideNote, u: &[BoundaryCurve], v: &[BoundaryCurve]) -> BoundaryN
         SideNote::Eased { curve, strength } => BoundaryNote::Eased { label: label_of(curve, u, v), strength },
         SideNote::TurnsBack { curve } => BoundaryNote::TurnsBack { label: label_of(curve, u, v) },
     }
+}
+
+/// How the surface `made` (a boundary surface through `curve`, or the body it was joined into)
+/// meets the faces beside `curve`'s edges, edge by edge along its chain and between the surface's
+/// corners, which the edges may run past: the gap, the angle and
+/// the curvature difference, measured as `inspect.continuity` measures a seam (#40199). `None` for
+/// a curve that is no chain of edges, which has no face beside it.
+pub fn boundary_side_seams(
+    made: &Body,
+    curve: &BoundaryCurve,
+    samples: usize,
+    tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    let CurveSource::Edges { body, at } = &curve.source else { return Ok(None) };
+    body.require_brep("continuity")?;
+    made.require_brep("continuity")?;
+    crate::guard("continuity", || {
+        let chain: Vec<usize> = edge_chain(body, at)?.into_iter().map(|(edge, _)| edge).collect();
+        crate::continuity::seams_beside(body, &chain, made, samples, tolerances).map(Some)
+    })
 }
 
 /// [`boundary_surface`] with what a caller may want to say of the surface that was built
@@ -758,7 +784,7 @@ fn between_vertices<'c>(
 
 /// The parameter in `[t0, t1]` where the distance `d` is least: golden-section search beside the
 /// nearest of 256 samples, or the end itself where that is as near.
-fn nearest_parameter(d: impl Fn(f64) -> f64, [t0, t1]: [f64; 2]) -> f64 {
+pub(crate) fn nearest_parameter(d: impl Fn(f64) -> f64, [t0, t1]: [f64; 2]) -> f64 {
     const SAMPLES: usize = 256;
     let at = |i: usize| t0 + (t1 - t0) * i as f64 / SAMPLES as f64;
     let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b)))).unwrap_or(0);
