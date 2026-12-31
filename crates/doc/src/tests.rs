@@ -10648,6 +10648,79 @@ fn partial_model_cache_keeps_valid_features_around_an_error_and_reproduces_it() 
     assert!(all_bad_model.saved(&all_bad).is_none());
 }
 
+/// #37085: a saved model without room for every state opens by evaluating only the features whose
+/// state it left out, also after a failing feature. The failure it kept stands, and so do the
+/// features after it: they were all rebuilt, so one failing feature cost a large design its whole
+/// saved model at every open.
+#[test]
+fn a_saved_failure_does_not_rebuild_the_features_after_it_when_another_state_was_left_out() {
+    let failing = |doc: &mut Document, component: u64, name: &str| {
+        let kind =
+            serde_json::json!({"type": "box", "corner": [50.0, 0.0, 0.0], "length": "0", "width": "10", "height": "10", "operation": "new_body"});
+        add_in(doc, component, name, kind);
+        doc.find_feature(name).unwrap().id
+    };
+    let mut doc = Document::new("Failure in a thinned cache");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    boxed(&mut doc, part, "First", 0.0, &["FirstBody"]);
+    boxed(&mut doc, 0, "Second", 100.0, &["SecondBody"]);
+    let broken = failing(&mut doc, 0, "Broken");
+    boxed(&mut doc, part, "Third", 200.0, &["ThirdBody"]);
+    let broken_later = failing(&mut doc, part, "BrokenLater");
+    boxed(&mut doc, 0, "Fourth", 300.0, &["FourthBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let saved = model.saved(&doc).expect("saved model");
+    let without = |at: usize, keys: &[&str]| {
+        let mut thinned = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        let record = thinned.records["features"][at].as_object_mut().unwrap();
+        for key in keys {
+            record.remove(*key).unwrap();
+        }
+        thinned
+    };
+    for (at, f) in doc.features.iter().enumerate() {
+        // A failure left out whole is how a refusal that lists its faces is saved.
+        let failed = f.id == broken || f.id == broken_later;
+        let thinned = without(at, if failed { &["state", "error"] } else { &["state"] });
+        let mut opened = Model::adopt(&doc, &thinned).unwrap();
+        assert_eq!(opened.last_recomputed, 1, "only `{}` was left out", f.name);
+        for id in [broken, broken_later] {
+            assert_eq!(opened.result(id).unwrap().error, model.result(id).unwrap().error, "without `{}`", f.name);
+        }
+        same_as_opened(&opened, &doc, &format!("opened without the state of `{}`", f.name));
+        opened.evaluate(&doc);
+        assert_eq!(opened.last_recomputed, 0, "the next evaluation finds every result, without `{}`", f.name);
+    }
+}
+
+/// A failure taken from a saved model that left another state out still follows the names its
+/// error quotes: renaming the component it names evaluates the feature again (#37085).
+#[test]
+fn a_saved_failure_naming_a_component_follows_its_rename_after_a_thinned_open() {
+    let mut doc = Document::new("Renamed after opening");
+    let plate = doc.add_component(Some("OldName"), 0).unwrap();
+    let cutter = doc.add_component(Some("Cutter"), 0).unwrap();
+    boxed(&mut doc, plate, "Plate", 0.0, &["PlateBody"]);
+    // Its component has no body, so the refusal names the component of the body it overlaps.
+    let kind = serde_json::json!({"type": "box", "corner": [2.0, 2.0, 0.0], "length": "4", "width": "4", "height": "10", "operation": "cut"});
+    add_in(&mut doc, cutter, "MissCut", kind);
+    let cut = doc.find_feature("MissCut").unwrap().id;
+    boxed(&mut doc, 0, "After", 100.0, &["AfterBody"]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let error = |m: &Model| m.result(cut).unwrap().error.clone().unwrap_or_default();
+    assert!(error(&model).contains("OldName"), "{}", error(&model));
+    let mut thinned = model.saved(&doc).expect("saved model");
+    thinned.records["features"][0].as_object_mut().unwrap().remove("state");
+    let mut opened = Model::adopt(&doc, &thinned).unwrap();
+    assert_eq!((opened.last_recomputed, error(&opened)), (1, error(&model)));
+    doc.components.iter_mut().find(|c| c.id == plate).unwrap().name = "NewName".into();
+    opened.evaluate(&doc);
+    assert!(error(&opened).contains("NewName"), "{}", error(&opened));
+    same_as_opened(&opened, &doc, "renamed after opening");
+}
+
 /// The vertices of the only body of `doc`, sorted, as exact boundary points.
 fn box_vertices(doc: &Document) -> Vec<[f64; 3]> {
     let mut model = Model::new();
