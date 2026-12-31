@@ -653,7 +653,7 @@ pub trait Seg2Geom {
     /// just inside the segment, so it is defined at both ends.
     fn bends_away_from(&self, t: f64, p: Vec2) -> bool {
         const STEP: f64 = 1e-3;
-        let m = t.max(STEP).min(1.0 - STEP);
+        let m = STEP + t * (1.0 - 2.0 * STEP);
         let chord_middle = (self.point_at(m - STEP) + self.point_at(m + STEP)) * 0.5;
         (chord_middle - self.point_at(m)).dot(p - self.point_at(t)) < 0.0
     }
