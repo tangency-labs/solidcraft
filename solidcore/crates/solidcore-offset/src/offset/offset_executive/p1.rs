@@ -1604,8 +1604,8 @@ impl OffsetExecutive {
         self.moved_whole = true;
     }
 
-    /// A thread's flanks are carried as nets: their reach is asked no farther than they are large
-    /// ([`super::reach::EdgeBounds::keep_near`]).
+    /// A thread's flanks are carried as nets: their reach is asked no farther than a few times
+    /// their size ([`super::reach::EdgeBounds::keep_near`]).
     pub(crate) fn set_carried_flanks(&mut self) {
         self.edge_bounds.keep_near();
     }

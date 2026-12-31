@@ -5519,10 +5519,15 @@ pub struct EdgeBounds {
     covered_vertices: BTreeSet<crate::topology::VertexId>,
     /// The one edge to bound, where the bounds are found ahead ([`Self::of_edge`]).
     only: Option<crate::topology::EdgeId>,
-    /// Whether a moved net's meeting farther away than the net is large is given up
+    /// Whether a moved net's meeting much farther away than the net is large is given up
     /// ([`Self::keep_near`]).
     near: bool,
 }
+
+/// How many times its own size a carried net may reach ([`EdgeBounds::keep_near`]). A flank of an
+/// M20 hole moved back by half its move reaches 1.15 times; those that meet nothing near by pass
+/// every size, over 800 times when they were stopped.
+const FARTHEST: f64 = 4.0;
 
 impl EdgeBounds {
     /// Forgets every bound and every covered edge and vertex.
@@ -5532,9 +5537,9 @@ impl EdgeBounds {
         self.covered_vertices.clear();
     }
 
-    /// Gives up a moved net's reach once it is longer than the net is large. Past its sides a
-    /// net's end spans are continued: a thread's flank carried past the thread's end met the
-    /// end's plane 137 m away, and the reach took minutes to bound.
+    /// Gives up a moved net's reach once it is [`FARTHEST`] times as long as the net is large.
+    /// Past its sides a net's end spans are continued: a thread's flank carried past the thread's
+    /// end met the end's plane 137 m away, and the reach took minutes to bound.
     pub(crate) fn keep_near(&mut self) {
         self.near = true;
     }
@@ -7038,7 +7043,7 @@ pub fn local_extension_reach_across(
             };
             // how far a moved net may reach ([`EdgeBounds::keep_near`])
             let near = bounds.near && net_moved;
-            let farthest = |net: &net::Net| if near { net.size() } else { f64::INFINITY };
+            let farthest = |net: &net::Net| if near { FARTHEST * net.size() } else { f64::INFINITY };
             let near_enough = |found: PieceBound, farthest: f64| match found {
                 PieceBound::Value { lower, .. } if lower > farthest => Err(uncertified()),
                 found => Ok(found),
