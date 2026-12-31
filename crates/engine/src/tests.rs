@@ -4725,6 +4725,7 @@ mod weld_tests {
         /// The folder is in the file too with the bodies named (usages: Welds, Fillet; 2) and with a product per body (those,
         /// and Plate, Stem and the bead; 5). Bodies named in a design with components keep them (#31156): Plate, Stem, Welds,
         /// Fillet and the weld's own (5). The bead alone is one plain part, in its own component where it has one (1).
+        /// The same with the lengths in inches.
         #[test]
         fn named_bodies_and_products_keep_the_weld_folder_in_step_w961() {
             let dir = tempfile::tempdir().unwrap();
@@ -4739,6 +4740,8 @@ mod weld_tests {
                 for (what, params, usages) in [
                     ("named", json!({"bodies": all}), named),
                     ("products", json!({"structure": "products"}), 2 + all.len()),
+                    ("named, in inches", json!({"bodies": all, "units": "in"}), named),
+                    ("products, in inches", json!({"structure": "products", "units": "in"}), 2 + all.len()),
                     ("alone", json!({"bodies": [bead]}), alone),
                 ] {
                     let mut params = params;
@@ -4748,6 +4751,9 @@ mod weld_tests {
                     let found = text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count();
                     if found != usages || (what != "alone") != text.contains("'Welds'") {
                         wrong.push(format!("{how}, {what}: {found} usages in the file, not {usages}"));
+                    }
+                    if what.ends_with("inches") != text.contains("CONVERSION_BASED_UNIT('INCH'") {
+                        wrong.push(format!("{how}, {what}: the file's length unit"));
                     }
                 }
             }
