@@ -929,6 +929,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   through both ends of that edge, the edge is the line on one round between them, taken only where
   it is proved to lie on the other within the tolerance (`line_on_both_fillets`). Test:
   `blend_crossing.rs` `rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round`.
+  The same line ends a blend on a side face it all but touches: a chamfer round a rim that meets an
+  older chamfer of its own size, or of one a rounding error away. There a rail's end placed to the
+  tolerance `t` can lie `sqrt(2 r t)` along the rim (`r` its radius) from the curve the intersector
+  finds (`side_face_intersection`). Test: `blend_chamfer_corner.rs`
+  `a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1591,6 +1596,15 @@ are narrower than it. With no crease this is the plain chamfer, and it changes c
 the crease's turn. Where the flat meets the plane of the face beyond before the crease (in a corner
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
+
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
 
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is

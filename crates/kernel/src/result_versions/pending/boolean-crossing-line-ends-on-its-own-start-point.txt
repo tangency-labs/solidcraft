@@ -1,0 +1,1 @@
+boolean: a crossing line that ends beside another one's end, where the surfaces nearly touch, ends at the nearest start point, where it could end on the other line's (#38419)
