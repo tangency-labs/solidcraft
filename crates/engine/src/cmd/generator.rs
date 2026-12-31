@@ -394,7 +394,7 @@ fn check_example(g: &Package, e: &crate::generator::package::Example) -> Generat
             if let Some(want) = e.volume_mm3 {
                 match made.volume_mm3 {
                     Some(got) if close(got, want, 1e-6, 0.0) => {}
-                    got => problems.push(format!("volume {got:?} mm3, expected {want}")),
+                    got => problems.push(format!("volume {got:?} mm³, expected {want}")),
                 }
             }
             if let Some(want) = e.bbox_mm {

@@ -5295,7 +5295,7 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
         Item::action("ui.straightenCanvas", "Straighten", "canvas").with(json!({ "canvas": id })).off_because(placed.clone()),
         Item::action("canvas.frame_sketch", "Frame Sketch", "canvas").with(json!({ "canvas": id })).off_because(placed),
         Item::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
-        Item::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
+        Item::action("ui.traceCanvasRegion", "Trace Region…", "canvas").with(json!({ "canvas": id })),
         Item::sep(),
         Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),

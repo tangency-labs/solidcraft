@@ -225,7 +225,7 @@ impl RoundMember {
     pub fn template(&self, end: End, seam: f64, tolerance: f64) -> Result<Unwrapped> {
         self.validate()?;
         if !seam.is_finite() || seam.abs() > 1e6 || !tolerance.is_finite() || !(0.001..=1.0).contains(&tolerance) {
-            return Err(invalid("seam must be a finite angle within +/-1e6 rad; tolerance must be 0.001..1 mm"));
+            return Err(invalid("seam must be a finite angle within ±1e6 rad; tolerance must be 0.001..1 mm"));
         }
         let t = self.terminal(end)?.ops();
         let cut = self.cuts.iter().find(|c| c.end == end).ok_or_else(|| invalid("this member end has no retained cope"))?;

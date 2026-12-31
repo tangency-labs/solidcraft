@@ -229,7 +229,7 @@ impl BodySetup {
         } else {
             let mut parts: Vec<String> = counts.iter().take(MAX_COUNTED_MEMBERS).map(|(name, n)| format!("{name}: {n}")).collect();
             if counts.len() > MAX_COUNTED_MEMBERS {
-                parts.push(format!("... (+{} more)", counts.len() - MAX_COUNTED_MEMBERS));
+                parts.push(format!("… (+{} more)", counts.len() - MAX_COUNTED_MEMBERS));
             }
             format!("{prefix}: {total} ({}), at most {MAX_BODIES}", parts.join(", "))
         };

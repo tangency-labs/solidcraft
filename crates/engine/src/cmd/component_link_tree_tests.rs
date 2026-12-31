@@ -3394,7 +3394,7 @@ fn a_plain_number_angle_is_named_as_radians_in_the_insert_reply() {
     let mut s = Session::default();
     let turned = run(&mut s, "component.insert_design", json!({"path": part, "axis": [0, 0, 1], "angle": 180}));
     let note = turned["angle_note"].as_str().unwrap_or_else(|| panic!("no angle_note: {turned}"));
-    assert!(note.contains("angle 180 was read as radians (10313.2403 deg)") && note.contains("\"180 deg\""), "{note}");
+    assert!(note.contains("angle 180 was read as radians (10313.2403°)") && note.contains("\"180 deg\""), "{note}");
     let id = turned["occurrence"].as_u64().unwrap();
     let placed = s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform;
     // cos(180 rad) = -0.59846...: still a turn of 180 radians, not half a turn.

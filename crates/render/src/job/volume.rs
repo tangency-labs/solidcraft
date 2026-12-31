@@ -33,7 +33,7 @@ impl HomogeneousVolume {
         {
             return Err(JobError::new(
                 ErrorCode::InvalidRequest,
-                "volume requires finite ordered world-mm bounds within +/-1e9, extents >=0.000001 mm, extinction 0..1000/mm, albedo 0..1 and anisotropy -0.95..0.95",
+                "volume requires finite ordered world-mm bounds within ±1e9, extents ≥ 0.000001 mm, extinction 0..1000/mm, albedo 0..1 and anisotropy -0.95..0.95",
             ));
         }
         Ok(())

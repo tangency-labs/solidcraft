@@ -907,7 +907,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
     d.op_auto.pending |= hold;
     let told = hold && d.op_auto.ok_waiting.is_some();
     if told && !state.jobs.told_waiting {
-        app.set_status("Placing the weld once its bead is ready...", false);
+        app.set_status("Placing the weld once its bead is ready…", false);
     }
     state.jobs.told_waiting = told;
     hold || state.jobs.build.is_some() || waiting || state.jobs.ghosts.is_some()

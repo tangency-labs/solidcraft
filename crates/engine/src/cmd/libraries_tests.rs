@@ -692,7 +692,7 @@ fn the_library_write_commands_change_files_and_the_next_command_sees_them() {
         (
             "library.entry.add",
             json!({"library": "user.shop", "definition": {"kind": "material", "value": {"name": "Weightless", "density_g_cm3": 0}}}),
-            "invalid library material density 0: it must be above 0 and at most 1000 g/cm3",
+            "invalid library material density 0: it must be above 0 and at most 1000 g/cm³",
         ),
         // An empty id is quoted, so the message does not begin with a bare colon.
         ("library.entry.copy", json!({"entry": "", "to": "user.shop"}), "`library.entry.copy`: an entry id is <library id>/<entry id>, not \"\""),

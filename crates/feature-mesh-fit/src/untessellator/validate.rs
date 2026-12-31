@@ -94,7 +94,7 @@ pub fn validate(mesh: &Mesh, p: &Painted, dev: &Deviation) -> Vec<Issue> {
                 "same-surface-edge",
                 vec![a, b],
                 format!(
-                    "groups {a} and {b} of supergroup {x} ({}) share {edges} edges (steepest {steepest:.1} deg): one surface, one face",
+                    "groups {a} and {b} of supergroup {x} ({}) share {edges} edges (steepest {steepest:.1}°): one surface, one face",
                     p.supergroups[x].kind().name()
                 ),
             ),
@@ -107,7 +107,7 @@ pub fn validate(mesh: &Mesh, p: &Painted, dev: &Deviation) -> Vec<Issue> {
                         Severity::Warning,
                         "same-surface-neighbour",
                         vec![a, b],
-                        format!("groups {a} and {b} share {edges} edges (steepest {steepest:.1} deg) and one surface holds both exactly"),
+                        format!("groups {a} and {b} share {edges} edges (steepest {steepest:.1}°) and one surface holds both exactly"),
                     );
                 }
             }

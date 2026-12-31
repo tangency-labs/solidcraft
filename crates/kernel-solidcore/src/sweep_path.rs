@@ -161,7 +161,7 @@ pub(crate) fn crossing_check(plane: &Plane, tangents: &[Vec3], turning: bool) ->
     let axis = if n.dot(t0) < 0.0 { n * -1.0 } else { n };
     if tangents.iter().any(|t| t.dot(axis) < 5f64.to_radians().det_sin()) {
         return Err(KernelError::Invalid(
-            "kept parallel, the profile would lie along the sweep path: the path must keep crossing the profile's plane (by 5 deg or more)".into(),
+            "kept parallel, the profile would lie along the sweep path: the path must keep crossing the profile's plane (by 5° or more)".into(),
         ));
     }
     Ok(())

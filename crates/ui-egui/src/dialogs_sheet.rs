@@ -1844,7 +1844,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                                 let label = format!("  Roll {}", r["roll"].as_u64().unwrap_or(0));
                                 let radius = r["radius"].as_f64().map(|x| format!("  R{}", crate::prefs::show_mm(app, x, 1))).unwrap_or_default();
                                 let value = format!(
-                                    "{:.1}°{radius}  {} x {}",
+                                    "{:.1}°{radius}  {} × {}",
                                     r["angle_deg"].as_f64().unwrap_or(0.0),
                                     crate::prefs::show_mm(app, r["width"].as_f64().unwrap_or(0.0), 1),
                                     crate::prefs::show_mm(app, r["length"].as_f64().unwrap_or(0.0), 1)

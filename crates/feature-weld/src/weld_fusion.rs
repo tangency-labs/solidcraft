@@ -151,7 +151,7 @@ pub fn fusion_weld(weld: &FusionWeld) -> Result<Fusion> {
         return bad("a fusion weld width that is not finite and positive");
     }
     if !(weld.depth > 0.0 && weld.depth <= 1.0) {
-        return bad("a fusion weld depth outside 0 < depth <= 1");
+        return bad("a fusion weld depth outside 0 < depth ≤ 1");
     }
     if weld.normal == [0.0; 3] || !weld.normal.iter().chain(&weld.start).all(|v| v.is_finite()) {
         return bad("a fusion weld normal that is zero, or a start or normal that is not finite");

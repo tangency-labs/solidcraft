@@ -3134,6 +3134,17 @@ fn a_hardware_hole_changed_out_of_tolerance_warns_and_still_builds() {
     run(&mut s, "parameters.change", json!({"name": "drill", "expression": "4.3 mm"}));
     let result = s.model.result(id).cloned().expect("the hardware feature was evaluated");
     assert_eq!(result.warning.unwrap_or_default(), "");
+    // A hole a thousandth below y = 0 is at 0, not at -0.
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": T, "corner": [0, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 10, T]}));
+    run(&mut s, "parameters.add", json!({"name": "drill", "expression": "4.25 mm"}));
+    let reply = run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, -0.001, T], "diameter": "drill"}));
+    let id = reply["feature"].as_u64().unwrap();
+    run(&mut s, "parameters.change", json!({"name": "drill", "expression": "6 mm"}));
+    let w = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(w.starts_with("The hole at (50, 0) is 6 mm across"), "{w}");
 }
 
 /// A mirrored copy of a sheet is sheet metal with its flat pattern (`SurfaceSheet::copied`): the

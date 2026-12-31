@@ -1721,6 +1721,28 @@ mod tests {
         assert!(is_supported(effective_language(SYSTEM)), "system resolves to a catalog");
     }
 
+    /// A label in the code finds its translations by its English text, so the two have the same signs (#40334).
+    #[test]
+    fn labels_with_an_ellipsis_find_their_translations() {
+        install();
+        let labels = [
+            ("Customize App Bar…", "cmd.ui.appBarCustomize"),
+            ("Trace Region…", "ui.trace_region_item"),
+            ("Export design library…", "Export design library..."),
+            ("Open library…", "Open library..."),
+        ];
+        for catalog in solidcraft_ui_text::locales() {
+            let _language = scope(catalog.id);
+            for (label, id) in labels {
+                assert_eq!(tr_label(label), tr_by_id(id), "{}: {label}", catalog.id);
+            }
+        }
+        let _language = scope("de");
+        for (label, _) in labels {
+            assert_ne!(tr_label(label), label, "German has a text of its own");
+        }
+    }
+
     #[test]
     fn theme_options_resolved_labels_are_verbatim_and_restore_catalog_adapters() {
         install();

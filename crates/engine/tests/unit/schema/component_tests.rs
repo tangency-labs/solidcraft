@@ -1216,7 +1216,7 @@ fn the_check_reads_the_occurrence_keys_as_the_handlers_do() {
     assert!(issues("occurrence.move", json!({"occurrence": 1, "matrix": [-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0]}))[0].starts_with("matrix mirrors"));
     assert_eq!(
         issues("occurrence.move", json!({"occurrence": 1, "matrix": [1]})),
-        ["matrix must be 12 numbers (3x4, row by row) or 16 (4x4), flat or as rows"]
+        ["matrix must be 12 numbers (3 × 4, row by row) or 16 (4 × 4), flat or as rows"]
     );
     assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "translate": [1, 2]})), ["translate must contain three finite numbers"]);
     // Length expressions in `translate` (#8192): read as the handler reads them.
@@ -1241,7 +1241,7 @@ fn the_check_reads_the_occurrence_keys_as_the_handlers_do() {
     assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "angle": null})), ["angle must be a number or angle expression"]);
     assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "angle": "30 deg", "axis": {"x": 0, "y": 1, "z": 0}})), none);
     assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "space": "World"})), ["space must be local or world"]);
-    assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "base_transform": [[1]]})), ["base_transform must be a 4x4 affine matrix"]);
+    assert_eq!(issues("occurrence.move", json!({"occurrence": 1, "base_transform": [[1]]})), ["base_transform must be a 4 × 4 affine matrix"]);
     assert_eq!(
         issues("occurrence.move", json!({"occurrence": 1, "base_transform": [[1, 0, 0, 2], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]})),
         ["base_transform must be finite, affine and invertible"]

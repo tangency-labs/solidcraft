@@ -173,8 +173,7 @@ Some text keeps the typed form, because a program reads it or because it is a na
 Message IDs and catalog keys never change because of a sign. The ID `Counterbore Ø` keeps its
 letter, and its English text shows `⌀`. The English-label adapter finds the translations of some
 labels in the code by their English text. Change such a label in the code and in the English catalog
-together, or the app no longer finds its translations. `KEPT_STAND_INS` in `xtask/src/lists.rs` names
-the labels that still have a stand-in. Remove the entry when you change the label.
+together, or the app no longer finds its translations.
 
 What people type stays free. An expression (`crates/doc/src/expr.rs`) reads the typed form and the
 sign alike: `-` and `−`, `*` and `×` or `·`, `/` and `÷`, `deg` and `°`, `mm^2` and `mm²`. In an

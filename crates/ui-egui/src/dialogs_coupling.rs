@@ -192,11 +192,11 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
     // What the coupling does, as joint.list gives a link's ratio.
     let sign = |neg: bool| if neg { -1.0 } else { 1.0 };
     let shown = match f.command {
-        "joint.gear" => size(s, f, inputs, 0)
-            .zip(size(s, f, inputs, 1))
-            .map(|(ra, rb)| format!("{} deg / deg", trim(ra / rb * sign(!f.internal) * sign(f.reverse)))),
-        "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / deg", trim(r.to_radians() * sign(f.reverse)))),
-        _ => size(s, f, inputs, 0).map(|p| format!("{} mm / deg", trim(p / 360.0 * sign(f.reverse)))),
+        "joint.gear" => {
+            size(s, f, inputs, 0).zip(size(s, f, inputs, 1)).map(|(ra, rb)| format!("{}° / °", trim(ra / rb * sign(!f.internal) * sign(f.reverse))))
+        }
+        "joint.rack_pinion" => size(s, f, inputs, 0).map(|r| format!("{} mm / °", trim(r.to_radians() * sign(f.reverse)))),
+        _ => size(s, f, inputs, 0).map(|p| format!("{} mm / °", trim(p / 360.0 * sign(f.reverse)))),
     };
     host.show([Field::value("ratio", "Ratio", shown.as_deref().unwrap_or("-"))]);
     let mut toggle_animation = false;

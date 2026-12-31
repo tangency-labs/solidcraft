@@ -642,6 +642,7 @@ fn a_drive_may_start_away_from_the_joint_and_says_so() {
     );
     assert!((joint_value(&r["samples"][0], 0) - 10.0).abs() < 1e-6, "{}", r["samples"][0]);
     assert!(r["warnings"].to_string().contains("starts at"), "{}", r["warnings"]);
+    assert!(!r["warnings"].to_string().contains(" deg"), "{}", r["warnings"]);
 }
 
 #[test]

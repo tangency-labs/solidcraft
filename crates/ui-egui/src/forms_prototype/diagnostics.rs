@@ -373,7 +373,11 @@ fn unavailable(app: &SolveApp) -> Option<&'static str> {
     None
 }
 fn number(value: f64) -> String {
-    if value != 0.0 && value.abs() < 0.001 { format!("{value:.3e}") } else { format!("{value:.4}") }
+    if value != 0.0 && value.abs() < 0.001 {
+        solidcraft_engine::doc::display_units::power_of_ten(&format!("{value:.3e}"))
+    } else {
+        format!("{value:.4}")
+    }
 }
 fn fit_line(app: &SolveApp) -> String {
     if let (Some(report), Some(tolerance)) = (live_cad::report(app), controls::tolerance(app)) {

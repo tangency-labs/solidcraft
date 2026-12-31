@@ -43,7 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ASSISTANT_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::edit::AssistantResult>)
         .params("Show or hide Assistant in the app. Headless calls are refused without changing the design"),
-    CommandSpec::new("ui.appBarCustomize", "Customize App Bar...", crate::checked!("ui.appBarCustomize", app_bar_customize))
+    CommandSpec::new("ui.appBarCustomize", "Customize App Bar…", crate::checked!("ui.appBarCustomize", app_bar_customize))
         .any_part()
         .icon("settings")
         .noundo()

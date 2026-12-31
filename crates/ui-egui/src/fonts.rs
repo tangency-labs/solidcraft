@@ -1158,7 +1158,11 @@ mod tests {
         assert!(shown.is_empty(), "{shown:?}");
         let mac: Vec<&str> = english.iter().filter(|(_, text)| text.contains(MAC_KEYS)).map(|(id, _)| id.as_str()).collect();
         assert_eq!(mac, ["prefs.trackpad_zoom_modifier.alt", "prefs.trackpad_zoom_modifier.cmd", "⌘Enter continues on GitHub."]);
-        assert_eq!(missing_from_bundled_faces("ⓘ −×±°…≤⌀"), BTreeSet::from(['ⓘ']), "only the faces loaded on demand have the circled i");
+        assert_eq!(
+            missing_from_bundled_faces("ⓘ −×±°…·≤≥≠⌀π⁰¹²³⁴⁵⁶⁷⁸⁹⁻"),
+            BTreeSet::from(['ⓘ']),
+            "only the faces loaded on demand have the circled i"
+        );
     }
 
     /// The symbols the built-in Latin faces lack draw through the built-in Hack (#2955), which

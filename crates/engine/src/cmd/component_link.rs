@@ -5576,7 +5576,7 @@ fn radians_note(p: &Value) -> Option<String> {
         return None;
     }
     let degrees = (value.to_degrees() * 1e4).round() / 1e4;
-    Some(format!("angle {value} was read as radians ({degrees} deg): write \"{value} deg\" for degrees"))
+    Some(format!("angle {value} was read as radians ({degrees}°): write \"{value} deg\" for degrees"))
 }
 
 /// The importer plugin that reads the file `component.insert_design` is given: the one `format`

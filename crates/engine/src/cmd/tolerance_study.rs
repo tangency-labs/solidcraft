@@ -131,7 +131,7 @@ fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row
             let (lower, upper) = (length("limits.sizes.lower", lower)?, length("limits.sizes.upper", upper)?);
             // Said here in sizes: the check below would name the deviations.
             if lower > upper {
-                return Err(bad(READER, format!("{row}: the smallest size ({lower}) must be <= the largest size ({upper})")));
+                return Err(bad(READER, format!("{row}: the smallest size ({lower}) must be ≤ the largest size ({upper})")));
             }
             Limits { lower: lower - nominal, upper: upper - nominal }
         }

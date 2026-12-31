@@ -150,7 +150,7 @@ pub(crate) fn width_range(app: &SolveApp) -> RangeInclusive<f64> {
 
 fn width_label(width: f64, unit: &str) -> String {
     if !(0.001..1e6).contains(&width) {
-        return format!("{width:.2e} {unit}");
+        return format!("{} {unit}", solidcraft_engine::doc::display_units::power_of_ten(&format!("{width:.2e}")));
     }
     format!("{} {unit}", egui::emath::format_with_decimals_in_range(width, 0..=4))
 }
@@ -1300,6 +1300,13 @@ mod tests {
         edit.diameter = Some(20.0);
         edit.picking_color = true;
         assert!(matches!(depth_at(&h.app, &proj, pos, &h.ctx, None), Some(Hit::SketchCurve { id: hit, .. }) if hit == id));
+    }
+
+    #[test]
+    fn a_width_past_the_plain_decimals_shows_as_a_power_of_ten() {
+        assert_eq!(width_label(0.0000117, "mm"), "1.17 × 10⁻⁵ mm");
+        assert_eq!(width_label(2.5e7, "in"), "2.50 × 10⁷ in");
+        assert_eq!(width_label(2.5, "mm"), "2.5 mm");
     }
 
     #[test]

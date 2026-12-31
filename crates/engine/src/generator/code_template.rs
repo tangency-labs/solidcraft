@@ -220,7 +220,7 @@ fn spec_kind(spec: &str) -> Result<FieldKind, TemplateError> {
                 || !(-1_000_000_000_000..=1_000_000_000_000).contains(&min)
                 || !(-1_000_000_000_000..=1_000_000_000_000).contains(&max)
             {
-                return syntax("an int field needs min <= max, |values| <= 10^12 and a step of 1 or more");
+                return syntax("an int field needs min ≤ max, |values| ≤ 10¹² and a step of 1 or more");
             }
             Ok(FieldKind::Int { min, max, step })
         }
@@ -237,7 +237,7 @@ fn spec_kind(spec: &str) -> Result<FieldKind, TemplateError> {
                 }
             }
             if !(min.is_finite() && max.is_finite() && step.is_finite()) || min > max || step < 0.0 || digits > 9 {
-                return syntax("a decimal field needs finite min <= max, a step of 0 or more and at most 9 digits");
+                return syntax("a decimal field needs finite min ≤ max, a step of 0 or more and at most 9 digits");
             }
             Ok(FieldKind::Decimal { min, max, step, digits })
         }
@@ -247,7 +247,7 @@ fn spec_kind(spec: &str) -> Result<FieldKind, TemplateError> {
             let (lo, hi, extra) = range_text(rest)?;
             let (min, max): (usize, usize) = (number(lo, "length")?, number(hi, "length")?);
             if min == 0 || min > max || max > MAX_CODE_CHARS || !extra.is_empty() {
-                return syntax("a text field needs 1 <= min <= max <= 128 characters, as `text 1..8`");
+                return syntax("a text field needs 1 ≤ min ≤ max ≤ 128 characters, as `text 1..8`");
             }
             Ok(FieldKind::Text { min, max, extra: CharSet::default() })
         }

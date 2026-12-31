@@ -71,9 +71,9 @@ fn driven_moves(vals: &BTreeMap<String, Value>, driven: &[DrivenMove]) -> Result
         .collect()
 }
 
-/// A net's point counts as words: `7 x 7`.
+/// A net's point counts as words: `7 × 7`.
 fn counts(c: NetCounts) -> String {
-    format!("{} x {}", c.u, c.v)
+    format!("{} × {}", c.u, c.v)
 }
 
 /// How far apart two knots on `[0, 1]` can be by rounding alone.
@@ -305,17 +305,17 @@ mod tests {
         let now =
             NetNow { degree: base.degree, count: base.count, knots: Some([clamped.clone(), clamped.clone()]), rational: false, untrims_whole: false };
         let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, &NetNow { count: NetCounts { u: 9, v: 7 }, ..now.clone() });
-        assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 x 7 to 9 x 7") && w.contains("net_changed")), "{net:?}");
-        // The same counts: never "from 7 x 7 to 7 x 7", but what did change (#36721).
+        assert!(matches!(&net, DocError::Invalid(w) if w.contains("from 7 × 7 to 9 × 7") && w.contains("net_changed")), "{net:?}");
+        // The same counts: never "from 7 × 7 to 7 × 7", but what did change (#36721).
         let says = |now: &NetNow, what: &str| {
             let net = refused(NetEditRefused::NetChanged { face: 2 }, &base, &field, now);
-            let want = format!("its control net still has 7 x 7 points, but {what}, and the edit moves its edges");
+            let want = format!("its control net still has 7 × 7 points, but {what}, and the edit moves its edges");
             assert!(matches!(&net, DocError::Invalid(w) if w.contains(&want) && w.contains("net_changed")), "{net:?}, want {want}");
         };
         says(&NetNow { knots: Some([moved.clone(), clamped.clone()]), ..now.clone() }, "its knots along u moved");
         says(&NetNow { knots: Some([clamped.clone(), moved.clone()]), ..now.clone() }, "its knots along v moved");
         says(&NetNow { knots: Some([moved.clone(), moved.clone()]), ..now.clone() }, "its knots along u and v moved");
-        says(&NetNow { degree: NetCounts { u: 2, v: 3 }, ..now.clone() }, "its degrees changed from 3 x 3 to 2 x 3");
+        says(&NetNow { degree: NetCounts { u: 2, v: 3 }, ..now.clone() }, "its degrees changed from 3 × 3 to 2 × 3");
         // Where no change is found, or the knots can't be read, the message names none.
         says(&now, "is no longer the net the edit was made on");
         says(&NetNow { knots: None, ..now.clone() }, "is no longer the net the edit was made on");
@@ -388,7 +388,7 @@ mod tests {
         model.evaluate(&doc);
         let error = model.results.iter().find_map(|r| r.error.as_ref()).expect("the edit can't follow").to_string();
         // The body can come back with its face's u and v the other way round.
-        let (size, along) = if face.count == [2, 5] { ("2 x 5", "v") } else { ("5 x 2", "u") };
+        let (size, along) = if face.count == [2, 5] { ("2 × 5", "v") } else { ("5 × 2", "u") };
         let want = format!("its control net still has {size} points, but its knots along {along} moved");
         assert!(error.contains(&want) && error.contains("net_changed"), "{error}, want {want}");
     }

@@ -49,7 +49,7 @@ pub enum VariableRefusal {
     Nominal,
     #[error("the limits must be finite")]
     Limits,
-    #[error("the lower limit ({lower}) must be <= the upper limit ({upper})")]
+    #[error("the lower limit ({lower}) must be ≤ the upper limit ({upper})")]
     LimitsCrossed { lower: f64, upper: f64 },
     #[error("`process`: {0}")]
     Process(ProcessRefusal),

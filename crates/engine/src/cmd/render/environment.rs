@@ -21,7 +21,7 @@ pub(super) fn set(s: &mut crate::Session, params: &serde_json::Value) -> Result<
         .rotation_deg
         .map(|degrees| {
             if !degrees.is_finite() || degrees.abs() > 1e6 {
-                Err(bad(command, "rotation must be finite degrees within +/-1000000"))
+                Err(bad(command, "rotation must be finite degrees within ±1000000"))
             } else {
                 Ok(((degrees + 180.0).rem_euclid(360.0) - 180.0).to_radians())
             }

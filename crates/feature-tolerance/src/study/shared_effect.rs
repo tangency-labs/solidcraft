@@ -55,7 +55,7 @@ pub enum SharedEffectRefusal {
     Name(NameRefusal),
     #[error("shared effect {} has the same name", .first + 1)]
     NameTaken { first: usize },
-    #[error("`std_dev` must be finite and >= 0")]
+    #[error("`std_dev` must be finite and ≥ 0")]
     StdDev,
     #[error("`acts_on` must name at least 1 variable")]
     NoVariables,

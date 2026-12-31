@@ -350,7 +350,7 @@ impl TitleBlock {
                 }
                 CellKind::ProjectionSymbol => {
                     let size = symbol_size(room);
-                    require(size.is_some(), "a projection symbol's cell has room for its smallest size, 13.75 x 6.25 mm")?;
+                    require(size.is_some(), "a projection symbol's cell has room for its smallest size, 13.75 × 6.25 mm")?;
                     size
                 }
             };

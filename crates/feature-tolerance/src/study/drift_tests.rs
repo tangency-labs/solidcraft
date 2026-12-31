@@ -218,8 +218,8 @@ fn an_effective_count_shows_how_few_variables_matter() {
 fn numbers_out_of_range_are_refused() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
     for (drift, why) in [
-        (Drift::Limit(-0.1), "`drift` must be finite and >= 0"),
-        (Drift::Limit(f64::INFINITY), "`drift` must be finite and >= 0"),
+        (Drift::Limit(-0.1), "`drift` must be finite and ≥ 0"),
+        (Drift::Limit(f64::INFINITY), "`drift` must be finite and ≥ 0"),
         (Drift::Share(1.1), "`shift_share` must be from 0 to 1"),
         (Drift::Share(f64::NAN), "`shift_share` must be from 0 to 1"),
     ] {

@@ -437,7 +437,7 @@ fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridE
     let even = place(&prims, origin, false, cell.cell_angle).ok_or_else(finite)?;
     let area = even.signed_area();
     if !(area.is_finite() && area >= MIN_CELL_AREA) {
-        return Err(CellGridError::Profile(format!("has no area: it must enclose at least {MIN_CELL_AREA} mm2, not {area}")));
+        return Err(CellGridError::Profile(format!("has no area: it must enclose at least {MIN_CELL_AREA} mm², not {area}")));
     }
     let reach = reach_of(&even.prims);
     if !(reach.is_finite() && reach <= MAX_CELL_REACH) {
@@ -448,7 +448,7 @@ fn prepare(cell: &SketchCell, spec: &CellGridSpec) -> Result<Prepared, CellGridE
     let lattice_area = a.x * b.y;
     if area > lattice_area * (1.0 + 1e-9) {
         return Err(CellGridError::Layout(format!(
-            "the cell's area, {area:.6} mm2, is larger than the {lattice_area:.6} mm2 each cell \
+            "the cell's area, {area:.6} mm², is larger than the {lattice_area:.6} mm² each cell \
              has (pitch_x * pitch_y): the cells would overlap; increase the pitch"
         )));
     }

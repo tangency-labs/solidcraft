@@ -120,7 +120,7 @@ impl LibraryMaterial {
         }
         if !valid_density(self.density_g_cm3) {
             return Err(invalid(format!(
-                "invalid library material density {}: it must be above 0 and at most {} g/cm3",
+                "invalid library material density {}: it must be above 0 and at most {} g/cm³",
                 self.density_g_cm3,
                 solidcraft_doc::MAX_DENSITY
             )));

@@ -189,13 +189,13 @@ impl SweepOptions {
     /// [`KernelError::Invalid`] naming the option out of range.
     pub fn check(&self) -> Result<(), KernelError> {
         if !(self.twist.is_finite() && self.twist.abs() <= Self::MAX_TWIST) {
-            return Err(KernelError::Invalid("the sweep twist must be within four turns (1440 deg)".into()));
+            return Err(KernelError::Invalid("the sweep twist must be within four turns (1440°)".into()));
         }
         if !(self.scale.is_finite() && (Self::MIN_SCALE..=Self::MAX_SCALE).contains(&self.scale)) {
             return Err(KernelError::Invalid("the sweep end scale must be between 0.01 and 100".into()));
         }
         if !(self.lean.is_finite() && self.lean.abs() <= Self::MAX_LEAN) {
-            return Err(KernelError::Invalid("the sweep's angle to the faces must be within a whole turn (360 deg)".into()));
+            return Err(KernelError::Invalid("the sweep's angle to the faces must be within a whole turn (360°)".into()));
         }
         if self.lean != 0.0 && !self.is_placed() {
             return Err(KernelError::Invalid("the sweep's angle at the start needs an orientation by a direction or by faces".into()));

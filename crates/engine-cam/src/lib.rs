@@ -162,7 +162,7 @@ fn parse_params(p: &Value) -> Result<ParsedCam> {
         None | Some(Value::Null) => 0.0,
         Some(_) => num(p, "offset")
             .filter(|v| v.is_finite() && v.abs() <= MAX_RADIUS)
-            .ok_or_else(|| bad(CMD, format!("`offset` must be finite and within +/-{MAX_RADIUS} mm")))?,
+            .ok_or_else(|| bad(CMD, format!("`offset` must be finite and within ±{MAX_RADIUS} mm")))?,
     };
 
     let fit_tolerance = match p.get("fit_tolerance") {

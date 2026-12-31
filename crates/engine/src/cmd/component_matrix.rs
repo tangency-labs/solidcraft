@@ -99,7 +99,7 @@ pub fn translation_exprs(v: &Value) -> [Option<String>; 3] {
 /// and translation, `[r00, r01, r02, tx, r10, …, tz]`) or 16 (a fourth row `0, 0, 0, 1`), flat
 /// or as rows.
 pub fn rigid(v: &Value, tolerance: f64, cmd: &str) -> Result<Mat> {
-    let numbers = numbers(v).ok_or_else(|| bad(cmd, "matrix must be 12 numbers (3x4, row by row) or 16 (4x4), flat or as rows"))?;
+    let numbers = numbers(v).ok_or_else(|| bad(cmd, "matrix must be 12 numbers (3 × 4, row by row) or 16 (4 × 4), flat or as rows"))?;
     if numbers.iter().any(|x| !x.is_finite()) {
         return Err(bad(cmd, "matrix must contain finite numbers"));
     }

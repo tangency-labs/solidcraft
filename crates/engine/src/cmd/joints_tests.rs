@@ -4247,6 +4247,11 @@ fn a_drive_says_which_values_a_motion_link_or_a_limit_held() {
         json!([{"name": "distance", "requested": 20.0, "value": 5.0, "unit": "mm", "why": "distance is held to its limits, 0 to 5 mm"}]),
         "{r}"
     );
+    // An angle's limits show the degree sign; the unit of the value stays the word programs read.
+    let mut turned = two_cubes();
+    run(&mut turned, "joint.as_built", json!({"type": "revolute", "a": "A", "b": "B", "name": "Hinge", "limits": [[-30, 60]]}));
+    let r = run(&mut turned, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!((&r["held"][0]["unit"], &r["held"][0]["why"]), (&json!("deg"), &json!("angle is held to its limits, -30 to 60°")), "{r}");
     // Within the limits, nothing is held.
     let r = run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3}));
     assert!(r.get("held").is_none() && r["requested"][0]["value"] == 3.0, "{r}");
@@ -4466,7 +4471,7 @@ fn a_new_joint_starts_inside_its_limits_and_says_so() {
         json!({"type": "revolute", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "values": [90], "limits": [[0, 60]], "name": "Hinge"}),
     );
     let w = r["warnings"].as_array().cloned().unwrap_or_default();
-    assert!(w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("starts at 60 deg") && w.contains("not at 90 deg")), "{r}");
+    assert!(w.len() == 1 && w[0].as_str().is_some_and(|w| w.contains("starts at 60°, inside") && w.contains("not at 90°:")), "{r}");
     // Inside the limits, nothing to say.
     let mut s = two_cubes();
     let r = run(&mut s, "joint.as_built", json!({"type": "cylindrical", "a": "A", "b": "B", "name": "Spindle", "limits": [[-30, 30], [0, 5]]}));

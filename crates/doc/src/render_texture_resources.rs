@@ -57,7 +57,7 @@ impl TextureResource {
         let source = TextureSource::new_portable(checked, MapRole::Roughness).map_err(|e| invalid(e.to_string()))?;
         let dimensions = [source.info().width, source.info().height];
         if dimensions.into_iter().any(|edge| edge == 0 || edge > MAX_TEXTURE_EDGE) {
-            return Err(invalid("embedded texture dimensions exceed 1024x1024"));
+            return Err(invalid("embedded texture dimensions exceed 1024 × 1024"));
         }
         source.validate_static_source().map_err(|e| invalid(e.to_string()))?;
         source.decode(|| false).map_err(|e| invalid(e.to_string()))?;

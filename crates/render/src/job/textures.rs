@@ -145,7 +145,7 @@ impl TextureMap {
         let source = if gpu_mip_filtering { TextureSource::new_portable(bytes, role) } else { TextureSource::new(bytes, role) }
             .map_err(|e| invalid(e.to_string()))?;
         if source.info().width > 1024 || source.info().height > 1024 {
-            return Err(invalid("runtime texture maps are limited to 1024x1024"));
+            return Err(invalid("runtime texture maps are limited to 1024 × 1024"));
         }
         Ok(Self { source, retained_bytes, digest, gpu_mip_filtering, decoded_linear: Arc::new(OnceLock::new()) })
     }

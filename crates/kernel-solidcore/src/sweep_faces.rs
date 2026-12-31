@@ -134,14 +134,14 @@ fn refusal(why: NormalsRefused) -> KernelError {
             format!("the path runs along the edge between two of the picked faces at {}: pick only the face the profile stands on", at(p))
         }
         NormalsRefused::Jump { at: p, angle } => {
-            format!("the picked faces meet at an angle of {:.2} deg at {}, where the path has no corner", angle.abs().to_degrees(), at(p))
+            format!("the picked faces meet at an angle of {:.2}° at {}, where the path has no corner", angle.abs().to_degrees(), at(p))
         }
         NormalsRefused::TooFine { at: p } => format!(
             "the path can't be followed closely enough on the picked faces at {}: it runs too long along their border, or they bend too tightly there",
             at(p)
         ),
         NormalsRefused::Slant { at: p, angle } => format!(
-            "the path crosses a sharp edge at a slant at {}: turned round the corner there, the profile would be {:.2} deg off the next face. The path has to cross the edge squarely",
+            "the path crosses a sharp edge at a slant at {}: turned round the corner there, the profile would be {:.2}° off the next face. The path has to cross the edge squarely",
             at(p),
             angle.abs().to_degrees()
         ),

@@ -133,7 +133,7 @@ impl MapTask {
     fn required(map: &TextureMap, full_mips: bool) -> Result<u64> {
         let [width, height] = map.dimensions();
         if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
-            return Err(invalid("CPU map dimensions exceed 1024x1024"));
+            return Err(invalid("CPU map dimensions exceed 1024 × 1024"));
         }
         map.source().png_encoded().map_err(|error| invalid(error.to_string()))?;
         let mut pixels = 0_u64;

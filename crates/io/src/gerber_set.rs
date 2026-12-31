@@ -143,7 +143,7 @@ struct LeftOut {
 fn with_left_out(mut set: GerberSet, left_out: &LeftOut) -> GerberSet {
     let names = |files: &[String]| {
         let shown: Vec<&str> = files.iter().take(3).map(String::as_str).collect();
-        let more = if files.len() > 3 { ", ..." } else { "" };
+        let more = if files.len() > 3 { ", …" } else { "" };
         format!("{}{more}", shown.join(", "))
     };
     let line =

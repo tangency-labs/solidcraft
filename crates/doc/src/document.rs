@@ -7050,7 +7050,7 @@ pub enum SolidSweepMotion {
     Screw,
 }
 
-/// Reads the `turn` of a box, a wedge or a scale: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
+/// Reads the `turn` of a box, a wedge or a scale: `null` or nothing is no turn; anything that is not a 4 × 4 matrix of
 /// numbers is refused in words that name `turn`, instead of a bare shape error.
 fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
     use serde::Deserialize;
@@ -7058,7 +7058,7 @@ fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<
         None => Ok(None),
         Some(v) => crate::Mat::deserialize(v)
             .map(Some)
-            .map_err(|e| serde::de::Error::custom(format!("a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers ({e})"))),
+            .map_err(|e| serde::de::Error::custom(format!("a feature's `turn` must be a rotation: a 4 × 4 matrix of numbers ({e})"))),
     }
 }
 
@@ -12542,15 +12542,17 @@ impl Document {
                         && a.abs() > AT_ANGLE_EXACT_LIMIT
                     {
                         // An angle past about 3e306 rad has no finite value in degrees.
+                        let power = |v: f64| crate::display_units::power_of_ten(&format!("{v:.3e}"));
                         let shown = match a.to_degrees() {
-                            d if d.is_finite() => format!("{d:.3e} deg"),
-                            _ => format!("{a:.3e} rad"),
+                            d if d.is_finite() => format!("{}°", power(d)),
+                            _ => format!("{} rad", power(a)),
                         };
                         return Some(format!(
-                            "the plane's angle, {shown}, is too large to be held exactly: past {:.3e} deg the stored angle can be \
-                             off the typed one by more than {AT_ANGLE_TURN_TOL:.0e} rad, so the plane may not face the way you meant; \
-                             take whole turns (360 deg) off the angle",
-                            AT_ANGLE_EXACT_LIMIT.to_degrees(),
+                            "the plane's angle, {shown}, is too large to be held exactly: past {}° the stored angle can be \
+                             off the typed one by more than {} rad, so the plane may not face the way you meant; \
+                             take whole turns (360°) off the angle",
+                            power(AT_ANGLE_EXACT_LIMIT.to_degrees()),
+                            crate::display_units::power_of_ten(&format!("{AT_ANGLE_TURN_TOL:.0e}")),
                         ));
                     }
                     base

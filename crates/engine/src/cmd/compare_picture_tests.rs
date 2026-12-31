@@ -467,7 +467,7 @@ fn a_tight_crop_can_declare_the_box_is_the_part() {
         s.execute("inspect.compare_picture", &json!({"reference": dot, "part_fills_crop": true, "crop_px": [0, 0, 1, 1]}))
             .unwrap_err()
             .to_string()
-            .contains("2 x 2")
+            .contains("2 × 2")
     );
 }
 

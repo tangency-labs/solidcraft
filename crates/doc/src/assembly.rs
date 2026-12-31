@@ -266,7 +266,7 @@ fn inverse3(a: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
 }
 
 const TURN_MESSAGE: &str =
-    "a feature's `turn` must be a rotation: a 4 x 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
+    "a feature's `turn` must be a rotation: a 4 × 4 matrix of numbers with orthonormal axes, determinant +1, no scale, mirror, shear or translation";
 
 /// Takes the `turn` of a box, a wedge or a scale where a feature enters the document: a rotation
 /// within the tolerance is replaced by the nearest exact one; anything else (a scale, a mirror, a

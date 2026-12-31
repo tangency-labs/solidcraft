@@ -18,7 +18,7 @@ pub enum RequirementRefusal {
     Empty,
     #[error("the limits must be finite")]
     NotFinite,
-    #[error("the lower limit ({min}) must be <= the upper limit ({max})")]
+    #[error("the lower limit ({min}) must be ≤ the upper limit ({max})")]
     Crossed { min: f64, max: f64 },
 }
 

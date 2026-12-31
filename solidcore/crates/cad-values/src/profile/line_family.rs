@@ -93,20 +93,20 @@ impl LineFamily {
         require(self.dashes.len() <= MAX_DASHES, "more than 6 dash entries")?;
         require(
             self.angle.is_finite() && self.angle.abs() <= MAX_ANGLE_RAD,
-            "angle must be finite and within +/-1000000 radians",
+            "angle must be finite and within ±1000000 radians",
         )?;
         require(
             length(self.origin.x) && length(self.origin.y),
-            "origin must be finite and within +/-100000 mm",
+            "origin must be finite and within ±100000 mm",
         )?;
         require(
             length(self.delta_x) && length(self.delta_y),
-            "deltas must be finite and within +/-100000 mm",
+            "deltas must be finite and within ±100000 mm",
         )?;
         require(self.delta_y != 0.0, "perpendicular spacing must be nonzero")?;
         require(
             self.dashes.iter().copied().all(length),
-            "dash lengths must be finite and within +/-100000 mm",
+            "dash lengths must be finite and within ±100000 mm",
         )?;
         if !self.dashes.is_empty() {
             let period: f64 = self.dashes.iter().map(|d| d.abs()).sum();

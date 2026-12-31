@@ -110,7 +110,7 @@ fn a_refused_run_names_the_command_and_the_row() {
     let mut huge = gap(json!(null));
     huge["definition"]["variables"][0]["nominal"] = json!({"expression": "1e305 mm"});
     assert_eq!(refusal(&huge), "measure `gap`: the values overflowed finite double precision");
-    assert_eq!(refusal(&p), "measure `gap`: `requirement`: the lower limit (2) must be <= the upper limit (1)");
+    assert_eq!(refusal(&p), "measure `gap`: `requirement`: the lower limit (2) must be ≤ the upper limit (1)");
 }
 
 /// Two spreads of 0.1 that share all of it leave a gap of 0.4 every time.
@@ -124,7 +124,7 @@ fn shared_effects_are_drawn_once_an_attempt() {
     assert_eq!(run(&p)["assembly"]["good"], 10_000);
     p["definition"]["shared_effects"][0]["std_dev"] = json!("-1 mm");
     let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
-    assert!(e.ends_with("`tolerance.study.simulate`: shared effect `Setup`: `std_dev` must be finite and >= 0"), "{e}");
+    assert!(e.ends_with("`tolerance.study.simulate`: shared effect `Setup`: `std_dev` must be finite and ≥ 0"), "{e}");
 }
 
 #[test]

@@ -401,11 +401,11 @@ fn joint_drive_warns_of_a_value_beyond_its_limits_instead_of_holding_it_silently
     let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {r}"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     let text = warnings[0].as_str().unwrap_or_default();
-    assert!(text.contains("Bar hinge") && text.contains("120 deg, above its max limit of 90 deg") && text.contains("held at the limit"), "{text}");
+    assert!(text.contains("Bar hinge") && text.contains("120°, above its max limit of 90°") && text.contains("held at the limit"), "{text}");
     // It is held, as before.
     assert_eq!(r["held"][0]["value"], 90.0, "{r}");
     let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": -45}));
-    assert!(r["warnings"][0].as_str().unwrap_or_default().contains("-45 deg, below its min limit of -10 deg"), "{r}");
+    assert!(r["warnings"][0].as_str().unwrap_or_default().contains("-45°, below its min limit of -10°"), "{r}");
     // Inside, on a limit, or with no limits at all: no warning, and no `warnings` key.
     for v in [0, 90, -10] {
         let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": v}));
@@ -434,7 +434,7 @@ fn motion_study_warns_of_keys_beyond_their_joint_limits() {
         text.contains("Bar hinge")
             && text.contains("2 of its 3 points")
             && text.contains("step 100")
-            && text.contains("150 deg, above its max limit of 90 deg"),
+            && text.contains("150°, above its max limit of 90°"),
         "{text}"
     );
     // The study is saved as asked.

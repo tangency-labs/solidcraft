@@ -184,7 +184,7 @@ impl AgingLayer {
             || self.seed > 65535
         {
             return Err(invalid(
-                "aging needs strength/coverage/metallic/upward bias 0..1, scale 0.01..100000 mm, roughness 0.02..1, finite origin +/-1e9 mm and seed 0..65535",
+                "aging needs strength/coverage/metallic/upward bias 0..1, scale 0.01..100000 mm, roughness 0.02..1, finite origin ±1e9 mm and seed 0..65535",
             ));
         }
         if let Some(target) = self.target {

@@ -23,7 +23,7 @@ impl CpuSky {
         self.gradient.validate()?;
         if !self.rotation_rad.is_finite() || self.rotation_rad.abs() > 1e6 || !self.intensity.is_finite() || !(0.0..=100.0).contains(&self.intensity)
         {
-            return Err(JobError::new(ErrorCode::InvalidRequest, "CPU sky rotation must be finite within +/-1000000 radians and intensity0..100"));
+            return Err(JobError::new(ErrorCode::InvalidRequest, "CPU sky rotation must be finite within ±1000000 radians and intensity 0..100"));
         }
         Ok(())
     }

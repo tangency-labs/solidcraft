@@ -53,7 +53,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(expr) = expr else { continue };
         let radians = super::features::typed_value(&s.doc, expr, Kind::Angle).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
         if !(radians > 0.0 && radians < std::f64::consts::FRAC_PI_4) {
-            return Err(bad(cmd, format!("`{key}` must be more than 0 deg and less than 45 deg")));
+            return Err(bad(cmd, format!("`{key}` must be more than 0° and less than 45°")));
         }
     }
     let method = match str_(p, "method") {

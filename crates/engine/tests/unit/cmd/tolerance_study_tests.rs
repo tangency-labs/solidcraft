@@ -194,10 +194,10 @@ fn a_refused_study_names_the_row_or_the_measure() {
     for (p, why) in [
         (term(json!({"variable": "insrt", "factor": -1})), "measure `Assembly gap`, row 2: variable `insrt` is not defined in this study"),
         (term(json!({"variable": "insert", "factor": 0})), "measure `Assembly gap`: row 2: the factor must be finite and non-zero"),
-        (with("/variables/1/limits", deviations("0.05 mm", "-0.05 mm")), "row 2 `Insert`: the lower limit (0.05) must be <= the upper limit (-0.05)"),
+        (with("/variables/1/limits", deviations("0.05 mm", "-0.05 mm")), "row 2 `Insert`: the lower limit (0.05) must be ≤ the upper limit (-0.05)"),
         (
             with("/variables/1/limits", json!({"sizes": {"lower": "2 mm", "upper": "1 mm"}})),
-            "row 2 `Insert`: the smallest size (2) must be <= the largest size (1)",
+            "row 2 `Insert`: the smallest size (2) must be ≤ the largest size (1)",
         ),
         (with("/variables/1/id", json!("housing")), "row 2 `Insert`: another one has the id `housing`"),
         (with("/variables/1/id", json!(" ")), "row 2 `Insert`: `id` must have 1 to 200 characters"),
@@ -212,7 +212,7 @@ fn a_refused_study_names_the_row_or_the_measure() {
         ),
         (
             with("/measures/0/requirement", json!({"lower": "1 mm", "upper": "0 mm"})),
-            "measure `Assembly gap`: `requirement`: the lower limit (1) must be <= the upper limit (0)",
+            "measure `Assembly gap`: `requirement`: the lower limit (1) must be ≤ the upper limit (0)",
         ),
         (with("/measures/0/requirement", json!({})), "measure `Assembly gap`: `requirement`: give a lower limit, an upper limit or both"),
     ] {
@@ -296,8 +296,8 @@ fn a_known_process_is_used_as_given() {
     for (process, why) in [
         (json!({"normal": {"std_dev": "0.1 mm", "cp": 1}}), "`process`: give either `std_dev` or `cp`"),
         (json!({"normal": {}}), "`process`: give either `std_dev` or `cp`"),
-        (json!({"normal": {"std_dev": "-0.1 mm"}}), "`process`: `std_dev` must be finite and >= 0"),
-        (json!({"bounded": {"lower": "2 mm", "upper": "1 mm"}}), "`process`: `lower` (2) must be <= `upper` (1)"),
+        (json!({"normal": {"std_dev": "-0.1 mm"}}), "`process`: `std_dev` must be finite and ≥ 0"),
+        (json!({"bounded": {"lower": "2 mm", "upper": "1 mm"}}), "`process`: `lower` (2) must be ≤ `upper` (1)"),
         (json!({"from_limits": {"shape": "uniform", "sigma_level": 3}}), "`process`: `sigma_level` is for the shape `normal`"),
     ] {
         insert(&mut p, process);
@@ -410,7 +410,7 @@ fn a_drift_widens_the_range_in_full() {
     }
     for (insert, why) in [
         (json!({"shift_share": 1.5}), "`process`: `shift_share` must be from 0 to 1"),
-        (json!({"drift": "-0.1 mm"}), "`process`: `drift` must be finite and >= 0"),
+        (json!({"drift": "-0.1 mm"}), "`process`: `drift` must be finite and ≥ 0"),
         (json!({"drift": "0.1 mm", "shift_share": 0.5}), "`process`: give `drift` or `shift_share`, not both"),
         (json!({"shape": "uniform", "drift": "0.1 mm"}), "`process`: a drifting mean needs a normal process"),
         (json!({"drift": "0.1 deg"}), "`process.from_limits.drift`: "),

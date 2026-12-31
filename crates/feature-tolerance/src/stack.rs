@@ -48,21 +48,21 @@ pub struct RowInput {
 pub enum RowRefusal {
     #[error("give `tolerance` or `plus`/`minus`, not both")]
     ToleranceTwice,
-    #[error("`tolerance` must be finite and >= 0")]
+    #[error("`tolerance` must be finite and ≥ 0")]
     Tolerance,
     #[error("`plus` and `minus` must be finite")]
     Limits,
-    #[error("`minus` ({minus}) must be <= `plus` ({plus})")]
+    #[error("`minus` ({minus}) must be ≤ `plus` ({plus})")]
     LimitsCrossed { minus: f64, plus: f64 },
     #[error("`sign` must be finite and non-zero")]
     Sign,
-    #[error("`coating_thickness` must be finite and >= 0")]
+    #[error("`coating_thickness` must be finite and ≥ 0")]
     CoatingThickness,
-    #[error("`coating_tolerance` must be finite and >= 0")]
+    #[error("`coating_tolerance` must be finite and ≥ 0")]
     CoatingTolerance,
     #[error("`coating_tolerance` ({tolerance}) cannot exceed `coating_thickness` ({thickness})")]
     CoatingToleranceTooWide { tolerance: f64, thickness: f64 },
-    #[error("`coating_surfaces` must be <= {MAX_COATING_SURFACES}")]
+    #[error("`coating_surfaces` must be ≤ {MAX_COATING_SURFACES}")]
     CoatingSurfaces,
     #[error("`sigma_level` must be in (0, {MAX_SIGMA}]")]
     SigmaLevel,

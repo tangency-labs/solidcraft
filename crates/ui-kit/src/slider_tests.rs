@@ -198,6 +198,36 @@ fn a_sliders_value_box_takes_typed_numbers_and_clamps_them_to_its_range() {
     }
 }
 
+/// The value box reads a power of ten as it is typed and as it is shown; anything else keeps the value.
+#[test]
+fn a_sliders_value_box_reads_a_power_of_ten_as_typed_and_as_shown() {
+    use crate::test_support::*;
+    for (typed, expected) in [
+        ("1.5e-5 mm", 1.5e-5),
+        ("1.5 × 10⁻⁵ mm", 1.5e-5),
+        ("1.5 × 10⁻⁵", 1.5e-5),
+        ("2 × 10² mm", 200.0),
+        ("2 × 10 mm", 1.0),
+        ("2 × 10⁻ mm", 1.0),
+        ("2 × 10mm²", 1.0),
+    ] {
+        let ctx = crate::test_support::context();
+        let mut value = 1.0_f64;
+        let mut draw = |ui: &mut Ui| {
+            slider(ui, &mut value, 1e-6..=1e3, Slider { format: |v| format!("{v} mm"), logarithmic: true, ..Default::default() });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let track = registry::rect_of("dialog:slider_track:").unwrap_or_else(|| registry::rects("dialog:slider").first().expect("the slider").1);
+        let at = egui::pos2(track.right() + 30.0, track.center().y);
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![egui::Event::Text(typed.into())], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        assert!((value - expected).abs() < 1e-9 * expected, "typed {typed}: {value}");
+    }
+}
+
 /// At either endpoint there must be just the token thumb and track: a native handle's
 /// last column used to survive beside the value box at the maximum (#5708).
 #[test]

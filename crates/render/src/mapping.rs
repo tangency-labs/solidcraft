@@ -25,10 +25,10 @@ pub enum MappingError {
 impl std::fmt::Display for MappingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Position => "visual mapping positions must be finite and within +/-1e9 mm",
+            Self::Position => "visual mapping positions must be finite and within ±1e9 mm",
             Self::Frame => "visual mapping axes must form a right-handed orthonormal frame",
             Self::RepeatSize => "visual repeat sizes must be finite and within [0.001, 1e6] mm",
-            Self::Coordinates => "visual repeat coordinates exceed the +/-1e6 admission limit",
+            Self::Coordinates => "visual repeat coordinates exceed the ±1e6 admission limit",
             Self::Bounds => "grain suggestion needs finite ordered local bounds with a positive extent",
         })
     }

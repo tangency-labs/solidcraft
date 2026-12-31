@@ -295,7 +295,7 @@ impl PanelRegistry {
         spec.max_size.validate()?;
         spec.default_size.validate()?;
         if !spec.default_size.within(spec.min_size, spec.max_size) {
-            return Err(error(Rule::Bounds, "min <= default <= max required in both dimensions"));
+            return Err(error(Rule::Bounds, "min ≤ default ≤ max required in both dimensions"));
         }
         if spec.fixed_bottom_height.is_some_and(|height| {
             !height.is_finite() || height < spec.min_size.height || height > spec.max_size.height || !spec.allowed_zones.contains(&Zone::Bottom)

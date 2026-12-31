@@ -83,7 +83,7 @@ pub fn build_visual_joints(doc: &Document, component_ids: &[u64], component_name
             }
 
             let fmt = |i: usize, v: f64| {
-                if joint.kind.is_angle(i) { format!("{:.1} deg", v.to_degrees()) } else { crate::length_input::model(doc, v) }
+                if joint.kind.is_angle(i) { format!("{:.1}°", v.to_degrees()) } else { crate::length_input::model(doc, v) }
             };
             let parts: Vec<String> =
                 joint.limits.iter().enumerate().filter_map(|(i, lim)| lim.map(|(min, max)| format!("[{}, {}]", fmt(i, min), fmt(i, max)))).collect();

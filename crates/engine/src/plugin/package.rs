@@ -109,7 +109,7 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     if !valid_id(id) {
         // (a plugin id is short, so a long text is cut: it is not one, and need not be echoed whole)
         let shown: String = id.chars().take(64).collect();
-        let more = if shown.len() < id.len() { "..." } else { "" };
+        let more = if shown.len() < id.len() { "…" } else { "" };
         return Err(HostError::InvalidInput {
             field: "id".into(),
             reason: format!("`{shown}{more}` is not a plugin id: 1 to 64 lowercase letters, digits and dashes, not starting or ending with a dash"),

@@ -296,7 +296,7 @@ pub(in crate::render_workspace) fn footer(app: &mut SolveApp, ui: &mut egui::Ui,
         } else {
             ui_kit::icon_label_action(ui, label, Some("plus"), enabled, false)
         };
-        if response.backing_on_hover_text(app.tr_label("Export design library...")).clicked() {
+        if response.backing_on_hover_text(app.tr_label("Export design library…")).clicked() {
             app.start("library.export");
         }
     };

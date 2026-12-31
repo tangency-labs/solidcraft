@@ -339,9 +339,9 @@ pub(super) fn apply(s: &Session, params: &SimulateParams, map: &Mapping, duratio
             let gap = if t.angle { gap - TAU * (gap / TAU).round() } else { gap };
             if gap.abs() > START_TOLERANCE {
                 repositioned = true;
-                let (shown, unit, now) = if t.angle { (from.to_degrees(), "deg", start.to_degrees()) } else { (from, "mm", start) };
+                let (shown, unit, now) = if t.angle { (from.to_degrees(), "°", start.to_degrees()) } else { (from, " mm", start) };
                 warnings.push(format!(
-                    "the drive on value {} of joint `{}` starts at {shown:.6} {unit} but the joint is at {now:.6} {unit}: the run starts from the drive's value",
+                    "the drive on value {} of joint `{}` starts at {shown:.6}{unit} but the joint is at {now:.6}{unit}: the run starts from the drive's value",
                     t.index,
                     name_of(map, t.id)
                 ));
