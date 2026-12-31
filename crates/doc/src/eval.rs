@@ -7504,6 +7504,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         section_face_order,
         section_whole_sides,
         equal_piece_by_place,
+        ends_inside_join,
         continuous_pipe_seat,
         pattern_names_in_order,
         pattern_names_by_place,
@@ -7562,6 +7563,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
         && *equal_piece_by_place == b.equal_piece_by_place
+        && *ends_inside_join == b.ends_inside_join
         && *continuous_pipe_seat == b.continuous_pipe_seat
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place

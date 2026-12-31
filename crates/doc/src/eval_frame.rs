@@ -148,16 +148,16 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let FeatureKind::FrameMember { body_name, names, corner, flip, corners, fit_ends, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { segments, regions, description, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } =
+    let Layout { segments, drawn_lines, regions, description, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } =
         layout(doc, vals, f, st)?;
     if corners.iter().flat_map(|c| &c.members).any(|m| m.feature.as_ref().is_some_and(|n| *n != f.name)) {
         return Err(DocError::Invalid("not supported yet: a corner with a member of another frame".into()));
     }
     let gap = gap_value(vals, gap.as_ref(), "`gap`")?;
     let records = corners;
-    let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), records, Some((vals, gap)))?;
+    let corners = &overrides(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), records, Some((vals, gap)))?;
     let coped = copes(&f.kind);
-    let (mut plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn, &boxes)?;
+    let (mut plan, crossing) = plans(*corner, (&segments, &drawn_lines), &planes, corners, &drawn, &boxes)?;
     // The plan that cuts the lines into pieces: Auto's, or the crossings' of a Mitre, Butt or Coped frame.
     let cutting = plan.as_ref().or(crossing.as_ref());
     let parts = cutting.map(|p| later_pieces(&p.pieces, &segments)).unwrap_or_default();
@@ -175,10 +175,12 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     let passing: Passing =
         cutting.into_iter().flat_map(|p| &p.passing).filter_map(|&(m, x, own)| Some(((line_id(m)?, line_id(x)?), stand_off(m, x, own)))).collect();
     // The members a copy keeps a name for: every piece crossings may make, those of a tube left whole too.
-    let every: Vec<String> = if f.body_names.is_empty() || passing.is_empty() {
+    // Listed as [`member_parts`] lists them, from the lines as drawn.
+    let every: Vec<String> = if f.body_names.is_empty() || (passing.is_empty() && segments == drawn_lines) {
         Vec::new()
     } else {
-        frame_layout::pieces(&segments, &planes, &drawn, corners).into_iter().map(|p| p.id).collect()
+        let corners = overrides(*corner, (&drawn_lines, &drawn_lines, &planes, &drawn, None), records, None)?;
+        frame_layout::pieces(&drawn_lines, &planes, &drawn, &corners).into_iter().map(|p| p.id).collect()
     };
     let (segments, planes, drawn) = pieced(segments, planes, drawn, cutting)?;
     let crossed = cutting.map(cut_pieces).unwrap_or_default();
@@ -1253,7 +1255,7 @@ fn cut_members(
 /// crossings overlapping. `boxes`: each line's section as placed ([`Layout::boxes`]); one not known counts as in line.
 fn plans(
     corner: CornerType,
-    segments: &[(String, Vec3, Vec3)],
+    (segments, drawn_lines): (&[(String, Vec3, Vec3)], &[(String, Vec3, Vec3)]),
     planes: &[MemberPlane],
     overrides: &[Override],
     drawn: &[usize],
@@ -1266,15 +1268,10 @@ fn plans(
     if overrides.len() > MAX_MEMBERS || overrides.iter().any(|o| o.members.len() > MAX_MEMBERS) {
         return Err(DocError::Invalid(format!("at most {MAX_MEMBERS} corner overrides of at most {MAX_MEMBERS} members in one feature")));
     }
-    // A tube offset off its line crosses the other somewhere else, or not at all.
-    let on_line = |k: usize, other: usize| {
-        let (Some((_, a, b)), Some((_, c, d)), Some(section)) = (segments.get(k), segments.get(other), boxes.get(k)) else { return true };
-        cad_geom::passing::within_width((*a, *b - *a), section, *d - *c, frame_corners::CORNER_TOL)
-    };
-    let covers = |x: usize, m: usize| in_line(segments, boxes, x, m) && on_line(x, m) && on_line(m, x);
+    let covers = |x: usize, m: usize| in_line(segments, boxes, x, m) && on_their_lines(segments, boxes, x, m);
     if corner != CornerType::Auto {
         // Every override but a crossing's names a corner, which corner_ends checks.
-        let plan = frame_layout::planned(segments, planes, drawn, &|_, _| true, &covers, overrides).0;
+        let plan = frame_layout::planned(segments, drawn_lines, planes, drawn, &|_, _| true, &covers, overrides).0;
         return Ok((None, (!plan.crossings.is_empty()).then_some(plan)));
     }
     if overrides.iter().any(|o| o.members.len() < 2) {
@@ -1283,7 +1280,72 @@ fn plans(
     // An overlap's override names no point of the plan ([`resolve_overlaps`] checks it).
     let overrides: Vec<Override> = overrides.iter().filter(|o| !overlap_override(segments, planes, o)).cloned().collect();
     // One feature's members share one section.
-    frame_layout::plan(segments, planes, drawn, &|_, _| true, &covers, &overrides).map(|p| (Some(p), None))
+    frame_layout::plan(segments, drawn_lines, planes, drawn, &|_, _| true, &covers, &overrides).map(|p| (Some(p), None))
+}
+
+/// Whether the tubes of lines i and j lie on their lines where those cross: one offset off its line crosses the other
+/// somewhere else, or not at all. By the `boxes` of [`Layout`]; one not known counts as so.
+fn on_their_lines(segments: &[(String, Vec3, Vec3)], boxes: &[Vec<Vec3>], i: usize, j: usize) -> bool {
+    let on = |k: usize, other: usize| {
+        let (Some((_, a, b)), Some((_, c, d)), Some(section)) = (segments.get(k), segments.get(other), boxes.get(k)) else { return true };
+        cad_geom::passing::within_width((*a, *b - *a), section, *d - *c, frame_corners::CORNER_TOL)
+    };
+    on(i, j) && on(j, i)
+}
+
+/// A frame's lines with the ends that lie inside another tube brought back to the point where the two lines cross, and
+/// which lines (m, x) make a T-joint by it, m ending in x ([`Feature::ends_inside_join`], #43691).
+type BroughtBack = (Vec<(String, Vec3, Vec3)>, Vec<(usize, usize)>);
+
+/// [`BroughtBack`] of `segments`: a tube crosses another only when it comes out of its far side
+/// ([`cad_geom::passing::comes_out`]). Where two lines alone cross and each tube ends inside the other, both ends come
+/// back and make a corner; where only the one laid first does, its end comes back to the other's side line, a T-joint.
+/// (The one laid later is cut there and its piece inside dropped, as at any crossing.) An override of the two
+/// (`records`) at a T-joint says which runs through, so it stays a crossing, whichever it names first left whole.
+fn ends_brought_back(corner: CornerType, (segments, _, planes, drawn, _): Lines, boxes: &[Vec<Vec3>], records: &[CornerOverride]) -> BroughtBack {
+    let (mut out, mut tees) = (segments.to_vec(), Vec::new());
+    if corner.is_none() {
+        return (out, tees);
+    }
+    // Which of line m's ends, out from the point, lie inside x's tube: start, end. `None`: not known.
+    let inside = |m: usize, x: usize, at: Vec3, near: [bool; 2]| -> Option<[bool; 2]> {
+        let ((_, a, b), (_, c, d)) = (segments.get(m)?, segments.get(x)?);
+        let (own, other) = (boxes.get(m).filter(|b| !b.is_empty())?, boxes.get(x).filter(|b| !b.is_empty())?);
+        let ends_in = |end: Vec3, dir: Vec3| {
+            let section: Vec<Vec3> = own.iter().map(|q| *q + (end - *a)).collect();
+            !cad_geom::passing::comes_out((dir, &section), (*d - *c, other), at, frame_corners::CORNER_TOL)
+        };
+        Some([near[0] && ends_in(*a, *a - *b), near[1] && ends_in(*b, *b - *a)])
+    };
+    let mut bring = |m: usize, at_start: bool, point: Vec3| {
+        let Some((_, a, b)) = segments.get(m) else { return };
+        // On its own line exactly, so its direction stays.
+        let to = *a + (*b - *a) * ((point - *a).dot(*b - *a) / (*b - *a).dot(*b - *a));
+        if let Some(s) = out.get_mut(m).filter(|_| to.is_finite()) {
+            if at_start { s.1 = to } else { s.2 = to }
+        }
+    };
+    for c in frame_layout::lone_crossings(segments, planes, drawn) {
+        let [(m, near_m), (x, near_x)] = c.lines;
+        // Tubes that pass beside each other, or half beside, are left to the plan.
+        if !on_their_lines(segments, boxes, m, x) || !(in_line(segments, boxes, x, m) || in_line(segments, boxes, m, x)) {
+            continue;
+        }
+        let (Some(in_m), Some(in_x)) = (inside(m, x, c.point, near_m), inside(x, m, c.point, near_x)) else { continue };
+        let named = |r: &CornerOverride| r.members.len() == 2 && [m, x].iter().all(|&k| segments.get(k).is_some_and(|s| r.lines().any(|l| l == s.0)));
+        match (in_m, in_x) {
+            ([true, false] | [false, true], [true, false] | [false, true]) => {
+                bring(m, in_m[0], c.point);
+                bring(x, in_x[0], c.point);
+            }
+            ([true, false] | [false, true], [false, false]) if !records.iter().any(named) => {
+                bring(m, in_m[0], c.point);
+                tees.push((m, x));
+            }
+            _ => {}
+        }
+    }
+    (out, tees)
 }
 
 /// Whether line x's tube covers the whole side of line m's, by the `boxes` of [`Layout`]; one not known counts as so.
@@ -1331,8 +1393,9 @@ fn overlap_overrides(corner: CornerType, segments: &[(String, Vec3, Vec3)], plan
     overrides.iter().enumerate().filter(|(_, o)| overlap_override(segments, planes, o)).map(|(k, _)| k).collect()
 }
 
-/// A frame's whole lines as laid out ([`segments`]): each with its plane, the drawing order and the sketch's X axis.
-type Lines<'a> = (&'a [(String, Vec3, Vec3)], &'a [MemberPlane], &'a [usize], Option<Vec3>);
+/// A frame's whole lines as laid out ([`Layout`]) and as drawn ([`segments`]), which give the laying order: each with its
+/// plane, the drawing order and the sketch's X axis.
+type Lines<'a> = (&'a [(String, Vec3, Vec3)], &'a [(String, Vec3, Vec3)], &'a [MemberPlane], &'a [usize], Option<Vec3>);
 
 /// Each record's lines in the order today's rules lay them with no Flip (#17854): [0] runs through (a butt's through
 /// member, Auto's long tube, the line a crossing keeps whole, the tube an overlap leaves whole), [1] is the other of
@@ -1342,14 +1405,22 @@ type Lines<'a> = (&'a [(String, Vec3, Vec3)], &'a [MemberPlane], &'a [usize], Op
 /// worked out as the build works it out: Auto's plan ([`frame_layout::planned`]), stage 1's corners
 /// ([`corner_ends`]: [`frame_corners::through`] by line length), chained corners as [`auto_ends`] cuts them, and the
 /// laying order for crossings and overlaps.
-fn orders(corner: CornerType, (segments, planes, drawn, sketch_x): Lines, records: &[CornerOverride], laid_pair: bool) -> Vec<Option<Vec<String>>> {
+fn orders(
+    corner: CornerType,
+    (segments, drawn_lines, planes, drawn, sketch_x): Lines,
+    records: &[CornerOverride],
+    laid_pair: bool,
+) -> Vec<Option<Vec<String>>> {
     let mut out = vec![None; records.len()];
     // A design file is hostile input: past the caps the build says so.
     if records.len() > MAX_MEMBERS || records.iter().any(|r| r.members.len() > MAX_MEMBERS) {
         return out;
     }
-    let place: HashMap<&str, usize> =
-        frame_layout::ranks(segments, planes, drawn).iter().enumerate().filter_map(|(i, r)| Some((segments.get(r.member)?.0.as_str(), i))).collect();
+    let place: HashMap<&str, usize> = frame_layout::ranks(drawn_lines, planes, drawn)
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((segments.get(r.member)?.0.as_str(), i)))
+        .collect();
     let laid = |lines: &[String]| {
         let mut lines = lines.to_vec();
         lines.sort_by_key(|l| place.get(l.as_str()).copied().unwrap_or(usize::MAX));
@@ -1365,7 +1436,7 @@ fn orders(corner: CornerType, (segments, planes, drawn, sketch_x): Lines, record
     let (plan, matched) = if corner.is_none() {
         (None, Vec::new())
     } else {
-        let (plan, matched) = frame_layout::planned(segments, planes, drawn, &|_, _| true, &|_, _| true, &unflipped);
+        let (plan, matched) = frame_layout::planned(segments, drawn_lines, planes, drawn, &|_, _| true, &|_, _| true, &unflipped);
         (Some(plan), matched)
     };
     // The plan that cuts the lines into pieces, as [`plans`] keeps it.
@@ -1465,7 +1536,18 @@ pub fn default_orders(doc: &Document, st: &ModelState, f: &Feature, sets: &[Vec<
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let (vals, _) = super::evaluation_values(doc);
-    let (segments, sketch_x, drawn, planes) = segments(doc, &vals, f, st)?;
+    // Laid out as with none of its corner records.
+    let mut plain = f.clone();
+    if let FeatureKind::FrameMember { corners, .. } = &mut plain.kind {
+        corners.clear();
+    }
+    let (segments, drawn_lines, sketch_x, drawn, planes, tees) = match layout(doc, &vals, &plain, st) {
+        Ok(l) => (l.segments, l.drawn_lines, l.sketch_x, l.drawn, l.planes, l.tees),
+        Err(_) => {
+            let (lines, sketch_x, drawn, planes) = segments(doc, &vals, f, st)?;
+            (lines.clone(), lines, sketch_x, drawn, planes, Vec::new())
+        }
+    };
     let records: Vec<CornerOverride> = sets
         .iter()
         .map(|set| CornerOverride {
@@ -1475,7 +1557,16 @@ pub fn default_orders(doc: &Document, st: &ModelState, f: &Feature, sets: &[Vec<
             coped: None,
         })
         .collect();
-    Ok(orders(*corner, (&segments, &planes, &drawn, sketch_x), &records, true))
+    let mut orders = orders(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), &records, true);
+    // At a T-joint made by an end inside a tube, the tube it ends in runs through.
+    let line = |k: usize| segments.get(k).map(|s| s.0.clone());
+    for (set, order) in sets.iter().zip(orders.iter_mut()).filter(|(set, _)| set.len() == 2) {
+        let tee = tees.iter().find_map(|&(m, x)| Some([line(x)?, line(m)?]).filter(|t| t.iter().all(|l| set.contains(l))));
+        if let Some(t) = tee {
+            *order = Some(t.to_vec());
+        }
+    }
+    Ok(orders)
 }
 
 /// The fits of `plan` where its crossings cut a line, exactly as Auto fits them: each piece's end cut there, and each
@@ -2547,6 +2638,10 @@ pub(super) type Turns = BTreeMap<String, (f64, Vec2)>;
 /// its bounding box), and the axis the profile takes as up.
 struct Layout {
     segments: Vec<(String, Vec3, Vec3)>,
+    /// The lines as drawn: `segments` before any end inside another tube was brought back ([`ends_brought_back`]).
+    drawn_lines: Vec<(String, Vec3, Vec3)>,
+    /// The T-joints those ends make.
+    tees: Vec<(usize, usize)>,
     regions: Vec<Region2>,
     description: String,
     at: Vec2,
@@ -2589,21 +2684,39 @@ fn member_placing(
 }
 
 fn layout(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Layout> {
-    let (segments, sketch_x, drawn, planes) = segments(doc, vals, f, st)?;
+    let (drawn_lines, sketch_x, drawn, planes) = segments(doc, vals, f, st)?;
     let (Section { regions, description, at, turn, turns, centre, origin }, placing) = placed_profile(doc, vals, f, st)?;
-    let FeatureKind::FrameMember { up, corner, .. } = &f.kind else {
+    let FeatureKind::FrameMember { up, corner, corners, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
+    let lines: Lines = (&drawn_lines, &drawn_lines, &planes, &drawn, sketch_x);
     // Lines whose sections can't be placed are the build's to report.
-    let boxes =
-        section_boxes(*corner, (&segments, &planes, &drawn, sketch_x), &regions, ((at, turn), &placing, &turns, centre), *up).unwrap_or_default();
-    Ok(Layout { segments, regions, description, at, turn, sketch_x, drawn, planes, turns, centre, placing, origin, up: *up, boxes })
+    let boxes = section_boxes(*corner, lines, &regions, ((at, turn), &placing, &turns, centre), *up).unwrap_or_default();
+    let (segments, tees) = if f.ends_inside_join { ends_brought_back(*corner, lines, &boxes, corners) } else { (drawn_lines.clone(), Vec::new()) };
+    Ok(Layout {
+        segments,
+        drawn_lines,
+        tees,
+        regions,
+        description,
+        at,
+        turn,
+        sketch_x,
+        drawn,
+        planes,
+        turns,
+        centre,
+        placing,
+        origin,
+        up: *up,
+        boxes,
+    })
 }
 
 /// [`Layout::boxes`]: each whole line's section placed as [`section_axes`] and [`member_placing`] place its members.
 fn section_boxes(
     corner: CornerType,
-    (segments, planes, drawn, _): Lines,
+    (segments, _, planes, drawn, _): Lines,
     regions: &[Region2],
     (own, placing, turns, centre): ((Vec2, f64), &BTreeMap<String, (Vec2, f64)>, &Turns, Vec2),
     up: frame::UpAxis,
@@ -2877,12 +2990,12 @@ pub fn section_view(doc: &Document, st: &ModelState, f: &Feature, placed: &crate
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
     let (vals, _) = doc.param_values();
-    let Layout { segments, regions, at, turn, sketch_x, drawn, planes, origin, up, boxes, .. } = layout(doc, &vals, f, st)?;
+    let Layout { segments, drawn_lines, regions, at, turn, sketch_x, drawn, planes, origin, up, boxes, .. } = layout(doc, &vals, f, st)?;
     let (line, a, b) = segments.first().cloned().ok_or_else(|| DocError::Invalid("the member feature has no lines".into()))?;
     // The axes as the body is made ([`member_pivot`]'s way): under Auto they follow the frame's plan.
     let gap = gap_value(&vals, gap.as_ref(), "`gap`")?;
-    let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((&vals, gap)))?;
-    let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn, &boxes)?;
+    let corners = &overrides(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), corners, Some((&vals, gap)))?;
+    let (plan, crossing) = plans(*corner, (&segments, &drawn_lines), &planes, corners, &drawn, &boxes)?;
     let (segments, planes, _) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
     // The piece from the first line's start keeps the line's id.
     let m = segments.iter().position(|s| s.0 == line).ok_or_else(|| DocError::Invalid("the member feature has no lines".into()))?;
@@ -2988,10 +3101,11 @@ fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } = layout(doc, vals, f, st)?;
+    let Layout { segments, drawn_lines, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } =
+        layout(doc, vals, f, st)?;
     let gap = gap_value(vals, gap.as_ref(), "`gap`")?;
-    let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, gap)))?;
-    let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn, &boxes)?;
+    let corners = &overrides(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), corners, Some((vals, gap)))?;
+    let (plan, crossing) = plans(*corner, (&segments, &drawn_lines), &planes, corners, &drawn, &boxes)?;
     let overlaps = overlap_overrides(*corner, &segments, &planes, corners);
     // Each member's placing and Rotate turn (#15070), by its line, as [`built`] turns it.
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
@@ -3063,10 +3177,11 @@ pub(crate) fn member_stand(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
     let FeatureKind::FrameMember { corner, corners, gap, .. } = &f.kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    let Layout { segments, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } = layout(doc, vals, f, st)?;
+    let Layout { segments, drawn_lines, regions, at, turn, sketch_x, drawn, planes, turns, centre, placing, up, boxes, .. } =
+        layout(doc, vals, f, st)?;
     let gap = gap_value(vals, gap.as_ref(), "`gap`")?;
-    let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((vals, gap)))?;
-    let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn, &boxes)?;
+    let corners = &overrides(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), corners, Some((vals, gap)))?;
+    let (plan, crossing) = plans(*corner, (&segments, &drawn_lines), &planes, corners, &drawn, &boxes)?;
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
     let unturned: Turns = turns.into_iter().map(|(line, (_, shift))| (line, (0.0, shift))).collect();
     let (ats, group_turns, _) = member_placing(&lines, &placing, (at, turn), &unturned, centre);
@@ -3277,9 +3392,9 @@ pub(crate) fn built_line_ids(doc: &Document, st: &ModelState, f: &Feature) -> Re
     if !ids.iter().any(|id| id.contains('>')) {
         return Ok(ids);
     }
-    let Layout { segments, sketch_x, drawn, planes, boxes, .. } = layout(doc, &doc.evaluation_values(), f, st)?;
-    let corners = overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, None)?;
-    let (plan, crossing) = plans(*corner, &segments, &planes, &corners, &drawn, &boxes)?;
+    let Layout { segments, drawn_lines, sketch_x, drawn, planes, boxes, .. } = layout(doc, &doc.evaluation_values(), f, st)?;
+    let corners = overrides(*corner, (&segments, &drawn_lines, &planes, &drawn, sketch_x), corners, None)?;
+    let (plan, crossing) = plans(*corner, (&segments, &drawn_lines), &planes, &corners, &drawn, &boxes)?;
     Ok(match plan.or(crossing) {
         Some(plan) => plan.pieces.into_iter().map(|p| p.id).collect(),
         None => segments.into_iter().map(|s| s.0).collect(),
@@ -3320,7 +3435,7 @@ pub fn member_parts(st: &ModelState, kind: &FeatureKind) -> Result<(Vec<String>,
                 let planes = vec![ps.sketch.wires.is_empty().then(|| (ps.plane.normal(), ps.plane.x)); segments.len()];
                 let drawn = drawn_order(&ps.sketch, &segments);
                 // The sketch's own X breaks no tie that cuts a line: only a crossing's order does.
-                let corners = overrides(*corner, (&segments, &planes, &drawn, None), corners, None)?;
+                let corners = overrides(*corner, (&segments, &segments, &planes, &drawn, None), corners, None)?;
                 let pieces = frame_layout::pieces(&segments, &planes, &drawn, &corners);
                 if pieces.len() + pairs.len() > MAX_MEMBERS {
                     return Err(too_many_pieces());

@@ -8124,6 +8124,13 @@ pub struct Feature {
     /// without it (saved before then) keeps the piece it was built with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub equal_piece_by_place: bool,
+    /// Where a Frame Member's tubes meet near their ends, a tube counts as crossing another only when it
+    /// comes out of its far side (#43691): one that ends inside it ends at its side, and two that end
+    /// inside each other make a corner, as where their lines are drawn to meet. Older builds cut one of
+    /// the two in pieces at every point their lines cross. Set on a Frame Member when it is made; one
+    /// without it (saved before then) keeps the pieces it was built with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ends_inside_join: bool,
     /// A Trim/Extend made with several rails can follow one continuous cylinder across a
     /// pipe splice. Earlier trims used a tangent plane, whose face later features can name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -11963,6 +11970,7 @@ impl Document {
             section_face_order: false,
             section_whole_sides: false,
             equal_piece_by_place: false,
+            ends_inside_join: false,
             sheet_walls: Vec::new(),
             continuous_pipe_seat: false,
             plate_face_history: false,

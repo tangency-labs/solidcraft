@@ -4342,6 +4342,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         equal_piece_by_place: bool,
         #[serde(default)]
+        ends_inside_join: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         made_component: Option<u64>,
@@ -4388,6 +4390,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 equal_piece_by_place: w.equal_piece_by_place,
+                ends_inside_join: w.ends_inside_join,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,
@@ -4474,6 +4477,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         equal_piece_by_place: bool,
         #[serde(default)]
+        ends_inside_join: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         made_component: Option<u64>,
@@ -4530,6 +4535,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 equal_piece_by_place: w.equal_piece_by_place,
+                ends_inside_join: w.ends_inside_join,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,
@@ -4619,6 +4625,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         equal_piece_by_place: bool,
         #[serde(default)]
+        ends_inside_join: bool,
+        #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
         made_component: Option<u64>,
@@ -4665,6 +4673,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 section_whole_sides: w.section_whole_sides,
                 equal_piece_by_place: w.equal_piece_by_place,
+                ends_inside_join: w.ends_inside_join,
                 continuous_pipe_seat: false,
                 plate_face_history: false,
                 network_face_history: false,

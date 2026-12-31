@@ -39,6 +39,26 @@ pub fn within_width((p, d): (Vec3, Vec3), section: &[Vec3], other: Vec3, tol: f6
     section.iter().any(|q| at(q) <= tol) && section.iter().any(|q| at(q) >= -tol)
 }
 
+/// Whether a member along `a` that ends at `end` comes wholly out of the far side of the one along `b`,
+/// having crossed it at `at`: level with that side, or with part of its end still inside, it does not.
+/// Each section is given by its corners, `a`'s at its end, `b`'s anywhere along it. True for parallel
+/// directions.
+#[must_use]
+pub fn comes_out(
+    (a, end): (Vec3, &[Vec3]),
+    (b, b_section): (Vec3, &[Vec3]),
+    at: Vec3,
+    tol: f64,
+) -> bool {
+    // Square to `b` in the plane of the two, the way `a` runs.
+    let Some(w) = b.cross(a).cross(b).normalized() else {
+        return true;
+    };
+    let far = |q: &Vec3| (*q - at).dot(w);
+    let side = b_section.iter().map(far).fold(f64::NEG_INFINITY, f64::max);
+    end.iter().map(far).fold(f64::INFINITY, f64::min) > side + tol
+}
+
 /// How far a member's section, given by its corners, reaches from the line it runs along, from `p`
 /// along `d`: 0 for a line with no direction.
 #[must_use]
@@ -90,6 +110,29 @@ mod tests {
         assert!(!holds(21.0, Vec3::X));
         assert!(!holds(-21.0, Vec3::new(1.0, 1.0, 0.0)));
         assert!(holds(21.0, Vec3::Y), "parallel");
+    }
+
+    #[test]
+    fn a_member_comes_out_only_past_the_whole_far_side() {
+        let b = square(Vec3::new(300.0, 0.0, 0.0), Vec3::Y, Vec3::Z);
+        let out = |a: Vec3, past: f64| {
+            let u = a.cross(Vec3::Z);
+            comes_out(
+                (a, &square(a * past, u, Vec3::Z)),
+                (Vec3::X, &b),
+                Vec3::ZERO,
+                1e-6,
+            )
+        };
+        for (past, want) in [(10.0, false), (20.0, false), (20.1, true)] {
+            assert_eq!(out(Vec3::Y, past), want, "{past}");
+            assert_eq!(out(-Vec3::Y, past), want, "{past}, the other way");
+        }
+        // At 45° its near corner is out once its line is 20 past the point it leaves the side at.
+        let slant = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let level = 20.0 * 2.0_f64.sqrt() + 20.0;
+        assert!(!out(slant, level - 0.1) && out(slant, level + 0.1));
+        assert!(out(Vec3::X, 1.0), "parallel");
     }
 
     #[test]

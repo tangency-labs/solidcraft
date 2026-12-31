@@ -2765,6 +2765,172 @@ fn a_tube_crossing_another_near_its_end_keeps_that_end() {
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
 }
 
+/// Two 40 × 60 tubes, `short` and `long`, on the lines given, in that drawing order or the other.
+fn two_tubes(short: [[f64; 2]; 2], long: [[f64; 2]; 2], short_first: bool, extra: Value) -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+    let mut lines = [("short", short), ("long", long)];
+    if !short_first {
+        lines.reverse();
+    }
+    for (id, points) in lines {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let profile = json!({"kind": "rect_tube", "width": 40, "height": 60, "wall": 3, "outer_radius": 0});
+    let mut p = json!({"sketch": "F", "profile": profile, "fit_ends": true, "names": {"short": "S", "long": "L"}});
+    p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let fid = run(&mut s, "frame.member", p)["feature"].as_u64().unwrap();
+    (s, fid)
+}
+
+/// #43691: a tube that ends inside another doesn't cross it, so it doesn't cut it in two: it ends at its side, as where
+/// its line is drawn to the other's. Only one that comes out of the far side crosses.
+#[test]
+fn a_tube_ending_inside_another_ends_at_its_side_and_leaves_it_whole() {
+    let mut wrong = Vec::new();
+    for corner in ["auto", "butt", "mitre"] {
+        for short_first in [true, false] {
+            for turned in [None, Some("short"), Some("long")] {
+                // The half width of `short` across `long`'s way, 20, or 30 turned.
+                let half = if turned == Some("short") { 30.0 } else { 20.0 };
+                // How far `long` ends past `short`'s line: just past it, inside, level with the far side, and out of it.
+                for (past, out) in [(0.5, false), (10.93, false), (half, false), (half + 0.5, true), (half + 30.0, true)] {
+                    let turns: serde_json::Map<String, Value> = turned.iter().map(|t| ((*t).to_string(), json!(90.0))).collect();
+                    let (mut s, _) = two_tubes(
+                        [[80.0, 0.0], [320.0, 0.0]],
+                        [[200.0, -400.0], [200.0, past]],
+                        short_first,
+                        json!({"corner": corner, "turns": turns}),
+                    );
+                    let made = boxes(&mut s);
+                    // Turned, `long` is thinner than `short` and passes through it, leaving it in one piece.
+                    let tubes = if turned == Some("long") { 2 } else { 3 };
+                    let ok = if out {
+                        made.len() == tubes && made.values().any(|b| (b.1[1] - past).abs() < 1e-3)
+                    } else {
+                        // A turned tube is taller than the other: it may keep its corners over and under it, to its line.
+                        let end = made.get("L").map_or(f64::NAN, |b| b.1[1]);
+                        let end_ok = (end + half).abs() < 1e-3 || (turned == Some("short") && end.abs() < 1e-3);
+                        made.len() == 2 && made.get("S").is_some_and(|b| (b.0[0] - 80.0).abs() < 1e-3 && (b.1[0] - 320.0).abs() < 1e-3) && end_ok
+                    };
+                    let over = overlap_all(&mut s);
+                    if !ok || over > 1e-3 {
+                        wrong.push(format!("{corner}, short first {short_first}, turned {turned:?}, {past} past: overlap {over}, {made:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// #43691: two tubes that each end inside the other make the corner they make where their lines are drawn to meet, with
+/// the frame's type or their own override's, and no scrap past it.
+#[test]
+fn two_tubes_ending_inside_each_other_make_a_corner() {
+    let flips = [
+        json!([]),
+        json!([{"members": ["short", "long"], "kind": "auto", "flip": false}]),
+        json!([{"members": ["short", "long"], "kind": "auto", "flip": true}]),
+    ];
+    let mut wrong = Vec::new();
+    for corner in ["auto", "butt", "mitre"] {
+        for short_first in [true, false] {
+            for corners in &flips {
+                let extra = json!({"corner": corner, "corners": corners});
+                let made = |past: f64| {
+                    let (mut s, _) = two_tubes([[-past, 0.0], [240.0, 0.0]], [[0.0, -400.0], [0.0, past]], short_first, extra.clone());
+                    let over = overlap_all(&mut s);
+                    (volumes_and_boxes(&mut s, &[]), boxes(&mut s).len(), over)
+                };
+                let ((want, ..), (got, n, over)) = (made(0.0), made(10.93));
+                let same = want.iter().zip(&got).all(|(w, g)| (w.0 - g.0).abs() < 1e-3 * w.0 && near3(w.1, g.1) && near3(w.2, g.2));
+                if !same || n != 2 || over > 1e-3 {
+                    wrong.push(format!("{corner}, short first {short_first}, {corners}: {n} tubes, overlap {over}, {got:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// #43691: which tube runs through at such a joint can still be set, a frame saved before keeps its pieces, and one made
+/// now keeps its shape through a save, a copy and an edit.
+#[test]
+fn a_tube_ending_inside_another_can_be_flipped_and_older_frames_keep_their_pieces() {
+    let lines = ([[80.0, 0.0], [320.0, 0.0]], [[200.0, -400.0], [200.0, 10.93]]);
+    let make = |corners: Value| two_tubes(lines.0, lines.1, true, json!({"corner": "butt", "corners": corners}));
+    let (mut s, fid) = make(json!([]));
+    let made = boxes(&mut s);
+    assert_eq!(made.len(), 2, "{made:?}");
+    // Unflipped, the tube it ends in runs through; flipped, it does.
+    let (mut same, _) = make(json!([{"members": ["short", "long"], "kind": "auto", "flip": false}]));
+    assert_eq!(boxes(&mut same), made);
+    let (mut flipped, _) = make(json!([{"members": ["short", "long"], "kind": "auto", "flip": true}]));
+    assert_eq!(boxes(&mut flipped).len(), 3, "{:?}", boxes(&mut flipped));
+    // Each body is still found by its line.
+    let st = s.model.state();
+    let f = s.doc.feature(fid).unwrap().clone();
+    let found = solidcraft_doc::frame::members_of_bodies(&s.doc, &st, &f, &["S", "L"]).unwrap();
+    assert_eq!(found, [Some("short".to_string()), Some("long".to_string())]);
+    // A copy has the same tubes, each found by its line.
+    run(&mut s, "timeline.copy", json!({"features": [fid]}));
+    let pasted = run(&mut s, "timeline.paste", json!({}))["pasted"].clone();
+    let frame = |id: &u64| s.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_doc::FeatureKind::FrameMember { .. }));
+    let copy = pasted.as_array().unwrap().iter().filter_map(|p| p["id"].as_u64()).find(frame).unwrap();
+    let (st, f) = (s.model.state(), s.doc.feature(copy).unwrap().clone());
+    let copied: Vec<String> = st.bodies.iter().filter(|b| b.feature == copy).map(|b| b.name.to_string()).collect();
+    let copied: Vec<&str> = copied.iter().map(String::as_str).collect();
+    assert_eq!(solidcraft_doc::frame::members_of_bodies(&s.doc, &st, &f, &copied).unwrap(), found);
+    run(&mut s, "timeline.delete", json!({"feature": copy}));
+    // Saved and opened again.
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert!(opened.feature(fid).unwrap().ends_inside_join);
+    // As an older build saved it: the tube it ends in is in two pieces.
+    s.doc_mut().feature_mut(fid).unwrap().ends_inside_join = false;
+    s.refresh();
+    assert_eq!(boxes(&mut s).len(), 3, "{:?}", boxes(&mut s));
+}
+
+/// #43691: tubes drawn a little past each corner of a rectangle make the rectangle, with a tube across it that ends
+/// inside two sides and one across both it and them. A line wholly inside another tube makes none, as before.
+#[test]
+fn a_rectangle_drawn_past_its_corners_is_a_rectangle() {
+    for corner in ["auto", "butt", "mitre"] {
+        let built = |o: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+            for (id, points) in [
+                ("b", [[-o, 0.0], [600.0 + o, 0.0]]),
+                ("r", [[600.0, -o], [600.0, 400.0 + o]]),
+                ("t", [[600.0 + o, 400.0], [-o, 400.0]]),
+                ("l", [[0.0, 400.0 + o], [0.0, -o]]),
+                ("m", [[200.0, -o], [200.0, 400.0 + o]]),
+                ("x", [[-o, 150.0], [600.0 + o, 150.0]]),
+            ] {
+                run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let names = json!({"b": "B", "r": "R", "t": "T", "l": "L", "m": "M", "x": "X"});
+            run(&mut s, "frame.member", json!({"sketch": "F", "profile": square_tube(), "corner": corner, "fit_ends": true, "names": names}));
+            assert!(overlap_all(&mut s) < 1e-3, "{corner} {o}");
+            boxes(&mut s)
+        };
+        let (want, got) = (built(0.0), built(9.0));
+        assert_eq!(got.len(), 7, "{corner}: {got:?}");
+        let span = |b: &std::collections::BTreeMap<String, ([f64; 3], [f64; 3])>| {
+            let mut all: Vec<[i64; 6]> =
+                b.values().map(|b| [b.0[0], b.0[1], b.0[2], b.1[0], b.1[1], b.1[2]].map(|v| (v * 100.0).round() as i64)).collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(span(&got), span(&want), "{corner}");
+    }
+    let (mut s, _) = two_tubes([[-10.0, 0.0], [10.0, 0.0]], [[0.0, -400.0], [0.0, 200.0]], true, json!({"corner": "butt"}));
+    assert_eq!(boxes(&mut s).len(), 1, "a line wholly inside the other tube makes none");
+}
+
 /// #42812: `frame-fit-ends-side-lost-0.75.0.sc`, saved by 0.75.0: a 60 mm tube over a 25 mm rail, both its ends lost. It
 /// opens as saved and says that it came out differently, and Undo shows it rebuilt with both.
 #[test]

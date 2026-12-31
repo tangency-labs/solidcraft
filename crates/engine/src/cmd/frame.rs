@@ -626,7 +626,12 @@ fn feature_in_active(s: &Session, cmd: &str, kind: &FeatureKind) -> Result<Featu
     super::component::to_active_frame(s, &mut laid);
     let mut v = serde_json::to_value(&laid).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(o) = v.as_object_mut() {
-        o.extend([("id".to_string(), json!(0)), ("name".to_string(), json!("")), ("component".to_string(), json!(s.active_component))]);
+        o.extend([
+            ("id".to_string(), json!(0)),
+            ("name".to_string(), json!("")),
+            ("component".to_string(), json!(s.active_component)),
+            ("ends_inside_join".to_string(), json!(true)),
+        ]);
     }
     serde_json::from_value(v).map_err(|e| bad(cmd, e.to_string()))
 }

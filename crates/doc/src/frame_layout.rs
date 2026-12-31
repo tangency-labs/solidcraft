@@ -579,16 +579,18 @@ type End = (usize, usize, bool);
 /// An override matches the point whose ending lines, or whose crossing lines, are exactly its `members` (line ids,
 /// never piece ids; decision 3); one that matches nothing fails. Of three or more, its first two are the two that
 /// make the corner, or that a crossing's Flip chooses between ([`pair_first`]). `same_section` and `covers` take two
-/// line indices.
+/// line indices. The laying order is `drawn_lines`', the lines before any end was brought back to a joint
+/// ([`lone_crossings`]): that changes no line's place.
 pub fn plan(
     segments: &[(String, Vec3, Vec3)],
+    drawn_lines: &[(String, Vec3, Vec3)],
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
     covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> Result<Plan> {
-    let (plan, matched) = planned(segments, planes, drawn, same_section, covers, overrides);
+    let (plan, matched) = planned(segments, drawn_lines, planes, drawn, same_section, covers, overrides);
     if matched.contains(&false) {
         return Err(DocError::Invalid("A corner override is not at a corner of the frame".into()));
     }
@@ -599,19 +601,20 @@ pub fn plan(
 /// only some of them are known (a sketch's lines, without the pairs). Where the tubes lie isn't known here, so a line
 /// that passes a crossing whole ([`Plan::passing`]) is listed with the pieces it would have; no body is made for them.
 pub fn pieces(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[usize], overrides: &[Override]) -> Vec<Piece> {
-    planned(segments, planes, drawn, &|_, _| true, &|_, _| true, overrides).0.pieces
+    planned(segments, segments, planes, drawn, &|_, _| true, &|_, _| true, overrides).0.pieces
 }
 
 /// [`plan`], and whether each override matched.
 pub(crate) fn planned(
     segments: &[(String, Vec3, Vec3)],
+    drawn_lines: &[(String, Vec3, Vec3)],
     planes: &[MemberPlane],
     drawn: &[usize],
     same_section: &dyn Fn(usize, usize) -> bool,
     covers: &dyn Fn(usize, usize) -> bool,
     overrides: &[Override],
 ) -> (Plan, Vec<bool>) {
-    let (laid, xs) = laying(segments, planes, drawn);
+    let (laid, xs) = laying(drawn_lines, planes, drawn);
     let mut place = vec![usize::MAX; segments.len()];
     for (i, r) in laid.iter().enumerate() {
         if let Some(p) = place.get_mut(r.member) {
@@ -851,6 +854,38 @@ pub(crate) fn planned(
     }
     fits.sort_by_key(|f| (at(f.member), f.member));
     (Plan { pieces, crossings, passing, crossing_overrides, ranks, corners, fits, chained }, used)
+}
+
+/// A point where the middles of exactly two of one group's lines cross and no other line is.
+pub(crate) struct LoneCrossing {
+    pub point: Vec3,
+    /// The two lines (indices into `segments`), the one laid first first, each with whether nothing else meets it
+    /// between the point and its start, and its end.
+    pub lines: [(usize, [bool; 2]); 2],
+}
+
+/// Every [`LoneCrossing`] of the lines `segments`: where a tube may end inside the other instead of crossing it.
+pub(crate) fn lone_crossings(segments: &[(String, Vec3, Vec3)], planes: &[MemberPlane], drawn: &[usize]) -> Vec<LoneCrossing> {
+    let (laid, xs) = laying(segments, planes, drawn);
+    let place: HashMap<usize, (usize, usize)> = laid.iter().enumerate().map(|(i, r)| (r.member, (i, r.group))).collect();
+    let finite = |m: usize| segments.get(m).is_some_and(|(_, a, b)| a.is_finite() && b.is_finite() && a.dist(*b).is_finite());
+    let mut points = Points::default();
+    let lines = graph(segments, &laid.iter().map(|r| r.member).filter(|&m| finite(m)).collect::<Vec<_>>(), &mut points);
+    let mut out = Vec::new();
+    for (n, ks) in node_lines(&lines).into_iter().collect::<BTreeMap<_, _>>() {
+        let [i, j] = ks.as_slice() else { continue };
+        let of = |k: usize| {
+            let l = lines.get(k)?;
+            let (at, last) = (l.nodes.iter().position(|&x| x == n)?, l.nodes.len().checked_sub(1)?);
+            let &(place, group) = place.get(&l.member)?;
+            (at > 0 && at < last && group < xs.len()).then_some((place, group, (l.member, [at == 1, at + 1 == last])))
+        };
+        let (Some(a), Some(b), Some(&point)) = (of(*i), of(*j), points.at.get(n)) else { continue };
+        if a.1 == b.1 {
+            out.push(LoneCrossing { point, lines: if a.0 <= b.0 { [a.2, b.2] } else { [b.2, a.2] } });
+        }
+    }
+    out
 }
 
 /// `items` (in laying order) with the two that override `o`'s first two lines name (`id`) first, in laying order, and
