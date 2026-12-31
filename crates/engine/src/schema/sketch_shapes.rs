@@ -178,7 +178,10 @@ fn snap_form(v: &Value) -> Option<bool> {
         .and_then(|t| t.strip_prefix("on:"))
         .and_then(|t| t.rsplit_once(':'))
         .is_some_and(|(_, xy)| matches!(numbers(xy)[..], [x, y] if x.is_finite() && y.is_finite()));
-    Some(vertex || edge || mid || on)
+    let sketch = text.and_then(|t| t.strip_prefix("sketch:")).and_then(|t| t.split_once(':')).is_some_and(|(id, tail)| {
+        id.parse::<u64>().is_ok() && tail.strip_prefix("p:").or_else(|| tail.strip_prefix("mid:")).is_some_and(|s| !s.is_empty())
+    });
+    Some(vertex || edge || mid || on || sketch)
 }
 
 /// `sketch.point`'s `point`: `[x, y]` (numbers, or text expressions over the design's parameters;
@@ -623,10 +626,10 @@ pub struct SlotOverallParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. A
-    /// coordinate typed as an expression over the design's parameters adds a point there, on the
-    /// round end and the slot's centre line, fixed where the parameters put it, so the slot
-    /// follows them. A point's id or a snap is not taken.
+    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. A point is
+    /// always kept there, held at the round end's midpoint (and as an end of the slot's centre
+    /// line). A coordinate typed as an expression over the design's parameters fixes that point
+    /// where the parameters put it, so the slot follows them. A point's id or a snap is not taken.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "CornerPoint")]
     pub p0: Option<CornerPoint>,

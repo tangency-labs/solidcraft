@@ -126,7 +126,11 @@ impl From<ViewState> for SheetSceneView {
         SheetSceneView {
             view: ids::encode(v.view),
             status: v.status.name(),
-            reason: v.status.reason().or(v.why).or(v.left_out),
+            reason: match (v.status.reason().or(v.why), v.left_out) {
+                (Some(note), Some(omitted)) => Some(format!("{note}; {}", omitted.reason())),
+                (None, Some(omitted)) => Some(omitted.reason()),
+                (note, None) => note,
+            },
             stats: v.stats.map(Into::into),
             label,
             hatches: v

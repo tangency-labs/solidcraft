@@ -1,1 +1,0 @@
-make: refuse a loft whose flat wall reverses between sections also where its corners were typed as rounded numbers, so that the wall turns a little from section to section (#37688)
