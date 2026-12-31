@@ -19,6 +19,14 @@ pub fn joined_within(pairs: impl IntoIterator<Item = [Vec3; 2]>, over: f64, with
     })
 }
 
+/// Whether `a` and `b` are as many points and each point of `a` lies no further than `tol` from
+/// some point of `b`: the same corners as two builds place them, in any order. Two sets of no
+/// points are the same. A point that is not finite lies near nothing.
+#[must_use]
+pub fn each_within(a: &[Vec3], b: &[Vec3], tol: f64) -> bool {
+    a.len() == b.len() && a.iter().all(|p| b.iter().any(|q| p.dist(*q) <= tol))
+}
+
 /// The cube `p` lies in, for cubes `width` wide. A coordinate too far out for an `i64` cube number
 /// takes the last number on its side.
 #[must_use]
@@ -110,6 +118,25 @@ mod tests {
         let pair = |d: f64| [[Vec3::ZERO, Vec3::X * d]];
         assert!(!joined_within(pair(0.25), 0.25, 0.5) && joined_within(pair(0.5), 0.25, 0.5));
         assert!(!joined_within([], 0.0, 1.0));
+    }
+
+    #[test]
+    fn points_are_each_within_a_distance_of_another_set_in_any_order() {
+        let corners = [Vec3::ZERO, Vec3::X * 4.0, Vec3::Y * 3.0];
+        let turned = [corners[2], corners[0], corners[1]];
+        assert!(each_within(&corners, &turned, 0.0));
+        // The limit itself is within; anything past it is not.
+        let moved = |d: f64| turned.map(|p| p + Vec3::Z * d);
+        assert!(each_within(&corners, &moved(1e-3), 1e-3));
+        assert!(!each_within(&corners, &moved(2e-3), 1e-3));
+        // One point elsewhere, or a point more or less, is another set.
+        let other = [corners[0], corners[1], Vec3::Y * 3.5];
+        assert!(!each_within(&corners, &other, 1e-3));
+        assert!(!each_within(&corners, &corners[..2], 1e-3));
+        assert!(!each_within(&corners[..2], &corners, 1e-3));
+        assert!(each_within(&[], &[], 1e-3));
+        let nan = [Vec3::new(f64::NAN, 0.0, 0.0)];
+        assert!(!each_within(&nan, &nan, 1e-3));
     }
 
     #[test]

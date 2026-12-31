@@ -1655,6 +1655,31 @@ impl Body {
         }
     }
 
+    /// How many corners face `face` has, where face `other_face` of `other` has as many and each
+    /// corner of this one lies within `tol` of one of that one's
+    /// ([`cad_geom::close_points::each_within`]): the two faces stand on the same points, however
+    /// their surfaces run between them. A corner is an end of one of the face's own edges
+    /// ([`Body::vertex_point`]). `None` where the corners differ, for a face past either body's
+    /// faces, and where a corner has no point.
+    #[track_caller]
+    pub fn face_corners_match(&self, face: usize, other: &Body, other_face: usize, tol: f64) -> Option<usize> {
+        let (here, there) = (self.face_corners(face)?, other.face_corners(other_face)?);
+        cad_geom::close_points::each_within(&here, &there, tol).then_some(here.len())
+    }
+
+    /// The points of the ends of face `face`'s own edges, each once, in vertex order; `None` past
+    /// the body's faces or where a vertex has no point.
+    #[track_caller]
+    fn face_corners(&self, face: usize) -> Option<Vec<Vec3>> {
+        let record = self.try_record().ok()?;
+        if face >= record.faces.len() {
+            return None;
+        }
+        let own = record.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face));
+        let ends: std::collections::BTreeSet<usize> = own.flat_map(|e| e.vertices).map(|v| v as usize).collect();
+        ends.into_iter().map(|v| self.vertex_point(v)).collect()
+    }
+
     /// For each of `edges` (canonical indices), whether its faces meet within `angle` all along
     /// it, as the kernel holding this body answers ([`solidcraft_kernel_api::HeldBody::edges_within`]);
     /// `None` when no other kernel holds it, its kernel gives no topology or no answer (an error
@@ -7859,6 +7884,10 @@ mod display_mesh_tests;
 #[cfg(test)]
 #[path = "regularization_protection_tests.rs"]
 mod regularization_protection_tests;
+
+#[cfg(test)]
+#[path = "face_corners_tests.rs"]
+mod face_corners_tests;
 
 /// The box of a record's vertices and its edges' control hulls ([`Body::outline_bounds`]).
 fn record_outline(record: &Brep) -> Aabb3 {

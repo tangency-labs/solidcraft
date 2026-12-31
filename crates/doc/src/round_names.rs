@@ -127,17 +127,13 @@ impl Stored<'_> {
         if !of_ruled {
             return false;
         }
-        let points = |b: &ModelBody| {
+        let face = |b: &ModelBody| {
             let names = naming::face_names(b);
             let mut named = names.iter().enumerate().filter(|(_, n)| *n == self.name).map(|(face, _)| face);
-            let (Some(face), None) = (named.next(), named.next()) else { return None };
-            let record = b.body.try_record().ok()?;
-            let own = record.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face));
-            let ends: BTreeSet<usize> = own.flat_map(|e| e.vertices).map(|v| v as usize).collect();
-            ends.into_iter().map(|v| b.body.vertex_point(v)).collect::<Option<Vec<Vec3>>>()
+            named.next().filter(|_| named.next().is_none())
         };
-        let (Some(was), Some(now)) = (points(was), points(now)) else { return false };
-        was.len() == 3 && now.len() == 3 && was.iter().all(|p| now.iter().any(|q| p.dist(*q) <= REFIT_TOL))
+        let (Some(saved), Some(built)) = (face(was), face(now)) else { return false };
+        was.body.face_corners_match(saved, &now.body, built, REFIT_TOL) == Some(3)
     }
 
     /// The faces of `was` with this very name, one at most of each body, or else the one the name
