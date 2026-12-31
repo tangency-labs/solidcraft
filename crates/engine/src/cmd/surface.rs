@@ -704,6 +704,8 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
     let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
         Some((edges, body)) => {
@@ -778,6 +780,8 @@ fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Surface Loft feature `surface.loft` makes with `p`.
 pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "surface.loft";
+    let with_edges = super::edge_rail::included(s, p, cmd)?;
+    let p = &*with_edges;
     let given = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must list the sections in order"))?;
     if !(2..=50).contains(&given.len()) {
         return Err(bad(cmd, "a loft needs 2…50 sections"));
