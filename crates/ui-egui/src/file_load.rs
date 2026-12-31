@@ -1050,6 +1050,25 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     out
 }
 
+/// An assembly a person opens comes in with its parts free when Preferences say so (#25335). A
+/// program that opens one says itself what it wants, an insert goes into a design whose parts stay
+/// as they are, and a circuit board is one thing.
+fn unlock_option(app: &SolveApp, request: &mut Request) {
+    use solidcraft_engine::io;
+    let person = request.reply.is_none() && request.chat_turn.is_none();
+    let assembly = (io::is_step_path(&request.path) || io::is_mesh_path(&request.path)) && !io::is_kicad_path(&request.path);
+    if app.preferences.unlock_opened_assemblies && request.kind == Kind::Open && person && assembly {
+        request.options.entry("unlocked").or_insert(json!(true));
+    }
+}
+
+/// Whether `request` opens an assembly unlocked for a person (`unlock_option`), who then drags its
+/// parts at once: it starts in Assemble mode.
+fn opens_unlocked(request: &Request) -> bool {
+    let person = request.reply.is_none() && request.chat_turn.is_none();
+    request.kind == Kind::Open && person && request.options.get("unlocked").and_then(Value::as_bool) == Some(true)
+}
+
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
     // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
@@ -1085,6 +1104,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         }
         step_folder_option(app, &request.path, &mut request.options);
         new_design_units(app, &mut request);
+        unlock_option(app, &mut request);
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1155,6 +1175,10 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 };
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
+                if r.is_ok() && opens_unlocked(&request) {
+                    let uid = app.session.uid;
+                    crate::file_kind_start::opened_unlocked(app, uid);
+                }
                 r.map(|()| Value::Null)
             }
             Kind::Recover { .. } => {
@@ -3061,6 +3085,9 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 app.home.add_recent(&request.path);
                 crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
+                if opens_unlocked(request) {
+                    crate::file_kind_start::opened_unlocked(app, uid);
+                }
             }
             if rebind_agent_tab
                 && let Some(turn) = opened_turn.as_ref()
@@ -3476,6 +3503,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     }
                     if request.kind == Kind::Open {
                         crate::documents::design_opened(app, &request.path);
+                        if opens_unlocked(request) {
+                            let uid = app.session.uid;
+                            crate::file_kind_start::opened_unlocked(app, uid);
+                        }
                         // A drawing file opens the design it draws on the drawing.
                         if let Some(id) =
                             made.result.pointer("/drawing_file/drawing").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)

@@ -164,6 +164,10 @@ macro_rules! design_preferences {
             /// The wheel steps the number under the pointer. Old settings have no separate wheel
             /// choice and follow step_values.
             step_values_wheel: Option<bool> = None, PAGE_DESIGN;
+            /// A STEP, IGES or other CAD assembly a person opens comes in with its parts free, so each
+            /// can be dragged at once (#25335). Off (the default): its parts are locked together until
+            /// Unlock Contents, as before.
+            unlock_opened_assemblies: bool = false, PAGE_DESIGN => check_id_help("prefs.unlock_opened_assemblies", "prefs.unlock_opened_assemblies_tip");
             /// Default modelling orientation: `z` (Z up) or `y` (Y up) (#3).
             up_axis: String = "z".into(), PAGE_DESIGN;
             /// A design coming back to its tab reads again the linked designs whose files changed since

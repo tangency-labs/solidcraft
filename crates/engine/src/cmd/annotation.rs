@@ -326,7 +326,7 @@ fn read_controls(s: &Session, placed: &Document, plane: &AnnotationPlane, contro
             ModelControls::Dimension { constraint: constraint.clone() }
         }
     };
-    let (status, _) = s.doc.resolve_model_controls(&s.model, plane, &controls);
+    let status = s.doc.model_controls_status(&s.model, plane, &controls);
     if !matches!(status, Status::Ok) {
         let (word, why, _) = status_words(status);
         return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {word}"))));
@@ -486,7 +486,7 @@ fn references(controls: &ModelControls) -> Vec<ReferenceResult> {
 /// is lost with what the dimension measures: only then is `now`, the plane as [`plane_now`] finds it,
 /// asked for.
 pub(super) fn reference_status<'n>(s: &Session, plane: &AnnotationPlane, now: impl FnOnce() -> &'n PlaneNow, controls: &ModelControls) -> Status {
-    match (s.doc.resolve_model_controls(&s.model, plane, controls).0, controls) {
+    match (s.doc.model_controls_status(&s.model, plane, controls), controls) {
         (Status::Ok, ModelControls::Dimension { constraint }) if now().is_lost(constraint) => {
             Status::Lost("what its dimension measures is gone from the model".into(), Vec::new())
         }
@@ -892,9 +892,14 @@ impl PlaneNow {
 
 /// [`PlaneNow`] for `plane`.
 pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
+    plane_reading(s, plane).0
+}
+
+/// Keep refresh diagnostics for callers that need positive evidence of a current measurement.
+pub(super) fn plane_reading(s: &Session, plane: &AnnotationPlane) -> (PlaneNow, Vec<String>) {
     let mut sketch = plane.sketch.clone();
     let mut lost = Vec::new();
-    let _ = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
+    let warnings = super::sketch_project::refresh_detail(s, &s.doc, plane.id, &mut sketch, &mut lost);
     // Every dimension on a plane is driven: each reads what it measures on the geometry as found
     // now, whether or not the refresh solved the sketch.
     let measured: Vec<(usize, f64)> = sketch
@@ -919,11 +924,11 @@ pub fn plane_now(s: &Session, plane: &AnnotationPlane) -> PlaneNow {
         None => true,
     };
     let lost = plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension() && is_lost(c)).map(|c| c.id.clone()).collect();
-    PlaneNow { sketch, lost }
+    (PlaneNow { sketch, lost }, warnings)
 }
 
 /// The links (projected model geometry) dimension `c` of `sketch` measures.
-fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
+pub(super) fn dimension_links<'a>(sketch: &'a solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint) -> Vec<&'a solidcraft_sketch::Link> {
     let (points, curves) = c.kind.indices();
     let mut ids: Vec<&str> = curves.iter().filter_map(|i| sketch.curves.get(*i).and_then(|cu| cu.link.as_deref())).collect();
     ids.extend(points.iter().chain(sketch.constraint_points(&c.kind).iter()).filter_map(|i| sketch.points.get(*i).and_then(|p| p.link.as_deref())));

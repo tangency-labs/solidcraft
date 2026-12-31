@@ -11,7 +11,7 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
-use super::measure_shape::{Shape, Slot, add_round, centre};
+use super::measure_shape::{Shape, Slot, add_round, centre_for_picks};
 use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
@@ -1545,7 +1545,7 @@ pub(super) fn measure_items(
         };
         let farthest = farthest(&a.geo, &b.geo);
         let far = farthest.map(|(p, q, _)| (p, q));
-        let c = centre(&a.shape, &b.shape);
+        let c = centre_for_picks(&a.shape, &b.shape, is_axis(0) || is_axis(1));
         // An exact closest or farthest distance stands only where the mesh agrees with it to
         // within its chord error and its two points lie on the items: a bounded face, an arc or a
         // slotted wall can end before the exact value's point.

@@ -249,6 +249,40 @@ fn tessellation_hint(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{} — {}{reason}", locale.given_name(body), locale.text(id)))
 }
 
+/// What Create Components from Bodies says of a history that stays, wholly or in part (#37135). The
+/// names in it are shown as they are.
+fn history_stays(locale: Locale, text: &str) -> Option<String> {
+    const MARK: &str = "\u{1}";
+    // The names `text` has where the English message `id` has `args`, in the order they stand there.
+    let names = |id: &str, args: &[&str]| -> Option<Vec<&str>> {
+        let marks: Vec<(&str, &str)> = args.iter().map(|arg| (*arg, MARK)).collect();
+        let english = Locale::new(&ENGLISH).format(id, &marks);
+        let mut fixed = english.split(MARK);
+        let mut rest = text.strip_prefix(fixed.next()?)?;
+        let fixed: Vec<&str> = fixed.collect();
+        let (last, middle) = fixed.split_last()?;
+        let mut found = Vec::new();
+        for part in middle {
+            let (name, after) = rest.split_once(part)?;
+            found.push(name);
+            rest = after;
+        }
+        found.push(rest.strip_suffix(last)?);
+        Some(found)
+    };
+    if let Some(&[feature, by]) = names("diagnostic.history_stays_used", &["feature", "by"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_stays_used", feature = feature, by = by));
+    }
+    if let Some(&[feature]) = names("diagnostic.history_stays_suppressed", &["feature"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_stays_suppressed", feature = feature));
+    }
+    if let Some(&[body, feature, other]) = names("diagnostic.history_left_shared", &["body", "feature", "other"]).as_deref() {
+        return Some(tr!(locale, "diagnostic.history_left_shared", body = body, feature = feature, other = other));
+    }
+    let [body, why] = names("diagnostic.history_left", &["body", "why"])?.try_into().ok()?;
+    Some(tr!(locale, "diagnostic.history_left", body = body, why = why))
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -796,11 +830,23 @@ impl LocaleNames for Locale {
         if let Some(message) = save_warning(self, text) {
             return message;
         }
+        if let Some(message) = history_stays(self, text) {
+            return message;
+        }
         if let Some(message) = translated_detail(self, text, "error.emboss_plane_orientation") {
             return message;
         }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
+        }
+        if let Some(picks) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(text) {
+            let named: Vec<String> = picks.steps.iter().map(|step| format!("`{}`", self.given_name(step))).collect();
+            let named = named.join(", ");
+            return match picks.more {
+                0 if picks.steps.len() == 1 => tr!(self, "diagnostic.check_picked_area", steps = &named),
+                0 => tr!(self, "diagnostic.check_picked_areas", steps = &named),
+                more => tr!(self, "diagnostic.check_picked_areas_more", steps = &named, count = &more.to_string()),
+            };
         }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
             // Where the message describes what is gone, that is shown in place of the saved name.
@@ -1459,6 +1505,25 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
     }
 
+    /// Create Components from Bodies says in the app's language what stays of a history, with the
+    /// names as they are and a reason it doesn't know in English (#37135).
+    #[test]
+    fn what_stays_of_a_history_is_said_in_the_interface_language() {
+        install();
+        for (english, german) in [
+            ("Shared stays where it is: Up uses it too", "Shared bleibt, wo es ist: Up verwendet es auch"),
+            ("Slot is suppressed and stays where it is", "Slot ist unterdrückt und bleibt, wo es ist"),
+            (
+                "Seed (1) moved without its history: Row also builds or changes Seed",
+                "Seed (1) kam ohne seinen Verlauf mit: Row erzeugt oder ändert auch Seed",
+            ),
+            ("Rod moved without its history: no such part", "Rod kam ohne seinen Verlauf mit: no such part"),
+        ] {
+            assert_eq!(Locale::for_language("en").diagnostic(english), english);
+            assert_eq!(Locale::for_language("de").diagnostic(english), german);
+        }
+    }
+
     #[test]
     fn the_loose_letters_of_a_text_are_named_in_the_interface_language() {
         install();
@@ -2015,6 +2080,21 @@ mod tests {
                 let plain = tr!(locale, "diagnostic.reselect_reference", feature = "Sheet", reference = reference);
                 let translated = locale.diagnostic(&message);
                 assert!(translated.contains(reference) && translated.chars().count() > plain.chars().count() + 10, "{language}: {translated}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_step_to_check_after_opening_an_old_design_keeps_its_name() {
+        install();
+        for (steps, more) in [(vec!["Lobe {2}"], 0), (vec!["Lobe {2}", "Lobe 3"], 0), (vec!["Lobe {2}", "Lobe 3", "Lobe 4"], 225)] {
+            let message = solidcraft_engine::doc::old_profile_places::PicksToCheck { steps: steps.clone(), more }.message();
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "de", "eu", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                assert_ne!(translated, message, "{language}");
+                assert!(steps.iter().all(|step| translated.contains(step)), "{language}: {translated}");
+                assert_eq!(translated.contains("225"), more > 0, "{language}: {translated}");
             }
         }
     }
