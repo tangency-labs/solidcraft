@@ -46,16 +46,21 @@ fn a_mirror_image_stays_with_the_designs_kernel() {
     refused(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ"}), "transform");
 }
 
-/// A STEP file is read by solidcore, whichever kernel is asked: its body does not enter.
+/// A STEP file inserted into a design is read by the design's own kernel, and nothing in it enters as
+/// solidcore's: the block comes in as the probe's, and the post, which the probe can't read, not at all.
 #[test]
-fn a_step_files_body_does_not_enter_as_solidcores() {
-    let path = std::env::temp_dir().join(format!("solidcraft-own-kernel-{}.step", std::process::id()));
+fn an_inserted_step_file_is_read_by_the_designs_kernel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("block and post.step");
     let mut from = Session::default();
     run(&mut from, "solid.box", a_block());
+    run(&mut from, "solid.cylinder", json!({"base": [90, 0, 0], "radius": 5, "height": 10}));
     let state = from.model.state();
-    std::fs::write(&path, solidcraft_kernel::step_export(&[&state.bodies[0].body], "box").unwrap()).unwrap();
-    refused(&mut on_the_probe(), "file.insert_step", json!({"path": path.to_string_lossy()}), "solidcore's");
-    let _ = std::fs::remove_file(&path);
+    let bodies: Vec<_> = state.bodies.iter().map(|b| &b.body).collect();
+    std::fs::write(&path, solidcraft_kernel::step_export(&bodies, "box").unwrap()).unwrap();
+    let mut s = on_the_probe();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!((not_the_probes(&s), lengths(&s)), (vec![], vec![10.0]));
 }
 
 /// The design a file holds is not the open one: opened from a design on the probe, it runs on the
@@ -342,8 +347,8 @@ fn a_cancelled_open_leaves_the_design_on_solidcore() {
 }
 
 /// A new design runs on the designs' kernel, however it starts, and so do the parts of a file opened as
-/// one: an STL's triangles come in, while a STEP file's body, which only solidcore reads here, is refused
-/// and never enters as solidcore's. Saved and opened again it is not tried on solidcore. The program's own
+/// one: an STL's triangles come in, and a STEP file's body as that kernel's own reader gives it, never as
+/// solidcore's. A body it can't read is left out by name. Saved and opened again it is not tried on solidcore. The program's own
 /// work, such as a conversion, stays on the program's kernel.
 #[test]
 fn a_new_design_and_an_import_run_on_the_designs_kernel() {
@@ -354,6 +359,8 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
     for name in ["block.stl", "block.step"] {
         run(&mut from, "file.export", json!({"path": path(name)}));
     }
+    run(&mut from, "solid.cylinder", json!({"base": [90, 0, 0], "radius": 5, "height": 10}));
+    run(&mut from, "file.export", json!({"path": path("block and post.step")}));
     solidcraft_kernel::held_kernel::with_for_designs(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel), || {
         assert_eq!(Session::default().doc.runs_on.name(), None, "the program's own work");
         let mut s = Session::default();
@@ -372,10 +379,16 @@ fn a_new_design_and_an_import_run_on_the_designs_kernel() {
         run(&mut mesh, "doc.open", json!({"path": path("block.stl")}));
         assert_eq!((mesh.doc.runs_on.name(), mesh.model.state().bodies.len()), (Some("probe"), 1));
         let mut step = Session::default();
-        match step.execute("doc.open", &json!({"path": path("block.step")})) {
-            Ok(_) => assert_eq!((step.doc.runs_on.name(), step.model.state().bodies.len()), (Some("probe"), 0), "{:?}", step.model.results),
-            Err(e) => assert!(e.to_string().contains("probe"), "{e}"),
-        }
+        run(&mut step, "doc.open", json!({"path": path("block.step")}));
+        assert_eq!((step.doc.runs_on.name(), not_the_probes(&step), lengths(&step)), (Some("probe"), vec![], vec![10.0]));
+        run(&mut step, "file.save_as", json!({"path": path("step.sc")}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": path("step.sc")}));
+        assert_eq!((again.doc.runs_on.name(), not_the_probes(&again), lengths(&again)), (Some("probe"), vec![], vec![10.0]));
+        let mut two = Session::default();
+        run(&mut two, "doc.open", json!({"path": path("block and post.step")}));
+        assert_eq!((not_the_probes(&two), lengths(&two)), (vec![], vec![10.0]), "the post is no box");
+        assert!(format!("{:?}", two.model.results).contains("not imported"), "{:?}", two.model.results);
     });
 }
 

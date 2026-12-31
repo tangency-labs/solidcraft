@@ -2251,6 +2251,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// The kernel's own reader of STEP files. `None`: it has none. A design that runs on it then can't
+    /// take a STEP file.
+    fn step_importer(&self) -> Option<&dyn crate::StepImporter> {
+        None
+    }
+
     /// A body another kernel wrote in scx's neutral model ([`HeldBody::to_neutral`]), held by
     /// this kernel, with the original's faces and edges against its own, the ones the reading
     /// split or made, and each definition it could not make again. `None`: the kernel does not

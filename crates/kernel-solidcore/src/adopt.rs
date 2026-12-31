@@ -25,6 +25,30 @@ fn taken(made: Arc<dyn HeldBody>) -> Body {
     Body::held(made)
 }
 
+/// What a registered kernel's own reader read of a STEP file ([`solidcraft_kernel_api::StepImporter`]):
+/// each body as [`made_from_nothing`], with its faces' places in the file in the order this crate
+/// numbers the faces.
+///
+/// # Errors
+/// A body's history does not check, or its faces are not each named once.
+pub fn imported(read: solidcraft_kernel_api::HeldImport) -> Result<crate::StepImport> {
+    let mut import = read.with_bodies(crate::ImportChecks::default(), made_from_nothing)?;
+    for b in &mut import.bodies {
+        let Some(held) = b.body.held_body() else { continue };
+        let Some(topology) = held.topology().transpose()? else { continue };
+        let listed: std::collections::HashMap<u64, usize> = topology.faces.iter().enumerate().map(|(at, face)| (face.id, at)).collect();
+        let all: Vec<usize> = (0..topology.faces.len()).collect();
+        let order = b.body.held_face_ids(held.backend().0, &all).map(|ids| ids.iter().filter_map(|id| listed.get(id).copied()).collect::<Vec<_>>());
+        let named = b.face_origin.len() == all.len() && b.face_numbers.as_ref().is_none_or(|n| n.len() == all.len());
+        let Some(order) = order.filter(|order| named && order.len() == all.len()) else {
+            return Err(crate::KernelError::Internal(format!("{} doesn't say of each face of {} where it is in the file", held.backend(), b.name)));
+        };
+        b.face_origin = order.iter().filter_map(|&at| b.face_origin.get(at).copied()).collect();
+        b.face_numbers = b.face_numbers.as_ref().map(|numbers| order.iter().filter_map(|&at| numbers.get(at).copied()).collect());
+    }
+    Ok(import)
+}
+
 /// A body the registered kernel made from no operands, held, with its history renumbered and
 /// checked over none.
 pub fn made_from_nothing(made: Arc<dyn HeldBody>) -> Result<Body> {

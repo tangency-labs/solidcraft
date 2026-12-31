@@ -112,7 +112,7 @@ pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChec
 /// The import once SMLib's check of its parts has ended (waiting for it): what it found is in
 /// `warnings` and `report.issues`, after the read's own, and no check is left running. A token
 /// that stopped a check stops the import ("STEP import cancelled").
-fn settled(mut imp: StepImport) -> Result<StepImport> {
+pub(crate) fn settled(mut imp: StepImport) -> Result<StepImport> {
     let report = imp.report.settled().ok_or_else(|| crate::watch::cancelled_error("STEP import"))?;
     if let Some(heals) = imp.report.checks.wait_heals() {
         heals.apply(&mut imp.bodies);

@@ -105,6 +105,7 @@ pub mod route;
 pub mod runtime;
 pub mod sections;
 pub mod step_export;
+pub mod step_import;
 pub mod sweep;
 pub mod tessellate;
 pub mod threads;
@@ -163,6 +164,7 @@ pub use refusals::{
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
+pub use step_import::{CheckedInRead, HeldImport, StepImporter, StepSource};
 pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation, SweepStation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
