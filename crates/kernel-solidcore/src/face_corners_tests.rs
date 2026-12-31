@@ -42,7 +42,7 @@ fn a_triangle_and_a_square_on_the_same_points_do_not_match() {
             assert_eq!(at.face_corners_match(face, &prism, triangle, TOL), None, "square {face}, triangle {triangle}");
         }
     }
-    let [first, second] = triangles[..] else { unreachable!() };
+    let [first, second] = triangles[..] else { panic!("two triangular ends") };
     assert_eq!(prism.face_corners_match(first, &prism, second, TOL), None, "the two ends are 2 apart");
 }
 
