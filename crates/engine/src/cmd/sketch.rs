@@ -4187,7 +4187,7 @@ fn constrain(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Sketch) 
             return Err(bad(cmd, PROJECTED_ONLY));
         }
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let order = entity_order(sk, p);
         let id = add_c(sk, k)?;
         residual = residual_of(sk, &id);
@@ -4865,7 +4865,13 @@ fn direction_conflicts(sk: &Sketch, new: &[String]) -> Vec<String> {
 
 /// Degrees of freedom of a sketch as it is.
 pub(super) fn dof_now(sk: &Sketch) -> usize {
-    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None).dof
+    freedom_now(sk).dof
+}
+
+/// The solve report of a sketch as it is, with its freedoms counted: what [`redundancy`] compares
+/// an edit with.
+pub(super) fn freedom_now(sk: &Sketch) -> SolveReport {
+    solve_with(&mut sk.clone(), &Hold::default(), None, Analysis::Freedom, None)
 }
 
 /// A constraint just added that removes no degree of freedom (`before` → the edit's `info`) is
@@ -4878,7 +4884,7 @@ pub(super) fn redundancy(
     s: &Session,
     p: &Value,
     cmd: &str,
-    before: Option<usize>,
+    before: Option<SolveReport>,
     info: &Value,
     residual: Option<f64>,
     cid: &str,
@@ -4886,7 +4892,7 @@ pub(super) fn redundancy(
     // The planar sketch's freedoms, as `before` counts them (not its 3D curves', #10608).
     let after = info.get("planar_dof").or_else(|| info.get("dof")).and_then(Value::as_u64).map(|d| d as usize);
     let (Some(b), Some(a)) = (before, after) else { return Ok(None) };
-    if a < b || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) || firms_a_touch(s, p, cmd, cid) {
+    if a < b.dof || dof_without(s, p, cmd, cid).is_some_and(|b| a < b) || firms_a_touch(s, p, cmd, &b) {
         return Ok(None);
     }
     if !residual.is_some_and(|r| r <= solidcraft_sketch::CONSISTENT) {
@@ -4904,14 +4910,18 @@ fn dof_without(s: &Session, p: &Value, cmd: &str, cid: &str) -> Option<usize> {
     Some(dof_now(&sk))
 }
 
-/// Whether constraint `cid` of the target sketch holds firmly what the others hold only by a touch:
-/// the tangent at a line's end that just touches a circle takes away no degree of freedom, but
-/// without it the end drifts along the circle when a size changes (#43692).
-fn firms_a_touch(s: &Session, p: &Value, cmd: &str, cid: &str) -> bool {
-    let Ok(mut sk) = sketch_store::read_for_command(s, p, cmd) else { return false };
-    let with = solve(&mut sk.clone());
-    sk.constraints.retain(|c| c.id != cid);
-    with.ok() && with.unheld() < solve(&mut sk).unheld()
+/// Whether the target sketch now holds firmly what it held only by a touch `before` the edit: the
+/// tangent at a line's end that just touches a circle takes away no degree of freedom, but without
+/// it the end drifts along the circle when a size changes (#43692). A constraint that was there
+/// already changes nothing.
+fn firms_a_touch(s: &Session, p: &Value, cmd: &str, before: &SolveReport) -> bool {
+    if before.touching == 0 {
+        return false;
+    }
+    sketch_store::read_for_command(s, p, cmd).is_ok_and(|sk| {
+        let now = freedom_now(&sk);
+        now.ok() && now.unheld() < before.unheld()
+    })
 }
 
 /// The constraints that already determine constraint `cid` of the target sketch, as
@@ -5236,12 +5246,12 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     enum Outcome {
-        Added(String, Option<usize>, Option<f64>),
+        Added(String, Option<f64>),
         Existing(String),
         Merged(String),
     }
 
-    let mut before_dof = None;
+    let mut before_edit = None;
     let mut residual = None;
     let (outcome, info) = edit(s, p, cmd, true, |sk, _| {
         let k = pick(sk)?;
@@ -5271,7 +5281,7 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             return Ok(Outcome::Existing(existing.id.clone()));
         }
         let rep = solve(&mut sk.clone());
-        before_dof = Some(rep.dof);
+        before_edit = Some(rep.clone());
         let order = entity_order(sk, p);
         let used_by_curve = |sk: &Sketch, idx: usize| sk.curves.iter().any(|c| c.kind.uses(idx));
         let merge_pair = match k {
@@ -5291,13 +5301,13 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
             // Solve once with the temporary constraint so `survive` sits at the solved position,
             // but keep an explicit Coincident constraint when it is redundant so callers see `redundant: true`.
             let after_rep = solve(sk);
-            let is_redundant = holds && before_dof == Some(after_rep.dof);
+            let is_redundant = holds && rep.dof == after_rep.dof;
             if !is_redundant && let Some(surviving) = merge_points(sk, survive, remove) {
                 let point_id = sk.points.get(surviving).map(|pt| pt.id.clone()).unwrap_or_default();
                 return Ok(Outcome::Merged(point_id));
             }
         }
-        Ok(Outcome::Added(id, before_dof, residual))
+        Ok(Outcome::Added(id, residual))
     })?;
 
     match outcome {
@@ -5307,8 +5317,8 @@ fn c_coincident(s: &mut Session, p: &Value) -> Result<Value> {
         Outcome::Existing(constraint) => {
             reply(cmd, CoincidentResult { made: CoincidentMade::Existing { constraint, existing: true, sketch: info }, param_warnings: Vec::new() })
         }
-        Outcome::Added(id, before, res) => {
-            let by = redundancy(s, p, cmd, before, &info, res, &id)?;
+        Outcome::Added(id, res) => {
+            let by = redundancy(s, p, cmd, before_edit, &info, res, &id)?;
             let made = constrained(p, cmd, id, info, by)?;
             reply(cmd, CoincidentResult { made: CoincidentMade::Added(made), param_warnings: Vec::new() })
         }
@@ -5458,7 +5468,7 @@ fn tangent_at_end(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let mut residual = None;
     let (out, info) = edit(s, p, cmd, true, |sk, _| {
         let rep = solve(&mut sk.clone());
-        before = Some(rep.dof);
+        before = Some(rep.clone());
         let (pa, pb) = (tangent_end(sk, p, "a"), tangent_end(sk, p, "b"));
         let ca = if pa.is_none() { Some(line_or_axis_ref(sk, p.get("a"), cmd, "a")?) } else { None };
         let cb = if pb.is_none() { Some(line_or_axis_ref(sk, p.get("b"), cmd, "b")?) } else { None };
@@ -6454,7 +6464,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let start = s.doc.clone();
     let live_driven = (!s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let ((param, kind_name, current), info) = edit(s, p, cmd, true, |sk, doc| {
-        before = Some(dof_now(sk));
+        before = Some(freedom_now(sk));
         let ents: Vec<String> = ents
             .iter()
             .map(|r| -> Result<String> {

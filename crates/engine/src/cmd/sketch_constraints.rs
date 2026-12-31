@@ -7,7 +7,7 @@ use serde_json::Value;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{ConstraintKind, CurveKind, Sketch, SolveReport};
 
-use super::sketch::{add_c, dof_now, edit, keep_redundant, listed, redundancy, residual_of};
+use super::sketch::{add_c, edit, freedom_now, keep_redundant, listed, redundancy, residual_of};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, num, req_vec2, str_, string_list, vec2};
@@ -141,7 +141,7 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, info) = edit(s, p, cmd, true, |sk, _| {
         let a = curve(sk, p.get("a"), cmd)?;
         let b = curve(sk, p.get("b"), cmd)?;
-        before = Some(dof_now(sk));
+        before = Some(freedom_now(sk));
         // When a curve meets a projected curve at coinciding endpoints (different point indices),
         // tie the endpoints with Coincident so the joint stays attached while solving G2.
         if let Some((pa, pb)) = sk.smooth_ends(a, b)
@@ -661,7 +661,7 @@ fn smart_constrain(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, info) = edit(s, p, cmd, true, |sk, _| {
         let k = guess(sk, &ents, cmd)?;
         name = k.name();
-        before = Some(dof_now(sk));
+        before = Some(freedom_now(sk));
         let id = add_c(sk, k)?;
         residual = residual_of(sk, &id);
         Ok(id)
@@ -781,7 +781,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             c.driven = true;
         }
         sk.refresh_offsets()?;
-        before = Some(dof_now(&sk));
+        before = Some(freedom_now(&sk));
         // It holds (its parameter takes the value it measures), so it can only be redundant.
         if let Some(by) = redundancy(s, p, cmd, before, &info, Some(0.0), &cid)? {
             return Err(bad(cmd, format!("that dimension is already determined by {}; it stays driven", listed(&by))));

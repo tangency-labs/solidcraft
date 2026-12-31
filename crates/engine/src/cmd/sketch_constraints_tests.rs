@@ -459,7 +459,7 @@ fn a_tangent_by_hand_where_a_line_only_touches_a_circle_is_not_redundant() {
         run(&mut s, "sketch.constraint.fix", json!({"entities": ["c1"]}));
         run(&mut s, "sketch.line", json!({"points": [[5, 0], [5, 10]], "infer": false}));
         run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.start", "b": "c1"}));
-        run(&mut s, "sketch.constraint.vertical", json!({"a": "l1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "l1"}));
         run(&mut s, "sketch.dimension", json!({"entities": ["origin", "l1.start"], "type": "distance_x", "value": 5}));
         let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": 10}));
         assert_eq!(r["sketch"]["dof"], 0, "{r}");
@@ -663,7 +663,7 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     let k = ConstraintKind::Distance { p: 0, q, value: 10.0 };
     sk.add_constraint(k.clone(), None).unwrap();
     let redundant = sk.add_constraint(k.clone(), None).unwrap();
-    let (dof, profile) = capture(|| super::dof_now(&sk));
+    let (dof, profile) = capture(|| super::freedom_now(&sk).dof);
     assert_eq!(dof, 1);
     assert_eq!(profile.counters.redundancy_checks, 0);
 
@@ -6110,10 +6110,13 @@ fn tangent_on_line_ending_on_two_equal_circles_succeeds_for_vertical_horizontal_
             "{label}: {got_end:?} vs {exp_end:?}"
         );
 
-        // Adding Tangent to the second circle afterwards is redundant (already tangent), with dof 0.
+        // The line is tangent to the second circle already, but its end there is held only by the
+        // touch: the Tangent holds it firmly, so it is not redundant (#43751). Once more, it is.
         let tan2 = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c2"}));
         assert_eq!(tan2["sketch"]["dof"], 0, "{label}: {tan2}");
-        assert_eq!(tan2["redundant"], json!(true), "{label}: {tan2}");
+        assert_ne!(tan2["redundant"], json!(true), "{label}: {tan2}");
+        let again = run(&mut s, "sketch.constraint.tangent", json!({"a": "l1", "b": "c2"}));
+        assert_eq!(again["redundant"], json!(true), "{label}: {again}");
     }
 
     // Reverse order (Tangent before second Coincident) also succeeds with dof 0 and is not redundant.
