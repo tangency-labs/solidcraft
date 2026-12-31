@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_panel.tolerance_of_sketch": "Set on the sketch dimension. Change it in the sketch."
+  },
+  "ar": {
+    "ui.drawing_panel.tolerance_of_sketch": "محدد على بُعد الرسم. غيّره في الرسم."
+  },
+  "de": {
+    "ui.drawing_panel.tolerance_of_sketch": "Am Skizzenmaß festgelegt. Ändere es in der Skizze."
+  },
+  "he": {
+    "ui.drawing_panel.tolerance_of_sketch": "נקבע במידת הסקיצה. יש לשנות זאת בסקיצה."
+  },
+  "ja": {
+    "ui.drawing_panel.tolerance_of_sketch": "スケッチ寸法で設定されています。スケッチで変更してください。"
+  },
+  "ko": {
+    "ui.drawing_panel.tolerance_of_sketch": "스케치 치수에 설정되어 있습니다. 스케치에서 변경하세요."
+  },
+  "vi": {
+    "ui.drawing_panel.tolerance_of_sketch": "Được đặt trên kích thước phác thảo. Hãy thay đổi trong bản phác thảo."
+  },
+  "zh": {
+    "ui.drawing_panel.tolerance_of_sketch": "在草图尺寸上设置。请在草图中更改。"
+  }
+}

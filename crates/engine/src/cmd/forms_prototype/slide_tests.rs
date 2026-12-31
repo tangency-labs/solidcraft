@@ -308,7 +308,7 @@ fn slide_refuses_a_path_whose_mirror_partners_would_not_slide_to_mirror_images()
         [6, 7, 8, 9, 5].map(|id| control(&s, id)),
         [[-10.0, 5.0, 0.5], [0.0, 5.0, 0.5], [10.0, 5.0, 0.5], [20.0, 5.0, 0.5], [-20.0, 5.0, 0.5]]
     );
-    // The symmetry takes a partner up to 2e-6 mm off its image. With (-10, 0) 1.5 µm off the row,
+    // The symmetry takes a partner up to 2e-6 mm off its image. With (-10, 0) 1.5 nm off the row,
     // the whole row, its own mirror image, still slides: 90 % of the way to y = 10.
     let mut s = sheet();
     let (ids, edges) = self::row(&s, 0.0);
