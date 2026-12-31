@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.loft_no_handles": "No connector dots or end arrows: {reason}"
+  },
+  "ar": {
+    "ui.loft_no_handles": "لا توجد نقاط موصلات ولا أسهم أطراف: {reason}"
+  },
+  "de": {
+    "ui.loft_no_handles": "Keine Verbinderpunkte oder Endpfeile: {reason}"
+  },
+  "he": {
+    "ui.loft_no_handles": "אין נקודות מחבר או חיצי קצה: {reason}"
+  },
+  "ja": {
+    "ui.loft_no_handles": "コネクタの点と端の矢印は表示されません: {reason}"
+  },
+  "ko": {
+    "ui.loft_no_handles": "커넥터 점과 끝 화살표가 없습니다: {reason}"
+  },
+  "vi": {
+    "ui.loft_no_handles": "Không có chấm điểm nối hoặc mũi tên ở hai đầu: {reason}"
+  },
+  "zh": {
+    "ui.loft_no_handles": "没有连接点或端部箭头：{reason}"
+  }
+}

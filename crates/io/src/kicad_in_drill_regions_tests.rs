@@ -122,7 +122,20 @@ fn drill(x: f64, y: f64, d: f64) -> KicadDrill {
     KicadDrill { center: [x, y], size: [d, d], angle: 0.0, plated: true }
 }
 
+/// The old scan and the new agree on every drill that reaches no cutout's or island's edge. One
+/// that does now opens into the cutout (`a_hole_across_a_cutouts_edge_opens_into_it`) and cuts both
+/// sides of the gap round an island (`a_hole_over_a_gap_cuts_both_sides`), so it is left out here.
 fn same(loops: Vec<Loop2>, drills: &[KicadDrill]) {
+    let board = regions_from_loops(loops.clone(), None);
+    let holds = |r: &Region2, p: Vec2| r.holes.iter().any(|hole| hole.contains(p));
+    let islands: Vec<&Loop2> = board.iter().map(|r| &r.outer).filter(|outer| board.iter().any(|r| holds(r, outer.centroid()))).collect();
+    let at_cutout = |d: &KicadDrill| {
+        let (center, reach) = (Vec2::new(d.center[0], d.center[1]), drill_reach(d));
+        board.iter().flat_map(|r| &r.holes).chain(islands.iter().copied()).any(|hole| distance_to_loop(hole, center).is_some_and(|away| away < reach))
+    };
+    let compared: Vec<KicadDrill> = drills.iter().filter(|d| !at_cutout(d)).cloned().collect();
+    assert!(drills.is_empty() || !compared.is_empty(), "nothing left to compare");
+    let drills = compared.as_slice();
     let (mut n_old, mut n_new) = (Vec::new(), Vec::new());
     let old = regions_from_loops_noted_ref(loops.clone(), Some(drills), &mut n_old);
     let new = regions_from_loops_noted(loops, Some(drills), &mut n_new);

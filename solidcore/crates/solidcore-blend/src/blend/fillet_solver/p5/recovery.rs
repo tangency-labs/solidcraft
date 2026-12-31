@@ -55,7 +55,7 @@ use crate::nurbs::knots::Side;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
-use crate::topology::{FaceId, Vertex, VertexId};
+use crate::topology::{FaceId, FaceuseId, Vertex, VertexId};
 
 pub(super) struct Recovery<'a> {
     pub solver: &'a mut dyn super::super::p1::FilletSolverOps,
@@ -142,6 +142,11 @@ pub(super) trait RecoveryOps {
             curr_index: *index,
             rollover_corner_eu: *corner_edgeuse,
             rollover_corner_v: *corner_vertex,
+            sheet_side: sheet_side(
+                c.target,
+                c.solver.solver().edgeuse(0)?,
+                c.fillets.fillet_edge(rail)?.original_face(),
+            )?,
             ..Default::default()
         };
         let edge_of = |o: FilletClassObject| match o.target_entity().ok() {
@@ -402,6 +407,51 @@ pub(super) trait RecoveryOps {
 }
 pub(super) struct Missing;
 impl RecoveryOps for Missing {}
+
+/// Not upstream (#38009): the use of the rail's face `rail_face` on the side of a sheet where
+/// the fillet's convexity is judged, the sector of the solver's edge use `solver_use` and its
+/// radial. A rail that has rolled on to a face further off is followed there across radial
+/// partners, which keep to one side (a lamina edge, which would turn to the other, is not
+/// crossed). `None` where the filleted edge bounds material (its material side is known), and
+/// for a face not reached.
+///
+/// # Errors
+/// Those of the topology queries.
+fn sheet_side(
+    target: &Brep,
+    solver_use: Option<EdgeuseId>,
+    rail_face: Option<FaceId>,
+) -> Result<Option<FaceuseId>> {
+    let (Some(first), Some(rail_face)) = (solver_use, rail_face) else {
+        return Ok(None);
+    };
+    let Some(filleted) = eu::edge(target, first)? else {
+        return Ok(None);
+    };
+    if super::edge_bounds_material(target, filleted)? {
+        return Ok(None);
+    }
+    let mut sides = Vec::new();
+    for side_use in [Some(first), eu::radial(target, first)?]
+        .into_iter()
+        .flatten()
+    {
+        sides.extend(eu::faceuse(target, side_use)?);
+    }
+    let mut next = 0;
+    while let Some(&side) = sides.get(next) {
+        if target.faceuse(side)?.face == Some(rail_face) {
+            return Ok(Some(side));
+        }
+        next += 1;
+        for neighbour in eu::faceuse_neighbors(target, side, true)? {
+            if !sides.contains(&neighbour) {
+                sides.push(neighbour);
+            }
+        }
+    }
+    Ok(None)
+}
 
 /// The rolling-over solver as the edge calculators' context: its own geometries' solver,
 /// the executive's corners for their extended surfaces.

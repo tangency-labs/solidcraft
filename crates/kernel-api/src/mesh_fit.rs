@@ -24,6 +24,18 @@ pub enum ReconstructionKind {
     Faceted,
 }
 
+/// What becomes of parts of a source mesh that run through each other, where its own facets are
+/// kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overlaps {
+    /// They are united into one solid.
+    #[default]
+    Unite,
+    /// Each keeps its own closed shell, and the shared volume counts twice: the solid built
+    /// before parts were united (#37394), with a face per facet in the source's order.
+    Keep,
+}
+
 /// A fitted source mesh as a record ([`MeshFit::reconstruct_mesh`]).
 #[derive(Clone, Debug)]
 pub struct MeshReconstruction {
@@ -34,6 +46,18 @@ pub struct MeshReconstruction {
     /// Parts of the mesh may still run through each other in `body`, their shared volume
     /// counted twice.
     pub overlapping: bool,
+}
+
+/// A source mesh as it is handed to a kernel: its corners (mm), and its triangles over them.
+pub type SourceMesh<'a> = (&'a [Vec3], &'a [[u32; 3]]);
+
+/// Which mesh [`MeshFit::reconstruct_repaired_mesh`] made its solid of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertedMesh {
+    /// The repaired mesh.
+    Repaired,
+    /// The mesh as it was given: the repaired one was refused for its open edges.
+    Given,
 }
 
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).
@@ -115,13 +139,36 @@ pub enum MeshFitError {
 /// A kernel's mesh fitting and repair ([`crate::OpKind::MeshFit`]).
 pub trait MeshFit: Backend {
     /// The closed source mesh `triangles` over `positions` fitted within the length `tolerance`,
-    /// keeping its facets where no analytic fit is certified. Source normals and display settings
-    /// are unused.
+    /// keeping its facets where no analytic fit is certified, and its parts that run through each
+    /// other as `overlaps` says. Source normals and display settings are unused.
     ///
     /// # Errors
     /// [`MeshFitError`]: a malformed or too large mesh, an invalid tolerance, a failure while
     /// building or exporting the solid, and cancellation.
-    fn reconstruct_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64) -> Result<MeshReconstruction, MeshFitError>;
+    fn reconstruct_mesh(
+        &self,
+        positions: &[Vec3],
+        triangles: &[[u32; 3]],
+        tolerance: f64,
+        overlaps: Overlaps,
+    ) -> Result<MeshReconstruction, MeshFitError>;
+
+    /// The mesh `repaired`, what [`MeshFit::repair_mesh`] made of the source mesh `given`, fitted as
+    /// [`MeshFit::reconstruct_mesh`] fits a mesh, but refused where strips of zero-area triangles
+    /// leave its sides open: closing them could keep a notch the repair cut. Refused for its open
+    /// edges, and for nothing else, `given` is fitted instead. Also says which of the two the solid
+    /// is made of.
+    ///
+    /// # Errors
+    /// [`MeshFitError`]: as [`MeshFit::reconstruct_mesh`], of `repaired`; where both are refused,
+    /// the refusal of `repaired`.
+    fn reconstruct_repaired_mesh(
+        &self,
+        repaired: SourceMesh<'_>,
+        given: SourceMesh<'_>,
+        tolerance: f64,
+        overlaps: Overlaps,
+    ) -> Result<(MeshReconstruction, ConvertedMesh), MeshFitError>;
 
     /// The damaged source mesh `triangles` over `positions` repaired keeping its shape, under the
     /// kernel's cancellation and `stop`, the stop of the work it runs under. A mesh it cannot

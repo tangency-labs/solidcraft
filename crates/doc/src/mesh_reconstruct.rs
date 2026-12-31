@@ -6,6 +6,7 @@
 
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
 use solidcraft_feature_mesh_fit::untessellator::watch::{Error, Stage, Watch};
+use solidcraft_feature_mesh_fit::untessellator::{Reconstruction, reconstruct_watched};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
@@ -20,6 +21,12 @@ pub(crate) struct Reconstructed {
     pub facet_faces: usize,
     /// The tolerance the surfaces were fitted to (mm), after the fitter's limits.
     pub tolerance: f64,
+    /// Places read as two bands of cylinders or cones that could also be one round face.
+    pub also_round: usize,
+    /// Round faces that could also be two bands of cylinders or cones.
+    pub also_bands: usize,
+    /// How far those faces are from the middles of the sides of the mesh's facets, at most (mm).
+    pub also_bands_off: f64,
 }
 
 /// `triangles` over `positions` rebuilt as a solid on fitted primitives within `tolerance` (mm).
@@ -41,18 +48,48 @@ pub(crate) fn reconstruct(positions: &[Vec3], triangles: &[[u32; 3]], tolerance:
         }
     };
     let watch = Watch::new(&cancelled, &progress);
-    let fitted = solidcraft_kernel::guard("mesh fitting", || {
-        solidcraft_feature_mesh_fit::untessellator::reconstruct_watched(&points, triangles, tolerance, &watch).map_err(|e| match e {
-            Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
-            Error::Refused(why) => KernelError::Invalid(why),
-        })
-    })?;
+    let refused = |e: Error| match e {
+        Error::Cancelled => KernelError::Failed("mesh fitting cancelled".into()),
+        Error::Refused(why) => KernelError::Invalid(why),
+    };
+    let mut fitted = solidcraft_kernel::guard("mesh fitting", || reconstruct_watched(&points, triangles, tolerance, &watch).map_err(refused))?;
+    // The kernel's check refuses some solids of the right shape: a round read by the rows of facets
+    // beside it, or a wall read as a cone. The mesh is then built without such a reading, as it was
+    // before there was one, so that what converted still does. The bar has run its course.
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let again = Watch::new(&cancelled, &quiet);
+    let mut refusal = None;
+    loop {
+        // the first choice is the likeliest, so what is said of it is what the user reads
+        let why = match built(&fitted) {
+            Err(why) if !cancelled() => refusal.take().unwrap_or(why),
+            made => return made,
+        };
+        fitted = match solidcraft_kernel::guard("mesh fitting", || fitted.or_else(&again).map_err(refused)) {
+            Ok(Some(other)) => other,
+            Err(e) if cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Err(why),
+        };
+        refusal = Some(why);
+    }
+}
+
+/// The fitter's solid as a body, with what was read of the mesh.
+fn built(fitted: &Reconstruction) -> Result<Reconstructed, KernelError> {
     let body = solidcraft_kernel::solid_from_faces(&solid(&fitted.brep))?;
     // A solid that cannot be measured is kept, as it was before its volume was compared.
     if let Ok(measured) = solidcraft_kernel::measure(&body) {
         holds_the_meshs_volume(measured.volume, fitted.brep.mesh_volume, fitted.brep.volume_gap)?;
     }
-    Ok(Reconstructed { body, surface_faces: fitted.brep.surface_faces(), facet_faces: fitted.brep.facet_faces(), tolerance: fitted.tolerance })
+    Ok(Reconstructed {
+        body,
+        surface_faces: fitted.brep.surface_faces(),
+        facet_faces: fitted.brep.facet_faces(),
+        tolerance: fitted.tolerance,
+        also_round: fitted.also_round,
+        also_bands: fitted.also_bands,
+        also_bands_off: fitted.also_bands_off,
+    })
 }
 
 /// Refuses a solid whose `volume` differs from its `mesh`'s by more than `gap`, the most that can lie

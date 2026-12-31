@@ -13,6 +13,10 @@ use crate::{BackingTooltipExt as _, HistoryChip, HistoryStyle};
 use egui::{Painter, Pos2, Rect, Sense, UiBuilder, pos2, vec2};
 use solidcraft_theme::{TabAccent, Tokens};
 
+/// Where a chip starts below the bar's top, and its side.
+const CHIP_TOP: f32 = 6.0;
+const CHIP_SIZE: f32 = 28.0;
+
 /// Where the bar publishes its parts in the widget registry.
 #[derive(Clone, Copy, Debug)]
 pub struct Handles<'a> {
@@ -67,6 +71,10 @@ pub struct Step<'a> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepState {
     pub selected: bool,
+    /// Open for editing in its window: drawn stronger than a selected step.
+    pub editing: bool,
+    /// The last one open for editing, closed now: a finer accent edge.
+    pub recent: bool,
     /// Lit as though hovered (it made what is under the pointer elsewhere).
     pub highlighted: bool,
     /// After the marker: drawn faded.
@@ -195,9 +203,18 @@ pub fn strip(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         // A plain mouse wheel scrolls the strip sideways too (#3356).
         ui.style_mut().always_scroll_the_only_direction = true;
-        // egui uses bar_width for the hit target even before hover. Keep it below the buttons.
+        // egui senses a floating bar over its whole `bar_width`, also while it is drawn thin. It
+        // gets everything under the chips: the six points left in a 40-point bar, the 2D
+        // timeline's scrollbar height, and one point of the host's two-point inset.
+        let t = Tokens::get();
+        let reach = t.space_2 / 2.0;
+        let mut clip = ui.clip_rect();
+        // The host clips inside its rounded corners, a little short of that point.
+        clip.max.y = clip.max.y.max(rect.bottom() + reach).min(clip.max.y + t.space_4);
+        ui.set_clip_rect(clip);
         let scroll_style = &mut ui.spacing_mut().scroll;
-        scroll_style.bar_width = Tokens::get().space_4;
+        scroll_style.bar_width = t.space_6 + reach;
+        scroll_style.bar_outer_margin = -reach;
         scroll_style.dormant_handle_opacity = scroll_style.dormant_handle_opacity.max(0.35);
         let area = egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]);
         area.show(ui, |ui| out = lay_out(ui, *bar, bar_rect, contents));
@@ -444,7 +461,7 @@ impl Strip<'_, '_> {
             self.marker_rect = Some(space);
         }
         self.xs.push(space.center().x);
-        let br = Rect::from_min_size(pos2(self.x, self.rect.top() + 6.0), vec2(28.0, 28.0));
+        let br = Rect::from_min_size(pos2(self.x, self.rect.top() + CHIP_TOP), vec2(CHIP_SIZE, CHIP_SIZE));
         self.x += 32.0;
         match step.handle {
             Some(name) => solidcraft_ui_registry::publish_shared_handle(name, br.center()),
@@ -478,6 +495,8 @@ impl Strip<'_, '_> {
             name: step.label,
             icon_accent: step.icon_accent,
             selected: step.state.selected,
+            editing: step.state.editing,
+            recent: step.state.recent,
             hovered: resp.hovered() || step.state.highlighted,
             dim: step.state.rolled_back,
             suppressed: step.state.suppressed,

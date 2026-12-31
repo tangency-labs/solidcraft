@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
             "material",
             "min_engagement_d",
             "name",
+            "offset",
             "parent",
             "picks",
             "placements",
