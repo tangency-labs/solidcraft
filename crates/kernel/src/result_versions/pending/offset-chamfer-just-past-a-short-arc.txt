@@ -1,0 +1,1 @@
+offset: a chamfer put back after a face move, a little longer than the short round face beside its edge, ends where asked on that side too
