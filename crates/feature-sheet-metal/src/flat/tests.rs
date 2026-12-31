@@ -726,6 +726,13 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     assert!(band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9), "{band:?}");
     let sb = bounds(slot);
     assert!((sb.min.x - 80.0).abs() < 1e-9 && (sb.max.x - 82.0).abs() < 1e-9 && (sb.max.y - 5.0).abs() < 1e-9 && sb.min.y < 0.0, "{sb:?}");
+    // What the band takes of the base past the end at x = 20 is a corner, held by the base beside its
+    // tangent line (#42857). The end with the slot leaves none.
+    let corners: Vec<_> = dev.corners.iter().filter(|c| c.panel == 0).collect();
+    let [corner] = corners.as_slice() else { panic!("one corner: {:?}", dev.corners) };
+    let (cb, holds) = (bounds(&corner.region), corner.slot.as_ref().map(bounds).unwrap_or_else(|| panic!("nothing holds the corner")));
+    assert!(cb.min.x.abs() < 1e-9 && (cb.max.x - 20.0).abs() < 1e-9 && cb.min.y < 0.0 && (cb.max.y - 4.0).abs() < 1e-9, "{cb:?}");
+    assert!(holds.min.x.abs() < 1e-9 && (holds.max.x - 20.0).abs() < 1e-9 && (holds.min.y - 4.0).abs() < 1e-9 && holds.max.y > 4.0, "{holds:?}");
 }
 
 /// A torn end follows its plane tight all the way round the bend. At the corner of the floor of

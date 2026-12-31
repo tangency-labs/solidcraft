@@ -564,6 +564,40 @@ fn driving(s: &Session, kind: fn(&ConstraintKind) -> bool) -> String {
     s.doc.param(c.param.as_deref().unwrap()).unwrap().expr.clone()
 }
 
+/// In an inch design the commands read a formula that names no parameter in mm, where a number alone is
+/// in inches, and a fillet's radius in mm in both cases (#43711). Scripts rely on it, so that waits for
+/// the versioned rule (#23215): each is what it was.
+#[test]
+fn a_scripts_sketch_size_without_a_unit_reads_as_before_in_an_inch_design() {
+    let radius =
+        |s: &Session| sketch(s).constraints.iter().find_map(|c| if let ConstraintKind::Radius { value, .. } = c.kind { Some(value) } else { None });
+    for (text, number, formula) in [("0.25", 6.35, 0.25), ("1/4", 0.25, 0.25), ("1/4 in", 6.35, 6.35)] {
+        let inch = || {
+            let mut s = session();
+            run(&mut s, "document.units", json!({"units":"in"}));
+            s
+        };
+        let mut s = inch();
+        let out = run(&mut s, "sketch.circle.center", json!({"center":[text, 0],"radius":text}));
+        let sk = sketch(&s);
+        let circle = sk.curve_index(out["curves"][0].as_str().unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[circle].kind else { panic!("a circle") };
+        close(r, number);
+        close(sk.points[c].pos.x, number);
+        for command in [
+            ("sketch.rectangle.rounded", json!({"p0":[0,0],"p1":[90,90],"radius":text})),
+            ("sketch.fillet", json!({"points":["l1.end"],"radius":text})),
+        ] {
+            let mut s = inch();
+            if command.0 == "sketch.fillet" {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[90,90]}));
+            }
+            run(&mut s, command.0, command.1);
+            close(radius(&s).unwrap(), formula);
+        }
+    }
+}
+
 /// A typed box value `name = expression` defines the user parameter `name`, which drives the
 /// dimension, as the Dimension tool's value does (#7567).
 #[test]
@@ -593,6 +627,12 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     draw(&mut s, "sketch.slot.overall", slot.clone(), json!({"length":"len = 2","width":"0.5"}));
     close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 50.8);
 
+    // So is one in a formula: 5/2 is 2.5 in, longer than the 10 mm width (#43711).
+    let mut s = session();
+    run(&mut s, "document.units", json!({"units":"in"}));
+    draw(&mut s, "sketch.slot.overall", slot, json!({"length":"5/2"}));
+    close(measure(&s, |k| matches!(k, ConstraintKind::SlotOverallLength { .. })), 63.5);
+
     // Both boxes of a rectangle may define a name.
     let mut s = session();
     let out = draw(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[5,5]}), json!({"width":"w = 30","height":"h=10"}));
@@ -605,6 +645,85 @@ fn a_typed_definition_defines_the_parameter_that_drives_the_dimension() {
     assert_eq!(lengths.len(), 2);
     close(lengths[0], 10.0);
     close(lengths[1], 30.0);
+}
+
+/// #44118: a circle, a polygon, an ellipse and every slot keep the name of a size typed as `r = 5 mm`,
+/// as a fillet does: the parameter is made, the shape's dimension uses it and follows it. The shape
+/// was drawn and the name dropped without a word.
+#[test]
+fn a_shapes_size_typed_as_a_definition_defines_the_parameter() {
+    // The command, its other values, and the key of the size.
+    let shapes = [
+        ("sketch.circle.center", json!({"center":[0,0]}), "radius"),
+        ("sketch.circle.center", json!({"center":[0,0]}), "diameter"),
+        ("sketch.polygon.circumscribed", json!({"center":[0,0],"sides":6}), "radius"),
+        ("sketch.polygon.circumscribed", json!({"center":[0,0],"sides":6}), "diameter"),
+        ("sketch.ellipse", json!({"center":[0,0],"major":[60,0]}), "minor_radius"),
+        ("sketch.slot.center_to_center", json!({"p0":[0,0],"p1":[60,0]}), "width"),
+        ("sketch.slot.overall", json!({"p0":[0,0],"p1":[60,0]}), "width"),
+        ("sketch.slot.center_point", json!({"center":[0,0],"end":[60,0]}), "width"),
+        ("sketch.slot.arc_three_point", json!({"start":[0,0],"through":[40,20],"end":[80,0]}), "width"),
+        ("sketch.slot.arc_center", json!({"center":[0,0],"start":[60,0],"end":[0,60]}), "width"),
+    ];
+    // What the dimension that `size` drives comes to in the evaluated sketch.
+    let measured = |s: &Session| {
+        let state = s.world_state().unwrap();
+        let sk = &state.sketch(1).unwrap().sketch;
+        let named = |name: &str| s.doc.param(name).is_some_and(|p| p.expr == "size");
+        let c = sk.constraints.iter().find(|c| c.param.as_deref().is_some_and(named)).expect("a dimension on the size");
+        solidcraft_sketch::measure_dimension(sk, &c.kind).unwrap()
+    };
+    for (command, params, key) in shapes {
+        for (units, text, expr, mm) in [
+            ("mm", "size = 8", "8", 8.0),
+            ("mm", "#size = 4 + 4", "4 + 4", 8.0),
+            ("in", "size = 0.5", "0.5 in", 12.7),
+            ("in", "size = 8 mm", "8 mm", 8.0),
+        ] {
+            let what = format!("{command} {key} `{text}` in {units}");
+            let mut s = session();
+            run(&mut s, "document.units", json!({"units":units}));
+            let undo = s.undo.len();
+            let mut p = params.clone();
+            p[key] = json!(text);
+            let out = run(&mut s, command, p);
+            assert_eq!((&out["defined"], s.undo.len()), (&json!("size"), undo + 1), "{what}: {out}");
+            let size = s.doc.param("size").unwrap();
+            assert_eq!((size.expr.as_str(), size.unit.as_str(), size.model), (expr, units, false), "{what}");
+            assert!((measured(&s) - mm).abs() < 1e-6, "{what}: {}", measured(&s));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "parameters.change", json!({"name":"size","expression":"10 mm"}));
+            assert!((measured(&s) - 10.0).abs() < 1e-6, "{what}, at 10 mm: {}", measured(&s));
+        }
+    }
+    // A name that is taken is refused and draws nothing; a size without a name makes no parameter.
+    let mut s = session();
+    run(&mut s, "parameters.add", json!({"name":"taken","expression":"3 mm"}));
+    let before = s.doc.to_json();
+    let e = s.execute("sketch.circle.center", &json!({"center":[0,0],"radius":"taken = 5 mm"})).unwrap_err().to_string();
+    assert!(e.contains("already a parameter `taken`"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":"5 mm"}));
+    assert_eq!(s.doc.params.len(), 1);
+}
+
+/// A drawing sheet's shape defines no parameter of the design: refused, as its dimensions do.
+#[test]
+fn a_size_on_a_drawing_sheet_that_defines_a_parameter_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":5}));
+    let made = run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.sketch.create", json!({"owner":made["sheets"][0]["id"]}));
+    let before = s.doc.to_json();
+    for (command, params) in [
+        ("sketch.circle.center", json!({"center":[20,20],"radius":"r = 5"})),
+        ("sketch.slot.center_to_center", json!({"p0":[20,20],"p1":[60,20],"width":"w = 5"})),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains("cannot define source parameters"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    run(&mut s, "sketch.circle.center", json!({"center":[20,20],"radius":"5"}));
 }
 
 #[test]
