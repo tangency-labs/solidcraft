@@ -123,10 +123,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.moveBodies" => {
-            let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            // A refused list leaves the old selection, which must not be moved in its place.
-            if let Err(e) = app.run("select.set", json!({ "items": items })) {
-                app.set_status(e, true);
+            if !select_bodies(app, bodies) {
                 return true;
             }
             // Move/Copy adds the bodies of the components picked in the Browser. A group's menu
@@ -371,9 +368,8 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.appearance" => {
-            if item.params.is_some() {
-                let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-                let _ = app.run("select.set", json!({ "items": items }));
+            if item.params.is_some() && !select_bodies(app, bodies) {
+                return true;
             }
             app.start("appearance.assign");
             if let Some(name) = id_of(p, "component").and_then(|id| app.session.doc.components.iter().find(|c| c.id == id).map(|c| c.name.clone()))
@@ -393,8 +389,9 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.material" => {
-            let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
-            let _ = app.run("select.set", json!({ "items": items }));
+            if !select_bodies(app, bodies) {
+                return true;
+            }
             app.start("material.assign");
         }
         "ui.saveMesh" | "ui.sendToSlicer" => {
@@ -489,6 +486,18 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             None => return false,
         },
         _ => return false,
+    }
+    true
+}
+
+/// Select a row's bodies for the window it opens. False when the list is refused (more bodies than
+/// a selection holds): the reason is shown, and the window must not open, since what was selected
+/// before stays selected and it would take that instead.
+fn select_bodies(app: &mut SolveApp, bodies: &[String]) -> bool {
+    let items: Vec<Value> = bodies.iter().map(|b| json!({"type": "body", "name": b})).collect();
+    if let Err(e) = app.run("select.set", json!({ "items": items })) {
+        app.set_status(e, true);
+        return false;
     }
     true
 }
