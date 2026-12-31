@@ -1,1 +1,0 @@
-make: a coil whose spline section has a straight side along the axis gives that side a cylinder face of its own, so joins and cuts no longer leave the coil out (#37418)

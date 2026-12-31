@@ -3,7 +3,7 @@
 //! body, joined or cut like other features: a cutter run along a groove, a thread cut by a form
 //! tool. The feature is `FeatureKind::SolidSweep`, evaluated in
 //! `crates/doc/src/eval_solid_sweep.rs`; the kernel builds the swept volume exactly or refuses
-//! it by name, and along a path refuses one that comes back on itself.
+//! it by name.
 
 use cad_values::Vec3;
 use serde_json::Value;
@@ -26,9 +26,8 @@ const HELP: &str = concat!(
     "The kernel builds the swept volume exactly or refuses what it cannot sweep yet by name. \
 tool: body (the body carried; it stays as it is); motion?: path|slide|turn|screw (default path); \
 path: path_sketch: sketch; path: [curve ids in order] (the tool's points follow the path from where the tool is, without turning: a ball, \
-or a solid of revolution upright along a path in a plane square to its axis; along a path of one line, any body a slide takes; a path that bends tighter than the tool or comes back \
-within its size of itself is refused); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
-default the origin); axis?: [x,y,z] (default Z); angle: expr (right-handed about the axis, less than a whole turn); screw: as turn, \
+or a solid of revolution upright along a path in a plane square to its axis; along lines and arcs the path may turn corners, bend tighter than a ball and cross itself, and along lines alone any body a slide takes is carried); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
+default the origin); axis?: [x,y,z] (default Z); angle: expr (right-handed about the axis, a whole turn at most); screw: as turn, \
 angle any number of turns, and pitch: expr (the rise along the axis per whole turn); a negative angle turns the other way; \
 operation?: new|new_component|join|cut|intersect (default new); keep_removed?: bool (a cut: the material taken is also a new body); \
 component_name?; targets?: [body] (the bodies a join, cut or intersect works on, never the tool; default the active component's \
@@ -91,8 +90,9 @@ fn solid_sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &a, Kind::Angle, cmd, "angle")?;
             let now = crate::cmd::features::typed_value(&s.doc, &a, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?;
             let whole = std::f64::consts::TAU;
-            if motion == SolidSweepMotion::Turn && !(now.abs() < whole) {
-                return Err(bad(cmd, "a turn must be less than a whole turn; a screw takes more"));
+            // a whole turn typed in degrees may round to a hair past it
+            if motion == SolidSweepMotion::Turn && !(now.abs() <= whole * (1.0 + 1e-12)) {
+                return Err(bad(cmd, "a turn is a whole turn at most: the tool passes through nothing new after that"));
             }
             if !(now.abs() <= MAX_TURNS * whole) || now == 0.0 {
                 return Err(bad(cmd, format!("`angle` must not be zero and at most {MAX_TURNS} turns")));

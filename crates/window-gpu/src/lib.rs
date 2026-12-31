@@ -5,8 +5,7 @@
 //! than the main one (a pop-out) presenting without waiting for vsync, so it can't halve the main
 //! window's frame rate (#9118), and the blur behind panels, which composes the frame itself
 //! (#8876). [`painter::Painter`] is egui-wgpu 0.37's painter with those (and two small fixes, its
-//! docs list them), and [`runner`] runs the windows on it. The app chooses this runner only when
-//! asked to; eframe stays the default.
+//! docs list them), and [`runner`] runs the windows on it, in every graphics mode of the desktop app.
 
 pub use egui_wgpu;
 pub use egui_wgpu::wgpu;
@@ -164,6 +163,13 @@ mod tests {
         assert!((s - 8192.0 / 11512.0).abs() < 1e-6);
         let expected_h = 6808.0 * 8192.0 / 11512.0;
         assert!((f64::from(h) - expected_h).abs() <= 1.0, "{h} vs {expected_h}");
+    }
+
+    #[test]
+    fn a_tall_window_is_clamped_on_its_height() {
+        let (w, h, s) = clamp_surface_extent(2000, 20000, 8192);
+        assert_eq!((w, h), (819, 8192));
+        assert!(s < 1.0);
     }
 
     #[test]

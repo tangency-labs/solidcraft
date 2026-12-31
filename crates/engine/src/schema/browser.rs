@@ -268,6 +268,11 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// The lengths of features, each with its feature's name, that read otherwise in the new unit and that the old one
+    /// could not be written into (`round(w)`), so their size may have changed; and the sketches with an equation curve
+    /// whose plain numbers follow the unit. Absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -326,7 +331,7 @@ const MAX_NAME_CHARS: usize = 128;
 /// The folders the browser lists items in, which a group, move or order is in (`components`: the placed sub-components).
 const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 /// The folders `browser.visibility` takes whole.
-const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
+const VISIBILITY_FOLDERS: [&str; 7] = ["bodies", "sketches", "construction", "origin", "joints", "routes", "all"];
 
 /// Adds each of `keys` to the schema's `required` list.
 fn require(schema: &mut Schema, keys: &[&str]) {
@@ -827,7 +832,22 @@ pub struct BrowserOrderParams {
     pub order: Option<OrderEntries>,
 }
 
-/// What `browser.order` returns: nothing but the warnings.
+/// Set the display order under one assembly, keeping placements in their folders.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserNameOrderParams {
+    /// Occurrence ids from the design down. The empty path means the design.
+    pub path: PlacementPath,
+    /// Manual keeps the existing order, including any drag-and-drop changes.
+    #[schemars(schema_with = "name_order_schema")]
+    pub direction: solidcraft_doc::placement_order::Order,
+}
+
+fn name_order_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"string", "enum":["manual","ascending","descending"]})
+}
+
+/// What `browser.order` and `browser.name_order` return: nothing but the warnings.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOrdered {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -920,6 +940,39 @@ impl<'de> Deserialize<'de> for ShownJoints {
         } else {
             Err(D::Error::custom(whole("give a joint id or name, or a named joint origin as {origin: name}")))
         }
+    }
+}
+
+/// `browser.visibility`'s `routes`: 1 to 10000 cable route ids or names.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShownRoutes(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for ShownRoutes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let list = match Value::deserialize(d)? {
+            Value::Array(a) if !a.is_empty() && a.len() <= MAX_LIST => a,
+            _ => return Err(D::Error::custom(whole("`routes` must list 1..10000 cable route ids or names"))),
+        };
+        if list.iter().all(|r| r.is_number() || r.is_string()) {
+            Ok(ShownRoutes(list))
+        } else {
+            Err(D::Error::custom(whole("`route` must be an id or a name")))
+        }
+    }
+}
+
+impl JsonSchema for ShownRoutes {
+    fn schema_name() -> Cow<'static, str> {
+        "ShownRoutes".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Cable route ids (numbers) or names.",
+            "type": "array",
+            "items": {"type": ["number", "string"]},
+            "minItems": 1,
+            "maxItems": MAX_LIST
+        })
     }
 }
 
@@ -1053,7 +1106,7 @@ impl JsonSchema for TreeFolderKeys {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/canvases`, `/point_clouds` or `/g` and a group id.",
+            "description": "Browser folder or group keys: `c0` (the design) or `o:` and the placement's occurrence ids joined by `/`, then `/bodies`, `/sketches`, `/construction`, `/joints`, `/routes`, `/canvases`, `/point_clouds` or `/g` and a group id.",
             "type": "array",
             "items": {"type": "string", "maxLength": 2048},
             "minItems": 1,
@@ -1070,8 +1123,10 @@ impl<'de> Deserialize<'de> for VisibilityFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
             Value::String(f) if VISIBILITY_FOLDERS.contains(&f.as_str()) => Ok(VisibilityFolder(f)),
-            Value::String(f) => Err(D::Error::custom(whole(format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)")))),
-            _ => Err(D::Error::custom("must be bodies, sketches, construction, origin, joints or all")),
+            Value::String(f) => {
+                Err(D::Error::custom(whole(format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, routes, all)"))))
+            }
+            _ => Err(D::Error::custom("must be bodies, sketches, construction, origin, joints, routes or all")),
         }
     }
 }
@@ -1081,7 +1136,7 @@ impl JsonSchema for VisibilityFolder {
         "VisibilityFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A folder, whole: bodies, sketches, construction, origin, joints or all.", "type": "string", "enum": VISIBILITY_FOLDERS})
+        json_schema!({"description": "A folder, whole: bodies, sketches, construction, origin, joints, routes (cable routes) or all.", "type": "string", "enum": VISIBILITY_FOLDERS})
     }
 }
 
@@ -1132,14 +1187,14 @@ pub struct BrowserSwapParams {
     pub origin_shown: Option<bool>,
 }
 
-/// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
+/// `browser.toggle_bodies`, `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
 /// parameters: an empty object.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserToggleParams {}
 
-/// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `features`,
-/// `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
+/// Show or hide what is in the Browser: name one kind of target (`items`, `joints`, `routes`,
+/// `features`, `folder`, `tree_folders` or `paths`). Saved with the design and undone like any other
 /// change; the camera is not. With `isolate`, everything else is hidden; `unisolate` undoes that.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = visible_required)]
@@ -1149,7 +1204,7 @@ pub struct BrowserVisibilityParams {
     #[schemars(with = "Visible")]
     pub visible: Option<Visible>,
     /// Sketches, bodies, construction items, joints, joint origins or origin items, by key. With `isolate` and
-    /// `visible: true`: the bodies to keep.
+    /// `visible: true`: the bodies, sketches or construction items to keep, all of one kind.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownItems")]
     pub items: Option<ShownItems>,
@@ -1157,6 +1212,10 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownJoints")]
     pub joints: Option<ShownJoints>,
+    /// Saved cable routes, by id or name: their centrelines (their Cable bodies stay).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "ShownRoutes")]
+    pub routes: Option<ShownRoutes>,
     /// Features, by id or name: the bodies they made. Sketches go in `items`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownFeatures")]
@@ -1165,8 +1224,9 @@ pub struct BrowserVisibilityParams {
     /// component.
     #[serde(default)]
     pub path: Option<PlacementPath>,
-    /// All of a kind: bodies, sketches, construction, origin, joints or all. Showing also shows
-    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides.
+    /// All of a kind: bodies, sketches, construction, origin, joints, routes or all. Showing also shows
+    /// the browser folders and groups that hold it, and `all` takes in the occurrence hides. With `paths` and
+    /// `visible: true`, `bodies` shows every body in those placements and leaves the rest as it is.
     #[serde(default)]
     pub folder: Option<VisibilityFolder>,
     /// The folders or groups themselves, by tree key; their items keep their own state.
@@ -1177,12 +1237,16 @@ pub struct BrowserVisibilityParams {
     /// also the groups inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
-    /// Exact placements and their descendants, each by its occurrence ids.
+    /// Exact placements and their descendants, each by its occurrence ids. Hiding one and showing
+    /// it again leaves the bodies hidden one by one below it hidden. Showing one that is not
+    /// hidden itself, or whose bodies are all hidden, shows them too.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PlacementPaths")]
     pub paths: Option<PlacementPaths>,
-    /// With `paths`, or `items` of bodies, and `visible: true`: show only those and hide
-    /// everything else, other placements as placements. Default: false.
+    /// With `visible: true`. With `paths`, or `items` of bodies: show only those and hide
+    /// everything else, other placements as placements. With `items` that are all sketches or all
+    /// construction items: hide the others in that Browser folder of their component, and nothing
+    /// else. Default: false.
     #[serde(default)]
     pub isolate: Option<bool>,
     /// With `visible: true` and no target: put back what the Isolates since the last Unisolate
@@ -1204,6 +1268,9 @@ pub struct VisibilityState {
     pub hidden_origin: Vec<String>,
     /// Sketches hidden, by feature id.
     pub hidden_sketches: Vec<u64>,
+    /// Occurrence paths where a copy of an otherwise shown sketch is hidden, by feature id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hidden_sketch_copies: std::collections::BTreeMap<u64, std::collections::BTreeSet<Vec<u64>>>,
     /// Finished sketches shown although a feature uses them, by feature id.
     pub shown_sketches: Vec<u64>,
     /// Joints whose glyphs are hidden, by id. Present when there are any.
@@ -1215,6 +1282,9 @@ pub struct VisibilityState {
     /// Joint origins whose triads are hidden, by name. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Cable routes whose centrelines are hidden, by id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// Whether the Origin folder is hidden. Present when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -1284,10 +1354,12 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_occurrences: v.hidden_occurrences.clone(),
             hidden_origin: v.hidden_origin.clone(),
             hidden_sketches: v.hidden_sketches.clone(),
+            hidden_sketch_copies: v.hidden_sketch_copies.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
             hidden_weld_symbols: v.hidden_weld_symbols.clone(),
             hidden_joint_origins: v.hidden_joint_origins.clone(),
+            hidden_routes: v.hidden_routes.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
             hidden_profiles: v.hidden_profiles.clone(),
@@ -1382,7 +1454,21 @@ pub struct BrowserOpacityParams {
     pub paths: Option<PlacementPaths>,
 }
 
-/// What `browser.opacity` returns.
+/// Draw bodies and placements see-through, or as opaque as their appearances say once all of them
+/// are see-through: the ones given, or the selection. The percentages are `browser.opacity`'s.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSeeThroughParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` and `browser.see_through` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOpacityResult {
     /// What was asked for.
@@ -1400,8 +1486,10 @@ pub struct BrowserOpacityResult {
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum Isolated {
-    /// The bodies kept, by name (`items`).
-    Bodies(Vec<String>),
+    /// The bodies or construction items kept, by name (`items`).
+    Named(Vec<String>),
+    /// The sketches kept, by id (`items`).
+    Sketches(Vec<u64>),
     /// The placements kept, by occurrence path (`paths`).
     Paths(Vec<Vec<u64>>),
 }
@@ -1662,8 +1750,15 @@ fn camera_required(schema: &mut Schema) {
     require(schema, &["camera"]);
 }
 
-fn sketch_and_plane_required(schema: &mut Schema) {
-    require(schema, &["sketch", "plane"]);
+fn sketch_and_support_or_attachment_required(schema: &mut Schema) {
+    require(schema, &["sketch"]);
+    schema.insert(
+        "anyOf".into(),
+        serde_json::json!([
+            {"required":["plane"]},
+            {"required":["attachment"],"not":{"anyOf":[{"required":["offset"]},{"required":["flip"]},{"required":["frame"]}]}}
+        ]),
+    );
 }
 
 /// A named view, as `view.rename` and `view.delete` read `view`: text.
@@ -2034,7 +2129,7 @@ impl<'de> Deserialize<'de> for ViewApplyParams {
         } else if let Some(keys) = value.as_object_mut() {
             keys.remove("view");
         }
-        serde_path_to_error::deserialize(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ViewApplyParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -2240,15 +2335,18 @@ impl JsonSchema for AuthorPath {
 /// construction plane, an explicit plane, or a planar face of the model. A face it follows is
 /// refused where the sketch's own geometry would depend on later features. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = sketch_and_plane_required)]
+#[schemars(deny_unknown_fields, transform = sketch_and_support_or_attachment_required)]
 pub struct RedefineSketchParams {
-    // Optional in the type and required in the schema (`sketch_and_plane_required`): left out,
+    /// Optional local origin, axis alignment, offsets and rotations on the support.
+    #[serde(default)]
+    pub attachment: Option<super::construct::AttachmentParams>,
+    // Optional in the type and required in the schema (`sketch_and_support_or_attachment_required`): left out,
     // the handler refuses it with its own message.
     /// The sketch to move, by feature id or name.
     #[serde(default, deserialize_with = "some_sketch", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "SketchKey")]
     pub sketch: Option<SketchKey>,
-    /// The new plane, as `sketch.create` takes it. A picked face is read as it reads one.
+    /// The new plane, as `sketch.create` takes it. Omit to edit just the attachment on the current support.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "CanvasPlane")]
     pub plane: Option<CanvasPlane>,
@@ -2314,6 +2412,10 @@ pub struct RedefineSketchResult {
     /// For a world plane put into a component that is moved or turned: how it was stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Features that worked before and fail with the sketch on its new plane. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<super::edit::FailingFeature>,
     /// What the session reports for every sketch command: the ids of the points, curves,
     /// constraints and dimensions the sketch gained, `{points, curves, constraints, dimensions}`.
     /// The handler leaves it out; the session adds it.

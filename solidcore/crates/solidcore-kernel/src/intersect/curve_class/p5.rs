@@ -435,7 +435,7 @@ fn append_unique<O: PartialEq>(dst: &mut Vec<O>, src: impl IntoIterator<Item = O
 ///   rational quadratic, whose circle is checked at samples only, and every other kind
 ///   give `None`.
 /// - `interval` lies in the natural interval, so nothing is evaluated past its ends.
-fn drop_reach_box(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<Extent3d> {
+pub(crate) fn drop_reach_box(k: &Kernel, curve: &Curve, interval: &Extent1d) -> Option<Extent3d> {
     let spline = match curve.kind() {
         CurveKind::BSpline(c) => {
             if c.degree().ok()? == 2 && c.is_rational().ok()? {
@@ -535,6 +535,59 @@ pub(super) fn pole_of_face<O: ClassObject>(
 }
 
 impl<O: ClassObject> CurveClassification<O> {
+    /// Not upstream (#29866): whether the whole of `interval` lies on the pole of this
+    /// classification's face that both its ends are on: every point of the curve over it
+    /// proved within the band of both tolerances of the pole. The curve's own reach put its
+    /// ends there (docs/booleans.md, "Seams and poles"). A plane just under a cone's apex
+    /// cuts such a loop; it is one point of the cone within the tolerance, not a boundary.
+    ///
+    /// # Errors
+    ///
+    /// Those of the pole's lookup; the kernel's cancellation.
+    pub(crate) fn lies_on_pole(
+        &self,
+        k: &Kernel,
+        geometry: &impl ClassGeometry<O>,
+        interval: &CurveInterval<O>,
+    ) -> Result<bool> {
+        let (start, end) = (&interval.start, &interval.end);
+        if start.point_class() != PointClassType::Vertex
+            || end.point_class() != PointClassType::Vertex
+            || start.object() != end.object()
+        {
+            return Ok(false);
+        }
+        let Some(vertex) = start.object() else {
+            return Ok(false);
+        };
+        if !pole_of_face(geometry, vertex, self.face())? {
+            return Ok(false);
+        }
+        let curve = self.curve_geometry(geometry)?;
+        let Some(pole) = geometry.classification_vertex_point(vertex) else {
+            return Ok(false);
+        };
+        if curve.dim() != 3 {
+            return Ok(false);
+        }
+        let band = xsect_tol_3d_from_zones(
+            k,
+            src_zone_tol_3d_of(k, Some(self)),
+            object_zone_tol_3d(k, geometry, Some(vertex))?,
+        );
+        // only the ball about the pole counts: the other curve is this one's start alone
+        let at = interval.interval.min();
+        let start_only = Extent1d::from_min_max(at, at);
+        curve.proved_near(
+            k,
+            &interval.interval,
+            curve,
+            &start_only,
+            0.0,
+            &[(pole, band)],
+        )
+    }
+
     fn p5_closed(&self, k: &Kernel, geometry: &impl ClassGeometry<O>) -> Result<bool> {
         let Some(handle) = self.curve() else {
             return Ok(false);
@@ -883,6 +936,32 @@ impl<O: ClassObject> CurveClassification<O> {
         )
     }
 
+    /// [`CurveClassification::intersect_vertices_mut`] stopping immediately after the first
+    /// vertex that enters the surf/surf/surf refinement block (`refine_vertex_solutions`),
+    /// returning `Ok(Some(idx))` at that vertex's slice index so a pre-pruned caller can finish
+    /// remaining face vertices against the possibly edited curve. Returns `Ok(None)` when no
+    /// vertex entered refinement.
+    pub(crate) fn intersect_vertices_mut_stopping_on_refine(
+        &mut self,
+        k: &Kernel,
+        geometry: &mut impl ClassGeometryMut<O>,
+        vertices: &[O],
+        surface: &Surface,
+        has_big_gaps: bool,
+        uv_space_okay: bool,
+    ) -> Result<Option<usize>> {
+        self.intersect_vertices_impl(
+            k,
+            &mut Mutable(geometry),
+            vertices,
+            surface,
+            has_big_gaps,
+            uv_space_okay,
+            true,
+            true,
+        )
+    }
+
     /// The body of [`CurveClassification::intersect_vertices`]. With `keep_curve_cache`
     /// off every vertex drop builds its own curve cache (the reference the kept cache
     /// must reproduce).
@@ -896,6 +975,31 @@ impl<O: ClassObject> CurveClassification<O> {
         uv_space_okay: bool,
         keep_curve_cache: bool,
     ) -> Result<()> {
+        let _ = self.intersect_vertices_impl(
+            k,
+            access,
+            vertices,
+            surface,
+            has_big_gaps,
+            uv_space_okay,
+            keep_curve_cache,
+            false,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn intersect_vertices_impl(
+        &mut self,
+        k: &Kernel,
+        access: &mut impl Access<O>,
+        vertices: &[O],
+        surface: &Surface,
+        has_big_gaps: bool,
+        uv_space_okay: bool,
+        keep_curve_cache: bool,
+        stop_on_refine: bool,
+    ) -> Result<Option<usize>> {
         // work in 3d when asked
         let mut wrapped = {
             let original_curve = self.curve_geometry(access.geometry())?;
@@ -921,7 +1025,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // (not upstream) the box the drops below can reach ([`drop_reach_box`]), taken
         // again after the surf/surf/surf block may edit the curve; `None` until taken
         let mut reach: Option<Option<Extent3d>> = None;
-        for &vertex in vertices {
+        for (idx, &vertex) in vertices.iter().enumerate() {
             let geometry = access.geometry();
             let vertex_zone = object_zone_tol_3d(k, geometry, Some(vertex))?;
             // Not upstream: a vertex the face surrounds on every side (a pole) bounds no
@@ -1057,6 +1161,7 @@ impl<O: ClassObject> CurveClassification<O> {
             }
             // GWC:CHANGED_SSS: when the curve being classified is an intersection curve
             // and there are multiple vertex drop points or one out-of-tolerance one
+            let mut entered_refine = false;
             if self.surface1().is_some()
                 && self.surface2().is_some()
                 && (solutions.len() > 1
@@ -1066,6 +1171,7 @@ impl<O: ClassObject> CurveClassification<O> {
                                 && s.start.solution_value < tolerance
                         })))
             {
+                entered_refine = true;
                 curve_cache = None;
                 reach = None;
                 self.refine_vertex_solutions(
@@ -1181,8 +1287,11 @@ impl<O: ClassObject> CurveClassification<O> {
                     false,
                 )?;
             }
+            if stop_on_refine && entered_refine {
+                return Ok(Some(idx));
+            }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The surf/surf/surf block of `IntersectVertices` (SmCurveClass.cpp:14826-15095):

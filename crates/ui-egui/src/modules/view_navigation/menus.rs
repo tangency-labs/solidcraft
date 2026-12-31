@@ -82,8 +82,8 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
-        // What a drag on a part moves: the whole assembly, its subassembly, its own joint, or
-        // nothing (the drag selects).
+        // What a drag on a part moves: the whole assembly, its subassembly, its own joint,
+        // what sits in the active component, or nothing (the drag selects).
         crate::navigation_slots::DRAG_SCOPE => {
             use solidcraft_engine::schema::drag_scope::DragScope;
             rows.heading("heading", "navbar.drag_scope.heading")?;
@@ -100,21 +100,30 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             rows.value_tip(app, slot.label)?;
         }
         "visual_style" => {
-            for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
-                rows.row(
-                    style,
-                    choice(
-                        &format!("navbar.style.{style}"),
-                        crate::navigation_slots::visual_style_icon(index as u8),
-                        command("view.visual_style", json!({"style":style})),
-                        state.visual_style == index as u8,
-                    ),
-                )?;
+            let menu = crate::navigation_slots::style_menu(state.visual_style);
+            let add = |rows: &mut Rows, item: crate::navigation_slots::StyleChoice| {
+                let target = command("view.visual_style", json!({"style":item.style}));
+                rows.row(item.key, choice(item.label, item.icon, target, item.checked))
+            };
+            for mode in menu.modes {
+                add(&mut rows, mode)?;
+            }
+            if let Some((hidden, tangents)) = menu.edges {
+                rows.separator()?;
+                add(&mut rows, hidden)?;
+                let icon = crate::navigation_slots::chosen_icon(&tangents);
+                let mut options = Rows::new(rows.id.child("tangent_edges")?);
+                for tangent in tangents {
+                    add(&mut options, tangent)?;
+                }
+                rows.push("tangent_edges", options.finish("navbar.style.tangents", icon))?;
             }
             rows.separator()?;
             let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));
             later.availability = Availability::Disabled(message("navbar.later"));
             rows.row("translucent", later)?;
+            rows.separator()?;
+            rows.toggle("body_styles", "ui.use_body_styles", state.use_body_styles)?;
             rows.value_tip(app, slot.label)?;
         }
         "display" => display(app, state, &mut rows)?,
@@ -144,7 +153,7 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     rows.heading("graphics", "navbar.graphics")?;
     let current = state.preset;
     let mut preset = Rows::new(rows.id.child("preset")?);
-    for id in ["performance", "quality"] {
+    for id in ["default", "performance", "quality"] {
         preset.row(id, choice(&format!("ui.graphics_{id}"), "", command("view.graphics_preset", json!({"preset":id})), current == id))?;
     }
     if current == "custom" {

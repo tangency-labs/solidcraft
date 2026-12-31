@@ -229,8 +229,16 @@ fn do_point_intersection(
     tsect_pnts: &mut [TsectPnt],
     opts: &PointIntersectionOptions,
 ) -> Result<()> {
-    use crate::blend::fillet_solver::p4::IntersectorSolver;
+    use crate::blend::fillet_solver::p4::{seat_points_on_extensions, IntersectorSolver};
 
+    let trace = [
+        fi.base.base.surface(SrfIndex::First),
+        fi.base.base.surface(SrfIndex::Second),
+    ];
+    let tol = opts
+        .approx_tol_3d
+        .unwrap_or_else(|| solver.solver().approx_tol_3d);
+    seat_points_on_extensions(&mut *solver, k, trace, tsect_pnts, tol)?;
     let ids: Vec<_> = tsect_pnts
         .iter()
         .map(|p| fi.base.base.alloc_point(p.clone()))
@@ -567,7 +575,8 @@ impl FilletBrep {
                 let c = corners.corner(corner)?;
                 let (vertex, tol, roll_over) =
                     (c.filleted_vertex(), c.tangency_tol_radians, c.roll_over);
-                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over)
+                let into_body = self.side_edge_runs_into_body(k, e, target, c)?;
+                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over, into_body)
             }
             FilletEdgeType::OnExtendEdge => {
                 self.calc_edge_on_extended_edge(k, e, Some(corner), corners, target)
@@ -584,6 +593,27 @@ impl FilletBrep {
             // SM_FE_SPLIT_FACE, SM_FE_UNKNOWN
             _ => Ok(()),
         }
+    }
+
+    /// Whether an end of corner edge `e` (one on a side edge) lies on that side edge's line carried
+    /// on inside the body ([`rail_end_inside_body`]).
+    ///
+    /// # Errors
+    /// Those of the edge's end lookups and of the test.
+    fn side_edge_runs_into_body(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        target: &mut Brep,
+        corner: &FilletCorner,
+    ) -> Result<bool> {
+        let (start, end) = edge::start_end_vertices(self.brep(), e)?;
+        for fv in [start, end].into_iter().flatten() {
+            if super::p6::rail_end_inside_body(k, target, self, corner, fv)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Dispatch an actual corner edge using retained solver/surface context.
@@ -655,7 +685,8 @@ impl FilletBrep {
                 let c = corners.corner(corner)?;
                 let (vertex, tol, roll_over) =
                     (c.filleted_vertex(), c.tangency_tol_radians, c.roll_over);
-                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over)
+                let into_body = self.side_edge_runs_into_body(k, e, target, c)?;
+                self.calc_edge_on_edge_at_corner(k, e, target, vertex, tol, roll_over, into_body)
             }
             FilletEdgeType::RailRailInterpolation => self
                 .calc_rail_rail_interpolation_with_context(
@@ -695,13 +726,16 @@ impl FilletBrep {
     /// the curve on one fillet joining the two points, where it is proved to lie on the other
     /// within `tol` ([`lifted_trim`]). `None` where it is not proved with either fillet first.
     ///
+    /// Also the edge where a fillet ends on a side face it all but touches along a line
+    /// (`side_face_intersection`), the side face taken as the second fillet.
+    ///
     /// # Errors
     ///
     /// A cancellation or an unported callee: any other failure to draw or prove the curve is no
     /// curve.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
-    fn line_on_both_fillets(
+    pub(super) fn line_on_both_fillets(
         &self,
         k: &Kernel,
         [start, end]: [VertexId; 2],
@@ -723,6 +757,40 @@ impl FilletBrep {
             }));
         }
         Ok(None)
+    }
+
+    /// [`Self::line_on_both_fillets`] between two points that are no fillet vertices.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::line_on_both_fillets`].
+    pub(crate) fn line_between_points(
+        k: &Kernel,
+        points: [Point3; 2],
+        surfaces: [&Surface; 2],
+        tol: f64,
+    ) -> Result<Option<SrfSrfCurves>> {
+        let mut ends = Self::new();
+        let [start, end] = points.map(|p| ends.brep_mut().add_vertex(p));
+        ends.line_on_both_fillets(k, [start?, end?], surfaces, tol)
+    }
+
+    /// The curve of `line`, or `refused`, the refusal it was to take the place of. A line that cannot
+    /// be drawn, for an unported callee too, leaves that refusal as it was: the other ways to build
+    /// the blend are tried on it. Only a cancellation is passed on.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation, and `refused`.
+    pub(crate) fn line_or(
+        line: Result<Option<SrfSrfCurves>>,
+        refused: SolidError,
+    ) -> Result<SrfSrfCurves> {
+        match line {
+            Ok(Some(line)) => Ok(line),
+            Err(e) if e.is_cancelled() => Err(e),
+            Ok(None) | Err(_) => Err(refused),
+        }
     }
 
     /// [`Self::line_on_both_fillets`] drawn on the fillet surface `on`: the curve, its trim there
@@ -1185,6 +1253,7 @@ impl FilletBrep {
         let geom_type = geom.fillet_geom_type();
 
         let mut b3d_test = true;
+        let mut edge_ivl = None;
         let mut curve: &Curve;
         if geom_type == FilletGeomType::CornerFillet {
             curve = opt_ref_curve.ok_or_else(|| broken_link(OP_RECALC, NO_REF_CURVE))?;
@@ -1198,8 +1267,9 @@ impl FilletBrep {
                 .ok_or_else(|| invalid(OP_RECALC, "solver without first edge use"))?;
             let e = eu1::edge(target, eu0)?
                 .ok_or_else(|| invalid(OP_RECALC, "solver edge use without edge"))?;
-            curve = target
-                .edge(e)?
+            let edge = target.edge(e)?;
+            edge_ivl = Some(edge.interval);
+            curve = edge
                 .curve
                 .as_ref()
                 .ok_or_else(|| broken_link(OP_RECALC, SOLVER_EDGE_NO_CURVE))?;
@@ -1221,7 +1291,18 @@ impl FilletBrep {
         let mut domain2 = surf2.surface.natural_uv_domain_with_nurb(k)?;
         let tolerance = solver.solver().approx_tol_3d;
         let ang_tol = solver.solver().ang_tol_rad;
-        let scale = ivl.length();
+        // Not upstream (#16948): on an unbounded curve (the line of an edge read from a record)
+        // the length is the edge's, for a blend that rides an edge partway. Against the curve's
+        // own every two rail ends are one, and the piece is traced from the first of them past the
+        // others to the end of its surfaces. Other blends keep the curve's own: a round whose edge
+        // goes on tangentially into an edge that is not rounded is refused by that
+        // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
+        // length it would end in a step there
+        let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
+        let scale = match edge_ivl {
+            Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
+            _ => ivl.length(),
+        };
 
         let surf_closure1 = set_surface_closure(k, &offset_as_surface(&surf1), &domain1)?;
         let surf_closure2 = set_surface_closure(k, &offset_as_surface(&surf2), &domain2)?;

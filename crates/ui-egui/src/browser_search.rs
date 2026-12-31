@@ -38,7 +38,7 @@ pub struct BrowserSearch {
     pub text: String,
     /// The kinds ticked (none: every kind).
     pub kinds: BTreeSet<Kind>,
-    /// Rows closed during this search; the tree's own folds are left as they were.
+    /// Rows closed while text is searched; the tree's own folds are left as they were.
     closed: BTreeSet<String>,
     /// What the search found (`None`: no search).
     hits: Option<Hits>,
@@ -54,6 +54,11 @@ impl BrowserSearch {
     /// A search is on: there is text, or a kind is ticked.
     pub fn on(&self) -> bool {
         self.hits.is_some()
+    }
+
+    /// The search on is for typed text, not only for the ticked kinds.
+    pub(crate) fn typed(&self) -> bool {
+        self.hits.as_ref().is_some_and(|h| h.pattern.is_some())
     }
 
     /// How many bodies Hide others hid, while it is still the last change to the design: an
