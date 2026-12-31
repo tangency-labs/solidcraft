@@ -6655,11 +6655,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let (a, b) = line_pts(sk, l).unwrap_or_default();
                 let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                 let u = (b - a).normalized().ok_or_else(|| bad(cmd, "that line has no length"))?;
-                let signed = u.cross(centre - a);
+                let side_of = |q: Vec2| u.cross(q - a);
+                let signed = side_of(centre);
                 let d = signed.abs();
                 // The dimension keeps the side of the line the centre is on (#45442). A centre
                 // on the line takes the side the arc bulges to, or a circle the text's side.
-                let toward = if d > 1e-6 { signed } else { arc_middle(sk, c).or(text_at).map(|q| u.cross(q - a)).unwrap_or(1.0) };
+                let toward = if d > 1e-6 { signed } else { arc_middle(sk, c).or(text_at).map(side_of).unwrap_or(1.0) };
                 let side = Some(toward >= 0.0);
                 if far(c) {
                     far_taken = true;
