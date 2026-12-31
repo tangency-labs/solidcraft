@@ -102,6 +102,70 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
 }
 
+/// #44833: two nearly parallel lines cross far below their ends. The angle's label stays where it
+/// was put when the value changes, as the dimension is made and later by its parameter, though the
+/// crossing runs far away.
+#[test]
+fn an_angles_label_stays_in_place_while_its_lines_crossing_runs_away() {
+    use cad_values::Vec2;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 60]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 60]], "connect": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l2.start"]}));
+    // Where the label is drawn, and the lines' crossing.
+    let label = |s: &Session| {
+        let sk = sketch(s);
+        let c = sk.constraints.iter().find(|c| c.kind.is_dimension()).cloned().expect("dimension");
+        let f = solidcraft_sketch::dim_frame_at(&sk, &c.kind, c.text).expect("frame");
+        let DimFrame::Angular { vertex, .. } = f else { panic!("{f:?}") };
+        (dim_layout(&f, c.text, 0.1, Vec2::ZERO).text, vertex)
+    };
+    let at = Vec2::new(8.0, -12.0);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": 6, "text_at": [at.x, at.y]}));
+    let (text, vertex) = label(&s);
+    assert!(text.dist(at) < 1e-6, "made at another value: {text:?}");
+    assert!(vertex.y < -150.0, "{vertex:?}");
+    let param = d["param"].as_str().expect("a driving dimension").to_string();
+    for angle in ["1 deg", "0.2 deg", "9 deg"] {
+        run(&mut s, "parameters.change", json!({"name": param, "expression": angle}));
+        let (text, vertex) = label(&s);
+        assert!(text.dist(at) < 1e-6, "{angle}: {text:?}, the lines cross at {vertex:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(label(&s).0.dist(at) < 1e-6);
+}
+
+/// An edge a line follows moved, and with it that line, before the solve: the label is taken from the
+/// lines as they are stored, so it stays beside them though the solve moves nothing (#44833).
+#[test]
+fn an_angles_label_stays_when_a_linked_line_moved_before_the_solve() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::ConstraintKind;
+    let mut stored = Sketch::new();
+    let a = stored.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let b = stored.add_line(Vec2::new(0.0, 10.0), Vec2::new(10.0, 11.0), None, None, None).unwrap();
+    for p in &mut stored.points {
+        p.fixed = true;
+    }
+    stored.add_constraint(ConstraintKind::Angle { a, b, value: 0.1, flip: false }, None).unwrap();
+    stored.constraints[0].driven = true;
+    let vertex = |sk: &Sketch| {
+        let Some(DimFrame::Angular { vertex, .. }) = dim_frame(sk, &sk.constraints[0].kind) else { panic!("no frame") };
+        vertex
+    };
+    stored.constraints[0].text = Some(Vec2::new(5.0, 5.0) - vertex(&stored));
+    let mut sk = stored.clone();
+    let CurveKind::Line { a: b0, b: b1 } = sk.curves[b].kind else { panic!() };
+    for p in [b0, b1] {
+        sk.points[p].pos.y += 10.0;
+    }
+    Session::default().doc.solve_sketch(&Default::default(), &mut sk, &stored.driving_values(), Some(&stored)).unwrap();
+    assert!(vertex(&sk).dist(vertex(&stored)) > 50.0, "the crossing ran away");
+    let at = vertex(&sk) + sk.constraints[0].text.unwrap();
+    assert!(at.dist(Vec2::new(5.0, 5.0)) < 1e-6, "{at:?}");
+}
+
 /// Two lines that meet at a corner divide the plane around it into four sectors (the lines
 /// taken as extended past their ends): the text placed in one dimensions that sector's angle,
 /// and the arc is drawn there, in either of the two sectors past the corner that measure the

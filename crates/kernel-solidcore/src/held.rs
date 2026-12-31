@@ -19,12 +19,22 @@ use solidcraft_kernel_api::HeldBody;
 /// A held body and its record once made ([`crate::body::RecordCell::Held`]).
 pub(crate) struct HeldCell {
     pub(crate) body: Arc<dyn HeldBody>,
-    /// The record once made, and why the body did not give one when it did not.
-    made: OnceLock<(Arc<Brep>, Option<String>)>,
+    /// The record once made ([`HeldCell::record`]).
+    made: OnceLock<Made>,
     reads: AtomicU64,
     /// The topology the kernel gave, numbered into canonical order, once asked for; `None` when
     /// it gives none or gives one that does not hold together (the record answers then).
     topology: OnceLock<Walked>,
+}
+
+/// What came of asking a held body for its record.
+struct Made {
+    record: Arc<Brep>,
+    /// Why the body did not give one, when it did not.
+    failure: Option<String>,
+    /// What the record does not hold of the body, by its own indices, where solidcore read it from
+    /// the neutral model.
+    not_kept: Vec<solidcraft_kernel_api::NotKept>,
 }
 
 /// A kernel's topology of a body, numbered: `None` when it gives none that holds together, an
@@ -34,6 +44,23 @@ type Walked = Result<Option<(crate::topology::Topology, crate::topology::Numberi
 impl std::fmt::Debug for HeldCell {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HeldCell").field("body", &self.body).field("made", &self.made.get().is_some()).finish_non_exhaustive()
+    }
+}
+
+/// What `ask` gives of a held body, for a cell every later user of the body reads: run so that no
+/// stop reaches it: not the work's own, not the one over its direct calls of solidcore-ops
+/// ([`crate::watch::under_stop`]), and not its watch. A kernel that says it was stopped all the
+/// same is asked once more, since that says nothing of the body. The answer is final then, and not
+/// left open for the next work: what this work reads of the body meanwhile (its bounds, its edges) is
+/// kept with it, and would be of an empty record.
+fn unstopped<T>(what: &str, ask: impl Fn() -> crate::Result<T>) -> crate::Result<T> {
+    let run = || solidcraft_smlib::stop::unstoppable(|| solidcore_ops::cancel::without(|| crate::watch::scoped(None, &ask)));
+    match run() {
+        Err(crate::KernelError::Stopped(why)) => {
+            log::warn!("{what}: the kernel says it was stopped ({why}), and nothing stops it here; it is asked again");
+            run()
+        }
+        given => given,
     }
 }
 
@@ -55,17 +82,29 @@ impl HeldCell {
         self.walked().as_ref().ok()?.as_ref().map(|(_, n)| n)
     }
 
-    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop token and no watch: a
+    /// [`HeldCell::numbering`], for work that has no other way to number the body.
+    ///
+    /// # Errors
+    /// The kernel said it was stopped each time it was asked for the topology. That is the answer
+    /// for good, so it is no stop of the work that asks here.
+    pub(crate) fn numbering_or_why(&self) -> crate::Result<Option<&crate::topology::Numbering>> {
+        match self.walked() {
+            Ok(walked) => Ok(walked.as_ref().map(|(_, n)| n)),
+            Err(why) => Err(crate::KernelError::Invalid(format!("the kernel gives no topology of the body: it says it was stopped ({why})"))),
+        }
+    }
+
+    /// What [`HeldCell::topology`] keeps. The kernel is asked under no stop ([`unstopped`]): a
     /// body numbered by its record for the work that was stopped, and by its kernel for the next,
     /// could be numbered two ways, since nothing checks that the two list a body alike. The error is
-    /// a kernel that says it was stopped all the same; the body has no topology then, for good.
+    /// a kernel that says it was stopped each time; the body has no topology then, for good.
     fn walked(&self) -> &Walked {
         self.topology.get_or_init(|| {
-            let ask = || crate::watch::scoped(None, || self.body.topology());
-            let given = crate::guard("held body topology", || match solidcraft_smlib::stop::unstoppable(ask) {
+            let ask = || match self.body.topology() {
                 None => Ok(None),
                 Some(t) => crate::topology::canonical(&t.map_err(crate::crossing::failed)?).map(Some).map_err(crate::KernelError::from),
-            });
+            };
+            let given = crate::guard("held body topology", || unstopped("the topology of a held body", ask));
             given.or_else(|e| {
                 log::warn!("the body {} holds gives a topology the router cannot number ({e}); its record answers", self.body.backend());
                 match e {
@@ -76,11 +115,13 @@ impl HeldCell {
         })
     }
 
-    /// The record, exported the first time it is read; every read counted at `at`. A body that
-    /// does not export (or panics exporting), or exports a record that fails the record check,
-    /// reads as an empty record, and every operation on it is refused with why
-    /// ([`HeldCell::failure`], [`crate::Body::require_brep`]): never taken as a body with nothing
-    /// in it.
+    /// The record, exported the first time it is read; every read counted at `at`. Where the
+    /// kernel gives no records ([`solidcraft_kernel_api::BackendError::Unsupported`]), solidcore
+    /// reads the body from the neutral model ([`crate::crossing::record_of`]), and what that did
+    /// not keep is named ([`HeldCell::not_kept`]). A body that does not export (or panics
+    /// exporting), or exports a record that fails the record check, reads as an empty record, and
+    /// every operation on it is refused with why ([`HeldCell::failure`],
+    /// [`crate::Body::require_brep`]): never taken as a body with nothing in it.
     pub(crate) fn record(&self, at: &'static Location<'static>) -> &Arc<Brep> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         note(at, false);
@@ -91,24 +132,45 @@ impl HeldCell {
                 let backend = self.body.backend();
                 log::trace!("the record of a body {backend} holds is made, read at {}:{}", at.file(), at.line());
                 let made = crate::guard("held body export", || {
-                    let out = self.body.export().map_err(crate::KernelError::from)?;
-                    crate::body::solid_record(out.record)
+                    // Under no stop token and no watch: the answer is kept for every later read,
+                    // so a stop must not be what the body answers with (#44178).
+                    let ask = || crate::watch::scoped(None, || self.body.export());
+                    let (record, not_kept) = match solidcraft_smlib::stop::unstoppable(ask) {
+                        Ok(out) => (out.record, Vec::new()),
+                        // Read once for all who ask, so not under the token of the one asking first.
+                        Err(none) if matches!(none.kind(), solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                            unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
+                                .ok_or_else(|| crate::KernelError::from(none))?
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    Ok((crate::body::solid_record(record)?, not_kept))
                 });
                 match made {
-                    Ok(record) => (Arc::new(record), None),
+                    Ok((record, not_kept)) => {
+                        for lost in &not_kept {
+                            log::info!("a body {backend} holds did not cross whole to solidcore: {lost}");
+                        }
+                        Made { record: Arc::new(record), failure: None, not_kept }
+                    }
                     Err(e) => {
                         let why = format!("the body {backend} holds gives no record ({e})");
                         log::error!("{why}");
-                        (Arc::new(crate::body::empty_record()), Some(why))
+                        Made { record: Arc::new(crate::body::empty_record()), failure: Some(why), not_kept: Vec::new() }
                     }
                 }
             })
-            .0
+            .record
+    }
+
+    /// What the record, once made, does not hold of the body.
+    pub(crate) fn not_kept(&self) -> &[solidcraft_kernel_api::NotKept] {
+        self.made.get().map_or(&[], |made| &made.not_kept)
     }
 
     /// Why the body gave no record, once its record was read and it did not.
     pub(crate) fn failure(&self) -> Option<&str> {
-        self.made.get().and_then(|(_, why)| why.as_deref())
+        self.made.get().and_then(|made| made.failure.as_deref())
     }
 
     /// Whether the record was made.
@@ -382,6 +444,8 @@ pub(crate) fn mesh_of(
         display_only_edges: false,
         seams,
         smooth_edges: smooth,
+        // A held kernel supplies no separate tangent classification.
+        tangent_edges: Vec::new(),
         sharp_edges: sharp,
         edge_faces,
     })
@@ -417,6 +481,38 @@ pub fn record_reads() -> RecordReads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`Loopback`], of a kernel that stops its export when the work it is asked in is stopped.
+    #[derive(Debug)]
+    struct StoppingExport(Loopback);
+
+    impl HeldBody for StoppingExport {
+        fn backend(&self) -> BackendId {
+            self.0.backend()
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            if crate::watch::stopped() {
+                return Err(BackendError::Cancelled("export".into()));
+            }
+            self.0.export()
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Stopped work may be the first to read a held body's record. The record is kept for every
+    /// later read, so the stop is not what it holds: the next work measures the block (#44178).
+    #[test]
+    fn a_record_first_read_by_stopped_work_is_not_a_stop_kept_for_good() {
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let held = Body::held(Arc::new(StoppingExport(Loopback(solid.record().clone()))));
+        let stop = crate::Stop::new();
+        stop.stop();
+        let _ = stop.within(|| crate::measure_mass(&held));
+        let after = crate::measure_mass(&held).unwrap();
+        assert!((after.volume - 6000.0).abs() < 1e-6, "{}", after.volume);
+    }
     use crate::Body;
     use solidcore_record::Vec3;
     use solidcraft_geom::prelude::*;
@@ -767,6 +863,34 @@ mod tests {
         assert!(held.record().faces.is_empty());
         assert!(crate::measure_mass(&held).is_err());
         let refused = crate::boolean(&held, &held_box().0, crate::BoolOp::Union);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
+    /// A kernel need not give its triangles ([`HeldBody::tessellate`]): the body's record is meshed
+    /// then, and a body that has neither is refused with why it has no record.
+    #[test]
+    fn a_held_body_whose_kernel_gives_no_triangles_is_meshed_from_its_record() {
+        #[derive(Debug)]
+        struct Neither;
+        impl HeldBody for Neither {
+            fn backend(&self) -> BackendId {
+                BackendId("neither")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Exchange("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+        }
+        let t = crate::MeshTolerance::chord(0.1);
+        let (_, held) = held_box();
+        let mesh = held.mesh(&t).unwrap();
+        // The block of 10 by 20 by 30: two triangles on each of its six sides, and its twelve edges.
+        assert_eq!((mesh.triangles.len(), mesh.edges.len()), (12, 12));
+        assert!((mesh.measure().volume - 6000.0).abs() < 1e-9, "{}", mesh.measure().volume);
+        assert_eq!(held.unmeshed_faces(), 0);
+        let refused = Body::held(Arc::new(Neither)).mesh(&t);
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
@@ -1228,7 +1352,9 @@ mod tests {
         for p in points {
             let want = drilled.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f));
             assert_eq!(refusing.face_and_dist_at(p, 0.05).map(|(d, f)| (d.to_bits(), f)), want, "{p:?}: the record answers");
+            assert_eq!(refusing.nearest_face(p), drilled.nearest_face(p), "{p:?}: the record's nearest face");
         }
+        assert_eq!(refusing.nearest_distances(&points), drilled.nearest_distances(&points), "the record's distances");
         assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refusal had the record answer");
     }
 

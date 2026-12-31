@@ -129,17 +129,17 @@ pub(crate) fn shell(body: &Body, points: &[[f64; 3]], tolerance: f64, thickness:
 }
 
 /// Open faces identified in the operand's own order, carrying that order through the copy. With
-/// the shell, made by `rules`, the walls it left thicker than asked.
-pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, Vec<solidcore_ops::offset::ThickWall>)> {
+/// the shell, made by `rules`, what it made otherwise than asked.
+pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64, rules: ShellRules) -> Result<(Body, solidcore_ops::offset::ShellNotes)> {
     if open.len() > crate::MAX_POINTS || !distance_ok(thickness) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
     let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
-        solidcore_ops::offset::shell_with_walls(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
+        solidcore_ops::offset::shell_noted(&w, &order, open, thickness, solidcore_ops::Contract::Closed, rules)
     }) {
-        Ok(walls) => Ok((w, walls)),
+        Ok(notes) => Ok((w, notes)),
         // (#18568) said why where a face's outline touches itself: the copy was put back as it
         // came in, so its faces are the body's
         Err(e) if is_bare_failure(&e) => match ops_as(CALL, &[], offset_error, || w.outline_touch())? {
@@ -257,6 +257,26 @@ pub(crate) fn thicken_by_joints(body: &Body, thickness: f64, symmetric: bool) ->
     let w = working_copy(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_by_joints(&w, thickness, symmetric))?;
     Ok(w)
+}
+
+/// [`thicken`], or (`by_joints`) [`thicken_by_joints`], its offsets made by `rules`
+/// ([`solidcore_ops::offset::thicken_with`]).
+pub(crate) fn thicken_with(body: &Body, thickness: f64, symmetric: bool, by_joints: bool, rules: ShellRules) -> Result<Body> {
+    if !distance_ok(thickness) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_thicken_with";
+    let w = working_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::thicken_with(&w, thickness, symmetric, by_joints, rules))?;
+    Ok(w)
+}
+
+/// Whether two faces of `body` touch at an end of an edge they meet sharply along
+/// ([`solidcore_ops::Body::faces_touch_at_edge_end`]).
+pub(crate) fn faces_touch_at_edge_end(body: &Body) -> Result<bool> {
+    const CALL: &str = "smlib_faces_touch_at_edge_end";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || body.faces_touch_at_edge_end())
 }
 
 /// Whether a rim edge of `body` has a joint inside it ([`solidcore_ops::offset::has_rim_joints`]).
