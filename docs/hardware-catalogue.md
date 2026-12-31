@@ -11,17 +11,18 @@ part ids are ours, and it names no maker's products or part numbers.
 
 | Kind | Sizes |
 |---|---|
-| `nut` | M2.5, M3, M4, M5, M6, M8 |
+| `nut` | M2, M2.5, M3, M4, M5, M6, M8 |
 | `flush_nut` | M2.5, M3, M4, M5, M6 |
 | `stud` | M3, M4, M5, M6, M8 |
 | `standoff` | M3, M4, M5 (blind or through, same numbers) |
 
-A size is in the table only when two makers print it. Left out: inch sizes, fine pitches, M2 and
-M10 and up, flush nuts above M6, standoffs of M2.5 and M6 or more, and floating, broaching,
-thin-sheet and other special types.
+A size is in the table only when two makers print it. Left out: inch sizes, fine pitches, M2 in
+every kind but the nut, M10 and up, flush nuts above M6, standoffs of M2.5 and M6 or more, and
+floating, broaching, thin-sheet and other special types.
 
 | Kind | Thread | Hole (+0.08/-0.00) | Thinnest sheet | Centre to edge |
 |---|---|---|---|---|
+| nut | M2 | 4.25 | 0.8 | 4.8 |
 | nut | M2.5 | 4.25 | 0.8 | 4.8 |
 | nut | M3 | 4.25 | 0.8 | 4.8 |
 | nut | M4 | 5.4 | 0.8 | 6.9 |
@@ -50,16 +51,19 @@ Every row comes from two makers' printed tables, read side by side:
   nuts, printed p.2-13 ("P-S & P-CLS types (metric)"); blind-hole standoffs, printed p.2-42
   ("P-BSO blind hole type (metric)").
 - **PSM International**, product guide pages on psmfasteners.com: "P-F type (metric)" for flush
-  nuts and "P-FH & P-FHS types (metric)" for studs ("General dimensions").
+  nuts and "P-FH & P-FHS types (metric)" for studs ("General dimensions"). The M2 nut is from
+  the [self-clinching nuts page](https://psmfasteners.com/product_guide/sheet-metal-fasteners-guide/self-clinching-nuts/),
+  "P-S & P-CLS Self-Clinching Nuts (Metric)", shank code 0.
 - **TR Fastenings**, knowledge base, "Hole sizes - metric (mm)" tables of the nut, flush nut, stud
-  and blind standoff installation pages (self-clinch fasteners).
+  and blind standoff installation pages (self-clinch fasteners). The M2 nut is code 0 on the
+  [nut page](https://www.trfastenings.com/Knowledge-Base/Self-Clinch-Fasteners/Nut-Installation-and-Tooling).
 
 Each table gives, per thread, the minimum sheet thickness, the hole in the sheet (+0.08/-0.00 mm)
 and the minimum distance from the hole's centre line to the sheet edge. Neither maker's table
 has a separate distance for a bend.
 
 Where a maker's table has several shank (length) codes for one size, the table takes the thinnest
-sheet that both makers print for that size: the nuts' M2.5 to M5 are 0.8 mm (code 0) in both; M6
+sheet that both makers print for that size: the nuts' M2 to M5 are 0.8 mm (code 0) in both; M6
 and M8 are 1.4 mm, the least TR prints (PSM also prints a 0.92 mm shank for M6, which only one
 maker has).
 

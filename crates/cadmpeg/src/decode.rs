@@ -284,7 +284,8 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
-    warnings.extend(drawings_note(name, ir));
+    // First: the window names only the first warning, and this one says that something is missing.
+    warnings.splice(0..0, drawings_note(name, ir));
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {
