@@ -146,7 +146,7 @@ fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
 
 pub fn start(app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
     let f = start_form(&app.session.doc);
-    Some((Asm::Constrain(Box::new(f)), vec![SelInput::new("Reference 1", SNAPS, false), SelInput::new("Reference 2", SNAPS, false)]))
+    Some((Asm::Constrain(Box::new(f)), vec![SelInput::joint_origin("Reference 1"), SelInput::joint_origin("Reference 2")]))
 }
 
 /// The shape of a pick, as the engine sees the joint origin it becomes: a face centre or a datum
@@ -333,10 +333,10 @@ fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, ac
         Sel::Face { body, index, .. } => crate::dialogs::planar_face(&app.session, body, *index).is_some(),
         _ => false,
     };
+    let role = |label, flat: bool| if flat { SelInput::new(label, PLANAR_FACES, false) } else { SelInput::joint_origin(label) };
     let refs = if f.center { WALL_LABELS } else { ["Reference 1", "Reference 2"] };
     for (input, label) in inputs.iter_mut().zip(refs) {
-        input.label = label;
-        input.accept = if f.center { PLANAR_FACES } else { SNAPS };
+        input.take_role(role(label, f.center));
         if f.center {
             input.items.retain(planar);
             input.from_face.clear();
@@ -351,8 +351,7 @@ fn sync_inputs(app: &SolveApp, f: &ConstrainForm, inputs: &mut Vec<SelInput>, ac
     crate::dialogs::set_object_accepting(inputs, active, PART, SNAPS, f.center);
     crate::dialogs::set_object_accepting(inputs, active, PART_FACE_2, PLANAR_FACES, f.center && f.center_pair);
     if let Some(input) = inputs.get_mut(2) {
-        input.label = if f.center_pair { PART_FACE_1 } else { PART };
-        input.accept = if f.center_pair { PLANAR_FACES } else { SNAPS };
+        input.take_role(role(if f.center_pair { PART_FACE_1 } else { PART }, f.center_pair));
         if f.center_pair {
             input.items.retain(planar);
             input.from_face.clear();
