@@ -2694,12 +2694,26 @@ pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
 fn interacting_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
     // Read from the body's topology: no record made of a body another kernel holds.
     let topology = body.topology();
-    let (picked, _) = crate::blend_smlib::picked_edges(body, pts).ok()?;
+    let (picked, hidden) = crate::blend_smlib::picked_edges(body, pts).ok()?;
+    // An edge picked more than once is blended on every touching solid that has it
+    // ([`tangent_chains`]): it is in one group with what is picked on each of them, for one radius.
+    let mut again: Vec<Vec<usize>> = vec![Vec::new(); picked.len()];
+    for (i, e) in picked.iter().enumerate() {
+        if picked.iter().enumerate().any(|(j, other)| j != i && other == e)
+            && let Some(slot) = again.get_mut(i)
+        {
+            slot.push(*e);
+        }
+    }
+    let others = crate::touching_edges::on_other_solids(body, &again, &hidden).ok()?;
     // What each point's edge touches: its faces and its ends.
     let mut groups: Vec<(BTreeSet<u32>, BTreeSet<u32>, Vec<usize>)> = Vec::new();
-    for (i, idx) in picked.into_iter().enumerate() {
-        let mut ends: BTreeSet<u32> = topology.edge_vertices(idx)?.into_iter().collect();
-        let mut faces: BTreeSet<u32> = topology.edge_faces(idx).into_iter().filter_map(|f| u32::try_from(f).ok()).collect();
+    for (i, (idx, others)) in picked.into_iter().zip(others).enumerate() {
+        let (mut ends, mut faces) = (BTreeSet::new(), BTreeSet::new());
+        for e in std::iter::once(idx).chain(others) {
+            ends.extend(topology.edge_vertices(e)?);
+            faces.extend(topology.edge_faces(e).into_iter().filter_map(|f| u32::try_from(f).ok()));
+        }
         let mut members = vec![i];
         // Join every group touching one of these faces or ends.
         let (meet, rest): (Vec<_>, Vec<_>) = groups.into_iter().partition(|(fs, vs, _)| !fs.is_disjoint(&faces) || !vs.is_disjoint(&ends));
@@ -3749,7 +3763,12 @@ pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
 /// [`tangent_chain`] of each of `groups` on its own, each point with the edge it takes: a pattern's
 /// copies, every one with its picks. The picks are looked up and the body is made ready for the walk
 /// once for all of them, where a [`tangent_chain`] for each does both again.
-pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+///
+/// `on_each_solid`: where solids touch in the body and a pick is on an edge they share, the chain
+/// runs on along each of them. The shared edges are then given once for each solid, which is how
+/// [`fillet`] and [`chamfer`] tell them from one that a chain on a single solid only passes. A pick
+/// that runs on nowhere is given alone, as without it.
+pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>], on_each_solid: bool) -> Result<Vec<Vec<(usize, Vec3)>>> {
     let picks: Vec<Vec3> = groups.iter().flatten().copied().collect();
     if groups.iter().any(Vec::is_empty) || picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
@@ -3768,9 +3787,15 @@ pub fn tangent_chains(body: &Body, groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usiz
         }
         seeds.push(each);
     }
+    let own: Vec<usize> = seeds.iter().map(Vec::len).collect();
+    if on_each_solid {
+        let others = crate::touching_edges::on_other_solids(body, &seeds, &hidden)?;
+        seeds.iter_mut().zip(others).for_each(|(each, others)| each.extend(others));
+    }
     let mut out = Vec::with_capacity(picked.len());
-    for ((mut points, seeds), chain) in picked.into_iter().zip(&seeds).zip(chains_of(body, &seeds, &passed_over)?) {
-        for e in chain.into_iter().skip(seeds.len()) {
+    for (((mut points, own), seeds), chain) in picked.into_iter().zip(own).zip(&seeds).zip(chains_of(body, &seeds, &passed_over)?) {
+        let runs_on = chain.len() > seeds.len();
+        for e in chain.into_iter().skip(own).filter(|_| runs_on) {
             let middle = crate::curvature_comb::edge_middle(body, e)?.ok_or_else(|| KernelError::Failed("a point on a chain edge".into()))?;
             points.push((e, middle));
         }
@@ -8264,7 +8289,7 @@ mod tests {
         // several groups at once: each gives the points its own chain gives, with their edges
         let groups =
             vec![vec![Vec3::new(20.0, 30.0, 20.0)], vec![Vec3::new(20.0, 0.0, 0.0), Vec3::new(20.0, 30.0, 0.0)], vec![corners[0], corners[1]]];
-        let chains = tangent_chains(&one_round, &groups).unwrap();
+        let chains = tangent_chains(&one_round, &groups, false).unwrap();
         assert_eq!(chains.len(), groups.len());
         for (group, chain) in groups.iter().zip(&chains) {
             let points: Vec<Vec3> = chain.iter().map(|(_, p)| *p).collect();
@@ -8272,7 +8297,7 @@ mod tests {
             let edges: Vec<usize> = chain.iter().map(|(e, _)| *e).collect();
             assert_eq!(edges, blend_edges(&one_round, &points).unwrap(), "{group:?}");
         }
-        assert!(tangent_chains(&one_round, &[vec![], groups[0].clone()]).is_err(), "a group with no pick");
+        assert!(tangent_chains(&one_round, &[vec![], groups[0].clone()], false).is_err(), "a group with no pick");
         // A very flat pyramid over 8 base corners in near-opposite pairs: at the apex every
         // lateral edge runs on into two others (each within 2°), so the chain's order there
         // depends on the order the walk takes them in. From every lateral edge and every ordered

@@ -413,6 +413,65 @@ fn an_edge_two_stitched_halves_share_is_blended_on_both() {
     assert!(said.contains("2 solids of the body touch along the edge") && !said.contains("where 2 edges meet"), "{said}");
 }
 
+/// A plate with rounded corners and a box standing on it flush with its front, one body of two solids:
+/// the edge they share runs on smoothly round the plate's rim, but not on the box. A pick there is the
+/// edge of both, so the plate is blended all round and the box along its foot, whatever order the faces
+/// were stitched in; it was the plate alone, or only the stretch they share, and nothing said so. A pick
+/// on the free rim is the plate's, and the box standing on it keeps its foot.
+#[test]
+fn a_shared_edge_that_runs_on_is_blended_on_both_whatever_the_order_of_the_faces() {
+    use std::f64::consts::{FRAC_PI_4, PI};
+    let plate = 20.0 * (40.0 * 30.0 - (4.0 - PI) * 25.0);
+    let foot = 30.0 * 15.0 * 10.0;
+    // What a blend takes off the plate's rim, 100 mm straight and four quarters of radius 5, and off
+    // the box's foot of 30 mm: the section's area along the way its centroid goes (Pappus).
+    let off = |area: f64, centroid: f64| (area * (100.0 + 2.0 * PI * (5.0 - centroid)), area * 30.0);
+    let blends =
+        [("solid.fillet", "radius", off(1.0 - FRAC_PI_4, (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI))), ("solid.chamfer", "distance", off(0.5, 1.0 / 3.0))];
+    // the middles of the rim's four sides and of its four quarters, the shared side first
+    let q = 5.0 - 5.0 / 2.0_f64.sqrt();
+    let sides = [[20.0, 0.0, 20.0], [40.0, 15.0, 20.0], [20.0, 30.0, 20.0], [0.0, 15.0, 20.0]];
+    let quarters = [[q, q, 20.0], [40.0 - q, q, 20.0], [40.0 - q, 30.0 - q, 20.0], [q, 30.0 - q, 20.0]];
+    let rim: Vec<[f64; 3]> = sides.into_iter().chain(quarters).collect();
+    for order in 0..3 {
+        for (command, size, (off_plate, off_foot)) in &blends {
+            let both = plate + foot - off_plate - off_foot;
+            let cases = [
+                ("the shared edge", json!([sides[0]]), true, both),
+                ("the shared edge and the free rim", json!([sides[1], sides[0]]), true, both),
+                ("every edge of the rim by itself", json!(rim), false, both),
+                ("the free rim", json!([sides[1]]), true, plate + foot - off_plate),
+            ];
+            for (what, edges, chain, want) in cases {
+                let mut s = crate::session();
+                block(&mut s, "P", ([0.0; 3], [40.0, 30.0, 20.0]));
+                let upright = json!([[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]]);
+                run(&mut s, "solid.fillet", json!({"body": "P", "edges": upright, "radius": 5}));
+                block(&mut s, "Q", ([5.0, 0.0, 20.0], [30.0, 15.0, 10.0]));
+                for name in ["P", "Q"] {
+                    run(&mut s, "surface.unstitch", json!({"body": name}));
+                }
+                let mut sheets: Vec<String> = extents(&mut s).into_iter().map(|(name, _)| name).collect();
+                assert_eq!(sheets.len(), 16, "the plate has 10 faces, the box 6");
+                match order {
+                    0 => {}
+                    1 => sheets.reverse(),
+                    _ => sheets.rotate_left(10),
+                }
+                run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
+                let what = format!("{command}, {what}, order {order}");
+                assert_volume(&mut s, plate + foot, &what);
+                let mut p = json!({"body": "Sewn", "edges": edges, "tangent_chain": chain});
+                p[*size] = json!(1.0);
+                run(&mut s, command, p);
+                assert_volume(&mut s, want, &what);
+                run(&mut s, "timeline.compute_all", json!({}));
+                assert_volume(&mut s, want, &format!("{what}, computed again"));
+            }
+        }
+    }
+}
+
 /// Builds before sewed both halves as one, and the edges along their common rim then lay between a face
 /// of the one and a face of the other. A round saved on an edge of such a name is found on the rim, not
 /// on the edge of one of those faces that runs the same way, and it is made on both halves.

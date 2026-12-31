@@ -2470,7 +2470,7 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
 ///
 /// # Errors
 /// Always, in the stub build: it reads no edge.
-pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>]) -> Result<Vec<Vec<(usize, Vec3)>>> {
+pub fn tangent_chains(_body: &Body, _groups: &[Vec<Vec3>], _on_each_solid: bool) -> Result<Vec<Vec<(usize, Vec3)>>> {
     refused("a tangent chain")
 }
 

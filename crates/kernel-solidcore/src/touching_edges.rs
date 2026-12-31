@@ -66,6 +66,43 @@ fn runs_along(body: &Body, e: usize, passed_over: &[bool], ends: &[Option<[Vec3;
         .collect())
 }
 
+/// Per list of picked edges of `body`: the edges of its other solids that lie on them from end to
+/// end and are not picked themselves. A pick there is the edge of each of those solids, so a tangent
+/// chain is to run on along each of them, not only along the one the pick happened to take.
+///
+/// # Errors
+/// A stop.
+pub(crate) fn on_other_solids(body: &Body, picked: &[Vec<usize>], passed_over: &[bool]) -> Result<Vec<Vec<usize>>> {
+    if body.is_mesh() || body.held_body().is_some() || body.material_region_count() < 2 {
+        return Ok(vec![Vec::new(); picked.len()]);
+    }
+    let ends: Vec<Option<[Vec3; 2]>> = (0..body.edge_count()).map(|e| ends(body, e)).collect();
+    let mut solids: Option<Vec<Vec<usize>>> = None;
+    let mut others = Vec::with_capacity(picked.len());
+    for picked in picked {
+        let mut out: Vec<usize> = Vec::new();
+        for &e in picked {
+            let along = runs_along(body, e, passed_over, &ends)?;
+            if along.is_empty() {
+                continue;
+            }
+            let solids = match &mut solids {
+                Some(solids) => solids,
+                none => none.insert(solids_of_edges(body)?),
+            };
+            let of = |e: usize| solids.get(e).map_or(&[][..], Vec::as_slice);
+            let of_another = |other: usize| matches!((of(e), of(other)), ([k], [l]) if k != l);
+            for other in along.into_iter().filter(|&other| of_another(other)) {
+                if !picked.contains(&other) && !out.contains(&other) {
+                    out.push(other);
+                }
+            }
+        }
+        others.push(out);
+    }
+    Ok(others)
+}
+
 /// # Errors
 /// A stop, where the caller asked for one.
 fn unless_asked_to_stop() -> Result<()> {
@@ -274,7 +311,9 @@ pub(crate) fn blended_on_each_solid(
 /// Per pick the solids it is on, `with` the edges of the body that run along each pick. A pick whose
 /// edge runs on smoothly, over other picks, to one that is a single solid's edge is on that solid
 /// alone: a round along a box's front edge doesn't take the foot of a smaller box standing flush on
-/// it. Any other pick is on every solid that has an edge there.
+/// it. Any other pick is on every solid that has an edge there, and so is an edge picked more than
+/// once: a chain that runs on along each of the solids gives it once for each
+/// ([`crate::tangent_chains`]).
 ///
 /// # Errors
 /// A stop.
@@ -315,7 +354,11 @@ fn picked_on(solids: &[(Body, Vec<Option<usize>>)], with: &[Vec<usize>]) -> Resu
             }
         }
     }
-    Ok(on.into_iter().zip(alone).map(|(on, alone)| if alone.is_empty() { on } else { alone }).collect())
+    let again = |i: usize| {
+        let same = |edges: &Vec<usize>| with.get(i).is_some_and(|own| own.iter().any(|e| edges.contains(e)));
+        with.iter().enumerate().any(|(j, edges)| j != i && same(edges))
+    };
+    Ok(on.into_iter().zip(alone).enumerate().map(|(i, (on, alone))| if alone.is_empty() || again(i) { on } else { alone }).collect())
 }
 
 /// Whether edges `a` and `b` of `solid` meet at an end of both and run on into each other there

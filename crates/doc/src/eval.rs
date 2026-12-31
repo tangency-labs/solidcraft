@@ -23253,14 +23253,7 @@ fn with_failing_edge_hint(
                 Some(s) if !s.is_empty() => s,
                 _ => return true,
             };
-            let sub_edges = if chain {
-                match kernel::tangent_chain(body, subset) {
-                    Ok(e) => e,
-                    Err(_) => return false,
-                }
-            } else {
-                subset.to_vec()
-            };
+            let Ok(sub_edges) = blended_points(body, &f.kind, subset, chain) else { return false };
             match probe_kind {
                 ProbeKind::Chamfer => kernel::chamfer(body, &sub_edges, r).is_ok(),
                 ProbeKind::ChamferSides(side, flip) => kernel::chamfer_sides(body, &sub_edges, r, side, flip).is_ok(),
@@ -37447,24 +37440,64 @@ fn blend_follows_tangent_chain(kind: &FeatureKind) -> bool {
     }
 }
 
+/// Whether the blend `kind` is made on every solid of a body that has an edge at its pick, where
+/// solids touch: a round of one size, a chord or a curvature round, and a chamfer of equal distances.
+fn blends_each_touching_solid(kind: &FeatureKind) -> bool {
+    use crate::FilletStyle::{Chord, Constant, Curvature};
+    match kind {
+        FeatureKind::Fillet { style: Constant | Chord | Curvature, corner, setbacks, .. } => corner.is_rolling() && setbacks.is_empty(),
+        FeatureKind::Chamfer { distance2: None, angle: None, .. } => true,
+        _ => false,
+    }
+}
+
+/// The points the kernel blends `body` at for the edges `picks` of the fillet or chamfer `kind`: the
+/// picks themselves, and with `chain` a point on each edge their tangent chains run on into. Where a
+/// pick is on an edge that touching solids share, the chain runs on along each of them, and the edge
+/// is given more than once: the kernel then blends every solid there, not the one alone whose other
+/// edges it runs on into.
+fn blended_points(body: &Body, kind: &FeatureKind, picks: &[Vec3], chain: bool) -> kernel::Result<Vec<Vec3>> {
+    let each_solid = blends_each_touching_solid(kind);
+    if chain {
+        if !each_solid {
+            return kernel::tangent_chain(body, picks);
+        }
+        return Ok(kernel::tangent_chains(body, &[picks.to_vec()], true)?.into_iter().flatten().map(|(_, p)| p).collect());
+    }
+    let mut points = picks.to_vec();
+    if each_solid && picks.len() > 1 && body.material_region_count() > 1 {
+        let picked = kernel::blend_edges(body, picks)?;
+        let all = (0..body.edge_count()).collect();
+        let shared = kernel::edges_shared_by_touching_solids(body, &[(picked.clone(), all)], usize::MAX)?;
+        points.extend(picked.iter().zip(picks).filter(|(e, _)| shared.contains(e)).map(|(_, p)| *p));
+    }
+    Ok(points)
+}
+
 /// Expand each copied edge seed along its tangent chain on `body`, carrying each seed's radius
 /// onto every edge added by its chain (deduplicated by edge index, keeping the first radius).
 fn expand_copy_chain_radii(body: &kernel::Body, seeds: &[Vec3], radii: &[f64], fallback_r: f64) -> Result<(Vec<Vec3>, Vec<f64>)> {
     let alone: Vec<Vec<Vec3>> = seeds.iter().map(|&seed| vec![seed]).collect();
-    let (points, rs) = chain_radii(&kernel::tangent_chains(body, &alone)?, radii, fallback_r);
+    let (points, rs) = chain_radii(&kernel::tangent_chains(body, &alone, false)?, radii, fallback_r);
     Ok((points.into_iter().map(|(_, p)| p).collect(), rs))
 }
 
 /// The points on the edges of `chains` ([`kernel::tangent_chains`]), each edge once, with its
-/// radius: that of the first of `radii` whose chain it is on.
+/// radius: that of the first of `radii` whose chain it is on. An edge that several seeds pick is kept
+/// for each of them: that is how one shared by touching solids is blended on every one of them
+/// ([`blended_points`]).
 fn chain_radii(chains: &[Vec<(usize, Vec3)>], radii: &[f64], fallback_r: f64) -> (Vec<(usize, Vec3)>, Vec<f64>) {
     let mut points = Vec::new();
     let mut rs = Vec::new();
-    let mut seen_edges = std::collections::BTreeSet::new();
+    let mut seen_edges = std::collections::BTreeMap::new();
+    let mut picked = std::collections::BTreeSet::new();
     for (i, chain) in chains.iter().enumerate() {
         let r = radii.get(i).copied().unwrap_or(fallback_r);
-        for &(edge, p) in chain {
-            if seen_edges.insert(edge) {
+        // (the seed's own edge comes first)
+        let again = chain.first().is_some_and(|(edge, _)| !picked.insert(*edge));
+        for (k, &(edge, p)) in chain.iter().enumerate() {
+            let r = if again && k == 0 { seen_edges.get(&edge).copied().unwrap_or(r) } else { r };
+            if seen_edges.insert(edge, r).is_none() || (again && k == 0) {
                 points.push((edge, p));
                 rs.push(r);
             }
@@ -37593,7 +37626,7 @@ fn fillet_copies_together(
             // Each pick keeps its radius along its own chain.
             (true, Some((r_list, fallback))) => {
                 let alone: Vec<Vec<Vec3>> = raw.iter().flatten().map(|&p| vec![p]).collect();
-                let chains = kernel::tangent_chains(body, &alone).ok()?;
+                let chains = kernel::tangent_chains(body, &alone, false).ok()?;
                 let mut rest = chains.as_slice();
                 for moved in raw {
                     let (own, after) = rest.split_at_checked(moved.len())?;
@@ -37602,7 +37635,7 @@ fn fillet_copies_together(
                     add(points, rs);
                 }
             }
-            (true, None) => kernel::tangent_chains(body, raw).ok()?.into_iter().for_each(|points| add(points, Vec::new())),
+            (true, None) => kernel::tangent_chains(body, raw, false).ok()?.into_iter().for_each(|points| add(points, Vec::new())),
             (false, _) => {
                 pts_out = raw.to_vec();
                 radii_out = raw
@@ -39298,7 +39331,11 @@ fn replay_planned(
                 FeatureKind::Chamfer { distance2: None, angle: None, .. } => Some(r),
                 _ => None,
             };
+            // Before the blend has run there are only its picks, which touching solids may share: each
+            // copy then follows them as the original does, one by one.
+            let followed = st.blend_edges.contains_key(&src.id) || st.bodies.iter().all(|b| b.body.material_region_count() < 2);
             let together = copies_together
+                && followed
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
@@ -39457,7 +39494,10 @@ fn replay_planned(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let pts = if chain {
+                            let pts = if !st.blend_edges.contains_key(&src.id) {
+                                // its picks alone, before it has run: followed as the original follows them
+                                blended_points(&mb.body, &src.kind, &moved, chain).map_err(|e| copied_edge_missing(e.into(), src, f))?
+                            } else if chain {
                                 kernel::tangent_chain(&mb.body, &moved).map_err(|e| copied_edge_missing(e.into(), src, f))?
                             } else {
                                 moved
@@ -46233,7 +46273,7 @@ fn eval_feature_kind(
                     let mut count = 0usize;
                     for (ti, edges) in &active_groups {
                         let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("body".into()))?;
-                        count = count.saturating_add(if chain { kernel::tangent_chain(&mb.body, edges)?.len() } else { edges.len() });
+                        count = count.saturating_add(blended_points(&mb.body, &f.kind, edges, chain)?.len());
                     }
                     Some((saved_radii.as_slice(), count))
                 }
@@ -46265,9 +46305,9 @@ fn eval_feature_kind(
                     .iter()
                     .all(|closed| *closed);
                 let beyond = if chain { Ok(Vec::new()) } else { chain_beyond_picks(&mb.body, picked_edges) };
-                let edges = if chain { kernel::tangent_chain(&mb.body, picked_edges)? } else { picked_edges.to_vec() };
+                let edges = blended_points(&mb.body, &f.kind, picked_edges, chain)?;
                 let mut note = None;
-                let propagated = edges.len() > picked;
+                let propagated = chain && edges.len() > picked;
                 // This body's edges' own radii, found by their resolved points.
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
