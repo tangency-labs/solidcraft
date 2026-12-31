@@ -966,6 +966,21 @@ impl RegionLookup for Regions<'_> {
     }
 }
 
+/// The material regions that the faces at edge `e` bound; one the kernel is unsure of counts
+/// as material.
+fn material_beside(b: &Brep, e: EdgeId) -> Result<BTreeSet<RegionId>> {
+    let mut material = BTreeSet::new();
+    for f in crate::topology::edge::faces(b, e, None)? {
+        let sides = crate::topology::face::p2::face_side_regions(b, f)?;
+        for r in sides.into_iter().flatten() {
+            if b.region(r)?.is_void() != 1 {
+                material.insert(r);
+            }
+        }
+    }
+    Ok(material)
+}
+
 impl ManifoldKernelAdapter<'_> {
     /// A relation can move between two copies of a contact edge. The imprint may
     /// have split the face that used one copy twice, so they can now share one
@@ -993,6 +1008,11 @@ impl ManifoldKernelAdapter<'_> {
                 }
             })
         {
+            return Ok(());
+        }
+        // Two solids of one body that only touch keep an edge each, as without a
+        // moved relation (#39345).
+        if material_beside(b, keep)? != material_beside(b, old)? {
             return Ok(());
         }
         let pairs = crate::boolean::api_brep::copies_sharing_ends(

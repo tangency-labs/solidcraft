@@ -131,8 +131,9 @@ One face can run along a copy in both directions, so gluing it before the imprin
 make a crack on a shared edge. The imprint can split that face in two. When a coincident
 face pair takes an edge mate from another matched face, `fix_face_coincidence` checks the
 two copies again with the same whole-curve and distinct-face tests. If they can now share
-an edge, both pairs keep their match. Otherwise, at a rib tangent to a boss, the rib and
-the boss took the wedge's tip edge from each other on successive passes
+an edge, both pairs keep their match; copies of two solids that only touch stay apart. Without
+this, at a rib tangent to a boss, the rib and the boss took the wedge's tip edge from each
+other on successive passes
 (`a_rib_extended_to_the_boss_it_touches_joins_both_wedges` in `solidcore-ops/tests/boolean.rs`).
 
 **A solid folded onto one surface.** Where a face of one operand stands out of a face of the other
