@@ -150,7 +150,7 @@ fn a_design_saved_with_the_other_piece_keeps_it() {
     for record in [json!([]), json!([[1, "piece:0"]]), Value::Null] {
         let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
         let split = file["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Split").unwrap();
-        assert_eq!(split["name_kept_by"], json!([[1, "piece:0"], [1, "picked"]]));
+        assert_eq!(split["name_kept_by"], json!([[1, "piece:0"], [1, "picked"], [1, "looks:100,0,0"]]));
         if record.is_null() {
             split.as_object_mut().unwrap().remove("name_kept_by");
         } else {
@@ -186,6 +186,9 @@ fn an_edit_of_the_split_picks_again_only_where_it_must() {
     has(&s, "plane moved", &right_lifted(70.0));
     redefined(&mut s, 40, -1, None);
     has(&s, "plane turned over", &right_lifted(40.0));
+    // The piece at the point then is the picked one from there on.
+    redefined(&mut s, 70, -1, None);
+    has(&s, "turned plane moved", &right_lifted(70.0));
     redefined(&mut s, 40, -1, Some(json!([10, 15, 5])));
     has(&s, "picked again", &left_lifted(40.0));
     redefined(&mut s, 40, -1, Some(Value::Null));
@@ -285,19 +288,15 @@ fn a_run_of_edits_picks_as_the_edits_one_by_one() {
     let edit = |s: &mut Session, feature: &str, set: Value| {
         run(s, "timeline.edit", json!({"feature": feature, "set": set}));
     };
+    let mut records = Vec::new();
     for deferred in [false, true] {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
-        run(&mut s, "construct.plane.offset", json!({"name": "Middle", "base": "YZ", "offset": 30}));
-        let turning = json!({"name": "Turning", "base": "Middle", "axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "angle": "0 deg"});
-        run(&mut s, "construct.plane.at_angle", turning);
-        run(&mut s, "solid.split_body", json!({"body": "Bar", "plane": plane(json!(30), 1), "keep_name_at": [60, 15, 5], "name": "Split"}));
-        run(&mut s, "solid.move", json!({"bodies": ["Bar"], "translate": [0, 0, 50], "name": "Lift"}));
+        let mut s = bar_by_a_turning_plane(plane(json!(30), 1), [60, 15, 5]);
         s.set_defer_edit_refreshes(deferred);
         edit(&mut s, "Turning", json!({"plane": {"angle": "180 deg"}}));
         s.set_defer_edit_refreshes(false);
         edit(&mut s, "Split", json!({"plane": {"type": "construction", "name": "Turning"}}));
         has(&s, &format!("on the turned plane, deferred {deferred}"), &right_lifted(30.0));
+        records.push(record(&s));
 
         let mut s = bar(json!([60, 15, 5]));
         s.set_defer_edit_refreshes(deferred);
@@ -307,6 +306,155 @@ fn a_run_of_edits_picks_as_the_edits_one_by_one() {
         has(&s, &format!("picked again, deferred {deferred}"), &left_lifted(30.0));
         edit(&mut s, "Split", json!({"plane.origin": [70, 0, 0]}));
         has(&s, &format!("picked again and moved, deferred {deferred}"), &left_lifted(70.0));
+    }
+    assert_eq!(records[0], records[1]);
+}
+
+/// The bar with a construction plane `Turning` at x = 30 that parameter A turns about the edge there, split by
+/// `by`, with `Bar` picked at `at` and lifted.
+fn bar_by_a_turning_plane(by: Value, at: [i32; 3]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "0 deg"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 30, "height": 10, "body_name": "Bar", "name": "Box"}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Middle", "base": "YZ", "offset": 30}));
+    let turning = json!({"name": "Turning", "base": "Middle", "axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "angle": "A"});
+    run(&mut s, "construct.plane.at_angle", turning);
+    run(&mut s, "solid.split_body", json!({"body": "Bar", "plane": by, "keep_name_at": at, "name": "Split"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Bar"], "translate": [0, 0, 50], "name": "Lift"}));
+    s
+}
+
+/// What the split records of its piece.
+fn record(s: &Session) -> Option<Vec<(u64, String)>> {
+    s.doc.features.iter().find(|f| f.name == "Split").unwrap().name_kept_by.clone()
+}
+
+fn turn(s: &mut Session, degrees: i32) {
+    run(s, "parameters.change", json!({"name": "A", "expression": format!("{degrees} deg")}));
+}
+
+/// The plane is turned over by its parameter or by an edit of the construction plane, not of the split. Its sides
+/// are the other way round then, so the point decides, as in 0.78.0, and the record holds again once the
+/// plane is turned back.
+#[test]
+fn a_plane_turned_over_upstream_leaves_the_name_on_the_piece_at_the_point() {
+    let mut s = bar_by_a_turning_plane(json!("Turning"), [60, 15, 5]);
+    has(&s, "made", &right_lifted(30.0));
+    let picked = record(&s);
+    assert_eq!(serde_json::to_value(&picked).unwrap(), json!([[1, "piece:0"], [1, "picked"], [1, "looks:100,0,0"]]));
+    let check = |s: &Session, when: &str| {
+        has(s, when, &right_lifted(30.0));
+        has(&from_text(s), &format!("{when}, reopened"), &right_lifted(30.0));
+        assert_eq!(record(s), picked, "{when}");
+    };
+    for angle in [180, 0, 180, 0] {
+        turn(&mut s, angle);
+        check(&s, &format!("A = {angle}"));
+    }
+    for angle in ["180 deg", "0 deg"] {
+        run(&mut s, "timeline.edit", json!({"feature": "Turning", "set": {"plane": {"angle": angle}}}));
+        check(&s, &format!("Turning at {angle}"));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, "undone, at 180 deg");
+}
+
+/// A plane that tilts by 30 deg looks the same way: the picked piece keeps the name, also where the point is in the
+/// other one. The piece loses or gains a wedge of 30 x 30 tan 30 / 2 x 10 mm.
+#[test]
+fn a_tilted_plane_keeps_the_picked_piece() {
+    let wedge = 4500.0 * (1.0f64 / 3.0).sqrt();
+    let mut s = bar_by_a_turning_plane(json!("Turning"), [36, 28, 5]);
+    for (angle, volume, left) in [(30, 21000.0 + wedge, 30.0 - 30.0 * (1.0f64 / 3.0).sqrt()), (-30, 21000.0 - wedge, 30.0), (0, 21000.0, 30.0)] {
+        turn(&mut s, angle);
+        has(&s, &format!("A = {angle}"), &[("Bar", [volume, left, 50.0]), ("Bar (1)", [30000.0 - volume, 0.0, 0.0])]);
+    }
+}
+
+/// The one piece kept, by a plane turned over upstream: its side is the other half of the fork then, where the point
+/// is not, so the split fails, as in 0.78.0. Turned back, it is the picked prong again.
+#[test]
+fn a_trim_plane_turned_over_upstream_does_not_keep_what_is_across_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "0 deg"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+    let gap = json!({"corner": [18, -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
+    run(&mut s, "solid.box", gap);
+    run(&mut s, "construct.plane.offset", json!({"name": "Middle", "base": "XZ", "offset": 10}));
+    let turning = json!({"name": "Turning", "base": "Middle", "axis": {"origin": [0, 10, 0], "dir": [0, 0, 1]}, "angle": "A"});
+    run(&mut s, "construct.plane.at_angle", turning);
+    let kept = json!({"sides": [false], "at": [32, 5, 5]});
+    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": ["Turning"], "trim_piece": kept, "name": "Split"}));
+    has(&s, "made", &right_prong(40.0));
+    for _ in 0..2 {
+        turn(&mut s, 180);
+        let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(failed.len() == 1 && failed[0].contains("can no longer be identified"), "{failed:?}");
+        turn(&mut s, 0);
+        has(&s, "turned back", &right_prong(40.0));
+    }
+}
+
+/// A side in one piece when it was picked, and in two once the gap is deeper than the plane: the record doesn't tell
+/// which of the two, so the point does.
+#[test]
+fn a_picked_side_that_falls_apart_goes_by_the_point() {
+    for (at, prong) in [([32, 5, 5], 22.0), ([5, 5, 5], 0.0)] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "D", "expression": "8 mm"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+        let gap = json!({"corner": [18, -5, -5], "length": 4, "width": "D+5", "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
+        run(&mut s, "solid.box", gap);
+        let across = json!({"origin": [0, 10, 0], "normal": [0, 1, 0]});
+        run(&mut s, "solid.split_body", json!({"body": "Fork", "plane": across, "keep_name_at": at, "name": "Split"}));
+        for (d, volume, x) in [(5.0, 3800.0, 0.0), (20.0, 1800.0, prong), (5.0, 3800.0, 0.0)] {
+            set(&mut s, "D", d);
+            let named = bodies(&s).remove(0);
+            assert!(named.0 == "Fork" && (named.1[0] - volume).abs() < 1e-6 && (named.1[1] - x).abs() < 1e-6, "{at:?}, D = {d}: {named:?}");
+        }
+    }
+}
+
+/// A second gap takes the end off the picked prong. The faces that told the prong are on two pieces then, and the
+/// point decides: the name doesn't go with the end face.
+#[test]
+fn a_picked_prong_cut_in_two_goes_by_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+    for (name, x) in [("Gap", 18), ("Second gap", 58)] {
+        let gap = json!({"corner": [x, -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": name});
+        run(&mut s, "solid.box", gap);
+    }
+    let second = |s: &mut Session, off: bool| {
+        run(s, "timeline.suppress", json!({"feature": "Second gap", "suppressed": off}));
+    };
+    second(&mut s, true);
+    let across = json!([{"origin": [0, 10, 0], "normal": [0, 1, 0]}]);
+    let kept = json!({"sides": [false], "at": [40, 5, 5]});
+    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": across, "trim_piece": kept, "name": "Split"}));
+    has(&s, "made", &[("Fork", [7800.0, 22.0, 0.0])]);
+    for (off, volume) in [(false, 3600.0), (true, 7800.0), (false, 3600.0)] {
+        second(&mut s, off);
+        has(&s, &format!("second gap off: {off}"), &[("Fork", [volume, 22.0, 0.0])]);
+    }
+}
+
+/// The fork is turned over before it is split: the prong that was picked, 26 mm wide, is on the other side then, and
+/// it stays the picked one. (0.78.0 keeps the narrow prong, which is at the point then.)
+#[test]
+fn a_picked_prong_stays_picked_when_the_body_is_turned() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "0 deg"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Fork", "name": "Box"}));
+    let gap = json!({"corner": [10, -5, -5], "length": 4, "width": 25, "height": 40, "operation": "cut", "targets": ["Fork"], "name": "Gap"});
+    run(&mut s, "solid.box", gap);
+    run(&mut s, "solid.move", json!({"bodies": ["Fork"], "axis": [0, 1, 0], "origin": [20, 0, 5], "angle": "A", "name": "Turn"}));
+    let across = json!([{"origin": [0, 10, 0], "normal": [0, 1, 0]}]);
+    let kept = json!({"sides": [false], "at": [32, 5, 5]});
+    run(&mut s, "solid.split_body", json!({"body": "Fork", "trim_planes": across, "trim_piece": kept, "name": "Split"}));
+    for (angle, left) in [(0, 14.0), (180, 0.0), (0, 14.0)] {
+        turn(&mut s, angle);
+        has(&s, &format!("A = {angle}"), &[("Fork", [2600.0, left, 0.0])]);
     }
 }
 

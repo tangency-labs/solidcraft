@@ -86,6 +86,11 @@ pub(crate) type SplitPicksAsked = BTreeSet<u64>;
 /// Split Body `new` is `old` edited: where the pick is another one, or where the tool is no longer the one the
 /// piece was recorded for, the point decides again. A plane that only moved keeps its sides, so the piece
 /// that was picked stays the picked one.
+///
+/// While a plane looks the other way than when the piece was picked, whatever turned it, the evaluation lets the
+/// point decide and leaves the record for when the plane is turned back. A split that is itself put on a plane
+/// that looks the other way is not turned back as a rule. With the old record the point would decide from then
+/// on, and the next change of size could move the name. So the piece at the point is recorded anew.
 pub(super) fn after_edit(s: &mut Session, old: &Feature, new: &mut Feature) {
     let (FeatureKind::Split { keep_name_at: was, plane_trim: had, .. }, FeatureKind::Split { keep_name_at: now, plane_trim: has, .. }) =
         (&old.kind, &new.kind)
