@@ -12150,15 +12150,24 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
             reads.sketch(doc, id);
         }
     };
-    // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
-    // timeline, every anchor's placement, and — when the route keeps a rounded guide — the
-    // placement of the part the guide sits on.
+    // A cable's body reads its route (anchors, lengths, diameter) and any ancestor routes it
+    // branches from, which live beside the timeline, every effective anchor's placement, and —
+    // when the route keeps a rounded guide — the placement of the part the guide sits on.
     if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
-        match doc.cable_routes.iter().find(|r| r.id == *route) {
+        match doc.cable_route(*route) {
             Some(r) => {
                 serde_json::to_string(r).unwrap_or_default().hash(&mut h);
-                reads.paths.extend(r.anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
+                for (parent_id, _) in doc.route_ancestors(r) {
+                    if let Some(parent) = doc.cable_route(parent_id) {
+                        serde_json::to_string(parent).unwrap_or_default().hash(&mut h);
+                    } else {
+                        "parent gone".hash(&mut h);
+                    }
+                }
+                let effective = doc.route_effective_anchors(r);
+                let anchors = effective.as_deref().unwrap_or(&r.anchors);
+                reads.paths.extend(anchors.iter().filter(|a| !a.occurrence.is_empty()).map(|a| a.occurrence.clone()));
                 if let Some(support) = &r.support
                     && !support.occurrence.is_empty()
                 {
@@ -35385,12 +35394,12 @@ const MAX_NESTING: usize = 8;
 /// The feature a pattern or mirror names as a source. Seeds are keyed by id (#1134): a
 /// reference that names no feature dangles, as a missing name did before.
 fn source_feature(doc: &Document, id: FeatureId) -> Result<&Feature> {
-    doc.feature(id.0).ok_or_else(|| DocError::Unknown(format!("feature `{id}`")))
+    doc.feature(id.0).ok_or_else(|| DocError::Unknown(format!("feature `{}`", doc.feature_label(id.0))))
 }
 
-/// How a source feature shows in a warning: its name, or its id when it names no feature.
+/// How a source feature shows in a warning: its name, the name it had when deleted, or `#<id>`.
 fn source_label(doc: &Document, id: FeatureId) -> String {
-    doc.feature(id.0).map(|f| f.name.clone()).unwrap_or_else(|| id.to_string())
+    doc.feature_label(id.0)
 }
 
 fn skipped_instances(pattern: &crate::PatternKind) -> &[PatternAddress] {
@@ -40952,7 +40961,7 @@ mod cable_body;
 mod model_cache;
 #[path = "eval_more.rs"]
 mod more;
-pub use cable_body::{cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
+pub use cable_body::{cable_centreline_now, cable_part_frame_salt, installation_now, part_frame, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
 pub(crate) use more::edge_sheet;
 pub use more::{align_motion, edge_flange_cut_salt, emboss_apart, refold_cut_salt};
@@ -45537,15 +45546,19 @@ fn eval_feature_kind(
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
             if let Some(trim) = plane_trim {
-                let cells = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
+                let (cells, looks) = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
                 if let Some(piece) = &trim.keep_piece {
-                    let kept = plane_trim::retain(cells, piece)?;
+                    let (kept, record) = plane_trim::retain(cells, looks, piece, &mb, st, f)?;
+                    if let Some(record) = record {
+                        st.name_kept_by.insert(f.id, record);
+                    }
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(kept);
                     }
                 } else {
                     let (mut parts, mut pieces) = plane_trim::preview_pieces(cells)?;
-                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())?;
+                    let cut = crate::lineage::SplitCut::by_planes(pieces.iter().map(|piece| piece.sides.as_slice()), looks);
+                    let first = put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), &cut)?;
                     if let Some(ordered) = pieces.get_mut(..=first) {
                         ordered.rotate_right(1);
                     }
@@ -45648,7 +45661,10 @@ fn eval_feature_kind(
                 Ok(pieces)
             };
             let mut split_sheets = None;
+            // Which way the plane looks, where one cuts.
+            let mut looks = Vec::new();
             let mut by_plane = |plane: &Plane, description: &str| -> Result<Vec<Traced>> {
+                looks = vec![plane.normal()];
                 if let Some((index, sheet)) = st.surface_sheets.iter().enumerate().find(|(_, s)| s.body == mb.name)
                     && let Some(halves) = crate::sheet_surface_split::by_plane(sheet, &mb, &square_to_axes(plane))?
                 {
@@ -45797,10 +45813,11 @@ fn eval_feature_kind(
             if parts.len() < 2 {
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
-            let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
+            let (mut parts, sides) = if split_sheets.is_some() { (parts, vec![0, 1]) } else { split_side_lumps(&mb.body, parts) };
+            let cut = crate::lineage::SplitCut::by_tool(&sides, looks);
             let as_ordered = by_solid.get() && keep_name_at.is_none();
             if !as_ordered
-                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())? != 0
+                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref(), &cut)? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
             {
                 sheets.swap(0, 1);
@@ -51315,11 +51332,13 @@ fn passed_by_once_each(mut parts: Vec<Body>) -> Vec<Body> {
 /// body had is taken apart, so the pieces of a join stay together as a cut keeps them. The
 /// first piece of each side keeps that side's place and the further pieces come after them all,
 /// so the names a split gave its sides before stay on the same pieces. A side whose pieces
-/// cannot be worked out stays one body.
-fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
+/// cannot be worked out stays one body. The second list has the place in `parts` of each piece's side.
+fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> (Vec<Traced>, Vec<usize>) {
     let had = whole.lumps().map_or(1, |l| l.len());
     let (mut sides, mut further) = (Vec::with_capacity(parts.len()), Vec::new());
-    for part in parts {
+    let (mut of, mut of_further) = (Vec::with_capacity(parts.len()), Vec::new());
+    for (side, part) in parts.into_iter().enumerate() {
+        of.push(side);
         let pieces = part.body.lumps().unwrap_or_default();
         if pieces.len() <= had {
             sides.push(part);
@@ -51330,37 +51349,46 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
         let mut it = pieces.into_iter().zip(lineages).map(|(body, lineage)| Traced { body, lineage, recipe });
         sides.extend(it.next());
         further.extend(it);
+        of_further.resize(further.len(), side);
     }
     sides.extend(further);
-    sides
+    of.extend(of_further);
+    (sides, of)
 }
 
 /// Put the piece of `source` that keeps its name first, preserving the order of the others, and give
-/// the place it had: the piece at the saved `point` or, without one, the piece
-/// [`crate::lineage::kept_split_piece`] finds, which is noted in `st` for the session to store.
+/// the place it had: the piece picked by the saved `point` ([`crate::lineage::split_pick`]) or, without one,
+/// the piece [`crate::lineage::kept_split_piece`] finds. It is noted in `st` for the session to store.
 fn put_name_keeping_piece_first(
     st: &mut ModelState,
     f: &Feature,
     source: &ModelBody,
     parts: &mut [Traced],
     point: Option<&crate::Position>,
+    cut: &crate::lineage::SplitCut,
 ) -> Result<usize> {
-    if let Some(point) = point {
-        return put_named_split_piece_first(parts, point.0);
-    }
-    let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
+    let (at, record) = if let Some(point) = point {
+        crate::lineage::split_pick(parts, cut, source, st, f, |among| named_split_piece(parts, among, point.0))?
+    } else {
+        let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
+        (at, Some(vec![record]))
+    };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);
     }
-    st.name_kept_by.insert(f.id, vec![record]);
+    if let Some(record) = record {
+        st.name_kept_by.insert(f.id, record);
+    }
     Ok(at)
 }
 
-/// Put the piece at the saved point first, preserving the order of the other pieces. Inspect
-/// the exact material of each solid, or the exact trimmed faces of an open surface piece.
-fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usize> {
+/// The place of the piece at the saved point. Inspect the exact material of each solid, or the exact
+/// trimmed faces of an open surface piece. Only the pieces at the places `among` are asked where those are
+/// given, the ones on the side that was picked: the name is theirs, so the first of them has it where the point
+/// is in none.
+fn named_split_piece(parts: &[Traced], among: Option<&[usize]>, point: Vec3) -> Result<usize> {
     let mut matched = None;
-    for (index, part) in parts.iter().enumerate() {
+    for (index, part) in parts.iter().enumerate().filter(|(index, _)| among.is_none_or(|among| among.contains(index))) {
         let body = &part.body;
         let contains =
             if body.is_surface() { body.face_at_point(point)?.is_some() } else { body.classify_point(point)? != kernel::PointClass::Outside };
@@ -51368,11 +51396,9 @@ fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usiz
             return Err(DocError::Invalid("keep_name_at lies on more than one split piece; choose a point on only one piece".into()));
         }
     }
-    let ordered = matched.and_then(|index| parts.get_mut(..=index)).ok_or_else(|| {
-        DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into())
-    })?;
-    ordered.rotate_right(1);
-    Ok(ordered.len() - 1)
+    matched
+        .or_else(|| among.and_then(|among| among.first().copied()))
+        .ok_or_else(|| DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into()))
 }
 
 /// Whether the middle of one of a sheet's perforation `holes`, which its solid does not have, lies on `piece`
@@ -53729,5 +53755,100 @@ mod blend_failing_edge_diagnostic_tests {
         );
         let split_g0 = loft_on(&split_doc, [sk_s3, sk_s2], [kernel::Continuity::G0, kernel::Continuity::G0]);
         assert!(split_g0.is_empty(), "{split_g0:?}");
+    }
+}
+
+#[cfg(test)]
+mod source_feature_label_tests {
+    use super::*;
+
+    #[test]
+    fn pattern_error_names_deleted_source_feature_and_falls_back_to_hash_id() {
+        use solidcraft_sketch::Sketch;
+
+        let mut sk = Sketch::new();
+        let pts: Vec<_> =
+            [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)].iter().map(|(x, y)| sk.add_point(Vec2::new(*x, *y), None).unwrap()).collect();
+        for i in 0..4 {
+            sk.add_line_pts(pts[i], pts[(i + 1) % 4], None).unwrap();
+        }
+
+        let mut doc = Document::new("pattern source label");
+        let sk1 = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some("ProfileSketch")).unwrap();
+        let extent = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        let ext = doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: crate::SketchId(sk1),
+                    profiles: ProfileSel::All,
+                    extent,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                Some("BossExtrude"),
+            )
+            .unwrap();
+        let pat = doc
+            .add_feature(
+                FeatureKind::Pattern {
+                    body_name_template: None,
+                    body_name_start: None,
+                    features: vec![FeatureId(ext)],
+                    faces: Vec::new(),
+                    faces_body: None,
+                    pattern: PatternKind::Rectangular {
+                        dir1: crate::Dir(Vec3::X),
+                        count1: "2".into(),
+                        spacing1: "20".into(),
+                        dir2: None,
+                        count2: None,
+                        spacing2: None,
+                        reference1: None,
+                        reference2: None,
+                        skip: Vec::new(),
+                        skip_members: Vec::new(),
+                        alignment: solidcraft_sketch::PatternAlignment::Right,
+                        alignment2: Default::default(),
+                        reversed: false,
+                        reversed2: false,
+                        distance1: Default::default(),
+                        distance2: Default::default(),
+                        extent1: None,
+                        extent2: None,
+                        copy_at_end1: false,
+                        copy_at_end2: false,
+                        spacing_list1: Vec::new(),
+                        spacing_list2: Vec::new(),
+                    },
+                    bodies: Vec::new(),
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                    seeds: Vec::new(),
+                    join: false,
+                    blend_copies_together: false,
+                },
+                Some("BossPattern"),
+            )
+            .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(pat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", model.result(pat).and_then(|r| r.error.clone()));
+
+        let gone = doc.delete_feature(sk1).unwrap();
+        assert!(gone.contains(&ext), "deleting the sketch should also delete its extrude: {gone:?}");
+        assert_eq!(source_label(&doc, FeatureId(ext)), "BossExtrude");
+
+        model.evaluate(&doc);
+        let err = model.result(pat).and_then(|r| r.error.as_deref()).expect("pattern should fail after its source extrude is deleted");
+        assert!(err.contains("unknown feature") && err.contains("BossExtrude") && !err.contains(&format!("feature `{ext}`")), "{err}");
+
+        let missing = FeatureId(999_999);
+        assert_eq!(source_label(&doc, missing), "#999999");
+        let missing_err = source_feature(&doc, missing).unwrap_err().to_string();
+        assert_eq!(missing_err, "unknown feature `#999999`");
     }
 }
