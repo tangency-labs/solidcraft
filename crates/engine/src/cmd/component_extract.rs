@@ -2243,7 +2243,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     }
     inherit_properties(s, comp, &properties)?;
     s.refresh();
-    crate::cmd::weld_along::onto_new_bodies(s, &before.world, &|b| sc.inside.contains(&b.feature), &|b| b.feature == id);
+    crate::cmd::weld_along::onto_new_bodies(s, &before.world, &|b| sc.inside.contains(&b.feature), &|b| b.feature == id, &BTreeMap::new());
     {
         let state = s.model.state();
         let now = state.bodies.iter().filter(|b| b.feature == id).collect();
@@ -2404,7 +2404,13 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
-        crate::cmd::weld_along::onto_new_bodies(s, &before.world, &|b| sc.inside.contains(&b.feature), &|b| b.feature == link.feature);
+        crate::cmd::weld_along::onto_new_bodies(
+            s,
+            &before.world,
+            &|b| sc.inside.contains(&b.feature),
+            &|b| b.feature == link.feature,
+            &BTreeMap::new(),
+        );
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         if !differs.is_empty() {
             warnings.push(format!("{} takes {lname}'s {}: the shape is the same, but not what {} had", sc.name, differs.join(" and "), sc.name));
@@ -3217,7 +3223,7 @@ fn history_brought_in(
             out.notices.push(format!("{name}: the configuration table of {file} was not brought in, since there is a table here already{stay}"));
         }
     }
-    crate::cmd::weld_along::onto_new_bodies(&mut next, &before.world, &linked, &|b| ids.contains(&b.feature));
+    crate::cmd::weld_along::onto_new_bodies(&mut next, &before.world, &linked, &|b| ids.contains(&b.feature), &shown);
     out.notices.extend(crate::cmd::weld_along::bring(&mut next, &part, comp, &copied));
     next.refresh();
     warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);

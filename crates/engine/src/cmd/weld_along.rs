@@ -874,15 +874,23 @@ fn name_picks(settings: &mut WeldSettings, state: &ModelState) {
 
 /// The welds picked on bodies that others now stand for in the same place, a component's that became its link's or those of
 /// a link that became its history's again: the faces and edges have other names there, so each pick goes to the one in its
-/// place. `was`: the world before, of which `gone` tells the bodies that went; `new` tells those that stand for them. A
-/// weld that finds no such place stays as it is, and tells of its lost joint.
-pub(crate) fn onto_new_bodies(s: &mut Session, was: &ModelState, gone: &dyn Fn(&ModelBody) -> bool, new: &dyn Fn(&ModelBody) -> bool) {
+/// place. `was`: the world before, of which `gone` tells the bodies that went; `new` tells those that stand for them, and
+/// `renamed` what each is called now where that is known to be another name: two plates that touch both have a face where
+/// a joint is, so the right one is tried first. A weld that finds no such place stays as it is, and tells of its lost joint.
+pub(crate) fn onto_new_bodies(
+    s: &mut Session,
+    was: &ModelState,
+    gone: &dyn Fn(&ModelBody) -> bool,
+    new: &dyn Fn(&ModelBody) -> bool,
+    renamed: &BTreeMap<String, String>,
+) {
     if s.doc.welds.is_empty() {
         return;
     }
     let Ok(world) = s.world_state() else { return };
     let made: Vec<String> = world.bodies.iter().filter(|b| new(b)).map(|b| b.name.clone()).collect();
     let to = |name: &str| -> Vec<String> {
+        let name = renamed.get(name).map_or(name, String::as_str);
         let (same, others): (Vec<&String>, Vec<&String>) = made.iter().partition(|now| now.as_str() == name);
         same.into_iter().chain(others).cloned().collect()
     };
@@ -952,13 +960,16 @@ pub(super) fn bring(s: &mut Session, part: &Session, comp: u64, copied: &super::
         };
         let solid = converted.contains(&weld.id);
         for (nth, (path, by)) in places.iter().enumerate().take(if solid { 1 } else { places.len() }) {
-            // what each part of the linked design may be called in this placement, its own copy first
+            // what each part of the linked design may be called in this placement, its own copy first, and of a part placed
+            // more than once the copy that is where it was
             let made: BTreeMap<&str, Vec<String>> = their_frames
                 .iter()
-                .map(|(name, source, ..)| {
+                .map(|(name, source, .., was)| {
                     let own = copied.config_maps.bodies.get(source);
-                    let (same, others): (Vec<_>, Vec<_>) =
+                    let there = solidcraft_doc::mat_mul(by, was);
+                    let (mut same, others): (Vec<_>, Vec<_>) =
                         frames.iter().filter(|(_, _, _, at, _)| at.starts_with(path)).partition(|(_, of, ..)| Some(of) == own);
+                    same.sort_by_key(|(.., now)| !same_place(now, &there));
                     (name.as_str(), same.into_iter().chain(others).map(|(name, ..)| name.clone()).collect())
                 })
                 .collect();
@@ -1021,6 +1032,11 @@ pub(super) fn bring(s: &mut Session, part: &Session, comp: u64, copied: &super::
         told.insert(0, format!("welds that came with the history: {}", names.join(", ")));
     }
     told
+}
+
+/// Whether two frames are one, but for what a calculation loses.
+fn same_place(a: &Mat, b: &Mat) -> bool {
+    a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6)
 }
 
 /// Weld `id`, weld `of` of the design `part` moved by `by`, on the side it had there: which one is the arrow's can hang on
