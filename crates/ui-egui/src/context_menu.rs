@@ -442,6 +442,8 @@ pub struct MenuState {
     pub(crate) note_body: Option<String>,
     /// [`Self::note_at`] snapped to the model's points in reach, for Move/Copy's pivot.
     pub(crate) move_point: Option<[f64; 3]>,
+    /// The right-clicked pick places the pin, without reordering the user's selection.
+    review_pick: Option<Sel>,
     /// Where the viewport menu opened and the keys held at that click (Select Other adds with
     /// them).
     pub(crate) opened: Option<(Pos2, crate::tool_modifiers::Held)>,
@@ -1730,6 +1732,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         if let Some(at) = app.menu.note_at.filter(|_| app.session.active_sketch.is_none()) {
             v.push(act("ui.addNoteHere", "Add Note Here", "drawing_note").with(json!({ "anchor": at })));
         }
+        v.push(Item::sep());
+    }
+    if crate::review_pins::can_mark_selection(app) && app.review.draft.is_none() {
+        v.push(act("ui.reviewSelection", tr!(app, "review.comment_selection"), "review_mark").with(json!({"primary":app.menu.review_pick})));
         v.push(Item::sep());
     }
     // A section's cut face: face it, edit its plane, or turn it off (the whole section when it has only
@@ -4406,6 +4412,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     };
     app.menu.section_plane = crate::view_pick::section_plane_at(app, at).map(|c| c.id);
     let (hit, under) = hover.and_then(|hit| crate::viewport::candidate(app, std::slice::from_ref(hit))).unzip();
+    app.menu.review_pick = under.clone();
     app.menu.face = under.as_ref().filter(|s| matches!(s, Sel::Face { .. })).cloned();
     app.menu.profile_sketch = match &under {
         Some(Sel::Profile { sketch, .. }) => Some(*sketch),

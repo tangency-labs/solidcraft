@@ -2023,6 +2023,8 @@ pub struct Session {
     /// [`Session::has_selection`]. Any explicit select replaces the scope.
     pub selection_all_bodies: bool,
     pub path: Option<String>,
+    /// An embedded editor may receive the review from its host even for a pathless design.
+    pub hosted_review: Option<Box<solidcraft_io::markups::Hosted>>,
     /// The file of the design this session is a scratch copy of ([`Session::scratch`]): the copy's
     /// own `path` stays `None` so nothing run on it saves over that file. Read by `doc.info`, Break Link and a
     /// drawing's file name field ([`Session::design_path`]); never saved, never adopted. `None` in a session that is not a copy.
@@ -2573,6 +2575,8 @@ pub(crate) struct Checkpoint {
 #[derive(Clone)]
 struct DesignFile {
     path: Option<String>,
+    /// Only restored across designs. Undo in the same design never rewinds its review.
+    hosted_review: Option<Box<solidcraft_io::markups::Hosted>>,
     source_path: Option<String>,
     disk: Option<solidcraft_io::design_lock::FileStamp>,
     read_only: bool,
@@ -2633,6 +2637,7 @@ impl DesignFile {
     fn of(s: &Session) -> DesignFile {
         DesignFile {
             path: s.path.clone(),
+            hosted_review: s.hosted_review.clone(),
             source_path: s.source_path.clone(),
             disk: s.disk,
             read_only: s.read_only,
@@ -2653,6 +2658,8 @@ impl DesignFile {
     fn give_back(self, s: &mut Session) {
         // The same file, read again since (a revert): what is known of it now is the newer.
         if self.path.is_some() && self.path == s.path {
+            // The host identifies a review by document id, even when the file path is the same.
+            s.hosted_review = self.hosted_review;
             return;
         }
         self.put_back(s);
@@ -2662,6 +2669,7 @@ impl DesignFile {
     fn put_back(self, s: &mut Session) {
         s.forget_dirty_answer();
         s.path = self.path;
+        s.hosted_review = self.hosted_review;
         s.source_path = self.source_path;
         s.disk = self.disk;
         s.read_only = self.read_only;
@@ -3634,6 +3642,7 @@ impl Session {
             selection: Vec::new(),
             selection_all_bodies: false,
             path: None,
+            hosted_review: None,
             source_path: None,
             ids: solidcraft_doc::ids::IdSource::from_entropy(),
             issued_ids,
@@ -3963,6 +3972,11 @@ impl Session {
             Ok(Err(reason)) => Err(EngineError::Refused { cmd: spec.id.to_string(), reason }),
             Err(_) => Err(EngineError::Internal(spec.id.to_string(), "the host's command check failed".into())),
         }
+    }
+
+    /// A hosted review has its own save and acknowledgement, independent of the design.
+    pub fn review_dirty(&self) -> bool {
+        self.hosted_review.as_ref().is_some_and(|review| review.dirty)
     }
 
     /// The viewport cue participates in undo and swap snapshots but has no file contents.
@@ -8346,6 +8360,10 @@ impl Session {
         };
         let i = self.checkpoints.iter().position(|c| c.id == id).ok_or_else(missing)?;
         if self.checkpoints.get(i).is_some_and(|c| c.document_id != self.document_id) {
+            // Refuse before consuming the checkpoint so the host can save and try again.
+            if self.review_dirty() {
+                return Err(EngineError::Other("save the current review before restoring another design".into()));
+            }
             self.remember_file_at_checkpoints();
         }
         let c = if keep {
@@ -8566,6 +8584,7 @@ impl Session {
             selection: self.selection.clone(),
             selection_all_bodies: self.selection_all_bodies,
             path: None,
+            hosted_review: None,
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,
@@ -8887,6 +8906,7 @@ impl Session {
             selection: Vec::new(),
             selection_all_bodies: false,
             path: self.path.clone(),
+            hosted_review: None,
             source_path: self.path.clone().or_else(|| self.source_path.clone()),
             ids: self.ids.clone(),
             issued_ids: self.issued_ids,

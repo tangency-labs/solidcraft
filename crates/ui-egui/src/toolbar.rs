@@ -4303,6 +4303,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     // nothing in front takes the press; the bodies it measured stay coloured.
                     app.last_escape = None;
                 } else if (crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat))
+                    || app.review.exit_history()
                     || (!app.session.has_selection() && app.session.active_sketch.is_none() && !repeat && close_report_window(app))
                 {
                     app.last_escape = None;
