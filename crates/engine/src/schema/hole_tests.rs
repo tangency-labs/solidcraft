@@ -40,6 +40,7 @@ fn schemas_and_the_key_check_agree() {
             "diameter",
             "direction",
             "ease_out",
+            "excluded_points",
             "far",
             "fit",
             "flip",

@@ -8872,6 +8872,38 @@ fn feature_point_selection_hole_tracks_sketch_and_multi_sketch_changes() {
         .unwrap();
     assert!(s.model.result(mixed_id).unwrap().error.is_none());
     assert!((plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2, "mixed static+dynamic must deduplicate, got vol {}", plate_vol(&s));
+
+    // 8. Per-point exclusions (`excluded_points`): excluding `p1` from followed `sk1` leaves 4
+    //    holes, persists across sketch edits (adding a new point drills the new point while `p1`
+    //    stays out), and survives save/reload round-trip.
+    s.execute("timeline.delete", &json!({"feature": mixed_id})).unwrap();
+    assert!(s.execute("solid.hole", &json!({"sketch": sk1, "excluded_points": [p1], "diameter": 6, "depth": 10})).is_err());
+    let ex_id = s
+        .execute("solid.hole", &json!({"point_features": [sk1], "excluded_points": [format!("{sk1}:{p1}")], "diameter": 6, "depth": 10}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!(s.model.result(ex_id).unwrap().error.is_none());
+    assert!((plate_vol(&s) - (base_vol - 4.0 * one_hole_vol)).abs() < 1e-2, "excluding 1 of 5 points must leave 4 holes: {}", plate_vol(&s));
+
+    // Add a 6th point to Sk1: new point gets a hole (4 -> 5), while excluded `p1` stays out.
+    s.execute("sketch.edit", &json!({"sketch": sk1})).unwrap();
+    s.execute("sketch.point", &json!({"point": [100, 35]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert!(s.model.result(ex_id).unwrap().error.is_none());
+    assert!(
+        (plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2,
+        "new point gets a hole while excluded point stays out: {}",
+        plate_vol(&s)
+    );
+
+    // Save/reload preserves `excluded_points`.
+    let saved_ex = serde_json::to_string(&*s.doc).unwrap();
+    let loaded_ex = solidcraft_doc::format::read(&saved_ex).unwrap();
+    let solidcraft_doc::FeatureKind::Hole { points: Some(sp), .. } = &loaded_ex.feature(ex_id).unwrap().kind else {
+        panic!("expected Hole with SketchPoints");
+    };
+    assert_eq!(sp.excluded_points, vec![solidcraft_doc::ExcludedSketchPoint { sketch: solidcraft_doc::FeatureId(sk1), point: p1.clone() }]);
 }
 
 /// Regressions from PR #35052 review for dynamic `Hole::point_features`:

@@ -570,7 +570,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         "scale" | "bounding_solid" | "align" | "remove" | "stitch" | "move" => json!({"body_features": [7]}),
         "pattern_rectangular" | "pattern_circular" | "pattern_path" | "mirror" => json!({"bodies": ["B"]}),
         "hole_simple" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => {
-            json!({"points": {"sketch": 3, "ids": ["p"], "point_features": [7]}})
+            json!({"points": {"sketch": 3, "ids": ["p"], "point_features": [7], "excluded_points": [{"sketch": 7, "point": "p"}]}})
         }
         "loft" => {
             json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"], "target_features": [7],

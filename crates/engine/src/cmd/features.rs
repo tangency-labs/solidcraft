@@ -2173,7 +2173,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .reduce(|a, b| format!("{a}; {b}"));
     // A join that split pieces touching along an edge, along a line or at a point into bodies of
     // their own says so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
+    let notice = kept_separate_notice(s, id);
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
@@ -2212,9 +2212,11 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
 }
 
 /// The notice for a join feature `id` that kept touching bodies separate, with the edit that
-/// makes them one body instead.
-pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
-    FeatureNotice {
+/// makes them one body instead. `None` for a feature that kept none separate or isn't built. A new
+/// feature's reply, an edit's and the reads of the timeline all say it from here (#39880).
+pub(crate) fn kept_separate_notice(s: &Session, id: u64) -> Option<FeatureNotice> {
+    let kept = s.model.result(id)?.state.kept_separate(id)?;
+    Some(FeatureNotice {
         message: kept.notice().to_string(),
         contact: kept.id().to_string(),
         action: NoticeAction {
@@ -2222,7 +2224,7 @@ pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) 
             command: "timeline.edit".into(),
             params: json!({"feature": id, "set": {"touching": "one_body"}}),
         },
-    }
+    })
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
@@ -2442,8 +2444,9 @@ pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str)
 }
 
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
-/// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
+/// physical material and appearance, so it is still made of what the body was, and whether it adds
+/// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
+/// that already has its own (kept under its name from before) keeps it.
 pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
         doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
@@ -2462,6 +2465,10 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
+            || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
+                .into_iter()
+                .any(|set| set.contains(from) && !set.contains(piece))
+            || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
     if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
         return;
@@ -2480,6 +2487,14 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
         {
             doc.appearances.bodies.insert(piece.clone(), look);
+        }
+        for set in [&mut doc.massless_bodies, &mut doc.edgeless_bodies, &mut doc.triangle_edge_bodies] {
+            if set.contains(from) {
+                set.insert(piece.clone());
+            }
+        }
+        if let Some(shape) = doc.collision_shapes.get(from).copied() {
+            doc.collision_shapes.entry(piece.clone()).or_insert(shape);
         }
     }
 }
@@ -8589,8 +8604,14 @@ impl Session {
             };
             let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
-            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
+            // Use the box directly only for an axis normal. Even a tiny tilt can
+            // contribute to the plane level far from the origin.
+            let axis = match (n.x, n.y, n.z) {
+                (x, 0.0, 0.0) => Some((0, x)),
+                (0.0, y, 0.0) => Some((1, y)),
+                (0.0, 0.0, z) => Some((2, z)),
+                _ => None,
+            };
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
@@ -9418,7 +9439,7 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
-/// material and appearance, as the pieces a cut leaves do (#30359).
+/// material, appearance and settings, as the pieces a cut leaves do (#30359, #41593).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
@@ -9925,6 +9946,63 @@ fn point_feature_refs(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Ve
     Ok(ids)
 }
 
+/// Parse `excluded_points` entries (`"<sketch>:<point_id>"`, or `"<point_id>"` when
+/// `point_features` has one sketch), normalizing each point reference to the point's own id when
+/// its sketch is currently evaluated so exclusions stay stable across sketch edits.
+fn excluded_point_refs(
+    s: &Session,
+    p: &Value,
+    point_features: &[solidcraft_doc::FeatureId],
+    cmd: &str,
+) -> Result<Vec<solidcraft_doc::ExcludedSketchPoint>> {
+    let raw = string_list(cmd, p, "excluded_points")?;
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    if raw.len() > 10_000 {
+        return Err(bad(cmd, "too many `excluded_points`"));
+    }
+    if point_features.is_empty() {
+        return Err(bad(cmd, "`excluded_points` requires `point_features`"));
+    }
+    let st = s.model.state();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let (fid, pid_raw) = if let Some((sk_raw, pid)) = entry.split_once(':') {
+            let fid = if let Ok(id) = sk_raw.parse::<u64>() {
+                let f = s.doc.feature(id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+                if !f.kind.can_supply_points() {
+                    return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
+                }
+                solidcraft_doc::FeatureId(id)
+            } else {
+                let f = match find_sketch(s, sk_raw, cmd)? {
+                    Some(f) => f,
+                    None => return Err(bad(cmd, format!("no sketch `{sk_raw}`"))),
+                };
+                solidcraft_doc::FeatureId(f.id)
+            };
+            (fid, pid)
+        } else if let [only] = point_features {
+            (*only, entry.as_str())
+        } else {
+            return Err(bad(cmd, "each `excluded_points` entry must be \"<sketch>:<point_id>\""));
+        };
+        if pid_raw.is_empty() {
+            return Err(bad(cmd, "each `excluded_points` entry needs a non-empty point id"));
+        }
+        let point = st
+            .sketch(fid.0)
+            .and_then(|ss| ss.sketch.resolve_point(pid_raw).and_then(|i| ss.sketch.points.get(i)).map(|pt| pt.id.clone()))
+            .unwrap_or_else(|| pid_raw.to_string());
+        let item = solidcraft_doc::ExcludedSketchPoint { sketch: fid, point };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    Ok(out)
+}
+
 /// Implicit participant bodies from the faces that a hole's active source sketches lie on.
 fn hole_sketch_face_bodies(s: &Session, sp: &solidcraft_doc::SketchPoints) -> Option<Vec<String>> {
     let mut bodies = Vec::new();
@@ -9949,6 +10027,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // At sketch points and/or dynamic upstream sketch features (`point_features`): the holes go
     // perpendicular to the sketch and follow its live points.
     let mut point_features = point_feature_refs(s, p, "point_features", cmd)?;
+    let excluded_points = excluded_point_refs(s, p, &point_features, cmd)?;
     let has_position = p.get("position").is_some_and(|v| !v.is_null());
     if !point_features.is_empty() && has_position {
         return Err(bad(cmd, "give either `position` or `point_features`, not both"));
@@ -10006,7 +10085,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             // hole is drilled where the point, moved along the hole's axis, meets the face.
             let onto_face = single && p.get("position").is_some_and(|v| !v.is_null());
             Some((
-                solidcraft_doc::SketchPoints { sketch: SketchId(sketch), ids, point_features, flip, single, onto_face, legacy_face_roles: false },
+                solidcraft_doc::SketchPoints {
+                    sketch: SketchId(sketch),
+                    ids,
+                    point_features,
+                    excluded_points,
+                    flip,
+                    single,
+                    onto_face,
+                    legacy_face_roles: false,
+                },
                 first,
                 -n,
             ))
@@ -10027,7 +10115,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             for id in &point_features {
                 if let Some(ss) = st.sketch(id.0) {
                     let ids = solidcraft_doc::sketch_point_feature_hole_ids(&ss.sketch);
-                    if let Some(pid) = ids.first()
+                    if let Some(pid) = ids.iter().find(|pid| !solidcraft_doc::sketch_point_is_excluded(&excluded_points, id.0, pid, &ss.sketch))
                         && let Some(pt) = ss.sketch.point_by_ref(pid)
                     {
                         first = ss.plane.to_world(pt.pos);
@@ -10041,6 +10129,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
                     sketch: SketchId(kept_sketch),
                     ids: Vec::new(),
                     point_features,
+                    excluded_points,
                     flip,
                     single: false,
                     onto_face: false,
@@ -10919,7 +11008,7 @@ pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolera
 mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     solidcraft_doc::sketch_hole_point_ids(&ss.sketch)

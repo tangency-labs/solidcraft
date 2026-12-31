@@ -1,5 +1,6 @@
-//! `SketchPoints` (used by `FeatureKind::Hole`) adds `point_features: Vec<FeatureId>` so a Hole
-//! can dynamically track every live hole-site point (standalone points and circle centres) across
-//! one or more upstream Sketch features on every rebuild. Older designs omit `point_features` and
-//! default it to empty, keeping static `sketch` + `ids` selection unchanged. The last release opens
-//! a design carrying this field with a warning and preserves what it cannot read.
+//! `SketchPoints` (used by `FeatureKind::Hole`) adds `point_features: Vec<FeatureId>` and
+//! `excluded_points: Vec<ExcludedSketchPoint>` so a Hole can dynamically track all live hole-site
+//! points (standalone points and circle centres) of one or more upstream Sketch features on every
+//! rebuild while still allowing individual points to be excluded by their own point id. Older
+//! designs omit both fields and rebuild identically from `sketch` / `ids`. Older builds warn about
+//! the newer format number and ignore the unknown fields.

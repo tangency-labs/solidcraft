@@ -6137,6 +6137,15 @@ impl MeshData {
     }
 }
 
+/// A single point excluded from a sketch followed via [`SketchPoints::point_features`].
+/// Stored by its sketch feature id and the point's own id so it stays excluded across sketch
+/// edits while newly added points in the sketch still get holes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ExcludedSketchPoint {
+    pub sketch: FeatureId,
+    pub point: String,
+}
+
 /// Points of a sketch, by id, and/or upstream sketch features whose live hole-site points are
 /// resolved dynamically on every rebuild.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
@@ -6149,6 +6158,11 @@ pub struct SketchPoints {
     /// are resolved dynamically alongside `sketch` / `ids`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_features: Vec<FeatureId>,
+    /// Individual points excluded from sketches followed via `point_features`, kept by each
+    /// point's own id so taking a point out persists across sketch edits while new points still
+    /// get holes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_points: Vec<ExcludedSketchPoint>,
     /// Drill the other way: away from the side the holes would go into by themselves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub flip: bool,
@@ -6182,6 +6196,17 @@ pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> 
 /// only to construction circles or ellipses (while keeping centres shared with regular geometry).
 pub fn sketch_point_feature_hole_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> {
     sketch_hole_point_ids_inner(sketch, false)
+}
+
+/// Whether hole-site point `pid` (point id or circle-centre ref) in `sketch` (feature `sketch_id`)
+/// is excluded by `excluded`. Matches both by the point's own `id` and by resolving any ref stored
+/// in `excluded` against `sketch`.
+pub fn sketch_point_is_excluded(excluded: &[ExcludedSketchPoint], sketch_id: u64, pid: &str, sketch: &solidcraft_sketch::Sketch) -> bool {
+    let target_idx = sketch.resolve_point(pid);
+    let target_id = target_idx.and_then(|i| sketch.points.get(i)).map(|p| p.id.as_str());
+    excluded.iter().filter(|e| e.sketch.0 == sketch_id).any(|e| {
+        e.point == pid || target_id.is_some_and(|id| e.point == id) || target_idx.is_some_and(|idx| sketch.resolve_point(&e.point) == Some(idx))
+    })
 }
 
 fn sketch_hole_point_ids_inner(sketch: &solidcraft_sketch::Sketch, include_construction_closed_centres: bool) -> Vec<String> {
