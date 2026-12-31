@@ -629,7 +629,10 @@ fn fitted(
     // One row, in letters as large as its width lets them be.
     let own = fonts.lines(value, cap_mm, None, style)?;
     let one = (cap_mm * width / widest(&own).max(EPS) * (1.0 - 1e-9)).min(cap_mm);
-    let least = LEAST_CAP_MM.min(cap_mm);
+    // A caption already authored at or below GOST's smallest lettering size (1.8 mm) keeps only
+    // its width warning when it has to go smaller to stay whole in its cell: the author already
+    // chose the smallest standard size, and it is complete, not too long for the cell.
+    let least = if cap_mm <= LEAST_CAP_MM + EPS { FLOOR_CAP_MM.min(cap_mm) } else { LEAST_CAP_MM.min(cap_mm) };
     // The largest between `low`, which may not fit itself, and `high`, which doesn't, with its rows.
     let largest = |mut low: f64, mut high: f64| -> Result<Option<(f64, (PaperLines, Vec2))>, SketchError> {
         let Some(set) = broken(low)? else { return Ok(None) };
