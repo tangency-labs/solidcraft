@@ -4737,6 +4737,106 @@ fn a_boss_foot_beside_its_seam_and_a_slot_rests_on_the_slot_s_rim() {
     check("drum", &all, &side, ([0.0, 15.8], 3.0), rim, 2.0);
 }
 
+/// SolidCraft #43460: a boss's foot beside a slot or a block's end, rounded wider than the flat
+/// strip between them, must come out the same wherever the boss's seam lies — including right at
+/// the foot, just past the foot when the ball's contact lies more than a tenth of a turn past the
+/// seam, just past the strip's width (under half a degree past the flat), and when the initial
+/// surface foot falls just before the periodic seam so the global solve also returns a clamped
+/// seam minimum.
+#[test]
+fn a_boss_foot_beside_a_slot_or_end_keeps_its_shape_with_its_seam_near_the_foot() {
+    fixes();
+    let height = 14.443;
+    let block = make_box(
+        [-19.821, -12.513, 0.0],
+        [38.965_877_911_211_18, 12.513, height],
+    )
+    .unwrap();
+    let slot = make_box(
+        [3.956_877_911_211_176_3, -3.253, -1.0],
+        [11.188, 8.0, height + 2.0],
+    )
+    .unwrap();
+    let side = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let rb: f64 = 2.359;
+    let cy: f64 = 0.024;
+    let foot = ((rb * rb - cy * cy).sqrt(), 0.0);
+    let rim = (3.956_877_911_211_176_3, 0.0);
+    let exact_foot_deg = 360.0 + det::atan2(-cy, foot.0).to_degrees();
+    let seam_from_issue =
+        360.0 + det::atan2(-0.002_941_800_570_947_003_7, 0.999_995_672_895_338_4).to_degrees();
+
+    for (r, seams) in [
+        (
+            4.154_f64,
+            &[
+                seam_from_issue,
+                exact_foot_deg,
+                359.42,
+                359.6,
+                0.0,
+                0.5,
+                5.0,
+                270.0,
+            ][..],
+        ),
+        (2.125, &[seam_from_issue, exact_foot_deg, 5.0, 270.0]),
+        (8.0, &[seam_from_issue, exact_foot_deg, 5.0, 30.0, 270.0]),
+    ] {
+        let want = height * foot_round_on_rim_area(([0.0, cy], rb), foot, rim, None, r);
+        for &seam in seams {
+            let what = format!("slot r={r} seam={seam:.4}");
+            let boss = seamed_cylinder(([0.0, cy], rb), seam, 0.0, height);
+            let b = boolean(side.copy().unwrap(), boss, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let v0 = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [foot.0, foot.1, height / 2.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let added = b.volume(1e-9).unwrap() - v0;
+            assert!(
+                (added - want).abs() < 1e-5,
+                "{what}: adds {added:.6}, want {want:.6}"
+            );
+        }
+    }
+
+    // Boss beside a block's end (cy = 0, foot at exact 0°) at normal and 10× scale.
+    for scale in [1.0_f64, 10.0] {
+        let block_end = make_box(
+            [-20.0 * scale, -12.0 * scale, 0.0],
+            [24.0 * scale, 12.0 * scale, 10.0 * scale],
+        )
+        .unwrap();
+        let rb = 2.5 * scale;
+        let r = 4.0 * scale;
+        let want = 10.0
+            * scale
+            * foot_round_on_rim_area(([0.0, 0.0], rb), (rb, 0.0), (4.0 * scale, 0.0), None, r);
+        for seam in [0.0, 0.1, 359.9, 270.0] {
+            let what = format!("end scale={scale} seam={seam}");
+            let boss = seamed_cylinder(([0.0, 0.0], rb), seam, 0.0, 10.0 * scale);
+            let b = boolean(block_end.copy().unwrap(), boss, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let v0 = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [rb, 0.0, 5.0 * scale]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            let added = b.volume(1e-9).unwrap() - v0;
+            assert!(
+                (added - want).abs() < 1e-5 * scale.powi(3),
+                "{what}: adds {added:.6}, want {want:.6}"
+            );
+        }
+    }
+}
+
 /// The area a round `r` adds at the foot `foot` of the boss `boss` where its ball touches the
 /// boss and the point `rim`: the region from the foot along the face (a straight line, or the
 /// circle of radius `bulge` about the origin) to the rim, the ball's arc to its contact on the

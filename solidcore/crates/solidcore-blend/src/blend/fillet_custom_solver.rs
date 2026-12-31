@@ -329,18 +329,91 @@ pub(crate) fn surface_global_point_solve(
         .collect()
 }
 
-/// The single 3D surface foot among `sols`, collapsing multiple UV solutions that represent the
-/// same point on a periodic seam of `surface` (parameters differing only by full periods of
-/// `domain` in periodic directions, evaluating to the same 3D point within [`EFF_ZERO`]).
+/// Whether `uv` is a spurious boundary-clamped solution on a periodic seam of `surface`:
+/// it lies on a periodic domain boundary (`min` or `max`) and the squared distance
+/// `|surface(u, v) - target|^2 / 2` strictly decreases stepping across that seam
+/// (`(p - target) · S_u > 0` at `u_min` or `< 0` at `u_max`, and symmetrically in `v`).
+/// Such a point is not a stationary foot on the periodic surface: it only appears because
+/// the global point solver searches the non-wrapping parameter rectangle `[min, max]`.
+///
+/// # Errors
+/// Those of [`Surface::evaluate`].
+#[allow(clippy::too_many_arguments)]
+fn is_periodic_seam_clamp(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    u_periodic: bool,
+    v_periodic: bool,
+    u_tol: f64,
+    v_tol: f64,
+    uv: Point2,
+    target: Point3,
+) -> Result<bool> {
+    let at_u_min = u_periodic && (uv.x - domain.min().x).abs() <= u_tol;
+    let at_u_max = u_periodic && (domain.max().x - uv.x).abs() <= u_tol;
+    let at_v_min = v_periodic && (uv.y - domain.min().y).abs() <= v_tol;
+    let at_v_max = v_periodic && (domain.max().y - uv.y).abs() <= v_tol;
+    if !(at_u_min || at_u_max || at_v_min || at_v_max) {
+        return Ok(false);
+    }
+    let flags = crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags {
+        u_side: if at_u_min { Side::Right } else { Side::Left },
+        v_side: if at_v_min { Side::Right } else { Side::Left },
+        only_upper_half: true,
+        non_zero_tangents: false,
+    };
+    let mat = surface.evaluate(k, uv, 1, 1, flags)?;
+    let (Some(&p), Some(&su), Some(&sv)) = (
+        mat.first().and_then(|r| r.first()),
+        mat.get(1).and_then(|r| r.first()),
+        mat.first().and_then(|r| r.get(1)),
+    ) else {
+        return Ok(false);
+    };
+    let diff = p - target;
+    let diff_len = diff.length();
+    if !diff_len.is_finite() || diff_len <= crate::math::EFF_ZERO {
+        return Ok(false);
+    }
+    if at_u_min || at_u_max {
+        let su_len = su.length();
+        let dot = diff.dot(su);
+        if su_len.is_finite() && dot.is_finite() {
+            let eps = crate::math::EFF_ZERO * diff_len * su_len;
+            if (at_u_min && dot > eps) || (at_u_max && dot < -eps) {
+                return Ok(true);
+            }
+        }
+    }
+    if at_v_min || at_v_max {
+        let sv_len = sv.length();
+        let dot = diff.dot(sv);
+        if sv_len.is_finite() && dot.is_finite() {
+            let eps = crate::math::EFF_ZERO * diff_len * sv_len;
+            if (at_v_min && dot > eps) || (at_v_max && dot < -eps) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The single 3D surface foot of `target` among `sols`, discarding spurious periodic-seam
+/// boundary clamps (where distance strictly decreases across the periodic seam) and collapsing
+/// multiple UV solutions that represent the same point on a periodic seam of `surface`
+/// (parameters differing only by full periods of `domain` in periodic directions, evaluating to
+/// the same 3D point within [`EFF_ZERO`]).
 /// Returns `Ok(None)` when `sols` is empty or contains genuinely distinct 3D feet.
 ///
 /// # Errors
-/// Those of [`Surface::evaluate_point`].
+/// Those of [`Surface::evaluate`] and [`Surface::evaluate_point`].
 pub(crate) fn unique_surface_foot(
     k: &Kernel,
     surface: &Surface,
     periodic: [i32; 2],
     domain: &Extent2d,
+    target: Point3,
     sols: &[Point2],
 ) -> Result<Option<Point2>> {
     let Some((&first, rest)) = sols.split_first() else {
@@ -358,6 +431,20 @@ pub(crate) fn unique_surface_foot(
     let v_periodic = periodic[1] != 0 && dv.is_finite() && dv > 0.0;
     let u_tol = crate::math::EFF_ZERO * (1.0 + du.abs());
     let v_tol = crate::math::EFF_ZERO * (1.0 + dv.abs());
+    let mut kept = Vec::with_capacity(sols.len());
+    for &s in sols {
+        if !is_periodic_seam_clamp(
+            k, surface, domain, u_periodic, v_periodic, u_tol, v_tol, s, target,
+        )? {
+            kept.push(s);
+        }
+    }
+    let Some((&first, rest)) = kept.split_first() else {
+        return Ok(None);
+    };
+    if rest.is_empty() {
+        return Ok(Some(first));
+    }
     let p0 = surface.evaluate_point(k, first)?;
     for &s in rest {
         let dx = (s.x - first.x).abs();
@@ -782,6 +869,7 @@ fn initial_setup(
             base2,
             surface2.surface.is_periodic(),
             &base2_domain,
+            pnt,
             &sols,
         )?
         else {
@@ -2722,22 +2810,33 @@ mod tests {
             Point2::new(dom.min().x, mid_v),
             Point2::new(dom.max().x, mid_v),
         ];
+        let on_seam = Point3::new(10.0, 0.0, 5.0);
         // Same 3D seam point on a u-periodic cylinder collapses to the first foot.
         assert_eq!(
-            unique_surface_foot(&k, &surf, [1, 0], &dom, &seam_feet).unwrap(),
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_seam, &seam_feet).unwrap(),
             Some(seam_feet[0])
         );
         // Non-periodic flag refuses multiple solutions even if 3D points match.
         assert_eq!(
-            unique_surface_foot(&k, &surf, [0, 0], &dom, &seam_feet).unwrap(),
+            unique_surface_foot(&k, &surf, [0, 0], &dom, on_seam, &seam_feet).unwrap(),
             None
         );
-        // Distinct 3D points on opposite sides of the cylinder are never collapsed.
+        // Distinct 3D points on opposite sides of the cylinder (target on axis) are never collapsed.
         let mid_u = 0.5 * (dom.min().x + dom.max().x);
         let distinct = [Point2::new(dom.min().x, mid_v), Point2::new(mid_u, mid_v)];
+        let on_axis = Point3::new(0.0, 0.0, 5.0);
         assert_eq!(
-            unique_surface_foot(&k, &surf, [1, 0], &dom, &distinct).unwrap(),
+            unique_surface_foot(&k, &surf, [1, 0], &dom, on_axis, &distinct).unwrap(),
             None
+        );
+        // Target just below the periodic seam: the clamped boundary foot at u_min is discarded
+        // because distance decreases stepping across the seam, returning the true interior foot.
+        let near_seam = Point3::new(10.0, -1.0e-3, 5.0);
+        let true_foot = Point2::new(dom.max().x - 5.0e-4, mid_v);
+        let clamped_and_true = [Point2::new(dom.min().x, mid_v), true_foot];
+        assert_eq!(
+            unique_surface_foot(&k, &surf, [1, 0], &dom, near_seam, &clamped_and_true).unwrap(),
+            Some(true_foot)
         );
     }
 }
