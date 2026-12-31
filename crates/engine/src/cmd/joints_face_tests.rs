@@ -656,7 +656,7 @@ fn on_the_hole(s: &Session, w: f64) {
 
 fn origin(s: &Session, joint: &str, a: bool) -> Snap {
     let j = s.doc.assembly.joints.iter().find(|j| j.name == joint).map(|j| if a { &j.a } else { &j.b });
-    j.map(|o| o.snap.clone()).unwrap_or(Snap::Point { point: Vec3::ZERO, z: None, x: None })
+    j.map(|o| o.snap.clone()).unwrap_or(Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None })
 }
 
 #[test]
@@ -828,6 +828,7 @@ fn an_origin_without_an_end_or_turn_opens_as_before() {
         point: Vec3::ZERO,
         z: None,
         x: None,
+        slot_faces: None,
     });
     assert_eq!(snap, Snap::CircleCenter { pick: Vec3::new(1.0, 2.0, 3.0), face: Some("F1:side".into()), end: None, past_chamfer: false, x: None });
     let back: Value = serde_json::to_value(&snap).unwrap_or_default();
@@ -1311,6 +1312,26 @@ fn planar_face_with_hole_locates_outline_centre_from_brep_loops() {
     let point = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
     // The plate outline is [-50, 50] in X and Y, centered at (0, 0), so outline centre is at (0, 0, 10).
     assert!((point.x).abs() < 1e-4 && (point.y).abs() < 1e-4 && (point.z - 10.0).abs() < 1e-4, "expected (0, 0, 10), got {point:?}");
+}
+
+/// A joint origin at the centre of a flat face with a curved edge lands on the face's exact
+/// centroid: the half disc on top of a half cylinder of radius 10 has its centroid 40/(3π) from
+/// the diameter. Centres taken from the display mesh missed it by about 0.0087 mm here, and by a
+/// share of the part's size in general (#39653).
+#[test]
+fn face_centre_joint_origin_is_the_exact_centroid_of_a_curved_face() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Half"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "height": 5, "body_name": "Body"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 7, "corner": [-20, -20, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "joint.origin", json!({"name": "Centre", "occurrence": "Half:1", "face": [0, 5, 5]}));
+    assert!(r["error"].is_null(), "{r}");
+    let jo = s.doc.assembly.origins.iter().find(|o| o.name == "Centre").unwrap();
+    let frame = s.doc.origin_world(&s.model.state(), &jo.origin).unwrap();
+    let p = solidcraft_doc::apply_point(&frame, Vec3::ZERO);
+    let y = 40.0 / (3.0 * std::f64::consts::PI);
+    assert!(p.x.abs() < 1e-9 && (p.y - y).abs() < 1e-9 && (p.z - 5.0).abs() < 1e-9, "expected (0, {y}, 5), got {p:?}");
 }
 
 /// Plate spanning x in [PX, PX + 5], y in [0, 100], z in [0, 100] with an X-axis Ø6 through-hole
@@ -2181,6 +2202,84 @@ fn a_delete_that_breaks_no_mate_names_none() {
     run(&mut s, "edit.undo", json!({}));
     let r = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": spare}]}));
     assert!(r.get("would_fail_joints").is_none(), "{r}");
+}
+
+/// The Pin of #43993, joined to the last of four holes a pattern makes in a grounded Plate; and the
+/// pattern's id and the joint's.
+fn pin_in_the_last_hole() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 20, 10], "diameter": 8, "name": "Hole"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20, "name": "Row"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 30, "base": [200, 0, 0], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (plate, pin) = (occ(&s, "Plate"), occ(&s, "Pin"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let (a, b) = (json!({"occurrence": plate, "circle": [84, 20, 10]}), json!({"occurrence": pin, "circle": [204, 0, 0]}));
+    let r = run(&mut s, "joint.create", json!({"type": "revolute", "name": "PinInHole", "a": a, "b": b}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    let (row, joint) = (s.doc.find_feature("Row").unwrap().id, s.doc.assembly.joints[0].id);
+    (s, row, joint)
+}
+
+/// #43993: an edit, a redefine and a suppress that take away the hole a joint holds name the joint, with
+/// what `joint.solve` says of it, as a delete does. A joint that failed already is not named again, also in
+/// the design opened anew, and one that solves again is no news.
+#[test]
+fn a_change_that_takes_away_what_a_joint_holds_names_the_joint() {
+    let (mut s, row, joint) = pin_in_the_last_hole();
+    let three = json!({"features": ["Hole"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": row, "set": {"pattern.count1": "3"}})),
+        ("timeline.redefine", json!({"feature": row, "command": "solid.pattern.rectangular", "params": three})),
+        ("timeline.suppress", json!({"feature": row, "suppressed": true})),
+        ("timeline.delete", json!({"feature": row})),
+    ] {
+        let r = run(&mut s, command, params);
+        let solved = run(&mut s, "joint.solve", json!({"quiet": true}));
+        assert_eq!(solved["errors"].as_array().map(Vec::len), Some(1), "{command}: {solved}");
+        assert_eq!(r["failing_joints"], solved["errors"], "{command}: {r}");
+        assert_eq!((&r["failing_joints"][0]["joint"], &r["failing_joints"][0]["name"]), (&json!(joint), &json!("PinInHole")), "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.joint_issues().is_empty(), "{command} undone: {:?}", s.joint_issues());
+    }
+
+    let mut sound = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let r = run(&mut sound, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    assert_eq!(r["failing_joints"][0]["name"], "PinInHole", "the first change after the design is opened: {r}");
+
+    run(&mut s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "3"}}));
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for s in [&mut s, &mut opened] {
+        let again = run(s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "2"}}));
+        assert!(again.get("failing_joints").is_none(), "it failed before: {again}");
+    }
+    let back = run(&mut s, "timeline.edit", json!({"feature": row, "set": {"pattern.count1": "4"}}));
+    assert!(back.get("failing_joints").is_none() && s.joint_issues().is_empty(), "{back}");
+    run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": true}));
+    let back = run(&mut s, "timeline.suppress", json!({"feature": row, "suppressed": false}));
+    assert!(back.get("failing_joints").is_none() && s.joint_issues().is_empty(), "{back}");
+}
+
+/// A change that leaves the joints working, and one in a design without any, name none (#43993).
+#[test]
+fn a_change_that_breaks_no_joint_names_none() {
+    let (mut s, row, _) = pin_in_the_last_hole();
+    for (command, params) in [
+        ("timeline.edit", json!({"feature": row, "set": {"pattern.count1": "5"}})),
+        ("timeline.edit", json!({"feature": "Hole", "set": {"diameter": "7"}})),
+        ("timeline.reorder", json!({"feature": row, "position": 2})),
+    ] {
+        let r = run(&mut s, command, params);
+        assert!(r.get("failing_joints").is_none(), "{command}: {r}");
+    }
+    let mut plain = Session::default();
+    run(&mut plain, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box"}));
+    let r = run(&mut plain, "timeline.edit", json!({"feature": "Box", "set": {"length": "20"}}));
+    assert!(r.get("failing_joints").is_none(), "{r}");
 }
 
 /// Where the joint's part stands, as its body's size.
