@@ -7,7 +7,8 @@
 //! under the face beyond, and the sheet ended there would leave the material between the two.
 //! Such an end is cut above both faces instead, square to the blended edge: the trim then ends
 //! the blend on each face along its own crease. The trace is asked to run that far past the
-//! edge's end before it starts ([`reach_past_valleys`]).
+//! edge's end before it starts ([`reach_past_valleys`]). Where it still ends under those faces, the
+//! end face cuts it, and the material between the two stays.
 //!
 //! What the trim takes off past an end is the blend's own only if its band comes to that end
 //! ([`comes_to_cut`]), and out of the band's reach only within its section ([`OwnEnd`]).
@@ -61,17 +62,15 @@ const STRANDS: u32 = 8;
 pub(super) struct EndFaces {
     /// The faces, the end face first.
     pub faces: Vec<FaceId>,
-    /// The cut above them; `None` where the end face continued lies over them all, and cuts, and
-    /// where a hollow of the body lies under them ([`holds_a_hollow`]).
+    /// The cut above them; `None` where the end face continued cuts: where it lies over them all,
+    /// where a hollow of the body lies under them ([`holds_a_hollow`]), and where one of the
+    /// blend's rails ends before every cut over them. That one ends on the end face alone.
     pub cut: Option<ValleyCut>,
 }
 
 /// Where the sheet of an end past a valley is cut.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ValleyCut {
-    /// Whether both of the blend's rails come to the cut. Where one ends before every cut over the
-    /// faces there, the sheet ends in the body.
-    pub reached: bool,
     /// A point of the cut's plane, on the blended edge's line past its end.
     pub at: Point3,
     /// The plane's unit normal: the way the blended edge leaves the body.
@@ -555,7 +554,8 @@ fn faces_over(
 /// the rails, so the sheet's end stands clear of them. It is halved, as often as it takes, where the
 /// rails do not run on so far (those of a circle's edge that leaves little of its turn open) and
 /// where the blend, wider there, comes under higher faces. If it does at every height, the cut is
-/// the highest one the rails come to.
+/// the highest one the rails come to. Where one of them comes to none, there is no cut, and the end
+/// face is all the blend ends on.
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the intersections.
@@ -713,10 +713,12 @@ pub(super) fn end_faces(
                 break;
             }
         }
-        let reached = highest.is_some();
-        let over = highest.unwrap_or(apart);
+        let Some(over) = highest else {
+            // the sheet ends under those faces: only the end face can cut it
+            let faces = vec![end_face];
+            return Ok(Some(EndFaces { faces, cut: None }));
+        };
         Some(ValleyCut {
-            reached,
             at: section.origin + section.away * (top + over),
             away: section.away,
         })

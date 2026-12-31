@@ -1377,6 +1377,8 @@ along the edge and, at its own height, on the edge's side of the line between th
 blend's section (square to the edge's end; a curved edge's and a varying round's section changes
 with the height). A band that turns back before it comes to the end has no edge on the end's cut: it
 would take all of the body past it with the end face, and is refused, whatever its box holds.
+Where one of the blend's rails ends before every cut over those faces, E cuts, and what lies past
+the valley stays.
 Tests: `blend_room.rs` `an_upright_edge_s_blend_ends_on_both_faces_of_a_fold_under_it`,
 `an_upright_edge_s_round_stops_under_an_upright_step_and_runs_up_a_drafted_one`,
 `a_corner_face_s_ridge_higher_than_the_edge_goes_with_the_chamfer`,

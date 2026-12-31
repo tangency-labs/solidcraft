@@ -2996,8 +2996,8 @@ impl SessionObjects<'_> {
                     // not the fork's (#39951): an end face that meets another in a valley under
                     // the blend lies in the body past it: the sheet is cut above both, and the
                     // trim ends it on each. A search that fails is one that finds none: such an
-                    // end is cut by its end face, as before, and a blend that builds that way
-                    // still does
+                    // end, and one the sheet does not run far enough past, is cut by its end face,
+                    // as before, and a blend that builds that way still does
                     let ends_on = match end_faces(
                         k,
                         &mut *self.target,
@@ -3050,14 +3050,6 @@ impl SessionObjects<'_> {
                         _ => None,
                     };
                     if let Some(cut) = valley {
-                        if !cut.reached {
-                            executive.note_trim_refusal(refusal(
-                                FilletErrorType::NoRoom,
-                                Some(NoRoomReason::CliffEndNotCut),
-                                "Fillet Error: a blend does not run far enough past its end to end on every face there",
-                            ));
-                            return Err(no_room(NoRoomReason::CliffEndNotCut));
-                        }
                         cut_vertex_point = cut.at;
                         Surface::from(Plane::from_normal(cut.at, cut.away))
                     } else if let Some(cap) = narrow_cap {

@@ -997,7 +997,7 @@ pub struct OpenEnd<O> {
     /// filleted edge there, not by `end_face` (then one of the filleted edge's faces).
     pub section: bool,
     /// Not the fork's (tangency-labs/solidcraft#39951): the faces the fillet ends
-    /// on, where `end_face` is not all of its end; empty where they were not looked for.
+    /// on, `end_face` first; empty where they were not looked for or not found.
     pub ends_on: Vec<crate::topology::FaceId>,
     /// Not the fork's (tangency-labs/solidcraft#39951): whether the fillet's sheet has an edge on
     /// the surface that cuts it off there; without one it never comes to this end. `None` where
