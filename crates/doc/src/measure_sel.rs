@@ -1005,7 +1005,7 @@ fn corner_cos(a: Shape, b: Shape) -> Option<f64> {
 }
 
 /// The angle (degrees) between two items that both have a direction.
-pub fn angle_between(a: &Item, b: &Item) -> Option<f64> {
+pub fn items_angle(a: &Item, b: &Item) -> Option<f64> {
     let (da, db) = (a.dir?, b.dir?);
     let both_faces = a.picked == Picked::Face && b.picked == Picked::Face;
     let between = cad_geom::affine::direction_cosine(da.into(), db.into())?;
@@ -1291,7 +1291,7 @@ pub fn measure_items(st: &ModelState, a: &mut Item, b: &mut Item) -> std::result
     };
     out.farthest = far.zip(max).map(|((p, q), d)| (d, p, q));
     out.centres = c.map(|c| (c.distance, c.from, c.to));
-    out.angle_deg = angle_between(a, b);
+    out.angle_deg = items_angle(a, b);
     Ok((out, on_mesh))
 }
 

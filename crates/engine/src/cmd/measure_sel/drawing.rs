@@ -3,7 +3,7 @@
 
 use cad_geom::reading_marks::{self, AngleSide, ArcMark, RimArc, Slope};
 use cad_geom::round_reach::Round;
-use solidcraft_doc::measure_sel::{angle_between, face_surface_of, farthest};
+use solidcraft_doc::measure_sel::{face_surface_of, farthest, items_angle};
 use solidcraft_doc::{ModelBody, ModelState};
 use solidcraft_kernel::FaceSurface;
 use solidcraft_kernel::api::{Plane, Region2};
@@ -287,7 +287,7 @@ const FILL_SAG: f64 = 0.01;
 
 /// The arc of the angle between two items.
 fn between(st: &ModelState, sels: [&Sel; 2], items: [&Item; 2]) -> Option<MeasureDrawing> {
-    let angle = angle_between(items[0], items[1])?.to_radians();
+    let angle = items_angle(items[0], items[1])?.to_radians();
     let side = |sel: &Sel, item: &Item| {
         let dir = item.dir?;
         let slope = if item.picked.flat() { Slope::Plane(dir) } else { Slope::Line(dir) };
