@@ -433,8 +433,8 @@ fn flat_on_feet(
 /// No offset from a round face holds a foot whose normals meet past the face's centre, so the
 /// offsets `offsets` such a chamfer comes with are the straight section's. A ball of those
 /// rolled onto the face beyond ([`supports_past_unmet_strip`]) cuts another, larger flat, so where
-/// this flat isn't proved, `decided` stands without its rolls from such a face onto a
-/// cylinder: the chamfer is refused as too large.
+/// this flat isn't proved, `decided` stands without its rolls from such a face: the chamfer is
+/// refused as too large.
 ///
 /// Proved in the section, which is the same all along the edge: the flat crosses the face beyond
 /// once from the other foot on, past the far edge; the band from there to that crossing lies in the
@@ -493,15 +493,7 @@ pub(crate) fn flat_past_round_sides(
     let mut kept = decided;
     if offset_meet(profiles, offsets, (0.0, 0.0), tol).is_none() {
         for (slot, profile) in kept.iter_mut().zip(profiles) {
-            let (Some(r), Profile::Circle { .. }) = (*slot, profile) else {
-                continue;
-            };
-            let Some(curve) = edge::curve(target, r.edge)?.cloned() else {
-                continue;
-            };
-            let far = curve.evaluate_point(k, edge::interval(target, r.edge)?.evaluate(0.5))?;
-            let beyond = prismatic_profile(k, target, r.face, far, m, [d, x, y], tol)?;
-            if !matches!(beyond, Some(Profile::Line { .. })) {
+            if matches!(profile, Profile::Circle { .. }) {
                 *slot = None;
             }
         }

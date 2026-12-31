@@ -14625,6 +14625,55 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// A chamfer that ends on the small arc itself, past where that arc's centre is level with its
+    /// foot on the wall: no offsets hold it, and the small arc running into a flat side it was made
+    /// with a straight section's rolled onto that side. The wall `x = 0` up to `y = h`, an arc of
+    /// radius `r` turning away from it by `corner` and round by `round`, and its tangent. It is
+    /// the right one, or refused, and never another.
+    #[test]
+    fn a_chamfer_ending_on_an_arc_before_a_flat_side_is_never_another_one() {
+        fixes();
+        let h = 160.0;
+        for (r, corner, round, size) in [
+            (40.78, 31.5_f64, 90.0_f64, 32.029),
+            (40.78, 31.5, 90.0, 20.0),
+            (7.284, 42.3, 46.7, 5.1963),
+        ] {
+            let out = corner.to_radians();
+            // the arc's angle seen from its centre, at the edge and where the flat starts
+            let (start, end) = (PI - out, PI - out - round.to_radians());
+            let c = [-r * det::cos(start), h - r * det::sin(start)];
+            let far = [c[0] + r * det::cos(end), c[1] + r * det::sin(end)];
+            let on = [far[0] + 20.0 * det::sin(end), far[1] - 20.0 * det::cos(end)];
+            let right = on[0] + 10.0;
+            let b = common::built(|k| {
+                let p = |q: [f64; 2]| Point3::new(q[0], q[1], 0.0);
+                let line = |a, b| create_line_segment(p(a), p(b)).map(KCurve::from);
+                let curves = [
+                    line([0.0, 0.0], [right, 0.0])?,
+                    line([right, 0.0], [right, on[1]])?,
+                    line([right, on[1]], on)?,
+                    line(on, far)?,
+                    KCurve::from(create_arc(p(c), r, end.to_degrees(), start.to_degrees())?),
+                    line([0.0, h], [0.0, 0.0])?,
+                ];
+                let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+                create_linear_sweep(k, &refs, solidcore::Vec3::Z, 6.0, true)
+            });
+            let whole = volume(&b);
+            // off: between the wall's end and the flat, less the arc's own bulge outside the chord
+            let t = start - 2.0 * (size / (2.0 * r)).asin();
+            assert!(t > end, "{size} ends past the arc");
+            let foot = [c[0] + r * det::cos(t), c[1] + r * det::sin(t)];
+            let bulge = r * r * (start - t - det::sin(start - t)) / 2.0;
+            let taken = 6.0 * (size * foot[0] / 2.0 + bulge);
+            let e = edge_at(&b, [0.0, h, 3.0]);
+            if blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled).is_ok() {
+                check(&b, whole - taken);
+            }
+        }
+    }
+
     #[test]
     fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
         fixes();
