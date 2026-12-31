@@ -104,7 +104,7 @@ use crate::curve::curve::p2::{Curve as SmCurve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
-use crate::math::det;
+use crate::math::{det, Point2};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::query::continuity::SEAM_PARTS;
 use crate::query::curve_surface_gap::{correspondence, piece_bound as gap_piece, NetSurface};
@@ -662,6 +662,11 @@ fn regular_cones(side: &Side, u: Ivl, v: Ivl, gap: f64, c: V3<Ivl>) -> Result<Op
         return Ok(None);
     };
     let (fu, fv) = nearest_box(net, (fu, fv), c)?;
+    part_cones(net, fu, fv)
+}
+
+/// Fact 2: the cones of the normals over the parts of the box `fu x fv`.
+fn part_cones(net: &NetSurface, fu: Ivl, fv: Ivl) -> Result<Option<Vec<Cone>>> {
     let (lu, lv) = net.low_lines(fu, fv);
     let (us, vs) = (cut(fu, &lu), cut(fv, &lv));
     if us.len().saturating_mul(vs.len()) > MAX_PARTS {
@@ -702,6 +707,33 @@ fn regular_cones(side: &Side, u: Ivl, v: Ivl, gap: f64, c: V3<Ivl>) -> Result<Op
         }
     }
     Ok(Some(out))
+}
+
+/// The most the normal's line turns over the points of `net` within `radius` of some point, near
+/// its parameters `foot` of one of them; `None` where no bound is proved. Fact 1 with `foot` for
+/// the correspondence and `radius` for the gap (two such points are at most twice that apart)
+/// gives a box of parameters that holds them, joined to `foot` by such points; fact 2 the cones of
+/// the normals over the box's parts, and any two normals differ by what their parts' centres do
+/// and both cones.
+pub(crate) fn normal_turn(net: &NetSurface, foot: Point2, radius: f64) -> Result<Option<f64>> {
+    let (u, v) = (Ivl::from(foot.x), Ivl::from(foot.y));
+    let Some(rho) = feet_reach(net, u, v, radius)? else {
+        return Ok(None);
+    };
+    let Some(parts) = part_cones(net, grow(u, rho), grow(v, rho))? else {
+        return Ok(None);
+    };
+    let mut most: f64 = 0.0;
+    for (i, a) in parts.iter().enumerate() {
+        most = most.max(round_up(2.0 * a.delta));
+        for b in parts.iter().skip(i + 1) {
+            let Some((_, apart)) = line_angle(a.n, b.n) else {
+                return Ok(None);
+            };
+            most = most.max(round_up(round_up(apart + a.delta) + b.delta));
+        }
+    }
+    Ok(Some(most))
 }
 
 /// The parts the along-side parameter of a collapsed side's strip is cut into (fact 3), at
@@ -1697,7 +1729,7 @@ mod tests {
         )
         .unwrap();
         let triangle = Surface::from(BSplineSurface::from_nurb(s, false));
-        let probe = [crate::math::Point2::new(0.5, 0.5)];
+        let probe = [Point2::new(0.5, 0.5)];
         let net_srf = NetSurface::of(&k, &triangle, &probe).unwrap().unwrap();
         assert_eq!(net_srf.collapsed_sides().len(), 1);
 
@@ -1762,7 +1794,7 @@ mod tests {
     #[test]
     fn the_feet_narrow_to_the_nearest_point_inside_and_on_an_edge() {
         let k = Kernel::default();
-        let probe = [crate::math::Point2::new(0.5, 0.5)];
+        let probe = [Point2::new(0.5, 0.5)];
         let net = NetSurface::of(&k, &leaning(0.0, 0.0), &probe)
             .unwrap()
             .unwrap();

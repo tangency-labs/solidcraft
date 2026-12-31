@@ -25,8 +25,8 @@ use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, contact_tol_3d, size_estimate_to_zone_tol_3d,
-    zone_reach_3d, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT,
-    ZONE_TOL_3D,
+    xsect_tol_3d, zone_reach_3d, SmallTopoType, GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO,
+    UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
@@ -182,13 +182,15 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
 /// offsets at a curved seam into artificial sliver features.
 ///
 /// Turning a body rounds its stored normals, so two supports that were parallel lean by a
-/// rounding. Such a pair counts where the planes stay apart all over `a`'s box: a point `x`
-/// of the first plane lies `gap + (x - q)·(m - n)` from the second, `q` the second's origin and
-/// `n`, `m` their unit normals turned the same way, so at least `gap - |x - q| |m - n|`. Planes
-/// that could meet inside the box leave nothing of that and do not count, whatever their angle.
+/// rounding, and a tool's face can lean on purpose by a hair. Such a pair counts where the planes
+/// stay apart all over `a`'s box, by the least distance between them there
+/// ([`least_gap_over`]): read at the box's corners, so a lean takes nothing off along the line
+/// the two planes lean about, and the same wherever the planes' origins are stored. Planes that
+/// could meet inside the box have no such distance and do not count, whatever their angle.
 fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let mut a_box = None;
+    let mut corners = None;
     for fa in a.faces().ids() {
         k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
         let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
@@ -220,10 +222,23 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
             let size = ap.origin().length().max(bp.origin().length());
             let coincidence =
                 coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
-            // What a lean adds only narrows the gap.
-            if separation > coincidence && n.cross(m).length() != 0.0 {
+            // Planes that lean: the least gap over the box, not the gap at `b`'s origin.
+            if n.cross(m).length() != 0.0 {
                 let m_len = m.length();
                 if !(m_len.is_finite() && m_len > 0.0) {
+                    continue;
+                }
+                let (n, m) = (n * (1.0 / len), m * (1.0 / m_len));
+                let (offset, q) = (delta.dot(n), bp.origin());
+                // Every vertex lies in the box, so planes that come within the coincidence reach
+                // over the vertices' box come within it over the box too, which then is not made.
+                let corners = match corners {
+                    Some(corners) => corners,
+                    None => *corners.insert(vertex_box(a)?),
+                };
+                if !corners.is_init()
+                    && least_gap_over(&corners, n, m, offset, q) - round <= coincidence
+                {
                     continue;
                 }
                 let a_box = match a_box {
@@ -232,9 +247,7 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
                         *a_box.insert(calculate_bounding_box(k, a, BoundingBoxOptions::default())?)
                     }
                 };
-                let (n, m) = (n * (1.0 / len), m * (1.0 / m_len));
-                let lean = (m - n).length().min((m + n).length()) + gamma(12);
-                separation -= lean * a_box.max_distance_to_point(bp.origin());
+                separation = least_gap_over(&a_box, n, m, offset, q) - round;
             }
             if separation > coincidence {
                 smallest = smallest.min(separation);
@@ -242,6 +255,57 @@ fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
         }
     }
     Ok(smallest)
+}
+
+/// The least distance from the plane through `q` square to the unit normal `m` of the points
+/// of a plane square to the unit normal `n` that lie in the box `within`, `offset` being the
+/// height of `q` above that plane along `n`; not positive where the two may meet in the box.
+/// Such a point `x` lies at the signed distance `(x - q)·m = -offset + (x - q)·(m - n)` from the
+/// plane through `q` (`offset + (x - q)·(m + n)` where the normals face apart), which is affine
+/// in `x`. Over the box it takes the values between those at two corners
+/// ([`Extent3d::span_along`]), and the least distance is how far that interval lies from zero.
+/// A lean so takes nothing off along the line the planes lean about, and the answer does not
+/// depend on where `q` lies on its plane. NaN where a value is not finite.
+///
+/// The rounding: each component of the unit normals is within 4 units in the last place of its
+/// size, so over a corner `x` their difference moves the span by at most 8 units of rounding of
+/// `|x - q|` (Cauchy-Schwarz). The difference taken is at most √2 long, and its own rounding,
+/// the span's differences, products and sums and the sums with `offset` add at most 9 more units
+/// of that distance and one of `offset`: 18 units of rounding of the distance from `q` to the
+/// box's farthest corner and of `offset`. That of `offset` itself is the caller's.
+pub(super) fn least_gap_over(
+    within: &Extent3d,
+    n: Point3,
+    m: Point3,
+    offset: f64,
+    q: Point3,
+) -> f64 {
+    let (same, apart) = (m - n, m + n);
+    let (at_q, lean) = if same.length() <= apart.length() {
+        (-offset, same)
+    } else {
+        (offset, apart)
+    };
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !(at_q.is_finite() && finite(lean) && finite(q) && finite(within.min) && finite(within.max))
+    {
+        return f64::NAN;
+    }
+    let [low, high] = within.span_along(q, lean);
+    let (near, far) = (at_q + low, at_q + high);
+    near.max(-far) - gamma(18) * (within.max_distance_to_point(q) + offset.abs())
+}
+
+/// The box of the vertices of `b`; the empty box ([`Extent3d::is_init`]) for a body with none.
+///
+/// # Errors
+/// Those of the vertex walk.
+fn vertex_box(b: &Brep) -> Result<Extent3d> {
+    let mut corners = Extent3d::new();
+    for v in b.vertices().ids().collect::<Vec<_>>() {
+        corners.add_point(b.vertex(v)?.point);
+    }
+    Ok(corners)
 }
 
 type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
@@ -360,7 +424,8 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
 const OP_SMOOTH_CIRCLES: &str = "boolean::operand_tolerances::distinct_smooth_circles";
 
 /// A circle, or an arc of one, with one surface on both its sides, so that the body's boundary
-/// runs smoothly across it: a torus's own seam, or the circle a cylinder's wall was split at.
+/// runs smoothly across it: a torus's own seam, or the circle a cylinder's wall was split at. Or
+/// the end of a cylinder's wall, whatever lies past it.
 struct SmoothCircle {
     centre: Point3,
     axis: Point3,
@@ -371,6 +436,8 @@ struct SmoothCircle {
     /// The angle the edge covers from its start, a full turn where it is closed.
     span: f64,
     tolerance: f64,
+    /// Whether it is the end of a cylinder's wall, a corner of the body.
+    end: bool,
 }
 
 impl SmoothCircle {
@@ -432,8 +499,14 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
             },
             _ => false,
         };
+        let mut wall_end = false;
         if !smooth {
-            continue;
+            for f in faces {
+                wall_end = wall_end || cylinder_radius(body, f)?.is_some();
+            }
+            if !wall_end {
+                continue;
+            }
         }
         let at = |at: f64| -> Result<Vec3> {
             let point = curve.evaluate_point(k, data.interval.evaluate(at))?;
@@ -465,9 +538,19 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
             along: [first, second],
             span,
             tolerance: data.tolerance,
+            end: wall_end,
         });
     }
     Ok(found)
+}
+
+/// The radius of face `f` of `body`, where it lies on a cylinder.
+fn cylinder_radius(body: &Brep, f: FaceId) -> Result<Option<f64>> {
+    let surface = body.face(f)?.surface.as_ref().map(Surface::kind);
+    Ok(match surface {
+        Some(SurfaceKind::Cone(cone)) if cone.is_cylinder() => Some(cone.radius(0.0)),
+        _ => None,
+    })
 }
 
 /// A smooth circle of one operand is one distance all round from a coaxial wall of the other.
@@ -481,14 +564,40 @@ fn smooth_circles(k: &Kernel, body: &Brep) -> Result<Vec<SmoothCircle>> {
 /// Where the two axes lie a hair apart the gap differs round the circle. The two are told apart
 /// by what it is about one axis, and the zone is lowered for the least of it.
 ///
-/// A circle between two different surfaces is a corner of its body, and is left alone here.
+/// A circle between two different surfaces is a corner of its body. Where a cylinder's wall ends
+/// at one, the wall comes to it at the circle's own radius, so beside another cylinder the gap is
+/// the two walls' all along: a pin's end was drawn on the wall of the hole it stands clear in, and
+/// the pin was refused or taken for part of the plate. Any other corner is left alone here, and so
+/// is that one beside a wall that comes nearer or falls away.
 fn distinct_smooth_circles(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
+    let sideways = xsect_tol_3d(k, SmallTopoType::NormalSize);
     for (body, other) in [(a, b), (b, a)] {
-        for circle in smooth_circles(k, body)? {
+        let circles = smooth_circles(k, body)?;
+        if circles.is_empty() {
+            continue;
+        }
+        let mut walls = Vec::new();
+        for f in other.faces().ids() {
+            walls.push((f, cylinder_radius(other, f)?));
+        }
+        for circle in circles {
             let place = (circle.centre, circle.axis, circle.radius);
-            for f in other.faces().ids() {
+            for &(f, cylinder) in &walls {
                 k.check_cancelled(OP_SMOOTH_CIRCLES)?;
+                if circle.end {
+                    // A cheap look first: a part can have many holes. It passes all that can pass
+                    // below, where the two axes' offset is taken off the gap: that is at most
+                    // `sideways`, or the wall is not taken for coaxial.
+                    let near = |radius: f64| -> Result<bool> {
+                        let tolerance = circle.tolerance + other.face(f)?.tolerance;
+                        let reach = zone_reach_3d(tolerance, circle.radius + radius);
+                        Ok((radius - circle.radius).abs() <= 2.0 * (reach + sideways))
+                    };
+                    if !cylinder.map_or(Ok(false), near)? {
+                        continue;
+                    }
+                }
                 let Some(gap) = coaxial_circle_gap(k, other, f, place)? else {
                     continue;
                 };
@@ -526,17 +635,25 @@ fn distinct_clearances(k: &Kernel, a: &Brep, b: &Brep) -> Result<(f64, f64)> {
     Ok((first.min(second), distinct_parallel_planes(k, a, b)?))
 }
 
-/// The operands as they were before the gap between two parallel planes tightened them, for a
-/// boolean that is refused at that finer tolerance ([`matched_tolerances_or_without_planes`]).
-pub struct WithoutPlanes {
+/// The operands as they were before the gap between two parallel planes, or between two rims,
+/// tightened them, for a boolean that is refused at that finer tolerance
+/// ([`matched_tolerances_or_without_gap`]).
+pub struct WithoutGap {
     a: Snapshot,
     b: Snapshot,
-    /// The clearance of the corner feet, which holds whatever the planes do.
-    feet: f64,
+    left_out: LeftOut,
 }
 
-impl WithoutPlanes {
-    /// Both operands, matched by every rule of [`matched_tolerances`] but that of the planes.
+/// The rule of [`matched_tolerances`] a [`WithoutGap`] leaves out.
+enum LeftOut {
+    /// The planes', with the clearance of the corner feet, which holds whatever the planes do.
+    Planes { feet: f64 },
+    /// The rims'. The rules before it have been applied.
+    Rims,
+}
+
+impl WithoutGap {
+    /// Both operands, matched by every rule of [`matched_tolerances`] but the one left out.
     ///
     /// # Errors
     /// As [`matched_tolerances`].
@@ -544,8 +661,13 @@ impl WithoutPlanes {
         let (mut a, mut b) = (Brep::new(), Brep::new());
         a.restore(self.a);
         b.restore(self.b);
-        tighten_for_clearance(k, &mut a, &mut b, self.feet)?;
-        matched_after_clearance(k, &mut a, &mut b)?;
+        match self.left_out {
+            LeftOut::Planes { feet } => {
+                tighten_for_clearance(k, &mut a, &mut b, feet)?;
+                matched_after_clearance(k, &mut a, &mut b)?;
+            }
+            LeftOut::Rims => matched_after_rims(k, &mut a, &mut b)?,
+        }
         Ok((a, b))
     }
 }
@@ -554,15 +676,15 @@ fn resolve_distinct_corner_feet(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutPlanes>> {
+) -> Result<Option<WithoutGap>> {
     let (feet, planes) = distinct_clearances(k, a, b)?;
     let before = (a.tolerance(), b.tolerance());
     let need = zone_tolerance(FEATURE_MARGIN * planes);
     let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
-        Some(WithoutPlanes {
+        Some(WithoutGap {
             a: a.snapshot()?,
             b: b.snapshot()?,
-            feet,
+            left_out: LeftOut::Planes { feet },
         })
     } else {
         None
@@ -749,7 +871,7 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    matched_tolerances_or_without_planes(k, a, b).map(|_| ())
+    matched_tolerances_or_without_gap(k, a, b).map(|_| ())
 }
 
 /// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
@@ -759,25 +881,54 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
 /// curved side whose edges close only to the tolerance it came with, the finer one can leave the
 /// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
 /// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
-/// `None` where the planes tightened nothing.
+///
+/// So does a gap between two rims about one centre ([`distinct_circular_rims`]). A flange's rim
+/// and the ring that is to cut it off, solved to 40.0000000001 and 40, left a skin that thin to
+/// imprint, and the boolean was refused at the tolerance it asks for (SolidCraft #7549). At the
+/// tolerances the operands came with, the two walls are one.
+///
+/// `None` where neither tightened anything. Where both did, only the planes' is left out.
 ///
 /// # Errors
 /// As [`matched_tolerances`].
-pub fn matched_tolerances_or_without_planes(
+pub fn matched_tolerances_or_without_gap(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutPlanes>> {
+) -> Result<Option<WithoutGap>> {
     tightened_to_finer(k, a, b)?;
-    let without = resolve_distinct_corner_feet(k, a, b)?;
-    matched_after_clearance(k, a, b)?;
-    Ok(without)
+    let without_planes = resolve_distinct_corner_feet(k, a, b)?;
+    let without_rims = matched_after_clearance(k, a, b)?;
+    Ok(without_planes.or(without_rims))
 }
 
-/// The rules of [`matched_tolerances`] after the feet's and the planes'.
-fn matched_after_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    let rim_clearance = distinct_circular_rims(k, a, b)?;
-    tighten_for_clearance(k, a, b, rim_clearance)?;
+/// The rules of [`matched_tolerances`] after the feet's and the planes'. The operands as they
+/// were before the rims' rule, where it tightened them.
+fn matched_after_clearance(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<Option<WithoutGap>> {
+    let rims = distinct_circular_rims(k, a, b)?;
+    let before = (a.tolerance(), b.tolerance());
+    let need = zone_tolerance(FEATURE_MARGIN * rims);
+    let kept = if need > 0.0 && need < before.0.max(before.1) {
+        Some(WithoutGap {
+            a: a.snapshot()?,
+            b: b.snapshot()?,
+            left_out: LeftOut::Rims,
+        })
+    } else {
+        None
+    };
+    tighten_for_clearance(k, a, b, rims)?;
+    let kept = kept.filter(|_| (a.tolerance(), b.tolerance()) != before);
+    matched_after_rims(k, a, b)?;
+    Ok(kept)
+}
+
+/// The rules of [`matched_tolerances`] after the rims'.
+fn matched_after_rims(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let circle_clearance = distinct_smooth_circles(k, a, b)?;
     tighten_for_clearance(k, a, b, circle_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -1429,6 +1580,63 @@ mod tests {
         }
     }
 
+    /// A tool's foot that leans by `lean` about z beside a block's side (tangency-labs/solidcraft#43586):
+    /// the block is 24 x 6 x 24, its side y = 6; the foot's plane passes 0.000021 under the side at
+    /// x = 15 and rises by `lean` along x, the tool over z from 10 to 24. Over the block's box, x
+    /// from 0 to 24, the plane is nearest the side at x = 24, 0.000021 - 9 lean under it: 0.000012
+    /// for a lean of 1e-6, which bounds the gap, though the lean times the box's farthest corner
+    /// from the foot's corner at x = 15 (21.4) is more than the gap. Across the block's height and
+    /// depth the lean takes nothing off. The bound is the same for a tool from x = 30 back to 15,
+    /// its plane's origin at x = 30 outside the box, where the plane is only 0.000006 under the
+    /// side. A lean of 3e-6 brings the plane through the side inside the box, and the pair bounds
+    /// nothing: the next nearest planes, the tool's end and the block's, are about 1 apart.
+    #[test]
+    fn a_plane_leaning_by_a_hair_about_a_line_bounds_the_gap_at_the_boxs_corners() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::ZERO, 24.0, 6.0, 24.0).unwrap();
+        let foot = 6.0 - 0.000021;
+        // a tool 3 deep and 14 high, along x from 15 to 23, or back from 30 to 15 (and from z = 24
+        // down, to keep its frame right-handed)
+        let tool = |k: &mut Kernel, lean: f64, back: bool| {
+            let up = Point3::new(-lean, 1.0, 0.0);
+            let (long, at, x) = if back {
+                let at = Point3::new(30.0, foot + 15.0 * lean, 24.0);
+                (15.0, at, Point3::new(-1.0, -lean, 0.0))
+            } else {
+                (
+                    8.0,
+                    Point3::new(15.0, foot, 10.0),
+                    Point3::new(1.0, lean, 0.0),
+                )
+            };
+            let mut b = create_box(k, Point3::ZERO, long, 3.0, 14.0).unwrap();
+            transform(k, &mut b, &Axis2Placement::new(at, x, up), None, false).unwrap();
+            b
+        };
+        for (lean, back, bound) in [
+            (0.0, false, 0.000021),
+            (1e-6, false, 0.000012),
+            (1e-6, true, 0.000012),
+            (3e-7, false, 0.0000183),
+        ] {
+            let t = tool(&mut k, lean, back);
+            let found = distinct_parallel_planes(&k, &block, &t).unwrap();
+            // the box reaches past x = 24 by its tolerance, which the lean takes 1e-11 more off;
+            // the planes are held to a few 1e-15
+            assert!(
+                (found - bound).abs() < 1e-10,
+                "lean {lean} {back}: {found:e}"
+            );
+        }
+        let t = tool(&mut k, 3e-6, false);
+        let met = distinct_parallel_planes(&k, &block, &t).unwrap();
+        assert!(met > 0.9, "{met:e}");
+    }
+
     #[test]
     fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
         use crate::primitive::api_primitives::create_cylinder;
@@ -1595,6 +1803,44 @@ mod tests {
         }
         // a slab that ends inside the seam has none of the wall
         assert!(clearance([-3.0, 10.0], [6.0, 10.0]).is_infinite());
+    }
+
+    /// #34750: the ends of a pin of radius 5 are circles g from the wall of radius 5 + g it stands
+    /// in: two places for g past the coincidence tolerance (1e-5) and within the two zones' sum
+    /// (2e-5), and one, or too far to be confused, otherwise. A wall the pin stands clear past the
+    /// end of isn't beside it. Nor is a ball of radius 5 + g about an end: it falls away from the
+    /// pin's radius, and closes on it.
+    #[test]
+    fn a_pins_end_a_hair_from_a_coaxial_wall_is_another_place() {
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+
+        let clearance = |g: f64, low: f64| {
+            let mut k = Kernel::default();
+            let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+            let base = Point3::new(0.0, 0.0, low);
+            let wall = create_cylinder(&mut k, base, 5.0 + g, 14.0).unwrap();
+            let one = distinct_smooth_circles(&k, &pin, &wall).unwrap();
+            let other = distinct_smooth_circles(&k, &wall, &pin).unwrap();
+            assert!(one.to_bits() == other.to_bits(), "{one:e} {other:e}");
+            one
+        };
+        for g in [1.2e-5_f64, 1.9e-5, -1.2e-5, -1.9e-5] {
+            for low in [-2.0, -7.0, 0.0] {
+                let found = clearance(g, low);
+                assert!((found - g.abs()).abs() < 1e-12, "{g:e} {low}: {found:e}");
+            }
+        }
+        for g in [0.0, 5e-6, -5e-6, 3e-5, -3e-5] {
+            assert!(clearance(g, -2.0).is_infinite(), "{g:e}");
+        }
+        assert!(clearance(1.5e-5, 11.0).is_infinite());
+
+        let mut k = Kernel::default();
+        let pin = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        let ball = create_sphere(&mut k, Point3::ZERO, 5.0 + 1.5e-5).unwrap();
+        assert!(distinct_smooth_circles(&k, &pin, &ball)
+            .unwrap()
+            .is_infinite());
     }
 
     #[test]
