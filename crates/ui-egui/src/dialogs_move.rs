@@ -1186,7 +1186,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let mut expanded = expanded_placements(app, &places);
+            let mut expanded = app.session.without_carried_copies(expanded_placements(app, &places));
             if coordinates::active(d) {
                 // A joint may add a child before its selected ancestor. Set the
                 // parent first so the child receives its final world target once.

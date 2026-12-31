@@ -133,7 +133,7 @@ const USAGE_KERNEL_CASES: &str = "  solidcraft-cli kernel-cases <case-dir>... [-
 const USAGE_FUZZ: &str =
     "  solidcraft-cli fuzz [--from N] [--count N] [--jobs J] [--timeout S] [--steps N] [--minimise] [--out DIR] [--report FILE]\n";
 /// `mcp`'s lines in the usage.
-const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE] [--conjure [--conjure-text-only]]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so local clients share one warm session by default; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--http-session-designs with --http and --headless: start each session with a blank design, up to 8.\n       Save before closing the session or leaving it idle for an hour. Cannot use --in or --connect.)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, conjure_mode, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--conjure: start in Conjure mode with automatic step deltas, isometric model\n       screenshots, invalid-solid rollback, and Conjure tools; add --conjure-text-only\n       alongside --conjure to omit automatic per-step screenshots)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
+const USAGE_MCP: &str = "  solidcraft-cli mcp [--headless] [--in design.sc|script.json] [--connect 127.0.0.1:PORT [--token T]] [--allow-path DIR]... [--allow-any-path] [--require-allow-path]\n                     [--param-check off|warn|strict] [--render-gpu] [--compact] [--structured] [--all-tools] [--step-mode] [--step-log FILE] [--conjure [--conjure-text-only]]\n                     [--http 127.0.0.1:PORT [--http-token-file FILE] [--http-info-file FILE] [--http-session-designs]]\n      (--http ADDR: serve MCP Streamable HTTP on a loopback address (127.0.0.1:PORT, 127.0.0.1:0, or [::1]:PORT;\n       non-loopback addresses are refused) so local clients share one warm session by default; requires Authorization:\n       Bearer <token> supplied via --http-token-file / SOLIDCRAFT_MCP_TOKEN, or generated from OS entropy and\n       written to --http-info-file FILE as {\"url\", \"token\", \"pid\"} (0600 on Unix; on Windows place it in a\n       user-private directory); generated tokens are never printed to stderr)\n      (--allow-path DIR: limit the agent to this folder and the folders of designs it opens or saves; repeat it for more.\n       Without it the agent can use every folder you can. --require-allow-path: refuse to start when no --allow-path\n       folder can be used. --allow-any-path: no limit, even with --allow-path)\n      (--http-session-designs with --http and --headless: start each session with a blank design, up to 8.\n       Save before closing the session or leaving it idle for an hour. Cannot use --in or --connect.)\n      (--compact, SOLIDCRAFT_MCP_COMPACT=1 or the app's Preferences › AI (with --connect): compact tool output for\n       agents: inspect_design summarises sketches and takes `sketches` by name and a `bodies` filter, and tool JSON\n       is not pretty-printed; off by default)\n      (--structured: every tool result also carries its reply as data, structuredContent {result, notes?}, for\n       programs that call the tools, such as a Python client; chat clients leave it off; off by default)\n      (tools/list gives the core tools: find_commands and call_command, which reach every command, with batch, measure,\n       inspect_design, body_topology, screenshot, conjure_mode, skill_reference and pending (plus the six assistant_* tools when connected to the\n       desktop app for external clients); every other tool still answers by name. --all-tools or\n       SOLIDCRAFT_MCP_ALL_TOOLS=1 lists them all)\n      (--step-mode or SOLIDCRAFT_MCP_STEP_MODE=1: execute, call_command and batch add `delta`, what each command did\n       to the design, unless a call says delta: false; for local models, where checking every step costs time, not\n       tokens; off by default)\n      (--conjure: start in Conjure mode with automatic step deltas, isometric model\n       screenshots, invalid-solid rollback, and Conjure tools; add --conjure-text-only\n       alongside --conjure to omit automatic per-step screenshots)\n      (--step-log FILE or SOLIDCRAFT_MCP_STEP_LOG=FILE: append one JSON line per step that gets a delta, or that is\n       refused while one was asked: {tool, index?, command, params, delta or error, expect?, expectation?}; local only)\n  solidcraft-cli mcp setup [--dry-run] [--client opencode|claude-desktop|claude-code|cursor] [--live]\n      (adds a `solidcraft` server, with this program's path, to each installed AI client; --live adds `solidcraft-live` for the running app; alias: mcp install)\n";
 /// The plugin operations' lines in the usage. The macro holds one text for each operation, so
 /// `plugin --help` prints both and an operation's own `--help` prints its own lines alone
 /// (#19237): what the operation does, its arguments and its exit codes.
@@ -1503,7 +1503,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     // The checks of what the script imported end before anything is checked, written or
     // measured, as those of the design it opened did (`load_with`).
     settle_import_checks(&mut s);
-    check_sketch_fonts(&s, args)?;
+    check_sketches(&s, args)?;
     // A feature that fails leaves the bodies as they were before it (a parameter change can
     // break a feature without failing the command that made it): writing them would hand out
     // the wrong part with success, so fail the run unless asked to write it anyway.
@@ -2128,9 +2128,14 @@ fn with_schemas(s: &mut Session, list: Value) -> Result<Value, String> {
     Ok(Value::Array(out))
 }
 
+/// Names on stderr, `--quiet` or not, each sketch whose solve failed in the finished design (#44693).
+/// Such a sketch stays as it was, in part or whole, or turns a side over, and its feature only warns,
+/// so what is built on it can be in the wrong place without any feature failing. A missing font is
+/// said and, when asked, stopped at.
+///
 /// Only recheck fonts on sketches with a warning. The same lookup as the sketch distinguishes
 /// a missing face from a missing glyph or a lost projection without parsing the warning text.
-fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
+fn check_sketches(s: &Session, args: &[String]) -> Result<(), String> {
     use solidcraft_engine::sketch::{LinkSource, font_data_saved};
 
     let state = s.model.state();
@@ -2142,10 +2147,16 @@ fn check_sketch_fonts(s: &Session, args: &[String]) -> Result<(), String> {
             let LinkSource::Text { font, style, .. } = &link.source else { return false };
             matches!(font_data_saved(font.as_deref(), style.bold, style.italic), Ok((_, Some(_))))
         });
-        if missing {
+        let stayed = !sketch.report.keeps_orientation() || !sketch.report.wires_ok();
+        if stayed {
+            solidcraft_engine::note!(
+                "{}: warning: {warning}; the sketch did not follow as its constraints ask, so what is built on it may be in the wrong place",
+                result.name
+            );
+        } else if missing {
             solidcraft_engine::note!("{}: warning: {warning}", result.name);
-            warned = true;
         }
+        warned |= missing;
     }
     if warned && args.iter().any(|a| a == "--fail-on-missing-fonts") {
         return Err("stopping on missing sketch fonts (--fail-on-missing-fonts)".into());
@@ -2203,7 +2214,7 @@ fn cmd_eval(args: &[String]) -> Result<(), String> {
     }
     // Asked to list the warnings too, a missing font doesn't end it before they are listed.
     let list_warnings = args.iter().any(|a| a == "--fail-on-warnings");
-    let fonts = match check_sketch_fonts(&s, args) {
+    let fonts = match check_sketches(&s, args) {
         Err(e) if !list_warnings => return Err(e),
         fonts => fonts.err(),
     };
@@ -2774,8 +2785,8 @@ fn parse_mcp_http_args(args: &[String]) -> Result<Option<McpHttpArgs>, String> {
 
 /// MCP server on stdio or local loopback Streamable HTTP (`--http`): headless (optionally starting
 /// from a design or script) or bridged to a running app's control port. On stdio, stdout carries
-/// only protocol messages. Files the agent's tool calls reach are confined to
-/// `solidcraft_mcp::agent_scope` unless `--allow-any-path` is given.
+/// only protocol messages. The agent's tool calls reach the files its user can, or with
+/// `--allow-path` only those of `solidcraft_mcp::agent_scope`.
 fn cmd_mcp(args: &[String]) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("setup" | "install")) {
         return cmd_mcp_setup(&args[1..]);
@@ -2804,6 +2815,12 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             return Err(format!("mcp: --connect only connects to this machine: {why}"));
         }
     }
+    let allowed: Vec<std::path::PathBuf> = flags(args, "--allow-path").into_iter().map(std::path::PathBuf::from).collect();
+    let any_path = args.iter().any(|a| a == "--allow-any-path");
+    // Asked for a limit and named no folder: serving every folder instead would be the opposite.
+    if allowed.is_empty() && !any_path && args.iter().any(|a| a == "--require-allow-path") {
+        return Err("mcp: --require-allow-path needs at least one --allow-path DIR (without one the agent can use every folder you can)".into());
+    }
     install_renderer();
     let options = solidcraft_mcp::Options::from_args_and_env(args).map_err(|e| format!("mcp: {e}"))?;
     if options.compact {
@@ -2815,8 +2832,9 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
             "solidcraft mcp: Conjure mode ({mode}: auto step delta, auto-rollback on broken solids, capture_views, cross_section, compare_picture, finalize_part)"
         );
     }
-    let allowed: Vec<std::path::PathBuf> = flags(args, "--allow-path").into_iter().map(std::path::PathBuf::from).collect();
-    let scope = (!args.iter().any(|a| a == "--allow-any-path")).then(|| solidcraft_mcp::agent_scope(allowed.iter().cloned()));
+    // The agent works for the person who started it and may use every folder they can. Naming a
+    // folder limits it to the folders named.
+    let scope = (!allowed.is_empty() && !any_path).then(|| solidcraft_mcp::agent_scope(allowed.iter().cloned()));
     if let Some(s) = &scope {
         // A folder that was given but can't be used is said so (#16662); with --require-allow-path, one that leaves the
         // agent with nothing it asked for stops the start rather than serving a scope it didn't mean.
@@ -2824,10 +2842,7 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         for r in &ignored {
             solidcraft_engine::note!("solidcraft mcp: allow-path {} ignored: {}", r.path.display(), r.reason);
         }
-        if !allowed.is_empty()
-            && args.iter().any(|a| a == "--require-allow-path")
-            && ignored.len() == allowed.iter().collect::<std::collections::BTreeSet<_>>().len()
-        {
+        if args.iter().any(|a| a == "--require-allow-path") && ignored.len() == allowed.iter().collect::<std::collections::BTreeSet<_>>().len() {
             return Err(
                 "mcp: every --allow-path folder is missing or unusable (see above); create the folder or fix the path (without --require-allow-path the server starts with the other folders)"
                     .into(),
@@ -2846,6 +2861,10 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
         if let Some(why) = design_dir.and_then(solidcraft_engine::io::vfs::design_folder_refusal) {
             solidcraft_engine::note!("solidcraft mcp: the design's folder is left out because {why}; add it with --allow-path if you mean it");
         }
+    } else {
+        solidcraft_engine::note!(
+            "solidcraft mcp: the agent can use every folder you can (--allow-path DIR limits it to that folder; repeat it for more)"
+        );
     }
     let fresh = || -> Result<solidcraft_mcp::Headless, String> {
         let mut headless = solidcraft_mcp::Headless::default();
