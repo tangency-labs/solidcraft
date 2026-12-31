@@ -164,6 +164,11 @@ Each sketch is one named set of curves where the design has it, and a design wit
 too. Construction curves are left out. The details are in
 [`docs/formats/sketch-curves.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/formats/sketch-curves.md).
 
+A STEP file also says which unit its lengths are in, and SolidCraft writes millimetres, whatever units
+the design shows. When the receiver asks for another, choose centimetres, metres, inches or feet as the
+length unit in the same STEP options, or pass `"units": "in"` (`mm`, `cm`, `m`, `in` or `ft`) to
+`file.export_step`. The model keeps its size.
+
 When you insert a STEP assembly with `file.insert_step`, the file becomes a component in the
 design. Exporting the whole design adds a level above that component. To keep the same assembly
 depth across repeated imports and exports, call `file.export_step` with
@@ -226,6 +231,9 @@ made from a vendor STEP often holds the solids' own edges a second time) comes i
 when those loose pieces make the file's model fail cadmpeg's check, they are left out with a
 warning naming how many, rather than the whole file being refused. A file that still fails is
 refused with the errors named.
+
+A storey or a building in a FreeCAD file repeats the shapes of the walls, slabs and windows it holds.
+Each of them comes in once, and one that FreeCAD hides stays out.
 
 A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
 cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out

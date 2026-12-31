@@ -895,6 +895,34 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
 }
 
+/// Where finding out whether Repair mesh would close the mesh takes most of the repair's own work,
+/// the refusal names the option and promises nothing: a hundred long facets with an open edge each
+/// along the open edge of a strip of a thousand facets.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_mesh_whose_repair_is_long_work_says_repair_mesh_first_may_close_it() {
+    let mut s = cube_mesh(|positions, triangles| {
+        positions.clear();
+        triangles.clear();
+        let strip = 1_000_u32;
+        for i in 0..=strip {
+            positions.extend([0.1 * f64::from(i), 0., 0.]);
+        }
+        for i in 0..strip {
+            triangles.extend([i + 1, i, strip + 1 + i]);
+            positions.extend([0.1 * f64::from(i) + 0.05, 3., 0.]);
+        }
+        for i in 0..100_u32 {
+            let (first, by) = (2 * strip + 1 + 3 * i, f64::from(i));
+            let past = 0.005 * (by + 1.);
+            positions.extend([-past, 0., 0., 100. + past, 0., 0., 50., -10. - 0.01 * by, 5. + 0.02 * by]);
+            triangles.extend([first, first + 1, first + 2]);
+        }
+    });
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(refused.ends_with("; Repair mesh first (under Options) may close this mesh: turn it on and convert again"), "{refused}");
+}
+
 /// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
 /// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
 #[cfg(feature = "mesh-convert")]

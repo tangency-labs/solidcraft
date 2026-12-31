@@ -60,6 +60,7 @@ pub mod plugin;
 pub mod point_cloud_pick;
 pub mod product_scene;
 pub mod recovery;
+pub mod render_decals;
 pub mod render_jobs;
 pub mod render_lights;
 pub mod render_preparation;
@@ -1386,10 +1387,18 @@ pub(crate) struct SketchEntry {
 
 /// A copy of a session that evaluates commands ahead of it ([`Session::ahead`]), and the
 /// checkpoint it goes back to when one of them fails, if any ([`Session::ahead_for_batch`]), and
-/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]).
-pub struct Ahead(Session, Option<u64>, bool);
+/// whether it leaves a run of sketch moves to its last one ([`Ahead::with_moves_together`]), and
+/// which steps leave the design to the next one where the caller says so
+/// ([`Ahead::with_deferred_steps`]).
+pub struct Ahead(Session, Option<u64>, bool, Option<Vec<bool>>);
 
 impl Ahead {
+    /// Set per-step edit-deferral flags matching `commands` (two edits defer only when their
+    /// original positions in the batch plan are adjacent).
+    pub fn with_deferred_steps(mut self, deferred: Vec<bool>) -> Self {
+        self.3 = Some(deferred);
+        self
+    }
     /// What the evaluation computes, kept for the run that follows here whatever the evaluation
     /// cache drops meanwhile: hand it to [`solidcraft_doc::Model::keep`] for that run.
     pub fn kept(&self) -> Arc<solidcraft_doc::KeptResults> {
@@ -1452,10 +1461,10 @@ impl Ahead {
         step: &std::sync::atomic::AtomicUsize,
         display: bool,
     ) -> Result<(Arc<Document>, Evaluated, Vec<Value>)> {
-        let Ahead(mut copy, rollback, moves_together) = self;
+        let Ahead(mut copy, rollback, moves_together, deferred) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
-            let replies = match copy.run_in_place(commands, Some(step), moves_together) {
+            let replies = match copy.run_in_place(commands, Some(step), moves_together, deferred.as_deref()) {
                 Ok(replies) => replies,
                 Err(e) => {
                     // A batch goes back to its checkpoint when a step fails: the copy too, so the
@@ -1920,6 +1929,11 @@ enum DragProof {
     Captured,
 }
 
+/// Whether `a` and `b` have the same occurrences in the same places in their parents.
+fn same_placements(a: &Document, b: &Document) -> bool {
+    a.occurrences.iter().map(|o| (o.id, o.transform)).eq(b.occurrences.iter().map(|o| (o.id, o.transform)))
+}
+
 #[derive(Clone)]
 struct SettledJoints {
     doc: Arc<Document>,
@@ -2257,13 +2271,16 @@ pub struct Session {
     /// control request). `None` (the default for CLI / scripts / standalone sessions) waits until the
     /// check finishes or is stopped.
     import_check_wait_limit: Option<std::time::Duration>,
-    /// `timeline.edit` leaves the design to be evaluated with the edits after it
-    /// ([`Session::set_defer_edit_refreshes`]): a batch's run of edits evaluates once.
+    /// `timeline.edit`, `parameters.change`, and `timeline.delete` leave the design to be
+    /// evaluated with the edits after them ([`Session::set_defer_edit_refreshes`]): a batch's
+    /// run of edits evaluates once.
     defer_edit_refresh: bool,
     /// The features edits changed without evaluating the design (in the order edited), and
     /// whether the model is still older than the design they left.
     deferred_edits: Vec<u64>,
     deferred_dirty: bool,
+    /// With `deferred_dirty`: a run of moves of sketch points left it, not the other edits.
+    deferred_moves: bool,
     /// The mesh conversions as they were before the first of those edits, unbuilt and built
     /// ([`cmd::unbuilt_conversions`], [`cmd::built_conversions`]): what they make once the design is
     /// evaluated takes its looks by it.
@@ -2277,6 +2294,10 @@ pub struct Session {
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
     joints_settled: Option<SettledJoints>,
+    /// While a command runs on a design with welds and joints: the design as the command found it,
+    /// then as each solve in it left it, for where the parts stood before the command moved them
+    /// ([`solidcraft_doc::joints::solve_after_moves`]).
+    stood: Option<Arc<Document>>,
     /// The design and model state at which cam link tables were last refreshed.
     cam_tables_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
@@ -2331,6 +2352,8 @@ pub struct Session {
     made_bodies: MadeBodies,
     /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
     piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
+    /// The picks of a Split Body whose piece could not be told ([`cmd::split_picks::settle`]).
+    split_picks_asked: cmd::split_picks::SplitPicksAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
     placement_index_cache: std::sync::Mutex<Option<occurrences::PlacementIndex>>,
@@ -2359,6 +2382,14 @@ pub struct Session {
     contact_clear: std::sync::Arc<std::sync::Mutex<cmd::motion::contact_sweep::ClearPairs>>,
     /// Monotonic counter bumped whenever `self.doc` is mutated or replaced (#24011).
     doc_generation: u64,
+    /// The joint graph the last `joint.reach` laid out, carried on to the next one with the model
+    /// state it was laid out on ([`solidcraft_doc::joints::SharedLayout::carry`]), and the
+    /// document as that reach left it: the steps of a drag lay their design out once. Taken up
+    /// only on that very document: while a weak handle to it is held, every write through
+    /// [`Session::doc`] puts the document at another address, one that does not go through
+    /// [`Session::doc_mut`] too. Dropped by every other command, by a command that fails and by
+    /// every change made with `doc_mut`; never copied, saved or put in an undo step.
+    pub(crate) carried_layout: Option<(std::sync::Weak<Document>, solidcraft_doc::joints::CarriedLayout)>,
     /// Successful undo and redo steps, including steps that only change visibility.
     history_traversals: u64,
     /// Features copied with `timeline.copy` (pasted by `timeline.paste`).
@@ -3597,6 +3628,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             deferred_conversions: Default::default(),
             deferred_docs: Vec::new(),
             saved: doc.clone(),
@@ -3703,6 +3735,7 @@ impl Session {
             weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
             joint_issues_known: false,
@@ -3722,6 +3755,7 @@ impl Session {
             hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -3735,6 +3769,7 @@ impl Session {
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
             doc_generation: 0,
+            carried_layout: None,
             history_traversals: 0,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
@@ -3796,6 +3831,7 @@ impl Session {
             count_usage: false,
         };
         session.keep_uncaptured_drives_on_open();
+        session.stood = session.placed_by_welds_and_joints();
         // A design saved with a joint driven away from its captured value opens with its parts
         // there. Put back, they are where the timeline starts from: evaluated again, the model is
         // the design's, and its cache can be saved (#32931).
@@ -3803,6 +3839,12 @@ impl Session {
             session.model.evaluate_shared(&session.doc);
             session.sync_capture_position_state();
         }
+        // Opening solves nothing, but where that replayed a captured move of a part its joints put
+        // back, they do so now: later on, where the parts welded to it belong is no longer known.
+        if session.stood.as_ref().is_some_and(|stood| !same_placements(stood, &session.doc)) {
+            session.solve_joints();
+        }
+        session.stood = None;
         session.refresh_section_attachments();
         session.saved = session.doc.clone();
         session.assume_rows_checked();
@@ -4346,6 +4388,7 @@ impl Session {
     /// outlives it.
     fn forget_document_caches(&mut self) {
         self.doc_generation = self.doc_generation.wrapping_add(1);
+        self.carried_layout = None;
         if let Ok(mut index) = self.placement_index_cache.lock() {
             *index = None;
         }
@@ -5183,23 +5226,59 @@ impl Session {
         self.defer_edit_refresh
     }
 
-    /// An edit changed feature `id` and left the design to be evaluated later.
-    pub(crate) fn defer_edit(&mut self, id: u64) {
+    /// The first change of a run left to be evaluated later: the mesh conversions as they are now.
+    fn note_deferred_conversions(&mut self) {
         if !self.deferred_dirty {
             self.deferred_conversions = (cmd::unbuilt_conversions(self), cmd::built_conversions(self));
             self.deferred_docs.clear();
         }
+    }
+
+    /// An edit changed feature `id` and left the design to be evaluated later.
+    pub(crate) fn defer_edit(&mut self, id: u64) {
+        self.note_deferred_conversions();
         if !self.deferred_edits.contains(&id) {
             self.deferred_edits.push(id);
         }
         self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// A plain `parameters.change` changed parameters (with nothing to settle) and left
+    /// evaluation to a later step in the run.
+    pub(crate) fn defer_param_edit(&mut self) {
+        self.note_deferred_conversions();
+        self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// A `timeline.delete` removed features and left evaluation to a later step in the run. Only
+    /// where no body it removed has a shown state of its own to forget
+    /// ([`Session::has_display_of`]).
+    pub(crate) fn defer_delete(&mut self) {
+        self.note_deferred_conversions();
+        self.deferred_dirty = true;
+        self.deferred_moves = false;
+    }
+
+    /// Whether any deferred edit in the current run has not been evaluated yet.
+    pub(crate) fn deferred_dirty(&self) -> bool {
+        self.deferred_dirty
+    }
+
+    /// Forget all deferred edit bookkeeping (used after restoring a checkpoint or flushing).
+    pub(crate) fn clear_deferred_edits(&mut self) {
+        self.deferred_edits.clear();
+        self.deferred_dirty = false;
     }
 
     /// A move of sketch points changed the design and left it to be evaluated later. A move keeps
     /// the design whatever fails after it, so it leaves no feature to check
     /// ([`Session::take_deferred_edit_error`]).
     pub(crate) fn defer_sketch_move(&mut self) {
+        self.note_deferred_conversions();
         self.deferred_dirty = true;
+        self.deferred_moves = true;
     }
 
     /// Evaluate the design deferred edits left, before something reads the model.
@@ -5248,6 +5327,32 @@ impl Session {
                 doc.identification.bodies.entry((*part).clone()).or_insert(**tint);
             }
         }
+    }
+
+    /// Evaluate deferred edits before a model-reading step and surface any deferred sketch or
+    /// feature failure so a batch can restore its run checkpoint and replay step by step.
+    pub(crate) fn flush_deferred_edits_checked(&mut self) -> Result<()> {
+        if self.deferred_dirty {
+            self.flush_deferred_edits();
+            if let Some(e) = self.take_deferred_edit_error() {
+                return Err(EngineError::Other(e));
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a deferred run (or evaluate a standalone non-deferred edit): settles a
+    /// `parameters.change` edit (or refreshes the model) and checks any deferred feature edits
+    /// for errors.
+    pub(crate) fn finish_deferred_edits(&mut self, value_edit: Option<&SketchValues>) -> Result<()> {
+        match value_edit {
+            Some(before) => self.settle_value_edit(before)?,
+            None => self.refresh(),
+        }
+        if let Some(e) = self.take_deferred_edit_error() {
+            return Err(EngineError::Other(e));
+        }
+        Ok(())
     }
 
     /// After the design was evaluated: the first feature a deferred edit changed that now fails,
@@ -5587,7 +5692,13 @@ impl Session {
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
+        self.deferred_dirty = false;
         let mut solved = None;
+        // Outside a command the design is as its joints left it, until its captured moves are replayed.
+        let outside = self.stood.is_none();
+        if outside {
+            self.stood = self.placed_by_welds_and_joints();
+        }
         // A part whose joint was deleted, or that was grounded, stays where it is shown.
         let done = self.doc.starts_no_longer_needed();
         if !done.is_empty() {
@@ -5713,6 +5824,9 @@ impl Session {
                 solidcraft_doc::kernel::heals_tolerance_defects(),
             )
         });
+        if outside {
+            self.stood = None;
+        }
         solved
     }
 
@@ -5796,6 +5910,12 @@ impl Session {
         }
     }
 
+    /// The design as it is, for [`Session::stood`], when it has welds and joints; `None` in any
+    /// other, where no solve needs it.
+    fn placed_by_welds_and_joints(&self) -> Option<Arc<Document>> {
+        (!self.doc.welds.is_empty() && !self.doc.assembly.joints.is_empty()).then(|| self.doc.clone())
+    }
+
     /// Solve the joints, unless nothing they read changed since this session last solved them:
     /// the model is the one that solve read and the design is as the solve left it, including
     /// which component patterns are active. A command that refreshes on
@@ -5824,7 +5944,12 @@ impl Session {
             return None;
         }
         let generation = self.doc_generation;
-        let solved = cmd::joints::place(self);
+        // Read only where a part moved since: most solves follow an edit that moves none.
+        let stood = self.stood.as_ref().filter(|stood| !same_placements(stood, &self.doc)).map(|stood| solidcraft_doc::joints::worlds_by_id(stood));
+        let solved = cmd::joints::place(self, stood);
+        if self.stood.is_some() {
+            self.stood = Some(self.doc.clone());
+        }
         self.record_joints_placed(&solved);
         if self.doc_generation == generation
             && self.joint_issues.is_empty()
@@ -5920,6 +6045,8 @@ impl Session {
         // A deferred edit leaves the design for the last edit of its run to evaluate.
         if !self.already_refreshed() && !self.deferred_dirty {
             if visibility_restored {
+                // Brought back as it was, not moved from where this command found it.
+                self.stood = None;
                 self.refresh_as_designed();
             } else {
                 self.hold_sheet_sketches_for_edit();
@@ -6370,8 +6497,8 @@ impl Session {
                 split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
-            // the face order: it holds from now on (#29302).
-            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty)
+            // the face order: it holds from now on (#29302). So does the piece picked by a point (#45358).
+            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || solidcraft_doc::split_pick_unrecorded(f))
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
@@ -7412,18 +7539,20 @@ impl Session {
         // Before anything is evaluated or written.
         cmd::export_guard::refuse(self, spec.id, params)?;
         // Only edits run on a design deferred edits left unevaluated, and only on one left by
-        // their own kind: moves of sketch points leave no feature in `deferred_edits`.
+        // their own kind: moves of sketch points are a run of their own. Restoring a checkpoint
+        // discards them without wasting a rebuild.
         let continues_run = match spec.id {
-            "timeline.edit" => !self.deferred_dirty || !self.deferred_edits.is_empty(),
-            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty(),
+            "timeline.edit" | "parameters.change" | "timeline.delete" => !self.deferred_dirty || !self.deferred_moves,
+            "sketch.move_point" | "sketch.move_points" => self.deferred_edits.is_empty() && (!self.deferred_dirty || self.deferred_moves),
+            "edit.restore_checkpoint" => !params.get("forget").and_then(Value::as_bool).unwrap_or(false),
             _ => false,
         };
         if !continues_run {
             if self.deferred_dirty {
-                self.flush_deferred_edits();
+                self.flush_deferred_edits_checked()?;
                 self.settle_pattern_names();
             }
-            self.deferred_edits.clear();
+            self.clear_deferred_edits();
         }
         // welded parts move as one: the parts each weld's beads touch are those of the model as it
         // is before a command moves or solves parts, also with no view to build the beads (the
@@ -7450,7 +7579,11 @@ impl Session {
         if self.command_starts_edit(spec, params) {
             self.edit_entry_depth = depth.saturating_add(1);
         }
+        let outer = self.stood.take();
+        self.stood = self.placed_by_welds_and_joints();
         let result = self.execute_command(spec.id, params);
+        // A command that ran this one goes on from the design as it is now.
+        self.stood = outer.map(|_| self.doc.clone());
         self.edit_source_sketch = source;
         self.edit_entry_depth = depth;
         result.map(|value| edit_start::finished_reply(value, event.as_ref()))
@@ -7465,6 +7598,10 @@ impl Session {
     }
 
     fn execute_spec(&mut self, spec: &cmd::CommandSpec, params: &Value) -> Result<Value> {
+        // A joint graph laid out by one reach serves only the next reach, with nothing in between.
+        if spec.id != "joint.reach" {
+            self.carried_layout = None;
+        }
         // Plugin data is transient view state, so it stays out of undo snapshots.
         // Restore it for every command error, including failures after guest publication.
         let plugin_panels_before = (spec.id == "plugin.run").then(|| self.plugin_state.panels.clone());
@@ -7484,6 +7621,9 @@ impl Session {
             );
         let editing = std::mem::replace(&mut self.editing, edits);
         let result = self.run_copy_command(spec.id, params, |session| session.execute_spec_inner(spec, params));
+        if result.is_err() {
+            self.carried_layout = None;
+        }
         self.editing = editing;
         if result.is_err()
             && let Some(panels) = plugin_panels_before
@@ -7516,6 +7656,7 @@ impl Session {
             && !(self.sheet_sketching() && spec.part == cmd::Part::Sketch)
             && !(spec.id == "selection.delete" && cmd::delete::in_drawing(self, params));
         let leaves_evaluation = self.leaves_evaluation.contains(&spec.id);
+        let had_deferred = self.deferred_dirty;
         // What an import's SMLib check found since it was shown is in the model a command reads.
         self.model.settle_import_checks();
         if live.is_none() {
@@ -7543,6 +7684,7 @@ impl Session {
         // Before the first edit, while the model still is the one the design was saved with.
         if spec.undoable {
             cmd::old_sections::settle(self);
+            cmd::split_picks::settle(self);
         }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
         let mut trimmed = params.clone();
@@ -8030,6 +8172,15 @@ impl Session {
                     self.undo.push(before);
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
+                } else if had_deferred
+                    && !self.deferred_dirty
+                    && outermost
+                    && self.replacements == replacements
+                    && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+                {
+                    self.settle_pattern_names();
+                    self.pin_body_names();
+                    self.pin_dropped_link_names();
                 }
                 // An edit that changes nothing evaluates the deferred ones before it all the same
                 // (#38132 review).
@@ -8195,8 +8346,9 @@ impl Session {
         }
         // The design as the command leaves it, with what its refresh and body-name pinning stored.
         // One refused, or given the value it had, evaluated the design again and left it as it was.
+        // One a batch defers changes the design without evaluating it.
         if let Some((before, revision)) = parameters_before
-            && self.revision != revision
+            && (self.revision != revision || !Arc::ptr_eq(&before, &self.doc))
         {
             self.parameter_edits.note(&before, &self.doc);
         }
@@ -8428,6 +8580,7 @@ impl Session {
             self.checkpoints.drain(i..).next()
         };
         let Some(c) = c else { return Err(missing()) };
+        self.clear_deferred_edits();
         let before = Snapshot::of(self, "");
         let restored_form = c.form.is_some_and(|form| {
             let restored = form.is_some() || self.forms_prototype.is_some();
@@ -8599,6 +8752,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             deferred_conversions: Default::default(),
             deferred_docs: Vec::new(),
             doc: self.doc.clone(),
@@ -8710,6 +8864,7 @@ impl Session {
             weld_beads: self.weld_beads.clone(),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
+            stood: self.stood.clone(),
             cam_tables_settled: self.cam_tables_settled.clone(),
             joint_issues: self.joint_issues.clone(),
             joint_issues_known: self.joint_issues_known,
@@ -8718,6 +8873,7 @@ impl Session {
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: self.split_picks_asked.clone(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
@@ -8744,6 +8900,7 @@ impl Session {
             contact_meshes: self.contact_meshes.clone(),
             contact_clear: self.contact_clear.clone(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             copied_profiles: self.copied_profiles.clone(),
@@ -8921,6 +9078,7 @@ impl Session {
             defer_edit_refresh: false,
             deferred_edits: Vec::new(),
             deferred_dirty: false,
+            deferred_moves: false,
             deferred_conversions: Default::default(),
             deferred_docs: Vec::new(),
             doc: Arc::clone(&self.doc),
@@ -9030,12 +9188,14 @@ impl Session {
             world_cache: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
+            stood: None,
             cam_tables_settled: None,
             joint_issues: Default::default(),
             joint_issues_known: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: Default::default(),
@@ -9062,6 +9222,7 @@ impl Session {
             contact_meshes: Default::default(),
             contact_clear: Default::default(),
             doc_generation: self.doc_generation,
+            carried_layout: None,
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             copied_profiles: Default::default(),
@@ -10053,6 +10214,7 @@ impl Session {
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
         self.noted_patterns = computed.noted_patterns;
+        self.split_picks_asked = computed.split_picks_asked;
         self.sketch_by_person = computed.sketch_by_person;
         self.sheet_holds = std::mem::take(&mut computed.sheet_holds);
         self.prepared_edit_source = computed.prepared_edit_source;
@@ -10221,7 +10383,7 @@ impl Session {
         copy.redo.clone_from(&self.redo);
         copy.sketch_entry.clone_from(&self.sketch_entry);
         copy.model.keep(Some(Arc::default()));
-        Ahead(copy, None, false)
+        Ahead(copy, None, false, None)
     }
 
     /// Give this copy the checkpoints of `of` that `commands` restore or inspect, and the number of
@@ -10268,7 +10430,7 @@ impl Session {
 
     fn preview_in_place(mut self, commands: &[(String, Value)], step: Option<&std::sync::atomic::AtomicUsize>) -> Result<(Self, Vec<Value>)> {
         // A preview shows only the design the commands end with.
-        let replies = self.run_in_place(commands, step, true)?;
+        let replies = self.run_in_place(commands, step, true, None)?;
         Ok((self, replies))
     }
 
@@ -10280,6 +10442,7 @@ impl Session {
         commands: &[(String, Value)],
         step: Option<&std::sync::atomic::AtomicUsize>,
         moves_together: bool,
+        deferred: Option<&[bool]>,
     ) -> Result<Vec<Value>> {
         self.plugin_state.defer_user_settings();
         if commands.is_empty() {
@@ -10292,10 +10455,13 @@ impl Session {
             }
             // A run of edits evaluates once, as a window's batch runs it.
             let this = (id.as_str(), params);
-            let defers = commands.get(i + 1).is_some_and(|(next, next_params)| {
-                let next = (next.as_str(), next_params);
-                batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
-            });
+            let defers = match deferred {
+                Some(flags) => flags.get(i).copied().unwrap_or(false),
+                None => commands.get(i + 1).is_some_and(|(next, next_params)| {
+                    let next = (next.as_str(), next_params);
+                    batch_params::evaluate_together(this, next) && (moves_together || !batch_params::moves_together(this, next))
+                }),
+            };
             self.set_defer_edit_refreshes(defers);
             let r = self.execute(id, params);
             self.set_defer_edit_refreshes(false);
@@ -10972,6 +11138,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         materials,
         file_materials,
         kept_faces,
+        kept_pieces,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -11061,6 +11228,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *materials == b.materials
         && *file_materials == b.file_materials
         && *kept_faces == b.kept_faces
+        && *kept_pieces == b.kept_pieces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes
