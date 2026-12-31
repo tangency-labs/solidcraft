@@ -5697,6 +5697,7 @@ impl SolveApp {
         v.extend(sketch_text::highlighted(self));
         v.extend(sketch_tools::highlighted(self));
         v.extend(sketch_text_move::highlighted(self));
+        v.extend(dialogs_move::contact::highlighted(self));
         // Redefine Sketch Plane lights the face or plane the sketch is on now (#30297).
         v.extend(sketch_attachment_ui::highlighted(self));
         // A picked joint lights the faces, edges and planes it uses (#27919).
