@@ -475,7 +475,7 @@ pub enum Accessory<'a> {
         /// Names that wrap to the width instead of a name and its value on one line: for names too
         /// long to cut short (a refusal's faces).
         wrapped: bool,
-        /// The label of a [`Readout::action`] whose room each row has before Copy, with the button or
+        /// The label of a [`Readout::action`] whose room each row has after Copy, with the button or
         /// without, so that the values of several readouts line up; empty for no such room.
         room: &'a str,
         rows: Vec<Readout>,

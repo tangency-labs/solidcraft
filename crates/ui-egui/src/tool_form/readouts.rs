@@ -1,5 +1,5 @@
 //! Named values that can be copied: rows whose names, values and buttons line up, or names that wrap to
-//! the width. A row can have a button of its own before Copy.
+//! the width. A row can have a button of its own after Copy.
 use crate::ui_kit::{self, BackingTooltipExt as _};
 use egui::{Align, Layout, Rect, pos2, vec2};
 use solidcraft_theme::Tokens;
@@ -17,13 +17,15 @@ fn action_width(ui: &egui::Ui, action: &ReadoutAction) -> f32 {
     if action.icon.is_some() { Tokens::get().form_close_size } else { ui_kit::ContentWidth::button(ui, &action.label) }
 }
 
-/// The buttons at the right end of `line`: the row's own, then Copy. Whether its own was pressed.
-fn buttons(ui: &mut egui::Ui, namespace: &str, entry: &Readout, line: Rect) -> bool {
+/// The buttons of a row in `ends`, its right end: Copy beside the value, then the row's own at the edge.
+/// Whether its own was pressed.
+fn buttons(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: Rect) -> bool {
     let key = entry.key.as_str();
     let size = vec2(Tokens::get().form_close_size, Tokens::get().form_close_size);
-    let copy = Rect::from_center_size(pos2(line.right() - size.x / 2.0, line.center().y), size);
-    // Each in the place given, taking none of its own from the rows.
+    // Each in the place given, taking none of its own from the rows. Copy keeps its place in a row that
+    // has no button of its own.
     if entry.copy {
+        let copy = Rect::from_center_size(pos2(ends.left() + size.x / 2.0, ends.center().y), size);
         let mut place = ui.new_child(egui::UiBuilder::new().id_salt((key, "copy")).max_rect(copy));
         let button = ui_kit::icon_button_at(&mut place, copy, "copy", solidcraft_ui_text::tr_label("Copy"));
         crate::scenario::publish_target(&format!("{namespace}:copy:{key}"), button.rect);
@@ -32,8 +34,7 @@ fn buttons(ui: &mut egui::Ui, namespace: &str, entry: &Readout, line: Rect) -> b
         }
     }
     let Some(action) = &entry.action else { return false };
-    let right = copy.left() - Tokens::get().space_4;
-    let rect = Rect::from_min_max(pos2(right - action_width(ui, action), line.top()), pos2(right, line.bottom()));
+    let rect = ends.with_min_x(ends.right() - action_width(ui, action));
     let layout = Layout::right_to_left(Align::Center);
     let mut place = ui.new_child(egui::UiBuilder::new().id_salt((key, action.key)).max_rect(rect).layout(layout));
     let show = |ui: &mut egui::Ui| match action.icon {
@@ -189,7 +190,7 @@ fn lined_up_row(ui: &mut egui::Ui, namespace: &str, entry: &Readout, ends: f32) 
         let words = Rect::from_min_max(row.min, pos2(right, row.bottom()));
         ui.interact(words, response.id.with("whole"), egui::Sense::hover()).backing_on_hover_text_beside(row, &entry.copy_text);
     }
-    let acted = buttons(ui, namespace, entry, Rect::from_min_size(row.min, vec2(width, line)));
+    let acted = buttons(ui, namespace, entry, Rect::from_min_max(pos2(row.right() - ends, row.top()), pos2(row.right(), row.top() + line)));
     crate::scenario::publish_target(&format!("dialog:row:{name}"), row);
     // The second click of a double-click does not choose again: it would put away what the first showed.
     let clicked = response.clicked() && !response.double_clicked() && !response.triple_clicked();

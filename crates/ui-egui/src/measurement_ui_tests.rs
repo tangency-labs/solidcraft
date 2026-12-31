@@ -1816,6 +1816,12 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         assert!((got - number.as_f64().unwrap()).abs() < 1e-6, "{row}: {kept}, not {number}");
     }
     assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text == "Kept as Farthest distance 1"), "{:?}", h.app.status);
+    // Copy is beside the value and Keep after it, and Copy has one place in a row with Keep and without.
+    scroll_to(&mut h, "measure:copy:center_distance");
+    let at = |button: &str| crate::scenario::handle_at(button).unwrap().x;
+    let copy = at("measure:copy:center_distance");
+    assert!(crate::scenario::rect_of("dialog:report:center_distance").unwrap().right() < copy && copy < at("measure:keep:center_distance"));
+    assert_eq!(copy, at("measure:copy:ΔX"));
     // A round face's circumference and a pair's offsets are no values a design keeps.
     for row in ["measure_item_0_2", "ΔX", "ΔY", "ΔZ"] {
         assert!(crate::scenario::handle_at(&format!("measure:keep:{row}")).is_none(), "{row}");
