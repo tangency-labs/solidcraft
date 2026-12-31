@@ -1,0 +1,1 @@
+offset: Delete Face takes a chamfer's flat and round strips off together, its walls run on to the face they were cut from; strips picked alone go without their neighbours, which run on, meet in a mitre or end in a small flat face, and no patch is left on a round
