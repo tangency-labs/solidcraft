@@ -8123,9 +8123,9 @@ pub struct Feature {
     pub geometry_face_names: bool,
     /// The pieces of a round wall this feature leaves in one row are numbered in their order round the
     /// wall's axis (`history_names::in_wall_order`, #45240), where older builds numbered them along the
-    /// world axis they spread furthest on, which changed as the wall moved. Set on a feature that joins
-    /// or cuts when it is made; one without it (saved before then) keeps the numbers its stored
-    /// `#k` face names mean.
+    /// world axis they spread furthest on, which changed as the wall moved. Set on a feature with an
+    /// operation ([`crate::feature_operation`]), a Combine or a Hole when it is made; one without it
+    /// (saved before then) keeps the numbers its stored `#k` face names mean.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wall_pieces_in_order: bool,
     /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed

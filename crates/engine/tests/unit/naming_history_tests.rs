@@ -5048,3 +5048,55 @@ fn a_fillet_beside_a_round_cut_stays_on_its_side_when_the_cut_moves_round_a_disc
         }
     }
 }
+
+/// #45240: a cut made by a pipe, a sweep or a loft numbers the disc's wall the same way as one made by a cylinder.
+/// The cut stays at the origin and the disc moves round it; the corners are those of the test above, less the
+/// disc's shift.
+#[test]
+fn a_fillet_beside_a_swept_or_lofted_cut_stays_on_its_side_when_the_disc_moves_round_it() {
+    let cuts = [
+        ("solid.pipe", json!({"path_sketch": "Path", "path": ["w1"], "diameter": 8})),
+        ("solid.sweep", json!({"sketch": "Low", "path_sketch": "Path", "path": ["w1"]})),
+        ("solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}]})),
+    ];
+    for (command, params) in &cuts {
+        for side in [1.0, -1.0] {
+            let mut s = crate::session();
+            run(&mut s, "parameters.add", json!({"name": "a", "expression": "90 deg"}));
+            let base = json!(["-20 mm * cos(a)", "-20 mm * sin(a)", 0]);
+            run(&mut s, "solid.cylinder", json!({"base": base, "radius": 20, "height": 10, "axis": "Z", "operation": "new", "name": "Disc"}));
+            for (name, z) in [("Low", 0), ("High", 10)] {
+                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+            run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+            run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 10]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut cut = params.clone();
+            cut["operation"] = json!("cut");
+            cut["targets"] = json!(["Body1"]);
+            run(&mut s, command, cut);
+            let [x, y] = rim_corner(90.0, 4.0, side);
+            run(
+                &mut s,
+                "solid.fillet",
+                json!({"body": "Body1", "edges": [[x, y - 20.0, 5]], "radius": 0.5, "tangent_chain": false, "name": "Round"}),
+            );
+            for to in [90.0, 60.0, 0.0, -45.0] {
+                run(&mut s, "parameters.change", json!({"name": "a", "expression": format!("{to} deg")}));
+                assert_eq!((error(&s, "Round"), warning(&s, "Round")), (None, None), "{command}, side {side}, to {to}");
+                let (mx, my) = (20.0 * f64::to_radians(to).det_cos(), 20.0 * f64::to_radians(to).det_sin());
+                let rounded = [1.0, -1.0].map(|corner| {
+                    let [x, y] = rim_corner(to, 4.0, corner);
+                    // Into the disc and away from the cut, each a unit vector.
+                    let (dx, dy) = ((x - mx) / 4.0 - x / 20.0, (y - my) / 4.0 - y / 20.0);
+                    let d = dx.det_hypot(dy);
+                    !solid_at(&s, [x - mx + 0.05 * dx / d, y - my + 0.05 * dy / d, 5.0])
+                });
+                assert_eq!(rounded, [side > 0.0, side < 0.0], "{command}, side {side}, to {to}");
+            }
+        }
+    }
+}

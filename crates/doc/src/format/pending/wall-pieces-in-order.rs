@@ -1,7 +1,8 @@
 //! The pieces of a round wall that stand in one row are numbered in their order round its axis
 //! (#45240), from the gap in the wall: `F2:side#1`, `F2:side#2`. Builds before numbered them along the
 //! world axis they spread furthest on, so a boss moved round a disc took a fillet beside it to its
-//! other side. A feature that joins or cuts saves `wall_pieces_in_order: true` when it is made. No
+//! other side. A feature with an operation (join, cut and so on), a Combine or
+//! a Hole saves `wall_pieces_in_order: true` when it is made. No
 //! step is needed: a feature saved without the field (every older design) keeps the old numbers,
 //! which its stored names mean. The last release opens a design that has the field with a warning
 //! about the newer format, ignores the field, and can number two such pieces the other way round.
