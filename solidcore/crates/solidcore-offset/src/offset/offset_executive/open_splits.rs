@@ -23,9 +23,11 @@
 //! A shell refused with the pieces joined is made again with them apart
 //! (`shell_brep_simple_reporting`).
 //!
-//! A sphere read back from a record covers its own face's box only, so two halves have two half
-//! spheres, and one half lies off the other's. Where no piece's own sphere joins them, the whole
-//! sphere is tried last (solidcraft#36820).
+//! A sphere read back from a record can end a rounding short of its poles (at 89.99999999999997
+//! degrees). Two pieces of a dome split through or near the pole are not merged on it, though they
+//! are on the exact sphere. Where a wall still lacks its crossing, the pieces are given the exact
+//! sphere and tried once more, last (solidcraft#36820). A shell refused with that join is made
+//! with the pieces apart, as it was before.
 //!
 //! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
 //! and a group is tried on the surface of each of its pieces at most once, and on the whole
@@ -121,8 +123,13 @@ pub(super) fn join(
         let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
         let own = std::iter::once(met.open).chain(others);
         let tries = own.map(|on| (on, false)).chain([(met.open, true)]);
+        let lacks = !lacking(&before, &pieces).is_empty();
         for (on, whole) in tries {
             k.check_cancelled(OP)?;
+            // where the pieces hold every crossing apart, nothing asks for the exact sphere
+            if whole && !lacks {
+                continue;
+            }
             let mut trial = source.clone_standing_for_self_keeping_definitions()?;
             if !ignored(joined(k, &mut trial, open, on, whole, axis))?.unwrap_or(false) {
                 continue;
@@ -206,11 +213,10 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
 ///
 /// The pieces of a sphere can each have a seam of their own (read back from a file, or turned
 /// apart by `shell_seams`): joined so, one would end inside the face. Each is first given
-/// `face`'s sphere, and so its seam; with `whole`, that sphere all the way round, and `false`
-/// where it is one already or is no sphere ([`whole_sphere`]). The joined sphere is then placed
-/// about `axis`, the axis of
-/// the wall, which runs through its centre: with a pole beside the rim the offset's rim can pass
-/// over it.
+/// `face`'s sphere, and so its seam; with `whole`, that sphere made exact from pole to pole, and
+/// `false` where it is so already or is no sphere ([`whole_sphere`]). The joined sphere is then
+/// placed about `axis`, the axis of the wall, which runs through its centre: with a pole beside the
+/// rim the offset's rim can pass over it.
 fn joined(
     k: &mut Kernel,
     b: &mut Brep,
@@ -232,9 +238,11 @@ fn joined(
     };
     if let Some(sphere) = sphere.filter(|s| matches!(s.kind(), SurfaceKind::Sphere(_))) {
         for &f in &pieces {
+            // the exact sphere reads as equal to one a rounding short of it, and is given all the
+            // same
             let same = match b.face(f)?.surface.as_ref() {
-                Some(own) => own.approx_eq(k, &sphere)?,
-                None => false,
+                Some(own) if !whole => own.approx_eq(k, &sphere)?,
+                _ => false,
             };
             if !same {
                 turn_seam(k, b, f, sphere.clone())?;
@@ -282,9 +290,10 @@ fn joined(
     Ok(left.len() < pieces.len() && !grown)
 }
 
-/// The sphere of `face` all the way round and from pole to pole, its poles and its seam where that
-/// sphere has them; `None` where it is whole already, is no sphere, or has a procedural
-/// definition, which it keeps.
+/// The sphere of `face` made exact, all the way round and from pole to pole, its poles and its
+/// seam where that sphere has them; `None` where it is exactly so already, is no sphere, or has a
+/// procedural definition, which it keeps. No tolerance: a rounding short of a pole is what keeps
+/// two pieces from merging.
 ///
 /// # Errors
 ///
@@ -297,9 +306,8 @@ fn whole_sphere(k: &Kernel, b: &Brep, face: FaceId) -> Result<Option<Surface>> {
         return Ok(None);
     };
     let covers = surface.step_uv_domain();
-    let slack = k.tolerances.ang_tol_deg;
-    let is_whole = covers.u_interval().length() >= 360.0 - slack
-        && covers.v_interval().length() >= 180.0 - slack;
+    let (round, up) = (covers.u_interval(), covers.v_interval());
+    let is_whole = round.length() >= 360.0 && up.min() <= -90.0 && up.max() >= 90.0;
     if is_whole || surface.procedural_definition().is_some() {
         return Ok(None);
     }

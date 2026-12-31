@@ -5776,8 +5776,8 @@ fn turned_pin(r: f64, turn: f64) -> Body {
         .unwrap()
 }
 
-/// `b` read back from its record, as the app hands a body to a shell: there each face of the ball
-/// carries the part of the sphere it covers, not the whole one.
+/// `b` read back from its record, as the app hands a body to a shell: there the ball ends a
+/// rounding short of its poles.
 fn read_back(b: &Body) -> Body {
     Body::from_record(&b.to_record().unwrap().0, true)
         .unwrap()
@@ -5818,8 +5818,8 @@ fn wrong_rim(b: &Body, r: f64, t: f64, first: usize) -> Option<String> {
 /// whole one (#36820). With the wall half the radius or more the inner side meets the ball as far
 /// from the edge as its pole is. The seams of the side and of the ball and the two ends of the
 /// split cut the rim in up to four pieces, and one across from another was taken for an edge in
-/// the way: the rim was cut off flat. Read back from a record, two halves split along the ball's
-/// own seam were not joined either.
+/// the way: the rim was cut off flat. Read back from a record, the pieces of the dome were not
+/// joined at all.
 #[test]
 fn a_dome_split_upright_at_any_angle_keeps_its_rim() {
     all_fixes();
