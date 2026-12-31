@@ -67,6 +67,8 @@ pub(super) fn starter() -> Option<Arc<StartApart>> {
 /// What the build is to be told beside the design.
 #[derive(Serialize, Deserialize)]
 struct Ask {
+    /// The program that asks ([`this_program`]).
+    program: String,
     kernel: String,
     version: Option<String>,
     validation: Validation,
@@ -79,6 +81,12 @@ struct Ask {
 pub(super) enum Answer {
     Built { doc: Option<Document>, model: Model },
     Cant(Vec<Finding>),
+}
+
+/// The version of this program. An update may put another one in its place while the window still runs:
+/// the process is then the new one, which builds otherwise.
+fn this_program() -> String {
+    [env!("CARGO_PKG_VERSION"), solidcraft_io::source_commit(), solidcraft_io::evaluation_source()].join(" ")
 }
 
 fn send(to: &mut impl Write, what: u8, parts: &[&[u8]]) -> io::Result<()> {
@@ -125,6 +133,7 @@ pub(super) fn built(
     watched: &Progress,
 ) -> io::Result<Answer> {
     let ask = Ask {
+        program: this_program(),
         kernel: kernel.name().to_owned(),
         version: kernel.version(),
         validation,
@@ -193,6 +202,9 @@ pub fn answer<R: Read>(
     let ask: Ask = serde_json::from_slice(&ask)?;
     let output = Mutex::new(output);
     let say = |what: u8, parts: &[&[u8]]| send(&mut *output.lock().unwrap_or_else(PoisonError::into_inner), what, parts);
+    if ask.program != this_program() {
+        return say(NOTHING, &[b"the program was updated since the window was opened"]);
+    }
     let Some(kernel) = kernel.filter(|kernel| kernel.name() == ask.kernel && kernel.version() == ask.version) else {
         return say(NOTHING, &[b"this program has another kernel for designs"]);
     };
@@ -259,4 +271,41 @@ pub fn on_a_thread_for_tests() -> Arc<StartApart> {
         solidcraft_kernel::kernel_thread("kernel-trial-apart").spawn(move || answer(asked, said, Some(kernel), watched, drop))?;
         Ok(Apart { input: Box::new(input), output: Box::new(output), end: Arc::new(move || progress.cancel()), held: Box::new(()) })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A program put in this one's place by an update builds nothing for its window, nor does one with
+    /// another kernel for designs.
+    #[test]
+    fn another_version_of_the_program_builds_nothing() {
+        let kernel = || WorkKernel::only(Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        let answered = |program: String, version: Option<String>| {
+            let ask = Ask { program, kernel: kernel().name().to_owned(), version, validation: Validation::default(), heals: true, failing: vec![] };
+            let (mut asked, mut said) = (Vec::new(), Vec::new());
+            send(&mut asked, ASKED, &[&serde_json::to_vec(&ask).unwrap()]).unwrap();
+            let design = solidcraft_io::write_design_container_as_is(&Document::default()).unwrap();
+            send(&mut asked, DESIGN, &[&design]).unwrap();
+            answer(&asked[..], &mut said, Some(kernel()), Arc::default(), drop).unwrap();
+            let (what, why) = receive(&mut &said[..]).unwrap();
+            (what, String::from_utf8(why).unwrap())
+        };
+        let refused = |why: &str| (NOTHING, why.to_owned());
+        assert_eq!(answered("0.1.0".into(), kernel().version()), refused("the program was updated since the window was opened"));
+        assert_eq!(answered(this_program(), Some("another".into())), refused("this program has another kernel for designs"));
+        assert_eq!(answered(this_program(), kernel().version()), refused("the model can't be handed over"), "a design with no steps");
+    }
+
+    /// A length nothing was sent for is an error, and so is one no design may have.
+    #[test]
+    fn a_message_cut_short_is_an_error() {
+        let mut sent = Vec::new();
+        send(&mut sent, DESIGN, &[b"ab", b"c"]).unwrap();
+        assert_eq!(receive(&mut &sent[..]).unwrap(), (DESIGN, b"abc".to_vec()));
+        assert!(receive(&mut &sent[..sent.len() - 1]).is_err());
+        sent[1..9].fill(0xff);
+        assert!(receive(&mut &sent[..]).is_err());
+    }
 }

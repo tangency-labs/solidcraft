@@ -102,7 +102,7 @@ fn our_program(exe: &Path) -> Option<Program> {
 
 /// The other SolidCraft programs in `list` that run from `root`. `me` is this process: it, and
 /// the processes it was started by (the copy that watches it for crashes), are not counted.
-/// The crash-watch helper and the graphics test a window starts end with that window.
+/// The crash-watch helper, the graphics test and the second build a window starts end with that window.
 /// `reports` are the servers' own (solidcraft_io::at_work::read): which of them wait for a call.
 pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<Other> {
     let by_pid = |pid: u32| list.iter().find(|p| p.pid == pid);
@@ -122,7 +122,7 @@ pub fn find(list: &[Process], me: u32, root: &Path, reports: &[Report]) -> Vec<O
         let first = p.args.get(1).map(|a| a.to_string_lossy());
         match first.as_deref() {
             _ if program == Program::QuickLook => Some(Role::QuickLook),
-            Some("--crash-watch" | "--gpu-probe") => None,
+            Some("--crash-watch" | "--gpu-probe" | "--second-build") => None,
             _ if program == Program::Launcher => Some(Role::Background),
             Some("--cli") => Some(Role::Background),
             _ => Some(Role::Window),

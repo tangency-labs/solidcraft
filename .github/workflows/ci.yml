@@ -2113,7 +2113,7 @@ jobs:
       # under other spellings of its name. One command for both packages: on its own, solidcraft-io
       # resolves other dependency features and compiles 140 crates again (about 9 minutes).
       - name: Backend order, probing and hidden folders on Windows
-        run: cargo test -p solidcraft -p solidcraft-io --lib --profile ci --locked -- startup::tests gpu_probe::tests native_crash::tests native_frame::tests vfs::tests::hidden_beneath
+        run: cargo test -p solidcraft -p solidcraft-io --lib --profile ci --locked -- startup::tests gpu_probe::tests second_build::tests native_crash::tests native_frame::tests vfs::tests::hidden_beneath
       # On Windows a reset loses the reply sent before it, so only here does this test see one (#10967).
       - name: Control channel refusals on Windows
         run: cargo test -p solidcraft-control --profile ci --locked -- server::tests::a_connection_past_the_limit_reads_why

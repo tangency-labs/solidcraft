@@ -2217,6 +2217,7 @@ fn windows_machine() -> Vec<solidcraft_io::processes::Process> {
         process(10, Some(1), app, &[app], "solidcraft.exe"),
         process(11, Some(10), app, &[app], "solidcraft.exe"),
         process(12, Some(11), app, &[app, "--gpu-probe", "dx12"], "solidcraft.exe"),
+        process(13, Some(11), app, &[app, "--second-build"], "solidcraft.exe"),
         // Claude's two servers and Codex's one.
         process(20, Some(1), r"C:\Users\u\AppData\Local\AnthropicClaude\claude.exe", &["claude.exe"], "claude.exe"),
         process(21, Some(20), cli, &[cli, "mcp"], "solidcraft-cli.exe"),
