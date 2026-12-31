@@ -11,7 +11,7 @@
     "forms.pull.faces_picked": "{count} aurpegi hautatuta",
     "forms.pull.form_normal": "Formaren normala",
     "forms.pull.help": "Puntu bakoitza helburuko gorputzaren punturik hurbilenera mugitzen da, edo hautatutako norabidean (bi noranzkoetan) gorputza lehen aldiz ebakitzen duen tokira. Desplazamendu positiboak forma gorputzaren materialetik kanpo mantentzen du distantzia horretara, eta negatiboak barruan, ertzetan eta izkinetan ere; desplazamendu horrekin lekurik ez duen puntua (hutsune estuegia) dagoen lekuan geratzen da. Irismenetik urrunago dauden puntuak dauden lekuan geratzen dira.",
-    "forms.pull.invalid_offset": "Desplazamenduak -1000 eta 1000 mm arteko luzera izan behar du.",
+    "forms.pull.invalid_offset": "Desplazamenduak −1000 eta 1000 mm arteko luzera izan behar du.",
     "forms.pull.invalid_reach": "Irismenak luzera positiboa izan behar du, edo hutsik egon mugarik ez izateko.",
     "forms.pull.nearest": "Punturik hurbilena",
     "forms.pull.not_measured_form": "Puntuen arteko forma ez da neurtu: finketarik, Match edo Forma-gainazalik gabeko forma bakarrik neurtzen da.",

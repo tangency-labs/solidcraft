@@ -1,0 +1,2 @@
+| crates/engine/src/tests/fixtures/loose-cylinder.step | SolidCraft contributors | a cylinder whose wall and top stand 0.02 mm off its rim, posted in the review of #38516; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
+| crates/engine/src/tests/fixtures/loose-box.step | SolidCraft contributors | Original synthetic box with one plane 0.265 mm off its edges, published by a maintainer in pull request #38516 for its test; no user part, no third-party geometry; import test fixture | MIT OR Apache-2.0 |
