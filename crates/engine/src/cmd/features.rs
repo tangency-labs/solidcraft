@@ -6048,10 +6048,31 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
 /// every body welded to them along, in the same feature, and its reply's `note` names them.
 fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
-    let Some((p, note)) = with_welded(s, p, "moved") else { return move_bodies_as_given(s, p) };
-    let mut reply = move_bodies_as_given(s, &p)?;
-    add_note(&mut reply, &note);
+    let mut reply = match with_welded(s, p, "moved") {
+        Some((welded, note)) => {
+            let mut reply = move_bodies_as_given(s, &welded)?;
+            add_note(&mut reply, &note);
+            reply
+        }
+        None => move_bodies_as_given(s, p)?,
+    };
+    // Accepted as before, but said: a misspelt key (`to` for `translate`) reads as no movement.
+    if p.get("copy").and_then(Value::as_bool) != Some(true)
+        && ["translate", "angle", "matrix"].iter().all(|key| p.get(key).is_none_or(Value::is_null))
+    {
+        add_warning(&mut reply, "nothing moved: the call gives no `translate`, `angle` or `matrix`");
+    }
     Ok(reply)
+}
+
+/// Adds `warning` to a feature reply's `warning`, after any it has.
+fn add_warning(reply: &mut Value, warning: &str) {
+    let Some(out) = reply.as_object_mut() else { return };
+    let warning = match out.get("warning").and_then(Value::as_str) {
+        Some(had) if !had.is_empty() => format!("{had}; {warning}"),
+        _ => warning.to_owned(),
+    };
+    out.insert("warning".into(), Value::from(warning));
 }
 
 /// The bodies a `solid.move` or `solid.align` of `p` moves, by name: those `bodies` lists and
