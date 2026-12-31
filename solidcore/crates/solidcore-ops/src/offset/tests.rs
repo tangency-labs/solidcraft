@@ -5915,11 +5915,11 @@ fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
     );
 }
 
-/// A narrow bore down through the dome where it is split upright, its rim on both halves. With the
-/// halves joined the bore's rim lies on one face and the offset's loops cross, as with the dome in
-/// one piece, which is refused. The shell is then made as before the pieces were joined on an exact
-/// ball (#36820): refused for the gap along the rim, which sends it on to the bore grown on its own
-/// (`broken_pocket`), and that builds. The first refusal alone does not lead there.
+/// A narrow bore down through the dome where it is split upright, its rim on both sides of the split.
+/// With the dome's pieces joined the bore's rim lies on one face and the offset's loops cross. The
+/// shell is then made as before the pieces were joined on an exact ball (#36820): refused for the gap
+/// along the dome's rim, which sends it on to the bore grown on its own (`broken_pocket`), and that
+/// builds. The first refusal alone does not lead there.
 ///
 /// V is the body less the hollow: the bore, of radius 0.31 and its floor at z = 9, in a sleeve a
 /// wall thick that ends on the ball. Integrated over the two discs about the bore's axis.
@@ -5951,7 +5951,9 @@ fn a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart() {
     ));
     let o = order(&b);
     let open = on_the_dome(&b, &o);
-    assert_eq!(open.len(), 2);
+    // the split runs through the pole, where the ball's own seam (at 0 degrees) ends, so the seam
+    // parts the half it lies in: 0 to 46, 46 to 226 and 226 to 360 degrees
+    assert_eq!(open.len(), 3);
     shell(&b, &o, &open, -wall).unwrap();
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
