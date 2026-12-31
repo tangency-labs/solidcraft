@@ -67,7 +67,7 @@ impl KeptMethods {
         if !matches!(w.kind, Kind::ConstructAuto { .. }) {
             self.0.retain(|(id, ..)| *id != method);
             let mut extra = w.extra.clone();
-            for (i, input) in w.inputs.iter().enumerate().filter(|(_, input)| w.editing.is_some() && !input.multi && !input.items.is_empty()) {
+            for (i, _) in w.inputs.iter().enumerate().filter(|(_, input)| w.editing.is_some() && !input.multi && !input.items.is_empty()) {
                 if let Some(key) = super::stored_input_reference_key(w, i)
                     && !extra.get(key).is_some_and(fixed)
                 {
