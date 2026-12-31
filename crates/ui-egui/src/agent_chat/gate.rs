@@ -262,6 +262,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
+                | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
@@ -1426,6 +1427,7 @@ mod tests {
             "select.mode",
             "select.parallel_edges",
             "select.same_look",
+            "select.same_surface",
             "select.set",
             "select.sharp_edges",
             "tab.view.activate",
@@ -1491,6 +1493,8 @@ mod tests {
             "view.render_stage",
             "view.review",
             "view.right",
+            "view.roll_left",
+            "view.roll_right",
             "view.set_compass",
             "view.shots_strip",
             "view.spin",

@@ -3092,7 +3092,9 @@ impl Dialog {
             Kind::Section { offset, .. } => ("Distance", ValueKind::Length, offset),
             Kind::OffsetPlane { .. } if through_point => return None,
             Kind::OffsetPlane { offset } => ("Distance", ValueKind::Length, offset),
-            Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
+            Kind::PathPlane { t, .. } | Kind::Construct { command: "construct.point.along_path", t: Some(t), .. } => {
+                ("Position (0 to 1)", ValueKind::Unitless, t)
+            }
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
             // An evenly spaced pattern has no step to type: the path gives it.
@@ -7943,6 +7945,19 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
     tr!("ui.fillet_missing_edge", point = &at)
 }
 
+/// A stored fixed plane has a base even though its selection row is empty.
+fn missing_primary_pick(d: &Dialog) -> Option<&SelInput> {
+    let input = d.inputs.first()?;
+    if !input.items.is_empty() {
+        return None;
+    }
+    match d.kind {
+        Kind::Thread { .. } => Some(input),
+        Kind::OffsetPlane { .. } if !d.extra.contains_key("base") => Some(input),
+        _ => None,
+    }
+}
+
 /// Says that the window's Cut, or the cuts a Pattern, Mirror or Combine makes, leaves a closed cavity
 /// inside a body, while the cut can still be changed (#35111). A pocket stopped short of the face by
 /// mistake and one made for a magnet look the same here, so the text names both. Its feature keeps
@@ -7994,6 +8009,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
     let shown_id = egui::Id::unique("sc_dialog_refusal_shown");
     if d.error.is_none() && app.preview.error.is_none() {
         ui.data_mut(|m| m.remove::<String>(shown_id));
+        if d.pick_refused.is_none()
+            && let Some(input) = missing_primary_pick(d)
+        {
+            render_region(ui, [Field::hint("missing_pick", &pick_first(input)).target("dialog:missing_pick")]);
+        }
     }
     // A click the waiting pick field does not take: what that field is for, plainly (#10428).
     // Under the fold in a short window, a new note scrolls into view once, as a refusal does.
@@ -9720,6 +9740,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let has_ok = !matches!(d.kind, Kind::Measure { .. }) && (!matches!(d.kind, Kind::Sketch) || d.attachment.is_some());
     let valid = match &d.kind {
         Kind::Sketch => d.attachment.is_some() && apply_commands(app, &d).is_ok(),
+        _ if missing_primary_pick(&d).is_some() => false,
         // The last text is kept and the next is not placed yet: nothing to apply.
         Kind::Text(k) if k.waiting() => false,
         // Nothing picked is an answer too: OK adds no pill.
@@ -10130,6 +10151,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
+        && missing_primary_pick(&d).is_none()
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
@@ -10634,7 +10656,8 @@ pub(crate) fn keep_applied(app: &mut SolveApp, kind: Kind, extra: serde_json::Ma
 /// A new dialog starts from what the last one of its command applied. Picks and context-dependent
 /// values come from the newly constructed dialog instead.
 fn recall(app: &SolveApp, dialog: &mut Dialog) {
-    if !app.preferences.remember_dialog_values {
+    // A dialog filled from a feature shows that feature's options, not the ones last applied.
+    if !app.preferences.remember_dialog_values || REFILL.with(std::cell::Cell::get) {
         return;
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
@@ -21953,6 +21976,51 @@ mod construct_ask_tests {
             assert!(h.app.dialog.is_some(), "{id} must open a dialog, not run with empty params");
             assert!(status_error(&h.app).is_none(), "{id}: {:?}", status_error(&h.app));
         }
+    }
+
+    #[test]
+    fn thread_and_offset_plane_wait_for_the_first_pick() {
+        for command in ["solid.thread", "construct.plane.offset"] {
+            let mut h = Harness::new();
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(2);
+            assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "{command}");
+            assert!(crate::scenario::rect_of("dialog:missing_pick").is_some(), "{command}");
+            h.step(&json!({"key": "Enter"})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.as_ref().unwrap().error.is_none(), "{command}");
+            confirm(&mut h.app);
+            h.frames(2);
+            assert!(h.app.dialog.as_ref().unwrap().error.is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn thread_and_offset_plane_accept_preselection_until_cleared() {
+        for (command, point) in [("solid.thread", [10, 0, 10]), ("construct.plane.offset", [3, 0, 20])] {
+            let mut h = Harness::new();
+            cylinder(&mut h);
+            h.step(&json!({"click": {"world": point}})).unwrap();
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(2);
+            assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0), "{command}");
+            assert!(crate::scenario::rect_of("dialog:missing_pick").is_none(), "{command}");
+            h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+            h.frames(2);
+            assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "{command}");
+        }
+    }
+
+    #[test]
+    fn offset_plane_edit_accepts_a_saved_fixed_base() {
+        let mut h = Harness::new();
+        let base = json!({"origin": [0, 0, 7], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        h.app.run("construct.plane.offset", json!({"base": base, "offset": 5})).unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert!(sels(h.app.dialog.as_ref().unwrap(), 0).is_empty());
+        assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0));
     }
 
     #[test]

@@ -13,7 +13,8 @@ place it builds its bead after every feature, display only, for the Welds folder
 adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
 under Bodies, does not count in mass properties and is not exported. Most welds
 need no real body. `weld.to_bodies` (**Convert to Bodies**) makes a body of each bead: an
-ordinary one that follows neither the weld nor its parts. A weld that does not build when the design is opened, or
+ordinary one that follows neither the weld nor its parts. The welds stay, but their own beads
+are not drawn while the new bodies are there. A weld that does not build when the design is opened, or
 that never built in this session, has no bead; `weld.status` says why. A weld that
 built earlier in the session and then stops building (its part or face is gone, or
 the size does not fit) keeps its last good shape: the bead it last built stays in
@@ -30,20 +31,22 @@ the weld removes its column.
 For a weld that builds, `weld.status` lists the parts it joins as `members`: those
 picked, then with `found: true` those its bead lies on. The panel's "Joins" line
 names the same parts.
-The symbol is built from the same settings, for every weld type and groove shape.
+Every weld type and groove shape has a symbol, built from the same settings as the bead.
 
 A weld needs picks, or a `path` for a floating weld: without either it is refused.
 
-Programmatic creation runs directly:
+Programmatic creation runs directly. This fillet runs along one edge of the part `Stem`,
+where it stands on another part:
 
 ```json
 {"weld_type":"fillet","size":{"a":"3 mm"},"face":"convex","field_weld":true,
- "picks":{"line":[{"edge":[30,0,8],"body":"Web","index":4}]}}
+ "picks":{"line":[{"body":"Stem","index":11,"edge":[4,50,0]}]}}
 ```
 
-Pass that object to `weld.create`. It returns `{"id":42,"number":"W1"}`
-(the identity varies). `weld.delete` takes `{"id":42}`; both commands are
-undoable. They never open the form.
+Pass that object to `weld.create`, with a part, an edge index and a point on that edge from
+your own design. It returns `{"id":42,"number":"W1"}` (the identity varies), and `notes`
+when the builder has something to say about the bead. `weld.delete` takes `{"id":42}`; both
+commands are undoable. They never open the form.
 
 Picks on joints that do not connect, or sketch curves that do not meet, make a
 weld each, as in the panel: all of them or none, in one undo step. The reply then
@@ -66,25 +69,26 @@ The stable type ids, in order, are `fillet`, `butt`, `edge`, `plug`, `spot`,
 | Type | Size keys |
 | --- | --- |
 | fillet | a or z; Advanced: z1, z2, s (deep throat) |
-| butt | h, s (omit s for full penetration) |
+| butt | h, s (omit s for full penetration); t (plate thickness, on a sketch path only); a or z (the added fillet) |
 | edge | w; s (its weld metal thickness, from the face to the bottom of the penetration: the number its symbol gives) |
 | seam | w; Advanced: l |
 | plug | h (a curved face's crown or dip), s (depth of filling; omit s for a full plug); Advanced: e |
-| spot | d |
+| spot | d; in a row along an edge: o (distance in from the edge) with e or n |
 | stud | d; Advanced: e |
 | surfacing | t; Advanced: w |
 | tack | pitch: l, e; count: l, n; points: l |
 | interface | none: it covers the whole area where its two parts touch |
 
-At least one size is required, but for an edge weld and a plug. Default settings contain only fillet `a = 3`.
-Values are length expressions, evaluated once and stored in millimetres.
-Tack `n` is a unitless positive integer stored as a number (maximum 100000).
+With `size` left out, `weld.create` takes the type's own default size. An edge weld and a plug need none.
+Values are length expressions, stored in millimetres. A size that names a parameter follows it.
+`n` is a unitless whole number, not a length: at most 100000 for tacks, and 1 to 10000 for a row of spots.
 Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 
 `picks` groups are `line`, `groove`, `point`, `hole`, `ring`, `area`,
 `backing` (one face: the backing strip under a butt weld with a backing root) and `start`
 (for surfacing rows, size `w`: the one straight edge of the part they run along; without
-it they follow the longest edge of the face). A surfacing weld with flat faces in `area`
+it they follow the longest edge of the face; for a fillet in intermittent lengths, the one
+face at the end of the joint they start from). A surfacing weld with flat faces in `area`
 and closed contours of a sketch in `path` lies only on the part of the faces inside
 them. Each entry is either `{"point":[x,y,z]}`, or
 `{"edge":[x,y,z],"body":"Body1","index":0}` (use `face` for a face).
@@ -92,7 +96,10 @@ Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
 groove/area/backing groups and an edge in the other groups. References must
 identify existing exact topology; they are saved with their names and found again on the
-parts as those change (`weld.status`: `lost` or `ambiguous` where they are not). The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
+parts as those change (`weld.status`: `lost` or `ambiguous` where they are not). A
+`{"point":[x,y,z]}` pick names no part and stays at its coordinates.
+The `symbol` is a validated `solidcraft_feature_weld::symbol_drawing::Weld`; left out, it is
+built from the weld's settings.
 Butt keeps face, side and process even when penetration `s` is empty.
 A weld on both sides may give its other side a weld of its own in `other_side` (type, groove,
 penetration, face, blended toes and sizes; ISO 2553:2019 4.4.3 and 5.4.2): each side is built on its own, and
@@ -128,8 +135,9 @@ and **OK** form the normal pair on the right. At narrow widths the left label
 truncates without overlapping the pair. The button retains the `dialog:apply`
 automation target and its tooltip; saving a bead keeps the tool open.
 
-Butt `groove` is `square`, `v` (default), `bevel`, `u`, `j`, `y`, `hy`, `x`
-or `k`. In the cutout of a corner between bends a `partial` weld lies on the side
+Butt `groove` is `square`, `v`, `bevel`, `u`, `j`, `y`, `hy`, `x`, `k`, `uu`, `jj`,
+`flare_bevel` or `flare_v`. With `groove` left out, `weld.create` reads the shape from the
+picked plates where it can, and takes `v` otherwise. In the cutout of a corner between bends a `partial` weld lies on the side
 clicked; that side is saved with it (`corner_sides`: `inside`, `outside`, or
 `middle` where the picks tell neither), so it stays there when the part moves.
 A second one from the other side builds where both together are no deeper than
@@ -190,7 +198,8 @@ reaches into, over 0 and at most 1 (it melts through), half when left out, and
 `fusion_shape`, `straight` or `tapered`, by its process when left out; a resistance seam has
 `seam_pitch`, a length: single spots that far apart along it, one band when left out. None is on the
 symbol: it gives the size where the sheets meet (ISO 2553:2019 5.8, 5.9), read from the
-built weld, while `d` and `w` are the width on the face; `reference_plane` is `sketch`; `face` is `flat`, `convex` or
+built weld, while `d` and `w` are the width on the face; `reference_plane` is `sketch`; `face` is
+`standard` (no finish given, so the symbol shows no contour), `flat`, `convex` or
 `concave`. Butt and plug open flat; the others open convex.
 `field_weld` puts the flag on the symbol. `all_around` lays the weld round the whole foot; left out, it is set where the
 picks close on themselves. Tack is a type.

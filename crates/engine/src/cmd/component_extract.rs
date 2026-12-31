@@ -6724,11 +6724,10 @@ mod tests {
     }
 
     /// Where a round hole's seam lies is no part of the solid: the same holes drawn in a sketch
-    /// turned a quarter turn, or drilled from the other side, are the same, and a hole 2 mm off is
-    /// told apart whatever its seam.
+    /// turned a quarter turn, or drilled from the other side, are the same, and so is the plate turned
+    /// half round onto itself; a hole 2 mm off is told apart whatever its seam.
     #[test]
     fn the_seam_of_a_hole_is_no_part_of_the_solid() {
-        use crate::cmd::open_saved_model::difference;
         let holes = [[20.0, 15.0], [80.0, 45.0]];
         let body = |s: &Session| s.model.state().bodies[0].body.clone();
         let drawn = |holes: &[[f64; 2]], quarter: bool| {
@@ -6746,10 +6745,27 @@ mod tests {
             body(&s)
         };
         let plain = drawn(&holes, false);
-        let model = |b: &solidcraft_kernel::Body| ModelBody::new("Plate".into(), b.clone(), 0);
+        let apart = |a: Vec3, b: Vec3| (a.x - b.x).abs().max((a.y - b.y).abs()).max((a.z - b.z).abs());
+        // Where each round edge of a hole starts, which is where its seam meets it.
+        let starts = |b: &solidcraft_kernel::Body| -> Vec<Vec3> {
+            let edges = b.edges(0.01).unwrap();
+            let ends = edges.iter().map(|e| (e.points[0], e.points[e.points.len() - 1]));
+            ends.filter(|(first, last)| apart(*first, *last) < 1e-6).map(|(first, _)| first).collect()
+        };
         let same = |other: &solidcraft_kernel::Body| (same_solid(&plain, other).unwrap(), same_solid(other, &plain).unwrap());
-        for (what, other) in [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below)] {
-            assert!(difference(&model(&plain), Some(&model(&other))).is_some(), "{what}: its seams lie elsewhere");
+        // Where a hole's seam starts is the kernel's: from the sketch's start, or always on the same
+        // side. Half a turn about its middle puts the plate on itself, each hole in the other's
+        // place, with the seams on the opposite side whatever the kernel.
+        let turned = {
+            let mut s = Session::default();
+            plate_drawn_turned(&mut s, "Plate", &holes, false);
+            run(&mut s, "solid.move", json!({"bodies": ["Plate"], "origin": [50, 30, 0], "axis": [0, 0, 1], "angle": 180}));
+            body(&s)
+        };
+        let (here, there) = (starts(&plain), starts(&turned));
+        assert_eq!((here.len(), there.len()), (4, 4), "each hole has two round edges");
+        assert!(there.iter().all(|p| here.iter().all(|q| apart(*p, *q) > 5.0)), "half a turn: its seams lie elsewhere, {here:?} {there:?}");
+        for (what, other) in [("a quarter turn", drawn(&holes, true)), ("from the other side", from_below), ("half a turn", turned)] {
             assert_eq!(same(&other), (true, true), "{what}");
         }
         let off = [("2 mm", [[22.0, 15.0], [80.0, 45.0]]), ("evenly", [[30.0, 15.0], [70.0, 45.0]]), ("mirrored", [[80.0, 15.0], [20.0, 45.0]])];
