@@ -3319,6 +3319,31 @@ fn a_drag_cut_short_leaves_later_values_alone() {
     }
 }
 
+/// OK pressed during a drag takes the handles away while it computes. When it fails, the dialog comes
+/// back with the values it had, and the handles leave them alone until they are pressed again.
+#[test]
+fn a_drag_cut_short_by_ok_leaves_the_values_alone() {
+    let value = |h: &crate::scenario::Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Move { x, .. } => x.clone(),
+        other => panic!("not a move: {other:?}"),
+    };
+    let mut h = move_triad_fixture();
+    let grip = h.at(&json!({"gizmo": "x"})).unwrap();
+    let [to, later] = [20.0, 30.0].map(|by| h.at(&json!({"gizmo": "x", "by": [by, 0.0, 0.0]})).unwrap());
+    h.frame_with(vec![pointer_at(grip)]);
+    h.frame_with(vec![pointer_button(grip, true)]);
+    h.frame_with(vec![pointer_at(to)]);
+    assert_eq!(value(&h), "20 mm", "the drag is under way");
+    let computing = crate::apply_off_thread_tests::hold_result(&mut h, false);
+    h.frame_with(vec![]);
+    h.frame_with(vec![pointer_button(to, false)]);
+    drop(computing);
+    h.frame_with(vec![pointer_at(later)]);
+    h.frames(3);
+    assert!(h.app.applying.is_none(), "OK failed");
+    assert_eq!(value(&h), "20 mm", "the handles moved it with no press");
+}
+
 /// The same with the position shown in a chosen frame: handles that go while a frame is picked end
 /// their drag.
 #[test]

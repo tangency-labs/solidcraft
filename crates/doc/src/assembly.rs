@@ -2491,16 +2491,34 @@ pub struct CapturedMoveFrame {
     by_id: std::collections::HashMap<u64, usize>,
     before: Vec<Mat>,
     after: Vec<Mat>,
+    /// The local transforms right after the move and after the step's later moves, less those that go
+    /// along with the occurrence. `None` when no later world move inside it replays on top of it.
+    inside: Option<(Vec<Mat>, Vec<Mat>)>,
+    /// [`Self::frame`] as it is right after the move.
+    own_frame: Mat,
 }
 
 impl CapturedMoveFrame {
     /// Takes a world point of the placement at `path` from before the whole step to after it.
     /// `None` when the path names an occurrence that is gone or its placement is singular.
     pub fn carried(&self, path: &[u64]) -> Option<Mat> {
+        self.motion(path, &self.before, &self.after)
+    }
+
+    /// [`Self::frame`] for a world motion of the placement at `path`, in the moved occurrence. It
+    /// differs where a later world move of a part inside is replayed on top of this move.
+    pub fn frame_at(&self, path: &[u64]) -> Option<Mat> {
+        match &self.inside {
+            Some((from, to)) => Some(mat_mul(&self.motion(path, from, to)?, &self.own_frame)),
+            None => Some(self.frame),
+        }
+    }
+
+    fn motion(&self, path: &[u64], from: &[Mat], to: &[Mat]) -> Option<Mat> {
         let world = |transforms: &[Mat]| {
             path.iter().try_fold(IDENTITY, |m, id| self.by_id.get(id).and_then(|&idx| transforms.get(idx)).map(|t| mat_mul(&m, t)))
         };
-        Some(mat_mul(&world(&self.after)?, &mat_inverse(&world(&self.before)?)?))
+        Some(mat_mul(&world(to)?, &mat_inverse(&world(from)?)?))
     }
 }
 
@@ -2612,6 +2630,8 @@ impl Document {
         // The world delta's own frame (none for a local one) and the placement right after it.
         let mut own = IDENTITY;
         let mut after_own = IDENTITY;
+        let mut own_frame = IDENTITY;
+        let mut at_own = Vec::new();
         for (i, m) in moves.iter().enumerate() {
             self.apply_captured_move(vals, m, &mut transforms, &by_id, &first_of)?;
             if i == index {
@@ -2619,11 +2639,37 @@ impl Document {
                     own = mat_inverse(&parent(&transforms)).ok_or_else(singular)?;
                 }
                 after_own = local(&transforms);
+                own_frame = mat_mul(&parent(&transforms), &own);
+                at_own = transforms.clone();
             }
         }
+        // The components the occurrence is in: a later move of one takes everything inside along.
+        let mut around = Vec::new();
+        let mut c = occ.parent;
+        while c != 0 && around.len() < MAX_PLACEMENT_DEPTH {
+            around.push(c);
+            c = first_of.get(&c).and_then(|&idx| self.occurrences.get(idx)).map_or(0, |o| o.parent);
+        }
+        let outside = |m: &crate::CapturedOccurrenceMove| {
+            m.occurrence == target.occurrence
+                || by_id.get(&m.occurrence).and_then(|&idx| self.occurrences.get(idx)).is_some_and(|o| around.contains(&o.component))
+        };
+        // A world move inside, placed through this occurrence, stays put in the world when it turns.
+        let on_top =
+            |m: &crate::CapturedOccurrenceMove| m.space == MoveSpace::World && m.path.as_ref().is_none_or(|path| path.contains(&target.occurrence));
+        let later_moves = moves.get(index + 1..).unwrap_or_default();
+        let inside = if later_moves.iter().any(|m| !outside(m) && on_top(m)) {
+            let mut to = at_own.clone();
+            for m in later_moves.iter().filter(|m| outside(m) || on_top(m)) {
+                self.apply_captured_move(vals, m, &mut to, &by_id, &first_of)?;
+            }
+            Some((at_own, to))
+        } else {
+            None
+        };
         let later = mat_mul(&local(&transforms), &mat_inverse(&after_own).ok_or_else(singular)?);
         let frame = mat_mul(&mat_mul(&parent(&transforms), &later), &own);
-        Ok(Some(CapturedMoveFrame { frame, by_id, before, after: transforms }))
+        Ok(Some(CapturedMoveFrame { frame, by_id, before, after: transforms, inside, own_frame }))
     }
 
     /// Apply one `CapturePosition` step to `self.occurrences` atomically.

@@ -743,16 +743,26 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // While OK computes, the inputs hold what it computes: no arrow to drag, no box to type in.
     let sketch_move_id = egui::Id::unique(crate::sketch_move_ui::TRIAD_ID);
+    let cancel_triads = |ctx: &egui::Context| {
+        crate::gizmo::cancel(ctx, sketch_move_id);
+        for id in ["sc_move_triad", crate::dialogs_capture::TRIAD_ID] {
+            crate::gizmo::cancel(ctx, egui::Id::unique(id));
+        }
+    };
     if app.applying.is_some() {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
+        cancel_triads(ui.ctx());
+        // The dialog comes back when OK fails: a drag that was under way must not go on then.
+        if let Some(d) = app.dialog.as_mut() {
+            if matches!(d.kind, Kind::Move { .. }) {
+                crate::dialogs_move::end_drag(d);
+            }
+            crate::dialogs_capture::end_drag(d);
+        }
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
-        crate::gizmo::cancel(ui.ctx(), sketch_move_id);
-        for id in ["sc_move_triad", crate::dialogs_capture::TRIAD_ID] {
-            crate::gizmo::cancel(ui.ctx(), egui::Id::unique(id));
-        }
+        cancel_triads(ui.ctx());
         return;
     };
     own_box_drag(ui.ctx(), d.opened);

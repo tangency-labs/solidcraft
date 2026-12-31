@@ -46,7 +46,7 @@ fn until_applied(h: &mut Harness) {
 }
 
 /// An evaluated result held behind a channel, so widget assertions do not race the worker.
-fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
+pub(crate) fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
     let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     let (finish, done) = std::sync::mpsc::channel();
     h.app.applying = Some(crate::dialogs::Applying {

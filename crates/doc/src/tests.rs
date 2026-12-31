@@ -8325,6 +8325,25 @@ fn captured_move_frame_takes_a_world_motion_into_each_move_of_a_step() {
         assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "move {index} takes the motion");
     }
     assert!(doc.captured_move_frame(&vals, &moves, 3).unwrap().is_none());
+
+    // The outer move first: a world move of the inner part is replayed on top of it, a local one
+    // goes along with it. The frame for the inner part's path takes the motion either way.
+    for later in [
+        vec![moves[1].clone()],
+        vec![moves[0].clone()],
+        vec![moves[1].clone(), step(outer_id, MoveSpace::World, rigid(Vec3::new(3.0, 0.0, 1.0), Vec3::ZERO, Vec3::Y, 0.5))],
+    ] {
+        let mut moves = vec![moves[2].clone()];
+        moves.extend(later);
+        let step_frame = doc.captured_move_frame(&vals, &moves, 0).unwrap().unwrap();
+        for (path, at) in [(vec![outer_id], outer_at), (vec![outer_id, inner_id], inner_at)] {
+            let frame = step_frame.frame_at(&path).unwrap();
+            let in_frame = mat_mul(&mat_mul(&mat_inverse(&frame).unwrap(), &motion), &frame);
+            let mut edited = moves.clone();
+            edited[0] = step(outer_id, MoveSpace::Local, mat_mul(&in_frame, &moves[0].eval_delta(&vals).unwrap()));
+            assert!(same(&world(&edited, at), &mat_mul(&motion, &world(&moves, at))), "{path:?} takes the motion");
+        }
+    }
 }
 
 #[test]

@@ -314,6 +314,10 @@ fn placed(app: &SolveApp, d: &Dialog) -> Option<(usize, Mat, Vec3)> {
     // This runs every frame: place the box rather than every body of the earlier model.
     let st = app.session.model.state_before(feature);
     let mut bounds = Aabb3::EMPTY;
+    // A later world move of a part inside changes the frame for its bodies. When all of the bodies
+    // have one frame the handles take it; otherwise they take the move's own.
+    let mut shared: Option<Mat> = None;
+    let mut differ = false;
     for (_, source, _, at, m) in doc.body_frames_with_source(&st) {
         if !at.starts_with(&path) {
             continue;
@@ -321,6 +325,9 @@ fn placed(app: &SolveApp, d: &Dialog) -> Option<(usize, Mat, Vec3)> {
         let Some(b) = st.body(&source).map(|b| b.mesh().bounds()) else { continue };
         // Along the body's own path: the step can move a part inside this one too.
         let m = mat_mul(&step.carried(&at)?, &m);
+        let frame = step.frame_at(&at)?;
+        differ |= shared.is_some_and(|s| s.iter().flatten().zip(frame.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6));
+        shared.get_or_insert(frame);
         for x in [b.min.x, b.max.x] {
             for y in [b.min.y, b.max.y] {
                 for z in [b.min.z, b.max.z] {
@@ -329,7 +336,8 @@ fn placed(app: &SolveApp, d: &Dialog) -> Option<(usize, Mat, Vec3)> {
             }
         }
     }
-    (!bounds.is_empty()).then(|| (index, step.frame, bounds.center()))
+    let frame = shared.filter(|_| !differ).unwrap_or(step.frame);
+    (!bounds.is_empty()).then(|| (index, frame, bounds.center()))
 }
 
 /// Move/Copy's handles for the captured move chosen in the form, on its part where the feature
@@ -1407,11 +1415,11 @@ mod tests {
         assert!(shown_triad(&h).is_none());
     }
 
-    /// A drag cut short, by a field that hides the handles or by the dialog closing, ends there: the
-    /// handles that come back leave the fields alone until they are pressed again.
+    /// A drag cut short, by a field that hides the handles, by the dialog closing or by OK computing,
+    /// ends there: the handles that come back leave the fields alone until they are pressed again.
     #[test]
     fn a_drag_cut_short_leaves_later_edits_alone() {
-        for closes in [false, true] {
+        for (closes, computes) in [(false, false), (true, false), (false, true)] {
             let (mut h, o1, _) = two_part_harness();
             let cp_id = h.app.run("component.capture_position", json!({"moves": [{"occurrence": o1, "translate": [30, 0, 0]}]})).unwrap()["feature"]
                 .as_u64()
@@ -1434,14 +1442,17 @@ mod tests {
                 h.frame_with(vec![egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0))]);
             }
             assert_ne!(draft(&h, 0).y, "0 mm", "the drag is under way");
+            let computing = computes.then(|| crate::apply_off_thread_tests::hold_result(&mut h, false));
             if closes {
                 h.app.dialog = None;
                 h.app.run("timeline.roll_to", json!({"position": "end"})).unwrap();
-            } else if let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            } else if !computes && let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
                 c.moves[0].y = "?".into();
             }
             h.frame_with(vec![]);
             h.frame_with(vec![button(false)]);
+            // OK that ends with no result fails, and its dialog comes back.
+            drop(computing);
             if closes {
                 h.app.edit_feature(cp_id);
             }
@@ -1451,7 +1462,7 @@ mod tests {
             h.frame_with(vec![egui::Event::PointerMoved(to + egui::vec2(9.0, 9.0))]);
             h.frames_after_preview(3);
             assert!(shown_triad(&h).is_some());
-            assert_eq!(draft(&h, 0).y, "3 mm", "closes: {closes}");
+            assert_eq!(draft(&h, 0).y, "3 mm", "closes: {closes}, computes: {computes}");
         }
     }
 
@@ -1475,6 +1486,43 @@ mod tests {
             }
             let center = shown_triad(&h).unwrap().center;
             assert!(close(center, placed_at), "move {handles}: {center:?}");
+        }
+    }
+
+    /// The outer part's handles drag and turn what they are shown on when a part inside is moved in
+    /// world space later in the same step, which replays that move on top of the outer one.
+    #[test]
+    fn handles_move_the_part_inside_that_a_later_world_move_places() {
+        for inner_move in [json!({"translate": [100, 0, 0]}), json!({"translate": [40, 0, 0], "rotate_axis": [1, 0, 0], "angle": "90 deg"})] {
+            let mut h = Harness::new();
+            let outer = h.app.run("component.create", json!({"name": "Outer", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+            let inner = h.app.run("component.create", json!({"name": "Inner", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"})).unwrap();
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            let mut later = inner_move.clone();
+            later["occurrence"] = json!(inner);
+            later["space"] = json!("world");
+            let moves = json!([{"occurrence": outer, "translate": [10, 0, 0]}, later]);
+            let cp_id = h.app.run("component.capture_position", json!({"moves": moves})).unwrap()["feature"].as_u64().unwrap();
+            let center = |h: &Harness| h.app.session.world_state().unwrap().body("Box").unwrap().mesh().bounds().center();
+            let placed_at = center(&h);
+            look_at(&mut h, placed_at);
+            h.app.edit_feature(cp_id);
+            h.frames_after_preview(3);
+            assert!(close(shown_triad(&h).unwrap().center, placed_at), "{inner_move}");
+            turn_ring(&mut h, 2, 30.0);
+            assert!(draft(&h, 0).angle.is_some(), "the ring turned the outer part");
+            let t = shown_triad(&h).unwrap();
+            assert!(close(t.center, placed_at), "{inner_move}: turned about its centre, not to {:?}", t.center);
+            let along = t.frame[1];
+            let from = gizmo::handle_point("y", Vec3::ZERO, 0.0).unwrap();
+            pull(&mut h, from, from + along * 12.0);
+            let by = shown_triad(&h).unwrap().center - placed_at;
+            assert!(by.len() > 10.0 && close(by, along * by.dot(along)), "{inner_move}: {by:?} along the arrow {along:?}");
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.settle();
+            assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+            assert!(close(center(&h), placed_at + by), "OK keeps what the handles showed");
         }
     }
 
