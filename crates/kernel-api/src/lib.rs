@@ -127,8 +127,8 @@ pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKe
 pub use held::{Certainty, Rigor};
 pub use held::{
     ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldClosedLoftSection, HeldCurve, HeldCurveKind, HeldEdge, HeldFace,
-    HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldQueries, HeldRayPick, HeldRegion, HeldShell, HeldSplitTool,
-    HeldSurface, HeldTopology, Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
+    HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldPrismEnds, HeldQueries, HeldRayPick, HeldRegion, HeldShell,
+    HeldSplitTool, HeldSurface, HeldToNextEnd, HeldTopology, HeldWall, Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
@@ -161,7 +161,7 @@ pub use refusals::{
 pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation, SweepStation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
