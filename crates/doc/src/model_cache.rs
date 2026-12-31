@@ -698,6 +698,12 @@ impl Writer {
         if !parted.is_empty() {
             record["parted"] = json!(parted);
         }
+        // The names faces had before a projected curve was laid out anew, beside `info` as well.
+        let earlier: Vec<(usize, &std::collections::BTreeMap<String, bool>)> =
+            names.info.iter().enumerate().filter(|(_, i)| !i.earlier.is_empty()).map(|(face, i)| (face, &i.earlier)).collect();
+        if !earlier.is_empty() {
+            record["earlier"] = json!(earlier);
+        }
         self.names.push(record);
         self.names_index.insert(id, self.names.len() - 1);
         self.names.len() - 1
@@ -1438,6 +1444,12 @@ impl SavedModel {
                 let parted: Vec<(usize, std::collections::BTreeSet<String>)> = decode(parted).map_err(|_| bad("saved model: names"))?;
                 for (face, roles) in parted {
                     info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.parted = roles;
+                }
+            }
+            if let Some(earlier) = n.get("earlier") {
+                let earlier: Vec<(usize, std::collections::BTreeMap<String, bool>)> = decode(earlier).map_err(|_| bad("saved model: names"))?;
+                for (face, had) in earlier {
+                    info.get_mut(face).ok_or_else(|| bad("saved model: names"))?.earlier = had;
                 }
             }
             names.push(Arc::new(Names::new(faces, info)));
