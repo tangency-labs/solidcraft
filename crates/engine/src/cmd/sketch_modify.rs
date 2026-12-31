@@ -1014,6 +1014,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(done);
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut cuts = Vec::new();
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
@@ -1030,7 +1031,8 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
-            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &[(cut, pieces)]);
+            cuts.push((cut, pieces));
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         if model_edit {
@@ -1038,6 +1040,9 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(out.released(released))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
         _ => None,
@@ -1835,6 +1840,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
     }
     let model_edit = !s.sheet_sketching();
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut followed = Vec::new();
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let live_driven = measured_now(s);
     let ((trimmed, removed, skipped), info) = edit(s, p, cmd, false, |sk, doc| {
@@ -1856,6 +1862,7 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
             warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
+        followed = cuts;
         if model_edit {
             #[cfg(test)]
             trim_path_counts::prune();
@@ -1863,6 +1870,9 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         Ok(trims)
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &followed)?;
+    }
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
     Ok(TrimPathResult {
         trimmed,
@@ -2048,6 +2058,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let sketch = if model_edit { Some(sketch_store::target(s, p, cmd)?) } else { None };
+    let mut cuts = Vec::new();
     let (mut patterns, mut warnings) = (Vec::new(), Vec::new());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         patterns.clone_from(&sk.patterns);
@@ -2095,6 +2106,7 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
             {
                 doc.follow_split_curve(sketch, &cut, &pieces);
+                cuts.push((cut, pieces));
             }
             follow_cut(doc, watch, sk);
             if model_edit {
@@ -2228,11 +2240,15 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             && let Some(pieces) = cut_pieces(sk, &cut, &before_ids)
         {
             doc.follow_split_curve(sketch, &cut, &pieces);
-            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &[(cut, pieces)]);
+            cuts.push((cut, pieces));
+            warnings = cut_notes::notes(doc, pieces_watch.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
         Ok(ids_of(sk, &pieces))
     })?;
+    if let Some(sketch) = sketch {
+        super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
     reply(cmd, BreakResult { curves: out, sketch: info, released_patterns, warnings, created: None, follows, param_warnings: Vec::new() })

@@ -53,9 +53,6 @@ pub(crate) const FRAME: &str = "annotation.frame.add";
 /// The Annotation Plane tool's id: its ribbon button, and the command it runs for a new plane.
 pub(crate) const PLANE: &str = "annotation.plane.add";
 
-/// What the Annotation Plane tool takes: a plane or a planar face, as Create Sketch does.
-const ON: selection::Accept = selection::PLANES | selection::PLANAR_FACES;
-
 /// What Feature takes: the face, edge or size dimension a frame controls, or a datum is.
 const FEATURE: selection::Accept = selection::FACES | selection::EDGES | selection::DIMENSIONS;
 
@@ -208,7 +205,7 @@ fn start_plane(app: &SolveApp) -> (DialogKind, Vec<SelInput>) {
     let mut tool = Tool::new(Kind::Frame);
     tool.what = What::Plane;
     tool.component = component(app, &tool, &[]);
-    let mut on = SelInput::new("ui.model_gdt.plane_on", ON, false).tip("ui.model_gdt.plane_on_tip");
+    let mut on = SelInput::plane("ui.model_gdt.plane_on").tip("ui.model_gdt.plane_on_tip");
     on.items = app.session.selection.iter().filter(|s| matches!(s, Sel::Plane { .. } | Sel::Face { .. })).take(1).cloned().collect();
     (DialogKind::ModelGdt(Box::new(tool)), vec![on])
 }
