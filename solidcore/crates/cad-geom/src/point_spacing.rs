@@ -212,9 +212,8 @@ impl PointSpacing {
         let Some(split) = split else {
             for (i, e) in at.clone().zip(self.entries.get(at).unwrap_or_default()) {
                 if i != place {
-                    nearest.add(squared(std::array::from_fn(|a| {
-                        f64::from(e.p[a]) - f64::from(p[a])
-                    })));
+                    let ([x, y, z], [px, py, pz]) = (e.p.map(f64::from), p.map(f64::from));
+                    nearest.add(squared([x - px, y - py, z - pz]));
                 }
             }
             return;
@@ -301,7 +300,7 @@ mod tests {
         // In uneven parts, as threads take them.
         for start in (0..s.len()).step_by(37) {
             s.each(start..(start + 37).min(s.len()), k, |i, v| {
-                out[i as usize] = v as f32
+                out[i as usize] = v as f32;
             });
         }
         out
@@ -312,11 +311,7 @@ mod tests {
         let spacing = |(i, p): (usize, &[f32; 3])| {
             let others = points.iter().enumerate().filter(|(j, _)| *j != i);
             let mut d: Vec<f64> = others
-                .map(|(_, q)| {
-                    (0..3)
-                        .map(|a| (f64::from(q[a]) - f64::from(p[a])).powi(2))
-                        .sum::<f64>()
-                })
+                .map(|(_, q)| squared(std::array::from_fn(|a| f64::from(q[a]) - f64::from(p[a]))))
                 .collect();
             d.sort_by(f64::total_cmp);
             d.truncate(k);
