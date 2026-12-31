@@ -5242,7 +5242,7 @@ fn a_round_past_both_rims_saved_by_0_75_0_with_a_ledge_is_said_and_made_again() 
 /// #45272: `chamfers-beside-a-rounded-slope-0.78.0.sc` was saved by SolidCraft 0.78.0
 /// (`solidcraft-cli run --save`): a block with a slope that falls 0.4 a length, its two edges
 /// rounded 0.5, a slanted face that ends the slope, and that face's edges chamfered 1.3. The
-/// chamfers took 37.630 and left a second shell. They take 37.147201 off 80850.757687, both
+/// chamfers took 37.630 and left a second shell. They take 37.147178 off 80850.757687, both
 /// integrals over the planes and arcs, without the kernel (its test
 /// `chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left` has the first).
 ///
@@ -5260,7 +5260,7 @@ fn chamfers_beside_a_rounded_slope_saved_by_0_78_0_are_said_and_made_again() {
     assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.78.0 saved it");
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = volume(&mut opened);
-    assert!((rebuilt - (80_850.757_687 - 37.147_201)).abs() < 1e-4, "{rebuilt}");
+    assert!((rebuilt - (80_850.757_687 - 37.147_178)).abs() < 1e-4, "{rebuilt}");
     let state = opened.model.state();
     let body = &state.body("Part").unwrap().body;
     assert_eq!((body.shell_count(), body.face_count()), (1, 12));

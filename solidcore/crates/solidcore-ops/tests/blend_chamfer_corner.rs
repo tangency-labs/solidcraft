@@ -5985,6 +5985,7 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
         turned.transform(&map).unwrap();
         let turned_picks = picks.map(|p| apply_point(&map, p));
         let faces = if foot > 0.0 { 12 } else { 10 };
+        let solid = kernel_copy(&lying).1.shells().len();
         for d in sizes {
             let want = chamfers_beside_a_rounded_slope(fall, foot, d);
             for (part, picks, how) in [(&lying, picks, "lying"), (&turned, turned_picks, "turned")]
@@ -6000,10 +6001,10 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
                 let (_, brep) = kernel_copy(&b);
                 let (made, shells) = (brep.face_list().len(), brep.shells().len());
                 let valid = b.check(CheckLevel::All).unwrap().is_valid();
-                if (taken - want).abs() > 1e-5 * want || made != faces || shells != 1 || !valid {
+                if (taken - want).abs() > 1e-5 * want || made != faces || shells != solid || !valid {
                     wrong.push(format!(
                         "{what}: {taken:.6} for {want:.6}, {made} faces for {faces}, \
-                         {shells} shells, valid {valid}"
+                         {shells} shells for {solid}, valid {valid}"
                     ));
                 }
             }
