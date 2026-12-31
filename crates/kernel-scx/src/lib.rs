@@ -38,7 +38,7 @@ pub const NAME: &str = "scx";
 
 /// The scx release this is built with, which the workspace manifest pins (a test holds the two
 /// together).
-const RELEASE: &str = "0.5.0";
+const RELEASE: &str = "0.7.1";
 
 /// The most work one call of scx may do, in scx's units: a call that runs away ends in an error.
 const WORK_BUDGET: u64 = 1 << 30;
