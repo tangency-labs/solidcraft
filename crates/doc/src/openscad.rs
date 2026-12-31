@@ -193,9 +193,12 @@ struct Writer<'a> {
     known: BTreeMap<String, (Value, Scad)>,
     /// The parameters as the design has them: the expression of each name.
     written: BTreeMap<&'a str, &'a str>,
-    /// The parameters each variable is made of, itself among them, and those each module of code
-    /// reads, by their places in the file. A module of facets reads none: it follows nothing.
-    variables: BTreeMap<String, BTreeSet<usize>>,
+    /// The place of each variable in the file, and of those that its line names. What those name in turn
+    /// is looked up where it is asked for: kept for each, a long chain would take its square in memory.
+    variables: BTreeMap<String, usize>,
+    named: Vec<Vec<usize>>,
+    /// The parameters each module of code reads, through all it names, by their places in the file. A
+    /// module of facets reads none: it follows nothing.
     reads: BTreeMap<String, BTreeSet<usize>>,
     modules: Vec<Module>,
     /// Modules of facets, which go to the end of the file.
@@ -228,6 +231,7 @@ pub fn write_openscad(doc: &Document, model: &Model, only: &[String]) -> Result<
         known: BTreeMap::new(),
         written: doc.params.iter().map(|p| (p.name.as_str(), p.expr.as_str())).collect(),
         variables: BTreeMap::new(),
+        named: Vec::new(),
         reads: BTreeMap::new(),
         modules: Vec::new(),
         facets: Vec::new(),
@@ -597,9 +601,10 @@ impl Writer<'_> {
                 name.push('_');
             }
             let comment = p.comment.lines().next().filter(|c| !c.trim().is_empty()).map(|c| format!("  // {}", c.trim())).unwrap_or_default();
-            let mut behind = self.behind(&says.to_string());
-            behind.insert(out.len());
-            self.variables.insert(name.clone(), behind);
+            let says_so = says.to_string();
+            let named: BTreeSet<usize> = names(&says_so).filter(|(_, called)| !called).filter_map(|(w, _)| self.variables.get(w).copied()).collect();
+            self.named.push(named.into_iter().collect());
+            self.variables.insert(name.clone(), out.len());
             out.push((name.clone(), format!("{name} = {says};{comment}")));
             self.known.insert(p.name.clone(), (value, Scad::Variable(name, says.value())));
         }
@@ -628,8 +633,21 @@ impl Writer<'_> {
 
     /// The parameters that this code follows, through all it names.
     fn behind(&self, code: &str) -> BTreeSet<usize> {
-        let named: BTreeSet<(&str, bool)> = names(code).collect();
-        named.into_iter().filter_map(|(w, called)| if called { self.reads.get(w) } else { self.variables.get(w) }).flatten().copied().collect()
+        let mut found: BTreeSet<usize> = BTreeSet::new();
+        let mut next: Vec<usize> = Vec::new();
+        for (w, called) in names(code).collect::<BTreeSet<_>>() {
+            if called {
+                found.extend(self.reads.get(w).into_iter().flatten());
+            } else {
+                next.extend(self.variables.get(w));
+            }
+        }
+        while let Some(at) = next.pop() {
+            if found.insert(at) {
+                next.extend(self.named.get(at).into_iter().flatten());
+            }
+        }
+        found
     }
 
     /// Where a hole along `dir` starts, `at` now. Its depths count from the face it enters, wherever
@@ -1185,21 +1203,37 @@ impl Writer<'_> {
             } else {
                 (reach.into(), reach.into(), (2.0 * reach).into())
             };
-            // One side may end at a distance of its own: how far, and whether the other goes up. That
-            // side cuts nothing while the sketch lies outside the body, and does once it moves in.
+            // One side may end at a distance of its own: how far, and whether the other goes up, `None`
+            // where a variable may turn that. That side cuts nothing while the sketch lies outside the
+            // body, and does once it moves in.
             let own = match &extent.distance2 {
-                Some(far) if !extent.through_all2 => Some((self.length(vals, far)?, extent.direction != Direction::Negative)),
-                _ if !extent.through_all => {
-                    let far = self.length(vals, &extent.distance)?;
-                    let turned = far.value() < 0.0;
-                    Some((if turned { far.negated() } else { far }, (extent.direction == Direction::Negative) != turned))
-                }
+                Some(far) if !extent.through_all2 => Some((self.length(vals, far)?, Some(extent.direction != Direction::Negative))),
+                _ if !extent.through_all => Some(match self.length(vals, &extent.distance)? {
+                    far if far.follows() => (far, None),
+                    far => {
+                        let turned = far.value() < 0.0;
+                        (if turned { far.negated() } else { far }, Some((extent.direction == Direction::Negative) != turned))
+                    }
+                }),
                 _ => None,
             };
             both_ways = own.as_ref().map_or(extent.through_all2 || extent.direction == Direction::Symmetric, |(far, _)| goes(far));
             match own {
-                Some((far, true)) => spans.push((start.less(far.clone()), above.plus(far), [cuts, false])),
-                Some((far, false)) => spans.push((start.less(below.clone()), below.plus(far), [false, cuts])),
+                Some((far, Some(true))) => spans.push((start.less(far.clone()), above.plus(far), [cuts, false])),
+                Some((far, Some(false))) => spans.push((start.less(below.clone()), below.plus(far), [false, cuts])),
+                // Below nought the distance goes the other way, and the design turns the side through all
+                // round with it (`extent_sides`).
+                Some((far, None)) => {
+                    let (sign, end, up, down) = if extent.direction == Direction::Negative {
+                        ('>', start.clone().less(far.clone()), above.plus(far.clone()), below.clone().less(far.clone()))
+                    } else {
+                        ('<', start.clone().plus(far.clone()), above.less(far.clone()), below.clone().plus(far.clone()))
+                    };
+                    let goes_up = Scad::Binary(sign, Box::new(far), Box::new(0.0.into()));
+                    let ends = if goes_up.value() == 0.0 { [false, cuts] } else { [cuts, false] };
+                    let one = |up: Scad, down: Scad| Scad::Choice(Box::new([goes_up.clone(), up, down]));
+                    spans.push((one(end, start.less(below)), one(up, down), ends));
+                }
                 None => {
                     let up = (start.clone(), above, [cuts, false]);
                     let down = (start.clone().less(below.clone()), below.clone(), [false, cuts]);

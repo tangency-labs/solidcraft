@@ -1124,6 +1124,10 @@ fn a_length_whose_parameter_sets_more_than_it_stays_a_number() {
         run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
         let (text, _) = written(&mut s, "turned");
         assert!(text.contains("[0, 0], [40, 0], [40, 40]"), "the angle is {angle}:\n{text}");
+        // Written again after a change, the file has the corners of the design there, at 49 degrees.
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": "44 mm"}));
+        let (text, _) = written(&mut s, "turned further");
+        assert!(text.contains("[0, 0], [44, 0], [44, 50.6"), "the angle is {angle}:\n{text}");
     }
 
     let mut s = crate::session();
@@ -1138,6 +1142,9 @@ fn a_length_whose_parameter_sets_more_than_it_stays_a_number() {
     run(&mut s, "solid.extrude", json!({"sketch": "Sketch1", "distance": 5}));
     let (text, _) = written(&mut s, "slanted");
     assert!(text.contains("[0, 0], [40, 0], [70, 40]"), "{text}");
+    run(&mut s, "parameters.change", json!({"name": "wide", "expression": "44 mm"}));
+    let (text, _) = written(&mut s, "slanted further");
+    assert!(text.contains("[0, 0], [44, 0], [74, 44.8"), "{text}");
 }
 
 /// The bore of a ring is as large as a circle beside it by a constraint: it follows that circle's
@@ -1206,6 +1213,11 @@ fn a_cut_through_all_keeps_the_distance_of_its_other_side() {
         ("20", "5", "3", "4", json!({"through_all2": true, "distance": "side"})),
         ("-20", "5", "3", "4", json!({"through_all2": true, "distance": "side", "direction": "negative"})),
         ("-20", "5", "3", "4", json!({"through_all2": true, "distance": "-side"})),
+        // Past nought the first side goes the other way, and the one through all turns round with it.
+        ("5", "5", "3", "-3", json!({"through_all2": true, "distance": "side"})),
+        ("5", "5", "-3", "3", json!({"through_all2": true, "distance": "side"})),
+        ("5", "5", "3", "-3", json!({"through_all2": true, "distance": "side", "direction": "negative"})),
+        ("5", "5", "-3", "3", json!({"through_all2": true, "distance": "side", "direction": "negative"})),
     ] {
         let mut s = crate::session();
         for (name, value) in [("lift", at), ("side", side)] {
@@ -1280,6 +1292,21 @@ fn a_hole_follows_the_expressions_of_its_place() {
     let (text, reply) = written(&mut s, "corners");
     assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
     follows(&mut s, &text, &[("thick", "10", "16"), ("edge", "8", "12"), ("width", "60", "75")]);
+}
+
+/// A hole placed by the last of three parameters, each set by the one before, stays on the face of a
+/// plate as thick as the first: what a variable follows is looked up through all it names.
+#[test]
+fn a_hole_follows_the_plate_through_a_chain_of_parameters() {
+    let mut s = crate::session();
+    for (name, value) in [("thick", "10 mm"), ("middle", "thick"), ("top", "middle")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": value}));
+    }
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": "thick"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, "top"], "direction": [0, 0, -1], "diameter": 6, "depth": 4}));
+    let (text, reply) = written(&mut s, "chain");
+    assert!(!text.contains("polyhedron") && warnings(&reply).is_empty(), "{reply}\n{text}");
+    follows(&mut s, &text, &[("thick", "10", "16")]);
 }
 
 /// The long side of a flat wedge hardly moves when its height of 0.04 mm grows by a quarter, but it

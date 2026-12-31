@@ -46,7 +46,9 @@ second side is nought now and set by a parameter: the design tapers each side fr
 
 Through All goes through the bodies as large as they are now, also when a changed variable moves its
 sketch plane away from them. Where a changed variable makes a body itself longer than that, give the
-cut a distance that follows the variable.
+cut a distance that follows the variable. Where one side goes through all and the first one ends at a
+distance, a variable may turn that distance below nought: both sides turn round, as in the design. Any
+other distance of an extrusion has to keep its sign.
 
 A pattern of features or joined bodies is one loop, so its count follows its parameter too, except where
 the copies are centred on the original: those go to both sides by turns and keep their count. A pattern
