@@ -48,6 +48,7 @@ const MAX_ID: usize = 200;
 const PROFILE_KEYS: &[&str] = &[
     "arcball_orbit",
     "arcball_sensitivity",
+    "axis_orbit_keys",
     "browser_bodies_folders",
     "browser_color_tabs",
     "browser_eye_left",
@@ -99,6 +100,7 @@ const PROFILE_KEYS: &[&str] = &[
     "navigation_bar",
     "navigator_fit",
     "navigator_position",
+    "navigator_size",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",

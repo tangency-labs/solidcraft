@@ -359,6 +359,31 @@ fn a_span_pick_between_two_regions_of_the_same_curves_follows_their_order() {
     assert!((v[0] - 324.0).abs() < 1e-3, "{v:?}");
 }
 
+/// The same for a region saved with a curve in hundreds of pieces (#4126, where a design of 0.18.1
+/// had saved 786 for the wall of a shell and the wall now has 787): the order of the curves names
+/// the region however long the list is.
+#[test]
+fn a_span_pick_of_many_hundred_pieces_still_names_its_region() {
+    // By the integral of 4 - x², 9 mm² left of the wall and 5/3 mm² right of it.
+    for (point, area) in [([-1.0, 3.0], 9.0), ([1.3, 3.0], 5.0 / 3.0)] {
+        let mut s = parabola_chord_and_wall();
+        run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": point}], "distance": 3}));
+        let mut saved = saved_loop(&s);
+        let at = saved.iter().position(|id| id == "n1").expect("the conic is on both sides");
+        saved.splice(at..at, vec!["n1".to_string(); 700]);
+        let id = s.doc.features.last().unwrap().id;
+        if let Some(f) = s.doc_mut().feature_mut(id)
+            && let FeatureKind::Extrude { profiles, .. } = &mut f.kind
+        {
+            *profiles = ProfileSel::Curves { loops: vec![saved], sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
+        }
+        s.refresh();
+        assert_eq!(last_error(&s), None, "the side with {point:?}");
+        let v = exact_volumes(&s);
+        assert!(v.len() == 1 && (v[0] - 3.0 * area).abs() < 1e-3, "{v:?} for {area} mm² by 3 mm");
+    }
+}
+
 /// Of two regions bounded by the same curves, the one picked is cut by a new line: the other is
 /// now the one region those curves bound, and it is not taken for the one picked. The pick was
 /// saved span by span, and no region has those spans now: an error, not the other region.
