@@ -1075,9 +1075,11 @@ fn three_point_angle_dimension_refusals_leave_sketch_unchanged() {
 
     // A 3D sketch still rejects unsupported three-operand input without adding a constraint.
     let mut s3d = new_sketch();
+    run(&mut s3d, "sketch.options", json!({"sketch_3d": true}));
     let line3d = run(&mut s3d, "sketch.line3d", json!({"points": [[0, 0, 10], [20, 0, 10]]}));
-    let pt3d_a = line3d["created"]["points"][0].as_str().unwrap().to_owned();
-    let pt3d_b = line3d["created"]["points"][1].as_str().unwrap().to_owned();
+    let wire_id = line3d["curves"][0].as_str().unwrap();
+    let pt3d_a = format!("{wire_id}.start");
+    let pt3d_b = format!("{wire_id}.end");
     let before_3d = sketch(&s3d).wire_constraints.len();
     assert!(
         s3d.execute("sketch.dimension", &json!({"entities": [pt3d_a, "xy", pt3d_b]})).is_err(),
