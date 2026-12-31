@@ -13,7 +13,7 @@ pub fn simplify(points: &[Vec3], tol: f64, min_step: f64) -> Vec<Vec3> {
         return points.to_vec();
     }
     let turn = loop_turn(points);
-    let mut vertices = simplify_indices(points, tol, turn)
+    let mut vertices = dp_indices(points, tol, turn)
         .into_iter()
         .filter_map(|i| points.get(i).map(|&point| (i, point)))
         .peekable();
@@ -53,7 +53,7 @@ fn loop_turn(points: &[Vec3]) -> Option<usize> {
         .map(|(index, _)| index)
 }
 
-fn simplify_indices(points: &[Vec3], tol: f64, turn: Option<usize>) -> Vec<usize> {
+fn dp_indices(points: &[Vec3], tol: f64, turn: Option<usize>) -> Vec<usize> {
     let n = points.len();
     if n <= 2 || tol <= 0.0 || tol.is_nan() {
         return (0..n).collect();
@@ -93,6 +93,25 @@ fn simplify_indices(points: &[Vec3], tol: f64, turn: Option<usize>) -> Vec<usize
         .enumerate()
         .filter_map(|(index, keep)| (keep || index == 0 || index == n - 1).then_some(index))
         .collect()
+}
+
+/// Retained indices and the largest distance of a removed point to its replacement segment.
+#[must_use]
+pub fn simplify_indices(points: &[Vec3], tol: f64) -> (Vec<usize>, f64) {
+    let indices = dp_indices(points, tol, loop_turn(points));
+    let mut error = 0.0_f64;
+    for pair in indices.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let (Some(&pa), Some(&pb)) = (points.get(a), points.get(b)) else {
+            continue;
+        };
+        for p in points.iter().take(b).skip(a + 1) {
+            error = error.max(segment_point_distance(pa, pb, *p).0);
+        }
+    }
+    (indices, error)
 }
 
 #[cfg(test)]
