@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.extrude_along": "Extrude Along",
+    "ui.extrude_along_normal": "Sketch normal",
+    "ui.extrude_along_tip": "Extrude straight out of the sketch, or along a line that leans over it. The distance is measured along that line; through all and to an object end where they would straight out."
+  },
+  "ar": {
+    "ui.extrude_along": "البثق على امتداد",
+    "ui.extrude_along_normal": "عمودي على الرسم التخطيطي",
+    "ui.extrude_along_tip": "ابثق مباشرةً من الرسم التخطيطي، أو على امتداد خط مائل فوقه. تُقاس المسافة على امتداد هذا الخط، أما البثق عبر الكل وحتى كائن فينتهيان حيث ينتهيان في البثق المباشر."
+  },
+  "de": {
+    "ui.extrude_along": "Extrudieren entlang",
+    "ui.extrude_along_normal": "Skizzennormale",
+    "ui.extrude_along_tip": "Gerade aus der Skizze heraus extrudieren oder entlang einer Linie, die schräg dazu steht. Der Abstand wird entlang dieser Linie gemessen; „Alle“ und „Bis Objekt“ enden dort, wo sie auch gerade enden würden."
+  },
+  "he": {
+    "ui.extrude_along": "שיחול לאורך",
+    "ui.extrude_along_normal": "ניצב לסקיצה",
+    "ui.extrude_along_tip": "שיחול ישר מתוך הסקיצה, או לאורך קו שנטוי מעליה. המרחק נמדד לאורך הקו הזה; שיחול דרך הכול או עד עצם מסתיים היכן שהיה מסתיים בשיחול ישר."
+  },
+  "ja": {
+    "ui.extrude_along": "押し出しの向き",
+    "ui.extrude_along_normal": "スケッチの法線",
+    "ui.extrude_along_tip": "スケッチからまっすぐ、または斜めの線に沿って押し出します。距離はその線に沿って測ります。「すべて」と「オブジェクトまで」は、まっすぐ押し出したときと同じ高さで終わります。"
+  },
+  "ko": {
+    "ui.extrude_along": "돌출 방향",
+    "ui.extrude_along_normal": "스케치 법선",
+    "ui.extrude_along_tip": "스케치에서 똑바로 돌출하거나 기울어진 선을 따라 돌출합니다. 거리는 그 선을 따라 측정하며, 전체 관통과 객체까지는 똑바로 돌출할 때와 같은 높이에서 끝납니다."
+  },
+  "vi": {
+    "ui.extrude_along": "Đùn dọc theo",
+    "ui.extrude_along_normal": "Pháp tuyến bản phác thảo",
+    "ui.extrude_along_tip": "Đùn thẳng ra khỏi bản phác thảo, hoặc dọc theo một đường nghiêng so với nó. Khoảng cách được đo dọc theo đường đó; đùn xuyên tất cả và đùn đến đối tượng kết thúc ở cùng độ cao như khi đùn thẳng."
+  },
+  "zh": {
+    "ui.extrude_along": "拉伸方向",
+    "ui.extrude_along_normal": "草图法线",
+    "ui.extrude_along_tip": "从草图垂直拉伸，或沿倾斜的直线拉伸。距离沿该直线测量；“全部”和“到对象”的终点高度与垂直拉伸时相同。"
+  }
+}

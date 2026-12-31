@@ -18,6 +18,7 @@ const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
 // Only caches with drafted or separate walls need a reader that understands them. A reader
 // that sees the old format could turn the difference into permanent base features. A design
 // with both names both, so a reader that knows only one of them evaluates it again.
+// So does one with an extrude along a direction, which an older reader builds square to its sketch.
 // So does one with distances that an older reader keeps but doesn't build by (`own_distances`
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value, packed: bool) -> String {
@@ -34,8 +35,9 @@ fn model_format(records: &Value, packed: bool) -> String {
         (false, true) => "+rib-new-body",
         (false, false) => "",
     };
+    let along = if has("extrude_along_records") { "+extrude-along" } else { "" };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{version}{walls}{distances}")
+    format!("{version}{walls}{along}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";

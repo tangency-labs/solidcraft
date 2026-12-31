@@ -23,6 +23,7 @@ body. For example, a rectangle extruded 20 mm becomes a rectangular block.
 | Through All | Reaches through the target body. | Cut a hole that must stay open when the body becomes thicker. |
 | To Object | Stops at a selected target face, vertex or point. An offset can stop before or beyond that target. | Let the end follow another part of the design. |
 | Start | Starts at the sketch, at an offset from it, or from a selected object. | Leave a gap before the extrusion begins. |
+| Extrude Along | Leans the extrusion along a picked axis, straight edge or sketch line, or along typed X, Y and Z numbers, instead of straight out of the sketch. The distance is measured along that line; Through All and To Object still end at their own level. | A leaning boss or an angled hole, without a tilted sketch. |
 | Taper Angle | Slopes the side walls. | Make drafted sides; reduce the angle if the profile's narrow details cannot support it. |
 | Operation | **New Body** makes a separate piece; **Join** adds material; **Cut** removes it; **Intersect** keeps only the overlap. | Choose the intended result explicitly when the automatic preview is not what you want. |
 | Target bodies | Chooses which existing bodies take part in a join, cut or intersection. | Several bodies lie in the extrusion's path. |
@@ -66,6 +67,8 @@ is hidden again unless you showed it yourself. **Revolve** on the same menu work
   plane; Taper Angle 2 gives the second of two sides its own. A thin wall on two
   sides or a Symmetric Offset is not tapered yet. A very steep taper can also be
   refused rather than creating an invalid result.
+- **Extrude Along** needs a line at least 5° out of the sketch plane. It doesn't go with
+  a taper, a start offset, From Object or To Next yet.
 
 #### Examples and community resources
 

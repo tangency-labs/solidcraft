@@ -630,6 +630,41 @@ fn dragged_to_object_handle_edits_offset_not_dormant_distance() {
     assert!((z - 21.0).abs() < 0.1, "dragged end {z}");
 }
 
+/// #3764: along (0, 3, 4) the arrow is a quarter longer than the height it reaches, To Offset
+/// included: dragged along its line to z = 21, that is where the extrude ends.
+#[test]
+fn a_leaning_extrudes_handle_edits_its_offset_from_the_object_as_a_height() {
+    let mut h = make(json!({"to":[0,0,15],"to_offset":"2 mm","along":[0,3,4]}));
+    open(&mut h);
+    let original = extent(&h);
+    h.step(&json!({"drag":[{"handle":"arrow"},{"world":[5,20.75,21]}],"ctrl":true})).unwrap();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(extent(&h).distance, original.distance);
+    let state = h.app.session.world_state().unwrap();
+    let z = state.body("Main").unwrap().mesh().bounds().max.z;
+    assert!((z - 21.0).abs() < 0.1, "dragged end {z}");
+}
+
+/// #3764: the box by the arrow holds the taper after its handle was grabbed. A leaning extrude has
+/// no taper, so there it holds the distance again.
+#[test]
+fn a_leaning_extrudes_box_holds_its_distance_after_the_taper_was_edited() {
+    use crate::dialogs::Kind;
+    let mut h = make(json!({"distance":"10 mm"}));
+    open(&mut h);
+    let opened = h.app.dialog.as_ref().unwrap().opened;
+    h.ctx.data_mut(|m| m.insert_temp(crate::canvas::taper_box_id(opened), true));
+    let Kind::Extrude { along, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude dialog") };
+    *along = 2;
+    h.frames(4);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"30 mm"})).unwrap();
+    let Kind::Extrude { distance, taper, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("extrude dialog") };
+    assert_eq!(distance, "30 mm");
+    assert_ne!(taper, "30 mm");
+}
+
 #[test]
 fn referenced_offset_recomputes_after_edit_and_save_reopen() {
     let mut h = Harness::new();

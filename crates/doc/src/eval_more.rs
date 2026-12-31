@@ -812,7 +812,7 @@ fn walls_before_fitting(
         }
         let direction = match seed_direction {
             Some(dir) => dir,
-            None => rib_direction(doc, vals, st, f.component, growth)?,
+            None => rib_direction(doc, vals, st, f.component, growth, "rib")?,
         };
         // A pattern or mirror copies the direction as well as the run. Resolve the
         // original reference once, before applying the placement to that vector.
@@ -888,11 +888,12 @@ pub(super) fn rib_direction(
     st: &ModelState,
     component: u64,
     growth: &crate::RibGrowth,
+    what: &str,
 ) -> Result<Vec3> {
     use crate::construct::{GeoRef, straight_direction};
     let line = match growth {
         crate::RibGrowth::Vector { dir } => {
-            return crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid("the rib growth vector must be nonzero".into()));
+            return crate::unit_direction(dir.0).ok_or_else(|| DocError::Invalid(format!("the {what} growth vector must be nonzero")));
         }
         crate::RibGrowth::Reference { line } => &line.0,
     };
@@ -905,11 +906,105 @@ pub(super) fn rib_direction(
             let axis = straight_direction(doc, vals, st, line)?;
             kernel::affine::line_in_frame(&doc.component_transform(component), [0.; 3], axis.into())
                 .map(|(_, d)| d.into())
-                .map_err(|_| DocError::Invalid("the rib's component frame is invalid".into()))
+                .map_err(|_| DocError::Invalid(format!("the {what}'s component frame is invalid")))
         }
-        _ => return Err(DocError::Invalid("pick a straight edge, sketch line or axis for the rib direction".into())),
+        _ => return Err(DocError::Invalid(format!("pick a straight edge, sketch line or axis for the {what} direction"))),
     };
-    resolved.map_err(|e| DocError::Invalid(format!("reselect the rib direction: {e}")))
+    resolved.map_err(|e| DocError::Invalid(format!("reselect the {what} direction: {e}")))
+}
+
+/// The map that leans a straight extrude of `plane` along its direction ([`crate::Extent::along`]);
+/// `None` for one along the normal, also one whose direction is the normal. Refused with the
+/// options that need the straight tool.
+pub(super) fn extrude_lean(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    extent: &crate::Extent,
+    plane: &Plane,
+) -> Result<Option<crate::Mat>> {
+    use cad_geom::extrude::{LeanMeasure, leaning_map};
+    let Some(along) = &extent.along else { return Ok(None) };
+    let nonzero = |e: &Option<crate::Expr>, kind: Kind| e.as_deref().map(|e| val(vals, e, kind)).transpose().map(|v| v.is_some_and(|v| v != 0.0));
+    let with = if nonzero(&extent.taper, Kind::Angle)? || nonzero(&extent.taper2, Kind::Angle)? {
+        Some("a taper")
+    } else if extent.to_next {
+        Some("To Next")
+    } else if extent.from.is_some() {
+        Some("From Object")
+    } else if nonzero(&extent.start_offset, Kind::Length)? {
+        Some("a start offset")
+    } else {
+        None
+    };
+    if let Some(with) = with {
+        return Err(DocError::Invalid(format!("not supported yet: an extrude in a direction with {with}")));
+    }
+    let level = extent.through_all || extent.to.is_some();
+    if extent.distance2.is_some() && level != (extent.through_all2 || extent.to2.is_some()) {
+        return Err(DocError::Invalid(
+            "not supported yet: an extrude in a direction with one side by a distance and the other through all or to an object".into(),
+        ));
+    }
+    let shown = targets_as_shown(st, f, &["*".to_string()])?;
+    let direction = rib_direction(doc, vals, &shown, f.component, along, "extrude")?;
+    let measure = if level { LeanMeasure::Level } else { LeanMeasure::Along };
+    let map = leaning_map(plane, direction, measure).ok_or_else(|| {
+        DocError::Invalid("the extrude direction runs along the sketch plane, or within 5° of it: pick one that leaves the plane".into())
+    })?;
+    Ok((!crate::is_identity(&map)).then_some(map))
+}
+
+/// The extrude `f` without its direction where that is the sketch's own normal: what reads an
+/// extrude as square to its sketch then takes it as one. `None` for any other feature.
+pub(super) fn straightened(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Option<Feature> {
+    let FeatureKind::Extrude { sketch, extent, .. } = &f.kind else { return None };
+    extent.along.as_ref()?;
+    let seen = super::constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch").ok()?, f).ok()?;
+    // (one refused with its direction is refused when its tools are made)
+    if extrude_lean(doc, vals, st, f, extent, &seen.plane).ok()?.is_some() {
+        return None;
+    }
+    let mut straight = f.clone();
+    if let FeatureKind::Extrude { extent, .. } = &mut straight.kind {
+        extent.along = None;
+    }
+    Some(straight)
+}
+
+/// Which way, and how far for each unit of its distance, an extrude along `along` goes from a
+/// plane with the unit `normal`: `level` where its ends are levels (through all, to an object)
+/// rather than lengths. `along`, `normal` and the answer are in the frame of `component`; `st` is
+/// the model as evaluated, each component's part in its own frame. `None` where the line can't be
+/// found or runs along the plane.
+pub fn extrude_step(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    component: u64,
+    along: &crate::RibGrowth,
+    normal: Vec3,
+    level: bool,
+) -> Option<Vec3> {
+    use cad_geom::extrude::{LeanMeasure, leaning_step};
+    // An edge is read on its body where `component` sees it. Sketch lines and axes are brought into
+    // that frame by [`rib_direction`] itself.
+    let on_edge = matches!(along, crate::RibGrowth::Reference { line } if matches!(line.0, crate::construct::GeoRef::Edge { .. }));
+    let seen = if on_edge { state_in_frame(doc, st, component).ok()? } else { std::borrow::Cow::Borrowed(st) };
+    let direction = rib_direction(doc, vals, &seen, component, along, "extrude").ok()?;
+    leaning_step(normal, direction, if level { LeanMeasure::Level } else { LeanMeasure::Along })
+}
+
+/// A straight extrude's tool leaned by `map`. Its faces stay the ones it had, in their order, so
+/// they keep their names; what a straight extrude certifies of them goes. The lean is kept as the
+/// motion from where the sides were built, so a side made from several sketch lines is named by the
+/// line it stands on where it is picked.
+pub(super) fn leaning_tool(feature: u64, sketch: u64, tool: Traced, map: &crate::Mat) -> Result<Traced> {
+    let body = kernel::transform_matrix(&tool.body, *map)?;
+    let none = vec![None; body.face_count()];
+    let body = body.with_extrude_certificates(feature, sketch, &none)?.with_extrude_cap_certificates(feature, sketch, &vec![None; none.len()])?;
+    Ok(Traced { body, lineage: tool.lineage, recipe: None }.placed_by(map))
 }
 
 /// Run a straight wall past the supports and keep the portion from the sketch to
@@ -5093,8 +5188,8 @@ impl ExtrudeCut {
     }
 }
 
-/// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered
-/// extrude or a missing sketch. `moved` gives the profile its Profile Offset made of the drawn
+/// The sketch plane, regions and text of `f`'s extrude; None for any other feature, a tapered or
+/// leaning extrude or a missing sketch. `moved` gives the profile its Profile Offset made of the drawn
 /// regions it is handed.
 fn extrude_cut(
     vals: &BTreeMap<String, Value>,
@@ -5104,7 +5199,8 @@ fn extrude_cut(
 ) -> Result<Option<ExtrudeCut>> {
     let FeatureKind::Extrude { sketch, profiles, operation, extent, thin, .. } = &f.kind else { return Ok(None) };
     // A thin extrude's wall follows open curves, which have no closed profile to read here: the generic path takes it.
-    if thin.is_some() {
+    // One that leans in a direction is no prism square to its sketch.
+    if thin.is_some() || extent.along.is_some() {
         return Ok(None);
     }
     if extent.taper.as_deref().map(|e| val(vals, e, Kind::Angle)).transpose()?.is_some_and(|t| t != 0.0)

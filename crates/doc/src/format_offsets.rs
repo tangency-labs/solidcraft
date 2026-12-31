@@ -462,6 +462,7 @@ mod tests {
                             to_snapped_face: false,
                             to_guessed_end: false,
                             to_next: false,
+                            along: None,
                             profile_offset: None,
                         },
                         operation: crate::Operation::NewBody,
