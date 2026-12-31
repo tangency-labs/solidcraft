@@ -3623,11 +3623,11 @@ fn a_chamfer_round_a_spline_rim_with_a_corner_never_fills_a_hole_opposite_it() {
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.spline.control_point", json!({"sketch": "S", "points": points}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "P"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 10, "operation": "new", "body_name": "Block"}));
     run(
         &mut s,
         "solid.cylinder",
-        json!({"base": [-20.134709, 0.15348, 5], "radius": 0.2, "height": 9, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]}),
+        json!({"base": [-20.134709, 0.15348, 5], "radius": 0.2, "height": 9, "axis": [0, 0, 1], "operation": "cut", "targets": ["Block"]}),
     );
     let before = volume(&mut s);
     let made = s.execute("solid.chamfer", &json!({"edges": [[-15.935128, 15.1264328, 10]], "distance": 1}));
