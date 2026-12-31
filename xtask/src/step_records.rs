@@ -171,6 +171,11 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
     ),
     ("crates/kernel-solidcore/src/step_in/pmi/review.rs", &[], "shows the text of drawn annotations on request, and brings nothing into the design"),
     ("crates/kernel-solidcore/src/step_in/tasks.rs", &[], "lists work instructions, and what they refer to, in the import's reply only"),
+    (
+        "solidcore/crates/solidcore-step/src/drawing.rs",
+        &[],
+        "counts the drawn annotations for the import's message and lists them on request, and brings nothing into the design",
+    ),
     ("solidcore/crates/solidcore-step/src/read.rs:Reader::read_curve", &["offset_curve_3d"], "read, then refused as an edge's curve"),
     ("solidcore/crates/solidcore-step/src/topology.rs:map_edge", &["offset_curve_3d"], "the message that refuses it"),
 ];
