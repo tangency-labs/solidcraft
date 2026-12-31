@@ -6116,6 +6116,7 @@ ENDSEC;END-ISO",
         doc.add_feature(
             FeatureKind::Torus {
                 center: point_expr(Vec3::new(0.0, 80.0, 0.0)),
+                axis: solidcraft_doc::dir_expr(Vec3::Z),
                 major: "12".into(),
                 minor: "3".into(),
                 operation: Operation::NewBody,

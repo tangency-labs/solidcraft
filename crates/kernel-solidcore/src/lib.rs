@@ -41,7 +41,7 @@ pub use blend::{
 };
 /// solidcore's primitives, made by solidcore: the router's (`crates/kernel`) ask a registered
 /// kernel first.
-pub use build::{box_solid, cylinder, sphere, torus, wedge};
+pub use build::{box_solid, cylinder, sphere, stand_torus, torus, wedge};
 /// solidcore's extrusions and revolutions, made by solidcore: the router's (`crates/kernel`) ask
 /// a registered kernel first.
 pub use build::{

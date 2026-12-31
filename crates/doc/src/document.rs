@@ -2011,6 +2011,12 @@ pub enum FeatureKind {
         #[serde(with = "point_expr")]
         #[walk(placement)]
         center: PointExpr,
+        /// What the ring goes round, as a Cylinder's `axis`: a torus moved into a turned
+        /// component keeps its place by it (#37841). Left out of the file along Z, as every
+        /// design saved without it is built.
+        #[serde(with = "point_expr", default = "z_axis_expr", skip_serializing_if = "is_z_axis")]
+        #[walk(direction)]
+        axis: DirExpr,
         #[walk(length = "Major radius")]
         major: Expr,
         #[walk(length = "Minor radius")]
@@ -6977,6 +6983,10 @@ pub fn unit_direction(v: Vec3) -> Option<Vec3> {
 
 fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
+}
+
+fn is_z_axis(axis: &DirExpr) -> bool {
+    *axis == z_axis_expr()
 }
 
 fn origin_point_expr() -> PointExpr {
