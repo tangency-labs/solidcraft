@@ -62,7 +62,7 @@ impl Kinds {
     fn takes(self, kind: SnapKind) -> bool {
         match kind {
             SnapKind::Centre | SnapKind::FaceCentre => self.centres,
-            SnapKind::Middle => self.middles,
+            SnapKind::Middle | SnapKind::AxisMiddle => self.middles,
             SnapKind::End | SnapKind::Vertex => self.corners,
         }
     }

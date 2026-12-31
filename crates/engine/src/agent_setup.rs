@@ -105,8 +105,21 @@ struct Target {
 }
 
 /// The names `--client` takes.
-pub const CLIENTS: &[&str] =
-    &["opencode", "claude-desktop", "claude-code", "cursor", "codex", "gemini", "copilot", "windsurf", "zed", "vscode", "muse", "atomcode"];
+pub const CLIENTS: &[&str] = &[
+    "opencode",
+    "claude-desktop",
+    "claude-code",
+    "cursor",
+    "codex",
+    "gemini",
+    "copilot",
+    "windsurf",
+    "zed",
+    "vscode",
+    "muse",
+    "atomcode",
+    "antigravity",
+];
 
 /// The command that starts the Flatpak's CLI from outside its sandbox, where `/app` does not exist.
 const FLATPAK: &str = "flatpak";
@@ -298,6 +311,13 @@ fn detect(env: &Env, only: Option<&str>) -> Vec<Target> {
     }
     if want("atomcode") {
         add(&mut v, "atomcode", env.atomcode_home.clone().or_else(|| env.in_home(".atomcode")), "mcp.json", Shape::AtomCode);
+    }
+    if want("antigravity") {
+        // Current Antigravity keeps global settings in `~/.gemini/config/mcp_config.json`;
+        // older installs used `~/.gemini/antigravity/mcp_config.json` (often symlinked to the
+        // new file after migration). Prefer `.gemini/config` so migrated installs get one target.
+        let dir = env.in_home(".gemini/config").filter(|d| d.is_dir()).or_else(|| env.in_home(".gemini/antigravity"));
+        add(&mut v, "antigravity", dir, "mcp_config.json", Shape::McpServers);
     }
     v
 }
@@ -1303,6 +1323,49 @@ mod tests {
             assert_eq!(edit_json(&mut t, Shape::AtomCode, EXE, true, Mode::Remove).unwrap(), [("solidcraft", Change::Removed)]);
             assert_eq!(t, src);
         }
+    }
+
+    #[test]
+    fn antigravity_is_found_in_its_config_folder() {
+        let h = config_dir("antigravity");
+        std::fs::create_dir_all(h.join(".gemini")).unwrap();
+        let env =
+            Env { home: Some(h.clone()), appdata: None, local_appdata: None, xdg_config: Some(h.join("xdg")), codex_home: None, atomcode_home: None };
+        // Gemini CLI's folder alone does not detect Antigravity.
+        assert!(detect(&env, Some("antigravity")).is_empty());
+
+        // Legacy `~/.gemini/antigravity` alone is detected, written, and removed cleanly.
+        let legacy = h.join(".gemini/antigravity");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let legacy_file = legacy.join("mcp_config.json");
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&legacy_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {}}));
+
+        // When both `~/.gemini/config` and `~/.gemini/antigravity` exist, only `~/.gemini/config` is targeted.
+        let current = h.join(".gemini/config");
+        std::fs::create_dir_all(&current).unwrap();
+        let current_file = current.join("mcp_config.json");
+        let existing = json!({"mcpServers": {"other": {"command": "o"}}});
+        std::fs::write(&current_file, serde_json::to_string_pretty(&existing).unwrap()).unwrap();
+
+        let targets = detect(&env, Some("antigravity"));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].file, current_file);
+
+        assert_eq!(quiet(&env, EXE, false).added, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, json!({"mcpServers": {"other": {"command": "o"}, "solidcraft": {"command": EXE, "args": ["mcp"]}}}));
+        // A second run changes nothing and names nobody.
+        assert_eq!(quiet(&env, EXE, false), Quiet::default());
+        // Removal removes `solidcraft` while keeping `"other"`.
+        assert_eq!(quiet(&env, EXE, true).removed, ["gemini", "antigravity"]);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&current_file).unwrap()).unwrap();
+        assert_eq!(v, existing);
+        let _ = std::fs::remove_dir_all(&h);
     }
 
     #[test]

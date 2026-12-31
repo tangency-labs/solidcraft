@@ -42,6 +42,7 @@ mod opaque_overdraw_measurement;
 mod pass_times;
 pub use pass_times::PassTimes;
 mod product_highlights;
+mod slope_bias;
 #[cfg(not(target_arch = "wasm32"))]
 pub use msaa_check::MsaaCheck;
 
@@ -1773,6 +1774,10 @@ pub struct Frame {
     pub slot: SceneSlot,
     pub sketch_key: u64,
     pub sketch_slot: SceneSlot,
+    /// The ground or sketch grid ([`GpuScene::under`] alone), a scene of its own: it follows the
+    /// view exactly, also while the sketch scene is kept.
+    pub grid_key: u64,
+    pub grid_slot: SceneSlot,
     /// The highlight scene and its key.
     pub hl_key: u64,
     pub hl_slot: SceneSlot,
@@ -3819,6 +3824,7 @@ struct Cut {
 
 /// The viewport's pipelines and the scenes uploaded to one device, for one kind of target.
 pub struct Renderer {
+    slope_bias: slope_bias::Pipelines,
     /// Lazily created depth-only pipelines for feedback over a live product image.
     product_depth: Option<product_highlights::DepthPipelines>,
     /// Why the last `prepare` could not upload a scene (the device refused a buffer), if so.
@@ -4028,6 +4034,7 @@ struct Picture {
     moving: Batches,
     moving_on: bool,
     sketch: Batches,
+    grid: Batches,
     highlight: Batches,
     ground_ao_key: Option<(u64, u64, bool, u32, bool)>,
     /// The frame's own ground ([`Frame::ground`]) the receiver was last built for.
@@ -4616,6 +4623,8 @@ impl Renderer {
                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(motions.view()) },
             ],
         });
+        let slope_bias = slope_bias::Pipelines::default();
+        let create_pipeline = |desc: &wgpu::RenderPipelineDescriptor<'_>| slope_bias.create(device, desc);
         let reversed = t.reversed_depth();
         let gain = slope_gain(device.adapter_info().backend);
         let depth = |compare: wgpu::CompareFunction, write: bool| -> Option<wgpu::DepthStencilState> {
@@ -4649,7 +4658,7 @@ impl Renderer {
                         blend: Option<wgpu::BlendState>| {
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), buffers: &[Some(buf)], compilation_options: push_options(&push) },
@@ -4671,7 +4680,7 @@ impl Renderer {
         let glass = |label: &str, cull: wgpu::Face| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4698,7 +4707,7 @@ impl Renderer {
         let see_through = |label: &str, source: TriSource, cull: Option<wgpu::Face>| {
             let (ds, push) = see_through_depth();
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
                 vertex: wgpu::VertexState {
@@ -4748,7 +4757,7 @@ impl Renderer {
         });
         const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
                 layout: Some(&image_layout),
                 vertex: wgpu::VertexState {
@@ -4795,7 +4804,7 @@ impl Renderer {
             immediate_size: 0,
         });
         let ground_ao = || {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ground_ao"),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4825,7 +4834,7 @@ impl Renderer {
             let fs = source.fragment(fs);
             let (ds, push) = split_push(ds);
             let push = face_push(push);
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&solid_layout),
                 vertex: wgpu::VertexState {
@@ -4953,7 +4962,7 @@ impl Renderer {
         // The frame is premultiplied (drawn over transparent black), so it goes over the
         // viewport's background premultiplied; the viewport's depth is left as it is.
         let blit = |entry: &str, samples: u32, depth_stencil: Option<wgpu::DepthStencilState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            create_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_ssaa"),
                 layout: Some(&ss_layout),
                 vertex: wgpu::VertexState { module: &ss_module, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
@@ -4983,7 +4992,7 @@ impl Renderer {
                 blit("fs", 1, None),
             )
         };
-        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples);
+        let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples, &slope_bias);
         let resets = || (window.reversed_depth().then(|| depth_reset_pipeline(device, window)).flatten(), stencil_set_pipeline(device, t));
         let opaque = || pushed(wgpu::CompareFunction::Less, true, FACE_BIAS);
         // One job per fragment shader, the costly part: wgpu compiles a shader for the first
@@ -5059,7 +5068,7 @@ impl Renderer {
             (
                 pipeline("sc_pbr", "vs_pbr", "fs_pbr", pbr_layout(), opaque(), None),
                 pipeline("sc_pbr_palette", "vs_pbr_palette", "fs_pbr", tri_layout(), opaque(), None),
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                create_pipeline(&wgpu::RenderPipelineDescriptor {
                     label: Some("sc_pbr_instanced"),
                     layout: Some(&layout),
                     vertex: wgpu::VertexState {
@@ -5114,7 +5123,7 @@ impl Renderer {
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
         // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
         // as its pipeline is made, which took seconds one after another (#4860).
-        crate::concurrent::scope(device, |jobs| {
+        let mut renderer = crate::concurrent::scope(device, |jobs| {
             let tris = jobs.spawn(tris);
             let caps = jobs.spawn(caps);
             let flat = jobs.spawn(flat);
@@ -5170,7 +5179,7 @@ impl Renderer {
                 let pipe_with = |label: &str, vs: &str, fs: &str, depth_stencil: Option<wgpu::DepthStencilState>, blend: Option<wgpu::BlendState>| {
                     let (depth_stencil, push) = split_push(depth_stencil);
                     let push = face_push(push);
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    create_pipeline(&wgpu::RenderPipelineDescriptor {
                         label: Some(label),
                         layout: Some(&layout),
                         vertex: wgpu::VertexState {
@@ -5216,6 +5225,7 @@ impl Renderer {
             environment.set(studio.join());
             Renderer {
                 product_depth: None,
+                slope_bias: slope_bias::Pipelines::default(),
                 refused_upload: None,
                 ao: ao.join(),
                 ground_ao: ground_ao.join(),
@@ -5321,7 +5331,9 @@ impl Renderer {
                 empty: Batches::default(),
                 preview: Batches::default(),
             }
-        })
+        });
+        renderer.slope_bias = slope_bias;
+        renderer
     }
 }
 
@@ -5354,13 +5366,15 @@ pub const FACE_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: FAC
 /// The depth steps of [`FACE_BIAS`]: f32 rounding between a face and what lies on it (the GPU
 /// evaluates planned bodies in f32; edges and overlays come from the CPU).
 pub const FACE_STEPS: i32 = 8;
-/// The pixels of [`FACE_BIAS`]: half a 2 px line, so edges (1.2 px) draw whole on a steep face.
+/// The logical viewport pixels of [`FACE_BIAS`]: half a 2 px line, so edges (1.2 px) draw whole on a steep face.
 /// It is also how far behind a face an edge may show, in that face's own depth per pixel: at 10 m
 /// a pixel is about 9 mm, and a face turned 25° gains 4 mm of depth across it, so a larger value
 /// let a washer 12 mm behind a plate show through it (#1434). A thicker line (a selected edge,
 /// 3.5 px) may lose its outer edge on one side where it lies on a steep face. The section cap,
 /// which writes its own depth, adds the same in the shader.
 pub const FACE_SLOPE: f32 = 1.0;
+/// Offset of U.depth.z, the section cap's slope bias (see `uniform_bytes_placing`).
+const DEPTH_SLOPE_OFFSET: u64 = 4 * (98 + 4 * MAX_SECTION_PLANES as u64);
 /// The model's edges' depth, written before its see-through faces are drawn (`line_depth`): pushed
 /// back as [`FACE_BIAS`] pushes an opaque face, so a see-through face at or behind an edge fails
 /// and leaves the edge crisp, while a see-through face in front of an edge still passes and tints
@@ -5748,6 +5762,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
     cb.product_lights.as_ref().map(|lights| lights.iter().take(21).map(|light| light.map(f32::to_bits)).collect::<Vec<_>>()).hash(&mut h);
     cb.key.hash(&mut h);
     cb.sketch_key.hash(&mut h);
+    cb.grid_key.hash(&mut h);
     cb.hl_key.hash(&mut h);
     cb.pv_key.hash(&mut h);
     cb.pv_hide.hash(&mut h);
@@ -5964,7 +5979,7 @@ impl Renderer {
             res.product.sort_glass(queue, cb.back);
             // The product picture goes through the window's pass too: offscreen when the targets
             // differ or it is drawn smaller, else straight into the window's pass.
-            res.pic.ss_ready = (isolated || res.window_differs() || cb.ssaa != 1.0) && res.supersample(device, encoder, cb, false);
+            res.pic.ss_ready = (isolated || res.window_differs() || cb.ssaa != 1.0) && res.supersample(device, queue, encoder, cb, false);
             res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none()).then_some(key);
             return;
         }
@@ -6025,6 +6040,7 @@ impl Renderer {
             None => {}
         }
         uploads.push(res.pic.sketch.take(device, queue, &res.uniform, &res.uniform_bgl, cb.sketch_key, &cb.sketch_slot, None, oit));
+        uploads.push(res.pic.grid.take(device, queue, &res.uniform, &res.uniform_bgl, cb.grid_key, &cb.grid_slot, None, oit));
         // The highlight evaluates plans of its own where the model has none to draw again (in
         // Wireframe, a whole lit body's faces).
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
@@ -6150,7 +6166,7 @@ impl Renderer {
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
         res.pic.ss_ready = own.is_some();
         if let Some(size) = own {
-            res.draw_own_frame(encoder, cb, size, see_through);
+            res.draw_own_frame(device, queue, encoder, cb, size, see_through);
         }
         res.frames += 1;
         res.build_depth_pyramid(device, queue, encoder, cb);
@@ -6348,6 +6364,10 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         lines(pass, &res.overlay, &m.under);
         in_moving(pass, &|pass, mv| lines(pass, &res.overlay, &mv.under));
+        if !cb.product {
+            pass.set_bind_group(0, scene_bind(&res.pic.grid, &res.bind), &[]);
+            lines(pass, &res.overlay, &res.pic.grid.under);
+        }
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.overlay, &sk.under);
         pass.set_bind_group(1, &res.access_bind, &[]);
@@ -7056,10 +7076,88 @@ impl Renderer {
         Some(size)
     }
 
+    /// Select the depth bias for the actual offscreen raster, including a fitted frame.
+    fn select_slope_bias(&mut self, device: &wgpu::Device, scale: slope_bias::Scale) {
+        let mut pipelines = vec![
+            &mut self.tri,
+            &mut self.tri_planned,
+            &mut self.tri_instanced,
+            &mut self.tri_instanced_flat,
+            &mut self.tri_hl,
+            &mut self.tri_hl_hover,
+            &mut self.tri_hl_selected,
+            &mut self.tri_hl_hover_built,
+            &mut self.tri_hl_hover_instanced,
+            &mut self.tri_hl_hover_instanced_flat,
+            &mut self.tri_hl_selected_built,
+            &mut self.tri_hl_instanced,
+            &mut self.tri_hl_instanced_flat,
+            &mut self.tri_hl_planned,
+            &mut self.pbr,
+            &mut self.pbr_palette,
+            &mut self.pbr_instanced,
+            &mut self.faded,
+            &mut self.glass_far,
+            &mut self.glass_near,
+            &mut self.ghost,
+            &mut self.preview_over,
+            &mut self.line_depth,
+            &mut self.glass_far_instanced.0,
+            &mut self.glass_far_instanced.1,
+            &mut self.glass_near_instanced.0,
+            &mut self.glass_near_instanced.1,
+            &mut self.trans_instanced.0,
+            &mut self.trans_instanced.1,
+        ];
+        pipelines.extend(&mut self.tri_whole);
+        for cut in [&mut self.tri_cut, &mut self.tri_cut_planned, &mut self.tri_cut_instanced, &mut self.tri_cut_instanced_flat].into_iter().flatten()
+        {
+            pipelines.push(&mut cut.rest);
+        }
+        if let Some(edges) = &mut self.edge_pipes {
+            pipelines.push(&mut edges.depth);
+        }
+        if let Some(oit) = &mut self.oit {
+            pipelines.extend([&mut oit.built, &mut oit.planned, &mut oit.instanced, &mut oit.instanced_flat]);
+        }
+        if let Some(depth) = &mut self.product_depth {
+            pipelines.extend(depth.slope_pipelines());
+        }
+        self.slope_bias.select(device, &mut pipelines, scale);
+    }
+
+    fn draw_own_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        cb: &Frame,
+        size: [u32; 2],
+        see_through: bool,
+    ) {
+        let scale = slope_bias::Scale::for_raster(device.adapter_info().backend, cb.size_px, size);
+        if scale == slope_bias::Scale::ONE {
+            self.draw_own_frame_inner(encoder, cb, size, see_through);
+            return;
+        }
+        self.select_slope_bias(device, scale);
+        // The cap computes the same depth slope with fragment derivatives. Its uniform still
+        // carries the logical viewport size for line expansion and section hatching.
+        let slope = (FACE_SLOPE * self.slope_gain * scale.factor()).to_le_bytes();
+        queue.write_buffer(&self.uniform, DEPTH_SLOPE_OFFSET, &slope);
+        if self.pic.moving_on {
+            queue.write_buffer(&self.moving_uniform, DEPTH_SLOPE_OFFSET, &slope);
+        }
+        self.draw_own_frame_inner(encoder, cb, size, see_through);
+        // A subsequent direct draw, including the fallback after an allocation refusal, uses
+        // the original hardware pipelines. Offscreen commands retain their selected pipelines.
+        self.select_slope_bias(device, slope_bias::Scale::ONE);
+    }
+
     /// Draw `cb` into the frame [`Renderer::own_frame`] made, of `size` pixels: the model with its
     /// see-through surfaces (order-independent transparency, where the device takes it), and what
     /// is drawn over them.
-    fn draw_own_frame(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool) {
+    fn draw_own_frame_inner(&mut self, encoder: &mut wgpu::CommandEncoder, cb: &Frame, size: [u32; 2], see_through: bool) {
         let Some(ss) = &self.pic.ss else { return };
         let depth_format = self.target.depth;
         let stencil = depth_format.is_some_and(|f| f.has_stencil_aspect());
@@ -7123,9 +7221,9 @@ impl Renderer {
     /// [`Renderer::own_frame`] and [`Renderer::draw_own_frame`] in one go: `false` when the frame
     /// cannot be drawn into one of its own (too small a gain, a zero-sized viewport, a refusal),
     /// and is drawn as usual.
-    fn supersample(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
+    fn supersample(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, cb: &Frame, see_through: bool) -> bool {
         let Some(size) = self.own_frame(device, encoder, cb, see_through) else { return false };
-        self.draw_own_frame(encoder, cb, size, see_through);
+        self.draw_own_frame(device, queue, encoder, cb, size, see_through);
         true
     }
 
@@ -8123,6 +8221,7 @@ mod tests {
             ("capture_background", crate::capture::BACKGROUND_SHADER, 330),
         ];
         let mut saw_invariant_vertex = 0usize;
+        let mut saw_line_vertex = 0usize;
         let mut saw_fragment = 0usize;
         for (name, source, version) in shaders {
             let module = naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
@@ -8170,9 +8269,24 @@ mod tests {
                         ep.name
                     );
                 }
+                // Intel Ivy Bridge OpenGL 4.0 (`ig7icd64.dll`) corrupts subsequent UI draws when
+                // `vs_line` / `vs_line_lit` spills registers via local stack arrays (`float[6]`).
+                if name == "viewport" && matches!(ep.name.as_str(), "vs_line" | "vs_line_lit") {
+                    assert!(
+                        !glsl_out.contains("float[6]"),
+                        "{name}::{} allocates a local `float[6]` stack array (triggers Intel Ivy Bridge GL 4.0 spill bug):\n{glsl_out}",
+                        ep.name
+                    );
+                    saw_line_vertex += 1;
+                }
             }
         }
+        let line =
+            super::SHADER.split("fn line_vertex_as(").nth(1).and_then(|rest| rest.split("\n}").next()).expect("line_vertex_as in viewport shader");
+        assert_eq!(line.matches("octahedral(").count(), 2, "decode both normals once: Intel HD 4000 spills otherwise");
+        assert_eq!(line.matches("turned_by(").count(), 2, "turn both normals once: Intel HD 4000 spills otherwise");
         assert_eq!(saw_invariant_vertex, 4);
+        assert_eq!(saw_line_vertex, 2);
         assert!(saw_fragment > 0);
     }
 
@@ -8235,8 +8349,10 @@ mod tests {
         let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap();
         let uniform = module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some("U")).unwrap().1;
-        let naga::TypeInner::Struct { span, .. } = &uniform.inner else { panic!("U is a uniform struct") };
+        let naga::TypeInner::Struct { span, members } = &uniform.inner else { panic!("U is a uniform struct") };
         assert_eq!(u64::from(*span), super::UNIFORM_SIZE);
+        let depth = members.iter().find(|member| member.name.as_deref() == Some("depth")).unwrap();
+        assert_eq!(u64::from(depth.offset) + 8, super::DEPTH_SLOPE_OFFSET);
         let mut frame = cached_frame();
         let previous = super::frame_key(&frame);
         frame.product_lights = Some(vec![[0.0; 16]]);
@@ -8317,6 +8433,8 @@ mod tests {
             slot: slot(),
             sketch_key: 2,
             sketch_slot: slot(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 3,
             hl_slot: slot(),
             pv_key: 4,
@@ -8550,6 +8668,7 @@ mod tests {
             ("product", key(|f| f.product = true)),
             ("model", key(|f| f.key += 1)),
             ("sketch", key(|f| f.sketch_key += 1)),
+            ("grid", key(|f| f.grid_key += 1)),
             ("highlight", key(|f| f.hl_key += 1)),
             ("preview", key(|f| f.pv_key += 1)),
             ("preview hidden", key(|f| f.pv_hide = true)),
@@ -9747,6 +9866,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: if highlight.is_some() { 3 } else { 0 },
             hl_slot: Arc::new(Mutex::new(highlight)),
             pv_key: if preview.is_some() { 4 } else { 0 },
@@ -9959,6 +10080,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 0,
             sketch_slot: none(),
+            grid_key: 0,
+            grid_slot: Default::default(),
             hl_key: 0,
             hl_slot: none(),
             pv_key: 0,
@@ -10047,8 +10170,8 @@ mod glass_tests {
     }
 
     /// A raised line lying on a sloping face shows its whole width however finely the frame is
-    /// supersampled. The faces' own push back shrinks with the frame's pixels, so a plain line
-    /// loses part of its width there (a Form's patch lines broke into dashes).
+    /// supersampled. Face bias covers ordinary edges, but a thick highlight still needs its
+    /// own lift on steep faces. Keep both the narrow Form line and the thick highlight covered.
     #[test]
     fn a_raised_line_on_a_sloping_face_stays_whole_when_supersampled() {
         let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
@@ -10067,7 +10190,7 @@ mod glass_tests {
             OnTop,
         }
         let mut key = 0;
-        let mut drawn = |tilt: f32, ssaa: f32, line: Line| -> i64 {
+        let mut drawn = |tilt: f32, ssaa: f32, width: f32, line: Line| -> i64 {
             let slope = tilt.to_radians().tan();
             let normal = [0.0, -tilt.to_radians().sin(), tilt.to_radians().cos()];
             let mut scene = GpuScene::default();
@@ -10078,9 +10201,12 @@ mod glass_tests {
             let ends = [[-4.0, 0.4, 0.4 * slope], [4.0, 0.7, 0.7 * slope]];
             match line {
                 Line::None => {}
-                Line::Plain => scene.line(ends[0], ends[1], black, 1.4, false),
-                Line::Raised => scene.lifted_line(ends[0], ends[1], black, 1.4, [[0.0; 3]; 2]),
-                Line::OnTop => scene.line(ends[0], ends[1], black, 1.4, true),
+                Line::Plain => scene.line(ends[0], ends[1], black, width, false),
+                Line::Raised => {
+                    let normals = if width > 2.0 { [normal; 2] } else { [[0.0; 3]; 2] };
+                    scene.lifted_line(ends[0], ends[1], black, width, normals)
+                }
+                Line::OnTop => scene.line(ends[0], ends[1], black, width, true),
             }
             key += 1;
             let mut frame = test_frame(scene, ssaa);
@@ -10089,14 +10215,20 @@ mod glass_tests {
         };
         for tilt in [0.0, 45.0, 70.0, 80.0] {
             for ssaa in [1.0, 2.0] {
-                let bare = drawn(tilt, ssaa, Line::None);
-                let whole = bare - drawn(tilt, ssaa, Line::OnTop);
-                assert!(whole > 1000, "tilt {tilt}, {ssaa}x: the line itself ({whole})");
-                let raised = bare - drawn(tilt, ssaa, Line::Raised);
-                assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: {raised} of {whole} drawn");
-                if tilt > 60.0 && ssaa > 1.0 {
-                    let plain = bare - drawn(tilt, ssaa, Line::Plain);
-                    assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: a plain line is whole too, so this shows nothing: {plain} of {whole}");
+                for width in [1.4, 3.5] {
+                    let bare = drawn(tilt, ssaa, width, Line::None);
+                    let whole = bare - drawn(tilt, ssaa, width, Line::OnTop);
+                    assert!(whole > 1000, "tilt {tilt}, {ssaa}x, {width} px: the line itself ({whole})");
+                    let raised = bare - drawn(tilt, ssaa, width, Line::Raised);
+                    assert!(raised * 10 >= whole * 9, "tilt {tilt}, {ssaa}x, {width} px: {raised} of {whole} drawn");
+                    if tilt > 60.0 && ssaa > 1.0 {
+                        let plain = bare - drawn(tilt, ssaa, width, Line::Plain);
+                        if width > 2.0 {
+                            assert!(plain * 10 < whole * 9, "tilt {tilt}, {ssaa}x: the thick line needs a lift: {plain} of {whole}");
+                        } else {
+                            assert!(plain * 10 >= whole * 9, "tilt {tilt}, {ssaa}x: the ordinary line draws whole: {plain} of {whole}");
+                        }
+                    }
                 }
             }
         }
@@ -10114,6 +10246,119 @@ mod glass_tests {
         scene.tri([5.0, -5.0, 0.0], [0.0, 0.0, 1.0], color);
         scene.tri([0.0, 5.0, 0.0], [0.0, 0.0, 1.0], color);
         scene
+    }
+
+    #[test]
+    fn perspective_floor_lighting_stays_stable_across_level_view() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // The eye stays above this Z-up face for every camera pitch.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let corners = [[-2.0, 2.0, -1.0], [2.0, 2.0, -1.0], [2.0, 6.0, -1.0], [-2.0, 6.0, -1.0]];
+        for i in [0, 1, 2, 0, 2, 3] {
+            scene.tri(corners[i], [0.0, 0.0, 1.0], ink);
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        for ao_radius in [0.0, 0.4] {
+            frame.ao_radius = ao_radius;
+            let mut reference: Option<f32> = None;
+            for pitch in [-0.025f32, 0.025] {
+                let (s, c) = pitch.sin_cos();
+                frame.back = [0.0, -c, s];
+                frame.view_proj = [[1.0, 0.0, 0.0, 0.0], [0.0, s, -a * c, c], [0.0, c, a * s, -s], [0.0, 0.0, b, 0.0]];
+                let pixels = render_frame(&mut renderer, &device, &queue, &frame, true);
+                let mut sum = 0.0;
+                for y in 40..44 {
+                    for x in 29..35 {
+                        let at = (y * 64 + x) * 4;
+                        assert_ne!(&pixels[at..at + 3], &[255; 3]);
+                        sum += f32::from(pixels[at]);
+                    }
+                }
+                let mean = sum / 24.0;
+                assert!(mean > 100.0, "AO={ao_radius}, pitch={pitch}, mean red={mean}");
+                if let Some(first) = reference {
+                    assert!((mean - first).abs() < 15.0, "AO={ao_radius}, pitch={pitch}, mean={mean}, first={first}");
+                } else {
+                    reference = Some(mean);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn perspective_bore_has_no_false_silhouette_stripes() {
+        let (_, device, queue) = match crate::open_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        // A smooth, inward-facing cylindrical wall, viewed from a point on its axis.
+        // No point on that wall is tangent to the perspective ray from the eye.
+        let mut scene = GpuScene::default();
+        let ink = scene.color([195, 155, 105, 255]);
+        let vertex = |segment: u32, z: f32| {
+            let angle = segment as f32 * std::f32::consts::TAU / 64.0;
+            let (s, c) = angle.sin_cos();
+            ([c, s, z], [-c, -s, 0.0])
+        };
+        for segment in 0..64 {
+            let a = vertex(segment, -6.0);
+            let b = vertex(segment + 1, -6.0);
+            let c = vertex(segment + 1, -2.0);
+            let d = vertex(segment, -2.0);
+            for (p, n) in [a, c, b, a, d, c] {
+                scene.tri(p, n, ink);
+            }
+        }
+        let mut renderer = Renderer::new(&device, target, None);
+        let mut frame = test_frame(scene, 1.0);
+        frame.eye = [0.0, 0.0, 0.0, 1.0];
+        let (near, far) = (0.1f32, 1000.0f32);
+        let (a, b) = (-far / (far - near), -far * near / (far - near));
+        let (s, c) = 0.1f32.sin_cos();
+        frame.back = [s, 0.0, c];
+        frame.view_proj = [[c, 0.0, a * s, -s], [0.0, 1.0, 0.0, 0.0], [-s, 0.0, a * c, -c], [0.0, 0.0, b, 0.0]];
+
+        let plain = render_frame(&mut renderer, &device, &queue, &frame, true);
+        frame.outline = true;
+        let outlined = render_frame(&mut renderer, &device, &queue, &frame, true);
+        // Points inside the wall's projection, near the two false silhouettes
+        // produced by the old centre-ray test; away from either open end.
+        for y in [21, 22, 23, 40, 41, 42] {
+            let at = (y * 64 + 35) * 4;
+            assert_ne!(&plain[at..at + 3], &[255; 3]);
+            assert!(
+                plain[at..at + 3].iter().zip(&outlined[at..at + 3]).all(|(a, b)| a.abs_diff(*b) <= 2),
+                "false silhouette at (35, {y}): plain={:?}, outlined={:?}",
+                &plain[at..at + 3],
+                &outlined[at..at + 3],
+            );
+        }
     }
 
     #[test]
