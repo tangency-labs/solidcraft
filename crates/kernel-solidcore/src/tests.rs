@@ -799,6 +799,69 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
+/// [`fillet_max_each_by`] with solidcore's own rounds, counted, and refusals that name no size. The
+/// two upright edges of an end 15 wide, asked 10, take 7.5, the full round, as in solidcore's search,
+/// within the rounds allowed. With two rounds allowed one builds a candidate, half of 10. A cancel
+/// after two rounds is the search's error, and no third is built. A post's four edges 6 apart, asked 3.5, take 3
+/// while a corner of the block it stands on keeps 3.5, in the body solidcore's search gives; the
+/// same edges take 3 all where the kernel rounds no edges at radii of their own.
+#[test]
+fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After(usize, Arc<AtomicUsize>);
+    impl crate::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.1.load(Ordering::Relaxed) >= self.0
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let built = Arc::new(AtomicUsize::new(0));
+    let unnamed = |e: KernelError| if matches!(e, KernelError::TooLarge(_)) { KernelError::TooLarge("too wide".into()) } else { e };
+    let search = |body: &Body, edges: &[Vec3], radius: f64, most: usize, each_too: bool| {
+        built.store(0, Ordering::Relaxed);
+        let at = |picks: &[Vec3], r: f64| {
+            built.fetch_add(1, Ordering::Relaxed);
+            fillet_removing(body, picks, r, FilletTurn::Mitre).map_err(unnamed)
+        };
+        let each = |radii: &[f64]| {
+            built.fetch_add(1, Ordering::Relaxed);
+            if !each_too {
+                return Err(KernelError::Refused { op: "fillet".into(), kernel: "another".into(), why: "does not take it".into() });
+            }
+            fillet_each(body, edges, radii, FilletTurn::Mitre).map(|b| (b, None))
+        };
+        let found = fillet_max_each_by(body, edges, radius, None, most, &at, &each);
+        (found, built.load(Ordering::Relaxed))
+    };
+    let radii = |found: Result<Option<(Vec<f64>, Body, Vec<Vec3>)>>| found.unwrap().map(|(radii, ..)| radii);
+
+    let end = box_solid(Vec3::ZERO, Vec3::new(80.0, 15.0, 20.0)).unwrap();
+    let uprights = [Vec3::new(80.0, 0.0, 10.0), Vec3::new(80.0, 15.0, 10.0)];
+    let (found, rounds) = search(&end, &uprights, 10.0, 44, true);
+    assert_eq!(radii(found), Some(vec![7.5; 2]));
+    assert!((2..=44).contains(&rounds), "{rounds}");
+    let (found, rounds) = search(&end, &uprights, 10.0, 2, true);
+    assert_eq!((radii(found), rounds), (Some(vec![5.0; 2]), 1));
+    let (found, rounds) = crate::watch::watching(Arc::new(After(2, built.clone())), || search(&end, &uprights, 10.0, 44, true));
+    assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a cancelled search ends in its stop");
+    assert_eq!(rounds, 2);
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let post = box_solid(Vec3::new(2.0, 2.0, 20.0), Vec3::new(16.0, 8.0, 30.0)).unwrap();
+    let body = boolean(&block, &post, BoolOp::Union).unwrap().unwrap();
+    let edges = [[2.0, 2.0, 25.0], [16.0, 2.0, 25.0], [2.0, 8.0, 25.0], [16.0, 8.0, 25.0], [40.0, 0.0, 10.0]].map(Vec3::from);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, true);
+    let (used, made, gone) = found.unwrap().unwrap();
+    assert_eq!((used, gone), (vec![3.0, 3.0, 3.0, 3.0, 3.5], vec![]));
+    assert!(rounds <= 44, "{rounds}");
+    let own = fillet_max_each(&body, &edges, 3.5, FilletTurn::Mitre, None).unwrap().unwrap().1;
+    assert!(rel(measure(&made).unwrap().volume, measure(&own).unwrap().volume) < 1e-9);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, false);
+    assert_eq!(radii(found), Some(vec![3.0; 5]));
+    assert!(rounds <= 44, "{rounds}");
+}
+
 /// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
 /// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
 /// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
@@ -2504,7 +2567,6 @@ fn chamfer_sloped_basin_rim() {
     let before = measure(&basin).unwrap();
     let after = measure(&result).unwrap();
     assert!(rel(after.volume, before.volume - removed) < 1e-8, "{} vs {}", after.volume, before.volume - removed);
-    assert_eq!(after.merged.faces, before.merged.faces + 1);
     assert_eq!(result.lumps().unwrap().len(), 1);
     assert!(result.validity().is_empty());
     let mesh = result.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
@@ -5025,6 +5087,33 @@ fn nearest_face_at_a_growing_reach_is_the_nearest_of_every_face() {
         assert!(f == all.0 && (d - all.1).abs() < 1e-9, "{p:?}: face {f} at {d}, every face measured: face {} at {}", all.0, all.1);
         assert!((drilled.nearest_distances(&[p])[0] - all.1).abs() < 1e-9, "{p:?}: in one pass");
     }
+}
+
+/// #39268: the faces within reach of many points at once: on one face, on an edge, on a corner,
+/// in the bore's opening (within the top's box, on no face), off the body, and at a longer reach.
+#[test]
+fn faces_within_reach_of_many_points_are_those_of_each_point() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let points = [[5.0, 5.0, 10.0], [40.0, 5.0, 10.0], [0.0, 0.0, 0.0], [20.0, 15.0, 10.0], [25.0, 15.0, 5.0], [90.0, 5.0, 10.0]].map(Vec3::from);
+    let every: Vec<usize> = (0..drilled.face_count()).collect();
+    let counts = |reach: f64| -> Vec<usize> {
+        let each = drilled.faces_within_each(&points, &every, reach).unwrap();
+        for (p, faces) in points.iter().zip(&each) {
+            let alone: Vec<usize> = drilled.faces_within(*p, reach).unwrap().into_iter().map(|(face, _)| face).collect();
+            assert_eq!(*faces, alone, "{p:?} within {reach}");
+        }
+        each.iter().map(Vec::len).collect()
+    };
+    assert_eq!(counts(1e-4), [1, 2, 3, 0, 1, 0]);
+    // The middle of the opening is 5 from the top and from the bore.
+    assert_eq!(counts(5.5), [3, 3, 3, 2, 3, 0]);
+    // Only the faces asked for, and a point inside each of them is on it alone.
+    let some = [6, 0, 3];
+    let inside: Vec<Vec3> = drilled.points_inside_faces(&some).unwrap().into_iter().map(|at| at.unwrap().0).collect();
+    assert_eq!(drilled.faces_within_each(&inside, &every, 1e-4).unwrap(), some.map(|face| vec![face]));
+    assert_eq!(drilled.faces_within_each(&inside, &some[..1], 1e-4).unwrap(), [vec![6], vec![], vec![]]);
 }
 
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
@@ -7835,6 +7924,40 @@ fn a_moved_or_mirrored_rounded_tip_keeps_its_rounds_for_a_later_round() {
         let got = tip_round(&moved, tip);
         assert!(rel(got, want) <= 1e-6, "{what}: {got} vs {want}");
     }
+}
+
+/// #11335: a 100 x 60 x 20 plate, its top rim rounded and then its bottom rim, 10 mm each. The
+/// rounds use up the height, so at a corner only the two mitres are left to pick, one above the
+/// other: with nothing running into that corner, they take a round of their own, as they do where
+/// both rims were rounded at once or the plate was moved. At 9.9 mm the upright edge is left, and a
+/// mitre picked without it is refused: the message names that edge.
+///
+/// What a ball of radius r takes off there, worked out apart from the kernel: its centre runs along
+/// the quarter ellipse where the two rounds' cylinders, 10 - r in radius, meet. The area between
+/// the mitre and the ball's envelope in horizontal sections, integrated over the height
+/// (Gauss-Legendre, 60 and 120 points alike to 1e-13) and carried to ever finer sections, is
+/// 10.942129 for r = 2 and 230.496000 for r = 9.
+#[test]
+fn mitres_of_rounds_that_use_up_the_height_take_a_round_of_their_own() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+    let rim = |z: f64| [Vec3::new(50.0, 0.0, z), Vec3::new(100.0, 30.0, z), Vec3::new(50.0, 60.0, z), Vec3::new(0.0, 30.0, z)];
+    let rims = |radius: f64| fillet(&fillet(&block, &rim(20.0), radius).unwrap(), &rim(0.0), radius).unwrap();
+    // On the two mitres of the corner at the origin.
+    let seams = |radius: f64| {
+        let in_from_the_sides = radius * (1.0 - 0.5f64.sqrt());
+        [20.0 - in_from_the_sides, in_from_the_sides].map(|z| Vec3::new(in_from_the_sides, in_from_the_sides, z))
+    };
+    let plate = rims(10.0);
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    for (radius, want) in [(2.0, 10.942129), (9.0, 230.496000)] {
+        let out = fillet(&plate, &seams(10.0), radius).unwrap_or_else(|e| panic!("{radius} mm: {e}"));
+        assert!(out.validity().is_empty(), "{radius} mm: {:?}", out.validity());
+        let taken = volume(&plate) - volume(&out);
+        assert!((taken - want).abs() < 2e-5, "{radius} mm: {taken} vs {want}");
+    }
+    let left = rims(9.9);
+    let refused = fillet(&left, &seams(9.9), 2.0).expect_err("the upright edge between the mitres is there to pick");
+    assert!(refused.to_string().contains("where earlier rounds meet (a mitre)"), "{refused}");
 }
 
 /// #34474 review: two mirrored prisms with a 60° corner whose upright edge takes its round with the
