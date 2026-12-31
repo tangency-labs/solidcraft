@@ -161,6 +161,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.insertion",
+            reason: "checks the supplied part paths and moves without starting a tool or moving any part",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.spline.rebuild",
             reason: "it has no window: the spline and its counts come with the call",
         })
