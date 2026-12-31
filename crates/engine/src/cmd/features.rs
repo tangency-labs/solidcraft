@@ -2480,8 +2480,9 @@ pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         {
             doc.materials.insert(piece.clone(), material);
         }
-        if let Some(tint) = doc.identification_body(from) {
-            doc.identification.bodies.entry(piece.clone()).or_insert(tint);
+        if doc.identification_body(piece).is_none() {
+            let mark = doc.identification_body_mark(from);
+            doc.set_identification_body_mark(piece, mark);
         }
         if takes_look(doc, piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
@@ -2674,10 +2675,7 @@ pub(super) fn pasted_bodies_keep_looks(s: &mut Session, from: &solidcraft_doc::D
             Some(look) => doc.appearances.bodies.insert(body.clone(), look.clone()),
             None => doc.appearances.bodies.remove(body),
         };
-        match from.identification_body(original) {
-            Some(tint) => doc.identification.bodies.insert(body.clone(), tint),
-            None => doc.identification.bodies.remove(body),
-        };
+        doc.set_identification_body_mark(body, from.identification_body_mark(original));
         doc.set_mass_choice(body, from.mass_choice(original));
         if from.edgeless_bodies.contains(original) {
             doc.edgeless_bodies.insert(body.clone());
@@ -6699,10 +6697,9 @@ pub(super) fn copy_keeps_appearance_for(
         // A copy whose source was not known before keeps what was set on it.
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source || old.is_empty());
         if !same_source {
-            if let Some(tint) = s.doc.identification_body(&source) {
-                s.doc_mut().identification.bodies.insert(copy.clone(), tint);
-            } else if s.doc.identification_body(&copy).is_some() {
-                s.doc_mut().identification.bodies.remove(&copy);
+            let mark = s.doc.identification_body_mark(&source);
+            if mark != s.doc.identification_body_mark(&copy) {
+                s.doc_mut().set_identification_body_mark(&copy, mark);
             }
             let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
             let next_look = s.doc.appearances.bodies.get(&source).cloned();
@@ -8487,8 +8484,9 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
     }
     let doc = s.doc_mut();
     for (copy, from) in pairs {
-        if let Some(tint) = doc.identification_body(&from) {
-            doc.identification.bodies.entry(copy.clone()).or_insert(tint);
+        if doc.identification_body(&copy).is_none() {
+            let mark = doc.identification_body_mark(&from);
+            doc.set_identification_body_mark(&copy, mark);
         }
         if !doc.appearances.bodies.contains_key(&copy)
             && let Some(look) = doc.appearances.bodies.get(&from).cloned()

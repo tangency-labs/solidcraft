@@ -1859,6 +1859,7 @@ fn build_to(
             scratch.doc_mut().identification.features.insert(*new, color);
         }
     }
+    scratch.doc_mut().clone_identification_reach(source, &features, &bodies, &components);
     for (old, new) in &bodies {
         if let Some(tint) = source.identification_body(old) {
             scratch.doc_mut().identification.bodies.insert(new.clone(), tint);

@@ -191,6 +191,9 @@ pub struct NameCell {
     /// Of names kept without their origin: the lines of the sides made from several
     /// ([`crate::merged_side_names::all_lines_under`]).
     lines_under: Vec<LinesUnder>,
+    /// Bodies renamed, `(old, new)` in order, since the names were worked out: what
+    /// [`NameCell::taken`] still knows by its old name.
+    renamed: Arc<Vec<(String, String)>>,
 }
 
 impl NameCell {
@@ -219,6 +222,7 @@ impl NameCell {
             saved_depth: None,
             saved: false,
             lines_under: Vec::new(),
+            renamed: Arc::default(),
         }
     }
     /// Names already known, taken as they are.
@@ -233,6 +237,7 @@ impl NameCell {
         let mut cell = Self::traced(None, None);
         cell.chain = body.names.chain + 1;
         cell.copy_of = Some(Arc::new(body.clone()));
+        cell.renamed = body.names.renamed.clone();
         cell
     }
     /// These names of a copy, which its source moved by `m` is.
@@ -294,6 +299,18 @@ impl NameCell {
     pub(crate) fn lineage(&self) -> Option<&Arc<Lineage>> {
         self.lineage.as_ref()
     }
+    /// The bodies a face of this body was on before, as its names say `taken`, by their names now.
+    pub(crate) fn taken<'a>(&self, taken: &'a crate::taken_faces::TakenFaces) -> std::borrow::Cow<'a, crate::taken_faces::TakenFaces> {
+        crate::taken_faces::renamed(taken, &self.renamed)
+    }
+    /// Follow a rename of another body, which a face of this one may have been on.
+    pub(crate) fn follow_rename(&mut self, old: &str, new: &str) {
+        Arc::make_mut(&mut self.renamed).push((old.to_string(), new.to_string()));
+    }
+    /// The names, where they are worked out.
+    pub(crate) fn known_names(&self) -> Option<&Arc<Names>> {
+        self.names.get()
+    }
     /// Identity of the names: clones of a cell share them.
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.names) as usize
@@ -323,6 +340,7 @@ impl NameCell {
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, info)), self.saved_depth).with_chain(self.chain);
             cell.lineage = self.lineage.clone();
             cell.lines_under.clone_from(&self.lines_under);
+            cell.renamed = self.renamed.clone();
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
@@ -330,6 +348,7 @@ impl NameCell {
         cell.copy_moved = self.copy_moved;
         cell.saved_depth = self.saved_depth;
         cell.chain = self.chain;
+        cell.renamed = self.renamed.clone();
         cell
     }
     fn shared(names: Arc<Names>) -> Self {
@@ -348,6 +367,7 @@ impl NameCell {
             chain: 1,
             saved: false,
             lines_under: Vec::new(),
+            renamed: Arc::default(),
         }
     }
 }
@@ -1197,6 +1217,9 @@ fn resolve_names_no_mesh(b: &ModelBody, limit: usize) -> Option<Arc<Names>> {
         return Some(names);
     }
     let lineage = b.names.lineage.as_ref()?;
+    if crate::history_names::leaves_history_out(o, lineage) {
+        return None;
+    }
     let derived = Arc::new(crate::history_names::derive_exact_no_mesh(b, o, lineage)?);
     let _ = b.names.names.set(derived.clone());
     Some(derived)
@@ -1244,6 +1267,7 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         chain: b.names.chain,
         saved: true,
         lines_under: crate::merged_side_names::all_lines_under(b),
+        renamed: b.names.renamed.clone(),
     })
 }
 
@@ -1283,7 +1307,10 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                     .and_then(|names| numbered_too(b, names))
                     .unwrap_or_else(|| Names::unverified((0..face_count(b)).map(|k| by_number(&b.name, k)).collect(), &[], None)),
             };
-            Arc::new(names)
+            Arc::new(match (b.names.origin.as_ref(), b.names.lineage.as_ref()) {
+                (Some(o), Some(lineage)) if o.depth < MAX_DEPTH => crate::history_names::with_exact(b, o, lineage, names),
+                _ => names,
+            })
         })
         .clone()
 }

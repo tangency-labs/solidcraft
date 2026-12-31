@@ -2924,10 +2924,7 @@ fn history_brought_in(
                 Some(look) => d.appearances.bodies.insert(old.name.clone(), look.clone()),
                 None => d.appearances.bodies.remove(&old.name),
             };
-            match s.doc.identification_body(&old.name) {
-                Some(tint) => d.identification.bodies.insert(old.name.clone(), tint),
-                None => d.identification.bodies.remove(&old.name),
-            };
+            d.set_identification_body_mark(&old.name, s.doc.identification_body_mark(&old.name));
             match s.doc.materials.get(&old.name) {
                 Some(m) => d.materials.insert(old.name.clone(), m.clone()),
                 None => d.materials.remove(&old.name),

@@ -197,6 +197,18 @@ pub(crate) struct Placed {
     pub moved: Option<crate::Mat>,
     /// The sketch lines of its sides made from several of them, where it was built.
     pub drawn: Option<Arc<DrawnLines>>,
+    /// The body it names, where the model had it before an earlier feature only (see [`Earlier`]).
+    pub earlier: Option<Arc<Earlier>>,
+}
+
+/// A tool body of a Combine, as the Combine found it: what a pattern or mirror of the Combine makes
+/// its copies from, though the model no longer has it by then. Names are not made from it, so that
+/// those a design saved stay as they are; it says what the faces of the copies are.
+#[derive(Clone, Debug)]
+pub(crate) struct Earlier {
+    pub body: crate::ModelBody,
+    /// The Combine.
+    pub by: u64,
 }
 
 /// Lines of a sketch, by curve, in the plane they are drawn in: those an extrusion's sides were made
@@ -873,7 +885,7 @@ impl<'a> ProfileRoles<'a> {
             && let Operand::Made(roles) = &**operand
             && let Some(drawn) = self.drawn(roles)
         {
-            lineage.placed = vec![Placed { moved: None, drawn: Some(Arc::new(drawn)) }];
+            lineage.placed = vec![Placed { drawn: Some(Arc::new(drawn)), ..Placed::default() }];
         }
         tool
     }
@@ -2191,6 +2203,17 @@ impl crate::ModelBody {
             Made::Unknown => None,
         };
         Traced { body: self.body.clone(), lineage, recipe: None }
+    }
+
+    /// [`ModelBody::traced`], of a body Combine `by` takes, for the copies a later feature makes of it.
+    pub(crate) fn traced_before(&self, by: u64) -> Traced {
+        let mut traced = self.traced();
+        if matches!(self.made, Made::Before)
+            && let Some(lineage) = &mut traced.lineage
+        {
+            lineage.placed = vec![Placed { earlier: Some(Arc::new(Earlier { body: self.clone(), by })), ..Placed::default() }];
+        }
+        traced
     }
 
     /// The body that actually trimmed a tool re-created from its source step. The saved

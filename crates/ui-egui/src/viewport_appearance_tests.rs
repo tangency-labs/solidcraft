@@ -532,6 +532,37 @@ fn feature_colours_follow_the_cut_in_the_view_and_on_hover() {
     assert_eq!(colours(&app), [[51, 85, 119, 255]; 2]);
 }
 
+/// #45740: marking the tool of a Combine, or the Combine, repaints the plate it cut though neither
+/// the plate's geometry nor its own colour changes.
+#[test]
+fn a_cut_by_a_marked_body_repaints_with_the_tool_s_and_the_combine_s_mark() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap();
+    app.run("solid.box", json!({"length":12,"width":10,"height":10,"corner":[10,10,5],"body_name":"Tool"})).unwrap();
+    let cut = app.run("solid.combine", json!({"operation":"cut","target":"Plate","tools":["Tool"],"keep_tools":true})).unwrap()["feature"].clone();
+    app.run("select.clear", json!({})).unwrap();
+    app.run("inspect.colored_components", json!({"enabled":true})).unwrap();
+    let state = app.session.world_state().unwrap();
+    let plate = state.body("Plate").unwrap();
+    let floor = doc::appearance::one_face_at(plate, Vec3::new(16.0, 15.0, 5.0)).unwrap();
+    let top = doc::appearance::one_face_at(plate, Vec3::new(3.0, 3.0, 10.0)).unwrap();
+    let colours = |app: &SolveApp| {
+        let scene = build_scene(app);
+        let slots = app.viewport.palette.lock().unwrap().slots("Plate").unwrap();
+        [floor, top].map(|face| scene.palette.get(slots.face(face)).unwrap())
+    };
+    let [_, plain] = colours(&app);
+    let (red, blue) = ([224, 32, 64, 255], [0, 96, 192, 255]);
+    app.run("appearance.identification_color", json!({"feature":cut,"color":"#E02040"})).unwrap();
+    assert_eq!(colours(&app), [red, plain]);
+    app.run("appearance.identification_color", json!({"feature":cut})).unwrap();
+    assert_eq!(colours(&app), [plain, plain]);
+    app.run("appearance.identification_color", json!({"body":"Tool","color":"#0060C0"})).unwrap();
+    assert_eq!(colours(&app), [blue, plain]);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(colours(&app), [plain, plain]);
+}
+
 #[test]
 fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
     let mut app = SolveApp::new(Session::default(), Services::default());

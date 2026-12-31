@@ -10321,6 +10321,7 @@ impl Document {
         remap_body_map(&mut self.plastic.assigned, pairs);
         remap_body_map(&mut self.appearances.bodies, pairs);
         remap_body_map(&mut self.identification.bodies, pairs);
+        remap_body_map(&mut self.identification.body_reach, pairs);
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();

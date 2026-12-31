@@ -5699,6 +5699,9 @@ pub struct Model {
     /// Taken over from another build that kept no place around the rim for its sheets
     /// ([`Model::lacks_rim_anchors`]).
     pub(crate) rim_anchors_missing: bool,
+    /// Taken over from a file whose faces do not say which body each was on before a feature took
+    /// that body into another ([`Model::lacks_taken_faces`]).
+    pub(crate) taken_faces_missing: bool,
     /// Imports whose SMLib check found a part to repair after they were shown, not yet taken by
     /// a window ([`Model::take_import_notices`]), in the order their checks were settled.
     import_notices: Vec<u64>,
@@ -14589,6 +14592,7 @@ impl Model {
         // Every sheet evaluated here gets its anchor: only with no result reused has each one its own.
         if self.no_cache {
             self.rim_anchors_missing = false;
+            self.taken_faces_missing = false;
         }
         // Results are reused and cached as the imports were read, whatever was repaired after.
         self.repaired_imports.restore(&mut self.results);
@@ -16884,6 +16888,10 @@ impl Model {
     /// Name body `old` `new` in the results from `at` on, with the names worked out from its
     /// name and the threads on it.
     fn name_body(&mut self, doc: &Document, at: usize, old: &str, new: &str) {
+        // Faces of a body a feature takes into another one say whose they were by its name.
+        let taken = doc.features.iter().skip(at).any(crate::taken_faces::takes_bodies)
+            && (self.results.iter().skip(at).any(|r| r.state.body(old).is_none())
+                || doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Combine { tools, .. } if tools.iter().any(|tool| *tool == *new))));
         // States shared between results stay shared.
         let mut renamed: std::collections::HashMap<*const ModelState, Arc<ModelState>> = std::collections::HashMap::new();
         for r in self.results.iter_mut().skip(at) {
@@ -16894,6 +16902,9 @@ impl Model {
                     for b in st.bodies.iter_mut().filter(|b| b.name == old) {
                         b.name = new.to_string();
                         b.names = b.names.renamed(old, new);
+                    }
+                    if taken {
+                        st.bodies.iter_mut().for_each(|b| b.names.follow_rename(old, new));
                     }
                     // The pieces split off it, which keep their own names, and its copies say so by its new one.
                     for b in &mut st.bodies {
@@ -31863,7 +31874,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
             }
             return Err(DocError::Unknown(format!("body `{t}`, a tool of {}", f.name)));
         };
-        let traced = b.traced();
+        let traced = b.traced_before(f.id);
         let world = body_world(doc, b);
         match target_world.filter(|w| *w != world) {
             Some(w) => {
