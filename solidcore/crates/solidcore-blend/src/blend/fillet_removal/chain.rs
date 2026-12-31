@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::chain_edit::{remove_chain, Junction, Section};
+use super::chain_edit::{hold_as_support_circle, remove_chain, Junction, Section};
 use super::ring::install_extended_surface;
 use super::{
     bspline_part_with_nurb, defect, delete_fillet_face, edge_curve, editing_disabled, face_surface,
@@ -16,6 +16,7 @@ use super::{
 use crate::blend::fillet_exact::{
     circle_spine_station, classify_blend_spine, BlendQuadric, BlendSpine, ExactBlend, QuadricKind,
 };
+use crate::blend::round_room::rounds_cross;
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::{Ellipse, EllipseOptions};
 use crate::curve::line::Line;
@@ -86,6 +87,88 @@ pub fn delete_fillet_faces(
         )
     };
     Context::with_committed_notifications(k, edit)
+}
+
+/// A face between two rails that meet at one end and are joined by the edge `cross` at the other
+/// ([`close_tip`]).
+pub(in crate::blend) struct Tip {
+    /// The face.
+    pub(in crate::blend) face: FaceId,
+    /// The rails, each shared with the neighbour that is carried on.
+    pub(in crate::blend) rails: [EdgeId; 2],
+    /// The edge between the rails' far ends, and those ends.
+    pub(in crate::blend) cross: (EdgeId, [VertexId; 2]),
+    /// The edge carried on to `point`, and the neighbour it bounds.
+    pub(in crate::blend) onward: (EdgeId, FaceId),
+    /// The vertex the rails meet at.
+    pub(in crate::blend) apex: VertexId,
+    /// Where the far ends close to.
+    pub(in crate::blend) point: Point3,
+    /// Where the two neighbours meet, from the apex to `point`.
+    pub(in crate::blend) sharp: Curve,
+    /// The neighbours whose surfaces end short of `sharp`, each with its surface continued at the
+    /// same parameters.
+    pub(in crate::blend) longer: Vec<(FaceId, Surface)>,
+}
+
+/// Takes the face of `tip` off `b`: its two neighbours across the rails are carried on to `sharp`,
+/// and the edges that run on from the rails' far ends are carried on, or cut back, to `point`.
+/// The result is checked against `b` as it stood, which a failure leaves as it was.
+///
+/// # Errors
+/// Those of the edit ([`remove_chain`]); a check the result fails and `b` passed; those of
+/// [`rounds_cross`], for a longer face, or one beside it, whose boundary crosses itself.
+pub(in crate::blend) fn close_tip(k: &mut Kernel, b: &mut Brep, tip: Tip) -> Result<()> {
+    let [first, second] = tip.rails;
+    let from_apex =
+        |b: &Brep, e: EdgeId| -> Result<bool> { Ok(edge::start_vertex(b, e)? == Some(tip.apex)) };
+    let (one, two) = (from_apex(b, first)?, from_apex(b, second)?);
+    let mut sharp = tip.sharp;
+    if !one {
+        let ivl = sharp.natural_interval();
+        sharp.reverse_parameterization(k, &ivl)?;
+    }
+    let budget = edge::tolerance(b, first)?.min(edge::tolerance(b, second)?);
+    let section = Section {
+        face: tip.face,
+        rails: tip.rails,
+        rail_tolerance: budget,
+        sharp,
+        rail_orientation: if one == two {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        },
+    };
+    let junction = Junction {
+        cross_edge: tip.cross.0,
+        vertices: tip.cross.1,
+        point: tip.point,
+    };
+    let editing = b.editing_enabled();
+    b.set_editing_enabled(true);
+    let edit = |k: &mut Kernel| {
+        b.with_rollback_untouched(
+            |b| {
+                let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                for (f, surface) in tip.longer {
+                    install_extended_surface(k, b, f, surface)?;
+                }
+                let (e, f) = tip.onward;
+                hold_as_support_circle(k, b, e, f)?;
+                remove_chain(k, b, &[section], &[junction], &[], budget)?;
+                b.refresh_cached_topology();
+                let found = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                validate_chain(&input, &found)?;
+                // the check reads topology and gaps only: a boundary may still cross itself
+                rounds_cross(k, b, &[tip.onward.1])
+            },
+            Result::is_ok,
+        )
+    };
+    let closed = Context::with_committed_notifications(k, edit);
+    b.set_editing_enabled(editing);
+    closed
 }
 
 /// The selected faces in groups joined by shared edges, each group in face order and the
