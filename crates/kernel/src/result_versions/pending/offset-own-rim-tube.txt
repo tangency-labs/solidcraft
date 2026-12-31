@@ -1,1 +1,0 @@
-offset: a shell or thickened sheet no longer takes the other rim of a very thin sheet for its own; one moved inward by two tolerances is refused instead of returning broken topology (#42483)
