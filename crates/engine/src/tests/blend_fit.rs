@@ -5248,7 +5248,11 @@ fn distance_and_angle_chamfer_on_slanted_shaft_holds_its_size() {
         let q = slant_deg.to_radians();
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"base": [0, 0, -40], "radius": 20, "height": 80, "body_name": "Shaft"}));
-        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 100, "height": 100, "axis": [q.sin(), 0, q.cos()], "operation": "cut"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "radius": 100, "height": 100, "axis": [q.det_sin(), 0, q.det_cos()], "operation": "cut"}),
+        );
         let before = volume(&mut s);
         let reply = run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 0]], "distance": 2, "angle": angle}));
         assert!(reply["warning"].is_null(), "slant={slant_deg} angle={angle}: {reply}");
