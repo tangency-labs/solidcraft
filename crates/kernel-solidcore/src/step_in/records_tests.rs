@@ -1250,3 +1250,49 @@ fn a_record_with_more_items_than_its_size_pays_for_is_refused() {
     assert!(imp.bodies.is_empty());
     assert!(imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
 }
+
+/// A body of a kernel that has a record to give, and whose own form can't be written.
+#[derive(Debug)]
+struct Unwritable(Brep);
+
+impl solidcraft_kernel_api::HeldBody for Unwritable {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+    fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+        Ok(solidcraft_kernel_api::Exported { record: self.0.clone(), history: None })
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn write_form(&self) -> Option<Result<solidcraft_kernel_api::KernelForm, solidcraft_kernel_api::BackendError>> {
+        panic!("this form can't be written")
+    }
+}
+
+#[derive(Debug)]
+struct UnwritableKernel;
+
+impl solidcraft_kernel_api::HeldKernel for UnwritableKernel {
+    fn backend(&self) -> solidcraft_kernel_api::BackendId {
+        solidcraft_kernel_api::BackendId("unwritable")
+    }
+}
+
+/// A body is kept in its kernel's own form only in work held to that kernel. On the program's route,
+/// and in work held to solidcore, it is kept as its record and its form is never asked for. A kernel
+/// that panics writing its form is an error.
+#[test]
+fn a_body_is_kept_in_its_kernels_form_only_in_that_kernels_work() {
+    use solidcraft_kernel_api::asked::WorkKernel;
+    let block = crate::box_solid(solidcore_record::Vec3::new(0.0, 0.0, 0.0), solidcore_record::Vec3::new(1.0, 2.0, 3.0)).unwrap();
+    let body = crate::Body::held(std::sync::Arc::new(Unwritable(block.record().clone())));
+    let keep = || super::records_from_bodies("Part", &[super::NativeRecordBody { name: "Block".into(), body: &body, issues: Vec::new() }]);
+    for (what, kept) in [("the program's route", keep()), ("solidcore's work", WorkKernel::solidcore().run(keep))] {
+        let (records, _) = kept.unwrap_or_else(|e| panic!("{what}: {e}"));
+        let kept = &records.bodies[0];
+        assert_eq!((kept.brep.as_ref().map(|brep| brep.faces.len()), kept.own_form.is_some()), (Some(6), false), "{what}");
+    }
+    let refused = WorkKernel::only(std::sync::Arc::new(UnwritableKernel)).run(keep).err().map(|e| e.to_string());
+    assert!(refused.as_ref().is_some_and(|why| why.contains("keep a body")), "{refused:?}");
+}
