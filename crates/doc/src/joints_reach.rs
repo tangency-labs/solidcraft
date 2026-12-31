@@ -13,7 +13,7 @@ use solidcraft_sketch::linalg;
 
 use super::{
     Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Sloped, Solution, Tree, Values, apply_links, bounded_step,
-    build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, sloped_jacobian,
+    build, close_within_by, jacobian, joint_values, largest, limit_bounds_at, link_chains, loop_groups, loop_scale, loose_gap, sloped_jacobian,
     sloped_values, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
@@ -277,7 +277,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         return Err(format!("its chain and loops have more than {MAX_LOOP_VALUES} values"));
     }
     let scale = loop_scale(tree, &around, &vals);
-    let raw_bounds = limit_bounds(tree, &vars);
+    let mut raw_bounds = limit_bounds_at(tree, &vars, &vals);
     let start: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
     // A distance steps by a share of the chain's size, of the way to the target or of the point's
     // reach from its joints, whichever is longest (one slider on its own has no size, and a part
@@ -324,28 +324,60 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         sloped
     };
     let sloped = sloped_for(&balls);
-    let effort = if explain { THOROUGH } else { FRAME };
+    let effort = if explain {
+        THOROUGH
+    } else if vars.iter().any(|(id, _)| tree.joints.get(id).is_some_and(|j| j.turn_slide_corner().is_some())) {
+        // A small final step can put the corner closer than the next frame's
+        // minimum gain. Finish it within this frame's usual step and work caps.
+        Effort { settle: 0.0, ..FRAME }
+    } else {
+        FRAME
+    };
     let mut damping = frame.as_ref().map_or(START_DAMPING, |carry| carry.damping);
+    // At a pin-slot's change of motion the target can be reached by turning OR by
+    // sliding, never by combining the two. The other poses already have one fixed bound.
+    let corners: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .filter_map(|(turn, &(id, i))| {
+            if i != 0 {
+                return None;
+            }
+            let (open, home) = tree.joints.get(&id)?.turn_slide_corner()?;
+            let slide = vars.iter().position(|v| *v == (id, 1))?;
+            (start.get(turn) == Some(&open) && start.get(slide) == Some(&home)).then_some((turn, slide))
+        })
+        .collect();
     let mut res = {
         let mut f = |x: &[f64], jac: Option<&mut [f64]>| {
             misses(&mut workspace, asm, r, scale, &vars, &closers, &apply_balls(x, &balls), &mut work, &spent, &sloped, jac)
         };
-        approach(
-            &mut f,
-            sloped.contains(&true),
-            &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
-            mt,
-            &mut x,
-            &bounds,
-            &cap,
-            tol,
-            loose_gap(scale),
-            effort,
-            &mut damping,
-            pin,
-        )
+        choose_motion(&corners, &mut x, &mut bounds, &mut damping, miss, |x, bounds, damping| {
+            approach(
+                &mut f,
+                sloped.contains(&true),
+                &|a, b| stride(asm, &vals, &vars, &paced, &apply_balls(a, &balls), &apply_balls(b, &balls)),
+                mt,
+                x,
+                bounds,
+                &cap,
+                tol,
+                loose_gap(scale),
+                effort,
+                damping,
+                pin,
+            )
+        })
     }
     .ok_or("a closed loop on its chain is open and can't close (joint.list shows its conflict)")?;
+    // Keep that choice when trying a ball's other coordinates or explaining a loop stop.
+    for (turn, slide) in corners {
+        for i in [turn, slide] {
+            if let (Some(b), Some(chosen)) = (raw_bounds.get_mut(i), bounds.get(i)) {
+                *b = *chosen;
+            }
+        }
+    }
     // If a ball joint started inside its limits (solved via `BallTurn`) and ran into a limit away
     // from pitch 0 / ±π, finish from there in its Z-Y-Z angles so `bounded_step` slides smoothly
     // along the cone without carrying high clamping damping into the next frame (#25705).
@@ -422,7 +454,8 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         // target's pull on it as if it were free.
         if f(&x).is_some() {
             for (id, i) in linked.iter().filter(|(id, _)| around.contains(id)) {
-                let (Some(v), Some((lo, hi))) = (work.get(id).and_then(|q| q.get(*i)).copied(), limit_bounds(tree, &[(*id, *i)]).first().copied())
+                let (Some(v), Some((lo, hi))) =
+                    (work.get(id).and_then(|q| q.get(*i)).copied(), limit_bounds_at(tree, &[(*id, *i)], &work).first().copied())
                 else {
                     continue;
                 };
@@ -470,7 +503,14 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let gained = before - miss(&res) > 1e-7;
     for ((id, i), v) in vars.iter().zip(&apply_balls(&x, &balls)).filter(|_| gained) {
         let Some(j) = tree.joints.get(id) else { continue };
-        if j.values.get(*i) == Some(v) {
+        // A reach converges to a stop from inside. Save the stop exactly so that the
+        // next frame can take the other motion, even after a save and reopen.
+        let v = match (j.turn_slide_corner(), *i) {
+            (Some((open, _)), 0) if (v - open).abs() <= 1e-10 => open,
+            (Some((_, home)), 1) if (v - home).abs() <= 1e-8 => home,
+            _ => *v,
+        };
+        if j.values.get(*i) == Some(&v) {
             continue;
         }
         let q = out.values.entry(*id).or_insert_with(|| {
@@ -479,10 +519,45 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             q
         });
         if let Some(slot) = q.get_mut(*i) {
-            *slot = *v;
+            *slot = v;
         }
     }
     Ok(out)
+}
+
+/// A pin-slot at its corner can leave it two ways. Try each from the same pose and keep
+/// the closer one. For several such joints try changing one choice at a time, keeping
+/// the best so far, so the number of solves stays linear. They share the reach's budget.
+fn choose_motion(
+    corners: &[(usize, usize)],
+    x: &mut Vec<f64>,
+    bounds: &mut Vec<(f64, f64)>,
+    damping: &mut f64,
+    miss: impl Fn(&[f64]) -> f64,
+    mut solve: impl FnMut(&mut Vec<f64>, &[(f64, f64)], &mut f64) -> Option<Vec<f64>>,
+) -> Option<Vec<f64>> {
+    if corners.is_empty() {
+        return solve(x, bounds, damping);
+    }
+    let (start, both, initial) = (x.clone(), bounds.clone(), *damping);
+    for &(_, slide) in corners {
+        let b = bounds.get_mut(slide)?;
+        b.1 = b.0;
+    }
+    let mut best = solve(x, bounds, damping);
+    for &(turn, slide) in corners {
+        let mut other = bounds.clone();
+        let b = other.get_mut(turn)?;
+        b.0 = b.1;
+        *other.get_mut(slide)? = *both.get(slide)?;
+        let (mut candidate, mut next_damping) = (start.clone(), initial);
+        if let Some(r) = solve(&mut candidate, &other, &mut next_damping)
+            && best.as_ref().is_none_or(|old| miss(&r) < miss(old))
+        {
+            (*x, *bounds, *damping, best) = (candidate, other, next_damping, Some(r));
+        }
+    }
+    best
 }
 
 /// A unit quaternion (w, x, y, z): a turn that composes without the lock of Euler angles.

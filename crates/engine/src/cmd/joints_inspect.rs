@@ -127,6 +127,7 @@ fn joint_json(s: &Session, found: &Lookup, sol: &joints::Solution, j: &Joint, q:
         id: j.id,
         name: j.name.clone(),
         kind: j.kind,
+        turn_then_slide: j.turn_then_slide,
         suppressed: j.suppressed,
         inactive,
         visible: s.joint_visible(j.id),

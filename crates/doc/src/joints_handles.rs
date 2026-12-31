@@ -100,12 +100,13 @@ pub fn motion_axes(doc: &Document, st: &ModelState, occurrence: u64, path: &[u64
         if joint.exprs.value(index).is_some() {
             continue;
         }
-        let Some(q) = values.get(&id).and_then(|q| q.get(index)).copied() else { continue };
+        let Some(current) = values.get(&id) else { continue };
+        let Some(q) = current.get(index).copied() else { continue };
         for requested in [1e-3, -1e-3] {
             let mut probe = values.clone();
             let Some(slot) = probe.get_mut(&id).and_then(|v| v.get_mut(index)) else { break };
             *slot = q + requested;
-            if let Some((lo, hi)) = joint.limits.get(index).copied().flatten() {
+            if let Some((lo, hi)) = joint.limits_at(current, index) {
                 *slot = (*slot).clamp(lo.min(hi), lo.max(hi));
             }
             let step = *slot - q;

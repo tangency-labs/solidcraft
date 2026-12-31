@@ -182,7 +182,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("joint")
         .contract(&LIMITS_CONTRACT)
         .output(output_schema_for::<SolveResult>)
-        .params("joint; index?: value index (default 0); min?, max? (numbers, or expressions the limit then follows as the parameters change; omit both to clear)"),
+        .params("joint; index?: value index (default 0); min?, max? (numbers or expressions; omit both to clear); turn_then_slide?: on a pin_slot with both limits set, slide only at the maximum angle and turn only at the minimum slide. Give this option alone to switch the rule on or off without changing either range."),
     CommandSpec::new("joint.dynamics", "Joint Dynamics", crate::checked!("joint.dynamics", dynamics))
         .icon("joint")
         .contract(&DYNAMICS_CONTRACT)
@@ -379,11 +379,7 @@ fn reexpressed(doc: &Document, st: &ModelState) -> Reexpressed {
             }
             // The limits first, so the values are held to the limits as they are now (#20242).
             let limits = joints::expressed_limits(&params, j).ok()?;
-            for (v, l) in q.iter_mut().zip(&limits) {
-                if let Some((lo, hi)) = l {
-                    *v = v.clamp(lo.min(*hi), hi.max(*lo));
-                }
-            }
+            joints::clamp_to_limits(j, &limits, &mut q);
             ((xy, o, a) != (j.offset_xy, j.offset, j.angle) || q != j.values || limits != j.limits).then_some((i, (xy, o, a, q, limits)))
         })
         .collect()
@@ -501,6 +497,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         b: ob,
         values: _,
         limits,
+        turn_then_slide,
         flip,
         offset,
         offset_xy,
@@ -522,6 +519,7 @@ fn joint_matches_except_values(a: &solidcraft_doc::joints::Joint, b: &solidcraft
         && *oa == b.a
         && *ob == b.b
         && *limits == b.limits
+        && *turn_then_slide == b.turn_then_slide
         && *flip == b.flip
         && *offset == b.offset
         && *offset_xy == b.offset_xy
@@ -3512,6 +3510,7 @@ fn new_joint(s: &mut Session, p: &Value, kind: JointKind, a: JointOrigin, b: Joi
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: reverse_param(p, kind, cmd)?.unwrap_or(false),
     };
@@ -3588,6 +3587,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: false,
     };
@@ -3727,6 +3727,7 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                turn_then_slide: false,
                 dynamics: Vec::new(),
                 reverse: false,
             });
@@ -3784,11 +3785,17 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "index is outside this joint's coordinates"))?,
         ),
     };
+    // A link may have moved the door since the joint last stored a value. The leg
+    // it occupies now determines which coordinate a single drive can change.
+    let current = if index.is_some() || joint.turn_then_slide { joints::joint_values(&active.assembly).remove(&id) } else { None };
+    let start = current.as_ref().unwrap_or(&joint.values);
+    let sequence = joint.held_by_sequence(start);
     let mut q = if let Some(index) = index {
         if p.get("values").is_some() {
             return Err(bad(cmd, "index goes with value, not values"));
         }
-        let mut q = joints::joint_values(&active.assembly).remove(&id).unwrap_or_else(|| vec![0.0; kind.dofs().len()]);
+        let mut q = start.clone();
+        q.resize(kind.dofs().len(), 0.0);
         if let Some(slot) = q.get_mut(index) {
             *slot = value(s, p.get("value").ok_or_else(|| bad(cmd, "give value"))?, kind.is_angle(index), cmd)?;
         }
@@ -3806,11 +3813,16 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if index.is_none() {
         for (i, v) in q.iter_mut().enumerate().skip(given) {
-            *v = joint.values.get(i).copied().unwrap_or(*v);
+            *v = start.get(i).copied().unwrap_or(*v);
         }
     }
     // What was asked for, before limits and motion links have their say.
     let requested = q.clone();
+    if let Some((held, stop)) = sequence
+        && let Some(v) = q.get_mut(held)
+    {
+        *v = stop;
+    }
     let driven: Vec<usize> = match index {
         Some(index) => vec![index],
         None => (0..given.min(kind.dofs().len())).collect(),
@@ -3818,7 +3830,8 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     // A suppressed joint places nothing: a value stored now would move the part only when the
     // joint is unsuppressed, and leave an undo step for a drive whose reply says nothing moved
     // (#9742). A joint in a motion link still carries its value to the joints it drives.
-    let hold = joint.suppressed && !active.assembly.links.iter().any(|l| l.a == id || l.b == id);
+    let suppressed = joint.suppressed && !active.assembly.links.iter().any(|l| l.a == id || l.b == id);
+    let hold = suppressed || sequence.is_some_and(|(held, _)| driven == [held]);
     drop(active);
     let kept = kept_values(s, p, id, cmd)?;
     // What the other joints of its loops stand at, to say which of them followed. Not for a drag's
@@ -3928,7 +3941,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         out.warnings.extend(links_at_limits(s));
-        let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
+        let held = if suppressed { Vec::new() } else { held_values(s, j, &requested, &driven, &r, sequence) };
         if let Some(first) = held.first()
             && !out.moved
             && out.reason.is_none()
@@ -4057,10 +4070,24 @@ pub(crate) fn link_sets(s: &Session, j: &Joint, i: usize) -> Option<(String, (u6
     Some((why, (l.a, l.ia)))
 }
 
+/// Which other motion has to finish before this value of a pin-slot is free.
+fn sequence_stop(j: &Joint, sequence: Option<(usize, f64)>, i: usize) -> Option<String> {
+    let (held, _) = sequence?;
+    if i != held {
+        return None;
+    }
+    let (open, home) = j.turn_slide_corner()?;
+    Some(if i == 0 {
+        format!("the angle is held until the slide returns to {} mm", expr::round_reported(home))
+    } else {
+        format!("the slide is held until the angle reaches {} deg", expr::round_reported(open.to_degrees()))
+    })
+}
+
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
 /// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
-fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value) -> Vec<HeldValue> {
+fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value, sequence: Option<(usize, f64)>) -> Vec<HeldValue> {
     let active = s.doc.active_assembly();
     let now = joints::joint_values(&active.assembly).remove(&j.id).unwrap_or_else(|| j.values.clone());
     let names = j.kind.dofs();
@@ -4074,6 +4101,8 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
         let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
         let name = names.get(i).copied().unwrap_or("value");
         let why = if let Some((why, _)) = link_sets(s, j, i) {
+            why
+        } else if let Some(why) = sequence_stop(j, sequence.or_else(|| j.held_by_sequence(&now)), i) {
             why
         } else if let Some(Some((lo, hi))) = j.limits.get(i)
             && (want < lo.min(*hi) || want > hi.max(*lo))
@@ -4312,10 +4341,15 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             .iter()
             .filter_map(|(id, i, upper)| {
                 let j = name(*id)?;
+                let why = sequence_stop(j, j.held_by_sequence(effective.get(id).unwrap_or(&j.values)), *i);
+                // A fixed bound blocks both ways. Name the end of the actual range
+                // the part rests on, whichever way the target pulled.
+                let upper = if why.is_some() { *i == 0 } else { *upper };
                 Some(LimitStop {
                     joint: j.name.clone(),
                     value: j.kind.dofs().get(*i).map(|d| (*d).to_string()),
-                    limit: if *upper { LimitSide::Max } else { LimitSide::Min },
+                    limit: if upper { LimitSide::Max } else { LimitSide::Min },
+                    why,
                 })
             })
             .collect()
@@ -4582,7 +4616,14 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
     if index >= dofs {
         return (wanted, None);
     }
-    let from = joint.values.get(index).copied().unwrap_or(0.0);
+    let current = if joint.turn_then_slide { joints::joint_values(&doc.active_assembly().assembly).remove(&id) } else { None };
+    let start = current.as_ref().unwrap_or(&joint.values);
+    if let Some((held, stop)) = joint.held_by_sequence(start)
+        && index == held
+    {
+        return (stop, None);
+    }
+    let from = start.get(index).copied().unwrap_or(0.0);
     let mut clamped = wanted;
     if let Some((lo, hi)) = joint.limits.get(index).copied().flatten() {
         clamped = clamped.clamp(lo.min(hi), hi.max(lo));
@@ -4594,7 +4635,7 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
         set_recoupled(&mut trial, tables);
         let mut val = from + (clamped - from) * t;
         if let Some(j) = trial.assembly.joints.iter_mut().find(|j| j.id == id) {
-            let mut q = j.values.clone();
+            let mut q = start.clone();
             if q.len() < dofs {
                 q.resize(dofs, 0.0);
             }
@@ -5117,8 +5158,8 @@ fn ratio_scale(s: &Session, a: u64, ia: usize, b: u64, ib: usize) -> f64 {
     unit(is_angle(s, b, ib)) / unit(is_angle(s, a, ia))
 }
 
-/// `joint.limits`: sets the limits of one value of a joint, or clears them when neither is
-/// given, then brings the joint's values inside its limits and solves.
+/// `joint.limits`: change a value's limits or the order of the motions, then bring the
+/// joint's values inside its limits and solve.
 fn limits(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.limits";
     let id = joint_id(s, p.get("joint"), cmd)?;
@@ -5126,26 +5167,44 @@ fn limits(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     let i = whole_index(p, "index", cmd)?;
-    let kind = s.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.kind).ok_or_else(|| bad(cmd, "joint"))?;
+    let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
+    let kind = joint.kind;
     if i >= kind.dofs().len() {
         return Err(bad(cmd, "no such value"));
     }
-    let lim = match (p.get("min"), p.get("max")) {
-        (Some(lo), Some(hi)) => Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?),
-        (None, None) => None,
+    let order = match p.get("turn_then_slide") {
+        None => None,
+        Some(Value::Bool(b)) if kind == JointKind::PinSlot => Some(*b),
+        Some(Value::Bool(_)) => return Err(bad(cmd, "`turn_then_slide` requires a pin-slot joint")),
+        Some(_) => return Err(bad(cmd, "`turn_then_slide` must be true or false")),
+    };
+    let mut limits = joint.limits.clone();
+    limits.resize(kind.dofs().len(), None);
+    let update = match (p.get("min"), p.get("max")) {
+        (Some(lo), Some(hi)) => Some(Some(limit_pair(s, lo, hi, kind.is_angle(i), cmd)?)),
+        (None, None) if order.is_some() => None,
+        (None, None) => Some(None),
         _ => return Err(bad(cmd, "give both `min` and `max`, or neither to clear")),
     };
+    if let Some(limit) = update
+        && let Some(slot) = limits.get_mut(i)
+    {
+        *slot = limit;
+    }
+    if order == Some(true) && limits.iter().any(Option::is_none) {
+        return Err(bad(cmd, "set both the angle and slide limits before enabling `turn_then_slide`"));
+    }
     let doc = s.doc_mut();
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
-    j.limits.resize(kind.dofs().len(), None);
-    if let Some(slot) = j.limits.get_mut(i) {
-        *slot = lim;
+    if update.is_some() {
+        // An end typed as an expression keeps it, so the limit follows its parameters (#20242).
+        j.exprs.set_limit(i, [typed(p.get("min")), typed(p.get("max"))]);
     }
-    // An end typed as an expression keeps it, so the limit follows its parameters (#20242).
-    j.exprs.set_limit(i, [typed(p.get("min")), typed(p.get("max"))]);
+    j.turn_then_slide = order.unwrap_or(j.turn_then_slide) && limits.iter().all(Option::is_some);
     let mut q = j.values.clone();
     q.resize(kind.dofs().len(), 0.0);
-    joints::clamp(j, &mut q);
+    joints::clamp_to_limits(j, &limits, &mut q);
+    j.limits = limits;
     j.values = q;
     let sol = resolve(s);
     reply(cmd, SolveResult { solved: solve_report(&sol, p), omitted: None, param_warnings: Vec::new() })
@@ -5431,6 +5490,7 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     let was = j.kind;
     j.kind = k;
     j.reverse &= k == JointKind::Revolute;
+    j.turn_then_slide &= k == JointKind::PinSlot;
     // A constraint changed to another kind of joint is a plain joint now: its tag would keep
     // restarting it, and a tangent's gap expression would leave the radius out of its offset.
     if k != was && plain {
@@ -6190,6 +6250,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 id: j.id,
                 name: j.name.clone(),
                 kind: j.kind,
+                turn_then_slide: j.turn_then_slide,
                 a: j.a.occurrence,
                 b: j.b.occurrence,
                 a_inside: j.a.inside.clone(),

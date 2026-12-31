@@ -624,6 +624,162 @@ fn joint_limits_accept_ordered_and_equal_bounds_after_unit_conversion() {
     }
 }
 
+/// #38738: a door pivots about Z and slides into its pocket along X.
+pub(super) fn pocket_door() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Door", "grounded": false, "activate": false}));
+    run(&mut s, "joint.as_built", json!({"type": "pin_slot", "name": "Slot", "a": 0, "b": "Door", "limits": [[0, 90], [0, 60]]}));
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "turn_then_slide": true}));
+    s
+}
+
+#[test]
+fn turn_then_slide_holds_the_other_motion_in_both_directions() {
+    let mut s = pocket_door();
+    let drive = |s: &mut Session, index: usize, value: f64| run(s, "joint.drive", json!({"joint": "Slot", "index": index, "value": value}));
+    let handles =
+        |s: &Session| solidcraft_doc::joints::motion_axes(&s.doc, &s.model.state(), occ(s, "Door"), &[]).iter().map(|a| a.index).collect::<Vec<_>>();
+    let tip = Vec3::new(10.0, 0.0, 0.0);
+    assert_eq!(dof_of(&mut s, "Door"), 1);
+    assert_eq!(run(&mut s, "joint.inspect", json!({"joint": "Slot"}))["joints"][0]["turn_then_slide"], true);
+    for angle in [0.0, 45.0, 89.99] {
+        drive(&mut s, 0, angle);
+        let before = s.doc.to_json();
+        let r = drive(&mut s, 1, 25.0);
+        assert_eq!(r["moved"], false, "{r}");
+        assert_eq!(r["held"][0]["name"], "slide", "{r}");
+        assert!(r["reason"].as_str().is_some_and(|why| why.contains("90 deg")), "{r}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(handles(&s), [0]);
+        assert!(near(place(&s, "Door", Vec3::ZERO), Vec3::ZERO));
+    }
+    let r = run(&mut s, "joint.drive", json!({"joint": "Slot", "values": [30, 25]}));
+    assert_eq!(r["held"][0]["name"], "slide", "{r}");
+    assert_eq!(values_of(&s, "Slot"), [30f64.to_radians(), 0.0]);
+    let r = run(&mut s, "joint.drive", json!({"joint": "Slot", "values": [90, 25]}));
+    assert_eq!(r["held"][0]["name"], "slide", "{r}");
+    assert_eq!(values_of(&s, "Slot"), [FRAC_PI_2, 0.0]);
+    assert_eq!(handles(&s), [0, 1]);
+    assert_eq!(dof_of(&mut s, "Door"), 2);
+    assert!(near(place(&s, "Door", tip), Vec3::new(0.0, 10.0, 0.0)));
+    drive(&mut s, 1, 25.0);
+    assert!(near(place(&s, "Door", tip), Vec3::new(25.0, 10.0, 0.0)));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(run(&mut s, "joint.list", json!({}))["joints"][0]["turn_then_slide"], true);
+    assert_eq!(handles(&s), [1]);
+    assert_eq!(dof_of(&mut s, "Door"), 1);
+    let r = drive(&mut s, 0, 20.0);
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["held"][0]["name"], "angle", "{r}");
+    assert!(r["reason"].as_str().is_some_and(|why| why.contains("0 mm")), "{r}");
+    let r = run(&mut s, "joint.drive", json!({"joint": "Slot", "values": [45, 80]}));
+    assert_eq!(r["held"][0]["name"], "angle", "{r}");
+    assert_eq!(values_of(&s, "Slot"), [FRAC_PI_2, 60.0]);
+    let r = run(&mut s, "joint.drive", json!({"joint": "Slot", "values": [0, 0]}));
+    assert_eq!(r["held"][0]["name"], "angle", "{r}");
+    assert_eq!(values_of(&s, "Slot"), [FRAC_PI_2, 0.0]);
+    assert_eq!(handles(&s), [0, 1]);
+    drive(&mut s, 0, 0.0);
+    assert!(near(place(&s, "Door", tip), tip));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(values_of(&s, "Slot"), [FRAC_PI_2, 0.0]);
+}
+
+#[test]
+fn turn_then_slide_honours_the_slide_a_motion_link_sets() {
+    let mut s = pocket_door();
+    run(&mut s, "component.create", json!({"name": "Rail", "grounded": false, "activate": false}));
+    run(&mut s, "joint.as_built", json!({"type": "slider", "name": "Travel", "a": 0, "b": "Rail"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Travel", "b": "Slot", "ib": 1, "ratio": 1}));
+    run(&mut s, "joint.drive", json!({"joint": "Travel", "value": 20}));
+    assert!(near(place(&s, "Door", Vec3::ZERO), Vec3::ZERO));
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "value": 90}));
+    assert!(near(place(&s, "Door", Vec3::ZERO), Vec3::new(20.0, 0.0, 0.0)));
+    let before = s.doc.to_json();
+    for drive in [json!({"joint":"Slot", "value":10}), json!({"joint":"Slot", "index":0, "value":10})] {
+        let r = run(&mut s, "joint.drive", drive);
+        assert_eq!(r["held"][0]["name"], "angle", "{r}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let mut preview = (*s.doc).clone();
+    let id = preview.assembly.joints[0].id;
+    assert_eq!(super::drive_preview(&mut preview, &s.model.state(), id, 0, 0.0), (FRAC_PI_2, None));
+    assert_eq!(preview.to_json(), before);
+    run(&mut s, "joint.drive", json!({"joint": "Travel", "value": 0}));
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "value": 10}));
+    assert_eq!(values_of(&s, "Slot"), [10f64.to_radians(), 0.0]);
+}
+
+#[test]
+fn turn_then_slide_resolves_two_linked_values_in_either_file_order() {
+    let mut s = pocket_door();
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "value": 90}));
+    let slot = s.doc.assembly.joints[0].id;
+    for (name, kind, value, i) in [("Travel", "slider", 20, 1), ("Swing", "revolute", 30, 0)] {
+        run(&mut s, "component.create", json!({"name": name, "grounded": false, "activate": false}));
+        run(&mut s, "joint.as_built", json!({"type": kind, "name": name, "a": 0, "b": name}));
+        run(&mut s, "joint.drive", json!({"joint": name, "value": value}));
+        run(&mut s, "joint.motion_link", json!({"a": name, "b": "Slot", "ib": i, "ratio": 1}));
+    }
+    let mut asm = s.doc.assembly.clone();
+    let values = solidcraft_doc::joints::joint_values(&asm);
+    assert_eq!(values[&slot], [30f64.to_radians(), 0.0]);
+    asm.links.reverse();
+    assert_eq!(solidcraft_doc::joints::joint_values(&asm), values);
+}
+
+#[test]
+fn turn_then_slide_is_optional_and_needs_both_pin_slot_ranges() {
+    let mut s = pocket_door();
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "turn_then_slide": false}));
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("turn_then_slide"));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "values": [30, 20]}));
+    assert_eq!(values_of(&s, "Slot"), [30f64.to_radians(), 20.0]);
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "turn_then_slide": true}));
+    assert_eq!(values_of(&s, "Slot"), [30f64.to_radians(), 0.0]);
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "index": 1}));
+    assert!(!s.doc.assembly.joints[0].turn_then_slide);
+    for p in [
+        json!({"joint": "Slot", "turn_then_slide": true}),
+        json!({"joint": "Slot", "turn_then_slide": "yes"}),
+        json!({"joint": "Slot", "turn_then_slide": null}),
+    ] {
+        let before = s.doc.to_json();
+        let undo = s.undo.len();
+        assert!(s.execute("joint.limits", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.undo.len(), undo);
+    }
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "index": 1, "min": 0, "max": 80, "turn_then_slide": true}));
+    assert!(s.doc.assembly.joints[0].turn_then_slide);
+    run(&mut s, "joint.edit", json!({"joint": "Slot", "type": "cylindrical"}));
+    assert!(!s.doc.assembly.joints[0].turn_then_slide);
+    assert!(s.execute("joint.limits", &json!({"joint": "Slot", "turn_then_slide": true})).is_err());
+}
+
+#[test]
+fn turn_then_slide_follows_the_parameter_stops_while_open_or_closed() {
+    let mut s = pocket_door();
+    run(&mut s, "parameters.add", json!({"name": "opening", "expression": "75 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "front", "expression": "5 mm"}));
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "min": -10, "max": "opening"}));
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "index": 1, "min": "front", "max": 65}));
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "index": 1, "value": 20}));
+    assert_eq!(values_of(&s, "Slot"), [0.0, 5.0]);
+    run(&mut s, "parameters.change", json!({"name": "front", "expression": "2 mm"}));
+    assert_eq!(values_of(&s, "Slot"), [0.0, 2.0]);
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "value": 100}));
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "index": 1, "value": 20}));
+    assert_eq!(values_of(&s, "Slot"), [75f64.to_radians(), 20.0]);
+    run(&mut s, "parameters.change", json!({"name": "opening", "expression": "90 deg"}));
+    assert_eq!(values_of(&s, "Slot"), [FRAC_PI_2, 20.0]);
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "index": 1, "value": 2}));
+    run(&mut s, "joint.drive", json!({"joint": "Slot", "value": -10}));
+    assert_eq!(values_of(&s, "Slot"), [(-10f64).to_radians(), 2.0]);
+}
+
 #[test]
 fn deleted_joint_ids_are_not_reused_after_reopening() {
     for command in ["joint.create", "joint.as_built"] {
@@ -9226,6 +9382,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: false,
     };
@@ -9331,6 +9488,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: false,
     };
@@ -9726,6 +9884,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: false,
     };
@@ -9790,6 +9949,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         starts_at: None,
         constraint: None,
         center_faces: false,
+        turn_then_slide: false,
         dynamics: Vec::new(),
         reverse: false,
     };

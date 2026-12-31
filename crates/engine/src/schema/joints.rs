@@ -1248,7 +1248,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
 }
 
 /// Set one of a joint's value limits, or clear it. A value already past the new limit moves to
-/// it. Give `min` and `max` together, or neither to clear.
+/// it. Give `min` and `max` together, or neither to clear. With only `turn_then_slide`, keep both ranges.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = limits_required)]
 pub struct JointLimitsParams {
@@ -1270,6 +1270,12 @@ pub struct JointLimitsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub max: Option<JointValue>,
+    /// Pin-slot with both limits set. True holds the slide at its minimum until the angle
+    /// reaches its maximum and holds the angle there until the slide returns. False removes
+    /// that condition, as does clearing either range.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub turn_then_slide: Option<bool>,
     /// Leave out `dof` and `fixed` in the reply. Default: false.
     #[serde(default)]
     pub quiet: Option<bool>,
@@ -1294,7 +1300,8 @@ impl<'de> Deserialize<'de> for JointLimitsParams {
             (None, None) => (None, None),
             _ => return Err(D::Error::custom(whole("give both `min` and `max`, or neither to clear"))),
         };
-        Ok(JointLimitsParams { joint, index, min, max, quiet: flag(&m, "quiet")? })
+        let turn_then_slide = given(&m, "turn_then_slide", |v| v.as_bool().ok_or_else(|| "`turn_then_slide` must be true or false".into()))?;
+        Ok(JointLimitsParams { joint, index, min, max, turn_then_slide, quiet: flag(&m, "quiet")? })
     }
 }
 
@@ -1607,6 +1614,9 @@ pub struct ListedJoint {
     #[serde(rename = "type")]
     #[schemars(with = "JointKindName")]
     pub kind: JointKind,
+    /// A pin-slot whose slide waits for the maximum angle. Left out for independent motions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_then_slide: bool,
     /// Side a's occurrence, by id.
     pub a: u64,
     /// Side b's occurrence, by id.
@@ -2079,6 +2089,9 @@ pub struct InspectedJoint {
     #[serde(rename = "type")]
     #[schemars(with = "JointKindName")]
     pub kind: JointKind,
+    /// A pin-slot whose slide waits for the maximum angle. Left out for independent motions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_then_slide: bool,
     /// Whether the joint is suppressed.
     pub suppressed: bool,
     /// As in `joint.list`: the joint places nothing now though it isn't suppressed itself. Left
@@ -3358,6 +3371,9 @@ pub struct LimitStop {
     pub value: Option<String>,
     /// Which limit.
     pub limit: LimitSide,
+    /// What holds this value at the stop when the other motion of a pin-slot must finish first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// A value a reach would have moved, which an expression keeps where it is.

@@ -39,6 +39,25 @@ Each of `a` and `b` in `joint.create` is one of these:
 
 A slider's value grows as b moves along +z of its origin. Give its two origins the same point, so 0 is the position as modelled.
 
+### A pocket door that swings before it slides
+
+Give the `pin_slot` joint both ranges, for example `"limits":[[0,90],[0,60]]`. Then call
+`joint.limits {"joint":"Door","turn_then_slide":true}`. This keeps the slide at its minimum
+until the angle reaches its maximum and keeps the angle there until the slide returns.
+Both stops follow their limit expressions. The rule is off by default and needs no contact set.
+
+1. Drive `{"joint":"Door","index":0,"value":90}` with `joint.drive` to swing open.
+2. Drive `{"joint":"Door","index":1,"value":60}` to slide into the pocket.
+3. Drive index 1 back to 0, then drive index 0 back to 0 to shut the door.
+
+One `joint.drive` changes one motion at a time, even with both `values` supplied.
+An out-of-order drive reports the held value in `held`. For `joint.reach`, aim for the
+fully open, unslid position before reaching along the other motion. A stop caused by
+the other motion is explained in `stopped_by_limit[].why`. `joint.list` and
+`joint.inspect` show `turn_then_slide` when enabled. Use `joint.limits` with
+`"turn_then_slide":false` to keep the ranges and remove the rule. Clearing either range
+or changing the joint type also removes it.
+
 ## Commands
 
 ```json

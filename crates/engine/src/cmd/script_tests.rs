@@ -1061,6 +1061,23 @@ fn a_3d_sketch_with_dimensions_and_constraints_replays() {
     assert!((end.x - 150.0).abs() < 1e-6, "{end:?}");
 }
 
+/// The script must set both ranges before the rule and keep the angle's expression.
+#[test]
+fn turn_then_slide_replays_with_its_parameter_stop() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Cabinet", "grounded": true, "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Door", "grounded": false, "activate": false}));
+    run(&mut s, "parameters.add", json!({"name": "opening", "expression": "90 deg"}));
+    run(&mut s, "joint.as_built", json!({"name": "Slot", "type": "pin_slot", "a": "Cabinet", "b": "Door", "limits": [[0, "opening"], [0, 60]]}));
+    run(&mut s, "joint.limits", json!({"joint": "Slot", "turn_then_slide": true}));
+    let mut t = replay(&script(&mut s));
+    assert!(t.doc.assembly.joints[0].turn_then_slide);
+    run(&mut t, "parameters.change", json!({"name": "opening", "expression": "60 deg"}));
+    let r = run(&mut t, "joint.drive", json!({"joint": "Slot", "index": 1, "value": 15}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert!(r["reason"].as_str().is_some_and(|why| why.contains("60 deg")), "{r}");
+}
+
 /// Two components with placements, grounding, a revolute joint with values and
 /// limits, and a motion link: the script replays into the same design, ids
 /// included (both sessions allocate in the same order).

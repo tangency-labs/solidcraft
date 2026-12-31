@@ -741,7 +741,7 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
+    handled: [id, name, kind, a, b, values, limits, turn_then_slide, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
@@ -1462,8 +1462,14 @@ fn timeline_steps(
             for (i, l) in j.limits.iter().enumerate() {
                 if let Some((min, max)) = l {
                     let (min, max) = if j.kind.is_angle(i) { (min.to_degrees(), max.to_degrees()) } else { (*min, *max) };
+                    let [lo, hi] = j.exprs.limit(i);
+                    let min = lo.map_or_else(|| json!(min), |e| json!(e));
+                    let max = hi.map_or_else(|| json!(max), |e| json!(e));
                     out.push(step("joint.limits", json!({"joint": j.name, "index": i, "min": min, "max": max})));
                 }
+            }
+            if j.turn_then_slide {
+                out.push(step("joint.limits", json!({"joint": j.name, "turn_then_slide": true})));
             }
         }
         if j.suppressed {

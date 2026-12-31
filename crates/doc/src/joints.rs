@@ -1020,6 +1020,9 @@ pub struct Joint {
     /// Per value: (min, max) limits.
     #[serde(default)]
     pub limits: Vec<Option<(f64, f64)>>,
+    /// Pin-slot: the slide can leave its minimum only at the maximum angle, and vice versa.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_then_slide: bool,
     /// Don't mate: B's z along A's instead of against it (by default the origins mate, as two
     /// faces meeting).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1078,6 +1081,50 @@ impl Joint {
     /// Whether larger values turn B clockwise about A's z: a revolute joint with `reverse`.
     pub fn turns_back(&self) -> bool {
         self.reverse && self.kind == JointKind::Revolute
+    }
+
+    /// Where both motions of a sequenced pin-slot meet. Read the bounds each time, since
+    /// an expression can change either stop. Other joint types and incomplete files have
+    /// no such condition.
+    pub fn turn_slide_corner(&self) -> Option<(f64, f64)> {
+        self.turn_slide_corner_in(&self.limits)
+    }
+
+    fn turn_slide_corner_in(&self, limits: &[Option<(f64, f64)>]) -> Option<(f64, f64)> {
+        if !self.turn_then_slide || self.kind != JointKind::PinSlot {
+            return None;
+        }
+        let [Some((a, b)), Some((x, y)), ..] = limits else { return None };
+        Some((a.max(*b), x.min(*y)))
+    }
+
+    /// At the corner either coordinate can move. Else one is held to its stop by the other.
+    pub fn held_by_sequence(&self, q: &[f64]) -> Option<(usize, f64)> {
+        let (open, home) = self.turn_slide_corner()?;
+        let [angle, slide, ..] = q else { return None };
+        if *angle < open {
+            Some((1, home))
+        } else if *slide > home {
+            Some((0, open))
+        } else {
+            None
+        }
+    }
+
+    /// The coordinate's limits in this pose, including a stop imposed by its companion.
+    fn limits_at(&self, q: &[f64], i: usize) -> Option<(f64, f64)> {
+        if let Some((held, stop)) = self.held_by_sequence(q)
+            && i == held
+        {
+            return Some((stop, stop));
+        }
+        self.limits.get(i).copied().flatten()
+    }
+
+    /// Only a sequenced pin-slot needs the current pose to count its available motions.
+    fn available(&self, vals: &Values) -> impl Iterator<Item = (u64, usize)> {
+        let held = if self.turn_then_slide { self.held_by_sequence(vals.get(&self.id).unwrap_or(&self.values)) } else { None };
+        (0..self.kind.dofs().len()).filter(move |&i| held.is_none_or(|(h, _)| i != h)).map(|i| (self.id, i))
     }
 
     /// The placement whose assembly holds this joint: the deepest occurrence both its sides are
@@ -2757,9 +2804,27 @@ pub(crate) fn occurrence_world_as_designed(doc: &Document, occ: u64) -> Mat {
 
 /// Clamp values to the joint's limits.
 pub fn clamp(j: &Joint, q: &mut [f64]) {
+    clamp_to_limits(j, &j.limits, q);
+}
+
+/// Clamp against the limits just evaluated, before they replace the saved ones. A request
+/// outside both legs stays on the leg the joint occupies. At their meeting point a request
+/// for both motions turns first. Restoring a saved pose on either leg always works.
+pub fn clamp_to_limits(j: &Joint, limits: &[Option<(f64, f64)>], q: &mut [f64]) {
     for (i, v) in q.iter_mut().enumerate() {
-        if let Some(Some((lo, hi))) = j.limits.get(i) {
+        if let Some(Some((lo, hi))) = limits.get(i) {
             *v = v.clamp(lo.min(*hi), hi.max(*lo));
+        }
+    }
+    if let Some((open, home)) = j.turn_slide_corner_in(limits)
+        && let [angle, slide, ..] = q
+        && *angle < open
+        && *slide > home
+    {
+        if matches!(j.held_by_sequence(&j.values), Some((0, _))) {
+            *angle = open;
+        } else {
+            *slide = home;
         }
     }
 }
@@ -2961,12 +3026,13 @@ const MAX_LINK_PASSES: usize = 64;
 /// whatever the values were before and however the links are stored, so applying them again
 /// changes nothing (links that form a cycle stop after `MAX_LINK_PASSES`).
 fn apply_links(asm: &Assembly, vals: &mut Values) {
-    let limits: BTreeMap<(u64, usize), (f64, f64)> = asm
+    let limits: BTreeMap<(u64, usize), (&Joint, &MotionLink)> = asm
         .links
         .iter()
         .filter_map(|l| {
-            let (lo, hi) = asm.joints.iter().find(|j| j.id == l.b)?.limits.get(l.ib).copied().flatten()?;
-            Some(((l.b, l.ib), (lo.min(hi), hi.max(lo))))
+            let j = asm.joints.iter().find(|j| j.id == l.b)?;
+            j.limits.get(l.ib).copied().flatten()?;
+            Some(((l.b, l.ib), (j, l)))
         })
         .collect();
     // The linked values, to see whether a pass changed any (several links writing one value
@@ -2975,16 +3041,32 @@ fn apply_links(asm: &Assembly, vals: &mut Values) {
     for _ in 0..MAX_LINK_PASSES {
         let before = linked(vals);
         for l in &asm.links {
-            let Some(src) = vals.get(&l.a).and_then(|q| q.get(l.ia)).copied() else { continue };
-            let mut next = l.follow(src);
             // A hand-edited table (or source) that gives no number leaves b where it is.
-            if !next.is_finite() {
+            let wanted = |link: &MotionLink| vals.get(&link.a)?.get(link.ia).map(|v| link.follow(*v)).filter(|v| v.is_finite());
+            let target = limits.get(&(l.b, l.ib)).map(|(j, _)| *j);
+            // If both motions follow links, constrain the pair together, once per pass.
+            // At the corner two conflicting links must not depend on their file order.
+            if let Some(j) = target
+                && j.turn_slide_corner().is_some()
+                && let (Some((_, turn)), Some((_, slide))) = (limits.get(&(l.b, 0)), limits.get(&(l.b, 1)))
+            {
+                if l.ib == 0 {
+                    let pair = [wanted(turn), wanted(slide)];
+                    if let Some(q) = vals.get_mut(&l.b) {
+                        for (v, next) in q.iter_mut().zip(pair) {
+                            *v = next.unwrap_or(*v);
+                        }
+                        clamp(j, q);
+                    }
+                }
                 continue;
             }
-            if let Some((lo, hi)) = limits.get(&(l.b, l.ib)) {
-                next = next.max(*lo).min(*hi);
+            let Some(mut next) = wanted(l) else { continue };
+            let Some(q) = vals.get_mut(&l.b) else { continue };
+            if let Some((lo, hi)) = target.and_then(|j| j.limits_at(q, l.ib)) {
+                next = next.max(lo.min(hi)).min(hi.max(lo));
             }
-            if let Some(v) = vals.get_mut(&l.b).and_then(|q| q.get_mut(l.ib)) {
+            if let Some(v) = q.get_mut(l.ib) {
                 *v = next;
             }
         }
@@ -3007,6 +3089,10 @@ fn joint_values_storing(asm: &Assembly, stored: &Values) -> Values {
         .map(|j| {
             let mut q = stored.get(&j.id).unwrap_or(&j.values).clone();
             q.resize(j.kind.dofs().len(), 0.0);
+            // A linked follower must see the allowed pose, even for an inconsistent saved pair.
+            if j.turn_then_slide {
+                clamp(j, &mut q);
+            }
             (j.id, q)
         })
         .collect();
@@ -3695,7 +3781,7 @@ fn unknowns(tree: &Tree, around: &BTreeSet<u64>, asm: &Assembly, linked: &BTreeS
     vars
 }
 
-/// Each value's limits, or none.
+/// Each value's limits in the pose the solve starts from, or none.
 fn limit_bounds(tree: &Tree, vars: &[(u64, usize)]) -> Vec<(f64, f64)> {
     vars.iter()
         .map(|(id, i)| match tree.joints.get(id).and_then(|j| j.limits.get(*i).copied().flatten()) {
@@ -3703,6 +3789,22 @@ fn limit_bounds(tree: &Tree, vars: &[(u64, usize)]) -> Vec<(f64, f64)> {
             None => (f64::NEG_INFINITY, f64::INFINITY),
         })
         .collect()
+}
+
+/// Static limits, with the held coordinate of a sequenced pin-slot pinned in this pose.
+fn limit_bounds_at(tree: &Tree, vars: &[(u64, usize)], vals: &Values) -> Vec<(f64, f64)> {
+    let mut bounds = limit_bounds(tree, vars);
+    for ((id, i), bound) in vars.iter().zip(&mut bounds) {
+        if bound.0.is_finite()
+            && let Some(j) = tree.joints.get(id)
+            && j.turn_then_slide
+            && let Some((held, stop)) = j.held_by_sequence(vals.get(id).unwrap_or(&j.values))
+            && held == *i
+        {
+            *bound = (stop, stop);
+        }
+    }
+    bounds
 }
 
 /// The loops' size: the diagonal of the box around their joints' A frames, 1 mm to 1 km. Points
@@ -3822,7 +3924,7 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
         let scale = loop_scale(tree, around, vals);
         let step: Vec<f64> =
             vars.iter().map(|(id, i)| NUDGE * if tree.joints.get(id).is_some_and(|j| j.kind.is_angle(*i)) { 1.0 } else { scale }).collect();
-        let bounds = limit_bounds(tree, &vars);
+        let bounds = limit_bounds_at(tree, &vars, &near);
         let x0: Vec<f64> = vars.iter().map(|(id, i)| near.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
         let mut x: Vec<f64> = x0
             .iter()
@@ -4374,7 +4476,8 @@ fn close_group_by(
     scale: f64,
     vars: Vec<(u64, usize)>,
 ) -> Option<BTreeMap<(u64, usize), f64>> {
-    let bounds = limit_bounds(tree, &vars);
+    let bounds = limit_bounds_at(tree, &vars, vals);
+    let sequenced: Vec<_> = around.iter().filter_map(|id| tree.joints.get(id)).filter(|j| j.turn_then_slide).collect();
     // Closer than the conflict check needs: 1e-7 mm, and turns of 1e-10 rad across the loop.
     let tol = (1e-10 * scale).min(1e-7);
     let stored: Vec<f64> = vars.iter().map(|(id, i)| vals.get(id).and_then(|q| q.get(*i)).copied().unwrap_or(0.0)).collect();
@@ -4408,6 +4511,13 @@ fn close_group_by(
         for ((id, i), (v, (lo, hi))) in vars.iter().zip(values(x).iter().zip(&bounds)) {
             if let Some(slot) = into.get_mut(id).and_then(|q| q.get_mut(*i)) {
                 *slot = v.max(*lo).min(*hi);
+            }
+        }
+        // At the meeting point both coordinates have a range. A trial must still leave
+        // by just one of them, including when a closed loop moves this joint indirectly.
+        for j in &sequenced {
+            if let Some(q) = into.get_mut(&j.id) {
+                clamp(j, q);
             }
         }
         apply_links(asm, into);
@@ -4541,9 +4651,12 @@ fn close_group_by(
     // The values that changed from what is stored.
     let moved = vars
         .iter()
-        .zip(&values(&x))
-        .filter(|((id, i), v)| tree.joints.get(id).is_some_and(|j| tree.stored(j).get(*i).is_none_or(|s| (s - *v).abs() > 1e-12)))
-        .map(|(var, v)| (*var, *v))
+        .zip(values(&x))
+        .filter_map(|(&(id, i), v)| {
+            let j = tree.joints.get(&id)?;
+            let v = if j.turn_then_slide { *placing.get(&id)?.get(i)? } else { v };
+            tree.stored(j).get(i).is_none_or(|s| (s - v).abs() > 1e-12).then_some(((id, i), v))
+        })
         .collect();
     *vals = placing;
     Some(moved)
@@ -5826,7 +5939,7 @@ fn build<'a>(
             }
             let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
             if let Some(j) = tree.joints.get(&j_id) {
-                for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
+                for v in j.available(vals) {
                     match sources.get(&v) {
                         Some(from) => common.extend(from.iter().copied()),
                         None if shared.contains(&v) => {
@@ -5922,7 +6035,7 @@ fn build<'a>(
                 }
                 let (mut own, mut common) = moved_by.get(&occ).cloned().unwrap_or_default();
                 if let Some(j) = tree.joints.get(&j_id) {
-                    for v in (0..j.kind.dofs().len()).map(|i| (j.id, i)) {
+                    for v in j.available(vals) {
                         match sources.get(&v) {
                             Some(from) => common.extend(from.iter().copied()),
                             None if shared.contains(&v) => {
@@ -7163,6 +7276,7 @@ mod tests {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                turn_then_slide: false,
                 dynamics: Vec::new(),
                 reverse: false,
             })

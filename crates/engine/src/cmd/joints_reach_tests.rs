@@ -63,6 +63,63 @@ fn two_link(x: f64, y: f64, l1: f64, l2: f64) -> (f64, f64) {
 }
 
 #[test]
+fn turn_then_slide_reaches_both_legs_without_cutting_the_corner() {
+    let mut s = super::tests::pocket_door();
+    let tip = Vec3::new(10.0, 0.0, 0.0);
+    // Swinging about the pin cannot move the pin itself. It must not slide yet.
+    let r = reach(&mut s, "Door", Vec3::ZERO, json!({"point": [15, 0, 0]}));
+    assert_eq!(r["reached"], false, "{r}");
+    assert_eq!(r["stopped_by_limit"][0]["value"], "slide", "{r}");
+    assert_eq!(r["stopped_by_limit"][0]["limit"], "min", "{r}");
+    assert!(r["stopped_by_limit"][0]["why"].as_str().is_some_and(|why| why.contains("90 deg")), "{r}");
+    assert_eq!(got(&r), Vec3::ZERO);
+    let r = reach(&mut s, "Door", tip, json!({"point": [0, 10, 0]}));
+    assert_eq!(r["reached"], true, "{r}");
+    assert_eq!(value(&mut s, "Slot"), 90.0);
+    // At the corner both motions can move the tip along X. Only the slide keeps Y at 10.
+    let r = reach(&mut s, "Door", tip, json!({"point": [15, 10, 0]}));
+    assert_eq!(r["reached"], true, "{r}");
+    assert_eq!(value(&mut s, "Slot"), 90.0);
+    let r = reach(&mut s, "Door", Vec3::ZERO, json!({"point": [15, 0, 0], "axis": [0, 1, 0], "z": [1, 0, 0]}));
+    assert_eq!(r["reached"], false, "{r}");
+    assert_eq!(r["stopped_by_limit"][0]["value"], "angle", "{r}");
+    assert_eq!(r["stopped_by_limit"][0]["limit"], "max", "{r}");
+    assert!(r["stopped_by_limit"][0]["why"].as_str().is_some_and(|why| why.contains("0 mm")), "{r}");
+    assert_eq!(value(&mut s, "Slot"), 90.0);
+    let r = reach(&mut s, "Door", Vec3::ZERO, json!({"point": [0, 0, 0]}));
+    assert_eq!(r["reached"], true, "{r}");
+    let r = reach(&mut s, "Door", tip, json!({"point": [10, 0, 0]}));
+    assert_eq!(r["reached"], true, "{r}");
+    assert!(place(&s, "Door", Vec3::ZERO).len() < 1e-8);
+    assert!(value(&mut s, "Slot").abs() < 1e-6);
+}
+
+#[test]
+fn turn_then_slide_drag_frames_can_reverse_at_both_stops() {
+    use solidcraft_doc::joints::{FrameCarry, Reach};
+    let s = super::tests::pocket_door();
+    let st = s.model.state();
+    let mut pose = (*s.doc).clone();
+    let mut carry = FrameCarry::default();
+    let mut drag = |point, to| {
+        let r = Reach { occurrence: occ(&s, "Door"), point, to, axis: None, joints: None, path: Vec::new(), scope: Default::default() };
+        for _ in 0..30 {
+            super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        }
+        pose.assembly.joints[0].values.clone()
+    };
+    let tip = Vec3::new(10.0, 0.0, 0.0);
+    let open = Vec3::new(0.0, 10.0, 0.0);
+    let corner = [std::f64::consts::FRAC_PI_2, 0.0];
+    assert_eq!(drag(tip, open), corner);
+    let slid = drag(Vec3::ZERO, Vec3::new(75.0, 0.0, 0.0));
+    assert_eq!(slid, [corner[0], 60.0]);
+    assert_eq!(drag(Vec3::ZERO, Vec3::ZERO), corner);
+    let closed = drag(tip, tip);
+    assert!(closed[0].abs() < 1e-7 && closed[1] == 0.0, "{closed:?}");
+}
+
+#[test]
 fn a_two_link_arm_reaches_its_closed_form_pose() {
     let mut s = arm(false, 30.0);
     let tip = Vec3::new(100.0, 0.0, 0.0);
