@@ -249,7 +249,6 @@
     "ui.drawing_panel.bodies_in_view": "Bryły w tym widoku",
     "ui.drawing_panel.bodies_in_view_hint": "Odznacz bryłę lub komponent, aby pominąć go w tym widoku.",
     "ui.drawing_panel.bodies_in_view_hint_design": "To, co ukrywa projekt, też jest pomijane. Odznacz bryłę lub komponent, aby pominąć więcej w tym widoku.",
-    "ui.drawing_panel.compact": "SolidCraft · kompaktowy",
     "ui.drawing_panel.from_parent": "Z widoku nadrzędnego",
     "ui.drawing_panel.not_found": "Nie znaleziono w projekcie: {body}",
     "ui.drawing_panel.shows": "Pokazuje",

@@ -1,0 +1,1 @@
+blend: flat faces of a fillet or chamfer up to the tolerance (0.00001 mm) from a face of the body join it as one face, whatever their outline (#39797)

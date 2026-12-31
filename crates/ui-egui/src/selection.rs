@@ -134,10 +134,18 @@ pub const OCCURRENCES: Accept = 131072;
 pub const CLOUD_POINTS: Accept = 262144;
 /// The place on a sketch curve where it is clicked, picked as a point of no body (#37017).
 pub const CURVE_PLACES: Accept = 524288;
-/// Cut faces of the section on show (#6620): no faces of a body, so only what measures takes them.
+/// Dimensions of annotation planes, picked by their value text in the view: a `SketchConstraint`
+/// named `"<plane id>:<dimension id>"`, as a constraint's id is its own sketch's.
+pub const DIMENSIONS: Accept = 2_097_152;
+/// Cut faces of the section on show, their edges and corners (#6620): not a body's own, so only
+/// what measures takes them.
 pub const CUT_FACES: Accept = 1_048_576;
+/// An edge and a corner of a cut face, each a kind of its own for the selection filter, which
+/// leaves them out with the model's edges and vertices. An input takes them with [`CUT_FACES`].
+pub const CUT_EDGES: Accept = 4_194_304;
+pub const CUT_VERTICES: Accept = 8_388_608;
 /// Named joint origins, picked by name from the Browser.
-pub const JOINT_ORIGINS: Accept = 2097152;
+pub const JOINT_ORIGINS: Accept = 16_777_216;
 /// What a 3D axis input takes (Revolve, Circular Pattern, Plane at Angle, Move's Rotate): an
 /// origin or construction axis, a straight sketch line, and an edge or face of the model that
 /// has an axis (a straight or circular edge, a cylinder, cone or torus face; the dialog takes
@@ -164,6 +172,8 @@ pub enum Purpose {
     Other,
     /// One axis in space ([`SelInput::axis`]).
     Axis,
+    /// One direction in space ([`SelInput::direction`]).
+    Direction,
     /// One point of the model ([`SelInput::point`]).
     Point,
     /// A position with a direction ([`SelInput::frame`]).
@@ -196,7 +206,8 @@ pub struct SelInput {
     pub from_face: Vec<(Sel, solidcraft_engine::snap::SnapKind, solidcraft_engine::snap::SnapSource)>,
     /// Whether the input offers Tangent Chain, and whether it is on: `None` for no switch. On,
     /// a picked edge or sketch curve brings its smooth continuations (a path,
-    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]).
+    /// rail or boundary to run along: [`crate::dialogs::Dialog::sync_input_chains`]), and in an
+    /// input that takes faces alone a picked face brings the faces that continue it smoothly.
     pub chain: Option<bool>,
     /// While Tangent Chain is on: each pick, with the items its chain brought in. `None` for a
     /// pick that lies in an earlier pick's chain: its own chain lies in that one too, so it is
@@ -254,6 +265,12 @@ impl SelInput {
         SelInput { purpose: Purpose::Axis, ..SelInput::new(label, AXIS_PICKS, false) }
     }
 
+    /// A field for one direction: an axis field ([`SelInput::axis`]) that also takes a flat face,
+    /// for the direction square to it, out of the material.
+    pub fn direction(label: &'static str) -> SelInput {
+        SelInput { purpose: Purpose::Direction, ..SelInput::axis(label) }
+    }
+
     /// A field for one point of the model: it takes [`POINT_PICKS`]. Only for a command that keeps
     /// what was picked, or that says it keeps the place alone.
     pub fn point(label: &'static str) -> SelInput {
@@ -271,9 +288,9 @@ impl SelInput {
         self.purpose == Purpose::Frame
     }
 
-    /// Is this a field for an axis ([`SelInput::axis`])?
+    /// Is this a field for an axis ([`SelInput::axis`]), or for a direction, which takes every axis?
     pub fn is_axis(&self) -> bool {
-        self.purpose == Purpose::Axis
+        matches!(self.purpose, Purpose::Axis | Purpose::Direction)
     }
 
     /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
@@ -398,7 +415,7 @@ impl SelInput {
             Hit::PointCloudPoint { cloud, index, point, .. } if a & CLOUD_POINTS != 0 => {
                 Some(Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point })
             }
-            Hit::CutFace { body, plane, point, .. } if a & CUT_FACES != 0 => Some(Sel::CutFace { body: body.clone(), plane: *plane, point: *point }),
+            Hit::CutFace { .. } | Hit::CutEdge { .. } | Hit::CutVertex { .. } if a & CUT_FACES != 0 => crate::viewport::hit_sel(h),
             _ => None,
         }
     }
@@ -787,8 +804,11 @@ mod shared_geometry_baseline_tests {
             CONSTRUCTION_POINTS,
             SNAP_POINTS,
             CURVE_PLACES,
+            DIMENSIONS,
             CUT_FACES,
             JOINT_ORIGINS,
+            CUT_EDGES,
+            CUT_VERTICES,
         ];
         assert!(bits.iter().all(|b| b.count_ones() == 1));
         assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones() as usize, bits.len());

@@ -1,0 +1,1 @@
+offset: flat faces up to the tolerance (0.00001 mm) apart join as one face when Offset Face, Move Face or Shell puts a body together, whatever their outline (#39797)

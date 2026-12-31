@@ -1,1 +1,0 @@
-blend: a fillet that runs out onto a face beside a revolved arc's wall fills it with the wall carried on round its arc, as Offset Face now does (#37284)
