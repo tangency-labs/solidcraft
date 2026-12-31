@@ -640,8 +640,9 @@ fn on_border(own: f64, inside: f64) -> bool {
 /// Counts each border point of the grid of `g` cells a side that has the outline on it
 /// ([`on_border`]) as on the side of zero of the point inside it, so that no curve is traced along
 /// the border through the rounding there. The outline is the face's edge, which [`outline_on_edge`]
-/// gives.
-fn settle_border(vals: &mut [f64], g: usize) {
+/// gives. Where the face has no edge along the border (`has_edge`), a trimmed face's outline may
+/// run beside it, and the point keeps its side.
+fn settle_border(vals: &mut [f64], g: usize, has_edge: &dyn Fn(usize, usize) -> bool) {
     let at = |i: usize, j: usize| j * (g + 1) + i;
     let inward = |i: usize| i.clamp(1, g - 1);
     let border = (0..=g).flat_map(|k| [(k, 0), (k, g), (0, k), (g, k)]);
@@ -655,7 +656,7 @@ fn settle_border(vals: &mut [f64], g: usize) {
                 .filter(|v| v.is_finite())
                 .max_by(|a, b| a.abs().total_cmp(&b.abs()))?;
             let side = own.abs().max(f64::MIN_POSITIVE).copysign(inside);
-            on_border(own, inside).then_some((at(i, j), side))
+            (on_border(own, inside) && has_edge(i, j)).then_some((at(i, j), side))
         })
         .collect();
     for (k, v) in settled {
@@ -678,8 +679,15 @@ fn chart_box(s: &S3, trim: &Trim) -> Option<([f64; 2], [f64; 2])> {
 /// are the face's outline seen along `d` ([`on_border`]), and how far the edge lies from the face
 /// at most where it was looked at.
 /// Where the face closes on itself at the edge they are the outline only if the face turns from
-/// facing along `d` to facing against it there.
-pub(crate) fn outline_on_edge(c: &C3, s: &S3, trim: &Trim, d: Vec3) -> (Vec<[f64; 2]>, f64) {
+/// facing along `d` to facing against it there. Where another face goes on from it, `beyond`, they
+/// are not if that one faces as this one does: the two only level out along `d` and go on.
+pub(crate) fn outline_on_edge(
+    c: &C3,
+    s: &S3,
+    trim: &Trim,
+    beyond: Option<(&S3, &Trim)>,
+    d: Vec3,
+) -> (Vec<[f64; 2]>, f64) {
     let Some((lo, hi)) = chart_box(s, trim) else {
         return (Vec::new(), 0.);
     };
@@ -736,7 +744,12 @@ pub(crate) fn outline_on_edge(c: &C3, s: &S3, trim: &Trim, d: Vec3) -> (Vec<[f64
             return false;
         };
         let turns = || facing(across(uv), !end).is_some_and(|there| (there > 0.) != (here > 0.));
-        let outline = !closed || turns();
+        let goes_on = || {
+            beyond
+                .and_then(|(next, trim)| facing_beside(next, trim, p, s.normal(uv)?, d))
+                .is_some_and(|there| (there > 0.) == (here > 0.) && !on_border(there, here))
+        };
+        let outline = if closed { turns() } else { !goes_on() };
         if outline {
             off.set(off.get().max(gap));
         }
@@ -781,6 +794,28 @@ pub(crate) fn outline_on_edge(c: &C3, s: &S3, trim: &Trim, d: Vec3) -> (Vec<[f64
     (out, off.get())
 }
 
+/// `normal . d` of the face `s` a grid cell inside it from the point `p` of its boundary, the normal
+/// on the side of `own`, that of a face it goes on from smoothly there: the largest across and along
+/// the chart. `None` where the two meet at an angle or the face is narrower than that at `p`.
+fn facing_beside(s: &S3, trim: &Trim, p: Vec3, own: Vec3, d: Vec3) -> Option<f64> {
+    let (lo, hi) = trim.uv_bounds()?;
+    let uv = s.inverse(p, None)?;
+    let same = s.normal(uv)?.dot(own);
+    if same.abs() < 0.99 {
+        return None;
+    }
+    let cell = |k: usize| (vec::at(hi, k) - vec::at(lo, k)) / GRID as f64;
+    [(0, 1.), (0, -1.), (1, 1.), (1, -1.)]
+        .into_iter()
+        .filter_map(|(k, way)| {
+            let mut q = uv;
+            vec::set(&mut q, k, vec::at(uv, k) + way * cell(k));
+            (trim.contains(q) == Some(true)).then(|| s.normal(q).map(|n| n.dot(d)))?
+        })
+        .max_by(|a, b| a.abs().total_cmp(&b.abs()))
+        .map(|facing| facing * same.signum())
+}
+
 /// Zero set of `normal . d` on a chart grid over the face's chart box.
 fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
     let Some((lo, hi)) = chart_box(s, trim) else {
@@ -798,7 +833,14 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
         .flat_map(|j| (0..=g).map(move |i| (i, j)))
         .map(|(i, j)| f(uv(i, j)))
         .collect();
-    settle_border(&mut vals, g);
+    // Whether an edge passes the border point (i, j) as near as the outline it stands for.
+    let slack = 2. * trim.chord_error + 1e-9 * (1. + (trim.hi - trim.lo).len());
+    let has_edge = |i: usize, j: usize| {
+        let p = s.point(uv(i, j));
+        let cell = p.dist(s.point(uv(i.clamp(1, g - 1), j.clamp(1, g - 1))));
+        trim.near(p, slack + ON_BORDER * cell)
+    };
+    settle_border(&mut vals, g, &has_edge);
     let val = |i: usize, j: usize| vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN);
     let zero = |a: [f64; 2], b: [f64; 2], fa: f64| -> [f64; 2] {
         let (mut lo, mut hi, mut flo) = (a, b, fa);
@@ -921,4 +963,32 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
         out.push((C3::Polyline(pts), dev));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::settle_border;
+
+    /// A grid whose zero runs beside its left border, much nearer than a hundredth of a cell: with
+    /// an edge along that border it is the edge's, without one it stays to be traced.
+    #[test]
+    fn a_zero_beside_the_border_is_settled_only_where_an_edge_runs() {
+        let g = 4;
+        let vals: Vec<f64> = (0..=g)
+            .flat_map(|_| (0..=g).map(|i| 1e-5 - i as f64))
+            .collect();
+        let crossed = |vals: &[f64]| {
+            let row = |v: &[f64]| v.windows(2).filter(|w| (w[0] > 0.) != (w[1] > 0.)).count();
+            vals.chunks(g + 1).map(row).sum::<usize>()
+        };
+        assert_eq!(crossed(&vals), g + 1);
+        let settled = |has_edge: &dyn Fn(usize, usize) -> bool| {
+            let mut vals = vals.clone();
+            settle_border(&mut vals, g, has_edge);
+            crossed(&vals)
+        };
+        assert_eq!(settled(&|_, _| true), 0);
+        assert_eq!(settled(&|_, _| false), g + 1);
+        assert_eq!(settled(&|i, j| i == 0 && j < 2), g - 1);
+    }
 }

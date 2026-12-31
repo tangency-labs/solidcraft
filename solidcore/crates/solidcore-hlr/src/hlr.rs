@@ -2161,7 +2161,11 @@ fn trace_silhouette_set(
             if !e.faces.contains(j) {
                 continue;
             }
-            let (ranges, off) = silhouette::outline_on_edge(&e.curve, &f.surface, &f.trim, dl);
+            let beyond = e.faces.iter().find(|&other| other != j);
+            let beyond = beyond.and_then(|&other| def.faces.get(other));
+            let beyond = beyond.map(|f| (&f.surface, &*f.trim));
+            let (ranges, off) =
+                silhouette::outline_on_edge(&e.curve, &f.surface, &f.trim, beyond, dl);
             if !ranges.is_empty() {
                 sils.push(silhouette::Sil {
                     curve: e.curve.clone(),

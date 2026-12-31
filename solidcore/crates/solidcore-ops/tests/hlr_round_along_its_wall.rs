@@ -207,3 +207,53 @@ fn a_round_s_outline_on_its_own_seam_is_drawn() {
         );
     }
 }
+
+/// A block whose top is z = h (x / l)^3, in two spline walls that meet at x = 0. Seen along x both
+/// level out there and rise on: their normals are square to the view on that edge and face the
+/// viewer on either side of it, so it is no outline, and with tangent edges left out nothing is
+/// drawn there.
+#[test]
+fn two_walls_that_level_out_where_they_meet_have_no_outline_there() {
+    use solidcore_ops::sweep::{extrude, DraftCorner};
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let (l, h, deep, wide) = (23.17, 7.39, 19.61, 31.43);
+    let rise = |points: [[f64; 2]; 4]| Curve::Nurbs {
+        degree: 3,
+        points: points.iter().map(|[x, z]| [*x, 0., *z, 1.]).collect(),
+        knots: vec![0., 0., 0., 0., 1., 1., 1., 1.],
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0., a[1]],
+        end: [b[0], 0., b[1]],
+    };
+    let third = l / 3.;
+    let profile = [
+        rise([[-l, -h], [-2. * third, 0.], [-third, 0.], [0., 0.]]),
+        rise([[0., 0.], [third, 0.], [2. * third, 0.], [l, h]]),
+        line([l, h], [l, -deep]),
+        line([l, -deep], [-l, -deep]),
+        line([-l, -deep], [-l, -h]),
+    ];
+    let along = [0., 1., 0.];
+    let block = extrude(&profile, along, wide, 0., DraftCorner::default(), true).unwrap();
+    let record = block.to_record().unwrap().0;
+    let options = Options {
+        freeform: true,
+        threads: 1,
+        tangent_edges: false,
+        ..Options::default()
+    };
+    let scene = [Placement {
+        body: 0,
+        rotation: [Vec3::X, Vec3::Y, Vec3::Z],
+        translation: Vec3::ZERO,
+    }];
+    let defs = [prepare(&record, &options).unwrap()];
+    for d in [Vec3::X, Vec3::new(-1., 0., 0.)] {
+        let view = View::new(d, Vec3::Z).unwrap();
+        let drawing = hidden_lines(&defs, &scene, &view, &options, &|| false).unwrap();
+        let outlines = drawing.lines.iter().map(|l| l.source);
+        let outlines = outlines.filter(|s| matches!(s, Source::Silhouette { .. }));
+        assert_eq!(outlines.count(), 0, "along {d:?}");
+    }
+}
