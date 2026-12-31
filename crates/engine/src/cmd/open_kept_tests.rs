@@ -4278,6 +4278,255 @@ fn a_window_shows_a_design_as_saved_while_left_out_features_are_evaluated() {
     }
 }
 
+/// A 40 x 30 plate 2 thick (Part), its midsurface Halfway (Mid, one sheet at z = 1) and an offset of
+/// that sheet by 3 (Off).
+fn plate_midsurface_and_offset() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    s.execute("surface.midsurface", &json!({"body": "Part", "max_thickness": "5 mm", "body_name": "Mid", "name": "Halfway"})).unwrap();
+    s.execute("surface.offset", &json!({"body": "Mid", "faces": [[20, 15, 1]], "distance": 3, "body_name": "Off"})).unwrap();
+    s
+}
+
+/// The height body `name` lies at, a flat sheet.
+fn level(s: &Session, name: &str) -> f64 {
+    let bounds = s.model.state().body(name).unwrap_or_else(|| panic!("no {name}")).body.exact_bounds().unwrap();
+    assert!(bounds.max.z - bounds.min.z < 1e-6, "{name}: {bounds:?}");
+    bounds.min.z
+}
+
+/// `s`'s design as a build before the sides were saved has it: `Halfway` says none.
+fn without_sides(s: &Session) -> solidcraft_doc::Document {
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    for f in doc["features"].as_array_mut().unwrap() {
+        if f["name"] == "Halfway" {
+            f.as_object_mut().unwrap().remove("sheet_sides");
+        }
+    }
+    serde_json::from_value(doc).unwrap()
+}
+
+/// `s`'s design without saved sides, and the model of it another build saved that numbers the plate's
+/// faces the other way: Mid faces the other way there, and its offset lies on the other side.
+fn saved_facing_the_other_way(dir: &std::path::Path, s: &Session, name: &str) -> std::path::PathBuf {
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    // Its results are numbered otherwise, so this build makes every feature again.
+    for feature in saved.records["features"].as_array_mut().unwrap() {
+        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
+            for number in tag.values_mut() {
+                *number = json!(number.as_u64().unwrap() + 1);
+            }
+        }
+    }
+    // The plate's sheet and its offset lie at x = 0 to 40.
+    for body in saved.bodies.iter_mut().filter(|b| b.is_surface() && b.exact_bounds().unwrap().max.x < 50.0) {
+        let z = body.exact_bounds().unwrap().min.z;
+        *body = solidcraft_kernel::reverse_faces(body, &[Vec3::new(20.0, 15.0, z)]).unwrap();
+        if (z - 1.0).abs() > 1e-6 {
+            let across = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 2.0 * (1.0 - z), 1.0]];
+            *body = solidcraft_kernel::transform_matrix(body, across).unwrap();
+        }
+    }
+    with_stale_model(dir, name, &without_sides(s), &saved)
+}
+
+/// #42580: a plate's midsurface saved by another build facing the other way than this build makes it,
+/// with an offset made from it. Opened in a window, by a script, twice, and by the command line, both lie on
+/// the side saved: nothing is said, no body is kept as a copy, and nothing is unsaved or to undo. Saved, the
+/// design opens again as it is, with no feature built again.
+#[test]
+fn an_older_midsurface_opens_facing_as_it_was_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let here = level(&s, "Off");
+    let path = saved_facing_the_other_way(dir.path(), &s, "older.sc");
+    let as_saved = |s: &Session, how: &str| assert!((level(s, "Off") - (2.0 - here)).abs() < 1e-6, "{how}: {}", level(s, "Off"));
+    for (how, in_window) in [("in a window", true), ("by a script", false), ("again", false), ("in a window again", true)] {
+        let mut opened = if in_window { windowed() } else { Session::default() };
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(reply.get("warnings").is_none(), "{how}: {reply}");
+        assert_eq!(opened.settle_recheck(true), Vec::<String>::new(), "{how}");
+        as_saved(&opened, how);
+        let names = |s: &Session| s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&opened), names(&s), "{how}: no saved copy");
+        assert!(!opened.is_dirty() && opened.undo.is_empty(), "{how}: part of opening the design");
+
+        let again = dir.path().join("again.sc");
+        opened.execute("file.save_as", &json!({"path": again})).unwrap();
+        crate::wait_for_kept_designs();
+        let mut reopened = Session::default();
+        let reply = reopened.execute("doc.open", &json!({"path": again})).unwrap();
+        assert!(reply.get("warnings").is_none(), "{how}: {reply}");
+        assert_eq!((reopened.model.recomputed, reopened.is_dirty()), (0, false), "{how}");
+        reopened.execute("timeline.compute_all", &json!({})).unwrap();
+        as_saved(&reopened, "saved and built again");
+        crate::wait_for_kept_designs();
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let (read, _) = Session::opened_container_at(&bytes, path.to_str().unwrap(), solidcraft_kernel::Validation::default(), true).unwrap();
+    as_saved(&read, "by the command line");
+    crate::wait_for_kept_designs();
+}
+
+/// The same design with the Midsurface itself edited before its rebuild beside the window ends, its limit by a
+/// script and by its window's command: the sheet and the offset stay on the side saved, and undo leaves them
+/// there.
+#[test]
+fn an_older_midsurface_edited_before_its_rebuild_ends_keeps_the_side_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let want = 2.0 - level(&s, "Off");
+    let id = s.doc.find_feature("Halfway").unwrap().id;
+    let points: Vec<[f64; 3]> = s.doc.feature(id).unwrap().kind.face_points().iter().map(|p| [p.x, p.y, p.z]).collect();
+    let redefined = json!({"feature": id, "command": "surface.midsurface", "params": {"body": "Part", "max_thickness": "6 mm", "pairs": [points]}});
+    for (command, p) in [("timeline.edit", json!({"feature": id, "set": {"max_thickness": "6 mm"}})), ("timeline.redefine", redefined)] {
+        let mut opened = windowed();
+        let path = saved_facing_the_other_way(dir.path(), &s, &format!("{command}.sc"));
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute(command, &p).unwrap();
+        let said = opened.settle_recheck(true).join("\n");
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command}: {}, not {want}: {said}", level(&opened, "Off"));
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{command} undone: {}, not {want}", level(&opened, "Off"));
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design with a second Midsurface, `Walls`, that has its sides saved: the six walls of a sealed box,
+/// built apart, all facing into it. Sewn into a solid before the rebuild beside the window ends, they face out
+/// of it, and that is saved. The rebuild that turns the plate's sheet leaves those sides as the edit saved
+/// them, in the design and in the step that brings the edit back.
+#[test]
+fn a_midsurface_saved_with_its_sides_keeps_an_edit_made_before_the_rebuild_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = plate_midsurface_and_offset();
+    let want = 2.0 - level(&s, "Off");
+    for p in [
+        json!({"corner": [100, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Box"}),
+        json!({"corner": [102, 2, 2], "length": 36, "width": 36, "height": 36, "operation": "cut", "targets": ["Box"]}),
+    ] {
+        s.execute("solid.box", &p).unwrap();
+    }
+    s.execute("surface.midsurface", &json!({"body": "Box", "max_thickness": "5 mm", "stitch": true, "body_name": "Shell", "name": "Walls"})).unwrap();
+    let sides = |s: &Session| serde_json::to_value(s.doc.find_feature("Walls").unwrap()).unwrap()["sheet_sides"].clone();
+    let out = sides(&s);
+    let into: Vec<&str> = out.as_array().unwrap().iter().map(|side| if side == "first" { "second" } else { "first" }).collect();
+    assert_eq!(into.len(), 6);
+    let mut doc = serde_json::to_value(&*s.doc).unwrap();
+    let walls = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Walls").unwrap();
+    walls["sheet_sides"] = json!(into);
+    walls["stitch"] = json!(false);
+    let s = Session::opened(serde_json::from_value(doc).unwrap(), None);
+    assert_eq!(sides(&s), json!(into));
+    let path = saved_facing_the_other_way(dir.path(), &s, "two.sc");
+    for undone_first in [false, true] {
+        let mut opened = windowed();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute("timeline.edit", &json!({"feature": "Walls", "set": {"stitch": true}})).unwrap();
+        assert_eq!(sides(&opened), out, "sewn");
+        if undone_first {
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+        let said = opened.settle_recheck(true).join("\n");
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}: {said}", level(&opened, "Off"));
+        if !undone_first {
+            assert_eq!(sides(&opened), out, "the rebuild taken: {said}");
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(sides(&opened), json!(into), "undone");
+        opened.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(sides(&opened), out, "redone, undone first: {undone_first}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The same design edited twice before its rebuild beside the window ends: the offset made 4, then 5, lies that
+/// far from the sheet on the side saved, nothing is said to have come out differently, and undo gives the
+/// earlier distances on that side.
+#[test]
+fn an_older_midsurface_keeps_the_side_saved_through_edits_before_its_rebuild_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let up = level(&s, "Off") > 1.0;
+    let mut opened = windowed();
+    opened.execute("doc.open", &json!({"path": saved_facing_the_other_way(dir.path(), &s, "edited.sc")})).unwrap();
+    let offset = opened.model.state().body("Off").unwrap().feature;
+    for distance in ["4 mm", "5 mm"] {
+        opened.execute("timeline.edit", &json!({"feature": offset, "set": {"distance": distance}})).unwrap();
+    }
+    let said = opened.settle_recheck(true).join("\n");
+    assert!(!said.contains("came out differently"), "{said}");
+    for distance in [5.0, 4.0, 3.0] {
+        let want = if up { 1.0 - distance } else { 1.0 + distance };
+        assert!((level(&opened, "Off") - want).abs() < 1e-6, "{}, not {want}", level(&opened, "Off"));
+        if distance > 3.0 {
+            opened.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// A file thinned to its last state shows a Midsurface's sheets only as the design ends. The first of two plates'
+/// sheets is saved facing the other way: it opens so. Moved since to where the second was made, it is not
+/// compared, and the second keeps its side. Plates 2 thick at z = 0 and z = 20, joined by a post.
+#[test]
+fn a_sheet_moved_since_gives_no_other_sheet_its_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 2, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    for (size, corner) in [([10, 10, 20], [0, 0, 1]), ([40, 30, 2], [0, 0, 20])] {
+        let p = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "operation": "join", "targets": ["Part"]});
+        s.execute("solid.box", &p).unwrap();
+    }
+    let pairs = json!([[[30, 20, 0], [30, 20, 2]], [[30, 20, 20], [30, 20, 22]]]);
+    let p = json!({"body": "Part", "max_thickness": "5 mm", "pairs": pairs, "stitch": false, "body_name": "Mid", "name": "Halfway"});
+    s.execute("surface.midsurface", &p).unwrap();
+    let mut sheets: Vec<String> = s.model.state().bodies.iter().filter(|b| b.name.starts_with("Mid")).map(|b| b.name.clone()).collect();
+    sheets.sort_by(|a, b| level(&s, a).total_cmp(&level(&s, b)));
+    let faces_up = |s: &Session, name: &str| {
+        let state = s.model.state();
+        let sheet = &state.body(name).unwrap().body;
+        sheet.face_normal_at(0, sheet.point_inside_face(0).unwrap()).unwrap().unwrap().z > 0.0
+    };
+    let made = [faces_up(&s, &sheets[0]), faces_up(&s, &sheets[1])];
+    for moved in [false, true] {
+        if moved {
+            s.execute("solid.move", &json!({"bodies": [sheets[0]], "translate": [0, 0, 20]})).unwrap();
+        }
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        let first = s.model.state().body(&sheets[0]).unwrap().body.clone();
+        for body in saved.bodies.iter_mut().filter(|b| b.same(&first)) {
+            *body = solidcraft_kernel::reverse_faces(body, &[Vec3::new(30.0, 20.0, level(&s, &sheets[0]))]).unwrap();
+        }
+        let pieces: Vec<_> = (0..saved.bodies.len()).map(|i| vec![(i, 1)]).collect();
+        let (thinned, _, _) = saved.thinned(&pieces, 0).unwrap();
+        assert_eq!(thinned.records["states"].as_array().unwrap().len(), 1, "the final state only");
+        let path = with_stale_model(dir.path(), &format!("moved-{moved}.sc"), &without_sides(&s), &thinned);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let now = [faces_up(&opened, &sheets[0]), faces_up(&opened, &sheets[1])];
+        assert_eq!(now, if moved { made } else { [!made[0], made[1]] }, "moved {moved}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// What the check costs an open: a design whose midsurface came out as it was saved is built once, with
+/// no feature built again, and stays without saved sides. One without a Midsurface isn't asked.
+#[test]
+fn an_older_midsurface_that_faces_as_saved_is_left_as_it_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = plate_midsurface_and_offset();
+    let doc = without_sides(&s);
+    let path = with_stale_model(dir.path(), "same.sc", &doc, &s.model.saved(&s.doc).unwrap());
+    let mut opened = Session::default();
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(reply.get("warnings").is_none(), "{reply}");
+    assert_eq!(opened.model.recomputed, opened.doc.features.len(), "each feature once");
+    assert_eq!(opened.doc.features, doc.features);
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    crate::wait_for_kept_designs();
+}
+
 /// What the features of `s` say on their timeline rows, beside warnings: each feature's name with it.
 fn said_by_features(s: &mut Session) -> Vec<(String, String)> {
     let reply = s.execute("document.inspect", &json!({"bodies": false, "timeline": "summary"})).unwrap();

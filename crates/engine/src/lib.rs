@@ -6155,6 +6155,7 @@ impl Session {
         let mut split_pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut sheet_pins: Vec<(u64, Vec<solidcraft_doc::SheetWalls>)> = Vec::new();
+        let mut side_pins: Vec<(u64, Vec<solidcraft_doc::midsurface::SheetSide>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
         // every command pins, and reading them again searched every result's bodies (features ×
@@ -6217,6 +6218,12 @@ impl Session {
                 if !walls.is_empty() {
                     sheet_pins.push((f.id, walls));
                 }
+            }
+            // The sides a Midsurface built its sheets with, where it left one open: they hold from now on (#42580).
+            if let solidcraft_doc::FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &f.kind
+                && let Some(sides) = r.state.sheet_sides_built(f.id).filter(|sides| sides.len() == sheet_sides.len() && *sides != sheet_sides)
+            {
+                side_pins.push((f.id, sides.to_vec()));
             }
             // A join of an older design that split no body when it opened stores it now.
             if let Some(record) = cmd::piece_names::first_record(&self.doc, f, &r.state) {
@@ -6302,7 +6309,8 @@ impl Session {
         let axis_pins = self.piece_axes_to_keep();
         self.made_bodies = made_bodies;
         let names_stand = pins.is_empty() && kept_pins.is_empty() && split_pins.is_empty() && axis_pins.is_empty();
-        if names_stand && by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && reserve.is_empty() {
+        let picks_stand = by_place.is_empty() && piece_pins.is_empty() && sheet_pins.is_empty() && side_pins.is_empty();
+        if names_stand && picks_stand && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
@@ -6315,6 +6323,7 @@ impl Session {
             .chain(piece_pins.iter().map(|(id, _)| *id))
             .chain(axis_pins.iter().map(|(id, _)| *id))
             .chain(sheet_pins.iter().map(|(id, _)| *id))
+            .chain(side_pins.iter().map(|(id, _)| *id))
             .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
@@ -6359,6 +6368,11 @@ impl Session {
         for (id, walls) in sheet_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.sheet_walls.extend(walls);
+            }
+        }
+        for (id, sides) in side_pins {
+            if let Some(solidcraft_doc::FeatureKind::SurfaceMidsurface { sheet_sides, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) {
+                *sheet_sides = sides;
             }
         }
         doc.reserved_body_names.extend(reserve);

@@ -259,6 +259,154 @@ pub(super) fn eval_refined_weld(
     Ok(())
 }
 
+/// What the Midsurface `kind` asks for, evaluated: its limits, how the sheets are made and its pairs, two
+/// points each.
+fn midsurface_asked(vals: &BTreeMap<String, Value>, kind: &FeatureKind) -> Result<MidsurfaceAsked> {
+    use crate::midsurface as mid;
+    let FeatureKind::SurfaceMidsurface { faces, max_thickness, min_thickness, min_aspect, carry_holes, suppress_holes_below, tolerance, .. } = kind
+    else {
+        return Err(DocError::Invalid("not a Midsurface".into()));
+    };
+    let max = val(vals, max_thickness, Kind::Length)?;
+    let min = match min_thickness {
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let below = match suppress_holes_below {
+        Some(e) => val(vals, e, Kind::Length)?,
+        None => 0.0,
+    };
+    let picks: Vec<Vec3> = crate::plain(faces);
+    let (pairs, rest) = picks.as_chunks::<2>();
+    if picks.is_empty() || !rest.is_empty() {
+        return Err(DocError::Invalid("Midsurface: `faces` must hold two points for each pair of faces".into()));
+    }
+    let points: Vec<[[f64; 3]; 2]> = pairs.iter().map(|[a, b]| [[a.x, a.y, a.z], [b.x, b.y, b.z]]).collect();
+    // No tolerance stored: each freeform wall's own default. A stored one must stay a
+    // length above 0 (a parameter edit can make it 0, which is not the default).
+    let mid_tolerance = match tolerance {
+        Some(e) => {
+            let t = val(vals, e, Kind::Length)?;
+            if !(t.is_finite() && t > 0.0) {
+                return Err(DocError::Invalid(format!("Midsurface: the tolerance must be a length above 0, not {t}")));
+            }
+            t
+        }
+        None => 0.0,
+    };
+    let defaults = mid::Options::default();
+    let opts =
+        mid::Options { min_thickness: min, max_thickness: max, min_aspect: min_aspect.unwrap_or(defaults.min_aspect), mid_tolerance, ..defaults };
+    Ok((opts, mid::Build { carry_holes: *carry_holes, suppress_holes_below: below }, points))
+}
+
+type MidsurfaceAsked = (crate::midsurface::Options, crate::midsurface::Build, Vec<[[f64; 3]; 2]>);
+
+/// The values the Midsurface `f` of `doc` is evaluated with on the state `before` it.
+fn midsurface_vals(doc: &Document, before: &ModelState, f: &Feature) -> BTreeMap<String, Value> {
+    let at = doc.feature_index(f.id).unwrap_or(doc.features.len());
+    super::evaluation_values_for_state(doc, at, before, &doc.param_defs(), &doc.driven_params()).0
+}
+
+/// The solid the Midsurface `f` is built on in the state `before` it, and `f` with its points on the faces
+/// it names there.
+fn midsurface_solid(doc: &Document, vals: &BTreeMap<String, Value>, before: &ModelState, f: &Feature) -> Result<(ModelBody, Feature)> {
+    let named = super::with_named_face_points(doc, vals, before, f)?.map_or_else(|| f.clone(), |(f, _)| f);
+    let FeatureKind::SurfaceMidsurface { body, faces, .. } = &named.kind else { return Err(DocError::Invalid("not a Midsurface".into())) };
+    let solid = before.bodies.get(body_at(before, body, &crate::plain(faces))?).cloned();
+    Ok((solid.ok_or_else(|| DocError::Invalid("body".into()))?, named))
+}
+
+/// The sides for the pairs of the Midsurface `f`, `was` before an edit, on the state `before` it: those `was`
+/// saves for the same pairs of the same solid ([`crate::midsurface::sides_of_same_walls`]). Any other is
+/// open, for the evaluation to tell ([`ModelState::sheet_sides_built`]).
+#[must_use]
+pub fn midsurface_kept_sides(doc: &Document, before: &ModelState, was: &Feature, f: &Feature) -> Vec<crate::midsurface::SheetSide> {
+    use crate::midsurface::SheetSide;
+    let pairs =
+        |f: &Feature| -> Vec<[[f64; 3]; 2]> { f.kind.face_points().as_chunks::<2>().0.iter().map(|pair| pair.map(|p| [p.x, p.y, p.z])).collect() };
+    let open = vec![SheetSide::Unknown; pairs(f).len()];
+    let FeatureKind::SurfaceMidsurface { faces, sheet_sides, .. } = &was.kind else { return open };
+    let vals = midsurface_vals(doc, before, was);
+    let Ok((solid, f)) = midsurface_solid(doc, &vals, before, f) else { return open };
+    if faces.len() != 2 * sheet_sides.len() {
+        return open;
+    }
+    let on_solid = |was: &Feature| midsurface_solid(doc, &vals, before, was).ok().filter(|(on, _)| on.name == solid.name).map(|(_, was)| pairs(&was));
+    let (had, sides) = match on_solid(was) {
+        Some(had) => (had, sheet_sides.clone()),
+        // A face of one pair is gone: the other pairs are found each on its own.
+        None => {
+            let mut one = was.clone();
+            let alone = |(k, side): (usize, &SheetSide)| {
+                let at = 2 * k..2 * k + 2;
+                one.face_names = was.face_names.get(at.clone()).unwrap_or_default().to_vec();
+                if let FeatureKind::SurfaceMidsurface { faces: one, .. } = &mut one.kind {
+                    *one = faces.get(at)?.to_vec();
+                }
+                Some((on_solid(&one)?.pop()?, *side))
+            };
+            sheet_sides.iter().enumerate().filter_map(alone).unzip()
+        }
+    };
+    crate::midsurface::sides_of_same_walls(&solid.body, &had, &sides, &pairs(&f))
+}
+
+/// The bodies the Midsurface `feature` made in `now` whose sheets face another way than `was` shows them, a
+/// state another build saved, each with a point inside every sheet turned over. `now` is the same state of
+/// `model`, this build's. A body is compared where `same` says it has the shape it was saved with, and no later
+/// step changed it: one moved since may lie where another sheet was made.
+///
+/// # Errors
+/// Stopped work.
+pub fn midsurface_turned_over<'a>(
+    model: &crate::Model,
+    feature: u64,
+    (was, now): (&ModelState, &'a ModelState),
+    same: impl Fn(&ModelBody, &ModelBody) -> bool,
+) -> Result<Vec<(&'a ModelBody, Vec<Vec3>)>> {
+    let mut over = Vec::new();
+    let Some(result) = model.result(feature).filter(|r| r.error.is_none() && !r.skipped) else { return Ok(over) };
+    let as_made = |b: &ModelBody| result.state.body(&b.name).is_some_and(|made| made.body.same(&b.body));
+    for body in now.bodies.iter().filter(|b| b.feature == feature && b.body.is_surface() && as_made(b)) {
+        let Some(saved) = was.body(&body.name).filter(|b| b.feature == feature) else { continue };
+        let points = crate::midsurface::turned_over(&saved.body, &body.body)?;
+        if !points.is_empty() && same(saved, body) {
+            over.push((body, points));
+        }
+    }
+    Ok(over)
+}
+
+/// The sides the Midsurface `feature` of `doc`, saved without any, has to save for its sheets to face the other
+/// way at the points `over` ([`midsurface_turned_over`]), and how many of its pairs that turns. It builds the
+/// sheets once more to tell which pair each is of.
+///
+/// # Errors
+/// As the feature's evaluation.
+pub fn midsurface_sides_turned(
+    doc: &Document,
+    model: &crate::Model,
+    feature: u64,
+    over: Vec<(&ModelBody, Vec<Vec3>)>,
+) -> Result<(Vec<crate::midsurface::SheetSide>, usize)> {
+    let Some(f) = doc.feature(feature) else { return Ok((Vec::new(), 0)) };
+    let FeatureKind::SurfaceMidsurface { stitch, bridge_root_fillets, faces_one_way, .. } = &f.kind else { return Ok((Vec::new(), 0)) };
+    let before = model.state_before(feature);
+    let vals = midsurface_vals(doc, &before, f);
+    let (solid, f) = midsurface_solid(doc, &vals, &before, f)?;
+    let (opts, build, points) = midsurface_asked(&vals, &f.kind)?;
+    // The sheets lie where the solid is placed, unless they have a place of their own.
+    let back = doc.model_body_offset(&solid).and_then(crate::mat_inverse);
+    let in_solid = |(body, points): (&ModelBody, Vec<Vec3>)| {
+        let back = back.filter(|_| !doc.body_offsets.contains_key(&body.name));
+        points.into_iter().map(move |at| back.map_or(at, |back| crate::apply_point(&back, at)))
+    };
+    let over: Vec<Vec3> = over.into_iter().flat_map(in_solid).collect();
+    let analysis = crate::midsurface::analyze_with(&solid.body, &opts, *bridge_root_fillets)?;
+    crate::midsurface::sides_turned_at(&solid.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way, &over)
+}
+
 pub(super) fn eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -2010,66 +2158,27 @@ pub(super) fn eval(
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceMidsurface {
-            body,
-            faces,
-            max_thickness,
-            min_thickness,
-            min_aspect,
-            carry_holes,
-            suppress_holes_below,
-            stitch,
-            remove_original,
-            tolerance,
-            bridge_root_fillets,
-            faces_one_way,
-        } => {
+        FeatureKind::SurfaceMidsurface { body, faces, stitch, remove_original, bridge_root_fillets, faces_one_way, sheet_sides, .. } => {
             use crate::midsurface as mid;
-            let max = val(vals, max_thickness, Kind::Length)?;
-            let min = match min_thickness {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => 0.0,
-            };
-            let below = match suppress_holes_below {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => 0.0,
-            };
-            let picks: Vec<Vec3> = crate::plain(faces);
-            let (pairs, rest) = picks.as_chunks::<2>();
-            if picks.is_empty() || !rest.is_empty() {
-                return Err(DocError::Invalid("Midsurface: `faces` must hold two points for each pair of faces".into()));
-            }
-            let points: Vec<[[f64; 3]; 2]> = pairs.iter().map(|[a, b]| [[a.x, a.y, a.z], [b.x, b.y, b.z]]).collect();
-            let i = body_at(st, body, &picks)?;
+            let (opts, build, points) = midsurface_asked(vals, &f.kind)?;
+            let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             // The sheets are built in the solid's frame and placed with this feature's component,
             // so the solid must be in it, as a reduced mesh's source must.
             if doc.model_body_component(&mb) != f.component {
                 return Err(DocError::Invalid("Midsurface: activate the solid's component before building its midsurface".into()));
             }
-            // No tolerance stored: each freeform wall's own default. A stored one must stay a
-            // length above 0 (a parameter edit can make it 0, which is not the default).
-            let mid_tolerance = match tolerance {
-                Some(e) => {
-                    let t = val(vals, e, Kind::Length)?;
-                    if !(t.is_finite() && t > 0.0) {
-                        return Err(DocError::Invalid(format!("Midsurface: the tolerance must be a length above 0, not {t}")));
-                    }
-                    t
+            let mid::Built { bodies, notes, numbers } = if sheet_sides.is_empty() {
+                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?
+            } else {
+                let analysis = mid::analyze_with(&mb.body, &opts, *bridge_root_fillets)?;
+                let (built, made) = mid::build_from(&mb.body, &opts, &analysis, &points, &build, *stitch, *faces_one_way)?;
+                let (built, sides) = mid::facing_as_saved(&mb.body, sheet_sides, built, &made)?;
+                if sides != *sheet_sides {
+                    st.sheet_sides.insert(f.id, sides);
                 }
-                None => 0.0,
+                built
             };
-            let defaults = mid::Options::default();
-            let opts = mid::Options {
-                min_thickness: min,
-                max_thickness: max,
-                min_aspect: min_aspect.unwrap_or(defaults.min_aspect),
-                mid_tolerance,
-                ..defaults
-            };
-            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
-            let mid::Built { bodies, notes, numbers } =
-                mid::build_at(&mb.body, &opts, &points, &build, *stitch, *faces_one_way, *bridge_root_fillets)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
@@ -2080,7 +2189,10 @@ pub(super) fn eval(
                     None => made,
                 };
                 let made = match &numbers {
-                    Some(n) => crate::lineage::numbered_rebuilt_as(made, f.id, &n.iter().map(|k| format!("face:{k}")).collect::<Vec<_>>()),
+                    Some(n) => {
+                        let roles: Vec<String> = n.iter().take(made.face_count()).map(|k| format!("face:{k}")).collect();
+                        crate::lineage::numbered_rebuilt_as(made, f.id, &roles)
+                    }
                     None => Traced::step(made, &[&mb.traced()]),
                 };
                 st.bodies.push(ModelBody::traced_new(name, made, f.id));

@@ -3647,9 +3647,9 @@ impl Session {
     /// them, the design: nothing unsaved when the design had nothing unsaved, as when an open
     /// realigns them before it evaluates ([`Session::opened`]). Edits made since are kept as
     /// they were (the rebuild is of the design as it is now).
-    fn take_realigned(&mut self, realigned: Arc<Document>) {
+    fn take_realigned(&mut self, realigned: Arc<Document>, opened: &Document) {
         let clean = !self.document_differs();
-        self.take_piece_names(&realigned);
+        self.take_piece_names(&realigned, opened);
         // The undo and redo steps taken before now hold the imports as they were read: each one
         // that still holds an import exactly so takes it realigned, so taking the step never
         // brings the old body numbering back (nor makes a design with nothing unsaved unsaved).
@@ -3730,17 +3730,17 @@ impl Session {
 
     /// Take the names of the pieces joins split bodies into, stored in `from`, this design as the
     /// rebuild beside the window has it ([`super::piece_names`]), into the design and its undo and
-    /// redo steps, so no step brings the other names back.
-    fn take_piece_names(&mut self, from: &Document) {
+    /// redo steps, so no step brings the other names back. `opened` is the design that rebuild began with.
+    fn take_piece_names(&mut self, from: &Document, opened: &Document) {
         for step in self.undo.iter_mut().chain(&mut self.redo) {
             let mut doc = (*step.doc).clone();
-            if super::piece_names::take(&mut doc, from) {
+            if super::piece_names::take(&mut doc, from, opened) {
                 step.doc = Arc::new(doc);
                 step.evaluated = None;
             }
         }
         let mut doc = (*self.doc).clone();
-        if super::piece_names::take(&mut doc, from) {
+        if super::piece_names::take(&mut doc, from, opened) {
             self.set_doc(doc);
             self.commit_design_token();
         }
@@ -3826,7 +3826,7 @@ impl Session {
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
             if let Some(realigned) = &realigned {
-                self.take_piece_names(realigned);
+                self.take_piece_names(realigned, &recheck.doc);
             }
             // Undoing the edit gives the design as it opened, each body there once, and any step
             // between edits made during the rebuild does too. The steps have the names of today
@@ -3835,12 +3835,12 @@ impl Session {
                 if kept.before != recheck.doc && (ids_fresh || !has_new_ids(&recheck.doc, &kept.before)) {
                     let mut opened = (*recheck.doc).clone();
                     if let Some(realigned) = &realigned {
-                        super::piece_names::take(&mut opened, realigned);
+                        super::piece_names::take(&mut opened, realigned, &recheck.doc);
                     }
                     self.issued_ids = self.issued_ids.max(kept.before.next_id);
                     self.settle_steps(&opened, &kept.before);
                 }
-                self.apply_settled_steps(&kept.steps, realigned.as_deref(), false, ids_fresh);
+                self.apply_settled_steps(&kept.steps, realigned.as_deref().map(|realigned| (realigned, &*recheck.doc)), false, ids_fresh);
             }
             self.rounds_named();
             // The next rebuild settles the names of the pieces the edit made, of a join it switched
@@ -3900,7 +3900,7 @@ impl Session {
         if let Some(realigned) = realigned {
             // Its imports' body names as this version's reader numbers them: the design as an
             // open that rebuilt first opens it, so nothing unsaved is made of it.
-            self.take_realigned(realigned);
+            self.take_realigned(realigned, &recheck.doc);
         }
         // The undo and redo steps taken until now keep the other build's results
         // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
@@ -4017,13 +4017,13 @@ impl Session {
     /// Apply steps settled on the rebuild's thread to every matching undo and redo step, returning
     /// the original step documents that were handled (whether changed or confirmed unchanged).
     /// Steps that allocated synthetic feature ids while the session issued newer ids are skipped so
-    /// a later pass re-settles them above [`Session::issued_ids`]. When `realigned` is given, steps
-    /// in `self.undo` and `self.redo` already carry its piece and round names; when `clear_named`
-    /// is set, [`Session::pieces_named`] has already cleared their pending-name flags.
+    /// a later pass re-settles them above [`Session::issued_ids`]. When `realigned` is given, with
+    /// the design it was made from, steps in `self.undo` and `self.redo` already carry its piece
+    /// and round names; when `clear_named` is set, [`Session::pieces_named`] has already cleared their pending-name flags.
     fn apply_settled_steps(
         &mut self,
         steps: &[(Arc<Document>, Option<Arc<Document>>)],
-        realigned: Option<&Document>,
+        realigned: Option<(&Document, &Document)>,
         clear_named: bool,
         ids_fresh: bool,
     ) -> Vec<Arc<Document>> {
@@ -4033,8 +4033,8 @@ impl Session {
                 return doc.clone();
             }
             let mut copy = (**doc).clone();
-            if let Some(realigned) = realigned {
-                super::piece_names::take(&mut copy, realigned);
+            if let Some((realigned, opened)) = realigned {
+                super::piece_names::take(&mut copy, realigned, opened);
             }
             if needs_clear {
                 (copy.pieces_named_before, copy.rounds_named_before) = (false, false);

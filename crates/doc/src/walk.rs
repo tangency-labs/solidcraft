@@ -194,6 +194,7 @@ impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
+impl Walk for crate::midsurface::SheetSide {}
 impl Walk for crate::document::FilletTrim {}
 impl Walk for crate::document::ChamferReference {}
 impl Walk for crate::document::SurfaceFilletType {}

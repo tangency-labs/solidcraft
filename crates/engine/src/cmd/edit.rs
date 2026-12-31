@@ -2479,7 +2479,7 @@ fn command_profiles(s: &mut Session, set: &Value, before: &Value, cmd: &str) -> 
 /// Fields of a stored feature left out of its definition: bookkeeping timeline.edit recomputes, and
 /// the name and suppression, which timeline.rename and timeline.suppress change.
 const NOT_EDITABLE: &[&str] =
-    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "added_by_open"];
+    &["id", "type", "name", "suppressed", "param_names", "edge_refs", "edge_names", "face_names", "sheet_walls", "sheet_sides", "added_by_open"];
 
 /// A construction reference given in part (`{"name": "B"}`, from `axis.name`) takes the `type` of
 /// the stored one at the same place, so [`resolve_feature_names`] reads its name (#28953).
@@ -3890,6 +3890,24 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 name.clone_from(saved);
             }
+        }
+    }
+    if matches!(f.kind, FeatureKind::SurfaceMidsurface { .. }) && set.get("sheet_sides").is_some() {
+        return Err(bad(cmd, "`sheet_sides` can't be set: a Midsurface saves the side each sheet faces as it is made"));
+    }
+    // A Midsurface saves the side of each sheet, one a pair: an edit that gives other pairs, or another
+    // solid, keeps the sides of those that stay. The others' are saved as they build.
+    let other_pairs = match (&f.kind, &nf.kind) {
+        (FeatureKind::SurfaceMidsurface { body: was_on, faces: was, sheet_sides, .. }, FeatureKind::SurfaceMidsurface { body: on, faces, .. }) => {
+            !sheet_sides.is_empty() && (was, was_on) != (faces, on)
+        }
+        _ => false,
+    };
+    if other_pairs {
+        s.flush_deferred_edits();
+        let kept = solidcraft_doc::midsurface_kept_sides(&s.doc, &s.model.state_before(id), &f, &nf);
+        if let FeatureKind::SurfaceMidsurface { sheet_sides, .. } = &mut nf.kind {
+            *sheet_sides = kept;
         }
     }
     if set.get("param_names").is_none() {
