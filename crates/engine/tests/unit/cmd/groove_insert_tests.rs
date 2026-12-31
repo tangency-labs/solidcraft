@@ -321,3 +321,69 @@ fn what_is_no_groove_of_a_shaft_is_refused_with_why() {
     let mesh = s.model.state().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
     assert!(refused(&mut s, ask(json!({"body": mesh}))).contains("mesh body"));
 }
+
+/// A hostile value in the place of one of an otherwise complete check's own values reaches the
+/// geometry, which `hostile_params_never_panic` with its single keys never does: each is answered
+/// or refused, nothing panics and the design stays as it was.
+#[test]
+fn a_hostile_value_in_a_complete_check_never_panics() {
+    let mut s = shaft();
+    let before = s.revision;
+    let whole = json!({
+        "groove": [19, 0, 13.5],
+        "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]},
+        "insert_width": 2,
+        "offset": 0.25,
+        "holder": {"shank_width": 5, "setback": 0.6},
+    });
+    // 2 mm about Z = 13.75: from 12.75 to 14.75 between the shoulders at 12 and 15
+    let reply = run(&mut s, "inspect.groove_insert", whole.clone());
+    assert_eq!(sides(&reply), [(0.75, 0.75, false), (0.25, 0.25, false)], "{reply}");
+    let values = [
+        Value::Null,
+        json!(true),
+        json!(-1),
+        json!(0),
+        json!(1e-300),
+        json!(1e308),
+        json!(-1e308),
+        json!(""),
+        json!("nope"),
+        json!("1/0"),
+        json!([]),
+        json!([0, 0, 0]),
+        json!([1e308, -1e308, 1e308]),
+        json!([1e-300, 0, 0]),
+        json!([0, 0, 15]),
+        json!([20, 0, 15]),
+        json!({}),
+        json!({"face": [0, 0, 0]}),
+        json!({"edge": [1e308, 0, 0]}),
+        json!({"origin": [0, 0, 0], "dir": [0, 0, 1e-300]}),
+        json!({"origin": [1e308, 0, 0], "dir": [1e308, 1e308, 0]}),
+    ];
+    let places = [
+        "/groove",
+        "/groove/0",
+        "/groove/2",
+        "/axis",
+        "/axis/origin",
+        "/axis/dir",
+        "/axis/dir/2",
+        "/insert_width",
+        "/offset",
+        "/holder",
+        "/holder/shank_width",
+        "/holder/setback",
+    ];
+    for place in places {
+        for value in &values {
+            let mut p = whole.clone();
+            *p.pointer_mut(place).unwrap() = value.clone();
+            if let Err(crate::EngineError::Internal(_, why)) = s.execute("inspect.groove_insert", &p) {
+                panic!("{p}: {why}");
+            }
+        }
+    }
+    assert_eq!(s.revision, before, "a check changes nothing");
+}
