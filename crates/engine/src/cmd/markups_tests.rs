@@ -2608,3 +2608,33 @@ fn a_kept_inertia_about_an_axis_left_in_another_component_is_no_parameter() {
         assert!((got[0] - want).abs() < 1e-6 * want, "{name}: {got:?}");
     }
 }
+
+/// A configuration that leaves a placement out changes a mass that is in use, although it changes no
+/// placement and no body: 62.8 g for each slab.
+#[test]
+fn a_kept_mass_in_use_follows_the_placements_a_configuration_leaves_out() {
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name": "Heavy", "density_g_cm3": 7.85}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Slab", "name": "Slab"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Slab"], "material": "Heavy"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "measurement.add", json!({"name": "Total", "value": "mass", "items": [{"type": "component"}]}));
+    let gauge = json!({"length": "Total / (1 g) * 1 mm", "width": 5, "height": 5, "corner": [0, -20, 0], "operation": "new_body", "body_name": "Gauge", "name": "Gauge"});
+    run(&mut s, "solid.box", gauge);
+    run(&mut s, "body.mass", json!({"bodies": ["Gauge"], "include": false}));
+    let assert_total = |s: &mut Session, want: f64| {
+        let long = s.model.state().body("Gauge").unwrap().body.exact_bounds().unwrap().size().x;
+        assert!((figures(s, "Total")[0] - want).abs() < 1e-9 * want, "listed: {:?}", figures(s, "Total"));
+        assert!((long - want).abs() < 1e-6, "in use it is {long} g, not {want} g");
+    };
+    assert_total(&mut s, 125.6);
+    run(&mut s, "config.configure", json!({"occurrences": [second]}));
+    let all = s.doc.configs.rows[0].name.clone();
+    run(&mut s, "config.row", json!({"name": "One", "values": {format!("suppress_occurrence:{second}"): true}}));
+    run(&mut s, "config.activate", json!({"row": "One"}));
+    assert_total(&mut s, 62.8);
+    run(&mut s, "config.activate", json!({"row": all}));
+    assert_total(&mut s, 125.6);
+}

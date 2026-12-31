@@ -331,6 +331,8 @@ pub(crate) struct Weights {
     body_offsets: BTreeMap<String, crate::Mat>,
     components: crate::Components,
     occurrences: Vec<crate::Occurrence>,
+    /// The ones that place nothing: a configuration or a suppressed pattern leaves them out.
+    left_out: std::collections::BTreeSet<u64>,
 }
 
 impl Weights {
@@ -345,6 +347,7 @@ impl Weights {
             body_offsets: doc.body_offsets.clone(),
             components: doc.components.clone(),
             occurrences: doc.occurrences.clone(),
+            left_out: doc.inactive_pattern_occurrences(),
         }
     }
 
@@ -358,6 +361,7 @@ impl Weights {
             && self.body_offsets == doc.body_offsets
             && (self.components.shared_with(&doc.components) || self.components == doc.components)
             && self.occurrences == doc.occurrences
+            && self.left_out == doc.inactive_pattern_occurrences()
     }
 }
 
