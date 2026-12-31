@@ -2600,7 +2600,7 @@ mod tests {
     /// once, and a strand for every point of the smaller ring.
     #[test]
     fn bridge_rows_are_quads_for_every_pair_of_counts() {
-        use super::super::topology_tools::{bridge_cells, bridge_strands};
+        use super::super::topology_tools::{Sides, bridge_cells, bridge_strands};
         for first in 3..=48_usize {
             for second in (3..=48_usize).filter(|second| (first + second) % 2 == 0) {
                 let cells = bridge_cells(first, second);
@@ -2625,17 +2625,62 @@ mod tests {
                 if first.max(second) <= 3 * first.min(second) {
                     assert!(most.values().all(|&count| count == 1), "{first} {second}");
                 }
-                let strands = bridge_strands(first, second).unwrap();
+                let strands = bridge_strands(first, second, Sides::Rings).unwrap();
                 assert_eq!(strands.len(), first.min(second));
                 let (own, other): (Vec<usize>, Vec<usize>) = strands.iter().map(|&[i, j]| if first <= second { (i, j) } else { (j, i) }).unzip();
                 assert_eq!(own, (0..first.min(second)).collect::<Vec<_>>(), "{first} {second}");
                 assert!(other.windows(2).all(|pair| pair[0] < pair[1]) && other.iter().all(|&id| id < first.max(second)), "{first} {second}");
             }
         }
-        assert_eq!(bridge_strands(4, 4).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
-        assert_eq!(bridge_strands(4, 6).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
-        assert_eq!(bridge_strands(6, 4).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
-        assert_eq!(bridge_strands(8, 12).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+        assert_eq!(bridge_strands(4, 4, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 2], [3, 3]]);
+        assert_eq!(bridge_strands(4, 6, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5]]);
+        assert_eq!(bridge_strands(6, 4, Sides::Rings).unwrap(), [[0, 0], [2, 1], [4, 2], [5, 3]]);
+        assert_eq!(bridge_strands(8, 12, Sides::Rings).unwrap(), [[0, 0], [1, 1], [2, 3], [3, 5], [4, 6], [5, 7], [6, 9], [7, 11]]);
+    }
+
+    /// The same between two runs of edges, whose cells also lie the same from either end wherever
+    /// they can: one cell of three corners among an even number of cells has no middle to lie in.
+    #[test]
+    fn bridge_rows_between_runs_are_the_same_from_both_ends() {
+        use super::super::topology_tools::{Sides, bridge_rows, bridge_strands};
+        for first in 1..=40_usize {
+            for second in (1..=40_usize).filter(|second| (first + second) % 2 == 0) {
+                let (a, b): (Vec<_>, Vec<_>) = ((0..=first).collect(), (100..=100 + second).collect());
+                let (_, faces) = bridge_rows(&a, &b, Sides::Runs, 1, 0).unwrap();
+                assert_eq!(faces.len(), (first + second) / 2);
+                // Every edge of both runs is a side of one face, and so are the two at the ends.
+                let mut sides: Vec<_> = faces.iter().flat_map(|face| (0..4).map(|k| super::key(face[k], face[(k + 1) % 4]))).collect();
+                sides.sort_unstable();
+                let once: Vec<_> = sides.iter().copied().filter(|side| sides.iter().filter(|other| *other == side).count() == 1).collect();
+                let mut rim: Vec<_> =
+                    (0..first).map(|i| (i, i + 1)).chain((100..100 + second).map(|j| (j, j + 1))).chain([(0, 100), (first, 100 + second)]).collect();
+                rim.sort_unstable();
+                assert_eq!(once, rim, "{first} {second}");
+                let turned = |faces: &[Vec<usize>]| -> std::collections::BTreeSet<Vec<usize>> {
+                    faces
+                        .iter()
+                        .map(|face| {
+                            let mut face: Vec<_> = face.iter().map(|&id| if id < 100 { first - id } else { 200 + second - id }).collect();
+                            face.sort_unstable();
+                            face
+                        })
+                        .collect()
+                };
+                let sorted: std::collections::BTreeSet<Vec<usize>> = faces
+                    .iter()
+                    .map(|face| {
+                        let mut face = face.clone();
+                        face.sort_unstable();
+                        face
+                    })
+                    .collect();
+                let odd = (first.abs_diff(second) / 2) % 2 == 1 && faces.len() % 2 == 0;
+                assert_eq!(turned(&faces) == sorted, !odd, "{first} {second}");
+                let strands = bridge_strands(first + 1, second + 1, Sides::Runs).unwrap();
+                assert_eq!((strands.len(), strands[0], strands[strands.len() - 1]), (first.min(second) + 1, [0, 0], [first, second]));
+                assert!(strands.windows(2).all(|pair| pair[0][0] < pair[1][0] && pair[0][1] < pair[1][1]), "{first} {second} {strands:?}");
+            }
+        }
     }
 
     #[test]

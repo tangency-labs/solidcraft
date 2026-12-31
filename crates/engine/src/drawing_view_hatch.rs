@@ -1330,6 +1330,7 @@ mod tests {
             state,
             bodies: shown_bodies,
             uncut: None,
+            uncut_placements: Vec::new(),
             closed: None,
             cut: cut_map,
             section_edges: BTreeMap::new(),

@@ -1,1 +1,0 @@
-offset: a single face with an edge shorter than the stitch's tolerance, as the point of a flat cone turned part of the way opens into, is moved where it was refused, so a feature that took another way after that refusal can come out differently
