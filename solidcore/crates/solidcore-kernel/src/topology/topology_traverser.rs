@@ -664,6 +664,35 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
     }
 }
 
+/// Not upstream: the face uses [`faceuse_traversal`] reaches from `start`, in the order it
+/// reaches them, marking nothing.
+///
+/// # Errors
+/// Those of [`faceuse_traversal`]'s links.
+pub(crate) fn edge_joined_faceuses(b: &Brep, start: FaceuseId) -> Result<Vec<FaceuseId>> {
+    let mut seen = vec![false; b.faceuses().slot_count()];
+    let mut found = Vec::new();
+    let mut stack = vec![start];
+    while let Some(fu) = stack.pop() {
+        match seen.get_mut(fu.index() as usize) {
+            Some(slot) if !*slot => *slot = true,
+            _ => continue,
+        }
+        found.push(fu);
+        for &lu in &b.faceuse(fu)?.loopuses {
+            for_each_loopuse_edgeuse(b, lu, |edgeuse| {
+                let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
+                let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
+                if seen.get(neighbor.index() as usize) == Some(&false) {
+                    stack.push(neighbor);
+                }
+                Ok(true)
+            })?;
+        }
+    }
+    Ok(found)
+}
+
 /// Not upstream (solidcraft#35333): the face uses [`faceuse_traversal`] reaches from `start`,
 /// where they are `count` face uses of `shell` and those are all it holds; `None` where the
 /// search ends short of them or meets a face use of another shell, and only the full walk can

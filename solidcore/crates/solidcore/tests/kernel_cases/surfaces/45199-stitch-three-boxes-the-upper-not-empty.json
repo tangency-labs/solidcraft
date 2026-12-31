@@ -1,0 +1,63 @@
+{
+  "area": "surfaces",
+  "bodies": {
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b1"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b2"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b2"
+      ],
+      "op": "stitch",
+      "outputs": [
+        "b3"
+      ],
+      "params": {
+        "tolerance": 4.626137867984137e-05
+      }
+    }
+  ],
+  "case": "45199-stitch-three-boxes-the-upper-not-empty",
+  "expected": {
+    "body_count": 1,
+    "faces": 18,
+    "method": "Each face is its own sheet, the lower box's top and front cut where the upper boxes' corners stand. The faces close into three boxes that touch, each a material region of six faces: no face is joined across boxes and none is removed, so 18 faces. The volume is the three boxes' added: 40 x 18.56 x 21.18 + (10.76 + 10.99) x 10.04 x 13.45 = 18661.108500.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#45199"
+    ],
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "volume_mm3": 18661.1085,
+    "what": "the 18 faces of a box 40 x 18.56 x 21.18 with two boxes 10.76 and 10.99 long, 10.04 x 13.45, standing on its top flush with its front, each face its own sheet, stitched: three solids that touch, not the upper boxes left empty inside the lower one"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "45199-stitch-three-boxes-the-upper-not-empty.bodies.json.gz",
+  "result": [
+    {
+      "body": "Body1",
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#45199"
+  ],
+  "what": "the 18 faces of a box 40 x 18.56 x 21.18 with two boxes 10.76 and 10.99 long, 10.04 x 13.45, standing on its top flush with its front, each face its own sheet, stitched: three solids that touch, not the upper boxes left empty inside the lower one"
+}

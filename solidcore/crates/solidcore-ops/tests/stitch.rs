@@ -771,6 +771,91 @@ fn floors_beside_a_hollow_box_of_sheets_keep_its_cavity() {
     assert!(check.is_valid(), "{check}");
 }
 
+/// The six faces of the box between `low` and `high` as Unstitch gives them, each its own sheet:
+/// top, back, left, front, right and bottom, facing out. The edge the top and the front share is
+/// cut at each x of `cuts`, where a box standing on the top flush with the front has its corners:
+/// the stitch joins faces only at their vertices.
+fn unstitched_box(low: [f64; 3], high: [f64; 3], cuts: &[f64]) -> Vec<Body> {
+    let [x, y, z] = low;
+    let [u, v, w] = high;
+    let along = cuts.iter().map(|&c| [c, y, w]);
+    let top: Vec<[f64; 3]> = [[x, v, w], [x, y, w]]
+        .into_iter()
+        .chain(along.clone())
+        .chain([[u, y, w], [u, v, w]])
+        .collect();
+    let front: Vec<[f64; 3]> = [[x, y, w], [x, y, z], [u, y, z], [u, y, w]]
+        .into_iter()
+        .chain(along.rev())
+        .collect();
+    vec![
+        sheet(&top),
+        sheet(&[[u, v, w], [u, v, z], [x, v, z], [x, v, w]]),
+        sheet(&[[x, v, w], [x, v, z], [x, y, z], [x, y, w]]),
+        sheet(&front),
+        sheet(&[[u, y, w], [u, y, z], [u, v, z], [u, v, w]]),
+        sheet(&[[x, y, z], [x, v, z], [u, v, z], [u, y, z]]),
+    ]
+}
+
+/// #45199: a box with two boxes standing on its top, flush with its front, all three taken
+/// apart into their 18 faces and stitched. The faces close into three solids that touch, each its
+/// own material region of six faces, and the volume is theirs added: on the issue's part it is
+/// 100 x 46.41 x 44.21 + (25 + 30) x 20.89 x 36.28 = 246862.516.
+///
+/// When the lower box closed, the faces of the upper ones still lay in its shell, joined to it at
+/// the corners, and each box's were placed inside or outside it by a ray from a point of their
+/// first face. Where the new shell was the lower box's outside, the ray was fired at the old shell,
+/// which still held the faces of an upper box closed before; and a first face that is a foot lies
+/// on the lower box's top. No point classified, and the faces stayed in the old shell, the lower
+/// box's inside: the body came out with the lower box inside out (a negative volume) or with the
+/// upper boxes empty between two material regions, which the record refuses. The parts are the
+/// issue's and two random parts of the same kind that came out wrong.
+#[test]
+fn a_box_with_two_boxes_on_top_stitches_into_three_touching_solids() {
+    // [length, width, height] of the lower box; [x, length] of each upper box; their width and
+    // height; the stitch's tolerance, as the Stitch command pairs these bodies' edges
+    type Part = ([f64; 3], [[f64; 2]; 2], [f64; 2], f64);
+    all_fixes();
+    let parts: [Part; 3] = [
+        (
+            [100., 46.41, 44.21],
+            [[10., 25.], [50., 30.]],
+            [20.89, 36.28],
+            1.112_446_737_942_473e-4,
+        ),
+        (
+            [40., 12.87, 22.23],
+            [[2.96, 7.79], [13.81, 10.68]],
+            [4.66, 19.08],
+            4.676_213_391_003_527e-5,
+        ),
+        (
+            [40., 18.56, 21.18],
+            [[2.12, 10.76], [19.99, 10.99]],
+            [10.04, 13.45],
+            4.626_137_867_984_137e-5,
+        ),
+    ];
+    for ([l, w, h], uppers, [wb, hb], tolerance) in parts {
+        let cuts: Vec<f64> = uppers.iter().flat_map(|&[x, d]| [x, x + d]).collect();
+        let mut faces = unstitched_box([0., 0., 0.], [l, w, h], &cuts);
+        for [x, d] in uppers {
+            faces.extend(unstitched_box([x, 0., h], [x + d, wb, h + hb], &[]));
+        }
+        let picked: Vec<&Body> = faces.iter().collect();
+        let (made, closed) = stitch_sheets(gather(&picked).unwrap(), tolerance).unwrap();
+        let want = l * w * h + uppers.iter().map(|&[_, d]| d * wb * hb).sum::<f64>();
+        assert!(closed, "{l}");
+        assert_eq!(bounded_spaces(&made), [(false, 6); 3], "{l}");
+        let volume = made.volume(1e-8).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-6 * want,
+            "{l}: {volume} != {want}"
+        );
+    }
+}
+
 /// Picked W1, B, A, W2, so with B before A and W2, the floors' seam joins A to W2 and leaves B
 /// separate. B given down is turned over whole, and A, on the first sheet picked, keeps its side:
 /// all three joins stay, with both floors up. The separate box adds six faces and twelve edges:

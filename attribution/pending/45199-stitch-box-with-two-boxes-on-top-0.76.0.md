@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/stitch-box-with-two-boxes-on-top-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a box with two boxes on its top, unstitched and stitched, saved with SolidCraft 0.76.0 | MIT OR Apache-2.0 |

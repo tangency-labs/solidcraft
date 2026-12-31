@@ -3832,6 +3832,7 @@ mod stitch_face_history_saved;
 mod stitch_mirrored_nose_saved;
 mod stitch_overlapping_solids_saved;
 mod stitch_squeezed_corner_saved;
+mod stitch_touching_boxes_saved;
 mod surface_fillet_arch_saved;
 mod surface_fillet_shelf_saved;
 mod surface_offset_apart_saved;

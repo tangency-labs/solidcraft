@@ -1,0 +1,1 @@
+make: a stitch of faces closing into solids that touch places each solid's faces on the side of the others they lie on, so a box with boxes stood on it is no longer turned inside out or left with empty boxes (#45199)
