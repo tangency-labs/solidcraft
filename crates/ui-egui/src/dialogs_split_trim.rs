@@ -46,6 +46,7 @@ pub(super) fn prepare_tool_pick(d: &mut Dialog, sel: &Sel) {
         input.multi &= matches!(sel, Sel::Plane { .. });
     }
     d.extra.remove("split_tool_mode");
+    d.extra.remove(super::SPLIT_SAVED_PLANE);
 }
 
 /// Keep a saved plane partition when editing its plane list, including if just one plane remains.

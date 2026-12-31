@@ -8988,3 +8988,46 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
         eprintln!("Viewport registration: {note}");
     }
 }
+
+/// A saved plane of numbers or parameters lies on no pick, so Edit Feature left Split Body's tool
+/// slot empty and OK stayed waiting for it: no edit of such a split could be saved.
+#[test]
+fn edit_ok_keeps_a_split_bodys_saved_plane() {
+    for (moved, origin) in
+        [(false, json!([100, 100, 5])), (true, json!([100, 100, 5])), (false, json!([100, 100, "h"])), (true, json!([100, 100, "h"]))]
+    {
+        let mut h = Harness::new();
+        if moved {
+            h.app.run("component.create", json!({"name":"C", "activate":true})).unwrap();
+        }
+        h.app.run("parameters.add", json!({"name":"h","expression":"5 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length":20,"width":20,"height":20,"corner":[0,0,0],"body_name":"B"})).unwrap();
+        let plane = json!({"origin":origin,"normal":[0,0,1]});
+        let id = h.app.run("solid.split_body", json!({"body":"B","plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        if moved {
+            let occurrence = h.app.session.doc.occurrences[0].id;
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+            h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,30],"capture":false})).unwrap();
+        }
+        let case = format!("moved {moved}, plane at {origin}");
+        let volumes = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let mut v: Vec<i64> = measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap().round() as i64).collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}");
+        h.app.edit_feature(id);
+        h.frames(6);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{case}: OK closes the window");
+        assert_eq!(volumes(&mut h), [2000, 6000], "{case}: nothing was changed");
+        // A plane given with a parameter goes on following it.
+        if origin[2] == "h" {
+            h.app.run("parameters.change", json!({"name":"h","expression":"8 mm"})).unwrap();
+            assert_eq!(volumes(&mut h), [3200, 4800], "{case}");
+        }
+    }
+}

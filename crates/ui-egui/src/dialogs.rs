@@ -265,6 +265,8 @@ pub(crate) const SPLIT_TOOL_FACES: &str = "ui.split_body.tool_faces";
 /// Split Body's input for more bodies that cut with the tool's, shown when the whole body cuts
 /// (#13303).
 pub(crate) const SPLIT_TOOL_BODIES: &str = "ui.split_body.tool_bodies";
+/// Where an edited Split Body keeps a saved plane that no pick stands for.
+pub(crate) const SPLIT_SAVED_PLANE: &str = "tool_plane_value";
 /// What an extrude's first input picks: profiles or planar faces, or curves too when thin.
 const EXTRUDE_ACCEPT: Accept = PROFILES | PLANAR_FACES;
 const THIN_ACCEPT: Accept = PROFILES | CURVES;
@@ -14343,10 +14345,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Split { trim: false, .. } if split_trim::uses_partition(d) => ("solid.split_body", split_trim::setup(s, d)?),
         Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
-            need(1, "the splitting plane")?;
+            let saved = d.extra.get(SPLIT_SAVED_PLANE).filter(|_| sels(d, 1).is_empty());
+            if saved.is_none() {
+                need(1, "the splitting plane")?;
+            }
             let body = sels(d, 0).body_names().into_iter().next().unwrap_or_default();
             // A plane, a planar face's plane, or any other face (its surface extended).
             let p = match sels(d, 1).first() {
+                None => json!({"body": body, "plane": saved.ok_or("pick a plane, a face or a sketch curve")?}),
                 Some(Sel::Plane { name, feature }) => json!({"body": body, "plane": Sel::pick_key(name, *feature)}),
                 // A face tool with the picked faces or the whole surface body, as they are (#9305).
                 Some(Sel::Face { body: b, point, .. }) if matches!(*sheet, 1 | 2) => {
@@ -16892,6 +16898,22 @@ pub(crate) fn fixed_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &cad
     })
 }
 
+/// A saved plane given by its origin and directions, as a command takes it: numbers, or the
+/// expressions it was written with, so it goes on following its parameters. `frame` places it
+/// where the design shows it.
+fn explicit_plane_value(frame: &solidcraft_engine::doc::Mat, plane: &PlaneRef) -> Option<Value> {
+    if let PlaneRef::Custom { plane } = plane {
+        return Some(fixed_plane_value(frame, plane));
+    }
+    let mut placed = plane.clone();
+    if !solidcraft_engine::doc::is_identity(frame) {
+        solidcraft_engine::doc::map_plane_ref(frame, &mut placed);
+    }
+    let PlaneRef::Placed { origin, x_dir, y_dir } = placed else { return None };
+    let origin: Vec<&str> = origin.iter().map(|e| &**e).collect();
+    Some(json!({"origin": origin, "x_dir": pt(x_dir), "y_dir": pt(y_dir)}))
+}
+
 /// Refill a plane input in the feature's authoring frame. A fixed plane is not a nearby face;
 /// keep its explicit world geometry until a replacement pick clears the saved input.
 fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneRef, input_index: usize, extra_key: &str) {
@@ -19017,8 +19039,19 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         }
                         pick.into_iter().collect()
                     }
-                    None => plane_sel(s, plane).into_iter().collect(),
+                    None => match plane {
+                        PlaneRef::Datum { datum } => vec![Sel::Plane { name: datum.key(), feature: None }],
+                        _ => plane_sel(s, plane).into_iter().collect(),
+                    },
                 };
+                // A plane of numbers or parameters can lie on no face, so there is nothing to
+                // pick: it is kept as saved until a tool is picked.
+                if tool.is_none()
+                    && inp.items.is_empty()
+                    && let Some(plane) = explicit_plane_value(&feature_frame(s, f.component), plane)
+                {
+                    d.extra.insert(SPLIT_SAVED_PLANE.into(), plane);
+                }
                 if tool.is_none()
                     && let PlaneRef::Custom { plane } = plane
                     && let Some(Sel::Face { body, index, .. }) = inp.items.first()
