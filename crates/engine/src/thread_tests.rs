@@ -7851,8 +7851,8 @@ fn move_face_carries_a_flank_that_offset_face_moved() {
 
 /// A flank that Offset Face has moved, carried 3/8 of the pitch past the rod's end, is refused with little
 /// work and the rod left as it was. The end's plane meets the flank's surface, continued, 137 m away there,
-/// and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes more than 3,000
-/// checks and about a second; at 10,000 it is stopped.
+/// and bounding that took over 400 s, some 75 checks for a stop in each. The refusal takes 3,000 to 5,000
+/// checks and a few seconds; at 10,000 it is stopped.
 #[cfg(feature = "solidcore")]
 #[test]
 fn a_flank_carried_past_the_rods_end_is_refused_with_little_work() {

@@ -7043,7 +7043,13 @@ pub fn local_extension_reach_across(
             };
             // how far a moved net may reach ([`EdgeBounds::keep_near`])
             let near = bounds.near && net_moved;
-            let farthest = |net: &net::Net| if near { FARTHEST * net.size() } else { f64::INFINITY };
+            let farthest = |net: &net::Net| {
+                if near {
+                    FARTHEST * net.size()
+                } else {
+                    f64::INFINITY
+                }
+            };
             let near_enough = |found: PieceBound, farthest: f64| match found {
                 PieceBound::Value { lower, .. } if lower > farthest => Err(uncertified()),
                 found => Ok(found),
