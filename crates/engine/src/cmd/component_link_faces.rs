@@ -40,6 +40,8 @@ struct Attached {
     /// The world frame of the component that had the body, and that of the body's shape.
     component: Mat,
     body: Mat,
+    /// Whether the body stood in one place inside the linked component, so its name tells which.
+    placed_once: bool,
     /// For a face the linked design made.
     face: Option<LinkedFace>,
 }
@@ -136,10 +138,12 @@ impl LinkFaces {
                             }
                         }
                         // What was projected from that body by hand is read from the same placement
-                        // of it, not from the first one.
-                        source => {
+                        // of it, not from the first one. A body placed more than once doesn't say
+                        // by its name which placement was meant.
+                        source if was.placed_once && link.placement.is_none() => {
                             rename_link_body(source, &renames);
                         }
+                        _ => {}
                     }
                 }
             }
@@ -182,7 +186,8 @@ impl Attached {
                 alone: placed.showing(d, made, &anchor.target.name) == 1,
             })
         };
-        Some(Self { feature, nth, above: above.to_vec(), component: d.placement_frame(&anchor.path).ok()?, body, face: face() })
+        let component = d.placement_frame(&anchor.path).ok()?;
+        Some(Self { feature, nth, above: above.to_vec(), component, body, placed_once: placed.of(d, source).len() == 1, face: face() })
     }
 
     /// The attachment `anchor` on the face it was on. That is the same body while there is one with
