@@ -610,6 +610,26 @@ fn rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_larges
     assert!(largest <= limit + 1e-3 && largest > limit - 0.01, "{largest} vs {limit}");
 }
 
+/// The two edges of [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`],
+/// with the two top edges at one of them picked too, on a block as high as the radius: those two
+/// rounds use up the upright edge exactly, so the fillet is tried in two steps, the opposite
+/// rounds one in each. From R = 38.956 they run into each other whatever step they are in.
+#[test]
+fn opposite_rounds_that_run_into_each_other_are_refused_beside_an_edge_used_up() {
+    for r in [39.0, 45.0] {
+        let b = extrude(&Plane::XY, &[rect(40.0, 30.0)], 0.0, r).unwrap().pop().unwrap();
+        let edges = [Vec3::new(40.0, 0.0, r / 2.0), Vec3::new(0.0, 30.0, r / 2.0), Vec3::new(20.0, 0.0, r), Vec3::new(40.0, 15.0, r)];
+        let whole = fillet_removing(&b, &edges, r, FilletTurn::Mitre);
+        let each = crate::blend::fillet_each_removing(&b, &edges, &[r; 4], FilletTurn::Mitre);
+        for (way, made) in [("one radius", whole), ("each its own", each)] {
+            match made {
+                Err(e) => assert!(e.to_string().contains("run into each other"), "R{r}, {way}: {e}"),
+                Ok((made, _)) => panic!("R{r}, {way}: built with {}", measure(&made).unwrap().volume),
+            }
+        }
+    }
+}
+
 /// [`rounds_of_opposite_edges_that_run_into_each_other_are_refused_with_the_largest_that_fits`]
 /// on a 60 x 20 x 20 block, whose limit is where 4R² − 280R + 4000 = 0, R = 50: there the two
 /// rounds just meet on the faces y = 0 and y = 20, and they still build. On a 30 x 30 block the

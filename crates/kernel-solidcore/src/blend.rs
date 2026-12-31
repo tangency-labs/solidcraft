@@ -834,6 +834,15 @@ fn corners_used_up_in_turn(body: &Body, edges: &[Vec3], radii: &[f64], turn: Fil
     if used.is_empty() {
         return Ok(None);
     }
+    // Rounds that run into each other may fall in different steps, where neither step sees both.
+    if let [(_, radius), rest @ ..] = picks.as_slice()
+        && rest.iter().all(|(_, r)| r.to_bits() == radius.to_bits())
+    {
+        let all: Vec<usize> = picks.iter().map(|&(e, _)| e).collect();
+        if let Err(e) = check_opposite_rounds(body, &all, *radius) {
+            return if cancelled() { Err(e) } else { Ok(None) };
+        }
+    }
     let _past = (solidcraft_smlib::overflow() == solidcraft_smlib::Overflow::KeepEdges).then(|| fillet_overflow_scope(FilletOverflow::RollPast));
     // Not traced: a problem report's kernel case is the fillet that was refused, the last call of the
     // trace that failed, not a step of this one.
