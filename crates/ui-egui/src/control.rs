@@ -437,6 +437,79 @@ fn is_command(command: Option<&str>, id: &str) -> bool {
     command.and_then(solidcraft_engine::find_command).is_some_and(|spec| spec.id == id)
 }
 
+/// File menu actions that access designs through an interactive picker or the tab lifecycle.
+fn scoped_intent_file_action(step: &Value) -> Option<&str> {
+    let id = command(step)?;
+    if matches!(
+        id,
+        "ui.file.new"
+            | "ui.file.new_part"
+            | "ui.file.new_assembly"
+            | "ui.file.new_drawing_file"
+            | "ui.file.open"
+            | "ui.file.open_recent"
+            | "ui.file.save"
+            | "ui.file.save_as"
+            | "ui.file.save_all"
+            | "ui.file.save_json"
+            | "ui.file.export"
+            | "ui.file.export_mesh"
+            | "ui.file.revert"
+            | "download"
+            | "app.quit"
+            | "file.package"
+            | "component.insert_design"
+    ) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// File menu clicks may ask the user for input. Control requests use explicit commands.
+fn app_menu_dialog_intent(params: &Value) -> Option<&str> {
+    let batch = params.get("intents").and_then(Value::as_array);
+    let mut steps = batch.map_or(std::slice::from_ref(params), Vec::as_slice).iter();
+    steps.find_map(|step| {
+        let node = step.get("node")?.as_str()?;
+        if node.starts_with("app_menu/help/plugins/") {
+            return Some(node);
+        }
+        let file = node.strip_prefix("app_menu/file/")?;
+        let row = file.rsplit('/').next()?;
+        (matches!(
+            row,
+            "new"
+                | "new_part"
+                | "new_assembly"
+                | "new_drawing_file"
+                | "open"
+                | "save"
+                | "save_as"
+                | "save_all"
+                | "revert"
+                | "ui.file.save_json"
+                | "package"
+                | "browser_files"
+                | "download"
+                | "install"
+                | "quit"
+                | "component.insert_design"
+                | "pointcloud.insert"
+                | "file.insert_step"
+                | "file.insert_mesh"
+                | "document.metadata"
+                | "drawing.set"
+                | "drawing.export"
+                | "drawing.print"
+                | "file.send_to_slicer"
+        ) || (file.starts_with("file.menu.export/") && row != "export_visible_only")
+            || file.starts_with("plugins/")
+            || row.starts_with("recent:"))
+        .then_some(node)
+    })
+}
+
 /// The command of `step` when it goes to another design's tab.
 fn switches_design(step: &Value) -> Option<&'static str> {
     let new_tab = step.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true);
@@ -1446,12 +1519,18 @@ fn run_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) ->
                 // A scoped caller is authorised against the active design only. An intent that
                 // switches or loads a design would let the rest of its batch run on another one.
                 if stored.is_some()
-                    && let Some(c) = app
-                        .intent_commands(&p)
-                        .iter()
-                        .find_map(|step| switches_design(step).or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id))))
+                    && let Some(c) = app.intent_commands(&p).iter().find_map(|step| {
+                        scoped_intent_file_action(step)
+                            .or_else(|| switches_design(step))
+                            .or_else(|| LOADS_A_FILE.into_iter().find(|id| is_command(command(step), id)))
+                    })
                 {
                     return err(format!("ui.intent: an intent runs {c}, which changes the active design; send it through engine.execute"));
+                }
+                if let Some(node) = app_menu_dialog_intent(&p) {
+                    return err(format!(
+                        "ui.intent: {node} may open a dialog; use ui.start for interactive commands or engine.execute with explicit parameters"
+                    ));
                 }
                 return match app.post_module_intents(ctx, &p, req.reply.clone()) {
                     Ok(()) => {
@@ -4040,6 +4119,94 @@ pub(crate) mod tests {
                 json!({"ok":true,"result":{"frame":description["result"]["frame"],"results":[{"node":"status/units","outcome":"handled"}],"effects":[]}})
             );
             assert_eq!(description["result"]["modules"][0]["root"]["kind"]["group"]["children"][0]["kind"]["action"]["pressed"], open);
+        }
+    }
+
+    fn menu_intent(description: &Value, path: &str) -> Value {
+        fn find<'a>(node: &'a Value, path: &str) -> Option<&'a Value> {
+            if node["id"] == path {
+                return Some(node);
+            }
+            node["kind"].as_object()?.values().find_map(|kind| kind.get("children")?.as_array()?.iter().find_map(|child| find(child, path)))
+        }
+        let menu = &description["result"]["modules"][0];
+        let node = find(&menu["root"], path).expect("described menu target");
+        json!({"instance":menu["instance"],"node":node["id"],"act":"activate","phase":"commit"})
+    }
+
+    #[test]
+    fn control_app_menu_refuses_dialogs_and_runs_the_described_help_action() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let plugins = h.dir.join("plugins");
+        let package = plugins.join("menu-helper");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            json!({
+                "id":"menu-helper","name":"Menu helper","version":"1.0","capabilities":["commands@0.1"],
+                "runtime":{"module":"entry.wasm","commands":[],"entries":[{
+                    "name":"report","effect":"read",
+                    "input_schema":{"type":"object","properties":{},"x-solidcraft-dialog":false},
+                    "slots":[{"kind":"menu","name":"Help"}]
+                }]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(plugins);
+        crate::plugin_slots::invalidate(&mut h.app);
+        crate::plugin_slots::refresh(&mut h.app);
+        crate::plugin_slots::wait_for_discovery(&mut h.app);
+        let description = h.call("ui.describe", json!({"module":"app_menu"}));
+        assert_eq!(description["result"]["modules"][0]["role"], "app_menu");
+        for path in ["app_menu/file/save_as", "app_menu/file/file.menu.export/file.menu.cad_2d/file.export_step"] {
+            let reply = h.call("ui.intent", menu_intent(&description, path));
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("use ui.start")), "{reply}");
+            assert!(h.app.file_picker.is_none());
+        }
+        let plugin = menu_intent(&description, "app_menu/help/plugins/menu-helper.report");
+        let mut scoped = plugin.clone();
+        scoped["allow_paths"] = json!([std::env::temp_dir()]);
+        for intent in [plugin, scoped] {
+            let reply = h.call("ui.intent", intent);
+            assert!(
+                reply["error"].as_str().is_some_and(|e| e.contains("app_menu/help/plugins/menu-helper.report") && e.contains("use ui.start")),
+                "{reply}"
+            );
+            assert!(h.app.plugin_menu.dialogs.is_empty());
+        }
+        let reply = h.call_queued("ui.intent", menu_intent(&description, "app_menu/help/messages")).0;
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled", "{reply}");
+        assert!(h.app.messages.open);
+    }
+
+    #[test]
+    fn control_app_menu_scoped_batch_refuses_file_lifecycle_before_its_first_step() {
+        let mut h = crate::scenario::Harness::new();
+        let path = "/work/scope-test.sc";
+        h.app.home.recent = vec![path.into()];
+        let description = h.call("ui.describe", json!({"module":"app_menu"}));
+        let recent = crate::toolbar::file_rows(&h.app).into_iter().find(|r| r.id == "file.open_recent").unwrap();
+        let recent = recent.children[0].aliases.iter().find_map(|a| a.strip_prefix("intent:")).unwrap();
+        for path in [
+            "app_menu/file/open",
+            recent,
+            "app_menu/file/save_as",
+            "app_menu/file/new_part",
+            "app_menu/file/quit",
+            "app_menu/file/file.menu.export/file.menu.cad_2d/step/ui.file.export",
+            "app_menu/file/file.menu.export/file.menu.mesh/stl/ui.file.export_mesh",
+        ] {
+            let reply = h.call(
+                "ui.intent",
+                json!({"allow_paths":[std::env::temp_dir()],"intents":[
+                    menu_intent(&description,"app_menu/help/messages"),menu_intent(&description,path)
+                ]}),
+            );
+            assert!(reply["error"].as_str().is_some_and(|e| e.contains("changes the active design")), "{path}: {reply}");
+            assert!(!h.app.messages.open);
         }
     }
 

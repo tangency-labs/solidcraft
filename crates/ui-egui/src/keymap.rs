@@ -4,6 +4,7 @@
 //! Delete, Ctrl+Z…) can't be bound. Changes are kept between runs.
 
 use crate::ui_kit::BackingTooltipExt as _;
+pub(crate) use crate::ui_kit::chord_label;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};

@@ -573,6 +573,7 @@ mod touch_keyboard;
 mod touchpad_auto;
 pub mod tspline_edit;
 mod tspline_rim;
+pub use modules::app_menu::MenuBindings;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
