@@ -5600,6 +5600,58 @@ fn curves_at_the_corner_of_an_arc_starting_on_another_meet_there_in_any_order() 
     }
 }
 
+/// An arc that starts on a line 1.2e-5 before the line's end, with a second line from that end to
+/// the outline's far corner. The second line cuts the arc next to its start. That cut had no node
+/// of the corner's, so both profiles were lost in some drawing orders. In all 120 orders, and
+/// mirrored, the two are the triangle under the second line and what the arcs bound over it.
+#[test]
+fn a_line_from_the_corner_an_arc_starts_short_of_keeps_both_profiles_in_any_order() {
+    let (a, b) = (v(-7.372380444568892, 3.9935717075138344), v(100.06314882895266, 7.403175293189622));
+    let (start, c, d) = (v(100.06313683499125, 7.403174912545955), v(100.11722075490127, 71.19521415489086), v(-1.5400297098465656, 76.817492228347));
+    let (c1, c2) = (v(51.714549036168044, 39.3402081729835), v(45.02503465015644, -3.0837284108148424));
+    let triangle = |p: Vec2, q: Vec2, r: Vec2| 0.5 * (q - p).cross(r - p);
+    // Between an arc and its chord.
+    let bulge = |o: Vec2, p: Vec2, q: Vec2| {
+        let turn = 2.0 * (p.dist(q) / (2.0 * o.dist(p))).det_asin();
+        0.5 * o.dist(p).powi(2) * (turn - turn.det_sin())
+    };
+    let mut want = [triangle(a, b, d), triangle(b, c, d) + bulge(c1, start, c) + bulge(c2, c, d)];
+    want.sort_by(f64::total_cmp);
+    let mut orders: Vec<Vec<usize>> = vec![vec![0]];
+    for k in 1..5 {
+        orders = orders.into_iter().flat_map(|o| (0..=k).map(move |at| [&o[..at], &[k], &o[at..]].concat())).collect();
+    }
+    assert_eq!(orders.len(), 120);
+    let mut wrong = Vec::new();
+    for mirror in [false, true] {
+        let m = |p: Vec2| if mirror { v(-p.x, p.y) } else { p };
+        for order in &orders {
+            let mut sk = Sketch::new();
+            let [pa, pb, ps, pc, pd] = [a, b, start, c, d].map(|p| sk.add_point(m(p), None).unwrap());
+            for k in order {
+                match (k, mirror) {
+                    (0, _) => sk.add_line_pts(pa, pb, None),
+                    (1, false) => sk.add_arc(c1, start, c, [None, Some(ps), Some(pc)], None),
+                    (1, true) => sk.add_arc(m(c1), m(c), m(start), [None, Some(pc), Some(ps)], None),
+                    (2, false) => sk.add_arc(c2, c, d, [None, Some(pc), Some(pd)], None),
+                    (2, true) => sk.add_arc(m(c2), m(d), m(c), [None, Some(pd), Some(pc)], None),
+                    (3, _) => sk.add_line_pts(pd, pa, None),
+                    _ => sk.add_line_pts(pb, pd, None),
+                }
+                .unwrap();
+            }
+            let mut got: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+            got.sort_by(f64::total_cmp);
+            // The corner moves by at most the gap, over sides no longer than 130.
+            let near = got.len() == 2 && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1.2e-5 * 130.0);
+            if !near {
+                wrong.push((mirror, order, got));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 240 (mirrored, order, areas) are not {want:?}: {wrong:?}", wrong.len());
+}
+
 /// Two corner arcs of one outline that leave their shared corner along one tangent: an arc of
 /// radius 15 and one of radius 6 inside it, touching at the origin, with 1e-10 of round-off
 /// between their ends there. The outline's corner stays at the origin. Joined at the two circles'

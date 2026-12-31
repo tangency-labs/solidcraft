@@ -3841,6 +3841,47 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             e.u = taken.get(e.u).copied().unwrap_or(e.u);
             e.v = taken.get(e.v).copied().unwrap_or(e.v);
         }
+        for i in met.values_mut() {
+            *i = taken.get(*i).copied().unwrap_or(*i);
+        }
+    }
+    // An end that meets a curve at its cut takes its whole corner with it. Another curve that ends
+    // at that corner, a hair past the cut, would otherwise start beside the end that lies there,
+    // cross its curve next to the corner with no node for it, and lose every profile. The pieces
+    // between the corner's own nodes, no longer than the ends are joined over, are that one point.
+    // So is one that ran from the corner to itself before, the cut and the corner one node from the
+    // start, where three curves or more end. Where only two do, it is a gap the sketch keeps open.
+    let mut moved: Vec<(usize, usize)> = met
+        .iter()
+        .filter_map(|(q, &cut)| Some((*endpoint_nodes.get(endpoint_groups.get(*q)?)?, cut)))
+        .filter(|(corner, cut)| corner != cut)
+        .collect();
+    if !met.is_empty() {
+        moved.sort_unstable();
+        let mut at_one: Vec<usize> = (0..nodes.len()).collect();
+        for (corner, cut) in moved {
+            union(&mut at_one, corner, cut);
+        }
+        let mut ends_at = std::collections::HashMap::<usize, usize>::new();
+        let drawn = curves.iter().filter_map(|ci| sk.curves.get(*ci)).filter(|c| !c.construction && !c.centerline && !c.infinite);
+        for q in drawn.filter_map(|c| c.kind.ends()).flat_map(|(a, b)| [a, b]) {
+            if let Some(&group) = endpoint_groups.get(q) {
+                *ends_at.entry(group).or_default() += 1;
+            }
+        }
+        let shared = |q: usize| endpoint_groups.get(q).and_then(|group| ends_at.get(group)).is_some_and(|n| *n > 2);
+        let shared: HashSet<usize> = met.iter().filter(|(q, _)| shared(**q)).map(|(_, &i)| find(&mut at_one, i)).collect();
+        edges.retain_mut(|e| {
+            let (u, v) = (find(&mut at_one, e.u), find(&mut at_one, e.v));
+            let length = match e.seg {
+                Seg2::Line { a, b } => a.dist(b),
+                Seg2::Arc { radius, sweep, .. } => radius * sweep.abs(),
+                _ => f64::INFINITY,
+            };
+            let open = e.u == e.v && !shared.contains(&u);
+            (e.u, e.v) = (u, v);
+            u != v || length > ENDPOINT_JOIN_TOL || open
+        });
     }
     // A piece no longer than the end join tolerance that runs beside another piece between the
     // same two nodes is a point: its ends become one node. A split next to where a line touches
