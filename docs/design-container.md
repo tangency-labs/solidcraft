@@ -71,7 +71,7 @@ added, 768 MiB by default. These limits guard opening a file. A save is written 
 whatever its size. There are at most 65,534 entries, one for each
 different embedded mesh among them; 0.70 and earlier read at most 10,000. A
 [signed](formats/cose-provenance.md) save holds at most 10,000 signed parts.
-Duplicate/ambiguous entry names, path traversal, ZIP64 and multi-disk packages are
+Duplicate/ambiguous entry names, path traversal, damaged lists of entries and multi-disk packages are
 refused. Entries are read in memory; no archive paths are extracted to the filesystem. Exact part lengths and ZIP CRCs are
 checked, along with blob hashes. Hashes detect correspondence and corruption, not trust.
 
@@ -323,6 +323,10 @@ as a list of `[feature, body names]` that the states name by runs of places. Ver
 0.76 wrote the entries into every state after the feature, which grew with the square of the
 features (160 of the 182 MB of a 5,484-feature design's records). Caches written that way are
 still read. Those versions discard a cache with the list and evaluate the design.
+What a feature says on its timeline row beside warnings and errors is kept in the same way
+(`feature_notes`, a list of `[feature, notes]`): the pieces a cut split a body into, how the
+bodies touch that a join kept apart, and how far a hole's start moved to the face. The list is
+left out when no feature says any. A cache without it reads as before, with none of the three.
 When the rest of the
 manifest (the bodies' table, the slices) then leaves too little room, the choice
 is made again within that much less, and the final state alone is always tried.

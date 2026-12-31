@@ -10,7 +10,7 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
 use solidcraft_engine::doc::joints::JointKind;
 
-use super::{ROUND, joint_row, occurrence, pick, picked_radius, trim, turn};
+use super::{ROUND, joint_row, occurrence, pick, picked_radius, picked_text, turn};
 use crate::SolveApp;
 use crate::dialogs_assembly::Asm;
 use crate::selection::{EDGES, FACES, PROFILES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES, point_value};
@@ -122,7 +122,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut CamForm, input
     if FOLLOWERS.get(f.follower) == Some(&"roller") {
         match (pick(inputs, ROLLER), picked_radius(s, inputs, ROLLER)) {
             (_, Some(r)) => {
-                picked_radius_text = format!("{} mm  ({})", trim(r), solidcraft_ui_text::tr_label("picked"));
+                picked_radius_text = picked_text(s, r);
                 fields.push(Field::value("cam_radius", "Radius", &picked_radius_text));
             }
             (Some(_), None) => {

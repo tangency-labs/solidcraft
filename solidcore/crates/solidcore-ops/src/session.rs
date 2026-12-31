@@ -655,18 +655,37 @@ fn settled_by<T>(
 /// [`settling_contacts`]: each reading of the contacts is then tried both ways.
 ///
 /// `stands` is asked only where there was such a line. It is to be `true` for stopped work, which
-/// is then passed on and not tried again.
-pub fn settling_short_lines<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+/// is then passed on and not tried again. In the try of [`telling_sunk_cylinders`] `attempt` runs
+/// once, as it is.
+pub fn settling_short_lines<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    settling_short_lines_that_join(attempt, stands, |_| true)
+}
+
+/// [`settling_short_lines`], where an answer that stands may still show that the short line was
+/// read wrong: `joins` is `false` for one that keeps apart two bodies the line would join. Such a
+/// first answer is given up only for a second that stands and joins.
+pub fn settling_short_lines_that_join<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+    joins: impl Fn(&T) -> bool,
+) -> T {
+    if SUNK_APART.with(Cell::get) {
+        return attempt();
+    }
     let readings = CONTACTS.with(|c| c.borrow().clone());
     // (an operation before this one may have noted into the same record)
     readings.forget_short_lines();
     let first = reading_contacts(readings.clone(), &mut attempt);
-    if !readings.had_short_line() || readings.crosses_short_lines() || stands(&first) {
+    if !readings.had_short_line() || readings.crosses_short_lines() {
+        return first;
+    }
+    let first_stands = stands(&first);
+    if first_stands && joins(&first) {
         return first;
     }
     let (words, code) = (take_failure_detail(), take_failure_code());
     let second = reading_contacts(readings.crossing_short_lines(), &mut attempt);
-    if stands(&second) {
+    if stands(&second) && (!first_stands || joins(&second)) {
         return second;
     }
     DETAIL.with(|d| d.replace(words));
@@ -1052,6 +1071,40 @@ pub fn settling_turned_balls<T>(
     first
 }
 
+/// Runs `f`, a second try at a boolean that was refused, with the booleans of this thread's calls
+/// at a finer tolerance where a cylinder lies along a flat face, sunk into it by a hair
+/// ([`Kernel::set_sunk_cylinders_apart`], tangency-labs/solidcraft#21194). Such a boolean usually
+/// builds without, and leaves the face whole. That result stays the one it gives, because a later
+/// shell is refused, or comes apart, at a groove so shallow. For the answer of the two that
+/// stands, see [`settling_sunk_cylinders`]; whether a second try can differ at all,
+/// [`has_sunk_cylinder`](crate::boolean::has_sunk_cylinder). That is a later try
+/// ([`trying_again`]), and [`settling_short_lines`] tries once in it: it starts no other.
+pub fn telling_sunk_cylinders<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SUNK_APART.with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(SUNK_APART.with(|s| s.replace(true)));
+    trying_again(f)
+}
+
+/// `first`, a boolean's answer after every other way it is tried, or where it does not stand
+/// (`stands`) that of `second`, the same boolean made once by [`telling_sunk_cylinders`]. Which
+/// answer is returned, and what `stands` is to be, are as for [`settling_by`]. In a later try of the
+/// operation ([`trying_again`]) `first` is returned.
+pub fn settling_sunk_cylinders<T>(
+    first: T,
+    second: impl FnOnce() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    if later_try() {
+        return first;
+    }
+    settling_by(first, || telling_sunk_cylinders(second), stands)
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -1183,14 +1236,20 @@ pub fn noting_grazes<T>(attempt: impl FnOnce() -> T) -> (T, bool) {
 /// ([`ContactReadings::along_all_over`], tangency-labs/solidcraft#41541): a box's side can stop a
 /// hair inside a bore. Not in a later try either.
 ///
+/// Where all that gives no answer that stands, and two points of an intersection were a little
+/// farther apart than their tolerances or one farther off a surface than its own, it is done once
+/// more with points read by their tolerances ([`ContactReadings::points_by_tolerance`],
+/// tangency-labs/solidcraft#42578): two walls can cross 0.00005 mm from their seams. Not in a later
+/// try either.
+///
 /// Where all that gives no answer that stands, and two flat faces touched along a strip thinner than
 /// the tolerance, it is done once more with the two as one patch ([`ContactReadings::one_patch`],
 /// tangency-labs/solidcraft#40612). That comes last of these, as it leaves out a thin wedge that
 /// another of them may keep; tries that callers make around this one come after it. It is not tried in a later try either.
 ///
 /// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so, a
-/// vertex was moved so, such a crossing was kept, two faces were taken so, two faces touched so or a
-/// wall's own curve was taken.
+/// vertex was moved so, such a crossing was kept, two faces were taken so, a point was so, two faces
+/// touched so or a wall's own curve was taken.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -1214,6 +1273,7 @@ pub fn settling_splits_held<T>(
     let left_edge = Cell::new(false);
     let line_beside = Cell::new(false);
     let in_part = Cell::new(false);
+    let past = Cell::new(false);
     let strip = Cell::new(false);
     let own_curve = Cell::new(false);
     let first = settling_contacts_held(
@@ -1225,6 +1285,7 @@ pub fn settling_splits_held<T>(
                 left_edge.set(left_edge.get() || readings.left_a_loose_edge());
                 line_beside.set(line_beside.get() || readings.had_line_beside());
                 in_part.set(in_part.get() || readings.along_in_part());
+                past.set(past.get() || readings.point_past_tolerance());
                 strip.set(strip.get() || readings.touched_along_a_strip());
                 own_curve.set(own_curve.get() || readings.took_a_walls_own_curve());
             });
@@ -1239,6 +1300,7 @@ pub fn settling_splits_held<T>(
         &left_edge,
         &line_beside,
         &in_part,
+        &past,
         &strip,
         &own_curve,
     ];
@@ -1291,6 +1353,12 @@ pub fn settling_splits_held<T>(
         let (apart, stands) = again(ContactReadings::along_all_over);
         if stands {
             return apart;
+        }
+    }
+    if past.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
+        let (by_tolerance, stands) = again(ContactReadings::points_by_tolerance);
+        if stands {
+            return by_tolerance;
         }
     }
     if strip.get() && !stood && !TRYING_AGAIN.with(Cell::get) && !grazes().are_shared() {
@@ -1592,6 +1660,7 @@ where
         let certify = k.certify_geometry;
         let trying = k.trying_size;
         let at_vertex = k.trims_meet_at_vertex();
+        let sunk_apart = k.sunk_cylinders_apart();
         let contacts = k.contact_readings().clone();
         // the caller's memos, which a pooled kernel may hold another thread's in place of
         let memos = k.shared_memos();
@@ -1642,6 +1711,7 @@ where
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
                     wk.set_trims_meet_at_vertex(at_vertex);
+                    wk.set_sunk_cylinders_apart(sunk_apart);
                     wk.set_contact_readings(contacts);
                     #[cfg(test)]
                     let w_start = counter_fn.map(|counter| counter(&wk.work_counters));
@@ -1740,6 +1810,9 @@ thread_local! {
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };
+    /// Whether the booleans of this thread's calls tell a cylinder from the flat face it is sunk
+    /// a hair into ([`telling_sunk_cylinders`]).
+    static SUNK_APART: Cell<bool> = const { Cell::new(false) };
     /// How this thread's calls read contacts ([`settling_contacts`]).
     static CONTACTS: std::cell::RefCell<ContactReadings> =
         std::cell::RefCell::new(ContactReadings::default());
@@ -2030,6 +2103,7 @@ plain!(
     Vec<u8>,
     Vec<usize>,
     Vec<solidcore::query::brep::FaceHit>,
+    Vec<solidcore::mass::loop_area::LoopArea>,
     Vec<Vec<[f64; 3]>>,
     Brep,
 );
@@ -2249,6 +2323,7 @@ fn run_work(
     k.trying_size = TRYING_SIZES.with(Cell::get);
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
+    k.set_sunk_cylinders_apart(SUNK_APART.with(Cell::get));
     // The call's fuel: a tank the kernel's checks spend, joined with the application's token
     // so that either stops it. Counting changes nothing the kernel computes.
     let tank = match fuel_limit {
@@ -2686,6 +2761,10 @@ fn with_body_proof_erased(
 /// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
 /// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
 /// template dropped, a failure reported as any call's is.
+///
+/// A point asked on a face ([`Body::point_on_face`], [`Body::point_within_face_outline`]) goes
+/// this way too, without using the slot: its lazy edits are the ones a ray's solve makes, which
+/// the kept structure is checked against before it is used again.
 ///
 /// # Errors
 /// As [`with_body`].

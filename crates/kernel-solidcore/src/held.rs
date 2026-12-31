@@ -138,7 +138,7 @@ impl HeldCell {
                     let (record, not_kept) = match solidcraft_smlib::stop::unstoppable(ask) {
                         Ok(out) => (out.record, Vec::new()),
                         // Read once for all who ask, so not under the token of the one asking first.
-                        Err(none @ solidcraft_kernel_api::BackendError::Unsupported(_)) => {
+                        Err(none) if matches!(none.kind(), solidcraft_kernel_api::BackendError::Unsupported(_)) => {
                             unstopped("the record of a held body", || solidcraft_kernel_api::asked::bypassed(|| crate::crossing::record_of(self)))?
                                 .ok_or_else(|| crate::KernelError::from(none))?
                         }
@@ -444,6 +444,8 @@ pub(crate) fn mesh_of(
         display_only_edges: false,
         seams,
         smooth_edges: smooth,
+        // A held kernel supplies no separate tangent classification.
+        tangent_edges: Vec::new(),
         sharp_edges: sharp,
         edge_faces,
     })
