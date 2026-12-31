@@ -6374,6 +6374,248 @@ fn a_flat_view_is_the_same_after_saving_and_opening() {
     assert_eq!((lines, status.name()), (was, before.name()));
 }
 
+/// A sheet 60 x 40 mm and 1 mm thick, K 0.5 and inside radius 1, before a drawing of it is made.
+fn small_sheet() -> Session {
+    let mut s = Session::default();
+    let rule = json!({"name": "T", "thickness": 1, "bend_radius": 1, "k_factor": 0.5, "relief_depth": 0.5,
+        "bend_relief_shape": "tear", "active": true});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "P", "body_name": "Plate"}));
+    s
+}
+
+/// [`small_sheet`] with a flange 15 high on its edge x = 60, set back `start` and `end` from the
+/// edge's ends, a tear relief at each end that is set back, and an open drawing of it.
+///
+/// Its flat by hand: the bend starts R + T = 2 inside the edge, at x = 58, and is
+/// π/2 (1 + 0.5 · 1) = 2.356194 wide, and 15 − 2 = 13 of the flange are left past it. So the bend line is
+/// at x = 59.178097 and the free edge at x = 73.356194. A tear runs from the edge to the relief's depth,
+/// 0.5, past the bend: x = 57.5 to 60, along the flange's side.
+pub(crate) fn torn_sheet(start: f64, end: f64) -> Session {
+    let mut s = small_sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[60, 20, 0]], "height": 15, "start_setback": start, "end_setback": end}));
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// [`small_sheet`] with a bead 1.5 deep and 8 wide formed along y = 20 from x = 12 to 40, and an open
+/// drawing of it.
+fn beaded_sheet() -> Session {
+    let mut s = small_sheet();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 1, "name": "Bead"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 20], [40, 20]], "ids": ["c1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bead = json!({"sketch": "Bead", "curves": ["c1"], "depth": 1.5, "width": 8, "base_radius": 1, "crown_radius": 1, "end_length": 4});
+    run(&mut s, "sheet.bead", bead);
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// A half roll of outside radius 50, 1 mm thick and 40 long, with flat ends 30 and 20 long when `flats`,
+/// and an open drawing of it.
+fn rolled_sheet(flats: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": 1, "bend_radius": 1, "k_factor": 0.5, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    let mut made = vec![run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [50, 0], "sweep": 180}))];
+    if flats {
+        made.push(run(&mut s, "sketch.line", json!({"points": [[50, 0], [50, -30]]})));
+        made.push(run(&mut s, "sketch.line", json!({"points": [[-50, 0], [-50, -20]]})));
+    }
+    let curves: Vec<Value> = made.iter().map(|m| m["created"]["curves"][0].clone()).collect();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": curves, "distance": 40, "name": "Half", "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// Flat view `id`'s strokes, as [`flat_strokes`] has them, each with whether it is closed and its width.
+fn flat_lines(s: &Session, id: u64) -> Vec<(Vec<cad_values::Seg2>, bool, f64, Option<Vec<f64>>)> {
+    let d = s.drawing("test").unwrap();
+    let built = crate::drawing_scene::build(s, d, d.view(id).unwrap().sheet).unwrap();
+    let stroke = |item: &solidcraft_geom::paper::Item| match item {
+        solidcraft_geom::paper::Item::Stroke { path, closed, width_mm, pattern } => {
+            Some((path.clone(), *closed, *width_mm, pattern.as_ref().map(|p| p.lengths_mm.clone())))
+        }
+        _ => None,
+    };
+    built.scene.groups.iter().filter(|g| g.object == id).flat_map(|g| &g.items).filter_map(stroke).collect()
+}
+
+/// That `path` is lines through `corners` in order, either way round, within 1e-6 mm.
+fn runs_through(path: &[cad_values::Seg2], corners: &[Vec2]) -> bool {
+    let ends = |seg: &cad_values::Seg2| if let cad_values::Seg2::Line { a, b } = seg { [*a, *b] } else { panic!("not a line: {seg:?}") };
+    let drawn: Vec<Vec2> = path.first().map(|seg| ends(seg)[0]).into_iter().chain(path.iter().map(|seg| ends(seg)[1])).collect();
+    let back: Vec<Vec2> = drawn.iter().rev().copied().collect();
+    let same = |points: &[Vec2]| points.len() == corners.len() && points.iter().zip(corners).all(|(p, q)| p.dist(*q) < 1e-6);
+    same(&drawn) || same(&back)
+}
+
+/// A tear relief's cuts are on the flat view (#39391), one side or both: each one visible line where the
+/// flat has it ([`torn_sheet`]), after the outline and the bend line, which stay the view's first two.
+#[test]
+fn a_tear_reliefs_cuts_are_visible_lines_on_a_flat_view() {
+    let bend_x = 58.0 + std::f64::consts::PI * 0.375;
+    let free = 58.0 + std::f64::consts::PI * 0.75 + 13.0;
+    for (start, end, tears) in [(10.0, 10.0, vec![10.0, 30.0]), (10.0, 0.0, vec![10.0]), (0.0, 0.0, vec![])] {
+        let mut s = torn_sheet(start, end);
+        for (scale, times, turn) in [("1:1", 1.0, 0), ("2:1", 2.0, 0), ("1:1", 1.0, 90)] {
+            let what = format!("set back {start} and {end}, {scale}, {turn} degrees");
+            let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [200, 150], "turn": turn}));
+            let at = |x: f64, y: f64| {
+                let from = (Vec2::new(x, y) - Vec2::new(free / 2.0, 20.0)) * times;
+                Vec2::new(200.0, 150.0) + if turn == 90 { Vec2::new(-from.y, from.x) } else { from }
+            };
+            let lines = flat_lines(&s, id);
+            assert_eq!(lines.len(), 2 + tears.len(), "{what}: {lines:?}");
+            let (visible, narrow) = (LineKind::Visible.width_mm(LineGroup::DEFAULT), LineKind::Thin.width_mm(LineGroup::DEFAULT));
+            assert!(lines[0].1 && lines[0].2 == visible && lines[0].3.is_none(), "{what}: the outline: {:?}", lines[0]);
+            let bend = [at(bend_x, start), at(bend_x, 40.0 - end)];
+            assert!(lines[1].2 == narrow && lines[1].3.is_some() && runs_through(&lines[1].0, &bend), "{what}: the bend line: {:?}", lines[1]);
+            for y in &tears {
+                let cut = [at(57.5, *y), at(60.0, *y)];
+                let drawn = lines[2..].iter().filter(|l| !l.1 && l.2 == visible && l.3.is_none() && runs_through(&l.0, &cut)).count();
+                assert_eq!(drawn, 1, "{what}: the cut at y = {y}: {lines:?}");
+            }
+        }
+    }
+}
+
+/// A formed bead is on the flat view as the flat's DXF has it (#39391): its centre line and its footprint,
+/// narrow and dashed. The footprint reaches past the bead's 8 mm by its base bends' tangent lengths,
+/// R tan(θ/2) with R = 1: across, its flanks stand at 45°, so 4 + 0.414214 either side of y = 20; along,
+/// the ends climb 1.5 over 4, θ = 20.556045°, so 0.181335 past x = 12 and x = 40.
+#[test]
+fn a_beads_centre_line_and_footprint_are_dashed_on_a_flat_view() {
+    let mut s = beaded_sheet();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+    let lines = flat_lines(&s, id);
+    assert_eq!(lines.len(), 3, "the outline, the centre line and the footprint: {lines:?}");
+    let at = |x: f64, y: f64| Vec2::new(200.0, 150.0) + Vec2::new(x, y) - Vec2::new(30.0, 20.0);
+    let (across, along) = (4.0 + 0.5f64.sqrt() / (1.0 + 0.5f64.sqrt()), 1.5 / (4.0 + (4.0f64 * 4.0 + 1.5 * 1.5).sqrt()));
+    let (x0, x1, y0, y1) = (12.0 - along, 40.0 + along, 20.0 - across, 20.0 + across);
+    let dashes = LineKind::Hidden.dashes_mm(LineGroup::DEFAULT).map(|d| d.to_vec());
+    assert!(dashes.is_some());
+    for (path, _, width, pattern) in &lines[1..] {
+        assert!(*width == LineKind::Hidden.width_mm(LineGroup::DEFAULT) && *pattern == dashes, "{path:?}: {width} mm, {pattern:?}");
+    }
+    assert!(!lines[1].1 && runs_through(&lines[1].0, &[at(12.0, 20.0), at(40.0, 20.0)]), "the centre line: {:?}", lines[1]);
+    let footprint = [at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1), at(x0, y0)];
+    assert!(lines[2].1 && runs_through(&lines[2].0, &footprint), "the footprint: {:?}, want {footprint:?}", lines[2]);
+}
+
+/// A roll's lines are on the flat view as the flat's DXF has them (#39391), narrow and solid: where it
+/// starts and ends, and halfway. The neutral surface is at mid-thickness, 49.5 from the axis, so the roll is
+/// π · 49.5 = 155.508836 wide between flats of 30 and 20. Without the flats the first and last lines are the
+/// outline's own edges, which are drawn once, so only the middle one is added.
+#[test]
+fn a_rolls_lines_are_narrow_and_solid_on_a_flat_view() {
+    let wide = std::f64::consts::PI * 49.5;
+    for (flats, total, at_x) in [(true, wide + 50.0, vec![30.0, 30.0 + wide / 2.0, 30.0 + wide]), (false, wide, vec![wide / 2.0])] {
+        let mut s = rolled_sheet(flats);
+        let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]}));
+        let lines = flat_lines(&s, id);
+        assert_eq!(lines.len(), 1 + at_x.len(), "flats {flats}: {lines:?}");
+        let narrow = LineKind::Thin.width_mm(LineGroup::DEFAULT);
+        assert!(lines[1..].iter().all(|l| !l.1 && l.2 == narrow && l.3.is_none()), "flats {flats}: {lines:?}");
+        // How far each lies from the 30 mm flat's end of the blank, which is the one the roll's lines are read
+        // from, whichever way the flat lies: lines across the short side, 40 long.
+        let outline = line_box(lines[0].0.iter());
+        let size = outline.max - outline.min;
+        let sideways = size.x > size.y;
+        assert!((size.x.max(size.y) - total).abs() < 1e-6 && (size.x.min(size.y) - 40.0).abs() < 1e-6, "flats {flats}: {size:?}");
+        let mut offsets: Vec<f64> = Vec::new();
+        for (path, ..) in &lines[1..] {
+            let line = line_box(path.iter());
+            let (thick, long, off) = if sideways {
+                (line.max.x - line.min.x, line.max.y - line.min.y, line.min.x - outline.min.x)
+            } else {
+                (line.max.y - line.min.y, line.max.x - line.min.x, line.min.y - outline.min.y)
+            };
+            assert!(thick.abs() < 1e-6 && (long - 40.0).abs() < 1e-6, "flats {flats}: across the roll: {line:?}");
+            offsets.push(off);
+        }
+        offsets.sort_by(f64::total_cmp);
+        let near = |want: &[f64]| offsets.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+        let mirrored: Vec<f64> = at_x.iter().rev().map(|x| total - x).collect();
+        assert!(near(&at_x) || near(&mirrored), "flats {flats}: {offsets:?}, want {at_x:?} from one end");
+    }
+}
+
+/// A cut the flat has twice, or in stretches that overlap or meet, is one line, and one along the outline
+/// or a cut-out's edge, or of no length, adds none (#39391).
+#[test]
+fn a_cut_there_twice_is_drawn_once_on_a_flat_view() {
+    let mut s = small_sheet();
+    let mut reply = flat_pattern(&mut s);
+    // A square cut-out from (40, 5) to (50, 15), for a cut along its lower edge.
+    let ring = [[[40, 5], [50, 5]], [[50, 5], [50, 15]], [[50, 15], [40, 15]], [[40, 15], [40, 5]]];
+    reply["cutout_shapes"] = json!([{"segments": ring.map(|line| json!({"line": line}))}]);
+    let count = |slits: Value| {
+        let mut reply = reply.clone();
+        reply["slits"] = slits;
+        let flat = crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap();
+        let frame = crate::drawing_view::frame(Plane::XY, "1:1".parse().unwrap(), &flat.model, Vec2::new(200.0, 150.0), FLAT).unwrap();
+        crate::drawing_view::flat_group(&flat, &frame, 1, LineGroup::DEFAULT).items.len() - 2
+    };
+    assert_eq!(count(json!([])), 0);
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[10, 20], [20, 20]]])), 2, "two cuts");
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[20, 10], [10, 10]]])), 1, "one cut twice");
+    assert_eq!(count(json!([[[10, 10], [20, 10]], [[15, 10], [30, 10]], [[30, 10], [35, 10]]])), 1, "one line in stretches");
+    assert_eq!(count(json!([[[5, 0], [25, 0]], [[60, 40], [60, 0]]])), 0, "along the outline");
+    assert_eq!(count(json!([[[42, 5], [50, 5]]])), 0, "along the cut-out");
+    assert_eq!(count(json!([[[10, 10], [10, 10]]])), 0, "no length");
+}
+
+/// Every list the flat pattern reports is one the flat view draws, or one named here with the reason it
+/// doesn't (#39391): a list added to `sheet.flat_pattern` fails this until it is put in one of the two. A
+/// list the view draws is one it can't do without reading: a row of nothing in it is refused by name.
+#[test]
+fn a_flat_view_draws_every_list_of_the_flat_pattern_or_says_why_not() {
+    const DRAWN: [&str; 7] = ["outline", "cutout_shapes", "pockets", "bends", "roll_lines", "beads", "slits"];
+    const NOT_DRAWN: [(&str, &str); 10] = [
+        ("outline_shapes", "the outline again, in a summary"),
+        ("cutouts", "cutout_shapes again, as points"),
+        ("perforations", "counts and sizes; the holes come from the feature"),
+        ("hardware", "its holes are cut-outs; callouts read it"),
+        ("bores", "into the sheet's rim, not its faces"),
+        ("bend_zones", "boxes round the bends, whose lines are drawn"),
+        ("roll_table", "the rolls' sizes, whose lines are drawn"),
+        ("flat_size_mm", "a size"),
+        ("blank_size_mm", "a size"),
+        ("param_warnings", "about the call"),
+    ];
+    fn is_list(node: &Value) -> bool {
+        let named = |t: &Value| t == "array";
+        named(&node["type"])
+            || node["type"].as_array().is_some_and(|types| types.iter().any(named))
+            || node["anyOf"].as_array().is_some_and(|branches| branches.iter().any(is_list))
+    }
+    let schema = output_schema_for::<crate::schema::sheet::FlatPatternResult>();
+    let described = schema.as_value()["properties"].as_object().unwrap();
+    let mut lists: BTreeSet<String> = described.iter().filter(|(_, node)| is_list(node)).map(|(key, _)| key.clone()).collect();
+    let field = json!({"diameter": 5, "pitch": 10});
+    let mut torn = torn_sheet(10.0, 10.0);
+    let reply = flat_pattern(&mut torn);
+    for mut s in [torn, beaded_sheet(), rolled_sheet(true), perforated_sheet([80.0, 60.0], true, Some(field))] {
+        let reply = flat_pattern(&mut s);
+        lists.extend(reply.as_object().unwrap().iter().filter(|(_, v)| v.is_array()).map(|(key, _)| key.clone()));
+    }
+    let known: BTreeSet<String> = DRAWN.iter().copied().chain(NOT_DRAWN.iter().map(|(key, _)| *key)).map(String::from).collect();
+    assert_eq!(lists, known, "draw a new list on the flat view (`drawing_view_flat`), or say here why it isn't drawn");
+    crate::drawing_view::flat_from(&reply, QuarterTurn::None, 0.0, FLAT).unwrap();
+    for key in DRAWN {
+        let mut broken = reply.clone();
+        broken[key] = json!([null]);
+        let error = crate::drawing_view::flat_from(&broken, QuarterTurn::None, 0.0, FLAT).map(|_| ()).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{key}`")), "{key}: {error}");
+    }
+}
+
 /// A flat sheet of `size`, 1.5 mm thick, with a hole 16 mm across in its middle when `hole`, perforated
 /// as `field` says, and an open drawing of it.
 fn perforated_sheet(size: [f64; 2], hole: bool, field: Option<Value>) -> Session {
@@ -7942,6 +8184,232 @@ fn an_offset_shaft_thread_has_a_limit_line_at_each_end() {
     for ((a, b), y) in limits.iter().zip([144.5, 154.5]) {
         assert!((a.y - y).abs() < 1e-6 && (b.y - y).abs() < 1e-6 && (a.dist(*b) - 8.0).abs() < 1e-6, "{a:?} {b:?} {v}");
     }
+}
+
+/// The threads saved view `view` draws, as pieces' strokes with their visibility and their straight
+/// lines' ends on the view (its middle at the origin), and how many bodies its lines are exact for,
+/// from the session it draws from.
+fn drawn_threads(s: &Session, view: u64) -> (Vec<(String, Visibility, Vec2, Vec2)>, usize) {
+    let resolved = s.drawing("test").unwrap().resolve_view(view).unwrap();
+    let mut sessions = ViewSessions::new(s);
+    let (_, _, lines) = drawn_lines(sessions.of(&resolved).unwrap(), view);
+    let mut out = Vec::new();
+    for piece in lines.threads.iter().flat_map(|t| &t.pieces) {
+        if let cad_values::Seg2::Line { a, b } = piece.seg {
+            let (a, b) = if a.y >= b.y { (a, b) } else { (b, a) };
+            out.push((format!("{:?}", piece.stroke), piece.visibility, a, b));
+        }
+    }
+    out.sort_by(|p, q| (&p.0, p.2.x).partial_cmp(&(&q.0, q.2.x)).unwrap());
+    (out, lines.made.exact)
+}
+
+/// #30710: a view set to thread symbols draws an M8 cut into a shaft as it draws a cosmetic one,
+/// though the thread has a clearance and a runout, which only a cut one takes. The 20 mm shaft is
+/// 10 mm on paper at 1:2 and its thread covers the upper half: two root lines from y = 5 down to 0
+/// at half the cut minor radius (4 - 5H/8 for H = 1.25 √3 / 2), a limit line at y = 0 as wide as the
+/// shaft, which the clearance made 7.8 mm, and
+/// its outline from the exact shape. Its projected view follows it; the front view and the design
+/// keep the groove.
+#[test]
+fn a_view_draws_a_modelled_shaft_thread_as_a_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread =
+        json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5});
+    run(&mut s, "solid.thread", thread);
+    let (mut s, [front, right, _]) = three_views_of(s);
+    let volume = |s: &Session| s.model.state().bodies[0].body.volume_at(1e-3).unwrap();
+    let cut = volume(&s);
+    assert!(drawn_threads(&s, front).0.is_empty(), "the groove, as before");
+    assert_eq!(edit_view(&mut s, front, json!({"thread_symbols": true}))["changed"], json!(["thread_symbols"]));
+    let minor = (4.0 - 5.0 * (1.25 * 3f64.sqrt() / 2.0) / 8.0) / 2.0;
+    for view in [front, right] {
+        let (threads, exact) = drawn_threads(&s, view);
+        assert_eq!(exact, 1, "no groove for the mesh to draw");
+        let want = [("Limit", [-1.95, 0.0], [1.95, 0.0]), ("Root", [-minor, 5.0], [-minor, 0.0]), ("Root", [minor, 5.0], [minor, 0.0])];
+        assert_eq!(threads.len(), want.len(), "{threads:?}");
+        for ((stroke, visibility, a, b), (name, from, to)) in threads.iter().zip(want) {
+            let near = |p: Vec2, q: [f64; 2]| (p.x - q[0]).abs() < 1e-6 && (p.y - q[1]).abs() < 1e-6;
+            let along = (near(*a, from) && near(*b, to)) || (near(*a, to) && near(*b, from));
+            assert!(stroke == name && *visibility == Visibility::Visible && along, "{threads:?}");
+        }
+    }
+    let settings = &inspect_view(&mut s, right)["settings"]["thread_symbols"];
+    assert_eq!((&settings["value"], &settings["from"]), (&json!(true), &json!("parent")), "{settings}");
+    assert!(s.doc.has_modelled_threads() && volume(&s) == cut, "the design keeps its thread");
+}
+
+/// #30710: so does a view of a tapped hole whose thread is cut, with a runout: hidden, as the hole is.
+/// The hole of [`tapped_block`] at 1:2: two root lines 4 apart, 6 long, and a limit line 4 long.
+#[test]
+fn a_view_draws_a_modelled_tapped_hole_as_a_symbol() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    let hole =
+        json!({"position": [20, 20, 20], "direction": [0, 0, -1], "thread": "M8", "depth": 16, "thread_depth": 12, "modeled": true, "ease_out": 1.5});
+    run(&mut s, "solid.hole", hole);
+    let (mut s, [front, ..]) = three_views_of(s);
+    assert!(drawn_threads(&s, front).0.is_empty(), "the groove, as before");
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let (threads, exact) = drawn_threads(&s, front);
+    assert_eq!((threads.len(), exact), (3, 1), "{threads:?}");
+    assert!(threads.iter().all(|t| t.1 == Visibility::Hidden), "{threads:?}");
+    // Each line's two ends' spread along x and y: level, 4 long, and upright, 6 long.
+    let spread = |i: usize| ((threads[i].2.x - threads[i].3.x).abs(), (threads[i].2.y - threads[i].3.y).abs());
+    let is = |(x, y): (f64, f64), want: (f64, f64)| (x - want.0).abs() < 1e-6 && (y - want.1).abs() < 1e-6;
+    assert!(is(spread(0), (4.0, 0.0)) && (threads[0].2.y + 1.0).abs() < 1e-6, "the limit line, 12 down: {threads:?}");
+    for (i, x) in [(1, -2.0), (2, 2.0)] {
+        assert!(threads[i].0 == "Root" && (threads[i].2.x - x).abs() < 1e-6 && is(spread(i), (0.0, 6.0)), "{threads:?}");
+    }
+}
+
+/// #30710: a cut thread first sets its face to its own size, and the symbol keeps that: a 12 mm hole
+/// threaded M12 is drawn at the thread's minor diameter, 12 - 5H/4 with H = 1.75 √3 / 2, its root
+/// lines 12 apart, and a 6.2 mm shaft threaded M6 is 6 mm across. The volumes say what the views draw.
+#[test]
+fn a_thread_drawn_as_a_symbol_keeps_the_size_it_gave_its_face() {
+    let drawn = |make: &dyn Fn(&mut Session)| {
+        let mut s = Session::default();
+        make(&mut s);
+        let (mut s, [front, ..]) = three_views_of(s);
+        edit_view(&mut s, front, json!({"thread_symbols": true}));
+        let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+        let mut sessions = ViewSessions::new(&s);
+        let volume = sessions.of(&resolved).unwrap().model.state().bodies[0].body.volume_at(1e-3).unwrap();
+        let mut roots: Vec<f64> = drawn_threads(&s, front).0.iter().filter(|t| t.0 == "Root").map(|t| t.2.x).collect();
+        roots.sort_by(f64::total_cmp);
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        (volume, roots[1] - roots[0], width(&mut s, front))
+    };
+    let pi = std::f64::consts::PI;
+    let minor = |d: f64, pitch: f64| d - 5.0 * (pitch * 3f64.sqrt() / 2.0) / 4.0;
+
+    let (volume, roots, _) = drawn(&|s| {
+        run(s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+        run(s, "solid.hole", json!({"position": [20, 20, 20], "direction": [0, 0, -1], "diameter": 12, "depth": 20}));
+        run(s, "solid.thread", json!({"face": [26, 20, 10], "designation": "M12", "modeled": true}));
+    });
+    let bored = 32_000.0 - pi * (minor(12.0, 1.75) / 2.0) * (minor(12.0, 1.75) / 2.0) * 20.0;
+    assert!((volume - bored).abs() < 1e-3 && (roots - 6.0).abs() < 1e-6, "{volume} for {bored}, roots {roots} apart");
+
+    let (volume, roots, across) = drawn(&|s| {
+        run(s, "solid.cylinder", json!({"radius": 3.1, "height": 20, "body_name": "Shaft"}));
+        run(s, "solid.thread", json!({"face": [3.1, 0, 10], "designation": "M6", "modeled": true}));
+    });
+    // A view's width is read off its bodies' display mesh, a hair inside the round.
+    assert!((volume - pi * 9.0 * 20.0).abs() < 1e-3 && (across - 3.0).abs() < 5e-3, "{volume}, {across} across");
+    assert!((roots - minor(6.0, 1.0) / 2.0).abs() < 1e-6, "roots {roots} apart");
+}
+
+/// #30710: a configuration row that sets a cut thread's clearance and its length still draws as
+/// symbols, and a value elsewhere that reads the clearance keeps it. The
+/// row's thread is 6 long, so its root lines are 3 long on paper, at 1:2.
+#[test]
+fn a_view_of_a_row_that_sets_a_threads_clearance_draws_symbols() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread =
+        json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "clearance": 0.1, "ease_out": 1.5});
+    run(&mut s, "solid.thread", thread);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    let name = |input: &str| {
+        let rows = listed["parameters"].as_array().unwrap();
+        rows.iter().find(|r| r["input"] == input).unwrap_or_else(|| panic!("{input}: {listed}"))["name"].as_str().unwrap().to_string()
+    };
+    let (clearance, length) = (name("Clearance"), name("Length"));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 2, "width": 2, "height": format!("{clearance} * 50"), "corner": [10, 0, 0], "operation": "new_body", "body_name": "Key"}),
+    );
+    run(&mut s, "config.configure", json!({"params": [clearance, length]}));
+    let mut values = serde_json::Map::new();
+    values.insert(clearance, json!("0.2 mm"));
+    values.insert(length, json!("6 mm"));
+    run(&mut s, "config.row", json!({"name": "Loose", "values": values}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Loose", "thread_symbols": true}));
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let drawn = sessions.of(&resolved).unwrap();
+    let key = drawn.model.state().bodies.iter().find(|b| b.name == "Key").unwrap().body.volume_at(1e-3).unwrap();
+    assert!((key - 40.0).abs() < 1e-9, "2 x 2 x 50 times the row's clearance of 0.2: {key}");
+    let (threads, _) = drawn_threads(&s, front);
+    let limits: Vec<f64> = threads.iter().filter(|t| t.0 == "Limit").map(|t| t.2.y).collect();
+    let roots: Vec<f64> = threads.iter().filter(|t| t.0 == "Root").map(|t| t.2.y - t.3.y).collect();
+    assert!(limits.len() == 1 && roots.len() == 2 && roots.iter().all(|l| (l - 3.0).abs() < 1e-6), "{threads:?}");
+}
+
+/// #30710: names of a cut thread's inputs mean the same input in the copy: a row that sets the
+/// chamfer's depth on a thread with a runout given as a length sets that depth, not the angle. The
+/// 8 mm shaft loses a ring of 0.8 by 0.8 at 45 degrees at its end:
+/// π (4² × 0.8 - 0.8 / 3 × (4² + 4 × 3.2 + 3.2²)).
+#[test]
+fn a_view_with_thread_symbols_takes_the_rows_chamfer_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    let thread = json!({
+        "face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20], "modeled": true, "ease_out": 1.5,
+        "tip": "start", "chamfer_angle": "45 deg", "chamfer_depth": 0.5
+    });
+    run(&mut s, "solid.thread", thread);
+    let listed = run(&mut s, "parameters.list", json!({}));
+    let rows = listed["parameters"].as_array().unwrap();
+    let depth = rows.iter().find(|r| r["input"] == "Chamfer depth").unwrap_or_else(|| panic!("{listed}"))["name"].as_str().unwrap().to_string();
+    run(&mut s, "config.configure", json!({"params": [depth]}));
+    let mut values = serde_json::Map::new();
+    values.insert(depth, json!("0.8 mm"));
+    run(&mut s, "config.row", json!({"name": "Deep", "values": values}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Deep", "thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    let mut sessions = ViewSessions::new(&s);
+    let volume = sessions.of(&resolved).unwrap().model.state().bodies[0].body.volume_at(1e-4).unwrap();
+    let ring = 16.0 * 0.8 - 0.8 / 3.0 * (16.0 + 4.0 * 3.2 + 3.2 * 3.2);
+    let want = std::f64::consts::PI * (16.0 * 20.0 - ring);
+    assert!((volume - want).abs() < 1e-2, "{volume} for {want}");
+}
+
+/// A view's list of failing features is that of the copy it draws: the sphere that fails in its
+/// row, and that its motion study's step puts right, is not listed (#30710).
+#[test]
+fn a_view_does_not_list_a_failure_its_motion_study_puts_right() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "5 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.sphere", json!({"radius": "R"}));
+    run(&mut s, "config.configure", json!({"params": ["R"]}));
+    run(&mut s, "config.row", json!({"name": "Broken", "values": {"R": "-1 mm"}}));
+    run(&mut s, "motion.study", json!({"name": "Grow", "steps": 10, "params": [{"step": 5, "name": "R", "value": "4 mm"}]}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"configuration": "Broken", "pose": {"study": "Grow", "step": 0}}));
+    let says = json!("its configuration `Broken` rebuilds with 1 failing feature");
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), says), "nothing is keyed yet at the first step");
+    edit_view(&mut s, front, json!({"pose": {"study": "Grow", "step": 5}}));
+    assert_eq!(scene_entry(&mut s, front), (json!("drawn"), Value::Null), "the step's radius builds");
+}
+
+/// #30710: thread symbols are refused where the view can't draw them, make no copy of a design with
+/// no modelled thread, and the sheet says when the design's features don't all build without the
+/// grooves.
+#[test]
+fn thread_symbols_say_what_they_cannot_draw() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 20, "body_name": "Shaft"}));
+    run(&mut s, "solid.thread", json!({"face": [4, 0, 10], "designation": "M8", "length": 10, "from": [4, 0, 20]}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    edit_view(&mut s, front, json!({"thread_symbols": true}));
+    let resolved = s.drawing("test").unwrap().resolve_view(front).unwrap();
+    assert!(ViewSessions::new(&s).choice(&resolved).is_placed(), "a cosmetic thread draws from the design itself");
+    let shaded = s.execute(EDIT, &json!({"view": ids::encode(front), "set": {"visual_style": "shaded"}})).unwrap_err().to_string();
+    assert!(shaded.contains("not supported yet: a shaded view with its threads as symbols"), "{shaded}");
+    edit_view(&mut s, front, json!({"thread_symbols": null}));
+    assert_eq!(saved(&s, front).settings.thread_symbols, None);
+
+    let failed = crate::drawing_view::state_reason(&s, &resolved, &["Fillet1: gone".to_string()]);
+    assert_eq!(failed.as_deref(), Some("with its threads as symbols it rebuilds with 1 failing feature"));
 }
 
 /// `s`'s front view at 1:2 ([`three_views_of`]) and a full section of it along the line through
