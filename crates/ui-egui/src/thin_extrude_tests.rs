@@ -319,3 +319,33 @@ fn a_wall_along_an_areas_outline_offers_no_ends() {
     assert!(h.widget("Wall Corners").is_some());
     assert!(h.widget("Wall Ends").is_none());
 }
+
+/// #8649: Close Ends is offered with Thin on, open at both ends until it is chosen, and an edit
+/// shows and keeps what was chosen.
+#[test]
+fn close_ends_is_offered_with_thin_on_and_kept_by_an_edit() {
+    let mut h = Harness::new();
+    let sketch = rectangle(&mut h);
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.extrude"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Close Ends").is_none(), "only with Thin on");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
+    h.step(&json!({"widget":"Thin extrude"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("Close Ends").is_some());
+    let crate::dialogs::Kind::Extrude { close_ends, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extrude dialog") };
+    assert_eq!(*close_ends, 0, "open at both ends until chosen");
+    *close_ends = 1;
+    h.frames(3);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    // A 2 mm wall centred on the 40 × 20 outline, 10 mm high, with a 2 mm floor.
+    let floor = 42.0 * 22.0 * 10.0 - 38.0 * 18.0 * 8.0;
+    assert!((volume(&h) - floor).abs() < 1e-6, "{}", volume(&h));
+    let made = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":made.name}})).unwrap();
+    h.frames(8);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(h.app.session.doc.features.last().unwrap().kind, made.kind);
+}
