@@ -12,7 +12,8 @@ use crate::schema::tab_views::TabViewCollapseParams;
 use crate::schema::tab_views::ViewCompassParams;
 use crate::schema::tab_views::{
     MAX_NAME, TabViewActivateParams, TabViewBesideParams, TabViewCloseGroupParams, TabViewEdge, TabViewIdParams, TabViewLayoutParams,
-    TabViewLinkParams, TabViewMoveParams, TabViewNoParams, TabViewOpenParams, TabViewRenameParams, TabViewReply, TabViewWindowParams,
+    TabViewLinkParams, TabViewMoveParams, TabViewNoParams, TabViewOpenParams, TabViewPreviewParams, TabViewRenameParams, TabViewReply,
+    TabViewWindowParams,
 };
 use crate::schema::tab_windows::{
     TabViewMoveToWindowParams, TabWindowCleanParams, TabWindowCloseReply, TabWindowIdParams, TabWindowListParams, TabWindowListReply,
@@ -24,6 +25,7 @@ use crate::{Result, Session};
 const COMPASS_CONTRACT: TypedContract<ViewCompassParams> = TypedContract::new();
 const WINDOW_RENAME_CONTRACT: TypedContract<TabWindowRenameParams> = TypedContract::new();
 const WINDOW_DISPLAY_CONTRACT: TypedContract<TabWindowDisplayParams> = TypedContract::new();
+const PREVIEW_CONTRACT: TypedContract<TabViewPreviewParams> = TypedContract::new();
 const OPEN_CONTRACT: TypedContract<TabViewOpenParams> = TypedContract::new();
 const ID_CONTRACT: TypedContract<TabViewIdParams> = TypedContract::new();
 const CLOSE_GROUP_CONTRACT: TypedContract<TabViewCloseGroupParams> = TypedContract::new();
@@ -47,6 +49,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("view.set_compass", "Set View Compass", crate::checked!("view.set_compass", set_compass))
         .icon("orbit").noundo().doc_only().contract(&COMPASS_CONTRACT).output(output_schema_for::<ViewCompassParams>)
         .params("view: the id of an open 3D view; on: whether its compass is visible → view, on"),
+    CommandSpec::new("tab.view.preview_selection", "Preview Selection", crate::checked!("tab.view.preview_selection", preview_selection))
+        .icon("inspect").noundo().contract(&PREVIEW_CONTRACT).output(output_schema_for::<TabViewPreviewParams>)
+        .params("bodies?: placed body names (default: selected bodies and occurrences), close?: true to dismiss → bodies, close"),
     CommandSpec::new("tab.view.open", "Open Another View", crate::checked!("tab.view.open", open))
         .icon("new").noundo().doc_only().key("Ctrl+T").contract(&OPEN_CONTRACT).output(output_schema_for::<TabViewReply>)
         .params("kind?: model|sheet|render|animation (default: the active view's kind); subject?: encoded drawing id / encoded sheet id (legacy bare sheet id when unambiguous); reuse?: bool (default: true with a subject, false opens another view); window?: id (default: last focused) → the request, id: the view now shown; the window opens a sub-tab of the shown design; never edits the design or opens a dialog"),
@@ -158,6 +163,41 @@ fn parse<P: DeserializeOwned>(cmd: &str, p: &Value) -> Result<P> {
 /// The reply a command sends.
 fn reply(cmd: &str, reply: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
+}
+
+fn preview_selection(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::Sel;
+    let cmd = "tab.view.preview_selection";
+    let request: TabViewPreviewParams = parse(cmd, p)?;
+    if request.close {
+        if request.bodies.is_some() {
+            return Err(bad(cmd, "close takes no bodies"));
+        }
+        return reply(cmd, request);
+    }
+    let mut names = std::collections::BTreeSet::new();
+    if let Some(bodies) = request.bodies {
+        names.extend(bodies);
+    } else {
+        for item in s.selected_items()? {
+            match item {
+                Sel::Body { name } | Sel::Face { body: name, .. } | Sel::Edge { body: name, .. } | Sel::Vertex { body: name, .. } => {
+                    names.insert(name);
+                }
+                Sel::Occurrence { path } if !path.is_empty() => names.extend(s.occurrence_bodies(&path, true)?),
+                _ => {}
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(bad(cmd, "select a body or occurrence to preview"));
+    }
+    let world = s.world_state()?;
+    let placed = world.bodies_by_name();
+    if let Some(name) = names.iter().find(|name| !placed.contains_key(name.as_str())) {
+        return Err(bad(cmd, format!("no body `{name}`")));
+    }
+    reply(cmd, TabViewPreviewParams { bodies: Some(names.into_iter().collect()), close: false })
 }
 
 fn open(_s: &mut Session, p: &Value) -> Result<Value> {

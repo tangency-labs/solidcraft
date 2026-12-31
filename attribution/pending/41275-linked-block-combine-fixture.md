@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/linked-block-combine-refused-0.73.0.sc` | SolidCraft contributors | made for the test of #41275, not from anyone's model: `block-bowed-edges-ball-over-two-edges.step` inserted as a linked component, and a ball to cut out of it, saved by the SolidCraft 0.73.0 release CLI | MIT OR Apache-2.0 |
