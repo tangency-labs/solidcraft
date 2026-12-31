@@ -19,6 +19,10 @@ use crate::session::{self, run};
 use crate::{make_box, make_cylinder, make_sphere, Body, Contract, Error, Order};
 use solidcore::math::det;
 
+// The tests build their sheets from closed forms (circles, an ellipse); ops itself computes none.
+#[allow(clippy::disallowed_methods)]
+mod free_edges;
+
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
 }
@@ -6131,6 +6135,83 @@ fn a_thin_boss_touching_its_faces_rim_stays_solid_without_winding_its_footprint(
     // the shells' own intersections certify under a hundred stretches; the footprint's wound
     // extensions certified thousands
     assert!(certified < 1_000, "{certified} stretches certified");
+}
+
+/// solidcraft#18284: two bosses r 10, h 20 on a 100 x 100 x 50 block, their axes 20 + `apart`
+/// apart, shelled by a wall as thick as their radius or thicker. The boolean makes one
+/// vertex of a touch within its tolerance, so the block's top has one hole for both footprints,
+/// through that vertex twice. Neither boss holds a cavity, so each is taken off and joined back
+/// solid; the hole closed whole covered both footprints and enclosed neither, and the shell was
+/// refused, naming the bosses' radius. By hand: the block, 500000, and the bosses, 2 * 20 * 100 pi,
+/// less the block's hollow (100 - 2t)^2 (50 - 2t), or (100 - 2t)^2 (50 - t) with its bottom open;
+/// two discs r 10 that overlap by 1e-5 share under 5e-7, so their lens is left out.
+#[test]
+fn two_thin_bosses_that_touch_stay_solid() {
+    all_fixes();
+    for apart in [-1e-5, -1e-6, 1e-6, 1e-5] {
+        for t in [10.0, 12.0] {
+            for open_below in [false, true] {
+                let mut b = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+                for side in [-1.0, 1.0] {
+                    let y = side * (20.0 + apart) / 2.0;
+                    let boss = make_cylinder([20.0, y, 50.0], 10.0, 20.0).unwrap();
+                    b = crate::boolean::boolean(b, boss, crate::BooleanOp::Union)
+                        .unwrap()
+                        .unwrap();
+                }
+                let (open, walls) = if open_below {
+                    (vec![face(&b, &order(&b), |x| x.max.z.abs() < 1e-6)], 1.0)
+                } else {
+                    (Vec::new(), 2.0)
+                };
+                let inner = 100.0 - 2.0 * t;
+                let want = 500_000.0 + 4000.0 * PI - inner * inner * (50.0 - walls * t);
+                shells_to(
+                    &b,
+                    &open,
+                    t,
+                    want,
+                    &format!("{apart} apart, open {open_below}"),
+                );
+            }
+        }
+    }
+}
+
+/// S0407 of the public stress corpus (solidcraft#18284): the upper half of a torus R 1500, r 400,
+/// with two bosses r 48, h 96 under it at x = 1820 whose sides overlap by 1e-5, less a cylinder
+/// r 80 along y at (1500, 40), shelled closed by the bosses' radius, 48. The bosses stay solid, as
+/// in [`two_thin_bosses_that_touch_stay_solid`]. The hand value: with S(R, h) = R^2 acos(h / R) -
+/// h sqrt(R^2 - h^2) the area of a disc past a chord h from its centre, the half torus is
+/// 3000 pi S(400, 0), the channel 640 S(80, -40) and the bosses 2 * 96 * 48^2 pi, less the hollow
+/// 3000 pi S(352, 48) - 736 S(128, 8).
+#[test]
+#[allow(clippy::disallowed_methods)] // places the test body, not ops geometry
+fn two_thin_bosses_that_touch_under_a_half_torus_stay_solid() {
+    all_fixes();
+    let join = |a: Body, b: Body, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let torus = crate::make_torus([0.0; 3], 1500.0, 400.0).unwrap();
+    let below = make_box([-1901.0, -1901.0, -401.0], [3802.0, 3802.0, 401.0]).unwrap();
+    let mut b = join(torus, below, crate::BooleanOp::Subtract);
+    for side in [-1.0, 1.0] {
+        let boss = make_cylinder([1820.0, side * 47.999_995, -96.0], 48.0, 96.0).unwrap();
+        b = join(b, boss, crate::BooleanOp::Union);
+    }
+    let channel = make_cylinder([0.0; 3], 80.0, 640.0).unwrap();
+    // z to y, y to -z
+    channel
+        .transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1500.0, -320.0, 40.0, 1.0],
+        ])
+        .unwrap();
+    b = join(b, channel, crate::BooleanOp::Subtract);
+    shell(&b, &order(&b), &[], -48.0).unwrap();
+    let want = 860_344_928.604_488;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert!(b.is_manifold_solid().unwrap());
 }
 
 /// A basin: a 100 x 60 x 30 slab less a ruled pocket (60 x 46 at the top, 4 from the front, 40 x
@@ -35499,4 +35580,153 @@ fn a_leaning_neighbour_with_its_cap_in_the_sweep_does_not_take_the_cut_fillet_al
     assert!(!taken);
     part.check_solid().unwrap();
     assert_eq!(part.to_record().unwrap().0, before);
+}
+
+/// The turned part of solidcraft#44991: the Bezier curve through `points` (radius, height) in
+/// the xz plane, closed by lines out to the axis at the height of its last point and back along
+/// the axis, turned once about z. Read back from its record, as SolidCraft passes a body between
+/// features. The flat end at the first point is at height 0.
+fn turned_under_a_groove(points: [[f64; 2]; 4]) -> Body {
+    use crate::sweep::{revolve, Curve};
+    let [first, .., last] = points;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let profile = [
+        Curve::Nurbs {
+            degree: 3,
+            points: points.map(|[x, z]| [x, 0.0, z, 1.0]).to_vec(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        },
+        line(last, [0.0, last[1]]),
+        line([0.0, last[1]], [0.0, first[1]]),
+        line([0.0, first[1]], first),
+    ];
+    let made = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let record = made.to_record().unwrap().0;
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// The record index of the curved wall of [`turned_under_a_groove`]: the face at the middle of
+/// the curve, a quarter turn from the seam.
+fn turned_wall(b: &Body, points: [[f64; 2]; 4]) -> usize {
+    let [p0, p1, p2, p3] = points;
+    let mid = |c: usize| (p0[c] + 3.0 * p1[c] + 3.0 * p2[c] + p3[c]) / 8.0;
+    let picked = crate::pick::faces(b, &[[0.0, mid(0), mid(1)]], 1e-4)
+        .unwrap()
+        .unwrap();
+    let [wall] = picked.as_slice() else {
+        panic!("faces at the wall's middle: {picked:?}");
+    };
+    *wall
+}
+
+/// The profile of solidcraft#44991 as the kernel gets it (the sketch's y is the kernel's -z): a
+/// flat end of radius 10 at height 0, beside it a groove 0.0106 deep, then a crest 0.976 past
+/// the end, and the wall out to radius 17 at height 10.
+const GROOVED_44991: [[f64; 2]; 4] = [[10.0, 0.0], [12.0, 0.3], [13.0, -6.0], [17.0, 10.0]];
+
+/// What holds for a turned wall of [`turned_under_a_groove`] moved out by `d`, however the meeting
+/// at the flat end's own edge comes out: the move is refused (the surfaces meet nowhere near
+/// their edge) and the body is left as it was, or it is built, valid, and larger than it was by
+/// `d` times the wall's area to within 0.2 (a crest cut away is 146 below that).
+fn refused_or_grown_by_its_wall(points: [[f64; 2]; 4], d: f64) {
+    let b = turned_under_a_groove(points);
+    let before = b.to_record().unwrap().0;
+    let base = volume(&b);
+    let counts = b.counts().unwrap();
+    let o = order(&b);
+    let wall = turned_wall(&b, points);
+    let area = b.face_area(&o, wall, 1e-8).unwrap();
+    if let Err(error) = offset_faces(&b, &o, &[wall], d) {
+        assert!(
+            matches!(
+                error,
+                Error::OffsetRefused {
+                    why: crate::OffsetRefusal::FacesApart,
+                    ..
+                }
+            ),
+            "by {d}: {error:?}"
+        );
+        let text = error.to_string();
+        assert!(
+            text.contains("its new surface and a neighbour's meet nowhere near their edge"),
+            "by {d}: {text}"
+        );
+        assert_eq!(b.to_record().unwrap().0, before, "by {d}");
+    } else {
+        let got = volume(&b);
+        assert!(got > base, "by {d}: {got} from {base}");
+        let want = base + d * area;
+        assert!((got - want).abs() < 0.2, "by {d}: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+    }
+    b.check_solid().unwrap();
+}
+
+/// solidcraft#44991: the wall moved out by less than the groove is deep. The moved wall meets
+/// the flat end's plane three times: at the end's own edge moved (radius 10.030 at 0.004), where
+/// the groove comes up again (10.256, crossed the other way) and past the crest (13.638). In
+/// SolidCraft the intersection gives the first without length between about 0.001 and 0.005, the
+/// second is no candidate, and the third was taken: the crest was cut away without a message
+/// (7623.610 at 0.004, where pi times the integral of the moved wall's radius squared from the
+/// first meeting gives 7770.067). The move is refused there at the end's face and the part is
+/// left as it was. The body built here is not SolidCraft's where that matters (the first meeting
+/// comes out with its length, and the move is built), so this holds what is true of both; the
+/// refusal on SolidCraft's own part is pinned by its engine test
+/// `a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_kept`.
+#[test]
+fn a_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
+    all_fixes();
+    let b = turned_under_a_groove(GROOVED_44991);
+    assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
+    for d in [0.001, 0.004, 0.005] {
+        refused_or_grown_by_its_wall(GROOVED_44991, d);
+    }
+}
+
+/// solidcraft#44991: below and above that range the first meeting is a curve and is taken, as it
+/// was: the hand integrals 7765.335 at 0.0005 and 7772.770 at 0.006, 7775.470 at 0.008. The curve
+/// crossed the other way is left out there too, and the one taken lies nearer than it, so nothing
+/// is refused. The crest stays: the part is as high as it was, 0.976 past the flat end.
+#[test]
+fn a_turned_wall_moved_past_or_short_of_that_range_is_built_as_before() {
+    all_fixes();
+    for (d, want) in [(0.0005, 7765.335), (0.006, 7772.770), (0.008, 7775.470)] {
+        let b = turned_under_a_groove(GROOVED_44991);
+        assert!((volume(&b) - 7764.659).abs() < 1e-3, "{}", volume(&b));
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        let wall = turned_wall(&b, GROOVED_44991);
+        offset_faces(&b, &o, &[wall], d).unwrap_or_else(|e| panic!("by {d}: {e:?}"));
+        let got = volume(&b);
+        assert!((got - want).abs() < 2e-3, "by {d}: {got} vs {want}");
+        assert!(got > 7764.659, "by {d}: {got}");
+        assert_eq!(b.counts().unwrap(), counts, "by {d}");
+        assert!(b.is_manifold_solid().unwrap(), "by {d}");
+        b.check_solid().unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "by {d}: {}", report.text);
+        // the crest: the wall still reaches 0.976 past the flat end, at height 0
+        let o = order(&b);
+        let lowest = |x: &Extent3d| x.min().z < -0.9 && x.min().z > -1.1;
+        assert_eq!(face(&b, &o, lowest), wall, "by {d}");
+    }
+}
+
+/// solidcraft#44991: the part of #40062 (a little smaller, its crest and groove alike) shows the
+/// same in SolidCraft from 0.001 to 0.0045. Here, as above: refused and left as it was, or built
+/// with its crest.
+#[test]
+fn another_turned_wall_moved_less_than_its_groove_is_deep_keeps_its_crest_or_is_refused() {
+    all_fixes();
+    refused_or_grown_by_its_wall(
+        [[9.81, 0.0], [11.91, 0.27], [13.35, -6.42], [16.9, 10.0]],
+        0.004,
+    );
 }
