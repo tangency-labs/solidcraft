@@ -1512,6 +1512,7 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
+        kept_on_solidcore: _,
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,

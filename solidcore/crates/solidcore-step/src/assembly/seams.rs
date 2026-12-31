@@ -5210,16 +5210,9 @@ impl Assembly<'_> {
                 arcs.extend(pieces.iter().map(Piece::blocked));
                 continue;
             }
-            let n = pieces.len();
             arcs.extend(pieces.iter().filter(|p| p.runs.is_none()).map(Piece::blocked));
-            for (i, j) in overlapping_pairs(&pieces) {
-                let (Some(p), Some(q)) = (pieces.get(i), pieces.get(j)) else { continue };
-                let next = j == i + 1 || (i == 0 && j + 1 == n);
-                if next && p.runs.is_some() && p.runs == q.runs {
-                    continue;
-                }
-                arcs.extend(overlap(p.arc, q.arc).into_iter().map(|a| padded(a, p.pad.max(q.pad))));
-            }
+            // Too many to weigh: no angle is known to be clear.
+            arcs.extend(shared_arcs(&pieces, ALL_PAIRS, MOST_PAIRS).unwrap_or_else(|| vec![[0.0, TAU]]));
         }
         Ok(Some(Blocked { arcs }))
     }
@@ -5802,13 +5795,45 @@ pub(crate) fn angular_sign(a: &[[f64; 2]]) -> Option<i8> {
     Some(sign)
 }
 
+/// The angles two of a loop's `pieces` reach, each widened by the larger pad, save where two one
+/// after the other running the same way meet at their shared end only. `all` and `most`: see
+/// [`overlapping_pairs`].
+fn shared_arcs(pieces: &[Piece], all: usize, most: usize) -> Option<Vec<[f64; 2]>> {
+    let n = pieces.len();
+    let mut arcs = Vec::new();
+    for (i, j) in overlapping_pairs(pieces, all, most)? {
+        let (Some(p), Some(q)) = (pieces.get(i), pieces.get(j)) else { continue };
+        let next = j == i + 1 || (i == 0 && j + 1 == n);
+        if next && p.runs.is_some() && p.runs == q.runs {
+            continue;
+        }
+        arcs.extend(overlap(p.arc, q.arc).into_iter().map(|a| padded(a, p.pad.max(q.pad))));
+    }
+    Some(arcs)
+}
+
+/// Pairs of pieces [`overlapping_pairs`] names one by one, before it names only those that count.
+const ALL_PAIRS: usize = 200_000;
+/// Most pairs it names at all.
+const MOST_PAIRS: usize = 2_000_000;
+/// How many pieces that reach as far as a piece, with as wide a pad, make it needless: more than
+/// the piece's own copy a turn away and the two pieces next to another on its loop, which
+/// [`shared_arcs`] may pass over.
+const REACHED_BY_OTHERS: u8 = 4;
+
 /// The pairs `(i, j)`, `i < j`, of pieces whose arcs may share an angle ([`overlap`]), found by a
 /// sweep over the arcs' starts instead of every pair: each arc (under half a turn) is laid on the
 /// line from its start taken in `[0, 2π)`, and once more a turn before and after, so two arcs
 /// that meet across a whole turn meet there too; sorted by start, an arc meets those still open
 /// when it starts (an end at its start included). Every pair [`overlap`] finds is among them; the
 /// work is the sort and the pairs, not the square of the pieces.
-fn overlapping_pairs(pieces: &[Piece]) -> Vec<(usize, usize)> {
+///
+/// A rim that runs to and fro over the same angles has nearly the square of its pieces in pairs.
+/// Past `all` of them only the pairs that count are named: the angles an arc shares with those
+/// open at its start all begin there, so the one that reaches farthest, with the widest pad,
+/// blocks what the others do, and an open arc that [`REACHED_BY_OTHERS`] others reach past is left
+/// out. What the pairs block together stays the same. `None` past `most` pairs.
+fn overlapping_pairs(pieces: &[Piece], all: usize, most: usize) -> Option<Vec<(usize, usize)>> {
     let mut laid: Vec<(f64, f64, usize)> = Vec::new();
     for (i, p) in pieces.iter().enumerate() {
         let [a, b] = p.arc;
@@ -5823,16 +5848,49 @@ fn overlapping_pairs(pieces: &[Piece]) -> Vec<(usize, usize)> {
     laid.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut open: Vec<(f64, usize)> = Vec::new();
     let mut pairs = std::collections::BTreeSet::new();
-    for (start, end, i) in laid {
+    for &(start, end, i) in &laid {
         open.retain(|(e, _)| *e >= start);
         for &(_, j) in &open {
             if i != j {
                 pairs.insert((i.min(j), i.max(j)));
             }
         }
+        if pairs.len() > all {
+            return pairs_that_count(pieces, &laid, most);
+        }
         open.push((end, i));
     }
-    pairs.into_iter().collect()
+    Some(pairs.into_iter().collect())
+}
+
+/// [`overlapping_pairs`] past the pairs it names one by one, over the arcs `laid` by their starts.
+fn pairs_that_count(pieces: &[Piece], laid: &[(f64, f64, usize)], most: usize) -> Option<Vec<(usize, usize)>> {
+    // Each open arc: its end, its pad, its piece, and how many open arcs reach past it.
+    let mut open: Vec<(f64, f64, usize, u8)> = Vec::new();
+    let mut pairs = Vec::new();
+    for &(start, end, i) in laid {
+        let pad = pieces.get(i)?.pad;
+        open.retain(|(e, ..)| *e >= start);
+        pairs.extend(open.iter().filter(|o| o.2 != i).map(|o| (i.min(o.2), i.max(o.2))));
+        if pairs.len() > most {
+            return None;
+        }
+        let mut past = 0u8;
+        for (e, p, _, by) in &mut open {
+            if *e >= end && *p >= pad {
+                past = past.saturating_add(1);
+            } else if *e <= end && *p <= pad {
+                *by = by.saturating_add(1);
+            }
+        }
+        open.retain(|(.., by)| *by < REACHED_BY_OTHERS);
+        if past < REACHED_BY_OTHERS {
+            open.push((end, pad, i, past));
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    Some(pairs)
 }
 
 /// The angles two arcs both reach (none, one arc, or two where they meet round both ends).
@@ -6113,5 +6171,49 @@ mod tests {
         assert!(new_u0 > 0.4);
         let shifted_pc = given.pcurves[0][0].as_ref().unwrap();
         assert_eq!(super::super::pcurve_span(shifted_pc, 0), Some([1.01, 1.4]));
+    }
+}
+
+#[cfg(test)]
+mod shared_arc_tests {
+    use super::*;
+
+    /// The pairs that count block the angles all pairs do, over loops of pieces strewn round the
+    /// axis (few open at once, many, and pads of their own), and far fewer are named where the
+    /// pieces run to and fro over the same angles; past the most pairs none are.
+    #[test]
+    fn the_pairs_that_count_block_what_all_pairs_do() {
+        let mut seed = 11u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            f64::from((seed >> 40) as u32) / f64::from(1u32 << 24)
+        };
+        let piece = |arc: [f64; 2], pad: f64, runs: Option<i8>| Piece { arc, pad, runs, on: [0.0, 1.0], heights: [0.0, 0.0], points: Vec::new() };
+        let everything = usize::MAX;
+        for (count, width) in [(12, 0.3), (60, 0.2), (400, 0.02), (400, 1.5)] {
+            for one_pad in [true, false] {
+                let mut pieces = Vec::new();
+                for _ in 0..count {
+                    let a = next() * 20.0 - 10.0;
+                    let pad = if one_pad { 1e-4 } else { 1e-2 * next() };
+                    let runs = [None, Some(1), Some(-1), Some(1)][(next() * 4.0) as usize];
+                    pieces.push(piece([a, a + width * next()], pad, runs));
+                }
+                let all = Blocked { arcs: shared_arcs(&pieces, everything, everything).unwrap() };
+                let some = Blocked { arcs: shared_arcs(&pieces, 0, everything).unwrap() };
+                for k in 0..5_000 {
+                    let angle = f64::from(k) * TAU / 5_000.0;
+                    assert_eq!(all.clear(angle), some.clear(angle), "{count} {width} {angle}");
+                }
+            }
+        }
+        // 2,000 passes over a hundredth of a turn.
+        let to_and_fro: Vec<Piece> = (0..2_000).map(|k| piece([0.0, 0.06], 1e-4, Some(if k % 2 == 0 { 1 } else { -1 }))).collect();
+        assert_eq!(overlapping_pairs(&to_and_fro, everything, everything).unwrap().len(), 1_999_000);
+        let some = overlapping_pairs(&to_and_fro, 1_000, everything).unwrap();
+        assert!(some.len() < 20_000, "{}", some.len());
+        let blocked = Blocked { arcs: shared_arcs(&to_and_fro, 1_000, everything).unwrap() };
+        assert!(!blocked.clear(0.03) && blocked.clear(0.07) && blocked.clear(6.2));
+        assert!(overlapping_pairs(&to_and_fro, 1_000, 5_000).is_none());
     }
 }
