@@ -1,0 +1,1 @@
+blend: a chamfer that reaches in under a ball, a dome, a cone or a tilted or tapered post leaves the material it stands on (#40884)

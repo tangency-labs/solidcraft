@@ -168,6 +168,7 @@ mod sized_cut;
 mod strip_under_round;
 mod taken_whole;
 mod wall_carried_down;
+mod walls_kept;
 pub use band_features::{lost_beside, with_bores_unread, BandFeatureKind};
 pub use bore_cone::chamfer_size_estimate;
 pub use carry_on::{
@@ -5121,70 +5122,82 @@ fn blend_impl(
         _ => false,
     };
     PAST_A_RIM.with(|c| c.set(false));
-    // what the picks name as the blend is asked for: they are indices into the body's lists
-    let named = NamedEdge::all(body, order, edges);
     // counted from the start of the try that made the blend
     let kept_at = std::cell::Cell::new(0);
-    let tried = || {
-        let made = or_with_trace_ends_closed(|| {
-            kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-            blend_impl_tried(
-                body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+    let blended = |body: &Body, order: Option<&crate::Order>| {
+        // what the picks name as the blend is asked for: they are indices into the body's lists
+        let named = NamedEdge::all(body, order, edges);
+        let tried = || {
+            let made = or_with_trace_ends_closed(|| {
+                kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+                blend_impl_tried(
+                    body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+                )
+            });
+            let refused = match made {
+                Err(refused)
+                    if setbacks.is_empty() && a_seam_can_refuse(&refused) && !in_a_last_try() =>
+                {
+                    refused
+                }
+                made => return made,
+            };
+            let asked = AskedPieces {
+                edges,
+                sizes,
+                edge_turns,
+            };
+            // the caller's check was of the body before its seams were turned
+            let options = BlendOptions {
+                input_checked: false,
+                ..options
+            };
+            with_end_seams_turned(
+                (body, order, named.as_deref()),
+                refused,
+                asked,
+                options.judge,
+                |body, asked| {
+                    or_with_trace_ends_closed(|| {
+                        kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
+                        blend_impl_tried(
+                            body,
+                            None,
+                            kind,
+                            asked.edges,
+                            asked.sizes,
+                            asked.edge_turns,
+                            setbacks,
+                            corners,
+                            options,
+                        )
+                    })
+                },
             )
-        });
-        let refused = match made {
-            Err(refused)
-                if setbacks.is_empty() && a_seam_can_refuse(&refused) && !in_a_last_try() =>
-            {
-                refused
-            }
-            made => return made,
         };
-        let asked = AskedPieces {
-            edges,
-            sizes,
-            edge_turns,
-        };
-        // the caller's check was of the body before its seams were turned
-        let options = BlendOptions {
-            input_checked: false,
-            ..options
-        };
-        with_end_seams_turned(
-            (body, order, named.as_deref()),
-            refused,
-            asked,
-            options.judge,
-            |body, asked| {
-                or_with_trace_ends_closed(|| {
-                    kept_at.set(FAR_EDGES_KEPT.with(std::cell::Cell::get));
-                    blend_impl_tried(
-                        body,
-                        None,
-                        kind,
-                        asked.edges,
-                        asked.sizes,
-                        asked.edge_turns,
-                        setbacks,
-                        corners,
-                        options,
-                    )
-                })
-            },
-        )
+        if kind == Blend::Chamfer {
+            // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
+            // only with that face's derivatives from the basis functions there too
+            // (tangency-labs/solidcraft#40024)
+            or_differenced_otherwise(
+                body,
+                DifferencedSpans::None,
+                |_, sliver| sliver,
+                || then_at_end_rims(tried, ends_the_work),
+            )
+        } else {
+            then_at_end_rims(tried, ends_the_work)
+        }
     };
-    let made = if kind == Blend::Chamfer {
-        // a chamfer beside a sliver of a spline face's knots, refused in all these ways: some build
-        // only with that face's derivatives from the basis functions there too
-        // (tangency-labs/solidcraft#40024)
-        or_differenced_otherwise(
-            body,
-            DifferencedSpans::None,
-            |_, sliver| sliver,
-            || then_at_end_rims(tried, ends_the_work),
-        )
-    } else {
-        then_at_end_rims(tried, ends_the_work)
+    // (#41106) a chamfer that reaches in under a wall stops at its side
+    let made = match sizes.iter().copied().reduce(f64::max) {
+        Some(d) if kind == Blend::Chamfer && setbacks.is_empty() && corners == Corners::Filled => {
+            let size = (d, ChamferSecond::Distance(d));
+            walls_kept::walls_kept(body, order, edges, size, options, blended, |blended| {
+                Some(&mut blended.made)
+            })
+        }
+        _ => blended(body, order),
     };
     if wider && made.is_ok() && FAR_EDGES_KEPT.with(std::cell::Cell::get) == kept_at.get() {
         CHAMFERS_CUT_PAST.with(|n| n.set(n.get().wrapping_add(1)));
@@ -17956,7 +17969,7 @@ fn chamfer_sides_impl(
         });
         turns.or_refused_as_its_turns(made)
     };
-    match build(body, order, distance) {
+    let chamfered = |body: &Body, order: Option<&crate::Order>| match build(body, order, distance) {
         Err(e @ Error::TooLarge { .. })
             if in_turn == InTurn::No
                 && matches!(second, ChamferSecond::Angle(_))
@@ -17972,7 +17985,17 @@ fn chamfer_sides_impl(
             Err(refused)
         }
         made => made,
+    };
+    if in_turn != InTurn::No {
+        return chamfered(body, order);
     }
+    // (#41106) as in [`blend_impl`]
+    let options = BlendOptions {
+        contract,
+        ..BlendOptions::default()
+    };
+    let size = (distance, second);
+    walls_kept::walls_kept(body, order, edges, size, options, chamfered, |()| None)
 }
 
 /// [`chamfer_sides_impl`], in the try its traces end by.
