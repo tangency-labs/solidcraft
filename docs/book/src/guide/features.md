@@ -120,6 +120,11 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
+To measure an open path, pick two edges or sketch curves in **Measure**, then Shift-click
+each additional line, arc or spline. **Total length** updates as you add or remove curves.
+You can also select the curves before pressing **I**. A plain click on a third curve starts
+a new measurement. Leave the spacing and enclosed area options off for an open path.
+
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that
