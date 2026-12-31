@@ -120,8 +120,8 @@ pub(super) enum Answer {
     /// Too little memory is free for it: no process was started.
     NoRoom,
     Built {
-        doc: Option<Document>,
-        model: Model,
+        doc: Option<Box<Document>>,
+        model: Box<Model>,
     },
     Cant(Vec<Finding>),
 }
@@ -234,7 +234,7 @@ fn read_built(kernel: &WorkKernel, design: &Document, validation: Validation, sa
         if model.validation() != validation || model.heals() != solidcraft_kernel::heals_tolerance_defects() {
             return Err(invalid("the design was built with other settings"));
         }
-        Ok(Answer::Built { doc: (*changed != 0).then_some(doc), model })
+        Ok(Answer::Built { doc: (*changed != 0).then(|| Box::new(doc)), model: Box::new(model) })
     })
 }
 

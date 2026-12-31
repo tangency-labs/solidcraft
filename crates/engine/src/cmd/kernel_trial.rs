@@ -261,13 +261,13 @@ fn outcome_of(
             Some(Outcome::Stays(RunsOn::solidcore_instead(instead)))
         }
         Ok(Answer::Built { doc, model }) => on.clone().run(|| {
-            let there = Arc::new(doc.clone().unwrap_or_else(|| Document { runs_on: on, ..of.clone() }));
+            let there = Arc::new(doc.clone().map_or_else(|| Document { runs_on: on, ..of.clone() }, |doc| *doc));
             if let Some(stays) = instead_of_moving(kernel, &there, &model, here) {
                 return Some(Outcome::Stays(stays));
             }
             let ahead = taken_ahead(there, &model);
             ahead.as_ref().unwrap_or(&model).state().warm_display_at(quality, || !watched.is_cancelled());
-            Some(Outcome::Moves(Box::new(Moved { doc, model, ahead })))
+            Some(Outcome::Moves(Box::new(Moved { doc: doc.map(|doc| *doc), model: *model, ahead })))
         }),
     };
     // Not in the run above: the cache keeps its entries by the kernel the thread runs on, and they are
@@ -317,10 +317,9 @@ impl Session {
         let doc = &self.doc;
         if let Some(trial) = &mut self.kernel_trial
             && let Some(build) = &mut trial.build
+            && (!build.is_of(doc) || (busy && build.runs()))
         {
-            if !build.is_of(doc) || (busy && build.runs()) {
-                end_build(trial.build.take());
-            }
+            end_build(trial.build.take());
         }
     }
 
