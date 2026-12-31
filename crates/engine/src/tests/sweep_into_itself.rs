@@ -98,10 +98,10 @@ fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
 /// crossing turns the other way and has area 16 · a · 27/35 with a = √(3/28), so the region
 /// below the crossing, the one picked, is 16 · (0.9 + a · 27/35), and 30 deep it holds 553.204.
 ///
-/// Opened now, the saved model is shown as it was, then the rebuild refuses the profile and the
-/// body is kept as saved.
+/// Opened now, the saved model is shown as it was, then the rebuild sweeps the region below the
+/// crossing and says that the body came out differently. It is kept as saved; Undo shows the rebuilt one.
 #[test]
-fn a_self_crossing_profile_sweep_saved_by_0_69_0_is_kept_and_its_refusal_said_when_opened() {
+fn a_self_crossing_profile_sweep_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-self-crossing-profile-0.69.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path}));
@@ -109,13 +109,14 @@ fn a_self_crossing_profile_sweep_saved_by_0_69_0_is_kept_and_its_refusal_said_wh
     assert!(s.rechecking());
     assert_eq!(error_of(&s, "Swept"), None, "0.69.0 built it");
     assert!(rel(volume(&mut s), 432.0) < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut s));
-    let refused = |s: &Session| error_of(s, "Swept").is_some_and(|e| e.contains("the profile curve crosses itself"));
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Loop came out differently") && said.contains("no longer built"), "{said}");
+    assert!(said.contains("Loop came out differently"), "{said}");
     assert!(s.doc.find_feature("Loop Saved Model").is_some(), "{said}");
-    assert!(refused(&s), "the rebuild's refusal is reported: {:?}", error_of(&s, "Swept"));
+    assert_eq!(error_of(&s, "Swept"), None, "the rebuilt sweep succeeds");
     assert!(rel(volume(&mut s), 432.0) < 1e-6, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
-    assert!(refused(&s), "{:?}", error_of(&s, "Swept"));
-    assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], json!(0), "the rebuild makes no body");
+    assert_eq!(error_of(&s, "Swept"), None, "the rebuilt sweep succeeds");
+    let want = 480.0 * (0.9 + (3.0_f64 / 28.0).sqrt() * 27.0 / 35.0);
+    assert!(rel(volume(&mut s), want) < 1e-6, "Undo shows the region below the crossing: {}", volume(&mut s));
+    assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], json!(1), "one body");
 }

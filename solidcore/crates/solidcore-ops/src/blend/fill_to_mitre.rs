@@ -16,7 +16,7 @@ use super::{
 };
 use crate::boolean::boolean_with;
 use crate::session::{read_body, with_body};
-use crate::{Body, BooleanOp, Error, PointClass, Result};
+use crate::{Body, BooleanOp, Contract, Error, Result};
 
 /// The call's name in the session's records.
 const CALL: &str = "blend_fill_to_mitre";
@@ -135,30 +135,22 @@ fn plan_on_copy(
 }
 
 /// The rounded `body` with each of `fills` it lacks joined on, and `blended` with its faces'
-/// indices on the result. `None`, `body` untouched, where it lacks none, where a piece does not
-/// close against the walls and the flat the round ended on (an opening in one of them), and where
-/// a join makes or loses a solid.
+/// indices on the result. `None`, `body` untouched, where a piece cannot be built, does not
+/// close against the walls and the flat the round ended on (an opening in one of them), or a
+/// join makes or loses a solid. Pieces already present are left alone by exact subtraction;
+/// differences certified as openings of `original` stay open without undoing other fills.
 ///
 /// # Errors
 /// The kernel's from the joins; the contract's refusals of `options`; [`Error::ChangedMeanwhile`]
 /// where another call changed `body` meanwhile.
 pub(super) fn join(
+    original: &Body,
     body: &Body,
     blended: &Blended,
     fills: &[FillToMitre],
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     let (mut out, seen) = body.copy_counted()?;
-    let mut lacking = Vec::new();
-    for fill in fills {
-        let p = fill.inside;
-        if out.classify_point([p.x, p.y, p.z])? == PointClass::Outside {
-            lacking.push(fill);
-        }
-    }
-    if lacking.is_empty() {
-        return Ok(None);
-    }
     let solids = out.solid_count()?;
     let expect = with_body(CALL, &out, |k, b| {
         Ok(Ok::<_, Error>(
@@ -166,12 +158,36 @@ pub(super) fn join(
         ))
     })??;
     tag_step_end_faces(&out, &blended.made)?;
-    for fill in lacking {
-        let (section, between) = (prism(&fill.section)?, prism(&fill.between)?);
-        let Some(piece) = boolean_with(section, between, BooleanOp::Intersect, options.contract)?
-        else {
+    for fill in fills {
+        let Some(piece) = piece(fill, options.contract)? else {
             return Ok(None);
         };
+        // The whole piece, not one interior witness, decides whether anything is missing.
+        let Some(missing) = boolean_with(
+            piece.copy()?,
+            out.copy()?,
+            BooleanOp::Subtract,
+            options.contract,
+        )?
+        else {
+            continue;
+        };
+        // The other end alternative can already be present except for an opening.
+        // Filling that void would put the pocket back and can discard a needed fill
+        // joined earlier in this loop. Certify the omission before attempting the union.
+        let failed = crate::session::failed_so_far();
+        let note = crate::session::note();
+        match omitted_in_opening(original, &missing) {
+            Ok(true) => continue,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            // An unavailable certificate changes nothing about the ordinary join.
+            Ok(false) | Err(_) => {
+                crate::session::failure_back(failed);
+                crate::session::note_back(note);
+            }
+        }
         let [round, hidden] = read_body(CALL, &piece, |k, b| {
             Ok(Ok::<_, Error>(kernel::faces_of(k, b, fill)?))
         })??;
@@ -197,6 +213,79 @@ pub(super) fn join(
         made,
         ..blended.clone()
     }))
+}
+
+/// Builds the kernel's whole planned piece, without clipping it to an opening.
+fn piece(fill: &FillToMitre, contract: Contract) -> Result<Option<Body>> {
+    boolean_with(
+        prism(&fill.section)?,
+        prism(&fill.between)?,
+        BooleanOp::Intersect,
+        contract,
+    )
+}
+
+/// Checks an unfilled result before it replaces the input. Each whole planned piece must
+/// already be present, but for what one bounded opening takes from it (its exact difference
+/// from the round is empty or certified wholly in that opening). A pocket crossing just part
+/// of a piece, or opening in the middle of it, cannot excuse what is missing beside the pocket.
+///
+/// # Errors
+/// A typed refusal when a piece is missing and containment is not proved; cancellation,
+/// exhausted fuel or a concurrent change. Other proof errors are refusals, never acceptance.
+pub(super) fn check_unfilled(
+    original: &Body,
+    rounded: &Body,
+    fills: &[FillToMitre],
+    contract: Contract,
+) -> Result<()> {
+    match unfilled_in_openings(original, rounded, fills, contract) {
+        Ok(true) => Ok(()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(false) | Err(_) => Err(Error::Refused {
+            operation: CALL,
+            reason: "an opening crosses the round's cap at a contact rail and its foot between the two flats was not built",
+        }),
+    }
+}
+
+/// The whole-boundary certificates behind [`check_unfilled`]. No point classification participates.
+fn unfilled_in_openings(
+    original: &Body,
+    rounded: &Body,
+    fills: &[FillToMitre],
+    contract: Contract,
+) -> Result<bool> {
+    for fill in fills {
+        let Some(piece) = piece(fill, contract)? else {
+            return Ok(false);
+        };
+        let Some(missing) = boolean_with(
+            piece.copy()?,
+            rounded.copy()?,
+            BooleanOp::Subtract,
+            contract,
+        )?
+        else {
+            continue;
+        };
+        // A pocket may cut a corner off a piece that is otherwise there: only what is
+        // missing has to be the pocket's.
+        if omitted_in_opening(original, &missing)? {
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Whether one opening takes all of this difference, so that it may stay unfilled.
+/// Construction and final validation ask the same question of the same whole piece.
+fn omitted_in_opening(original: &Body, missing: &Body) -> Result<bool> {
+    let openings = read_body(CALL, original, |k, b| {
+        Ok(Ok::<_, Error>(kernel::openings(k, b)?))
+    })??;
+    read_body(CALL, missing, |k, b| kernel::in_opening(k, b, &openings))
 }
 
 /// Marks the faces of `piece` at the places `hidden`, which its join must leave nothing of.

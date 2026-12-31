@@ -182,8 +182,13 @@ makes the opposite hand: its own flat pattern, DXF and bend table, the mirror im
 original's flat, with the same thickness side, bends and flat lengths, and holes where the
 mirror puts them. A copy from **Move** (`copy: true`) or a body pattern keeps the original's
 flat pattern. Every copy takes further sheet metal features of its own. Mirroring with
-`combine` joins the two halves into one solid, which has no single sheet model yet; mirroring
-or patterning flange features themselves is not supported yet.
+`combine` joins the two halves into one solid, which has no single sheet model yet.
+
+Mirror and Pattern also repeat an edge flange itself (`features`), on the free edge the copy
+lands on. A set-back flange keeps its place and its length there, also where that edge is
+shorter or longer than the first one, because a corner was rounded or cut, say. A flange
+without a set-back runs to the end of the edge it is on. Where the edge ends before the flange
+does, the copy stops at the edge's end, and the feature says so.
 
 An edge flange's `height` runs along the flange to its far edge. Where it is measured from is
 the feature's `height_from` (Height From in the Flange dialog): `outer` (the default, Outer
@@ -242,6 +247,13 @@ cut: the base is cut back to the bend's tangent line there instead, so that none
 against the bend's end. A relief that can't be
 cut (a width under 0.01 mm, or a slot that would cut the base apart) is left out, and the
 flange feature reports a warning saying where.
+
+A flange can be high enough to reach another part of the same sheet: `inside`, on the end of a
+contour flange's wall, it reaches the lip that hangs from the web. It is then notched round the
+lip and the lip's bend, with the gap it keeps from the web, and goes only as far as it still hangs
+from its own bend. If nothing of it would be left past the bend, the flange is refused, naming the
+wall in the way. Where the flange can't be notched exactly (it leans, or the notch would cut into
+its bend) it is built as drawn, and the feature reports a warning naming the wall it runs through.
 
 An edge flange can also stand short of its edge's ends, or run past them. `start_setback` and
 `end_setback` (Start Set-back and End Set-back under Advanced in the Flange dialog) stop the

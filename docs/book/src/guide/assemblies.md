@@ -37,7 +37,8 @@ beside it): it stays where it is while the others move.
 
 **2. Join them.** On the **ASSEMBLE** tab, click **Joint**. Click the end of Leaf B's barrel, then
 the same end of Leaf A's: Leaf B moves so the two circles meet. Choose **Revolute** for a hinge. If
-the part lands the wrong way round, tick **Flip**. Click **OK**.
+the part lands the wrong way round, tick **Flip**. Click **Done**. To join several pairs in a row,
+click **Apply** instead: the joint is made, and the window stays open for the next pair.
 
 <video src="../media/assemblies/joint.mp4" autoplay loop muted playsinline controls width="100%" aria-label="Creating a revolute joint between the barrel ends of Leaf B and Leaf A, flipping Leaf B so it lies beside Leaf A, then OK"></video>
 
@@ -185,9 +186,10 @@ worked out once, when the move is made.
 
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
-appearances and wholly internal joints/motion records receive copied references. Design-wide
-user parameters remain shared; retained external links and omitted cross-boundary motion
-records are reported. Unsupported destructive links refuse the entire copy. See
+appearances and wholly internal joints/motion records receive copied references. The copy has its
+own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
+with the original. Design-wide user parameters remain shared; retained external links, omitted
+cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
 **Extract to File** (`component.extract`, under **Component** in a component's right-click menu) moves a component
@@ -235,6 +237,11 @@ In the Joint and Joint Origin dialogs, picking a straight edge puts the origin a
 with the motion axis along that edge. A revolute joint turns about the picked edge; a slider
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
+
+When a part is in the way, right-click it in the 3D view while the Joint window is open and choose
+**Show/Hide** or **Isolate**. Right-click beside the parts and choose **Show All** to bring
+everything back. The window stays open and keeps its picks. With **Right-click confirms dialog
+inputs** on in Preferences, a right-click goes to the window instead.
 
 The Browser lists named joint origins under **Joints**, even before you create a joint.
 Click the eye beside an origin to hide its marker. The folder eye hides all the markers
@@ -785,7 +792,9 @@ sketches, subcomponents, joints, looks and the user parameters they use become t
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
 forgotten. The component keeps its name, every placement, the joints on it and the looks given in
 the assembly; links inside the linked design are broken the same way, so nothing stays linked.
-When the file can't be read, the component keeps its bodies without history and a warning names
+The dimensions, balloons and other annotations of the assembly's drawings stay on the part's
+edges and faces, with Undo and Redo too; one whose edge or face the history doesn't build reads
+lost, and a warning names its drawing. When the file can't be read, the component keeps its bodies without history and a warning names
 the file. A link that keeps a design's components is the exception: they are already components
 here, so they stay as ordinary components with the bodies the link read and the design's history
 is not brought in (it would add its components a second time; the reply's notices say so, and that
@@ -1103,7 +1112,10 @@ each whole copy of its bodies, in every view: a bolt placed once and patterned a
 counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
 image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
 image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
-count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+count, and then none of that part's copies count. A copy that was changed afterwards counts as long as
+it has the shape of the first body: the same hole drilled in every copy leaves them one part, and a
+hole in one copy only, or in another place, makes it another part. Then none of that part's copies
+count. Copies of some of its bodies only (one more often than another), copies given their own
 material or appearance, copies that join another component (the part or what holds it is placed
 more than once) and copies the part's own features make (a part of several bodies) don't count.
 Copies that don't count stay bodies of the part, weighed as they are.

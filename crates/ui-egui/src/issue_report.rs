@@ -127,6 +127,11 @@ impl ReportState {
     pub(crate) fn is_open(&self) -> bool {
         self.draft.is_some() || self.aside.is_some()
     }
+
+    /// Keys typed while a capture hid the report wait for its form.
+    pub(crate) fn holds_input(&self) -> bool {
+        !self.held.is_empty()
+    }
 }
 
 /// How long a screenshot waits for a preview being computed before it shows it unfinished.

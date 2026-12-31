@@ -24,6 +24,7 @@ use cad_values::Vec2;
 use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::{diametral_taper_ratio, without_formula_marker};
 use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
 use solidcraft_engine::sketch::{
     ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
@@ -458,6 +459,33 @@ pub(crate) fn ellipse_as_before(half_axes: bool, params: &mut serde_json::Value)
     }
 }
 
+/// Only an explicitly marked dimension reads as a ratio. An existing angle can have
+/// exactly the same formula, and an inline definition can refer to a named angle.
+pub(crate) fn taper_ratio(
+    doc: &solidcraft_engine::doc::Document,
+    sk: &solidcraft_engine::sketch::Sketch,
+    id: &str,
+    expr: Option<&str>,
+) -> Option<String> {
+    if !sk.diametral_tapers.contains(id) {
+        return None;
+    }
+    let expr = without_formula_marker(expr?).trim();
+    diametral_taper_ratio(expr).or_else(|| diametral_taper_ratio(&doc.param(expr)?.expr))
+}
+
+/// A reversed taper turns clockwise. Draw its small arc counterclockwise from the
+/// other line, keeping the extension lines in the same order as the arc's ends.
+pub(crate) fn reversed_taper(k: &ConstraintKind, ratio: Option<&str>) -> Option<ConstraintKind> {
+    if let ConstraintKind::Angle { a, b, value, flip } = *k
+        && value < 0.0
+        && ratio.is_some()
+    {
+        return Some(ConstraintKind::Angle { a: b, b: a, value: -value, flip });
+    }
+    None
+}
+
 /// How a dimension is drawn: with Draw ellipses with their axes off, a radius on an ellipse
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
@@ -868,6 +896,36 @@ pub(crate) fn toggle_radial_placement(app: &mut SolveApp) -> bool {
     RADIAL_MODE.with(|mode| mode.set(Some(next)));
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
     true
+}
+
+fn two_line_angle(doc: &solidcraft_engine::doc::Document, sketch: Option<u64>, param: &str) -> bool {
+    sketch
+        .and_then(|id| doc.sketch(id).ok())
+        .is_some_and(|sk| sk.constraints.iter().any(|c| c.param.as_deref() == Some(param) && matches!(c.kind, ConstraintKind::Angle { .. })))
+}
+
+/// Keep the ratio editable in the sketch, including when its dimensions are shown over the model.
+fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option<String> {
+    let doc = &app.session.doc;
+    let expr = &doc.param(param)?.expr;
+    if let Some(sk) = sketch.and_then(|id| doc.sketch(id).ok())
+        && let Some(c) = sk.constraints.iter().find(|c| c.param.as_deref() == Some(param))
+        && let Some(ratio) = taper_ratio(doc, sk, &c.id, Some(expr))
+    {
+        let expr = without_formula_marker(expr).trim();
+        return Some(if doc.param(expr).is_some() { format!("{expr} = {ratio}") } else { ratio });
+    }
+    Some(expr.clone())
+}
+
+fn taper_hint(ui: &mut egui::Ui, app: &SolveApp, e: &Edit) {
+    let available = match &e.draft {
+        Some(d) => two_line_angle(&d.preview_doc, Some(d.sketch), &e.param),
+        None => e.sheet.is_none() && two_line_angle(&app.session.doc, e.sketch.or(app.session.active_sketch), &e.param),
+    };
+    if available {
+        crate::ui_kit::text(ui, tr!("dialog.taper_hint"), crate::ui_kit::Text::Note("taper_hint"));
+    }
 }
 
 /// Unmistakable `"R"` or `"⌀"` indicator for the editor when editing or placing a radial or
@@ -1348,7 +1406,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
         app.set_status(tr!("ui.dim_view.driven_no_value"), false);
         return true;
     };
-    let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
+    let expr = editor_expression(app, Some(d.sketch), &param).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
             param,
@@ -1507,7 +1565,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
     }
     let (param, expr, driven) = match d.param {
         Some(param) => {
-            let expr = app.session.doc.param(&param).map(|p| p.expr.clone()).unwrap_or_default();
+            let expr = editor_expression(app, app.session.active_sketch, &param).unwrap_or_default();
             (param, expr, None)
         }
         None => match freed(app, &d.id) {
@@ -1691,7 +1749,15 @@ fn dimension_value_or_definition(
     }
     if let Some(p) = source.param(param) {
         let length = solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
-        let expr = if length { crate::length_input::stored(source, &p.expr) } else { p.expr.clone() };
+        let expr = if length {
+            crate::length_input::stored(source, &p.expr)
+        } else if let Some(ratio) = diametral_taper_ratio(&p.expr)
+            && solidcraft_engine::cmd::is_taper_dimension(source, param)
+        {
+            ratio
+        } else {
+            p.expr.clone()
+        };
         format!("{name} = {expr}")
     } else {
         measured.map_or_else(|| typed.to_string(), |expr| format!("{name} = {expr}"))
@@ -2519,6 +2585,12 @@ pub fn label(k: &ConstraintKind, expr: Option<&str>, driven: bool, units: &str, 
 }
 
 fn label_marked(k: &ConstraintKind, radius_mark: bool, expr: Option<&str>, driven: bool, units: &str, decimals: u8, angle_decimals: u8) -> String {
+    if matches!(k, ConstraintKind::Angle { .. })
+        && let Some(ratio) = expr.filter(|e| e.contains(':'))
+    {
+        let text = tr!("sketch.taper_label", diameter = DIAMETER_SIGN, ratio = ratio);
+        return if driven { format!("({text})") } else { text };
+    }
     let v = k.value().unwrap_or(0.0);
     // Retain deliberately authored trailing zeros in a four-place inch literal too.
     let authored_four = units == "in"
@@ -2711,16 +2783,20 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // A draft is drawn as it will be added: with the preference it was made with.
         let half_axes =
             if is_draft { draft.as_ref().map_or(app.preferences.ellipse_axes, |(_, d)| d.half_axes) } else { app.preferences.ellipse_axes };
-        let Some(frame) = shown_frame(half_axes, sk, &c.kind, c.text) else { continue };
+        let display_doc =
+            if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
+        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
+        let ratio = taper_ratio(display_doc, sk, &c.id, expr);
+        let reversed = reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
+        let shown = reversed.as_ref().unwrap_or(&c.kind);
+        let Some(frame) = shown_frame(half_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = mm_per_pixel(to, anchor) else { continue };
-        let display_doc =
-            if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
-        let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
         let failing = source.report.failing.contains(&c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
@@ -2745,7 +2821,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
         // Unplaced linear dimensions sit outside the shape they measure.
         let away = first_point(sk, &c.kind).and_then(|p| centres.get(p).copied()).unwrap_or(anchor);
-        let reach = dim_reach(sk, &c.kind);
+        let reach = dim_reach(sk, shown);
         let mut text = c.text.or_else(|| default_text(&frame, away, px, half));
         // Automatic placement (#29994): the dimension being placed takes the most readable spot
         // on the pointer's side, against everything drawn before it (it is drawn last), and
@@ -2769,7 +2845,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // reads it against (before the solve), so the command measures the same sector.
             let sector = unsolved_sector(app, &c.kind, pointer);
             let same = |s: Vec2| {
-                shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame)
+                shown_frame(half_axes, sk, shown, Some(s)) == Some(frame)
                     && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
                     && keeps_sector(&c.kind, sector, s)
             };
@@ -2900,8 +2976,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     let tip = hover.as_deref().and_then(|id| {
         let d = drawn.iter().find(|d| d.id == id)?;
         if let Some(param) = d.param.as_deref() {
-            let expr = app.session.doc.param(param)?.expr.as_str();
-            return Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)));
+            let expr = editor_expression(app, app.session.active_sketch, param)?;
+            return Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = &expr)));
         }
         let name = d.driven.as_deref()?;
         let c = sk.constraints.iter().find(|c| c.id == id)?;
@@ -2983,7 +3059,7 @@ fn pos2_mid_top(r: Rect) -> Pos2 {
 /// Edit a dimension's value in place by its parameter (a new dimension from the Dimension tool:
 /// its value is selected, so typing replaces it).
 pub fn edit_param(app: &SolveApp, param: &str) {
-    let expr = app.session.doc.param(param).map(|p| p.expr.clone()).unwrap_or_default();
+    let expr = editor_expression(app, app.session.active_sketch, param).unwrap_or_default();
     EDIT.with(|e| {
         *e.borrow_mut() = Some(Edit {
             param: param.to_string(),
@@ -3494,6 +3570,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
+                    taper_hint(ui, app, &e);
                     let mut create = create_variable_button(ui, e.create_variable.as_ref());
                     let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
@@ -3595,7 +3672,7 @@ fn pad_shown() -> bool {
 /// keyboard. The key tapped, and whether a press landed on the pad (the field keeps the keyboard).
 fn number_pad(app: &mut SolveApp, ui: &mut egui::Ui, e: &mut Edit, id: egui::Id) -> (Option<crate::ui_kit::PadKey>, bool) {
     use crate::input_sources::Source;
-    let by_hand = matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
+    let by_hand = app.preferences.number_pad && matches!(app.pointers.latest(), Some((Source::Touch | Source::Pen, _)));
     // A sheet's text is words, not a value.
     if e.sheet.is_some() || !by_hand || PAD_OFF.get() == e.opened {
         PAD_AT.set(None);
@@ -4817,6 +4894,40 @@ mod tests {
         let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
         assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         h.step(&json!({"key":"Escape"})).unwrap();
+        cancel();
+    }
+
+    /// With the number pad turned off in Preferences, a device the system takes for a pen brings
+    /// no pad up under the dimension box, and a typed value applies as with a mouse (#33837).
+    #[test]
+    fn with_the_pad_turned_off_a_pen_brings_none_up_under_a_dimension() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[40,10]],"infer":false})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"sketch":[25,10]}})).unwrap();
+        assert!(editing(), "{:?}", h.app.status);
+        let mut pen = PointerFrame::default();
+        pen.push(PointerEvent::new(Source::Pen, 1, Phase::Move, egui::pos2(4.0, 4.0), 0.0));
+        h.frame_with_input(vec![], pen);
+        h.frames(2);
+        assert!(editing() && !pad_shown(), "off: no pad");
+        h.call("ui.prefs", json!({"number_pad": true}));
+        h.frames(2);
+        assert!(pad_shown(), "on again: the pad");
+        h.call("ui.prefs", json!({"number_pad": false}));
+        h.frames(2);
+        assert!(editing() && !pad_shown());
+        h.step(&json!({"text":"42"})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(!editing(), "{:?}", h.app.status);
+        let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+        let dim = sk.constraints.iter().find_map(|c| c.param.as_deref()).expect("the dimension was added");
+        assert_eq!(h.app.session.doc.param(dim).map(|p| p.expr.as_str()), Some("42"));
         cancel();
     }
 

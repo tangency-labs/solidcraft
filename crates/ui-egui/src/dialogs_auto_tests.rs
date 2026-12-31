@@ -36,6 +36,33 @@ fn the_plane_window_lists_its_family_and_marks_the_method_its_picks_chose() {
     assert_eq!(family[now.expect("its picks chose one")].id, "construct.plane.along_path");
 }
 
+/// #39318: a line or point of a finished sketch, selected as a click in the view selects it, is the
+/// tool's first pick. A circle is no axis.
+#[test]
+fn a_selected_sketch_line_or_point_is_the_tools_first_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,40],[30,40]],"ids":["hinge"]})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,10],"id":"mark"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[60,0],"diameter":10})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let is_circle = |kind: &solidcraft_engine::sketch::CurveKind| matches!(kind, solidcraft_engine::sketch::CurveKind::Circle { .. });
+    let circle = h.app.session.doc.sketch(sketch).unwrap().curves.iter().find(|c| is_circle(&c.kind)).unwrap().id.clone();
+    let line = Sel::SketchCurve { id: "hinge".into(), sketch: Some(sketch) };
+    let point = Sel::SketchPoint { id: format!("{sketch}:mark") };
+    for (tool, selected, want) in [
+        ("construct.plane", Sel::ExternalSketchCurve { sketch, id: "hinge".into() }, vec![line.clone()]),
+        ("construct.axis", Sel::ExternalSketchCurve { sketch, id: "hinge".into() }, vec![line]),
+        ("construct.point", Sel::ExternalSketchPoint { sketch, id: "mark".into() }, vec![point]),
+        ("construct.axis", Sel::ExternalSketchCurve { sketch, id: circle }, Vec::new()),
+    ] {
+        h.app.session.selection = vec![selected.clone()];
+        let d = Dialog::for_command(&h.app, tool).unwrap();
+        assert_eq!(d.items(), want, "{tool}: {selected:?}");
+    }
+}
+
 #[test]
 fn cancelling_a_rebuilt_plane_dialog_restores_the_original_preselection() {
     let (mut h, hinge) = plane_window_on_one_line();

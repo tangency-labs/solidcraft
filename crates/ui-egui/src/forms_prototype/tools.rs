@@ -1055,6 +1055,23 @@ mod tests {
         let leaves = form.hierarchy.as_ref().unwrap().leaves.iter().filter(|leaf| leaf.active).count();
         assert_eq!(leaves, 4);
     }
+    /// With Insert Point in hand, Enter is the tool's even with the keyboard on a Browser row: the
+    /// same press does not open the row too. With the tool put away the row has Enter.
+    #[test]
+    fn insert_point_keeps_enter_from_the_browser_row_under_the_keyboard() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        settled_click(&mut h, "row:Body1");
+        h.frames(2);
+        assert!(h.app.forms_prototype.tools.mode == Mode::Points, "the click leaves the tool in hand");
+        assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "the Browser has the keyboard");
+        assert!(!crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "Enter is the tool's");
+        h.app.forms_prototype.tools.mode = Mode::None;
+        assert!(crate::browser::takes_key(&h.app, &h.ctx, egui::Key::Enter), "and the row's without the tool");
+    }
     #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
         let (mut app, descriptors, projection, a, b) = fixture();

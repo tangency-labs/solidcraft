@@ -1,0 +1,1 @@
+offset: where a plane meets a spline or offset face beside a moved face, the meeting is proved with its motion along the edge taken out and looked for near its own edge point, so the doubly curved top of a part-turn revolve moves where it was refused, and other such neighbours may be extended by another length (#36371)

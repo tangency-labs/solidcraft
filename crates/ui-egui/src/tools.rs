@@ -14,6 +14,12 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.zone.check",
+            reason: "reads measured points a program gives it, and changes nothing",
+        })
+    },
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
@@ -25,6 +31,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "assembly.clash_review.set",
             reason: "takes both parts and the decision as parameters",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "parameters.name_joint_value",
+            reason: "takes the joint and the name as parameters",
         })
     },
     || {

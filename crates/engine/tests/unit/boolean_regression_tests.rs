@@ -4253,6 +4253,131 @@ fn outer_top_fillet_after_the_inner_round_builds_one_closed_body() {
     assert!((got - want).abs() < 1e-6 * want, "volume {got}, want {want}");
 }
 
+/// #39425: a chamfer up each of the seven creases between the lobes of the same part. The crease
+/// runs on between the two rounds of the rim, which end level in the top face: the faces are
+/// tangent there, and no setback has an offset. Whether the angle came out as 180 degrees or a
+/// rounding less decided how the chamfer was built, and one of the seven was refused at every
+/// size from 0.001 mm on, with "the largest distance that fits is 0.0005 mm": one in 0.73.0, its
+/// neighbour across the part once the rounds' last digits changed (#40230).
+#[test]
+fn each_crease_between_the_lobes_takes_a_chamfer() {
+    // The creases by hand, from the sketch: neighbouring lobes are cones of 7 degrees about
+    // centres 2 h apart, of radius r0 at the bottom. A crease lies on the middle plane between
+    // two, at sqrt(r^2 - h^2) from the line of their centres.
+    let slope = 7_f64.to_radians().det_tan();
+    let (r0, h) = (27.950_849_719_f64, 12.127_419_187_f64);
+    let crease = |z: f64| {
+        let r = r0 + z * slope;
+        (r, (r * r - h * h).sqrt())
+    };
+    // A chamfer of d fills d^2 / 2 sin w across the crease, w the angle between the walls
+    // there. It is summed over the walls, up to where the 2 mm rounds begin.
+    let filled = |d: f64| {
+        let steps = 400_u32;
+        let dz = 98.0 / f64::from(steps);
+        (0..steps)
+            .map(|i| {
+                let (r, y) = crease((f64::from(i) + 0.5) * dz);
+                let cos_turn = ((y * y - h * h) / (r * r) + slope * slope) / (1.0 + slope * slope);
+                let rise = slope * r / y;
+                0.5 * d * d * (1.0 - cos_turn * cos_turn).sqrt() * (1.0 + rise * rise).sqrt() * dz
+            })
+            .sum::<f64>()
+    };
+    let centers = [
+        [25.0, 12.5],
+        [5.814_351_515_617_966, 27.339_409_584_934_916],
+        [-17.749_622_251_180_654, 21.591_686_130_091_66],
+        [-27.947_768_436_529_955, -0.415_017_370_841_283_65],
+        [-17.100_674_958_591_004, -22.109_204_326_719_187],
+        [6.623_575_553_364_954_5, -27.154_709_478_999_514],
+        [25.360_138_577_318_708, -11.752_164_538_466_58],
+    ];
+    let mut s = replay(include_str!("../../../../examples/regressions/fillet_outer_top_after_inner_round.json"));
+    let before = volume(&s, "Body1");
+    let mut chamfer = |lobe: usize, d: f64| {
+        let ([ax, ay], [bx, by]) = (centers[lobe], centers[(lobe + 1) % centers.len()]);
+        let (mx, my) = ((ax + bx) / 2.0, (ay + by) / 2.0);
+        // away from the part's axis, square to the line between the centres
+        let (dx, dy) = ((by - ay) / (2.0 * h), (ax - bx) / (2.0 * h));
+        let out = crease(48.0).1.copysign(mx * dx + my * dy);
+        let pick = json!([mx + out * dx, my + out * dy, 48.0]);
+        s.execute("solid.chamfer", &json!({"body": "Body1", "edges": [pick], "distance": d})).unwrap_or_else(|e| panic!("lobe {lobe}, {d} mm: {e}"));
+        let validity = s.model.state().body("Body1").unwrap().body.validity();
+        assert!(validity.is_empty(), "lobe {lobe}, {d} mm: {validity:?}");
+        let got = volume(&s, "Body1");
+        s.execute("edit.undo", &json!({})).unwrap();
+        got
+    };
+    // every crease, at the size the action matrix tries
+    let all: Vec<f64> = (0..centers.len()).map(|lobe| chamfer(lobe, 0.346)).collect();
+    for (lobe, got) in all.iter().enumerate() {
+        // the piece between the rounds is not in the hand volume: 2 of the 100 mm
+        let (added, by_hand) = (got - before, filled(0.346));
+        assert!((added - by_hand).abs() < 0.03 * by_hand, "lobe {lobe}: {added}, by hand {by_hand}");
+        // the seven are one shape turned
+        assert!((got - all[0]).abs() < 1e-6, "lobe {lobe}: {got}, the first {}", all[0]);
+    }
+    // the two that were refused, at each size 0.73.0 builds on the others
+    for lobe in [0, 5] {
+        for d in [0.0005, 0.001, 0.01, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0] {
+            let (added, by_hand) = (chamfer(lobe, d) - before, filled(d));
+            // the smallest add less than the volume's own rounding
+            let room = 0.03 * by_hand + 1e-5;
+            assert!((added - by_hand).abs() < room, "lobe {lobe}, {d} mm: {added}, by hand {by_hand}");
+        }
+    }
+}
+
+/// #39425: six lobes that widen by 1 degree, their top edges rounded 2.389, and a chamfer of 0.1195
+/// up the crease between two of the rounds. 0.73.0 and 0.74.0 build it. It was refused ("the largest
+/// distance that fits is 0.1173 mm") while a wall was read from beside the round instead of from its
+/// apex: the rounds differed in their last digits only, but the crease between them was traced with other
+/// stations. A wall of a real taper is read from its apex.
+#[test]
+fn a_chamfer_between_two_rounds_of_a_tapered_part_builds_as_before() {
+    let lobes = [
+        ([18.535012836163492, -69.06834690303788], [41.57711477637032, -56.94228047728713]),
+        ([41.78572510513953, -30.905068058993685], [42.80529450256521, -4.886989209308467]),
+        ([20.360712268976027, 8.312278844044215], [-1.6618202738050927, 22.204291267978668]),
+        ([-24.315012836163454, 9.3663469030379], [-47.3571147763703, -2.7597195227128566]),
+        ([-47.56572510513953, -28.79693194100631], [-48.58529450256521, -54.815010790691524]),
+        ([-26.14071226897603, -68.01427884404421], [-4.118179726194885, -81.90629126797865]),
+    ];
+    let height = 37.45324522268399;
+    let mut s = Session::default();
+    let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    run("sketch.create", json!({"plane": "XY", "name": "S"}));
+    for (i, (start, through)) in lobes.iter().enumerate() {
+        let end = lobes[(i + 1) % lobes.len()].0;
+        run("sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+    }
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"sketch": "S", "distance": height, "taper": "1 deg", "operation": "new", "body_name": "Body1"}));
+    // the middles of the six top edges
+    let rim = [
+        [43.37901012744491, -4.573559933795627, height],
+        [-1.6464001762491152, 22.857858211428972, height],
+        [-47.91541030369402, -2.419581854775398, height],
+        [-49.15901012744489, -55.12844006620435, height],
+        [-4.133599823750876, -82.5598582114289, height],
+        [42.135410303694044, -57.282418145224575, height],
+    ];
+    run("solid.fillet", json!({"edges": rim, "radius": 2.389}));
+    let before = volume(&s, "Body1");
+    let pick = json!([20.26646292216093, 8.157579750882519, 36.81682057736754]);
+    let chamfer = json!({"body": "Body1", "edges": [pick], "tangent_chain": false, "distance": 0.1195});
+    s.execute("solid.chamfer", &chamfer).unwrap();
+    let validity = s.model.state().body("Body1").unwrap().body.validity();
+    assert!(validity.is_empty(), "{validity:?}");
+    // By hand: the crease of two tori (circle radius 23.58, tube 2.389, centres 26.71 apart) is 4.161
+    // long, its walls 2.061 rad apart at the foot, 2.405 in the middle and pi at the top. One offset,
+    // the middle's, gives a triangle at each point of it, 0.02577 mm³ in all; below the foot the
+    // chamfer runs out of the walls within 0.605 mm, about a pyramid of 0.00306 mm³.
+    let (added, by_hand) = (volume(&s, "Body1") - before, 0.028_83);
+    assert!((added - by_hand).abs() < 0.05 * by_hand, "{added}, by hand {by_hand}");
+}
+
 /// A section of #15701: an arch (a seven-point fit spline) on the plane x = `x`, offset 1 mm to
 /// the side of `inside` with `chain: false`, which gives a fit spline of 97 points (the small arch)
 /// or 193 (the large ones), and closed with two short lines between the ends. `last` is the
@@ -8225,6 +8350,88 @@ fn a_whole_surface_trims_a_closed_revolved_surface() {
     assert!(state.body("Can").is_none() && sewn.is_closed(), "sewn closed");
     let volume = solidcraft_kernel::measure(&sewn.body).unwrap().volume;
     assert!((volume - 800.0 * PI).abs() < 800.0 * PI * 1e-9, "{volume}");
+}
+
+/// The ring of radii 10 and 20 and height 10 round Y, `Ring`, as a surface body that closes on
+/// itself: made in the design, and read from the STEP file of that one.
+fn closed_ring_drawn_and_read() -> (Session, Session) {
+    let mut drawn = crate::session();
+    let mut run = |cmd: &str, p: serde_json::Value| drawn.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    run("sketch.create", json!({"plane": "XY", "name": "P"}));
+    run("sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+    run("sketch.finish", json!({}));
+    run("surface.revolve", json!({"sketch": "P", "axis": "y", "body_name": "Ring"}));
+    let step = {
+        let state = drawn.model.state();
+        let ring = state.body("Ring").unwrap().exchange_body().unwrap();
+        solidcraft_kernel::step_export(&[ring.as_ref()], "SolidCraft").unwrap()
+    };
+    let mut read = Session::default();
+    // As a new STEP import is made: without the marker the closed shells are read as a solid, as 0.69.0 did.
+    let import = json!({"feature": {"type": "import", "name": "Ring", "file": "ring.step", "body_names": ["Ring"], "step": step, "closed_surface_models": true}});
+    read.execute("timeline.add", &import).unwrap();
+    (drawn, read)
+}
+
+/// `Ring` is a closed surface body of `area`, with no volume and no mass.
+fn assert_ring_is_a_closed_surface(s: &mut Session, area: f64, what: &str) {
+    {
+        let state = s.model.state();
+        let ring = state.body("Ring").unwrap();
+        assert!(ring.is_surface() && ring.is_closed_sheet() && !ring.is_closed(), "{what}: a closed surface body");
+    }
+    let m = s.execute("inspect.measure", &json!({"bodies": ["Ring"]})).unwrap();
+    let got = &m["bodies"][0];
+    assert!((got["area_mm2"].as_f64().unwrap() - area).abs() < area * 1e-9, "{what}: {got}");
+    assert_eq!(got["closed"].as_bool(), Some(false), "{what}: {got}");
+    assert!(got["volume_mm3"].is_null() && got["mass_g"].is_null(), "{what}: {got}");
+}
+
+/// Offset Face leaves a surface body that closes on itself a surface body, read from a STEP file
+/// as much as made in the design (#40402: the one read became a solid). The ring of radii 10 and
+/// 20 and height 10 has 2π·(10 + 20)·10 + 2·300π = 1200π of area, and 1320π with an end moved out
+/// by 2. It has no volume, before or after, nor when the design is opened again; Stitch still
+/// makes the solid of 300π·12 = 3600π.
+#[test]
+fn offset_face_leaves_an_imported_closed_surface_a_surface() {
+    use std::f64::consts::PI;
+    let (mut drawn, mut read) = closed_ring_drawn_and_read();
+    for (s, what) in [(&mut drawn, "made in the design"), (&mut read, "read from STEP")] {
+        assert_ring_is_a_closed_surface(s, 1200.0 * PI, what);
+        s.execute("solid.offset_face", &json!({"body": "Ring", "faces": [[15, 10, 0]], "distance": 2})).unwrap();
+        assert_ring_is_a_closed_surface(s, 1320.0 * PI, what);
+        let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_ring_is_a_closed_surface(&mut again, 1320.0 * PI, what);
+        s.execute("surface.stitch", &json!({"bodies": ["Ring"]})).unwrap();
+        assert!(s.model.state().body("Ring").unwrap().is_closed(), "{what}: stitched");
+        let volume = volume(s, "Ring");
+        assert!((volume - 3600.0 * PI).abs() < 3600.0 * PI * 1e-9, "{what}: {volume}");
+    }
+}
+
+/// Transform Face, Draft and Reverse Normal leave it a surface body too (#40402). Transform Face
+/// moves the end out by 2, to 1320π. Draft turns the outer wall by 2° about the end at y = 0, so
+/// the wall is a cone from radius 20 to r = 20 - 10·tan 2°: the bore 200π, the ends 300π and
+/// π(r² - 100), the wall π(20 + r)·10/cos 2°. Reverse Normal turns every face over and keeps the
+/// 1200π, which Measure gives though the record it leaves is inside out.
+#[test]
+fn face_edits_leave_an_imported_closed_surface_a_surface() {
+    use std::f64::consts::PI;
+    let (sin, cos) = 2f64.to_radians().det_sin_cos();
+    let r = 20.0 - 10.0 * sin / cos;
+    let drafted = PI * (200.0 + 300.0 + (r * r - 100.0) + (20.0 + r) * 10.0 / cos);
+    for (command, params, area) in [
+        ("solid.transform_face", json!({"body": "Ring", "face": [15, 10, 0], "translate": [0, 2, 0]}), 1320.0 * PI),
+        ("solid.draft", json!({"body": "Ring", "faces": [[20, 5, 0]], "angle": "2 deg", "neutral": "XZ"}), drafted),
+        ("surface.reverse_normal", json!({"body": "Ring"}), 1200.0 * PI),
+    ] {
+        let (mut drawn, mut read) = closed_ring_drawn_and_read();
+        for (s, what) in [(&mut drawn, "made in the design"), (&mut read, "read from STEP")] {
+            let what = format!("{command}, {what}");
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_ring_is_a_closed_surface(s, area, &what);
+        }
+    }
 }
 
 /// A mutual trim of three takes a closed surface too: the can, the flat square at z = -8 and an

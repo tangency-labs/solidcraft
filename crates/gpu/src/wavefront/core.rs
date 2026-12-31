@@ -633,7 +633,11 @@ impl Device {
         if self.available() { Ok(()) } else { Err("experimental Render v2 device is unavailable".into()) }
     }
 }
+mod empty_tiles;
+
 pub(super) struct Run {
+    empty_bounds: Option<empty_tiles::Bounds>,
+    empty_tile: bool,
     gpu: Arc<Device>,
     params: wgpu::Buffer,
     q0: wgpu::Buffer,
@@ -683,10 +687,16 @@ impl Run {
     ) -> Result<Self> {
         gpu.ensure_available()?;
         let device = &gpu.device;
+        let eligible = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_TILES").is_some_and(|v| v == "1")
+            && adaptive.is_none()
+            && caustic_data.is_none()
+            && geometry.iter().all(|t| t.optics_or_coat[3] == 0.0 && !t.passive_stage);
         let (geo, node) = match layout {
             Some((cache, eligible)) => cache.pack(geometry, eligible)?,
             None => pack(geometry)?,
         };
+        let empty_bounds = if eligible { empty_tiles::Bounds::root(&node) } else { None };
+        let empty_tile = empty_bounds.and_then(|b| b.empty(&camera, pixels)).is_some();
         let binding_limit = gpu.geometry_binding_limit();
         if geo.len() as u64 > binding_limit || node.len() as u64 > binding_limit {
             return Err("Penumbra geometry buffers exceed the device binding envelope".into());
@@ -870,6 +880,8 @@ impl Run {
             pixels,
             depth,
             adaptive,
+            empty_bounds,
+            empty_tile,
             sample: 0,
         })
     }
@@ -883,6 +895,7 @@ impl Run {
         encoder.clear_buffer(&self.film, 0, None);
         self.gpu.queue.write_buffer(&self.params, 0, camera);
         self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+        self.empty_tile = self.empty_bounds.and_then(|b| b.empty(camera, pixels)).is_some();
         self.pixels = pixels;
         self.sample = 0;
         Ok(())
@@ -894,6 +907,17 @@ impl Run {
         }
         self.gpu.ensure_available()
     }
+    // Keep the first pass, the regular cancellation points and the final
+    // readback. A primary miss adds zero to all four premultiplied channels.
+    pub(super) fn tile_pass(&mut self) -> Result<()> {
+        if self.sample == 0 || !self.empty_tile {
+            return self.pass();
+        }
+        self.gpu.ensure_available()?;
+        self.sample += 1;
+        Ok(())
+    }
+
     pub(super) fn pass(&mut self) -> Result<()> {
         self.gpu.ensure_available()?;
         let block_count = self.pixels.div_ceil(64);

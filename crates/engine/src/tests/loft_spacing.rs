@@ -262,3 +262,54 @@ fn a_railed_loft_saved_by_0_71_0_says_it_came_out_differently() {
     let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
     assert!(rebuilt >= minimum && rebuilt <= maximum, "rebuilt volume {rebuilt} outside [{minimum}, {maximum}]");
 }
+
+/// `loft-quarter-turn-half-disc-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run
+/// --save`): a half disc of radius 4 on a block 6 by 8, its flat side 40 from the z axis, lofted
+/// to itself a quarter turn round the axis. The release joined the arc to the block's back. It
+/// opens as saved, says that the loft came out differently, and Undo shows the sides joined to
+/// their own.
+///
+/// A point at the distance `r` from the axis sweeps a triangle of area `r²/2`, so the volume is
+/// the section's first moment about the axis: `48 (40 − 3)` for the block and
+/// `8π (40 + 16/(3π))` for the half disc.
+#[test]
+fn a_quarter_turn_loft_saved_by_0_75_0_is_said_and_made_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-quarter-turn-half-disc-0.75.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 931.8711).abs() < 1e-3, "as 0.75.0 saved it: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Elbow came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.75.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let expected = 48.0 * 37.0 + 8.0 * PI * 40.0 + 128.0 / 3.0;
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - expected).abs() < 1e-4, "{rebuilt} against {expected}");
+}
+
+/// `loft-rails-pass-each-other-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`):
+/// two squares of 20, 40 apart, one guide rail up a corner and the other from the next corner to
+/// beyond the first. Two thirds of the way up both guide the same point of the section, whose scale
+/// has no value there; the release stepped past that height and made a solid of 306,521.936 mm³, where
+/// the plain loft has 16,000. It opens as saved, the loft says why it is refused, and the
+/// solid stays until Undo shows the rebuild.
+#[test]
+fn a_loft_whose_rails_pass_each_other_saved_by_0_75_0_reopens_to_its_refusal() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-pass-each-other-0.75.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let error = |s: &Session| {
+        let id = s.doc.find_feature("Loft1").unwrap().id;
+        s.model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone())
+    };
+    let refused = |e: Option<String>| e.is_some_and(|e| e.contains("guide rails pass each other round the sections between sections 1 and 2"));
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(error(&s), None, "0.75.0 built it");
+    let saved = volume(&mut s);
+    assert!((saved - 306_521.936).abs() < 1e-2, "shown as 0.75.0 saved it: {saved}");
+    s.settle_recheck(true);
+    assert!(refused(error(&s)), "{:?}", error(&s));
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(refused(error(&s)), "{:?}", error(&s));
+}

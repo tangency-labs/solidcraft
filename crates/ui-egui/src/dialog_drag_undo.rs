@@ -22,7 +22,7 @@ const KEPT: usize = 64;
 /// A dialog's values that a handle drag or a pick can change: its kind's fields, the parameters it
 /// keeps beside them (a spline fillet's radii and knots), and its picks.
 #[derive(Clone, Debug)]
-struct Values {
+pub(crate) struct Values {
     kind: Kind,
     extra: serde_json::Map<String, serde_json::Value>,
     inputs: Vec<SelInput>,
@@ -42,7 +42,7 @@ struct Values {
 }
 
 impl Values {
-    fn of(d: &Dialog) -> Self {
+    pub(crate) fn of(d: &Dialog) -> Self {
         Values {
             kind: d.kind.clone(),
             extra: d.extra.clone(),
@@ -78,6 +78,9 @@ impl Values {
 /// saved or sent with a command.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DragUndo {
+    /// One draft snapshot across all Live previews of an agent edit.
+    live: Option<Values>,
+    live_committed: bool,
     /// The values when the primary button went down, while that press lasts.
     pressed: Option<Values>,
     /// A handle was dragged since that press.
@@ -92,8 +95,35 @@ pub(crate) struct DragUndo {
 }
 
 impl DragUndo {
+    pub(crate) fn intent(&mut self, before: Values, phase: Option<crate::ui_intent::Phase>, previewing: bool) {
+        use crate::ui_intent::Phase;
+        match phase {
+            Some(Phase::Live) => {
+                self.live.get_or_insert(before);
+                return;
+            }
+            Some(Phase::Commit) => {
+                self.live.get_or_insert(before);
+                self.live_committed = true;
+            }
+            Some(Phase::Cancel) => {}
+            None => return,
+        }
+        // Overlapping previews share a draft. Record its undo step once every
+        // preview has committed or restored its own field.
+        if !previewing {
+            let committed = std::mem::take(&mut self.live_committed);
+            if let Some(original) = self.live.take()
+                && committed
+            {
+                self.keep(original);
+            }
+        }
+    }
     /// Forget every drag and pick, the one under a press that still lasts too.
     fn forget(&mut self) {
+        self.live = None;
+        self.live_committed = false;
         self.undo.clear();
         self.redo.clear();
         self.pressed = None;

@@ -518,6 +518,15 @@ pub fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool
     ok
 }
 
+/// The message of [`scope_targets`]'s refusal.
+const NO_SHOWN_BODY: &str = "dialog.no_shown_body_show_one";
+
+/// Whether `error` is [`scope_targets`]'s refusal: every body is hidden, so there is nothing to
+/// change.
+pub fn no_shown_body(error: &str) -> bool {
+    error == solidcraft_ui_text::tr_by_id(NO_SHOWN_BODY)
+}
+
 /// The shown bodies as the `targets` of a new Emboss or Deboss that names none, when some bodies
 /// are hidden: a hidden body is left alone. With none shown, it has nothing to change. An edit
 /// keeps what it was saved with. Every other window with an operation names its bodies in
@@ -537,7 +546,7 @@ pub fn scope_targets(app: &SolveApp, d: &Dialog, cmds: &mut [(String, Value)]) -
             continue;
         }
         if shown.is_empty() {
-            return Err(solidcraft_ui_text::tr_by_id("dialog.no_shown_body_show_one").to_string());
+            return Err(solidcraft_ui_text::tr_by_id(NO_SHOWN_BODY).to_string());
         }
         if let Some(map) = p.as_object_mut() {
             map.insert("targets".into(), Value::from(shown.clone()));

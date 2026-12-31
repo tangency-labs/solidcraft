@@ -363,7 +363,9 @@ pub fn pcurves(
 /// gives it): where two uses meet at a pole, the periodic parameter's jump there is free, and
 /// the loop takes the jumps whose extent in that parameter is nearest the box's. Two meridians
 /// a three-quarter turn apart bound a quarter of a sphere or three quarters of it; the loop alone
-/// can't tell which, the box can.
+/// can't tell which, the box can. A box as wide as the whole period can't either, as a face has
+/// after its surface is made a spline: there the loop takes the jumps that turn it
+/// counter-clockwise and keep it within one period.
 pub fn pcurves_within(
     surface_record: &Surface,
     loops: &[Vec<EdgeUse<'_>>],
@@ -2176,7 +2178,8 @@ impl On {
                     .face
                     .and_then(|f| f.get(d).copied())
                     .map(|[a, b]| (b - a).abs());
-                let misfit = |extra: &[f64]| -> u64 {
+                let steps = |x: f64| (x / period * 1e6).round() as u64;
+                let from_box = |extra: &[f64]| -> u64 {
                     let Some(width) = width else { return 0 };
                     let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
                     for ((c, _), s) in uses.iter().zip(extra) {
@@ -2190,8 +2193,31 @@ impl On {
                     if b < a {
                         0
                     } else {
-                        ((b - a - width).abs() / period * 1e6).round() as u64
+                        steps((b - a - width).abs())
                     }
+                };
+                // A box as wide as the whole period holds every loop on the surface: it is the
+                // surface's own (a scale that makes a ball's face a spline leaves it that box),
+                // and says nothing of how wide the face is. There a loop misfits only by what
+                // it runs past one period. Measured against the box's width, a face of less
+                // than half a turn between two poles came out one period too wide (#42759).
+                // By the curves, not their control points, which can lie past the period though
+                // the curve does not.
+                let whole = width.is_some_and(|w| steps(period - w) == 0);
+                let extents: Vec<[f64; 2]> = if whole {
+                    (uses.iter())
+                        .map(|(c, _)| curve_extent(c, d, 1e-7 * period))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let misfit = |extra: &[f64]| -> u64 {
+                    if !whole {
+                        return from_box(extra);
+                    }
+                    let [a, b] = (extents.iter().zip(extra))
+                        .fold(EMPTY, |[a, b], ([x, y], s)| [a.min(x + s), b.max(y + s)]);
+                    steps((b - a - period).max(0.0))
                 };
                 // the best with no move beside the pole, and the best with one
                 let mut best: [Option<Placed>; 2] = [None, None];
@@ -2215,7 +2241,7 @@ impl On {
                     }
                     let right = area(uses, &extra, d) > flat;
                     let fit = misfit(&extra);
-                    if halfway && (width.is_none() || fit > 0) {
+                    if halfway && (width.is_none() || from_box(&extra) > 0) {
                         continue;
                     }
                     let [kept, turned] = &mut best;

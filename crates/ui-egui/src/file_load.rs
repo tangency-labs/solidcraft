@@ -3778,7 +3778,9 @@ mod tests {
             let browse = crate::scenario::handle_at("plugin_dialog:browse:library").expect("Browse has its own handle");
             assert_ne!(editor, browse);
             h.step(&json!({"click":{"handle":"plugin_dialog:field:library"}})).unwrap();
-            h.step(&json!({"text":library.to_string_lossy()})).unwrap();
+            // Typed in the window: only the person picks the folder a run may read.
+            h.frame_with(vec![egui::Event::Text(library.to_string_lossy().into_owned())]);
+            h.frames(2);
             let id = h.app.plugin_menu.dialogs.last().unwrap().id;
             choose_file(&mut h.app);
             // Keep file execution queued while inspecting the exact request the form submits.

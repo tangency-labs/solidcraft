@@ -208,6 +208,23 @@ mod tests {
     }
 
     #[test]
+    fn curve_pick_outlines_beside_are_bounded_and_ignored_on_other_kinds() {
+        let read = |pick: &Value| {
+            crate::format::validate_profile_selection(&pick.to_string()).is_ok() && serde_json::from_value::<ProfileSel>(pick.clone()).is_ok()
+        };
+        let pick = |beside: Value| json!({"type":"curves","loops":[["l1","l2"],["c1"]],"beside":beside});
+        assert!(read(&pick(json!([["c2"], ["l3", "l4"], ["c3"]]))));
+        assert!(read(&json!({"type":"indices","indices":[0],"beside":[["c2"]]})));
+        let outlines = |count: usize| (0..count).map(|k| vec![format!("o{k}")]).collect::<Vec<_>>();
+        assert!(read(&pick(json!(outlines(1024)))));
+        assert!(!read(&pick(json!(outlines(1025)))));
+        assert!(!read(&pick(json!([(0..513).map(|k| format!("o{k}")).collect::<Vec<_>>()]))));
+        assert!(!read(&pick(json!([[]]))));
+        assert!(!read(&pick(json!([[1]]))));
+        assert!(!read(&pick(json!("c2"))));
+    }
+
+    #[test]
     fn sided_profile_picks_bound_nonempty_lists_and_total_curve_entries() {
         let valid = |pick: Value| validate_raw(&json!({"features":[{"type":"extrude","profiles":pick}]})).is_ok();
         // An empty curves pick had no side data and remains readable.

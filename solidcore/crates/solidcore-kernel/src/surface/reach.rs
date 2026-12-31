@@ -8,7 +8,8 @@
 //! on by itself; a bounded one (a B-spline's knot box) does not, so its cut stops at its edge.
 //!
 //! - **Which sides:** those whose iso-curve meets what is cut off its rim, asked of the B-rep
-//!   ([`crate::query::tool_reach::sides_meeting`]): this module is the surface half, given
+//!   ([`crate::query::tool_reach::sides_meeting`]), and those that end on the rim where the cut parts
+//!   nothing ([`crate::query::tool_reach::sides_to_continue`]): this module is the surface half, given
 //!   the sides.
 //! - **How** ([`continued_across`]): each such side by the kernel's one extension, Ruled
 //!   ([`Surface::extended_sides`] with [`Continuity::Ruled`]): every row runs on straight along

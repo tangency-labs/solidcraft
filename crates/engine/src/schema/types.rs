@@ -990,9 +990,9 @@ keyword_param!(
     /// `solid.rib`'s and `solid.web`'s `direction`.
     RibDirectionParam,
     "direction",
-    &["in_plane", "plane", "normal"],
-    "in_plane or normal",
-    "Which way the wall grows from the curves: in_plane (the default; plane is an alias), across the sketch plane, or normal, along the sketch plane's normal. Matching ignores case."
+    &["in_plane", "plane", "normal", "custom"],
+    "in_plane, normal or custom",
+    "Which way the wall grows: in_plane (the default; plane is an alias), normal to the sketch, or custom along the given growth vector or reference. Matching ignores case."
 );
 keyword_param!(
     /// Operation for a rib or web.

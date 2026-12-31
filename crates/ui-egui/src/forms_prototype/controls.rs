@@ -1142,10 +1142,24 @@ mod tests {
         assert!(app.forms_prototype.elements.is_empty() && app.forms_prototype.selected.is_empty());
         let cage = &app.session.forms_prototype.as_ref().unwrap().cage;
         assert_eq!((cage.points.len(), cage.faces.len()), (8, 6), "{:?}", app.status);
-        app.run("form.prototype.refine", json!({"faces":[0],"counts":[2,2]})).unwrap();
-        app.forms_prototype.elements.insert(Element::Vertex(0));
+        // On a refined Form both buttons work too: a seam that Insert Edge added goes by its edge, and by its
+        // two ends, and gives the face back.
+        app.run("form.prototype.insert_edge", json!({"face":0,"axis":0})).unwrap();
+        let faces = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().logical.faces.iter().filter(|face| !face.is_empty()).count();
+        assert_eq!(faces(&app), 7);
+        let seam = app.session.forms_prototype.as_ref().unwrap().hierarchy.as_ref().unwrap().seam_endpoints(0, 0).unwrap();
+        app.forms_prototype.elements.insert(Element::Edge([seam[0].min(seam[1]), seam[0].max(seam[1])]));
         selection::sync(&mut app);
-        assert_eq!(tool_panel::topology_unavailable(&app, "delete_points"), Some("forms.prototype.base_tool_required"));
+        assert_eq!(reasons(&app), [None, points]);
+        click_topology(&mut app, &ctx, "delete_edges");
+        assert_eq!(faces(&app), 6, "{:?}", app.status);
+        app.run("form.prototype.undo", json!({})).unwrap();
+        assert_eq!(faces(&app), 7);
+        app.forms_prototype.elements.extend(seam.map(Element::Vertex));
+        selection::sync(&mut app);
+        assert_eq!(reasons(&app), [edges, None]);
+        click_topology(&mut app, &ctx, "delete_points");
+        assert_eq!(faces(&app), 6, "{:?}", app.status);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

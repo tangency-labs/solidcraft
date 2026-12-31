@@ -351,6 +351,9 @@ impl Brep {
             if !options.align_circle_seams {
                 call["align_circle_seams"] = json!(false);
             }
+            if options.turns_matched {
+                call["turns_matched"] = json!(true);
+            }
             call
         });
         r

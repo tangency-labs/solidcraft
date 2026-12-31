@@ -921,8 +921,9 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
-  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. The same happens when
-  the edit lands while SolidCraft is still saving: the other version stays in place.
+  Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**. SolidCraft
+  checks once more right before it replaces the file, so it also asks when the edit lands while it
+  is still saving. An edit that lands after that last check isn't noticed.
 
 Scripts, the CLI and the control channel never get these questions. `doc.open` opens the design
 and reports `open_elsewhere` in its result (`read_only: true` opens it read-only; a file that is

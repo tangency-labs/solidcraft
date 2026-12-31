@@ -443,8 +443,9 @@ pub fn run() -> ExitCode {
         kernel_flags.fallback.as_deref(),
     );
     // Designs that hold STEP files open from the converted imports this build kept (the rig's
-    // cases read every file themselves).
-    if args.first().map(String::as_str) != Some("kernel-cases") {
+    // cases read every file themselves). `thumbnail` opens no design, and a file browser runs it
+    // for every file of a folder, so it doesn't go through the kept imports either.
+    if !matches!(args.first().map(String::as_str), Some("kernel-cases" | "thumbnail")) {
         solidcraft_engine::use_step_import_store();
     }
     // `--profile` / `--profile-out` (run, eval, bench-open) or SOLIDCRAFT_PROFILE (any command):

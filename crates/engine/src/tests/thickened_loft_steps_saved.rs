@@ -1,7 +1,8 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
 //! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). A thicken that
 //! 0.69.0 refused, in a design it saved (#38064). And a thicken of stitched sheets that 0.70.0
-//! built short of a wall (#37023), or 0.74.0 short of a floor (#41938).
+//! built short of a wall (#37023), 0.72.0 with a wall inside out (#39232), or 0.74.0 short of a
+//! floor (#41938).
 
 use super::*;
 
@@ -100,12 +101,32 @@ fn a_thicken_of_four_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every_
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// Two flat sheets, 10 x 10 and 15 x 10, that face different ways across a seam left open by
+/// 0.0001 mm, thickened by 1. 0.72.0 saved `150 - 100 = 50` mm³ for the 250 the two walls hold.
+/// Opened, the body is shown as saved, the rebuild says it came out differently and keeps it, and
+/// Undo shows both walls.
+#[test]
+fn a_thicken_across_an_open_seam_saved_by_0_72_0_opens_as_saved_and_undo_shows_both_walls() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-across-an-open-seam-0.72.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 50.0) < 1e-6, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 50.0) < 1e-6, "{kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!(rel(now, 250.0) < 1e-6, "{now}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
 /// Two 50 × 50 floors beside each other, a 20 high wall up from each long free edge of the second,
 /// stitched and thickened by 2 half each way (#41938). 0.74.0 saved the second floor and its walls,
 /// (50 + 2 · 20) · 50 · 2 = 9000, and left the first floor's 5000 out. Opened, the body is shown as
-/// saved, and the recheck says that this version can't rebuild it, and why, and keeps it. The same
-/// floor with its walls, without the other one, is whole in 0.74.0: it opens and rebuilds with
-/// nothing said.
+/// saved, the rebuild says it came out differently and keeps it, and Undo shows both floors,
+/// 14000. The same floor with its walls, without the other one, is whole in 0.74.0: it opens and
+/// rebuilds with nothing said.
 #[test]
 fn a_thicken_saved_by_0_74_0_without_one_floor_says_so_and_a_whole_one_rebuilds() {
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
@@ -113,12 +134,16 @@ fn a_thicken_saved_by_0_74_0_without_one_floor_says_so_and_a_whole_one_rebuilds(
         let mut opened = open(file);
         assert!(rel(volume(&mut opened), 9000.0) < 1e-9, "{file}");
         let said = opened.settle_recheck(true).join(" ");
-        if whole {
-            assert!(said.is_empty() && opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
-        } else {
-            assert!(said.contains("can't be rebuilt in this version") && said.contains("missing the part of the sheet"), "{said}");
-        }
         assert!(rel(volume(&mut opened), 9000.0) < 1e-9, "{file}, kept as saved");
+        if whole {
+            assert!(said.is_empty(), "{said}");
+        } else {
+            assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+            run(&mut opened, "edit.undo", json!({}));
+            let now = volume(&mut opened);
+            assert!(rel(now, 14000.0) < 1e-9, "{now}");
+        }
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
     }
 }
 

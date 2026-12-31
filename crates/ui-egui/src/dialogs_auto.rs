@@ -11,8 +11,8 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face, selection,
-    takes_as_axis,
+    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, finished_sketch_pick, fits, one_line_angle_plane,
+    planar_face, selection, takes_as_axis,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -178,7 +178,14 @@ pub(super) fn candidate(s: &Session, h: &Hit) -> Option<Sel> {
 /// The tool's window, with the selection as its first picks.
 pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let tool = solidcraft_engine::find_command(tool)?.id;
-    let picks: Vec<Sel> = app.session.selected_items().unwrap_or_default().into_iter().filter(|sel| fits(PICKS, sel)).take(MAX).collect();
+    // No method of Axis takes a curve that isn't straight, so a selected circle is no pick for it.
+    let sketch_picks = if tool == "construct.axis" { PICKS & !CURVES } else { PICKS };
+    let selected = app.session.selected_items().unwrap_or_default();
+    let picks: Vec<Sel> = selected
+        .into_iter()
+        .filter_map(|sel| if fits(PICKS, &sel) { Some(sel) } else { finished_sketch_pick(&app.session, sketch_picks, &sel) })
+        .take(MAX)
+        .collect();
     Some(choose(app, tool, picks, None))
 }
 

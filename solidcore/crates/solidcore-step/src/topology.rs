@@ -73,8 +73,9 @@ pub const MAX_FIT_TOLERANCE: f64 = 1.0;
 pub const MAX_FACES: usize = 500_000;
 /// Most edges in one loop, and in all of one face's loops.
 pub const MAX_LOOP: usize = 100_000;
-/// Most bounds of one face.
-pub const MAX_BOUNDS: usize = 10_000;
+/// Most bounds of one face: as many as it may have edges, so a perforated plate is held to the one
+/// limit (#8873).
+pub const MAX_BOUNDS: usize = MAX_LOOP;
 /// Most faces read in one file, counting a shell again for each solid that uses it.
 pub const MAX_FILE_FACES: usize = 5_000_000;
 /// Most solid items read from one file.
@@ -532,6 +533,21 @@ pub fn named_face(message: &str) -> Option<u64> {
         let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
         rest.get(..digits)?.parse().ok()
     })
+}
+
+/// The faces of solid `item` with more than `most` bounds, each with how many it has; nothing is
+/// read but the lists of the faces and of their bounds.
+pub fn faces_with_more_bounds(ex: &Exchange, item: u64, most: usize) -> Vec<(u64, usize)> {
+    let bounds_of = |face: u64| {
+        let e = ex.get(face)?;
+        // An oriented face is the face it turns over.
+        let (id, e) =
+            if e.name() == "ORIENTED_FACE" { e.params().get(2).and_then(Param::as_ref_id).and_then(|f| Some((f, ex.get(f)?)))? } else { (face, e) };
+        Some((id, e.params().get(1).and_then(Param::as_list)?.len()))
+    };
+    let Ok((shells, _)) = item_shells(ex, item) else { return Vec::new() };
+    let faces = shells.into_iter().filter_map(|s| shell_faces(ex, s).ok()).flat_map(|(faces, _)| faces);
+    faces.filter_map(bounds_of).filter(|(_, bounds)| *bounds > most).collect()
 }
 
 /// The base tolerance of a context.

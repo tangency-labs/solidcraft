@@ -13,10 +13,11 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
 
     let from = Plane::XY.offset(9.);
     let to = Plane::new(Vec3::new(-2., 3., 1.), Vec3::new(0.8, 0., 0.6), Vec3::Y).unwrap();
-    for (control, periodic, rational) in [(false, false, false), (false, true, false), (true, false, false), (true, false, true)] {
+    for (control, periodic, rational) in [(false, false, false), (false, true, false), (true, false, false), (true, false, true), (true, true, false)]
+    {
         let mut sketch = Sketch::default();
         let mut points: Vec<Vec2> = [[0., 0.], [5., 18.], [25., -5.], [40., 9.], [50., 1.]].into_iter().map(|[x, y]| Vec2::new(x, y)).collect();
-        if periodic {
+        if periodic && !control {
             points.push(points[0]);
         }
         let pts = points.iter().map(|p| sketch.add_point(*p, None).unwrap()).collect();
@@ -39,7 +40,7 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
                     let [p0, p1, p2, p3] = spans[span];
                     Seg2::Cubic { p0, p1, p2, p3 }.point_at((u / chords[span]).clamp(0., 1.))
                 } else {
-                    solidcraft_sketch::spline_point_mode(&points, control, 3, false, nurbs.as_ref(), t)
+                    solidcraft_sketch::spline_point_mode(&points, control, 3, periodic, nurbs.as_ref(), t)
                 }
             })
             .map(|p| to.to_local(from.to_world(p)))
@@ -48,6 +49,7 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
         let report = solidcraft_sketch::solve(&mut sketch);
         let mut state = ModelState::default();
         state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+            guessed_side_names: false,
             feature: 1,
             name: "Source".into(),
             plane: from,
@@ -72,7 +74,8 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
         let ci = projected.link_curves(&link)[0];
         assert!(projected.reverse_spline(ci).is_err(), "linked curves follow their source");
         projected.break_link(&link).unwrap();
-        for reversed in [false, true, false] {
+        let directions: &[bool] = if control && periodic { &[false] } else { &[false, true, false] };
+        for &reversed in directions {
             if reversed {
                 projected.reverse_spline(ci).unwrap();
             }
@@ -100,6 +103,54 @@ fn tilted_spline_projection_keeps_one_exact_curve() {
             }
         }
     }
+}
+
+#[test]
+fn edge_on_closed_control_spline_projects_to_its_true_extent() {
+    use solidcraft_sketch::{CurveKind, LinkGeom};
+
+    let from = Plane::XY;
+    let to = Plane::XZ;
+    let mut sketch = Sketch::default();
+    let points: Vec<Vec2> =
+        [[20., 0.], [14., 9.], [-3., 12.], [-20., 0.], [-14., -9.], [3., -12.]].into_iter().map(|[x, y]| Vec2::new(x, y)).collect();
+    let pts = points.iter().map(|p| sketch.add_point(*p, None).unwrap()).collect();
+    let ci = sketch
+        .add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, Some("source"))
+        .unwrap();
+    let poly = sketch.polyline(ci);
+    let min_x = poly.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let max_x = poly.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let report = solidcraft_sketch::solve(&mut sketch);
+    let mut state = ModelState::default();
+    state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+        feature: 1,
+        name: "Source".into(),
+        plane: from,
+        sketch,
+        report,
+        profiles: Vec::new(),
+        profiles_3d: Vec::new(),
+        ends: Default::default(),
+        guessed_side_names: false,
+    }));
+    let resolved = crate::project::resolve(
+        &Document::default(),
+        &BTreeMap::new(),
+        &state,
+        &to,
+        LinkKind::Project,
+        &LinkSource::SketchCurve { sketch: 1, curve: "source".into() },
+    )
+    .unwrap();
+    let [LinkGeom::Line(a, b)] = resolved.geom.as_slice() else {
+        panic!("edge-on closed control spline should project to one line: {:?}", resolved.geom);
+    };
+    assert!(a.y.abs() < 1e-9 && b.y.abs() < 1e-9, "line lies on z = 0: {a:?} -> {b:?}");
+    let lo = a.x.min(b.x);
+    let hi = a.x.max(b.x);
+    assert!((lo - min_x).abs() < 1e-2 && (hi - max_x).abs() < 1e-2, "extent [{lo}, {hi}] should match curve [{min_x}, {max_x}]");
+    assert!(lo > -19.5 && hi < 19.5, "true curve extent stays strictly inside control polygon [-20, 20]: [{lo}, {hi}]");
 }
 
 #[test]
@@ -134,6 +185,7 @@ fn projecting_a_fit_spline_keeps_edited_tangent_handles_on_parallel_and_tilted_p
             let expected = solidcraft_sketch::fit_beziers_with_handles(&points, &handles, periodic).unwrap();
             let mut state = ModelState::default();
             state.sketches.push(Arc::new(crate::eval::SolvedSketch {
+                guessed_side_names: false,
                 feature: 1,
                 name: "Source".into(),
                 plane: from,

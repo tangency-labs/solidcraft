@@ -8,8 +8,10 @@
 //! ([`solidcore_ops::Body`]). [`check`] fails with "not supported yet" while a test it reaches is
 //! unported in solidcore.
 
-use solidcore_ops::PointLocation;
+use std::borrow::Borrow;
+
 use solidcore_ops::check::ValidityScope;
+use solidcore_ops::{BodyQueries, PointLocation};
 
 use super::Body;
 use super::call::{ops_as, ops_on, ops_once};
@@ -163,10 +165,17 @@ pub(crate) fn curve_face_side_gap_bound(
 /// (`solidcore_ops::measure::locate_points`), which runs on a private copy when a solve needs one:
 /// upstream's `const` method may add UV trim curves to the body.
 pub(crate) fn classify_point(body: &Body, p: [f64; 3]) -> Result<PointClass> {
+    classify_next(&mut BodyQueries::new(body), body, p)
+}
+
+/// [`classify_point`] of `queries`' body, `body`, through the classification `queries` keeps from
+/// the points before.
+pub(crate) fn classify_next<B: Borrow<Body>>(queries: &mut BodyQueries<B>, body: &Body, p: [f64; 3]) -> Result<PointClass> {
     if !finite(&p) {
         return Err(Error::Argument);
     }
-    classify_points(body, &[p])?.pop().unwrap_or(Err(Error::Rejected { operation: OP, reason: "no answer for the point" }))
+    let located = ops_on("classify_points", &[("brep", body)], || queries.locate_point(p))?;
+    placed(located)
 }
 
 /// [`classify_point`] for each of `points`, through one classification of the body
@@ -178,7 +187,12 @@ pub(crate) fn classify_points(body: &Body, points: &[[f64; 3]]) -> Result<Vec<Re
         return Ok(points.iter().map(|_| Err(Error::Argument)).collect());
     }
     let located = ops_on("classify_points", &[("brep", body)], || body.locate_points(points))?;
-    Ok(located.into_iter().map(|l| point_class(l.map_err(|e| super::blend::refused("classify_point", e, None)))).collect())
+    Ok(located.into_iter().map(placed).collect())
+}
+
+/// A point's class from its location, or its own error.
+fn placed(l: solidcore_ops::Result<PointLocation>) -> Result<PointClass> {
+    point_class(l.map_err(|e| super::blend::refused("classify_point", e, None)))
 }
 
 /// [`classify_point`]'s class of a point the modelling layer placed. A region the kernel is unsure

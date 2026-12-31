@@ -1,0 +1,1 @@
+split: a part that closes to nothing at an edge (a skin leaving a wall tangentially) comes out the right way round, not inside out (#41734)

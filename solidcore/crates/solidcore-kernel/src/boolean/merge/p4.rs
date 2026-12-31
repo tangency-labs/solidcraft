@@ -77,7 +77,9 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
-use crate::boolean::wall_strips::{is_cylinder_wall, outside_sliver, strip_witness};
+use crate::boolean::wall_strips::{
+    is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
+};
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
@@ -337,6 +339,10 @@ pub trait ManifoldIntersector {
     fn edge_mate(&self, edge: EdgeId) -> Option<EdgeId>;
     /// `GetOtherMate` for a primary face.
     fn face_mate(&self, face: FaceId) -> Option<FaceId>;
+    /// Primary-operand mate of an other-operand edge, if related.
+    fn other_edge_mate(&self, _edge: EdgeId) -> Option<EdgeId> {
+        None
+    }
     /// Primary-operand mate of an other-operand face, if related.
     fn other_face_mate(&self, _face: FaceId) -> Option<FaceId> {
         None
@@ -1974,6 +1980,65 @@ fn classify_edge_faces(
         {
             continue;
         }
+        // Not upstream (#40612): the sector at an edge that stands off the other face's plane can
+        // put each of two faces that touch along a strip thinner than the intersection tolerance
+        // (`touching_strip`) on the wrong side of the other. It can also be right, where the
+        // planes cross, so such a pair is noted, and an operation that fails is done again with
+        // the two decided here together, as coincident (`ContactReadings::one_patch`).
+        if !source_marked
+            && matches!(
+                operation,
+                BooleanOperation::Union
+                    | BooleanOperation::Difference
+                    | BooleanOperation::Intersection
+            )
+        {
+            let pair = if reverse {
+                let mated = |e| intersector.other_edge_mate(e);
+                touching_strip(kernels.other(), other, source_face, primary, edge_id, mated)?
+                    .map(|(pf, same)| (pf, source_face, same))
+            } else {
+                let mated = |e| intersector.edge_mate(e);
+                touching_strip(
+                    kernels.primary,
+                    primary,
+                    source_face,
+                    other,
+                    other_edge,
+                    mated,
+                )?
+                .map(|(of, same)| (source_face, of, same))
+            };
+            let undecided = |&(pf, of, _): &(FaceId, FaceId, bool)| {
+                let (pf, of) = (Entity::Face(pf), Entity::Face(of));
+                !state.primary_marks.is_marked(kernels.primary, pf, marks.0)
+                    && !state.other_marks.is_marked(kernels.other(), of, marks.1)
+            };
+            let pair = pair
+                .filter(undecided)
+                .filter(|_| kernels.primary.contact_readings().takes_one_patch());
+            if let Some((pf, of, same_side)) = pair {
+                intersector.relate_faces(primary, pf, other, of)?;
+                state
+                    .primary_marks
+                    .mark(kernels.primary, Entity::Face(pf), marks.0);
+                state
+                    .other_marks
+                    .mark(kernels.other(), Entity::Face(of), marks.1);
+                match coincident_keep(operation, same_side, false, None) {
+                    Some(true) => {
+                        faces.keep.push(pf);
+                        faces.other_keep.push(of);
+                    }
+                    Some(false) => {
+                        faces.delete.push(pf);
+                        faces.other_delete.push(of);
+                    }
+                    None => {}
+                }
+                continue;
+            }
+        }
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle
         // of about the strip's width over the radius, and the radial sector, stepped off the
@@ -2862,7 +2927,7 @@ fn leaving_nothing<T>(
 /// How far from the other operand's boundary a point has to lie to show that a piece was put on
 /// the wrong side of a cut whose intersection loop is closed. A sliver thinner than this, left on
 /// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
-const LOST_PIECE_DEPTH: f64 = 5e-4;
+pub const LOST_PIECE_DEPTH: f64 = 5e-4;
 
 /// A class the clear edges of a face set refute ([`clear_edges_disagree`]).
 struct Refuted {

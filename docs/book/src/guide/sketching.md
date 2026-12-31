@@ -787,6 +787,13 @@ in one step. While you type, the dimension text follows the cursor, and Enter pl
 it there (or in its default place if you haven't moved the cursor) as one undo step. Esc
 cancels the dimension.
 
+For a turned part, press **D**, click the profile line and the sketch axis, then type
+`1:10` and press **Enter**. The ratio gives the change in **diameter** over the distance
+along the axis. Over 100 mm the radius changes by 5 mm. Change the run to 120 mm and
+the radius changes by 6 mm. Double-click the ratio and type `-1:10` to reverse the taper.
+A positive ratio turns counterclockwise from the axis. With two ordinary lines,
+pick the reference line first.
+
 The first length dimension of a sketch with nothing sized yet scales the drawing it measures
 to its value, so the shape stays as drawn; separate shapes that nothing joins keep their
 size. To have the first dimension size only what it measures, turn off **The first dimension

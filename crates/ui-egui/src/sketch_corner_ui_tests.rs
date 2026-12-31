@@ -622,6 +622,50 @@ fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
     let (at, into) = handle(&mut h, ["a", "b"]).expect("the corner of two lines");
     assert!(at.dist(Vec3::new(20.0, 0.0, 0.0)) < 1e-6 && into.x < -0.7 && into.y > 0.7, "{at:?} {into:?}");
     assert!(handle(&mut h, ["b", "c"]).is_none(), "lines that run straight on make no corner to point into");
+
+    // An arc and a line that meet at both ends: the arrow is at the corner the command rounds, which
+    // depends on the one picked first. Away from the origin, whose own point would hold an end there.
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start":[5,10],"through":[15,15],"end":[25,10]})).unwrap();
+    let arc = arc["curves"][0].as_str().unwrap().to_string();
+    h.app.run("sketch.line", json!({"points":[[5,10],[25,10]],"ids":["chord"]})).unwrap();
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    let corners = [[arc.as_str(), "chord"], ["chord", arc.as_str()]].map(|ids| {
+        let (at, _) = handle(&mut h, ids).expect("the corner of an arc and a line");
+        h.app.session.execute("sketch.fillet", &json!({"a":ids[0],"b":ids[1],"radius":0.5})).unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let sk = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let (a, b) = sk.curves[sk.curve_index("chord").unwrap()].kind.ends().unwrap();
+        let cut = |x: f64| [a, b].iter().all(|p| (sk.point(*p).unwrap().x - x).abs() > 1e-3);
+        assert!(cut(at.x) && (at.y - 10.0).abs() < 1e-6, "{ids:?}: {at:?}");
+        drop(world);
+        h.app.session.execute("edit.undo", &json!({})).unwrap();
+        at.x
+    });
+    assert!((corners[0] - corners[1]).abs() > 19.0, "{corners:?}");
+}
+
+/// #38923: the arrow leaves the corner's point free in a slanted view too, where its shortest length
+/// looks shorter: another click on the point still lets the corner go.
+#[test]
+fn a_corners_arrow_leaves_its_point_free_in_a_slanted_view() {
+    for turn in [0.25, 0.75, 1.25, 1.75] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,30]})).unwrap();
+        let yaw = turn * std::f64::consts::PI;
+        h.step(&json!({"call":"ui.camera","params":{"target":[5,5,0],"distance":150,"yaw":yaw,"pitch":0.25}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"start":"sketch.fillet"})).unwrap();
+        h.frames(2);
+        for left in [1, 0] {
+            h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), left, "seen from {turn} half turns");
+        }
+    }
 }
 
 /// #9316: the refusal of a size being typed (`4 m` on the way to `4 mm`) goes once the size fits.

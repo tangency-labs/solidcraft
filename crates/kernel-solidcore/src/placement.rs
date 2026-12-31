@@ -132,7 +132,7 @@ impl Rigid {
     }
 
     /// The curve moved; `None` for one on a blend by its definition ([`moved`]).
-    fn curve(&self, c: &Curve) -> Option<Curve> {
+    pub(crate) fn curve(&self, c: &Curve) -> Option<Curve> {
         Some(match c {
             Curve::Line { start, end } => Curve::Line { start: self.point(*start), end: self.point(*end) },
             Curve::Circle { frame, radius } => Curve::Circle { frame: self.frame(frame)?, radius: *radius },
@@ -152,7 +152,7 @@ impl Rigid {
 
     /// The surface moved; `None` for a blend by its definition, which the kernel moves with its
     /// net ([`moved`]).
-    fn surface(&self, s: &Surface) -> Option<Surface> {
+    pub(crate) fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
                 let [u_axis, v_axis] = solidcore_ops::affine::rigid_plane_axes(&self.matrix(), *u_axis, *v_axis).ok()?;
@@ -179,7 +179,7 @@ impl Rigid {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             // The revolution's own placement is composed with the motion; profile and axis stay
             // where the producer put them.
@@ -288,7 +288,11 @@ impl Rigid {
             }
             Surface::BallPatch { center, .. } => self.stored_point_fits(*center),
             Surface::Spline { points, .. } => points.iter().flatten().all(|p| self.stored_point_fits(*p)),
-            Surface::RationalSpline { homogeneous, .. } => homogeneous.iter().flatten().all(|h| self.stored_homogeneous_fits(*h)),
+            // (a net that is no surface is not stored: [`Self::surface`] gives `None`)
+            Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+                solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h))
+                    .map_or(true, |net| net.iter().flatten().all(|[x, y, z, _]| fits(*x) && fits(*y) && fits(*z)))
+            }
             Surface::PlacedRevolution { matrix, .. } => self.placement_fits(matrix),
             Surface::Blend { .. } => true,
             Surface::Sweep { definition } => {
@@ -698,7 +702,7 @@ impl Affine {
             Surface::RationalSpline { u_knots, v_knots, homogeneous } => Surface::RationalSpline {
                 u_knots: u_knots.clone(),
                 v_knots: v_knots.clone(),
-                homogeneous: homogeneous.iter().map(|row| row.iter().map(|h| self.homogeneous(*h)).collect()).collect(),
+                homogeneous: solidcore_ops::affine::moved_net(u_knots, v_knots, homogeneous, |h| self.homogeneous(h)).ok()?,
             },
             Surface::Cylinder { .. }
             | Surface::Cone { .. }

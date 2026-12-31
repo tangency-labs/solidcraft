@@ -652,8 +652,17 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
 /// A short text typed in place on the canvas (a model note at its callout): it wraps at
 /// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
 /// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
-/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
-pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+/// commits the text). `look` is the fill and the ink of a note with its own colour; without it the
+/// field looks as every other. Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    look: Option<(egui::Color32, egui::Color32)>,
+    width: f32,
+    max_height: f32,
+) -> (Response, bool) {
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     let enter = focused
@@ -670,6 +679,12 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
         .max_height(dimension(max_height).max(t.control_height))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let (fill, ink) = look.unwrap_or((t.input_fill(), t.form_ink));
+            if look.is_some() {
+                // The theme's own caret and hint may not show on the note's colour.
+                ui.visuals_mut().weak_text_color = Some(ink);
+                ui.visuals_mut().text_cursor.stroke.color = ink;
+            }
             ui.add(
                 egui::TextEdit::multiline(value)
                     .id(id)
@@ -678,8 +693,8 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
                     .desired_width(dimension(width))
                     .desired_rows(1)
                     .margin(vec2(t.form_inset, t.space_4))
-                    .text_color(t.form_ink)
-                    .background_color(t.input_fill())
+                    .text_color(ink)
+                    .background_color(fill)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
             )
         })

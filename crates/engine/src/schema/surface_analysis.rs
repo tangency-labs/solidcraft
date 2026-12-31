@@ -315,7 +315,7 @@ pub struct BodyPlace {
 #[derive(Serialize, JsonSchema)]
 pub struct BodyThickness {
     pub body: String,
-    /// Points measured: positions of the body's display mesh, spread over every face.
+    /// Points measured: positions of the body's display mesh, spread over its faces.
     pub measured: usize,
     /// Points that could not be measured.
     pub unmeasured: usize,

@@ -707,6 +707,7 @@ fn take_off(
     faces: &[FaceId],
     wall: f64,
     void: bool,
+    open: &[FaceId],
 ) -> Result<Option<(Brep, Brep, Option<ThickWall>)>> {
     // Extend the supporting planes over a hole in a plane or a cylinder across
     // an edge. A fitted cap can miss the plane or cut across the edge.
@@ -749,7 +750,7 @@ fn take_off(
             let thick = if void {
                 None
             } else {
-                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)?
+                thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), open, wall)?
             };
             Some((base, feature, thick))
         }
@@ -890,7 +891,7 @@ fn taking_off(
                 _ => None,
             };
             let Some((base, feature, wall_there)) =
-                take_off(k, &current, &faces, wall, void.is_some())?
+                take_off(k, &current, &faces, wall, void.is_some(), open)?
             else {
                 continue;
             };

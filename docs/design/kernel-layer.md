@@ -217,7 +217,7 @@ They include tests and `use` lines, so they show how far each item reaches, not 
 | Transform | `transform_matrix` 49, `transform` 5, `place_matrix` 4 | doc, engine, io |
 | Blends | `fillet` 4, `fillet_*` variants 14, `chamfer_*` 5, `blend_edges` 5, `tangent_chain*` 5, fit notes 20 | doc, engine, ui |
 | Offset family | `offset_faces` 6, `shell` 1, `thicken` 1, `draft` 2, `draft_corners` 3, `offset_surface` 3 | doc |
-| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_with` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
+| Surfaces | `extend_surface` 4, `boundary_*` 5, `patch_*` 3, `ruled_surface_noted` 1, `stitch`/`sew` 4, `untrim` 1, `match_surface` 1, `fair_faces` 1 | doc, engine |
 | Direct edit | `delete_faces`, `remove_faces`, `copy_faces`, `reverse_faces`, `repair` 2 | doc |
 | Queries | `measure` 375, `PointClass` 212, `measure_mass` 29, `face_surface` 57, `edge_circle` 17, `cylinder_face_at` 16, `body_distance` 6, `edge_distance` 9, continuity 40+, combs 6 | everywhere |
 | Display | `MeshTolerance` 154, `mesh_body` 20, `Paint` 12, and `Body::mesh*` | doc, io, engine, ui, gpu |

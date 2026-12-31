@@ -55,7 +55,7 @@ fn radius_of_chord(chord: f64, wedge: f64) -> f64 {
 /// is its whole boundary, wherever that lies in the face's loops: a hole drilled across the
 /// seam of a cylinder's side has its rim in the loop with the seam, not a loop of its own.
 pub fn islands_in_band(
-    k: &mut Kernel,
+    k: &Kernel,
     b: &mut Brep,
     picked: &[(EdgeId, f64)],
 ) -> Result<Vec<BandIsland>> {

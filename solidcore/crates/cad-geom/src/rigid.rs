@@ -116,6 +116,24 @@ impl Rigid2 {
         })
     }
 
+    /// The motion taking each pair's first point to its second: the turn read from the first
+    /// pair and the first pair whose start lies apart from it (no turn when every start
+    /// coincides), about the first start, then the shift that puts it on its end. `None`
+    /// without a pair.
+    #[must_use]
+    pub fn fitted(pairs: &[(Vec2, Vec2)]) -> Option<Rigid2> {
+        let (from, to) = *pairs.first()?;
+        let angle = pairs
+            .iter()
+            .find(|(f, _)| f.dist(from) > 1e-9)
+            .map_or(0.0, |(f, t)| {
+                let (df, dt) = (*f - from, *t - to);
+                det::atan2(dt.y, dt.x) - det::atan2(df.y, df.x)
+            });
+        let turned = Rigid2::turn(angle);
+        Some(turned.then_shift(to - turned.vector(from)))
+    }
+
     /// The turn this motion makes, in radians.
     #[must_use]
     pub fn angle(&self) -> f64 {
@@ -262,6 +280,23 @@ impl Rigid3 {
         })
     }
 
+    /// The frame at `origin` that runs along `way` on a surface facing `out`, a unit vector square
+    /// to `way`: its axes are `way` made unit length, `out` × `way` and `out`. `None` when `way`
+    /// has no length or is not square to `out` (see [`Rigid3::frame`]).
+    #[must_use]
+    pub fn on_surface(origin: Vec3, way: Vec3, out: Vec3) -> Option<Rigid3> {
+        let way = way.normalized()?;
+        Rigid3::frame(origin, way, out.cross(way))
+    }
+
+    /// How far, at most, this motion puts a point within `reach` of the origin from where `other`
+    /// puts it.
+    #[must_use]
+    pub fn farthest_off(&self, other: &Rigid3, reach: f64) -> f64 {
+        let turned = self.x.dist(other.x) + self.y.dist(other.y) + self.z.dist(other.z);
+        self.shift.dist(other.shift) + reach * turned
+    }
+
     /// The frame of an axis placement as STEP has it (ISO 10303-42, `axis2_placement_3d`), at
     /// `origin`: its z along `axis`, +Z when none is given, and its x the part of `ref_direction`
     /// square to z. With no `ref_direction`, x is the part of +X, or of +Y where z is along X
@@ -364,6 +399,34 @@ impl Rigid3 {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_turns_and_shifts_each_pair_onto_its_end() {
+        let motion = Rigid2::turn(0.7).then_shift(Vec2::new(3.0, -2.0));
+        let starts = [
+            Vec2::new(1.0, 1.0),
+            Vec2::new(4.0, -1.0),
+            Vec2::new(-2.0, 5.0),
+        ];
+        let pairs: Vec<_> = starts.iter().map(|&p| (p, motion.point(p))).collect();
+        let fit = Rigid2::fitted(&pairs).expect("a pair");
+        for &p in &starts {
+            let (a, b) = (fit.point(p), motion.point(p));
+            assert!(
+                (a - b).x.abs() < 1e-9 && (a - b).y.abs() < 1e-9,
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fitted_shifts_alone_when_every_start_coincides_and_needs_a_pair() {
+        let p = Vec2::new(1.0, 2.0);
+        let fit = Rigid2::fitted(&[(p, Vec2::new(4.0, 6.0))]).expect("a pair");
+        assert_eq!(fit.angle(), 0.0);
+        assert_eq!(fit.point(Vec2::new(0.0, 0.0)), Vec2::new(3.0, 4.0));
+        assert!(Rigid2::fitted(&[]).is_none());
+    }
 
     fn frame(origin: [f64; 3], x: [f64; 3], y: [f64; 3]) -> Rigid3 {
         Rigid3::frame(origin.into(), x.into(), y.into()).unwrap()
