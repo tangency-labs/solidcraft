@@ -26,8 +26,9 @@
 //! A sphere read back from a record can end a rounding short of its poles (at 89.99999999999997
 //! degrees). Two pieces of a dome split through or near the pole are not merged on it, though they
 //! are on the exact sphere. Where a wall still lacks its crossing, the pieces are given the exact
-//! sphere and tried once more, last (solidcraft#36820). A shell refused with that join is made
-//! with the pieces apart, as it was before.
+//! sphere and tried once more, last (solidcraft#36820), where the kernel says so
+//! ([`crate::kernel::WholeRims`]): a shell refused with that join is made again without it, as it
+//! was before.
 //!
 //! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
 //! and a group is tried on the surface of each of its pieces at most once, and on the whole
@@ -123,11 +124,11 @@ pub(super) fn join(
         let mut best: Option<(usize, Brep, Vec<FaceId>)> = None;
         let own = std::iter::once(met.open).chain(others);
         let tries = own.map(|on| (on, false)).chain([(met.open, true)]);
-        let lacks = !lacking(&before, &pieces).is_empty();
+        let exact = k.whole_rims.taken() && !lacking(&before, &pieces).is_empty();
         for (on, whole) in tries {
             k.check_cancelled(OP)?;
             // where the pieces hold every crossing apart, nothing asks for the exact sphere
-            if whole && !lacks {
+            if whole && !exact {
                 continue;
             }
             let mut trial = source.clone_standing_for_self_keeping_definitions()?;
@@ -145,6 +146,9 @@ pub(super) fn join(
             }
             let lack = lacking(&after, &pieces).len();
             if best.as_ref().is_none_or(|&(least, ..)| lack < least) {
+                if whole {
+                    k.whole_rims.note();
+                }
                 best = Some((lack, trial, now));
             }
             if lack == 0 {

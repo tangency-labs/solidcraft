@@ -177,7 +177,8 @@ enum Strip {
 /// - another piece of the tangent edge ([`rim_pieces`]) bounds the strip of its own piece only,
 ///   whether it meets `e` or not: a whole rim in four pieces (the seams of the wall and of the
 ///   open face, and a split's two ends) has one across from each that does not. In a rim that a
-///   notch breaks, a piece that does not meet `e` is still in the way.
+///   notch breaks, a piece that does not meet `e` is still in the way, and so is any where the
+///   kernel does not take such rims whole ([`crate::kernel::WholeRims`]).
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
@@ -199,8 +200,8 @@ fn holds(
         _ => None,
     };
     let rim = match wall {
-        Some(wall) => rim_pieces(k, b, faceuse, e, face, wall)?,
-        None => BTreeSet::new(),
+        Some(wall) if k.whole_rims.taken() => rim_pieces(k, b, faceuse, e, face, wall)?,
+        _ => BTreeSet::new(),
     };
     let mut near = BTreeSet::new();
     let (e0, e1) = edge::start_end_vertices(b, e)?;
@@ -246,7 +247,11 @@ fn holds(
                 // `e` with the same wall beyond, or one of a rim that goes all the way round.
                 // One on the wall elsewhere, past a notch, still is.
                 let meets = beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1));
-                if meets || rim.contains(&g) {
+                if meets {
+                    continue;
+                }
+                if rim.contains(&g) {
+                    k.whole_rims.note();
                     continue;
                 }
                 match beyond {

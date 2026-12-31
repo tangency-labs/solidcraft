@@ -5915,6 +5915,50 @@ fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
     );
 }
 
+/// A narrow bore down through the dome where it is split upright, its rim on both halves. With the
+/// halves joined the bore's rim lies on one face and the offset's loops cross, as with the dome in
+/// one piece, which is refused. The shell is then made as before the pieces were joined on an exact
+/// ball (#36820): refused for the gap along the rim, which sends it on to the bore grown on its own
+/// (`broken_pocket`), and that builds. The first refusal alone does not lead there.
+///
+/// V is the body less the hollow: the bore, of radius 0.31 and its floor at z = 9, in a sleeve a
+/// wall thick that ends on the ball. Integrated over the two discs about the bore's axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart() {
+    all_fixes();
+    let (wall, radius, far) = (
+        0.958_580_358_549_622_1,
+        0.310_008_662_443_144_4,
+        1.208_426_322_720_112_9,
+    );
+    let (s, c) = det::sin_cos(50.545_604_948_547_11 * PI / 180.0);
+    let bore = make_cylinder([far, 0.0, 9.0], radius, 9.0).unwrap();
+    bore.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let pin = turned_pin(5.0, 203.354_558_209_738_37);
+    let bored = crate::boolean::boolean(pin, bore, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = read_back(&dome_split(
+        bored,
+        upright_plane(46.046_867_488_428_69, 0.0),
+    ));
+    let o = order(&b);
+    let open = on_the_dome(&b, &o);
+    assert_eq!(open.len(), 2);
+    shell(&b, &o, &open, -wall).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let v = volume(&b);
+    assert!(rel(v, 407.133_388_256) < 1e-8, "{v}");
+}
+
 /// Pins of random size, turned at random, their dome whole and split upright at a random place,
 /// with walls from a tenth to nine tenths of the radius: wherever the whole dome keeps its rim, the
 /// split one does (#36820).

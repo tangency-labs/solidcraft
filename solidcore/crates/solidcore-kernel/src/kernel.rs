@@ -1827,6 +1827,35 @@ impl ClosedLedges {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#36820): whether a shell takes the pieces of an open dome's
+/// rim that goes all the way round for one rim, and joins the pieces of the dome on a sphere made
+/// exact to its poles, and whether either changed what it did. Only a shell asks for it: one that is
+/// refused where one did is made again without them.
+#[derive(Debug, Default)]
+pub struct WholeRims {
+    taken: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl WholeRims {
+    /// Whether such rims are taken whole.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// Notes that one was, where it would not have been otherwise.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them whole from here on, or not. Whether one was since this was last called.
+    pub fn take(&self, whole: bool) -> bool {
+        self.taken.set(whole);
+        self.met.replace(false)
+    }
+}
+
 /// Not upstream (tangency-labs/solidcraft#43041): whether the merge of a closed shell's inset left
 /// it open: a face at an edge of more than two faces with an edge of its own that no other face
 /// has. A shell made of such an inset can still close, and be refused by the body check only.
@@ -4651,6 +4680,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#40879): how a shell takes a flat beside an open face
     /// that is as wide as its wall is thick.
     pub closed_ledges: ClosedLedges,
+    /// Not upstream (tangency-labs/solidcraft#36820): how a shell takes the rim of an open dome that
+    /// seams and splits cut in pieces.
+    pub whole_rims: WholeRims,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -4896,6 +4928,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
@@ -5104,6 +5137,7 @@ impl Kernel {
             parted_edges: PartedEdges::default(),
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
+            whole_rims: WholeRims::default(),
             open_insets: OpenInsets::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
