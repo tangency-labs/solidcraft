@@ -976,7 +976,7 @@ pub(crate) fn accepted_command(
     }
     j.run(id, params);
     j.done(&Ok(()), changed);
-    j.last_doc = std::sync::Arc::as_ptr(after) as usize;
+    j.follow(after);
 }
 
 /// A top-level command ended: the journal records how, and panics caught inside it are reported
@@ -993,7 +993,7 @@ pub(crate) fn command_done(
     let Some(state) = STATE.get() else { return };
     if journaled && let Ok(mut j) = state.journal.lock() {
         j.done(&outcome, changed);
-        j.last_doc = std::sync::Arc::as_ptr(after) as usize;
+        j.follow(after);
     }
     if IN_COMMAND.with(Cell::get) > 0 {
         return;
@@ -1184,6 +1184,32 @@ fn own_kernel(doc: &Document) -> Option<Value> {
     serde_json::to_value(doc.runs_on.run(solidcraft_kernel::kernel_route)).ok()
 }
 
+/// The kernel a report's `kernel` says all the work ran on; `None` for one that asks another first.
+fn only_kernel(kernel: &Value) -> Option<&str> {
+    kernel.get("route")?.as_str()?.strip_prefix("all ")
+}
+
+/// Puts the design a report is replayed on, `s`, on the kernel it ran on when it crashed, for a design
+/// that ran on one of its own: built again there, unless opening it here did so.
+///
+/// # Errors
+/// This build doesn't have that kernel: the replay would say nothing about the crash.
+pub fn replay_on_its_kernel(s: &mut Session, report: &Value) -> std::result::Result<(), String> {
+    use solidcraft_kernel::held_kernel::{WorkKernel, for_designs};
+    let own = own_kernel(&s.doc);
+    let here = own.clone().or_else(|| serde_json::to_value(solidcraft_kernel::kernel_route()).ok());
+    let Some(name) = report.get("kernel").and_then(only_kernel).filter(|name| here.as_ref().and_then(only_kernel) != Some(name)) else {
+        return Ok(());
+    };
+    let kernel = match for_designs().filter(|kernel| kernel.name() == name) {
+        Some(kernel) => kernel,
+        None => WorkKernel::named(name).map_err(|e| format!("the design ran on a kernel this build can't replay it on: {e}"))?,
+    };
+    s.opened_on(solidcraft_doc::kernel_stamp::RunsOn::only(kernel));
+    s.rebuild_on_kernel();
+    Ok(())
+}
+
 struct Journal {
     path: Option<PathBuf>,
     file: Option<File>,
@@ -1191,6 +1217,8 @@ struct Journal {
     full: bool,
     generation: u64,
     last_doc: usize,
+    /// The kernel of its own the design runs on, as the journal's last line about it says.
+    kernel: Option<&'static str>,
     header: String,
     /// Where the running command's line starts (to take it back when it changed nothing).
     running_at: Option<u64>,
@@ -1223,6 +1251,7 @@ impl Journal {
             full: false,
             generation: 0,
             last_doc: 0,
+            kernel: None,
             header,
             running_at: None,
             phase: None,
@@ -1250,6 +1279,18 @@ impl Journal {
     /// session's id seed there. It names the kernel of a design that has one of its own.
     fn rebase(&mut self, base: &Value, doc: &std::sync::Arc<Document>, ids: Option<u64>) {
         self.start_at(base, std::sync::Arc::as_ptr(doc) as usize, ids, own_kernel(doc));
+        self.kernel = doc.runs_on.name();
+    }
+
+    /// The design is `doc` after a command: says so where that put it on another kernel, as opening a
+    /// design does.
+    fn follow(&mut self, doc: &std::sync::Arc<Document>) {
+        self.last_doc = std::sync::Arc::as_ptr(doc) as usize;
+        let name = doc.runs_on.name();
+        if name != self.kernel && !self.full {
+            self.record(&json!({ "kernel": own_kernel(doc) }));
+        }
+        self.kernel = name;
     }
 
     fn start_at(&mut self, base: &Value, doc: usize, ids: Option<u64>, kernel: Option<Value>) {
@@ -1326,7 +1367,7 @@ struct JournalRead {
     generation: Option<u64>,
     /// The session's id seed at the base, when it was kept.
     ids: Option<u64>,
-    /// The kernel of the design at the base, when it had one of its own.
+    /// The kernel of the design, when it had one of its own.
     kernel: Option<Value>,
     /// Commands since the base that changed something or did nothing wrong, in order.
     replay: Vec<Value>,
@@ -1452,6 +1493,8 @@ fn read_journal_prefix(mut file: File, bytes: u64) -> JournalRead {
             r.replay.clear();
             r.recent.clear();
             running = None;
+        } else if let Some(kernel) = v.get("kernel") {
+            r.kernel = Some(kernel.clone()).filter(|kernel| !kernel.is_null());
         } else if let Some(id) = v.get("run") {
             let c = match v.get("params") {
                 Some(p) => json!({ "command": id, "params": p }),
@@ -1713,11 +1756,17 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             Some(ProcessExit::Signal(i32::try_from(n.get("number")?.as_i64()?).ok()?))
         });
     let class = if native.is_some() { "native exception" } else { "unclean exit" };
+    // The same command that ends the app on two kernels is two faults. One on solidcore keeps the
+    // signature it always had.
+    let class = match j.kernel.as_ref().and_then(only_kernel).filter(|name| *name != "solidcore") {
+        Some(name) => format!("{class} on {name}"),
+        None => class.to_owned(),
+    };
     let (message, sig) = match exit {
         // The signature ignores digits in its second argument. Keep the status in the first
         // so two different exits in the same command do not get counted as the same report.
         Some(status) => (format!("{message} ({status})"), signature(&format!("{class} {status}"), &signature_text)),
-        None => (message, signature(class, &signature_text)),
+        None => (message, signature(&class, &signature_text)),
     };
     // A temporary state just for this report (the app's own is not set up yet).
     let state = State {
@@ -1731,6 +1780,7 @@ fn unclean_exit(dir: &Path, build: &Build, journal: &Path) {
             full: true,
             generation: 0,
             last_doc: 0,
+            kernel: None,
             header: String::new(),
             running_at: None,
             phase: None,

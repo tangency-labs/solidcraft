@@ -94,6 +94,8 @@ All of these read the same folder:
 
 **Reproduce:** `solidcraft-cli crashes replay <id>` opens the report's design, runs its
 commands, and reports whether the same internal error happens again (same place and message).
+A design that ran on a geometry kernel of its own is replayed on that kernel; a build without it
+says so and replays nothing.
 Without the CLI, run `solidcraft-cli run <report>/replay.json --in <report>/design.sc`.
 A fixed crash turns into a regression test with the same two files.
 
@@ -198,7 +200,8 @@ Windows) still gets the startup step. Windows can also keep its own dumps of eve
   installer closing the app ends it that way. A journal that stopped recording at its size
   limit is still reported.
 - **A panic** captures its backtrace only the first time its signature is seen. The
-  signature is the place plus the message, with numbers ignored.
+  signature is the place plus the message, with numbers ignored. For a run that ended without a
+  clean exit it also names the design's own kernel, where that is not solidcore.
 - **Limits:**
   - at most 5 new reports per run
   - 20 reports

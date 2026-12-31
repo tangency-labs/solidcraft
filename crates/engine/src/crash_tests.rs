@@ -274,6 +274,15 @@ fn child() {
             }
             let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
         }
+        // The process dies after opening a design that runs on a kernel of its own.
+        "own_kernel_opened" => {
+            let path = std::env::temp_dir().join(format!("solidcraft-crash-own-kernel-{}.sc", std::process::id()));
+            s.execute("file.save", &json!({"path": path})).unwrap();
+            let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+            solidcraft_kernel::held_kernel::with_for_designs(probe, || s.execute("doc.open", &json!({"path": path}))).unwrap();
+            let _ = std::fs::remove_file(path);
+            let _ = s.execute("diagnostics.crash_test", &json!({"mode": "abort"}));
+        }
         "drawing" => {
             s.execute("drawing.create", &json!({"name": "Broken"})).unwrap();
             let mut doc = (*s.doc).clone();
@@ -810,6 +819,40 @@ fn a_crash_report_names_the_kernel_of_the_design() {
         assert_eq!(kernels, want.into(), "{mode}");
         let _ = fs::remove_dir_all(&d);
     }
+}
+
+/// The same command that ends the app on two kernels is two reports, each naming its kernel, also where
+/// the design came to its kernel by a command since the journal's base.
+#[test]
+fn the_same_abort_on_two_kernels_is_two_reports() {
+    let d = fresh_dir("two_kernels");
+    for mode in ["abort", "own_kernel_opened", "own_kernel_opened"] {
+        assert!(!run_child(&d, mode).1, "the child aborted");
+        assert!(run_child(&d, "none").1);
+    }
+    let reports: std::collections::BTreeMap<String, u64> =
+        list(&d).into_iter().map(|s| (read(&d, &s.id).unwrap()["kernel"]["route"].as_str().unwrap().to_owned(), s.count)).collect();
+    assert_eq!(reports, [("all probe".to_owned(), 2), ("all solidcore".to_owned(), 1)].into());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A replay runs on the kernel the report names; one this build doesn't have is said, not passed over.
+#[test]
+fn a_report_is_replayed_on_the_kernel_it_names() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let report = |route: &str| json!({"kernel": {"route": route, "versions": {}}});
+    let probe = std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel);
+    solidcraft_kernel::held_kernel::with_for_designs(probe, || {
+        replay_on_its_kernel(&mut s, &report("all solidcore")).unwrap();
+        assert_eq!(s.doc.runs_on.name(), None, "it ran on the program's");
+        replay_on_its_kernel(&mut s, &report("all probe")).unwrap();
+        assert_eq!(s.doc.runs_on.name(), Some("probe"));
+        let held = s.model.state().bodies.iter().all(|b| b.body.held_body().is_some_and(|body| body.backend().0 == "probe"));
+        assert!(held && s.model.state().bodies.len() == 1 && s.model.results.iter().all(|r| r.error.is_none()));
+        let why = replay_on_its_kernel(&mut s, &report("all gone")).unwrap_err();
+        assert!(why.contains("no kernel gone"), "{why}");
+    });
 }
 
 #[test]
