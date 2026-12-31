@@ -197,8 +197,8 @@ worked out once, when the move is made.
 Paste New copies nested component definitions, sketches, feature histories and generated
 dimension parameters. Repeated child instances remain shared within the new copy. Materials,
 appearances and wholly internal joints/motion records receive copied references. The copy has its
-own annotation planes, datums, tolerance frames and notes. Dimensions on an annotation plane stay
-with the original. Design-wide user parameters remain shared; retained external links, omitted
+own annotation planes, dimensions, datums, tolerance frames and notes. A dimension to something
+outside the component stays with the original. Design-wide user parameters remain shared; retained external links, omitted
 cross-boundary motion records and annotations that stay are reported. Unsupported destructive links refuse the entire copy. See
 [individual-instance and copy details](https://github.com/tangency-labs/solidcraft/blob/main/docs/occurrence-workflows.md).
 
@@ -686,8 +686,8 @@ including both bodies' tessellation tolerances when their triangles were used. P
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
-its bearing, stands as it started: it is not measured, and the pair is listed in
-`turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
+its bearing, or a ball that only turns about its centre, stands as it started: it is not measured,
+and the pair is listed in `turning_in_place`. A pair of bodies declared intended, for the session (`inspect.interference`'s
 `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`), such as a
 bolt threaded into a horn of another part, never stops it: only those two bodies are left out, and
 the pair is listed in `intended` with its reason. The sweep runs on a copy (closed loops follow, contact sets don't stop it) and
@@ -812,6 +812,11 @@ opens, so there `component.update_links` is the way to bring in changed parts.
 
 To edit the source, right-click a linked component or occurrence in the Browser and choose
 **Open Linked Design**. It opens the part in another tab and reports if its file is missing.
+A component inside a linked subassembly also has **Open This Component's Design**: it opens the
+file that the subassembly links for this component, at any depth. When the component is no link
+there, it opens the design that holds it. It is under **Component** in the component's menu. Both
+rows are also under **Modify** in the menus of its bodies, faces, edges and placements in the 3D
+view.
 **Break Link** (`component.break_link`) brings the linked design's history in: its features,
 sketches, subcomponents, joints, looks and the user parameters they use become the component's
 own (a parameter whose name the assembly already has comes in as `w_2`), and the file is
@@ -831,7 +836,8 @@ be carried over (folder, placement and weld suppression columns, for one), or, w
 table already, the rows that stay behind in the linked file. One
 undo step. `component.links` lists the links, whether their files are found, and whether they changed since
 the assembly last read them (`changed`). When a file can't be reached it also gives a
-`state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. A linked component holds
+`state` (`missing`, `unreadable` or `not_allowed`) and a `reason`. With `component` it gives the
+design file of that one component, also of one inside a linked subassembly. A linked component holds
 the part's bodies only: its timeline, parameters and sheet-metal data (flat pattern, bend
 table) stay in the part's own design. What the link does carry are the values it asks the part
 to be built with: the selected configuration row and `parameters`, a map of the part's user
@@ -904,7 +910,8 @@ these things to one of its components:
 - make a component, a sketch or a feature inside it;
 - move a body or a sketch into it or out of it.
 
-To change something, open the linked design (**Open Linked Design** in the component's menu),
+To change something, open the linked design (**Open Linked Design** in the component's menu, or
+**Component › Open This Component's Design** for the component's own file),
 save it, and use **Update Links** here. **Update Links** adds the components that the linked
 design has gained. It removes the components that the linked design has lost. A joint that was
 made to a removed component is removed too, and the reply names it. The other components keep
@@ -1340,6 +1347,8 @@ it never treats display-mesh volume drift as material removal.
 
 One **Invert alignment** checkbox reverses the relative secondary orientation. The authored **Angle**
 expression, component **Flip**, motion values, limits and degrees of freedom keep their meaning.
+The **+90°** button under **Angle** turns it a quarter turn further: a plain angle stays under a
+full turn, and an expression gains `+ 90 deg`.
 After choosing the primary origins, picking and highlighting continue on the solved placement.
 An incomplete or invalid secondary input keeps the last valid pose while explaining the error.
 Once its counterpart is confirmed, hovering a valid reference previews that candidate

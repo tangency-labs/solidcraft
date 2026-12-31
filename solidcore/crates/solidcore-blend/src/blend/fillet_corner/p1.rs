@@ -2573,6 +2573,12 @@ impl FilletCorner {
                 .ok_or_else(|| no_fillet_geom(OP_DEGENERACY, fil_eu, SM_ERR_NULL_POINTER))?;
             let solver_id = pseudo.geom(fg)?.solver.ok_or_else(null)?;
             let fil_solver = solver(solver_id)?;
+            // Not upstream (#16948): a round that rides an edge up to the vertex has its position
+            // on both sides from its corner (`make_degenerate_corner_topology`): its rail's face
+            // is the one beyond the edge, whose parameters are neither side's
+            if crate::blend::ride_to_point::fades_out_at(fil_solver, corner_vertex) {
+                continue;
+            }
             let rail_index = fil_solver.find_index_of_rail_on_face(target, Some(face))?;
             let fil_edge = match fil_solver.edgeuse(0)? {
                 Some(eu) => eu1::edge(target, eu)?,
@@ -3220,6 +3226,15 @@ impl FilletCorner {
             }
             let c = curve_of(e)?;
             let ivl = c.natural_interval();
+            // a seam that meets the cap at an edge's end splits it between two edges (below): its
+            // drop there can round to inside the edge and cut a piece of no length off it
+            let ends = [
+                c.evaluate_point(env.k, ivl.min())?,
+                c.evaluate_point(env.k, ivl.max())?,
+            ];
+            if ends.iter().any(|p| p.distance(cap.seam_point) <= tol) {
+                continue;
+            }
             let d = c.drop_point(
                 env.k,
                 &ivl,
@@ -3238,8 +3253,9 @@ impl FilletCorner {
                 break;
             }
         }
-        // Not upstream (#34108): W is the corner's vertex, where a side edge ends (a notch
-        // between two end faces): the cap is split there, the side edge whole on W's one side
+        // Not upstream (#34108): W is where a side edge ends, the corner's vertex (a notch
+        // between two end faces) or the end of the first of two side edges (an end face that runs
+        // on into the next, `nx1_end::run_on`): the cap is split there, that edge whole on one side
         if cut.is_none() {
             for (i, &e) in loop_edges.iter().enumerate() {
                 if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
