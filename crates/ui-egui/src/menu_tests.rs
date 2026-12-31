@@ -4756,6 +4756,25 @@ fn opacity_of_a_selected_row_sets_the_selection_and_of_another_row_only_itself()
     assert_eq!((set(&app), app.session.undo.len()), ([100, 20, 100], undo + 1), "one undo step");
 }
 
+/// #42624: a key given to Toggle See-Through switches the selected bodies and Browser rows.
+#[test]
+fn toggle_see_through_switches_what_is_selected() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("A", 0), ("B", 20)] {
+        app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    let set = |app: &SolveApp| ["A", "B"].map(|b| app.session.visibility.opacity.body(b));
+    app.session.clear_selection();
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [100, 100], "nothing selected");
+    app.run("select.set", json!({"items": [{"type": "edge", "body": "A", "point": [2, 0, 5]}]})).unwrap();
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [40, 100]);
+    assert!(app.dialog.is_none() && !crate::opacity_menu::asking(&app), "it asks nothing");
+    app.start("browser.see_through");
+    assert_eq!(set(&app), [100, 100]);
+}
+
 /// The check is on the percentage's own row, or on Custom Opacity when it has none; choosing
 /// another moves it, and undo moves it back.
 #[test]
