@@ -219,6 +219,9 @@ when those loose pieces make the file's model fail cadmpeg's check, they are lef
 warning naming how many, rather than the whole file being refused. A file that still fails is
 refused with the errors named.
 
+A storey or a building in a FreeCAD file repeats the shapes of the walls, slabs and windows it holds.
+Each of them comes in once, and one that FreeCAD hides stays out.
+
 A Creo file is always read with cadmpeg straight into B-rep. cadmpeg reads Creo's planes, many
 cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read yet is left out
 and the import says what was not brought over. Many real parts come in incomplete this way: such
