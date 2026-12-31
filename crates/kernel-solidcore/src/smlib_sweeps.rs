@@ -84,9 +84,9 @@ pub(crate) use imp::{drop_path_onto_face, project_path_onto_face};
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
-    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, path_runs,
-    placed_at_path_start, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw,
-    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, middle_spaced_loft_is_sound, nearest_on_chain,
+    path_curve, path_runs, placed_at_path_start, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin,
+    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -3922,6 +3922,12 @@ mod imp {
         }))
     }
 
+    /// Whether a loft spaced by the sections' middles is sound: it has positive volume and does
+    /// not pass through itself. A body that cannot be told of counts as unsound.
+    pub(crate) fn middle_spaced_loft_is_sound(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> bool {
+        body.has_positive_volume() && !passes_through_itself(body, sections)
+    }
+
     /// Whether `body`, a loft through `sections`, passes through itself: an edge runs through a
     /// face it is not on, or a cut at one of [`CUTS`] planes between two sections shows its walls
     /// cross or run the wrong way round. A body that cannot be told of counts as one that does.
@@ -4104,13 +4110,14 @@ mod imp {
         fit: crate::RailFit,
         runs: bool,
         homogeneous_spacing: bool,
-    ) -> Result<Vec<Vec<Curve>>> {
+    ) -> Result<(Vec<Vec<Curve>>, bool)> {
         if rails.is_empty() || rails.len() > 2 {
             return Err(KernelError::Invalid("a loft takes one or two guide rails".into()));
         }
         let secs = rail_sections(sections, runs)?;
-        let all = crate::loft_rails::railed(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
-        Ok(all.iter().map(|section| section.iter().map(rows_curve).collect()).collect())
+        let (rows, by_middles) = crate::loft_rails::railed_spaced(&secs, true, reversed, rails, fit, homogeneous_spacing)?;
+        let all: Vec<Vec<Curve>> = rows.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
+        Ok((all, by_middles))
     }
 
     /// A railed loft's row curve (homogeneous control points `[x w, y w, z w, w]`) as SMLib takes
@@ -4335,7 +4342,7 @@ mod imp {
         check_rail_count(rails.len())?;
         let segs: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let base = crate::loft_rails::Section::of(plane, &segs, pieces.iter().map(|x| x.numbers.clone()).collect())?;
-        let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
+        let (rows, along, _) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
         let sections: Vec<Vec<Curve>> = rows.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&sections, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
@@ -4361,7 +4368,7 @@ mod imp {
         // with `runs`, each run of one drawn curve is one curve, so one wall, as in the railed
         // loft between two sections (#34991 review)
         let secs = rail_sections(sections, runs)?;
-        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit, point_first)?;
+        let (rows, along, _) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit, point_first)?;
         let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
