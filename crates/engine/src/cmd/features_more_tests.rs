@@ -16689,13 +16689,18 @@ fn a_scales_size_that_gives_none_is_refused() {
 /// Two boxes built at one place, each in its own component, and `B` placed 100 mm along X: a pick on
 /// each top is one point in the two components' frames.
 fn two_boxes_placed_apart(size_b: f64) -> Session {
+    boxes_placed_apart(&[("A", 10.0, 0), ("B", size_b, 100)])
+}
+
+/// Boxes built at one place, each in its own component, and placed along X.
+fn boxes_placed_apart(boxes: &[(&str, f64, i32)]) -> Session {
     let mut s = Session::default();
-    for (name, size) in [("A", 10.0), ("B", size_b)] {
+    for &(name, size, x) in boxes {
         let made = run(&mut s, "component.create", json!({"name": name, "grounded": false}));
         run(&mut s, "solid.box", json!({"length": size, "width": size, "height": 10, "body_name": name}));
         run(&mut s, "component.activate", json!({"component": 0}));
-        if name == "B" {
-            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [100, 0, 0], "space": "world"}));
+        if x != 0 {
+            run(&mut s, "occurrence.move", json!({"occurrence": made["occurrence"], "translate": [x, 0, 0], "space": "world"}));
         }
     }
     s
@@ -16739,15 +16744,48 @@ fn faces_picked_on_two_parts_built_at_one_place_stay_on_their_own_part() {
             // One body at a time: refused, and it names both.
             let mut s = two_boxes_placed_apart(size_b);
             let e = s.execute("solid.shell", &json!({"faces": faces, "thickness": 1})).unwrap_err().to_string();
-            assert!(e.contains("more than one body"), "{e}");
+            let names_both = |e: &str| e.contains("more than one body (A and B)") || e.contains("more than one body (B and A)");
+            assert!(names_both(&e), "{e}");
             for (id, p) in [
                 ("solid.offset_face", json!({"faces": faces, "distance": 1})),
                 ("solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY"})),
                 ("face.delete", json!({"faces": faces})),
             ] {
                 let e = s.execute(id, &p).unwrap_err().to_string();
-                assert!(e.contains("more than one body"), "{id}: {e}");
+                assert!(names_both(&e), "{id}: {e}");
             }
         }
     }
+}
+
+/// The same where the larger box is made first and picked second, outside the smaller one's top:
+/// the larger one has a face at both picks, so neither order of the parts may let it through.
+#[test]
+fn faces_picked_on_two_parts_are_refused_for_one_body_whichever_part_was_made_first() {
+    for boxes in [[("B", 14.0, 100), ("A", 10.0, 0)], [("A", 10.0, 0), ("B", 14.0, 100)]] {
+        for faces in [json!([[5, 5, 10], [112, 12, 10]]), json!([[112, 12, 10], [5, 5, 10]])] {
+            let mut s = boxes_placed_apart(&boxes);
+            for (id, p) in [("solid.shell", json!({"faces": faces, "thickness": 1})), ("solid.offset_face", json!({"faces": faces, "distance": 1}))] {
+                let e = s.execute(id, &p).unwrap_err().to_string();
+                assert!(e.contains("more than one body (A and B)") || e.contains("more than one body (B and A)"), "{id}, {boxes:?}, {faces}: {e}");
+            }
+        }
+    }
+}
+
+/// A face given by name among picked ones is no pick: each saved name is its own part's, in the
+/// order they were given.
+#[test]
+fn a_face_given_by_name_among_picks_on_other_parts_keeps_its_place() {
+    let mut s = boxes_placed_apart(&[("A", 10.0, 0), ("B", 10.0, 100), ("C", 10.0, 200)]);
+    let top = |s: &Session, body: &str| {
+        let st = s.model.state();
+        let b = st.body(body).unwrap();
+        let at = Vec3::new(5.0, 5.0, 10.0);
+        b.picked_face_name(b.body.face_at_point(at).unwrap().unwrap(), at).unwrap()
+    };
+    let want = ["A", "B", "C"].map(|b| top(&s, b));
+    let made = run(&mut s, "solid.fillet", json!({"faces": [want[0], [105, 5, 10], [205, 5, 10]], "radius": 1}));
+    let id = made["feature"].as_u64().unwrap();
+    assert_eq!(s.doc.feature(id).unwrap().face_names, want);
 }

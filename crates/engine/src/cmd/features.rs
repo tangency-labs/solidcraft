@@ -1849,7 +1849,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             hole_face_names(s, p, &kind)?
         } else {
             let mut names = solidcraft_doc::face_point_names(&s.doc, &s.model.state(), &kind, s.active_component)?;
-            super::face::name_on_picked_bodies(&s.model.state(), &kind, &mut names);
+            super::face::name_on_picked_bodies(&s.model.state(), &kind, p.get("faces"), &mut names);
             names
         }
     };

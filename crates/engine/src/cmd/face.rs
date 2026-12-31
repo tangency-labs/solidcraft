@@ -234,8 +234,10 @@ pub(super) fn faces_body(s: &Session, p: &Value, refs: &[Value], points: &[Vec3]
         };
         match &found {
             Some(f) if *f != name => {
-                let hidden = bodies_holding(&st, pt).contains(f).then(|| [f.clone(), name]);
-                return FacesBody { hidden, ..none };
+                // Where no body has a face at every pick, the evaluation refuses by itself.
+                let on: Vec<_> = points.iter().map(|&p| bodies_holding(&st, p)).collect();
+                let one = st.bodies.iter().any(|b| on.iter().all(|held| held.contains(&b.name)));
+                return FacesBody { hidden: one.then(|| [f.clone(), name]), ..none };
             }
             Some(_) => {}
             None => found = Some(name),
@@ -271,20 +273,31 @@ pub(super) fn keep_names_sent_again(st: &solidcraft_doc::ModelState, saved: &sol
 /// Gives each face pick of a feature on several bodies the name of the face it has on the body it
 /// was picked on. `names` are those found by the points alone, on the first body with a face there:
 /// two parts built at one place in their own components, and placed apart, both have one there.
-/// Picks on one body keep `names`.
-pub(super) fn name_on_picked_bodies(st: &solidcraft_doc::ModelState, kind: &solidcraft_doc::FeatureKind, names: &mut [String]) {
+/// Picks on one body keep `names`. `given` is the command's own list of faces: a face it gives by
+/// name is on the body with that name, and is no pick.
+pub(super) fn name_on_picked_bodies(
+    st: &solidcraft_doc::ModelState,
+    kind: &solidcraft_doc::FeatureKind,
+    given: Option<&Value>,
+    names: &mut [String],
+) {
     let points = kind.face_points();
     if kind.face_point_fields() != ["faces"] || kind.face_body().is_some() || names.len() != points.len() {
         return;
     }
-    let bodies: Vec<Option<String>> = points
-        .iter()
-        .enumerate()
-        .map(|(k, &pt)| match model_names(st, &crate::frames::picked_nth(pt, seen_before(&points, k))?).as_slice() {
-            [body] => Some(body.clone()),
-            _ => None,
-        })
-        .collect();
+    let given = given.and_then(Value::as_array).filter(|refs| refs.len() == points.len());
+    let mut picks: Vec<Vec3> = Vec::new();
+    let mut bodies: Vec<Option<String>> = Vec::new();
+    for (k, &pt) in points.iter().enumerate() {
+        if let Some(name) = given.and_then(|refs| refs.get(k)).and_then(Value::as_str) {
+            let hit = solidcraft_doc::naming::locate_one(st, None, name).ok();
+            bodies.push(hit.and_then(|hit| st.bodies.get(hit.body)).map(|b| b.name.clone()));
+            continue;
+        }
+        picks.push(pt);
+        let on = crate::frames::picked_nth(pt, seen_before(&picks, picks.len() - 1)).map(|on| model_names(st, &on));
+        bodies.push(on.and_then(|on| if let [body] = on.as_slice() { Some(body.clone()) } else { None }));
+    }
     let mut picked = bodies.iter().flatten();
     let first = picked.next();
     if picked.all(|b| Some(b) == first) {
@@ -341,9 +354,9 @@ pub(super) struct FacesBody {
     pub body: Option<String>,
     /// A pick on coincident faces of several bodies (bodies touching flush), and those bodies.
     tie: Option<(Vec3, Vec<String>)>,
-    /// The first pick's body and another one with a pick that lies on the first too, in its own
-    /// frame: parts built at one place and placed apart. A feature that works on one body and looks
-    /// its faces up by their points alone takes both picks for the first body's.
+    /// The first pick's body and another picked one, where one body has a face at every pick, each
+    /// in its own frame: parts built at one place and placed apart. A feature that works on one body
+    /// and looks its faces up by their points alone takes all the picks for that body's.
     hidden: Option<[String; 2]>,
 }
 
