@@ -513,6 +513,8 @@ fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
     h.step(&json!({"click":{"plane":"XY"},"shift":true})).unwrap();
     assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, .. }] if name == "XY"));
     assert!(h.app.session.section.is_empty());
+    // With a plane picked, a plain click picks again only while Plane is the active field (#44065).
+    click_plane(&mut h);
     h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
     assert!(matches!(&section_dialog(&h).2[..], [solidcraft_engine::Sel::Plane { name, feature: None }] if name == "XZ"));
     assert!(h.app.session.section.is_empty(), "a plain click replaces");
