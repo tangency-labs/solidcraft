@@ -17380,6 +17380,138 @@ fn conical_pin(r: f64, degrees: f64, h: f64, accuracy: f64) -> (String, f64) {
     )
 }
 
+/// [`step_import`]'s pipe with the seam of its spline bore taken out of the record: the bore is one
+/// closed face with a rim loop at each end and nothing between, as a design saved before the
+/// import put seams in holds it.
+fn without_the_bore_seam(pipe: &Body) -> Body {
+    use solidcore_record::brep::{Loop, Surface};
+    let mut rec = pipe.record().clone();
+    let bore = rec.faces.iter().position(|f| matches!(f.surface, Surface::Spline { .. })).unwrap();
+    let Loop::Edges { edges } = rec.faces[bore].loops[0].clone() else { panic!("a vertex loop") };
+    let seam = edges.iter().find(|a| edges.iter().filter(|b| b.edge == a.edge).count() == 2).unwrap().edge;
+    rec.faces[bore].loops = edges.into_iter().filter(|e| e.edge != seam).map(|e| Loop::Edges { edges: vec![e] }).collect();
+    assert_eq!(rec.faces[bore].loops.len(), 2);
+    rec.edges.remove(seam as usize);
+    for l in rec.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { continue };
+        edges.iter_mut().filter(|e| e.edge > seam).for_each(|e| e.edge -= 1);
+    }
+    let loops = rec.faces[bore].loops.clone();
+    for (i, e) in rec.edges.iter_mut().enumerate() {
+        for u in e.uses.iter_mut().filter(|u| u.face as usize == bore) {
+            let rim = |l: &Loop| matches!(l, Loop::Edges { edges } if edges[0].edge as usize == i);
+            (u.r#loop, u.position) = (loops.iter().position(rim).unwrap() as u32, 0);
+        }
+    }
+    Body::from_record(rec).unwrap()
+}
+
+/// A closed spline bore that reaches a boolean or a split without its seam gets the seam first:
+/// every result has the volume the pipe with its seam gives, checked at once or left for later,
+/// and each face and edge of a result is traced to the body the caller gave. (Without the seam the
+/// kernel takes the bore for the wrong region: the common part of the pipe and a pin through its
+/// wall came out as one closed, passing body of the wrong volume.)
+#[test]
+fn a_spline_bore_that_lost_its_seam_never_gives_a_wrong_volume() {
+    use crate::Validation::{EachFeature, EachStep};
+    use crate::history::{BodyHistory as _, EdgeOrigin};
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let seamed = &imported.bodies[0].body;
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(seamed);
+    assert!((whole - pipe_with_a_spline_bore_volume()).abs() < 1e-6, "{whole}");
+    let bare = without_the_bore_seam(seamed);
+    let c = |x: f64, y: f64| Vec3::new(20.0 + x, 20.0 + y, 20.0);
+    let tools = [(Vec3::X, 0.0, 18.0), (Vec3::Y, 0.0, 18.0), (Vec3::X, 8.0, 10.0)]
+        .map(|(dir, from, long)| (cylinder(c(from * dir.x, from * dir.y), dir, 2.0, long).unwrap(), 4.0 * std::f64::consts::PI * long));
+    let plane = |z: f64, x: Vec3, y: Vec3| Plane { origin: Vec3::new(20.0, 20.0, z), x, y };
+    let planes = [plane(15.0, Vec3::X, Vec3::Y), plane(0.0, Vec3::Y, Vec3::Z), plane(0.0, Vec3::X, Vec3::Z)];
+    // Every way a feature reaches these, with the operands its history is over.
+    let (mut wrong, mut left_wrong) = (Vec::new(), Vec::new());
+    let mut judge = |what: String, made: Result<Vec<Body>>, over: &[&Body], right: &[f64]| {
+        let made = match made {
+            Ok(made) => made,
+            Err(e) => return wrong.push(format!("{what}: {e}")),
+        };
+        let got: Vec<f64> = made.iter().map(volume).collect();
+        if got.len() != right.len() || got.iter().zip(right).any(|(g, r)| (g - r).abs() > 1e-6) {
+            wrong.push(format!("{what}: {got:?}, not {right:?}"));
+        }
+        for body in &made {
+            match body.history() {
+                None => wrong.push(format!("{what}: no history")),
+                Some(h) => {
+                    h.check(body, over).unwrap();
+                    let (k, rims) = (over.iter().position(|b| b.edge_count() == bare.edge_count()).unwrap(), bare.edge_count());
+                    let traced = |o: &EdgeOrigin| matches!(o, EdgeOrigin::Edge { operand, edge } if *operand == k && *edge < rims);
+                    if !h.edges.iter().any(|e| e.origins.iter().any(traced)) && right.iter().sum::<f64>() > whole / 2.0 {
+                        wrong.push(format!("{what}: no edge traced to the pipe's own"));
+                    }
+                }
+            }
+        }
+    };
+    for mode in [EachFeature, EachStep] {
+        for (i, (tool, own)) in tools.iter().enumerate() {
+            let common = volume(&boolean(seamed, tool, BoolOp::Intersect).unwrap().unwrap());
+            for (op, right) in [(BoolOp::Intersect, common), (BoolOp::Cut, whole - common), (BoolOp::Union, whole + own - common)] {
+                let made = kept_under(mode, || Ok(boolean(&bare, tool, op)?.into_iter().collect()));
+                judge(format!("{mode:?} tool {i} {op:?}"), made, &[&bare, tool], &[right]);
+            }
+            let made = kept_under(mode, || Ok(boolean(tool, &bare, BoolOp::Cut)?.into_iter().collect()));
+            let made = made.map(|m| vec![m.iter().map(volume).sum::<f64>()]);
+            if !made.as_ref().is_ok_and(|m| (m[0] - (own - common)).abs() < 1e-6) {
+                left_wrong.push(format!("{mode:?} tool {i} cut by the pipe: {made:?}, not {}", own - common));
+            }
+            let made = kept_under(mode, || Ok(vec![crate::union_all(&[tool, &bare])?]));
+            judge(format!("{mode:?} tool {i} union of all"), made, &[tool, &bare], &[whole + own - common]);
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let split = |b: &Body| kept_under(mode, || crate::split_body(b, &crate::SplitTool::Plane(*plane)));
+            let right: Vec<f64> = split(seamed).unwrap().iter().map(volume).collect();
+            assert!((right.iter().sum::<f64>() - whole).abs() < 1e-6, "{right:?}");
+            judge(format!("{mode:?} plane {i}"), split(&bare), &[&bare], &right);
+        }
+    }
+    wrong.extend(left_wrong);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A bore that winds round a spline whose two ends do not meet has no seam to be given: a boolean
+/// or a split of it is refused, and says why, whichever operand it is. A body
+/// with a fault elsewhere (a corner off its edges) still gets the seam it can have.
+#[test]
+fn a_spline_bore_that_cannot_have_a_seam_is_refused() {
+    use solidcore_record::brep::Surface;
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let seamed = &imported.bodies[0].body;
+    let bare = without_the_bore_seam(seamed);
+    let pin = cylinder(Vec3::new(20.0, 20.0, 20.0), Vec3::X, 2.0, 18.0).unwrap();
+
+    let mut rec = bare.record().clone();
+    let bore = rec.faces.iter_mut().find(|f| matches!(f.surface, Surface::Spline { .. })).unwrap();
+    let Surface::Spline { points, .. } = &mut bore.surface else { panic!("not a spline") };
+    points.last_mut().unwrap().iter_mut().for_each(|p| p[0] -= 0.5);
+    let open = Body::from_record(rec).unwrap();
+    let refused = |what: &str, made: Result<Vec<Body>>| {
+        let why = made.expect_err(what).to_string();
+        assert!(why.contains("a closed spline face of the body has no seam edge"), "{what}: {why}");
+    };
+    for op in [BoolOp::Intersect, BoolOp::Cut, BoolOp::Union] {
+        refused("the pipe first", boolean(&open, &pin, op).map(|b| b.into_iter().collect()));
+        refused("the pipe second", boolean(&pin, &open, op).map(|b| b.into_iter().collect()));
+    }
+    refused("the union of all", crate::union_all(&[&pin, &open]).map(|b| vec![b]));
+    let level = Plane { origin: Vec3::new(15.0, 15.0, 15.0), x: Vec3::X, y: Vec3::Y };
+    refused("the split", crate::split_body(&open, &crate::SplitTool::Plane(level)));
+
+    let mut rec = bare.record().clone();
+    rec.vertices[0].point[2] += 0.05;
+    let faulty = Body::from_record(rec).unwrap();
+    let common = |b: &Body| measure(&boolean(b, &pin, BoolOp::Intersect).unwrap().unwrap()).unwrap().volume;
+    assert!((common(&faulty) - common(seamed)).abs() < 1e-6);
+}
+
 /// #42542: a cone stays a cone however coarse the accuracy its file states, and so does it through
 /// our own export, which goes on stating that accuracy: read as the cylinder within it,
 /// the pin lost 3.6 % of its volume, and its export stated five times the accuracy.
@@ -17408,6 +17540,67 @@ fn a_shallow_cone_stays_a_cone_whatever_accuracy_its_file_states() {
                     .fold(0.0, f64::max);
                 assert!(stated <= accuracy * (1.0 + 1e-9), "{what}: the export states {stated}");
             }
+        }
+    }
+}
+
+/// The volume of `pipe_spline_bore_without_a_seam.step`: a wall of radius 12 and length 40 around
+/// a bore whose rows are circles of four cubic pieces, of radius r(t) = 6 - 3t + 3t² at z = 40t.
+/// (A cubic piece with its middle points k off its ends covers (1 + 1.2k - 0.3k²)/2 of r².)
+fn pipe_with_a_spline_bore_volume() -> f64 {
+    let k = 0.552_284_749_830_793_6;
+    let of_unit = 2.0 * (1.0 + 1.2 * k - 0.3 * k * k);
+    40.0 * (144.0 * std::f64::consts::PI - of_unit * 30.3)
+}
+
+/// What came of `op`, kept as a design keeps it under `mode`.
+fn kept_under(mode: crate::Validation, op: impl FnOnce() -> Result<Vec<Body>>) -> Result<Vec<Body>> {
+    let (made, deferred) = crate::validating(mode, op);
+    let made = made?;
+    if deferred {
+        made.iter().try_for_each(crate::check_kept)?;
+    }
+    Ok(made)
+}
+
+/// A pipe whose bore is one closed, non-periodic B-spline face written with two loops and no seam
+/// comes in with the seam put in, and is cut through that face, joined on both sides of it and
+/// split across and along it, with the volumes these leave.
+#[test]
+fn a_pipe_with_a_spline_bore_without_a_seam_is_cut_joined_and_split() {
+    use crate::Validation::{EachFeature, EachStep};
+    let imported = step_import(include_str!("../../../../tests/step-regressions/pipe_spline_bore_without_a_seam.step")).unwrap();
+    let [came] = imported.bodies.as_slice() else { panic!("{} bodies: {:?}", imported.bodies.len(), imported.warnings) };
+    assert!(came.closed && came.refused.is_none(), "{:?} {:?}", came.refused, imported.warnings);
+    let pipe = &came.body;
+    let volume = |b: &Body| measure(b).unwrap().volume;
+    let whole = volume(pipe);
+    assert!((whole - pipe_with_a_spline_bore_volume()).abs() < 1e-6, "{whole}");
+    assert!(crate::validation::failing_check(pipe).unwrap().into_failure().is_none());
+    let c = |x: f64, y: f64| Vec3::new(20.0 + x, 20.0 + y, 20.0);
+    // Through the wall and the bore's face, over its seam and a quarter turn from it, and into the
+    // wall alone.
+    let tools = [(Vec3::X, 0.0, 18.0), (Vec3::Y, 0.0, 18.0), (Vec3::X, 8.0, 10.0)]
+        .map(|(dir, from, long)| (cylinder(c(from * dir.x, from * dir.y), dir, 2.0, long).unwrap(), 4.0 * std::f64::consts::PI * long));
+    let plane = |z: f64, x: Vec3, y: Vec3| Plane { origin: Vec3::new(20.0, 20.0, z), x, y };
+    let planes = [plane(15.0, Vec3::X, Vec3::Y), plane(0.0, Vec3::Y, Vec3::Z), plane(0.0, Vec3::X, Vec3::Z)];
+    for mode in [EachFeature, EachStep] {
+        for (i, (tool, own)) in tools.iter().enumerate() {
+            let made = |op| {
+                let made = kept_under(mode, || Ok(boolean(pipe, tool, op)?.into_iter().collect()));
+                volume(&made.unwrap_or_else(|e| panic!("{mode:?} tool {i} {op:?}: {e}"))[0])
+            };
+            let common = made(BoolOp::Intersect);
+            assert!(common > 40.0 && common < own - 60.0, "{mode:?} tool {i}: {common} of {own}");
+            assert!((made(BoolOp::Cut) - (whole - common)).abs() < 1e-6, "{mode:?} tool {i}");
+            assert!((made(BoolOp::Union) - (whole + own - common)).abs() < 1e-6, "{mode:?} tool {i}");
+        }
+        for (i, plane) in planes.iter().enumerate() {
+            let pieces = kept_under(mode, || crate::split_body(pipe, &crate::SplitTool::Plane(*plane)));
+            let volumes: Vec<f64> = pieces.unwrap_or_else(|e| panic!("{mode:?} plane {i}: {e}")).iter().map(volume).collect();
+            assert_eq!(volumes.len(), 2, "{mode:?} plane {i}");
+            assert!((volumes.iter().sum::<f64>() - whole).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?} of {whole}");
+            assert!(i == 0 || (volumes[0] - volumes[1]).abs() < 1e-6, "{mode:?} plane {i}: {volumes:?}");
         }
     }
 }
