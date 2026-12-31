@@ -720,6 +720,7 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
         }
         PlaneRef::Midplane { .. }
         | PlaneRef::TwoEdges { .. }
+        | PlaneRef::FacePairs { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::AlongPath { .. }

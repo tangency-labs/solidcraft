@@ -258,6 +258,75 @@ fn two_edges_through_a_corner_give_their_plane() {
     assert_along(p.normal, Z, 1e-12);
 }
 
+/// Two walls at an angle, their outside faces through the origin: the plane through the outside
+/// corner line and the inside one is the mitre plane, and it halves the angle between walls of one
+/// thickness. (SolidCraft's Plane Through Two Face Pairs, tangency-labs/solidcraft#10114.)
+#[test]
+fn two_pairs_of_wall_faces_give_the_mitre_plane() {
+    for degrees in [90.0_f64, 35.0, 143.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        // One wall runs along X and the other along (cos, sin, 0). Out of each wall's outside face,
+        // and out of its inside face the other way.
+        let (n, m) = ([0.0, -1.0, 0.0], [-sin, cos, 0.0]);
+        let at = |out: Point, depth: f64| out.map(|c| -c * depth);
+        for (t, u) in [(10.0, 10.0), (4.0, 10.0), (10.0, 4.0)] {
+            let outside = [plane(ORIGIN, n, X), plane(ORIGIN, m, Z)];
+            let inside = [
+                plane(at(n, t), n.map(|c| -c), X),
+                plane(at(m, u), m.map(|c| -c), Z),
+            ];
+            let [a, b] = &outside;
+            let [c, d] = &inside;
+            let p = plane_through_plane_pairs([a, b], [c, d]).unwrap();
+            let corner = [(u + t * cos) / sin, t, 0.0];
+            for q in [ORIGIN, Z, corner, [corner[0], corner[1], 25.0]] {
+                let off = dot(sub(q, p.origin), p.normal);
+                assert!(off.abs() <= 1e-9, "{degrees} deg, {t} and {u}: {off}");
+            }
+            if t == u {
+                assert!((dot(p.normal, n).abs() - dot(p.normal, m).abs()).abs() <= 1e-12);
+            }
+        }
+    }
+}
+
+/// The second pair's line leans one way, is parallel to the first and leans the other way: the
+/// plane is z = 0 each time, and it does not turn over.
+#[test]
+fn a_plane_through_two_pairs_keeps_its_face_as_a_wall_turns() {
+    let ground = plane(ORIGIN, Z, X);
+    let front = plane(ORIGIN, Y, X);
+    let normal = |t: f64| {
+        let back = plane([0.0, 1.0, 0.0], [-t, 1.0, 0.0], Z);
+        plane_through_plane_pairs([&ground, &front], [&ground, &back])
+            .unwrap()
+            .normal
+    };
+    let level = normal(0.0);
+    for t in [-0.01, -1e-7, 1e-7, 0.01] {
+        assert_close(normal(t), level, 1e-12);
+    }
+}
+
+#[test]
+fn pairs_of_planes_that_give_no_plane_refuse() {
+    let x0 = plane(ORIGIN, X, Y);
+    let x4 = plane([4.0, 0.0, 0.0], X, Y);
+    let y0 = plane(ORIGIN, Y, X);
+    let z4 = plane([0.0, 0.0, 4.0], Z, X);
+    for (first, second, refusal) in [
+        ([&x0, &x4], [&y0, &z4], DatumRefusal::ParallelPlanes),
+        ([&y0, &z4], [&x0, &x4], DatumRefusal::ParallelPlanes),
+        ([&x0, &y0], [&y0, &x0], DatumRefusal::CollinearPoints),
+        ([&x4, &z4], [&x0, &y0], DatumRefusal::NotCoplanar),
+    ] {
+        assert_eq!(
+            plane_through_plane_pairs(first, second),
+            Err(Error::Datum(refusal))
+        );
+    }
+}
+
 #[test]
 fn three_box_corners_give_their_plane() {
     let p = plane_through_points([0.0, 0.0, 20.0], [40.0, 0.0, 20.0], [40.0, 30.0, 0.0]).unwrap();

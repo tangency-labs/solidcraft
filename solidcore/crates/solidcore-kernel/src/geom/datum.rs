@@ -27,6 +27,7 @@
 //! | [`line_meets_plane`] | (none) |
 //! | [`lines_closest`]  | (none)   |
 //! | [`plane_through_lines`] | (none) |
+//! | [`plane_facing_from`] | (none) |
 //! | [`plane_through_points`] | (none) |
 //! | [`plane_through_line_and_point`] | (none) |
 //! | [`midplane`]       | (none)   |
@@ -468,6 +469,47 @@ pub fn plane_through_lines(a: &Line, b: &Line, tol: &Tolerances) -> Result<Plane
         normal,
         x: a.direction,
     })
+}
+
+/// `plane`, which holds the line `along` of the plane `side`, faced by where it runs from that
+/// line: its normal is `along × d`, with `d` the direction in the plane that leads behind `side`.
+/// Where the plane is `side` itself there is no such direction, and it faces as `side` does.
+///
+/// The normal of [`plane_through_lines`] comes from its second line, so it turns over where the
+/// two lines go from one side of parallel to the other. This one only turns over where the plane
+/// passes through `side`.
+///
+/// # Errors
+/// `invalid_input` for a number not finite.
+pub fn plane_facing_from(
+    plane: &Plane,
+    side: &Plane,
+    along: &Line,
+    tol: &Tolerances,
+) -> Result<Plane> {
+    const OP: &str = "geom::datum::plane_facing_from";
+    check_finite(
+        &[
+            plane.origin,
+            plane.normal,
+            side.origin,
+            side.normal,
+            along.direction,
+        ],
+        OP,
+    )?;
+    let ext = extent(&[plane.origin, side.origin], tol);
+    let toward = if parallel(plane.normal, side.normal, ext, tol) {
+        side.normal
+    } else {
+        side.normal.cross(along.direction)
+    };
+    let normal = if plane.normal.dot(toward) < 0.0 {
+        -plane.normal
+    } else {
+        plane.normal
+    };
+    Ok(Plane { normal, ..*plane })
 }
 
 /// The plane through three points, in the world frame: origin `a`, x along `b - a`, normal

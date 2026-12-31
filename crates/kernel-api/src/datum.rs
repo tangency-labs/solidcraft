@@ -62,6 +62,10 @@ pub trait Datums: Backend {
     fn centroid(&self, points: &[Vec3]) -> Result<Vec3, DatumRefused>;
     /// The plane both lines lie in (origin on `a`, x along `a`).
     fn plane_through_lines(&self, a: Line, b: Line) -> Result<Plane, DatumRefused>;
+    /// The plane through the line where the planes of one pair meet and the line where those of
+    /// another meet (origin on the first line, x along it). The side it faces depends on the first
+    /// pair and where the plane runs from it, not on which way the second line leans.
+    fn plane_through_plane_pairs(&self, first: [&Plane; 2], second: [&Plane; 2]) -> Result<Plane, DatumRefused>;
     /// The plane through three points: origin `a`, x along `b - a`.
     fn plane_through_points(&self, a: Vec3, b: Vec3, c: Vec3) -> Result<Plane, DatumRefused>;
     /// The plane through a line and a point off it.

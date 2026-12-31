@@ -24,8 +24,13 @@ use solidcraft_engine::{Sel, Session};
 
 /// Whatever a method builds from.
 pub(super) const PICKS: Accept = PLANES | FACES | EDGES | AXES | CURVES | selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-/// The most references a method takes.
-const MAX: usize = 3;
+/// The most references the tool holds: Plane Through Two Face Pairs takes four (#10114), every
+/// other method of the three families that takes a set number takes three at most.
+fn most(tool: &str) -> usize {
+    if tool == "construct.plane" { 4 } else { THREE }
+}
+/// The picks held where no method takes a fourth.
+const THREE: usize = 3;
 const REFERENCES: &str = "ui.construct_auto.refs";
 
 /// The tool a dialog stands in for, and what was picked for it.
@@ -84,14 +89,14 @@ impl Auto {
         self.asked.is_some()
     }
 
-    /// A click: a new reference is added (the oldest goes past [`MAX`]); one picked already is
+    /// A click: a new reference is added (the oldest goes past [`most`]); one picked already is
     /// taken out.
     pub(super) fn toggle(&mut self, sel: Sel) {
         if let Some(i) = self.picks.iter().position(|p| selection::same_item(p, &sel)) {
             self.picks.remove(i);
         } else {
             self.picks.push(sel);
-            if self.picks.len() > MAX {
+            if self.picks.len() > most(self.tool) {
                 self.picks.remove(0);
             }
         }
@@ -184,7 +189,7 @@ pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     let picks: Vec<Sel> = selected
         .into_iter()
         .filter_map(|sel| if fits(PICKS, &sel) { Some(sel) } else { finished_sketch_pick(&app.session, sketch_picks, &sel) })
-        .take(MAX)
+        .take(most(tool))
         .collect();
     Some(choose(app, tool, picks, None))
 }
@@ -360,11 +365,17 @@ fn for_method(app: &SolveApp, spec: &CommandSpec, picks: &[Sel], was: Option<&Di
     place(&app.session, &mut d, picks, good).then_some(d)
 }
 
+/// Whether a command of `preview` made a feature that fails, which a session that keeps failed
+/// features (#34504) takes: a method that doesn't build all the same.
+fn failed(preview: &solidcraft_engine::Preview) -> bool {
+    preview.replies.iter().any(|r| r.get("error").is_some_and(|e| !e.is_null()))
+}
+
 /// The window of the method asked for in the Type row, where one was; else the first method's
 /// dialog, in the family's order, whose inputs take `picks` and that builds from them; else the
 /// first whose inputs take them (its error says why it doesn't build); else the tool's own
 /// window, waiting for picks. A method chosen again by the picks keeps its values.
-fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dialog>) -> Dialog {
+fn choose(app: &SolveApp, tool: &'static str, mut picks: Vec<Sel>, was: Option<&Dialog>) -> Dialog {
     let s = &app.session;
     let asked = was.and_then(|w| w.auto.as_ref()).and_then(|a| a.asked);
     let saved = was.and_then(|w| w.auto.as_ref()).map(|a| a.saved.clone()).unwrap_or_default();
@@ -375,7 +386,7 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
     // the ones picked for it; a pick it cannot hold stays with the tool, so a method that takes
     // it has it again.
     if let Some(&spec) = methods.iter().find(|m| Some(m.id) == asked) {
-        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok_and(|p| !failed(&p)));
         let complete = |d: &Dialog| apply_commands(app, d).is_ok();
         let any = |_: &Dialog| true;
         'asked: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete, &any] {
@@ -387,12 +398,12 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
             }
         }
     }
-    if chosen.is_none() && !picks.is_empty() {
+    while chosen.is_none() && !picks.is_empty() {
         // Plane at Angle builds from a sketch line alone at its default angle (#17274), but one sketch
         // line keeps choosing Plane Along Path, as it did: the engine's `construct.plane` takes Plane
         // at Angle only when an angle is given. A body edge alone is chosen as #20233 left it.
         let complete = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok();
-        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
+        let builds = |d: &Dialog| !one_line_angle_plane(s, d) && apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok_and(|p| !failed(&p)));
         'tries: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete] {
             for &spec in &methods {
                 if let Some(d) = for_method(app, spec, &picks, was, good) {
@@ -400,6 +411,16 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
                     break 'tries;
                 }
             }
+        }
+        if chosen.is_some() || picks.len() <= THREE {
+            break;
+        }
+        // Nothing takes the fourth pick beside the others: the window holds three, the newest
+        // where they were clicked, the first ones of a selection.
+        if was.is_some() {
+            picks.remove(0);
+        } else {
+            picks.pop();
         }
     }
     let mut d = chosen.unwrap_or_else(|| {

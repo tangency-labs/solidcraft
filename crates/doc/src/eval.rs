@@ -11687,6 +11687,11 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(b, out);
             geo_datum_paths(c, out);
         }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                geo_datum_paths(g, out);
+            }
+        }
         PlaneRef::Tangent { face, reference, point, .. } => {
             geo_datum_paths(face, out);
             for r in [reference, point].into_iter().flatten() {
@@ -11747,6 +11752,11 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, a, out);
             geo_construction_owners(doc, comp, b, out);
             geo_construction_owners(doc, comp, c, out);
+        }
+        PlaneRef::FacePairs { a, b, c, d } => {
+            for g in [a, b, c, d] {
+                geo_construction_owners(doc, comp, g, out);
+            }
         }
         PlaneRef::Tangent { face, reference, point, .. } => {
             geo_construction_owners(doc, comp, face, out);
@@ -47952,6 +47962,7 @@ fn plane_reads_geometry(plane: &PlaneRef) -> bool {
         PlaneRef::ThroughPoint { .. }
         | PlaneRef::Midplane { .. }
         | PlaneRef::TwoEdges { .. }
+        | PlaneRef::FacePairs { .. }
         | PlaneRef::AxisPoint { .. }
         | PlaneRef::ThreePoints { .. }
         | PlaneRef::Tangent { .. }
@@ -49188,7 +49199,7 @@ fn world_state_placed(
 }
 
 /// `plane` for a feature of component `comp`, with each construction plane of another component
-/// (under any offset or flip of it) given as the plane where that component puts it, in `comp`'s
+/// (under any offset or flip of it, or in a pair of faces) given as the plane where that component puts it, in `comp`'s
 /// frame (#11734). A construction plane is kept in its own component's frame, as the axes are
 /// (`construction_axis_in`), so a plane read as it is would fall in the wrong place for a feature
 /// of a component placed differently. A captured construction plane is resolved directly in its
@@ -49212,6 +49223,9 @@ pub(crate) fn construction_planes_in_frame<'a>(
             | PlaneRef::AtAngle { base, .. }
             | PlaneRef::Attached { base, .. }
             | PlaneRef::ThroughPoint { base, .. } => foreign(doc, comp, base),
+            PlaneRef::FacePairs { a, b, c, d } => {
+                [a, b, c, d].into_iter().any(|g| matches!(&**g, crate::construct::GeoRef::Plane { plane } if foreign(doc, comp, plane)))
+            }
             _ => false,
         }
     }
@@ -49237,6 +49251,13 @@ pub(crate) fn construction_planes_in_frame<'a>(
             | PlaneRef::AtAngle { base, .. }
             | PlaneRef::Attached { base, .. }
             | PlaneRef::ThroughPoint { base, .. } => map(doc, st, comp, base)?,
+            PlaneRef::FacePairs { a, b, c, d } => {
+                for g in [a, b, c, d] {
+                    if let crate::construct::GeoRef::Plane { plane } = &mut **g {
+                        map(doc, st, comp, plane)?;
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())

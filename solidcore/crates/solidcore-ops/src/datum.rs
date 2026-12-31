@@ -508,6 +508,31 @@ pub fn plane_through_lines(a: &Line, b: &Line) -> Result<Plane> {
     })
 }
 
+/// The plane through the line where the planes of the pair `first` meet and the line where those
+/// of `second` meet: the mitre plane of two walls, from their two outside and two inside faces.
+/// Its origin is on the first line and x along it. It faces the side `first line × d`, with `d`
+/// the direction in it that leads behind the second plane of `first`: the same side whichever way
+/// the second line leans.
+///
+/// # Errors
+/// [`DatumRefusal::ParallelPlanes`] when the planes of a pair are parallel;
+/// [`DatumRefusal::CollinearPoints`] when both pairs meet in one line;
+/// [`DatumRefusal::NotCoplanar`] when their lines are skew.
+pub fn plane_through_plane_pairs(first: [&Plane; 2], second: [&Plane; 2]) -> Result<Plane> {
+    for p in first.iter().chain(&second) {
+        finite(&[p.origin, p.normal, p.x])?;
+    }
+    run("datum::plane_through_plane_pairs", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let ([a, b], [c, d]) = (first, second);
+        let side = kplane(b)?;
+        let along = kd::planes_meet(&kplane(a)?, &side, &tol)?;
+        let other = kd::planes_meet(&kplane(c)?, &kplane(d)?, &tol)?;
+        let plane = kd::plane_through_lines(&along, &other, &tol)?;
+        Ok(oplane(kd::plane_facing_from(&plane, &side, &along, &tol)?))
+    })
+}
+
 /// The plane through three points: origin `a`, x along `b − a`, normal `(b − a) × (c − a)`.
 ///
 /// # Errors

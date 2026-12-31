@@ -250,6 +250,7 @@ fn construction_ids_follow_copies_in_every_definition() {
     let planes = [
         json!({"type": "midplane", "a": plane, "b": plane}),
         json!({"type": "two_edges", "a": axis, "b": axis}),
+        json!({"type": "face_pairs", "a": plane, "b": axis, "c": axis, "d": plane}),
         json!({"type": "axis_point", "axis": axis, "point": point}),
         json!({"type": "three_points", "a": point, "b": point, "c": point}),
         json!({"type": "tangent", "face": plane, "at": [0, 0, 0], "point": point}),

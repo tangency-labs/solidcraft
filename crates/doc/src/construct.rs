@@ -453,6 +453,9 @@ pub(crate) enum Asked {
     CentreFace,
     AlongPath { t: f64 },
     PlaneTwoEdges,
+    FirstPair,
+    SecondPair,
+    FacePairs,
     AxisPoint,
     ThreePoints,
     Tangent,
@@ -481,6 +484,10 @@ fn words(asked: Asked, r: &DatumRefusal) -> Option<String> {
         }
         (Asked::PlaneTwoEdges, DatumRefusal::NotCoplanar) => "the edges are not in one plane",
         (Asked::PlaneTwoEdges, DatumRefusal::CollinearPoints) => "the edges are on one line",
+        (Asked::FirstPair, DatumRefusal::ParallelPlanes) => "the faces of the first pair are parallel, so they don't meet in a line",
+        (Asked::SecondPair, DatumRefusal::ParallelPlanes) => "the faces of the second pair are parallel, so they don't meet in a line",
+        (Asked::FacePairs, DatumRefusal::NotCoplanar) => "the lines where the two pairs of faces meet are not in one plane",
+        (Asked::FacePairs, DatumRefusal::CollinearPoints) => "the two pairs of faces meet on the same line",
         (Asked::AxisPoint, DatumRefusal::PointOnAxis) => {
             "the point is on the axis: pick a point off the axis to define a unique plane. For a plane square to the axis through this point, use Plane Through Point, Square To Line"
         }
@@ -2667,6 +2674,18 @@ pub(crate) fn resolve_geo_plane(ctx: &Ctx, p: &PlaneRef) -> Result<Plane> {
             }
         }
         PlaneRef::TwoEdges { a, b } => through_lines(line(ctx, a)?, line(ctx, b)?),
+        PlaneRef::FacePairs { a, b, c, d } => {
+            let (a, b, c, d) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?, plane(ctx, d)?);
+            kernel::datum::plane_through_plane_pairs([&a, &b], [&c, &d]).map_err(|e| {
+                // The kernel says that a pair is parallel, not which one.
+                let asked = match &e {
+                    kernel::KernelError::Datum(DatumRefusal::ParallelPlanes) if kernel::datum::planes_meet(&a, &b).is_err() => Asked::FirstPair,
+                    kernel::KernelError::Datum(DatumRefusal::ParallelPlanes) => Asked::SecondPair,
+                    _ => Asked::FacePairs,
+                };
+                worded(asked, e)
+            })
+        }
         PlaneRef::AxisPoint { axis, point: at } => {
             let l = line(ctx, axis)?;
             let on_edge = match at.as_ref() {
@@ -3083,6 +3102,7 @@ impl PlaneRef {
             | PlaneRef::SquareToLine { line: a, point: b } => vec![a.as_mut(), b.as_mut()],
             PlaneRef::Perpendicular { plane, line } => vec![plane.as_mut(), line.as_mut()],
             PlaneRef::ThreePoints { a, b, c } => vec![a.as_mut(), b.as_mut(), c.as_mut()],
+            PlaneRef::FacePairs { a, b, c, d } => vec![a.as_mut(), b.as_mut(), c.as_mut(), d.as_mut()],
             PlaneRef::Tangent { face, reference, point, .. } => {
                 let mut v = vec![face.as_mut()];
                 v.extend(reference.as_deref_mut());
@@ -3133,7 +3153,7 @@ mod words_tests {
     /// construct, or one with no words of its own, reads as ops says it).
     #[test]
     fn every_refusal_reads_as_its_construct_words() {
-        let rows: [(Asked, R, &str); 22] = [
+        let rows: [(Asked, R, &str); 26] = [
             (Asked::AxisEdge, R::NotStraight { edge: None }, "the edge is not straight"),
             (Asked::ModelLine, R::NotStraight { edge: None }, "the edge is neither straight nor circular"),
             (Asked::ModelLine, R::NotCircular { edge: None }, "the edge is neither straight nor circular"),
@@ -3155,6 +3175,10 @@ mod words_tests {
             ),
             (Asked::PlaneTwoEdges, R::NotCoplanar, "the edges are not in one plane"),
             (Asked::PlaneTwoEdges, R::CollinearPoints, "the edges are on one line"),
+            (Asked::FirstPair, R::ParallelPlanes, "the faces of the first pair are parallel, so they don't meet in a line"),
+            (Asked::SecondPair, R::ParallelPlanes, "the faces of the second pair are parallel, so they don't meet in a line"),
+            (Asked::FacePairs, R::NotCoplanar, "the lines where the two pairs of faces meet are not in one plane"),
+            (Asked::FacePairs, R::CollinearPoints, "the two pairs of faces meet on the same line"),
             (
                 Asked::AxisPoint,
                 R::PointOnAxis,

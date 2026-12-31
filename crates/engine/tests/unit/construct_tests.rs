@@ -1641,6 +1641,182 @@ fn plane_through_two_edges() {
     assert!(s.execute("construct.plane.two_edges", &json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [40, 15, 20]}})).is_err(), "skew");
 }
 
+/// #10114: two walls at an angle, each with an inside and an outside face. The outside faces meet
+/// in one line and the inside faces in another, and the plane through both is the mitre plane:
+/// the one that two Axis Through Two Planes and a Plane Through Two Edges give. One wall runs along
+/// X, the other along (0.6, 0.8), Y or (-0.6, 0.8), and the outside faces meet at (7, -3).
+/// The angles themselves are tested in solidcore (`two_pairs_of_wall_faces_give_the_mitre_plane`).
+#[test]
+fn plane_through_two_face_pairs_is_the_mitre_plane_of_two_walls() {
+    let mut s = crate::session();
+    let face = |origin: [f64; 2], normal: [f64; 2]| json!({"plane": {"origin": [origin[0], origin[1], 0.0], "normal": [normal[0], normal[1], 0.0]}});
+    // The second wall's normal and a point of its inside face; then where the inside faces meet
+    // with a first wall 10 mm thick and with one of 4 mm.
+    for (normal, wall, inside) in [
+        ([0.8, -0.6], [15.0, -9.0], [[27.0, 7.0], [22.5, 1.0]]),
+        ([1.0, 0.0], [17.0, -3.0], [[17.0, 7.0], [17.0, 1.0]]),
+        ([0.8, 0.6], [15.0, 3.0], [[12.0, 7.0], [16.5, 1.0]]),
+    ] {
+        for (thick, [x, y]) in [10.0, 4.0].into_iter().zip(inside) {
+            let (a, b) = (face([7.0, -3.0], [0.0, 1.0]), face([7.0, -3.0], normal));
+            let (c, d) = (face([7.0, thick - 3.0], [0.0, 1.0]), face(wall, normal));
+            run(&mut s, "construct.plane.face_pairs", json!({"a": a, "b": b, "c": c, "d": d, "name": "Mitre"}));
+            run(&mut s, "construct.axis.two_planes", json!({"a": a, "b": b, "name": "Outside"}));
+            run(&mut s, "construct.axis.two_planes", json!({"a": c, "b": d, "name": "Inside"}));
+            run(&mut s, "construct.plane.two_edges", json!({"a": {"axis": "Outside"}, "b": {"axis": "Inside"}, "name": "ByAxes"}));
+            let (mitre, by_axes) = (plane(&s, "Mitre"), plane(&s, "ByAxes"));
+            assert!(near(mitre.origin, by_axes.origin) && near(mitre.x, by_axes.x) && parallel(mitre.y, by_axes.y), "{mitre:?} {by_axes:?}");
+            for p in [Vec3::new(7.0, -3.0, 0.0), Vec3::new(7.0, -3.0, 25.0), Vec3::new(x, y, 0.0), Vec3::new(x, y, 25.0)] {
+                assert!(on_plane(&mitre, p), "{normal:?}, {thick} thick: {p:?} is on {mitre:?}");
+            }
+            for _ in 0..4 {
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+}
+
+/// #10114: the second pair's line leans one way, runs beside the first and leans the other way.
+/// The plane stays where it is, and faces the same way.
+#[test]
+fn plane_through_two_face_pairs_keeps_its_side_when_a_face_turns() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 30, 0]}, "b": {"point": [0, 30, 10]}, "name": "Hinge"}));
+    run(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": {"origin": [0, 30, 0], "normal": [0, 1, 0]}, "axis": "Hinge", "angle": "turn", "name": "Turned"}),
+    );
+    let ground = json!({"plane": "XY"});
+    run(&mut s, "construct.plane.face_pairs", json!({"a": ground, "b": {"plane": "XZ"}, "c": ground, "d": {"plane": "Turned"}, "name": "Level"}));
+    let level = plane(&s, "Level");
+    assert!(parallel(level.normal(), Vec3::Z) && on_plane(&level, Vec3::ZERO), "{level:?}");
+    for turn in ["-2 deg", "-0.001 deg", "0.001 deg", "2 deg"] {
+        run(&mut s, "parameters.change", json!({"name": "turn", "expression": turn}));
+        let now = plane(&s, "Level");
+        assert!(near(now.normal(), level.normal()) && near(now.x, level.x), "{turn}: {now:?}");
+    }
+}
+
+/// #10114: a construction plane of another component is taken where that component puts it.
+#[test]
+fn plane_through_two_face_pairs_takes_a_plane_of_another_component_where_it_stands() {
+    let mut s = crate::session();
+    for (name, to) in [("Frame", [0, 30, 0]), ("Panel", [100, 0, 0])] {
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": format!("{name}:1"), "translate": to}));
+        if name == "Frame" {
+            run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 0, "name": "Back"}));
+        }
+    }
+    let in_world = plane(&s, "Back");
+    assert!(on_plane(&in_world, Vec3::new(5.0, 30.0, 5.0)), "{in_world:?}");
+    let face = |origin: [f64; 3], normal: [f64; 3]| json!({"plane": {"origin": origin, "normal": normal}});
+    let (left, front, right) = (face([0.0; 3], [1.0, 0.0, 0.0]), face([0.0; 3], [0.0, 1.0, 0.0]), face([40.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+    run(&mut s, "construct.plane.face_pairs", json!({"a": left, "b": front, "c": right, "d": {"plane": "Back"}, "name": "Diagonal"}));
+    let pl = plane(&s, "Diagonal");
+    for p in [Vec3::ZERO, Vec3::new(40.0, 30.0, 0.0), Vec3::new(40.0, 30.0, 20.0)] {
+        assert!(on_plane(&pl, p), "{p:?} on {pl:?}");
+    }
+    // The other component moves, and the plane goes with its face.
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "translate": [0, 20, 0]}));
+    let pl = plane(&s, "Diagonal");
+    assert!(on_plane(&pl, Vec3::ZERO) && on_plane(&pl, Vec3::new(40.0, 50.0, 20.0)), "{pl:?}");
+}
+
+/// #10114: the plane's faces are kept by name, so it follows a change of the part, and it is saved
+/// with the design.
+#[test]
+fn plane_through_two_face_pairs_follows_the_part_and_survives_saving() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": "long", "width": 30, "height": 20, "body_name": "Box"}));
+    run(
+        &mut s,
+        "construct.plane.face_pairs",
+        json!({"a": {"face": [0, 15, 10]}, "b": {"face": [20, 0, 10]}, "c": {"face": [40, 15, 10]}, "d": {"face": [20, 30, 10]}, "name": "Diagonal"}),
+    );
+    let holds = |s: &Session, points: [Vec3; 3]| {
+        let pl = plane(s, "Diagonal");
+        assert!(points.iter().all(|p| on_plane(&pl, *p)), "{points:?} on {pl:?}");
+    };
+    holds(&s, [Vec3::ZERO, Vec3::new(40.0, 30.0, 0.0), Vec3::new(40.0, 30.0, 20.0)]);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "75 mm"}));
+    holds(&s, [Vec3::ZERO, Vec3::new(75.0, 30.0, 0.0), Vec3::new(75.0, 30.0, 20.0)]);
+
+    let mut opened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    opened.refresh();
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    holds(&opened, [Vec3::ZERO, Vec3::new(75.0, 30.0, 0.0), Vec3::new(75.0, 30.0, 20.0)]);
+    run(&mut opened, "sketch.create", json!({"plane": "Diagonal"}));
+
+    // Reverse normal turns it over where it is.
+    let normal = plane(&s, "Diagonal").normal();
+    assert!(near(normal, plane(&opened, "Diagonal").normal()));
+    run(
+        &mut s,
+        "construct.plane.face_pairs",
+        json!({"a": {"face": [0, 15, 10]}, "b": {"face": [20, 0, 10]}, "c": {"face": [75, 15, 10]}, "d": {"face": [20, 30, 10]}, "reverse": true, "name": "Back"}),
+    );
+    assert!(near(plane(&s, "Back").normal(), normal * -1.0) && on_plane(&plane(&s, "Back"), Vec3::ZERO));
+}
+
+/// #10114: lines that cross give a plane too. Where there is none, the refusal says which pair is
+/// wrong and the design stays as it was.
+#[test]
+fn plane_through_two_face_pairs_says_why_there_is_no_plane() {
+    let mut s = part();
+    let left = json!({"face": [0, 15, 10]});
+    let right = json!({"face": [40, 15, 10]});
+    let front = json!({"face": [20, 0, 10]});
+    let back = json!({"face": [20, 30, 10]});
+    let top = json!({"face": [20, 15, 20]});
+    let round = json!({"face": [65, 0, 5]});
+    // The front left upright edge and the front top edge cross at a corner.
+    run(&mut s, "construct.plane.face_pairs", json!({"a": left, "b": front, "c": front, "d": top, "name": "Crossing"}));
+    let pl = plane(&s, "Crossing");
+    assert!(parallel(pl.normal(), Vec3::Y) && on_plane(&pl, Vec3::ZERO), "{pl:?}");
+
+    let before = s.doc.to_json();
+    for ([a, b, c, d], why) in [
+        ([&left, &right, &front, &top], "the faces of the first pair are parallel"),
+        ([&left, &front, &right, &left], "the faces of the second pair are parallel"),
+        ([&left, &front, &back, &top], "not in one plane"),
+        ([&left, &front, &front, &left], "on the same line"),
+        ([&left, &front, &right, &round], "plan"),
+    ] {
+        let error = s.execute("construct.plane.face_pairs", &json!({"a": a, "b": b, "c": c, "d": d})).unwrap_err().to_string();
+        assert!(error.contains(why), "{a} {b} {c} {d}: {error}");
+        assert_eq!(s.doc.to_json(), before, "the refusal left nothing behind");
+    }
+}
+
+/// #10114: `construct.plane` makes it from four faces, whichever order they are picked in, and
+/// still says so where four references make no plane.
+#[test]
+fn plane_through_two_face_pairs_is_what_four_faces_choose() {
+    let mut s = part();
+    let faces = [json!({"face": [0, 15, 10]}), json!({"face": [20, 0, 10]}), json!({"face": [40, 15, 10]}), json!({"face": [20, 30, 10]})];
+    let made = run(&mut s, "construct.plane", json!({"refs": faces, "with": {"name": "Ordered"}}));
+    assert_eq!(made["method"], "construct.plane.face_pairs");
+    assert!(on_plane(&plane(&s, "Ordered"), Vec3::new(40.0, 30.0, 5.0)) && on_plane(&plane(&s, "Ordered"), Vec3::ZERO));
+    // Left and right are parallel: they are taken in different pairs.
+    let [left, front, right, back] = faces;
+    run(&mut s, "construct.plane", json!({"refs": [left, right, front, back], "with": {"name": "Mixed"}}));
+    let pl = plane(&s, "Mixed");
+    assert!(on_plane(&pl, Vec3::ZERO) && on_plane(&pl, Vec3::new(40.0, 30.0, 5.0)), "{pl:?}");
+    // A session that keeps failed features doesn't stop at the first order, which fails.
+    s.set_keep_failed_features(true);
+    let made = run(&mut s, "construct.plane", json!({"refs": [left, right, front, back], "with": {"name": "Kept"}}));
+    assert!(made.get("error").is_none(), "{made}");
+    assert!(on_plane(&plane(&s, "Kept"), Vec3::ZERO) && on_plane(&plane(&s, "Kept"), Vec3::new(40.0, 30.0, 5.0)));
+    s.set_keep_failed_features(false);
+    let points = [json!({"point": [0, 0, 0]}), json!({"point": [1, 0, 0]}), json!({"point": [0, 1, 0]}), json!({"point": [0, 0, 1]})];
+    assert!(s.execute("construct.plane", &json!({"refs": points})).is_err());
+}
+
 #[test]
 fn plane_through_three_points() {
     let mut s = part();

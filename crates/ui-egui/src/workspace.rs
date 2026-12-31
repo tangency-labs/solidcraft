@@ -626,6 +626,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "construct.plane.at_angle",
                     "construct.plane.midplane",
                     "construct.plane.two_edges",
+                    "construct.plane.face_pairs",
                     "construct.plane.axis_point",
                     "construct.plane.three_points",
                     "construct.plane.tangent",
