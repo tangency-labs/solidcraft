@@ -5995,6 +5995,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             // Recompute the wall at its actual tips when it starts on a corner.
             "rib-plate-corner-22902".hash(&mut h);
         }
+        if matches!(&f.kind, FeatureKind::Rib { normal: false, growth: None, .. }) {
+            // So do those whose curves run on into a slanted wall, or end on one on both sides
+            // (#31260).
+            "rib-fills-where-it-goes-in-31260".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Rib { symmetric: true, .. }) {
         // Saved symmetric ribs predating #32930 had a face for every sample along a side that

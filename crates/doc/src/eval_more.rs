@@ -1532,9 +1532,152 @@ fn rib_tool(
     // body's inside is ambiguous; search from just inside the curve there, so the end does not
     // read the wall it touches as the body ahead and the end face stays square.
     let nudge = len / samples as f64 * 0.01;
-    // The run across the plane at each sample, toward `n`.
-    let run_side = |n: Vec2| -> Result<Vec<(Vec2, f64)>> {
+    // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
+    // wall of the part that is not square to it, or goes into one, that leaves a wedge of air
+    // between the rib and the wall (#31260): from the edge there, `tip` to `tip + n * h`, the points
+    // where a run on in `dir` meets the body, so the outline follows the wall down to the floor.
+    //
+    // With a `run`, the end is drawn on a wall that curves away across the thickness: the edge
+    // goes on by that much wherever that is in the wall at both of the rib's faces, from the
+    // curve's end down into the floor, so no sliver of air is left at its corners (#29931).
+    const PARTS: usize = 16;
+    // Whether the end's edge, `h` long, can go on by `run` from its point `p`: into the wall it
+    // is on, not another one past a gap, and in it at both of the rib's faces.
+    let runs_on = |p: Vec2, dir: Vec2, h: f64, run: Vec2| -> Result<bool> {
+        let into = entry(p, dir, 2.0 * h, 0.0)?.is_some_and(|(from, out)| from <= run.len() && run.len() <= out);
+        Ok(into && rib_faces_inside(&probes, ss, t, p + run))
+    };
+    // Where a run on in `dir` from the edge's point `p` meets the body, and how far off: the point
+    // goes on into it a little. As in `across`: a wall curving across the thickness stands further off at the rib's faces than at its middle (#18261), so it is
+    // found on both faces and between them, and the run reaches the furthest. `p` itself where it
+    // is in the body already, none where no body is within `limit`.
+    let meet = |p: Vec2, dir: Vec2, limit: f64| -> Result<Option<(Vec2, f64)>> {
+        let centre = entry(p, dir, limit, 0.0)?;
+        let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5]
+            .iter()
+            .map(|k| entry(p, dir, limit, k * t))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .chain(centre)
+            .collect();
+        let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { return Ok(None) };
+        let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
+        let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
+        if far <= tol {
+            return Ok(Some((p, 0.0)));
+        }
+        let d = if far < leaves { far + overlap.min(0.5 * (leaves - far)) } else { nearest.0 + overlap.min(0.5 * (nearest.1 - nearest.0)) };
+        Ok(Some((p + dir * d, far)))
+    };
+    // Whether the line between two points the runs on ended at lies in the body. The first may be the
+    // edge's own end (at 0 along it), which is on the wall's face only to a hair.
+    let joined = |a: (f64, Vec2), b: (f64, Vec2)| -> Result<bool> {
+        let l = a.1.dist(b.1);
+        if l <= nudge {
+            return Ok(true);
+        }
+        let (_, way) = cad_geom::vec_geom::end_directions(&[a.1, b.1], chord);
+        let slack = if a.0 <= 0.0 { nudge.max(0.05 * t) } else { nudge };
+        Ok(entry(a.1, way, l, 0.0)?.is_some_and(|(from, out)| from <= slack && out >= l - nudge))
+    };
+    // The points along the wall beside the edge from `at` to `at + n * h`, each with how far along the
+    // edge its run on starts, from the curve's side to the floor's, where the curve goes into that wall, or a wall on both sides of the curves ends on it.
+    // Only where one wall, with the floor at its foot, runs on beside the whole edge: none past a
+    // gap (below a flange, into a hole in the wall), where the edge stays straight.
+    let beside_edge = |at: Vec2, n: Vec2, h: f64, dir: Vec2| -> Result<Vec<(f64, Vec2)>> {
+        let point = |s: f64| meet(at + n * s, dir, 2.0 * h);
+        let mut out = Vec::new();
+        let (mut last, mut wedge) = ((0.0, at), false);
+        for i in 1..=PARTS {
+            let s = h * i as f64 / PARTS as f64;
+            let (p, off) = if i == PARTS {
+                (at + n * s, 0.0)
+            } else {
+                let Some(found) = point(s)? else { return Ok(Vec::new()) };
+                found
+            };
+            // The edge has come to the material it ends in: the floor, or the wall opposite.
+            let end = i == PARTS || (wedge && off <= 0.0);
+            let had = out.len();
+            if !follow_wall(last, (s, p), WALL_HALVINGS, &point, &joined, &mut out)? {
+                if !end {
+                    return Ok(Vec::new());
+                }
+                out.truncate(had);
+            }
+            if end {
+                break;
+            }
+            out.push((s, p));
+            // Square to the curve but for a hair, the wall is met where the edge is.
+            wedge = wedge || off > 0.01 * t;
+            last = (s, p);
+        }
+        Ok(if wedge { out } else { Vec::new() })
+    };
+    // Whether an end's edge touches the body. A curve often ends exactly on the wall's top edge,
+    // where a ray can slip past, so ask a hair down the edge.
+    let touches = |tip: Vec2, n: Vec2, dir: Vec2| -> Result<bool> {
+        let beside = tip + n * nudge.max(tol);
+        Ok(inside(beside, 0.0)? || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0)?.is_some())
+    };
+    // The same for an end of a wall on one side of the curves. Only where the end touches the
+    // body; none when the end edge is in the open.
+    let end_fill = |tip: Vec2, n: Vec2, h: f64, dir: Vec2, run: Option<Vec2>| -> Result<Vec<Vec2>> {
+        if h <= tol || (run.is_none() && !touches(tip, n, dir)?) {
+            return Ok(Vec::new());
+        }
+        let point = |s: f64| meet(tip + n * s, dir, 2.0 * h);
+        let mut out = Vec::new();
+        let mut last: Option<(f64, Vec2)> = None;
+        for i in 0..=PARTS {
+            let s = h * i as f64 / PARTS as f64;
+            if let Some(run) = run {
+                let p = tip + n * s;
+                if i == 0 || runs_on(p, dir, h, run)? {
+                    out.push(p + run);
+                    last = None;
+                    continue;
+                }
+            }
+            let s = if i == 0 { nudge.max(tol) } else { s };
+            // A point already in the body across the whole thickness adds none, nor does one with no
+            // body within the edge's own length twice.
+            let p = if i == PARTS {
+                tip + n * s
+            } else {
+                match point(s)? {
+                    Some((p, off)) if off > 0.0 => p,
+                    _ => continue,
+                }
+            };
+            // Between two of them, the corner at the wall's foot, where the straight line would cut it.
+            if let Some(last) = last {
+                let mut between = Vec::new();
+                if follow_wall(last, (s, p), WALL_HALVINGS, &point, &joined, &mut between)? {
+                    out.extend(between.into_iter().map(|(_, p)| p));
+                }
+            }
+            if i < PARTS {
+                out.push(p);
+                last = Some((s, p));
+            }
+        }
+        Ok(out)
+    };
+    // The run across the plane at each sample, toward `n`, and the wall's far side those runs reach;
+    // with `follow`, along the walls the curves go into (see `beside_edge`). Whether it does anywhere.
+    let run_across = |n: Vec2, follow: bool| -> Result<(Vec<(Vec2, f64)>, Vec<Vec2>, bool)> {
+        let mut followed = false;
         let mut wall: Vec<(Vec2, f64)> = Vec::with_capacity(along.len());
+        let mut far: Vec<Vec2> = Vec::with_capacity(along.len());
+        // Where the rib was filled out to a wall the curve goes into, the wall's far side in there keeps
+        // nearer the curve than the way it was filled along, so that the two never cross: at most
+        // `most` at a curve point `reach` or more past `at`, where the curve went in, and in
+        // proportion before. It never comes down onto the curve, as it would at `at` itself.
+        let near_the_curve = |(at, reach, most): (Vec2, f64, f64), q: Vec2, h: f64| h.min(most * (at.dist(q) / reach).min(1.0)).max(0.1 * nudge);
+        let mut held: Option<(Vec2, f64, f64)> = None;
         for (i, q) in along.iter().enumerate() {
             let from = if i == 0 {
                 point_on_polyline(&pts, nudge)
@@ -1555,14 +1698,33 @@ fn rib_tool(
                     h = 0.0;
                 }
             }
+            if let Some(way) = held {
+                if inside(*q, 0.0)? {
+                    h = near_the_curve(way, *q, h);
+                } else {
+                    held = None;
+                }
+            }
+            // Whether the curve goes into the material between the last sample and this one, on a run
+            // toward an end that may be filled out to it: from there the run across is none but the
+            // overlap.
+            let goes_in = match wall.last() {
+                Some(&(q0, h0)) if follow && held.is_none() && (h - h0).abs() > q0.dist(*q).max(tol) && h.max(h0) > overlap => {
+                    let (end, there) = if h < h0 { (1, *q) } else { (0, q0) };
+                    fill[end] && inside(there, 0.0)?
+                }
+                _ => false,
+            };
             // A run-on end meets the wall it reaches between two samples, where the run across the
             // plane jumps (from the far side to straight into that wall): find the jump closely, so
             // the outline does not cut a wedge off the corner there. Looked for wherever the run
             // changes more steeply than 45° between samples, whatever the thickness: samples are
             // about a quarter of the thickness apart, so a jump of under `t` is still a corner.
-            if extend.contains(&true)
-                && let Some(&(q0, h0)) = wall.last()
+            // So does a curve drawn on into the wall, without a run-on: found only where the wall
+            // is not square to it, and the rib fills out to it (#31260).
+            if let Some(&(q0, h0)) = wall.last()
                 && (h - h0).abs() > q0.dist(*q).max(tol)
+                && (goes_in || extend.contains(&true) && held.is_none())
             {
                 let (mut lo, mut hi, mut h_lo, mut h_hi) = (0.0, 1.0, h0, h);
                 for _ in 0..12 {
@@ -1595,27 +1757,89 @@ fn rib_tool(
                     let (short, long, end, other) = if h_lo < h_hi { (h_lo, h_hi, q0, *q) } else { (h_hi, h_lo, *q, q0) };
                     let mut deeper = 0.0;
                     let room = at.dist(end);
-                    if room > tol {
-                        let into = at.lerp(end, (t * 0.05 / room).min(0.5));
-                        let mut solid = true;
+                    let into = at.lerp(end, (t * 0.05 / room.max(tol)).min(0.5));
+                    let mut solid = room > tol;
+                    if solid {
                         for k in [-0.5, -0.25, 0.0, 0.25, 0.5] {
                             solid = solid && entry(into, n, limit, k * t)?.is_some_and(|(h, out)| h <= short && out >= long);
                         }
+                    }
+                    // A wall that is not square to the curve leaves that edge beside it in the open:
+                    // the rib fills out to the wall there (#31260).
+                    let mut beside: Vec<(f64, Vec2)> = Vec::new();
+                    if goes_in && !solid {
+                        let (_, dir) = cad_geom::vec_geom::end_directions(&[other, end], chord);
+                        beside = beside_edge(at, n, long, dir)?;
+                        // Where the rib was refused with that, the edge stays straight, as before.
+                        if !beside.is_empty() && rib_step_off_the_edge() {
+                            beside.clear();
+                        }
+                    }
+                    if room > tol {
                         if solid {
                             at = into;
-                        } else if rib_step_off_the_edge() && at.dist(other) > tol {
+                        } else if beside.is_empty() && extend.contains(&true) && rib_step_off_the_edge() && at.dist(other) > tol {
                             at = at.lerp(other, (t * 0.003 / at.dist(other)).min(0.5));
                             deeper = (t * 0.01).min(0.5 * (long - short));
                         }
                     }
                     let (d_lo, d_hi) = if h_lo < h_hi { (deeper, 0.0) } else { (0.0, deeper) };
-                    wall.push((at, h_lo + d_lo));
-                    wall.push((at, h_hi + d_hi));
+                    let filled = !beside.is_empty();
+                    followed |= filled;
+                    if let Some(way) = beside.first().map(|(s, p)| (at, p.dist(at + n * *s).max(tol), 0.5 * s)) {
+                        if h < h0 {
+                            held = Some(way);
+                            h = near_the_curve(way, *q, h);
+                        } else {
+                            // The curve comes out of that wall: the points before are the ones in it.
+                            for ((q, h), end) in wall.iter_mut().rev().zip(far.iter_mut().rev()) {
+                                if *end != *q + n * *h || !inside(*q, 0.0)? {
+                                    break;
+                                }
+                                *h = near_the_curve(way, *q, *h);
+                                *end = *q + n * *h;
+                            }
+                        }
+                    }
+                    let mut beside: Vec<Vec2> = beside.into_iter().map(|(_, p)| p).collect();
+                    if filled || extend.contains(&true) {
+                        wall.push((at, h_lo + d_lo));
+                        wall.push((at, h_hi + d_hi));
+                        // Along the wall beside the longer run, which then stands for the shorter one.
+                        if h_lo < h_hi {
+                            if !filled {
+                                far.push(at + n * (h_lo + d_lo));
+                            }
+                            far.append(&mut beside);
+                            far.push(at + n * (h_hi + d_hi));
+                        } else {
+                            far.push(at + n * (h_lo + d_lo));
+                            far.extend(beside.into_iter().rev());
+                            if !filled {
+                                far.push(at + n * (h_hi + d_hi));
+                            }
+                        }
+                    }
                 }
             }
             wall.push((*q, h));
+            far.push(*q + n * h);
         }
-        Ok(wall)
+        Ok((wall, far, followed))
+    };
+    let run_side = |n: Vec2| -> Result<(Vec<(Vec2, f64)>, Vec<Vec2>)> {
+        let (wall, far, followed) = run_across(n, true)?;
+        if followed {
+            // In a wall so thin where the curve goes in (a lip, a peak) that the two ways into it, down
+            // from the curve and along it from the edge, meet, the outline would cross itself.
+            let mut lp = Loop2::polygon(&wall.iter().map(|(q, _)| *q).chain(far.iter().rev().copied()).collect::<Vec<_>>());
+            lp.segs.retain(|s| s.start() != s.end());
+            if kernel::affine::loop_crosses_itself(&lp, 1e-9) != Some(false) {
+                let (wall, far, _) = run_across(n, false)?;
+                return Ok((wall, far));
+            }
+        }
+        Ok((wall, far))
     };
     let wall = run_side(n);
     // Both sides, each to its own next face. A side that faces no body stays on the curves, and
@@ -1636,79 +1860,18 @@ fn rib_tool(
         (wall, Some(Err(_))) => (n, wall, None),
         (wall, back) => (n, wall, back),
     };
-    // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
-    // wall of the part that is not square to it, that leaves a wedge of air between the rib and
-    // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
-    // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
-    // end touches the body; none when the end edge is in the open.
-    //
-    // With a `run`, the end is drawn on a wall that curves away across the thickness: the edge
-    // goes on by that much wherever that is in the wall at both of the rib's faces, from the
-    // curve's end down into the floor, so no sliver of air is left at its corners (#29931).
-    const PARTS: usize = 16;
-    // Whether the end's edge, `h` long, can go on by `run` from its point `p`: into the wall it
-    // is on, not another one past a gap, and in it at both of the rib's faces.
-    let runs_on = |p: Vec2, dir: Vec2, h: f64, run: Vec2| -> Result<bool> {
-        let into = entry(p, dir, 2.0 * h, 0.0)?.is_some_and(|(from, out)| from <= run.len() && run.len() <= out);
-        Ok(into && rib_faces_inside(&probes, ss, t, p + run))
-    };
-    let end_fill = |tip: Vec2, h: f64, dir: Vec2, run: Option<Vec2>| -> Result<Vec<Vec2>> {
-        // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
-        // hair down the end's edge. The rays meet the body's exact faces.
-        let beside = tip + n * nudge.max(tol);
-        let touches = inside(beside, 0.0)? || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0)?.is_some();
-        if (!touches && run.is_none()) || h <= tol {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for i in 0..=PARTS {
-            if let Some(run) = run {
-                let p = tip + n * (h * i as f64 / PARTS as f64);
-                if i == 0 || runs_on(p, dir, h, run)? {
-                    out.push(p + run);
-                    continue;
-                }
-            }
-            if i == PARTS {
-                break;
-            }
-            let p = if i == 0 { beside } else { tip + n * (h * i as f64 / PARTS as f64) };
-            // As in `across`: a wall curving across the thickness stands further off at the rib's
-            // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
-            // No body within the edge's own length twice adds no point.
-            let centre = entry(p, dir, 2.0 * h, 0.0)?;
-            let hits: Vec<(f64, f64)> = [-0.5, -0.25, 0.25, 0.5]
-                .iter()
-                .map(|k| entry(p, dir, 2.0 * h, k * t))
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .chain(centre)
-                .collect();
-            let Some(nearest) = centre.or_else(|| hits.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0))) else { continue };
-            let far = hits.iter().map(|(d, _)| *d).fold(f64::NEG_INFINITY, f64::max);
-            let leaves = hits.iter().map(|(_, o)| *o).fold(f64::INFINITY, f64::min);
-            // A point already in the body across the whole thickness adds none.
-            if far <= tol {
-                continue;
-            }
-            let d = if far < leaves { far + overlap.min(0.5 * (leaves - far)) } else { nearest.0 + overlap.min(0.5 * (nearest.1 - nearest.0)) };
-            out.push(p + dir * d);
-        }
-        Ok(out)
-    };
     let ends = |wall: &[(Vec2, f64)]| -> Result<(Vec<Vec2>, Vec<Vec2>)> {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return Ok((Vec::new(), Vec::new())) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
-        let start = if fill[0] { end_fill(q0, h0, dir0, runs[0])? } else { Vec::new() };
-        let end = if fill[1] { end_fill(q1, h1, dir1, runs[1])? } else { Vec::new() };
+        let start = if fill[0] { end_fill(q0, n, h0, dir0, runs[0])? } else { Vec::new() };
+        let end = if fill[1] { end_fill(q1, n, h1, dir1, runs[1])? } else { Vec::new() };
         Ok((start, end))
     };
     if let Some(back) = back {
         // Both sides reach a body: one band about the curves, its ends square. An end drawn on a
-        // curved wall goes on into it, where the whole of its edge can.
-        let side = |w: Result<Vec<(Vec2, f64)>>, n: Vec2| -> Result<Vec<Vec2>> { Ok(w?.iter().map(|(q, h)| *q + n * *h).collect()) };
-        let (ahead, behind) = (side(wall, n)?, side(back, n * -1.0)?);
+        // curved wall goes on into it, where the whole of its edge can. One on a wall that is not
+        // square to it fills out to that wall on the side where it leaves a wedge (#31260).
+        let ((wall, ahead), (back, behind)) = (wall?, back?);
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
         let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, dir: Vec2, run: Option<Vec2>| -> Result<Vec<Vec2>> {
             let (Some(a), Some(b), Some(run)) = (a, b, run) else { return Ok(Vec::new()) };
@@ -1719,8 +1882,25 @@ fn rib_tool(
             }
             Ok(vec![*a + run, *b + run])
         };
-        let last = run_on(ahead.last(), behind.last(), dir1, runs[1])?;
-        let first = run_on(behind.first(), ahead.first(), dir0, runs[0])?;
+        // From the end of one side's edge round by the curve to the end of the other's.
+        let fill_out = |from: Option<&(Vec2, f64)>, n: Vec2, to: Option<&(Vec2, f64)>, dir: Vec2| -> Result<Vec<Vec2>> {
+            let side = |tip: Option<&(Vec2, f64)>, n: Vec2| match tip {
+                Some(&(q, h)) if h > tol && touches(q, n, dir)? => beside_edge(q, n, h, dir),
+                _ => Ok(Vec::new()),
+            };
+            let mut out = side(from, n)?;
+            out.reverse();
+            out.extend(side(to, n * -1.0)?);
+            Ok(out.into_iter().map(|(_, p)| p).collect())
+        };
+        let mut last = run_on(ahead.last(), behind.last(), dir1, runs[1])?;
+        if last.is_empty() && fill[1] {
+            last = fill_out(wall.last(), n, back.last(), dir1)?;
+        }
+        let mut first = run_on(behind.first(), ahead.first(), dir0, runs[0])?;
+        if first.is_empty() && fill[0] {
+            first = fill_out(back.first(), n * -1.0, wall.first(), dir0)?;
+        }
         let mut poly = ahead;
         poly.extend(last);
         poly.extend(behind.into_iter().rev());
@@ -1736,12 +1916,11 @@ fn rib_tool(
         let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
         return finish(body, &region, true);
     }
-    let wall = wall?;
+    let (wall, far) = wall?;
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
     along.dedup_by(|b, a| b.dist(*a) <= tol);
-    let far: Vec<Vec2> = wall.iter().map(|(q, h)| *q + n * *h).collect();
     let fills = ends(&wall)?;
-    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, adjusted.as_deref(), drawn, &pts, &wall, n, tol, &fills) {
+    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, adjusted.as_deref(), drawn, &pts, (&wall, &far), n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
         let one_curve = |s: &Seg2, t: &Seg2| {
@@ -1777,16 +1956,17 @@ fn rib_tool(
 /// ends; then across to the far side `wall` reached, back along it, and across again. Where
 /// every sample reached the same distance (a depth the body did not cut short, a flat floor)
 /// the far side is the curves' pieces moved by it; otherwise it is the reached points joined by
-/// lines, as before. With each piece the index of the curve it comes from, so the spans of one
-/// curve are swept as one wall. None when the pieces do not run from `drawn`'s start to its end
-/// (the sampled outline is kept then).
+/// lines, as before (`far`, which also follows a wall the curves go into, see [`rib_tool`]). With
+/// each piece the index of the curve it comes from, so the spans of one curve are swept as one
+/// wall. None when the pieces do not run from `drawn`'s start to its end (the sampled outline is
+/// kept then).
 fn exact_rib_outline(
     ss: &SolvedSketch,
     ids: &[String],
     adjusted: Option<&[(Seg2, usize)]>,
     drawn: Option<(Vec2, Vec2)>,
     pts: &[Vec2],
-    wall: &[(Vec2, f64)],
+    (wall, far): (&[(Vec2, f64)], &[Vec2]),
     n: Vec2,
     tol: f64,
     fills: &(Vec<Vec2>, Vec<Vec2>),
@@ -1840,7 +2020,7 @@ fn exact_rib_outline(
         let d = n * h0;
         outline.extend(near.iter().rev().map(|(seg, k)| (shift(seg, d).reversed(), spare + 1 + k)));
     } else {
-        let mut back: Vec<Vec2> = wall.iter().rev().map(|(q, h)| *q + n * *h).collect();
+        let mut back: Vec<Vec2> = far.iter().rev().copied().collect();
         back.dedup_by(|b, a| b.dist(*a) <= tol);
         outline.extend(back.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     }
@@ -1853,6 +2033,36 @@ fn exact_rib_outline(
         outline = outline.into_iter().rev().map(|(seg, k)| (seg.reversed(), k)).collect();
     }
     Some((Region2 { outer: lp, holes: Vec::new() }, outline))
+}
+
+/// How often [`follow_wall`] halves the stretch between two points: to a 256th of it.
+const WALL_HALVINGS: u32 = 8;
+
+/// Adds to `out` the points between `a` and `b` that keep a rib's outline in the wall it is filled
+/// out to: each is given by how far along the rib's edge its run on started, and where that run ended
+/// in the material. Nothing where the line between the two is in the material all the way
+/// (`joined`). Else the run on from halfway (`met`) is added, and each half is followed alike: that
+/// comes close round the corner at the wall's foot, which one straight line cuts. False where
+/// they don't join however near, on the two sides of a gap: `out` then holds points to drop.
+fn follow_wall(
+    a: (f64, Vec2),
+    b: (f64, Vec2),
+    halvings: u32,
+    met: &dyn Fn(f64) -> Result<Option<(Vec2, f64)>>,
+    joined: &dyn Fn((f64, Vec2), (f64, Vec2)) -> Result<bool>,
+    out: &mut Vec<(f64, Vec2)>,
+) -> Result<bool> {
+    if joined(a, b)? {
+        return Ok(true);
+    }
+    let Some(left) = halvings.checked_sub(1) else { return Ok(false) };
+    let s = 0.5 * (a.0 + b.0);
+    let Some((p, _)) = met(s)? else { return Ok(false) };
+    if !follow_wall(a, (s, p), left, met, joined, out)? {
+        return Ok(false);
+    }
+    out.push((s, p));
+    follow_wall((s, p), b, left, met, joined, out)
 }
 
 /// Whether `q` (in sketch coordinates) is in the bodies' material at both faces of a rib `t` thick
