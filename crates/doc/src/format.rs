@@ -708,6 +708,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         keep_stitched_geometry_names(&mut d, header.version);
+        keep_one_wall_loops(&mut d, header.version, header.applied.as_deref());
         if DESIGN.predates_change(header.version, header.applied.as_deref(), CAPS_NAMED_BY_END) {
             crate::old_cap_names::mark(&mut d);
         }
@@ -731,6 +732,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     keep_stitched_geometry_names(&mut d, version);
+    keep_one_wall_loops(&mut d, version, applied.as_deref());
     if DESIGN.predates_change(version, applied.as_deref(), CAPS_NAMED_BY_END) {
         crate::old_cap_names::mark(&mut d);
     }
@@ -1306,6 +1308,17 @@ const SECTIONS_READ_AS_MADE: &str = "sections-read-as-made";
 fn mark_sampled_sections(d: &mut Document, version: u32, applied: Option<&[String]>) {
     if DESIGN.predates_change(version, applied, SECTIONS_READ_AS_MADE) {
         crate::project::mark_sampled_sections(d, version);
+    }
+}
+
+/// The change since which a loop one piece of a spline closes at a corner is two walls: see
+/// [`crate::one_wall_loops`].
+const LOOPS_IN_TWO_WALLS: &str = "closed-spline-corner-walls";
+
+/// Keep the one wall of such a loop in `d`, just read from a design from before, where it may be stood on.
+fn keep_one_wall_loops(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, LOOPS_IN_TWO_WALLS) {
+        crate::one_wall_loops::mark(d);
     }
 }
 

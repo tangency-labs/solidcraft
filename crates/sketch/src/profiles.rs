@@ -786,6 +786,7 @@ fn restore_exact(
     (exact, places): (&std::collections::HashMap<usize, Vec<Seg2>>, &Places),
     straight_conics: &std::collections::HashMap<usize, Seg2>,
     corners: Option<(&HashSet<usize>, &[Vec2])>,
+    one_wall_loops: bool,
 ) -> (Vec<Seg2>, Vec<LoopSegSource>, Vec<usize>) {
     let Walk { segs, ids, curves, param_ranges, ptags: tags, nodes, .. } = walk;
     let source = |x: usize| {
@@ -926,10 +927,14 @@ fn restore_exact(
             }
         }
     }
+    // As 0.78.0 had it ([`Sketch::one_wall_loops`]), a whole curve is one piece, and a part of one is cut
+    // only where one wall could not be made of it.
+    let whole = !matches!(&runs[..], [Run::Exact { t0, t1, .. }] if *t0 > 0.0 || *t1 < 1.0);
     let into_loop = |runs: Vec<Run>, together: bool| -> (Vec<Seg2>, Vec<LoopSegSource>) {
         let (mut segs, mut sources) = (Vec::new(), Vec::new());
         runs.into_iter().for_each(|r| r.push_into(together, &mut segs, &mut sources));
-        cut_at_corner(segs, sources)
+        let widest = if one_wall_loops { NARROW_CLOSE } else { std::f64::consts::PI - CORNER_TURN };
+        if one_wall_loops && whole { (segs, sources) } else { cut_at_corner(segs, sources, widest) }
     };
     let Some((by_chords, at)) = corners else {
         let (segs, sources) = into_loop(runs, false);
@@ -1170,6 +1175,10 @@ impl Run {
 /// that closes smoothly has no edge there, and stays one piece.
 const CORNER_TURN: f64 = 0.008_726_646_259_971_648;
 
+/// How narrow a loop made of a part of a curve was cut before that, in 0.78.0: 10.1° (radians), what
+/// SMLib's check takes over one wall.
+const NARROW_CLOSE: f64 = 0.176_278_254_451_427_1;
+
 /// How narrow such a loop is cut off its middle: 3° (radians). Cut half-way, a loop narrower than
 /// about 2.7° can make a body SMLib's check refuses (`Bad Gap`, `Bad CurveCusp`, #42200).
 const NEEDLE_CLOSE: f64 = 0.052_359_877_559_829_9;
@@ -1181,14 +1190,14 @@ const NEEDLE_CUTS: [f64; 2] = [0.4, 0.7];
 
 /// The parts, in its parameter, a loop goes on as that `seg` makes alone, where it meets itself at a
 /// corner ([`CORNER_TURN`]): two halves, and three parts at [`NEEDLE_CUTS`] below [`NEEDLE_CLOSE`].
-/// None where it stays one piece: it doesn't end where it starts, or closes smoothly.
-fn corner_parts(seg: &Seg2) -> Vec<[f64; 2]> {
+/// None where it stays one piece: it doesn't end where it starts, or closes at more than `widest`.
+fn corner_parts(seg: &Seg2, widest: f64) -> Vec<[f64; 2]> {
     if matches!(seg, Seg2::Line { .. } | Seg2::Arc { .. }) || seg.start().dist(seg.end()) > MERGE_TOL {
         return Vec::new();
     }
     let between = (seg.start_tangent().angle() - (-seg.end_tangent()).angle()).rem_euclid(TAU);
     let between = between.min(TAU - between);
-    if between > std::f64::consts::PI - CORNER_TURN {
+    if between > widest {
         return Vec::new();
     }
     let [first, second] = NEEDLE_CUTS;
@@ -1198,9 +1207,9 @@ fn corner_parts(seg: &Seg2) -> Vec<[f64; 2]> {
 /// `segs`, cut where it is the loop one piece of a curve makes alone, from a corner back to it: the
 /// same curve, for two walls that meet there. The piece is a whole curve, or the part of one from its
 /// own crossing back to it. Each part has its share of the source's parameters.
-fn cut_at_corner(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Vec<LoopSegSource>) {
+fn cut_at_corner(segs: Vec<Seg2>, sources: Vec<LoopSegSource>, widest: f64) -> (Vec<Seg2>, Vec<LoopSegSource>) {
     let ([seg], [source]) = (&segs[..], &sources[..]) else { return (segs, sources) };
-    let parts = corner_parts(seg);
+    let parts = corner_parts(seg, widest);
     if parts.is_empty() {
         return (segs, sources);
     }
@@ -1210,7 +1219,8 @@ fn cut_at_corner(segs: Vec<Seg2>, sources: Vec<LoopSegSource>) -> (Vec<Seg2>, Ve
 /// Whether `piece` is one of the pieces a region has for the closed curve `whole` of one span, which
 /// meets itself at a corner, run either way: to within a rounding of its points.
 pub fn is_cut_from_closed(whole: &Seg2, piece: &Seg2) -> bool {
-    if corner_parts(whole).is_empty() {
+    let corner = |s: &Seg2| corner_parts(s, std::f64::consts::PI - CORNER_TURN);
+    if corner(whole).is_empty() {
         return false;
     }
     let controls = |s: &Seg2| match *s {
@@ -1225,7 +1235,7 @@ pub fn is_cut_from_closed(whole: &Seg2, piece: &Seg2) -> bool {
     let size = want.iter().fold(1.0, |size: f64, p| size.max(p.len()));
     let same = |s: &Seg2| controls(s).iter().zip(&want).all(|(p, q)| p.dist(*q) <= 1e-12 * size);
     [*whole, whole.reversed()].iter().any(|way| {
-        corner_parts(way).into_iter().any(|[from, to]| {
+        corner(way).into_iter().any(|[from, to]| {
             let part = way.part(from, to);
             same(&part) || same(&part.reversed())
         })
@@ -2934,7 +2944,7 @@ fn fingerprint(sk: &Sketch, curves: &[usize], max_edges: usize) -> u128 {
     let mut h = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
     1u8.hash(&mut h[1]);
     let mut put = |f: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| h.iter_mut().for_each(f);
-    put(&|x| (max_edges, curves.len()).hash(x));
+    put(&|x| (max_edges, curves.len(), sk.one_wall_loops).hash(x));
     let pt = |x: &mut std::collections::hash_map::DefaultHasher, p: Option<Vec2>| match p {
         Some(p) => (1u8, p.x.to_bits(), p.y.to_bits()).hash(x),
         None => 0u8.hash(x),
@@ -4012,7 +4022,8 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
             let mut more: HashSet<usize> = HashSet::new();
             for &i in &again {
                 let (Some(w), Some(to)) = (traces.get(i), restored.get_mut(i)) else { continue };
-                let (segs, sources, without) = restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)));
+                let (segs, sources, without) =
+                    restore_exact(w, (&exact, &places), &straight_conic_segs, corners.map(|at| (&by_chords, at)), sk.one_wall_loops);
                 *to = (segs, sources);
                 more.extend(without);
             }
@@ -6177,6 +6188,30 @@ mod tests {
                 points.reverse();
             }
             points = raised(&points);
+        }
+    }
+
+    /// In a sketch saved before (`one_wall_loops`) a loop is as many pieces as 0.78.0 made it: a whole
+    /// curve one at any corner, a part of one two only below 10.1° (#45052).
+    #[test]
+    fn a_sketch_saved_before_keeps_its_loops_in_one_piece() {
+        let pieces = |mut sk: Sketch| {
+            let count = |sk: &Sketch| find_profiles(sk).iter().map(|p| p.region.outer.segs.len()).min().unwrap();
+            let now = count(&sk);
+            sk.one_wall_loops = true;
+            (now, count(&sk))
+        };
+        let mut drop = vec![(100.0, 0.0), (160.0, 50.0), (160.0, 0.0), (100.0, 0.0)];
+        for _ in 0..2 {
+            assert_eq!(pieces(with_double_points(std::slice::from_ref(&drop), &[])), (2, 1));
+            drop.reverse();
+        }
+        for (degrees, before) in [(5.0_f64, 2), (15.0, 1), (60.0, 1)] {
+            let k = 40.0 / (degrees * 0.5).to_radians().det_tan();
+            let (end, edge) = (40.0 * (1.331 - 1.1), k * (0.25 - 1.21));
+            let (inner, top) = (end - 2.2 / 3.0 * 40.0 * (3.0 * 1.21 - 1.0), edge + 2.2 / 3.0 * k * 2.2);
+            let spline = vec![(-end, edge), (-inner, top), (inner, top), (end, edge)];
+            assert_eq!(pieces(with_double_points(std::slice::from_ref(&spline), &[vec![spline[3], spline[0]]])), (2, before), "{degrees}");
         }
     }
 

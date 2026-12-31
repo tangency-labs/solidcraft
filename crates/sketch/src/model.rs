@@ -1240,6 +1240,11 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// A loop one piece of a spline makes alone, from a corner back to it, is one piece of its region,
+    /// for one wall that meets itself there, as 0.78.0 made it: a design saved before such a loop was
+    /// two walls has something that stands on the one (#45052). Off for a new sketch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_wall_loops: bool,
     /// Translation of this sketch from its construction plane, in the sketch component's
     /// coordinates. A paste can request this independently of the plane's captured placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1293,6 +1298,7 @@ impl Sketch {
             wires,
             wire_constraints,
             wires_joined,
+            one_wall_loops: _,    // Read for its regions, not solved.
             plane_translation: _, // Already included in the resolved frame.
             plane_placement: _,   // So is this.
             equations,
@@ -1353,6 +1359,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            one_wall_loops: false,
             plane_translation: None,
             plane_placement: None,
             frame: SketchFrame(None),

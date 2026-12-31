@@ -17,6 +17,7 @@ pub mod bom;
 pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
+mod one_wall_loops;
 pub mod pbr_appearance;
 pub mod placement_order;
 pub use body_transfer::carried_between;
