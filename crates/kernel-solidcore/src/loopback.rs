@@ -2946,10 +2946,11 @@ mod tests {
 
     /// Rounds and chamfers handed their choices follow those, not what holds on the thread: the
     /// corner type (a cube's corner of three chamfers, 9 faces in a point and 10 cut off), the
-    /// overflow (a round of 3 on a plate 2 thick), and a closed cavity 5 under a cube's faces, whose
-    /// corner a round of 18 passes by 0.4.
+    /// overflow (a round of 3 on a plate 2 thick), a closed cavity 5 under a cube's faces, whose
+    /// corner a round of 18 passes by 0.4, and a knife edge chamfered as before.
     #[test]
     fn a_registered_kernels_blends_follow_the_choices_they_are_handed() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         use solidcraft_kernel_api::{BlendChoices, BoolOp, ChamferCorner, FilletOverflow, FilletTurn, HeldKernel as _};
         let block = |a: f64, b: Vec3| crate::box_solid(Vec3::new(a, a, a), b).unwrap();
         let round = |of: &Body, at: Vec3, r: f64, choices: &BlendChoices| {
@@ -2985,6 +2986,33 @@ mod tests {
         assert!(round(&hollow, edge, 18.0, &plain).is_ok(), "opens the cavity");
         assert!(round(&hollow, edge, 18.0, &BlendChoices { voids_kept: true, ..plain }).is_err(), "keeps it closed");
         crate::with_voids_kept(|| assert!(round(&hollow, edge, 18.0, &plain).is_ok(), "as handed"));
+
+        // A plate 21 by 10 whose arc of radius 21 runs out tangent into its back at `tip`. As before,
+        // the chamfer there is the chord between the contacts of a ball of radius 2, which leaves
+        // 9432.157649 (the closed form in solidcore's `chamfer_knife_edge_by_the_ball`).
+        let (radius, tip) = (21.0, 62.0 + 1.0 / 6.0);
+        let at = Vec2::new;
+        let volume = |b: &Body| crate::issue_851_tests::planned_volume(b);
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: at(tip, 0.0), b: at(0.0, 0.0) },
+                Seg2::Line { a: at(0.0, 0.0), b: at(0.0, -radius) },
+                Seg2::Line { a: at(0.0, -radius), b: at(tip - radius, -radius) },
+                Seg2::Arc { center: at(tip, -radius), radius, start: std::f64::consts::PI, sweep: -std::f64::consts::FRAC_PI_2 },
+            ],
+        };
+        let knife = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+        let edge = [Vec3::new(tip, 0.0, 5.0)];
+        let left = |made: Option<Result<Arc<dyn HeldBody>, BackendError>>| made.unwrap().ok().map(|b| volume(LoopbackKernel::own(&*b).unwrap()));
+        let chamfered = |choices: &BlendChoices| left(LoopbackKernel.chamfer(&*LoopbackKernel::hold_made(knife.clone()), &edge, 2.0, choices));
+        let now = crate::chamfer(&knife, &edge, 2.0).ok().map(|b| volume(&b));
+        let around = crate::chamfers_as_before_scope(true);
+        assert_eq!(chamfered(&plain), now, "as handed");
+        drop(around);
+        let before = chamfered(&BlendChoices { chamfers_as_before: true, ..plain }).unwrap();
+        // Read off a mesh within 2e-4 of the arc, which is some 250 mm² here.
+        assert!((before - 9_432.157_649).abs() < 0.06, "{before}");
+        assert!(now.is_none_or(|now| (now - before).abs() > 1.0), "the two differ here: {now:?}");
     }
 
     #[test]
