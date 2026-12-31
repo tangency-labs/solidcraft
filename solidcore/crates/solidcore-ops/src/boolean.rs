@@ -27,7 +27,6 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::tol::{
     brep_zone_tol_3d, clear_of_brep, skin_reach_3d, well_off_tol3d, zone_tol3d, SmallTopoType,
     ZONE_TOL_3D,
@@ -37,9 +36,7 @@ use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::math::Point3;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
-use solidcore::query::api_queries::{
-    longest_side, nearest_face_distances, surface_side, whole_face_box,
-};
+use solidcore::query::api_queries::{longest_side, nearest_face_distances, off_surfaces};
 use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -1960,7 +1957,7 @@ impl Witnesses {
                     continue;
                 }
                 if let Some(nearest) = off_boundary(k, &mut own, at, reach)? {
-                    if off_surfaces(k, &own, at, reach, nearest)? {
+                    if off_surfaces(k, &own, at.into(), reach, nearest)? {
                         return Ok(Some(at));
                     }
                 }
@@ -2140,54 +2137,6 @@ fn off_boundary(
         Err(stop) if stop.is_cancelled() => Err(stop),
         Err(_) => Ok(None),
     }
-}
-
-/// Not upstream (#38144): whether no face of `b` that was read as not there can have `at` on it or
-/// in its material, `nearest` being how far the nearest face that was read lies ([`off_boundary`]).
-/// Most of a chamfer 0.04 mm wide in the bore of a tube was read so, and points on its cone and in
-/// the material behind it lay in the void by every reading of the body, 0.01 mm from the nearest
-/// face. The surfaces tell, wherever their faces are trimmed ([`surface_side`]):
-///
-/// - One within `reach` of the point may hold it, if the face's box does. Only such a face can: the
-///   corner of a cube beside a box, level with the box's top, is on that plane and still outside.
-/// - One nearer than `nearest`, with the point on its material side, may be the wall the point is
-///   behind. A point in the material has such a face: the one that is really nearest to it.
-///
-/// A distance that is not known is no evidence.
-///
-/// # Errors
-/// A cancellation or a spent work budget.
-fn off_surfaces(
-    k: &Kernel,
-    b: &Brep,
-    at: [f64; 3],
-    reach: f64,
-    nearest: f64,
-) -> KernelResult<bool> {
-    let at = Point3::from(at);
-    for &face in b.face_list() {
-        let held = match whole_face_box(k, b, face) {
-            Ok(held) => Some(held).filter(Extent3d::is_defined),
-            Err(stop) if stop.is_cancelled() => return Err(stop),
-            Err(_) => None,
-        };
-        let holds = |by: f64| held.as_ref().is_none_or(|h| h.contains_point(at, by));
-        if !holds(nearest) {
-            continue;
-        }
-        match surface_side(k, b, face, at) {
-            Ok((distance, material)) => {
-                let on_it = distance <= reach && holds(reach);
-                if on_it || (material == Some(true) && distance < nearest) {
-                    return Ok(false);
-                }
-            }
-            Err(stop) if stop.is_cancelled() => return Err(stop),
-            Err(_) if holds(reach) => return Ok(false),
-            Err(_) => {}
-        }
-    }
-    Ok(true)
 }
 
 /// How many zone tolerances from an operand a vertex of an intersection lies before it proves

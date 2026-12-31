@@ -995,7 +995,7 @@ pub fn whole_face_box(k: &Kernel, brep: &Brep, face: FaceId) -> Result<Extent3d>
 ///
 /// Those of the box, the solve and the surface's normal; [`QueryFailure::NoClosestPoint`] for a
 /// face without a surface.
-pub fn surface_side(
+fn surface_side(
     k: &Kernel,
     brep: &Brep,
     face: FaceId,
@@ -1027,6 +1027,54 @@ pub fn surface_side(
         .map(|r| crate::mass::integrator::properties::region_material(brep, r))
         .transpose()?;
     Ok((near.closest.distance, material))
+}
+
+/// Not upstream (#38144): whether no face of `brep` that was read as not there can have `point` on
+/// it or in its material, `nearest` being how far the nearest face that was read lies.
+/// Most of a chamfer 0.04 mm wide in the bore of a tube was read so, and points on its cone and in
+/// the material behind it lay in the void by every reading of the body, 0.01 mm from the nearest
+/// face. The surfaces tell, wherever their faces are trimmed:
+///
+/// - One within `reach` of the point may hold it, if the face's box does. Only such a face can: the
+///   corner of a cube beside a box, level with the box's top, is on that plane and still outside.
+/// - One nearer than `nearest`, with the point on its material side, may be the wall the point is
+///   behind. A point in the material has such a face: the one that is really nearest to it.
+///
+/// A distance that is not known is no evidence.
+///
+/// # Errors
+///
+/// A cancellation or a spent work budget.
+pub fn off_surfaces(
+    k: &Kernel,
+    brep: &Brep,
+    point: Point3,
+    reach: f64,
+    nearest: f64,
+) -> Result<bool> {
+    for &face in brep.face_list() {
+        let held = match whole_face_box(k, brep, face) {
+            Ok(held) => Some(held).filter(Extent3d::is_defined),
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            Err(_) => None,
+        };
+        let holds = |by: f64| held.as_ref().is_none_or(|h| h.contains_point(point, by));
+        if !holds(nearest) {
+            continue;
+        }
+        match surface_side(k, brep, face, point) {
+            Ok((distance, material)) => {
+                let on_it = distance <= reach && holds(reach);
+                if on_it || (material == Some(true) && distance < nearest) {
+                    return Ok(false);
+                }
+            }
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            Err(_) if holds(reach) => return Ok(false),
+            Err(_) => {}
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `point` lies in the material (`Some(true)`) or in a void or outside (`Some(false)`),
