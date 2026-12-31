@@ -183,6 +183,27 @@ fn work_limit_is_an_error_not_a_partial_hit_and_can_span_many_rays() {
 }
 
 #[test]
+fn a_see_through_triangle_is_seen_but_casts_no_shadow() {
+    // #13076: closest-hit queries see it; shadow (any-hit) queries pass it, in both traversals.
+    let cancel = CancelToken::default();
+    let bvh = build(vec![triangle(0.).without_shadow(), triangle(-1.)], BuildLimits::default(), 1);
+    let r = ray(Vec3::new(0.5, 0.5, 1.), -Vec3::Z);
+    let hit = bvh.closest_hit(&r, &mut WorkBudget::new(MAX_WORK).unwrap(), &cancel).unwrap().unwrap();
+    assert_eq!(hit.primitive_index, 0);
+    assert!(bvh.any_hit(&r, &mut WorkBudget::new(MAX_WORK).unwrap(), &cancel).unwrap());
+    let only_glass = build(vec![triangle(0.).without_shadow()], BuildLimits::default(), 1);
+    assert!(!only_glass.any_hit(&r, &mut WorkBudget::new(MAX_WORK).unwrap(), &cancel).unwrap());
+    let mut cursor = bvh::TraceCursor::new(r, true);
+    let mut work = WorkBudget::new(MAX_WORK).unwrap();
+    let found = loop {
+        if let Some(found) = cursor.step(&only_glass, &mut work, &cancel).unwrap() {
+            break found;
+        }
+    };
+    assert!(found.is_none());
+}
+
+#[test]
 fn cancellation_covers_admission_mid_build_and_both_traversals() {
     let cancel = CancelToken::default();
     let mut builder = BvhBuilder::new(vec![triangle(0.); 20], BuildLimits::default(), &cancel).unwrap();

@@ -374,6 +374,11 @@ pub struct RenderStarted {
     /// value), as in Check Render Request. Left out for a GPU request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_controls: Option<Vec<&'static str>>,
+    /// For a runtime request: the notes Check Render Request gives about what the picture leaves
+    /// out or may show differently, such as see-through bodies a CPU ray tracing leaves out.
+    /// Omitted if there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What Check Render Request (`render.preflight`) returns: the request as a job would run it, and
@@ -449,8 +454,8 @@ pub struct Checked {
     /// The surface maps the scene uses, as the render crate sums them up, or `null` without any.
     pub textures: Option<Map<String, Value>>,
     /// How transparency is rendered: `sorted_alpha_approximation` (raster), `opaque_only`,
-    /// `coverage_alpha` (a transparent background) or `physical_transmission` (glass that
-    /// refracts).
+    /// `coverage_alpha` (a transparent background), `straight_alpha` (see-through faces drawn
+    /// over what lies straight behind them) or `physical_transmission` (glass that refracts).
     pub transparency: &'static str,
     /// Whether glass in the scene refracts.
     pub refraction: bool,

@@ -12,6 +12,9 @@ pub struct PreparedPrimitive {
     pub face: Option<u32>,
     /// Explicit scalar face appearance suppresses inherited body maps.
     pub has_face_override: bool,
+    /// Drawn opacity in [0, 1]; the face look's replaces the body's. Below 1 the direct
+    /// transport blends what lies behind the face over it (#13076).
+    pub opacity: f64,
     pub vertices: [Vec3; 3],
     pub normals: [Vec3; 3],
     pub surface: OpaqueSurface,

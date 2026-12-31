@@ -27,6 +27,38 @@ pub struct ProductMesh {
     pub faces: Vec<FaceAppearance>,
 }
 
+impl ProductMesh {
+    /// Leaves out the triangles drawn see-through (opacity below 1) and makes the rest opaque,
+    /// for a renderer that traces opaque surfaces only. A face look replaces the body look; the
+    /// first look for a face wins. A body with authored transmission is left as it is. Returns
+    /// whether a triangle was left out.
+    pub fn leave_out_see_through(&mut self) -> bool {
+        if self.transmission.is_some() || self.faces.iter().any(|f| f.transmission.is_some()) {
+            return false;
+        }
+        if self.opacity == 1.0 && self.faces.iter().all(|f| f.opacity == 1.0) {
+            return false;
+        }
+        // The first look for a face wins, as the ray tracer reads them; a stable sort keeps it first.
+        let mut looks: Vec<(u32, f64)> = self.faces.iter().map(|look| (look.face, look.opacity)).collect();
+        looks.sort_by_key(|look| look.0);
+        looks.dedup_by_key(|look| look.0);
+        let see_through =
+            |face: u32| looks.binary_search_by_key(&face, |look| look.0).ok().and_then(|at| looks.get(at)).map_or(self.opacity, |look| look.1) != 1.0;
+        let mut mesh = (*self.mesh).clone();
+        let Ok(()) = mesh.remap_faces(|face| Ok::<_, std::convert::Infallible>((!see_through(face)).then_some(face)));
+        let left_out = mesh.triangle_count() != self.mesh.triangle_count();
+        if left_out {
+            self.mesh = Arc::new(mesh);
+        }
+        self.opacity = 1.0;
+        for face in &mut self.faces {
+            face.opacity = 1.0;
+        }
+        left_out
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProductScene {
     pub meshes: Vec<ProductMesh>,

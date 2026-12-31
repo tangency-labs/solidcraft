@@ -971,6 +971,12 @@ fn prepare_setup(
             }
         }
     }
+    let mut warnings: Vec<String> = Vec::new();
+    if input.integrator == Integrator::Raytrace {
+        warnings.extend(leave_out_see_through(&mut scene, input.raytrace.as_ref(), input.transparent_background));
+    }
+    let see_through_drawn = input.integrator == Integrator::Raytrace
+        && scene.meshes.iter().any(|body| body.opacity < 1.0 || body.faces.iter().any(|face| face.opacity < 1.0));
     super::coat_bindings::apply(s, &mut scene, &coats, input.raytrace.as_ref(), command)?;
     if !input.aging.is_empty() {
         let options = input.raytrace.as_mut().ok_or_else(|| bad(command, "CPU aging requires a CPU raytrace request"))?;
@@ -1068,7 +1074,6 @@ fn prepare_setup(
     } else {
         None
     };
-    let mut warnings: Vec<String> = Vec::new();
     if input.integrator == Integrator::Raytrace
         && environment.is_none()
         && settings.stage.is_empty()
@@ -1162,6 +1167,7 @@ fn prepare_setup(
         Integrator::Raster => "sorted_alpha_approximation",
         Integrator::Raytrace if refraction => "physical_transmission",
         Integrator::Raytrace if input.transparent_background => "coverage_alpha",
+        Integrator::Raytrace if see_through_drawn => "straight_alpha",
         Integrator::Raytrace => "opaque_only",
     };
     let path = request.raytrace.as_ref().is_some_and(|options| options.path.is_some());
@@ -1204,6 +1210,51 @@ fn prepare_setup(
         retained_request_bytes,
     });
     Ok(Prepared { replace: input.replace, submission: Some(submission), reply })
+}
+
+/// The CPU ray tracer's direct transport draws a see-through body (opacity below 1) over what
+/// lies behind it (#13076). Where it can't (indirect light, caustics, a volume, or a transparent
+/// background), the see-through faces are left out of its scene rather than refusing the whole
+/// image, and the reply names the bodies. Bodies keep their places, so the ordinals that options
+/// name stay valid. A body that runtime Glass is bound to keeps its geometry: the Glass owns its
+/// transmission, as with saved optics. A body other runtime options select is left as it is, so
+/// those options are checked as they were.
+fn leave_out_see_through(
+    scene: &mut solidcraft_render::ProductScene,
+    options: Option<&RaytraceOptions>,
+    transparent_background: bool,
+) -> Option<String> {
+    let blends = !transparent_background && options.is_none_or(|o| o.path.is_none() && o.caustics.is_none() && o.volume.is_none());
+    let selected = |index: usize, name: &str| {
+        options.is_some_and(|o| {
+            o.reflections.as_ref().is_some_and(|r| r.bodies.iter().any(|entry| entry.body == name))
+                || o.anisotropic_faces.iter().flatten().any(|entry| entry.body_index == index)
+                || o.emissions.iter().flatten().any(|entry| entry.body_index == index)
+                || o.surface_effects.iter().flatten().any(|entry| entry.body == name)
+        })
+    };
+    let mut left_out: Vec<String> = Vec::new();
+    for (index, body) in scene.meshes.iter_mut().enumerate() {
+        if options.is_some_and(|o| o.dielectrics.iter().any(|glass| glass.body_index == index && glass.body_name == body.name)) {
+            body.opacity = 1.0;
+            for face in &mut body.faces {
+                face.opacity = 1.0;
+            }
+        } else if !blends && !selected(index, &body.name) && body.leave_out_see_through() {
+            left_out.push(body.name.clone());
+        }
+    }
+    if left_out.is_empty() {
+        return None;
+    }
+    const NAMED: usize = 3;
+    let named = left_out.iter().take(NAMED).map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(", ");
+    let more = left_out.len().saturating_sub(NAMED);
+    let bodies = if more == 0 { named } else { format!("{named} and {more} more") };
+    let verb = if left_out.len() == 1 { "is" } else { "are" };
+    Some(format!(
+        "{bodies} {verb} see-through: CPU ray tracing with indirect light, caustics, a volume or a transparent background leaves out the see-through faces. To render a body as glass, select it and use Glass and optical absorption."
+    ))
 }
 
 // The progressive request form selects the native path-tracing machinery.
@@ -1662,16 +1713,21 @@ pub(super) fn start(s: &mut Session, params: &Value) -> Result<Value> {
 /// request the ignored controls of its preflight reply `checked`. The window's own preparation
 /// (`render_preparation`) returns it too.
 pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus, checked: &RenderChecked, replaced: &[JobId]) -> Value {
-    let ignored_controls = match checked {
-        RenderChecked::Runtime(runtime) => Some(runtime.ignored_controls.clone()),
-        RenderChecked::Gpu(_) => None,
+    let (ignored_controls, warnings) = match checked {
+        RenderChecked::Runtime(runtime) => (Some(runtime.ignored_controls.clone()), runtime.warnings.clone()),
+        RenderChecked::Gpu(_) => (None, Vec::new()),
     };
     // The job is queued already, so this never fails: should the status ever not read as a
     // `JobState`, the reply is the status as the render crate gives it, as before the reply type.
     let typed = job_state(command, status).and_then(|state| {
         super::typed_reply(
             command,
-            RenderStarted { state, replaced: replaced.iter().copied().map(Job).collect(), ignored_controls: ignored_controls.clone() },
+            RenderStarted {
+                state,
+                replaced: replaced.iter().copied().map(Job).collect(),
+                ignored_controls: ignored_controls.clone(),
+                warnings: warnings.clone(),
+            },
         )
     });
     typed.unwrap_or_else(|_| {
@@ -1685,6 +1741,9 @@ pub(crate) fn started(command: &str, status: &solidcraft_render::job::JobStatus,
             }
             if !replaced.is_empty() {
                 out.insert("replaced".into(), json!(replaced));
+            }
+            if !warnings.is_empty() {
+                out.insert("warnings".into(), json!(warnings));
             }
         }
         reply
