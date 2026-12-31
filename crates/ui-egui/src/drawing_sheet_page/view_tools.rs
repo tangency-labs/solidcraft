@@ -10,7 +10,7 @@ use solidcraft_engine::{
     Sel,
     cmd::DimensionDrag,
     doc::{drawing::Drawing, ids::encode},
-    drawing_scene::{self, BalloonState, CentreState, CutState, SheetObject},
+    drawing_scene::{self, BalloonState, CentreState, CutState, NoteState, SheetObject},
     geom::{Aabb2, paper::ObjectKind, prelude::*},
 };
 use solidcraft_theme::Tokens;
@@ -26,6 +26,8 @@ pub(super) struct State {
     /// A grip of the record selected alone being dragged ([`grips`]): a section's cutting line, a
     /// detail's region, a placed symbol, a centre mark's or line's end.
     grip: Option<grips::Live>,
+    /// A bend of the selected note's leader being dragged, or added.
+    bend: Option<super::note_bends::Drag>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -198,9 +200,9 @@ pub(super) fn owns_drag(
     objects: &[SheetObject],
     cuts: &[CutState],
     stale: &[u64],
-    balloons: &[BalloonState],
-    centres: &[CentreState],
+    (balloons, centres, notes): (&[BalloonState], &[CentreState], &[NoteState]),
 ) -> bool {
+    let bends = super::note_bends::Notes { drawing, notes, stale };
     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
     // dimension text does; a view does not.
     let tool = drawing_workspace::placing_dimension(app);
@@ -215,6 +217,8 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_break(app)
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
+            || (!tool && app.drawing_workspace.page.view_tools.bend.is_some())
+            || (!tool && bends.owns(app, response, at))
             || (!tool && app.drawing_workspace.page.view_tools.grip.is_some())
             || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, centres, stale }))
             || dragging_dimension()
@@ -421,7 +425,19 @@ pub(super) fn clear(app: &mut SolveApp) -> bool {
     let tools = &mut app.drawing_workspace.page.view_tools;
     tools.snap = None;
     let grip = tools.grip.take().is_some();
-    tools.drag.take().is_some() || grip
+    let bend = cancel_bend(app);
+    app.drawing_workspace.page.view_tools.drag.take().is_some() || grip || bend
+}
+
+/// Drops the bend being dragged, its leader as it was. Whether one was.
+pub(super) fn cancel_bend(app: &mut SolveApp) -> bool {
+    app.drawing_workspace.page.view_tools.bend.take().is_some()
+}
+
+/// The note whose leader is being bent: its sheet's leader isn't lit then, only the one that follows
+/// the pointer is.
+pub(super) fn bending(app: &SolveApp) -> Option<u64> {
+    app.drawing_workspace.page.view_tools.bend.as_ref().map(super::note_bends::Drag::note)
 }
 
 /// The objects of drawing `drawing` selected now.
@@ -531,10 +547,17 @@ pub(super) struct Canvas<'a> {
     pub balloons: &'a [BalloonState],
     /// The manual centre marks and lines drawn, with their ends ([`drawing_scene::SheetView::centres`]).
     pub centres: &'a [CentreState],
+    /// The notes, with the leaders drawn ([`drawing_scene::SheetView::notes`]).
+    pub notes: &'a [NoteState],
     pub free: Rect,
 }
 
 impl Canvas<'_> {
+    /// The notes whose leaders bend here.
+    fn bends(&self) -> super::note_bends::Notes<'_> {
+        super::note_bends::Notes { drawing: self.drawing, notes: self.notes, stale: self.stale }
+    }
+
     fn sheet(&self) -> Sheet<'_> {
         Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, centres: self.centres, stale: self.stale }
     }
@@ -572,6 +595,7 @@ impl Canvas<'_> {
             app.drawing_workspace.page.view_tools.drag = None;
             app.drawing_workspace.page.view_tools.grip = None;
             app.drawing_workspace.page.view_tools.live.clear();
+            app.drawing_workspace.page.view_tools.bend = None;
             return None;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -585,6 +609,7 @@ impl Canvas<'_> {
             state.drag = None;
             state.grip = None;
             state.snap = None;
+            state.bend = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
@@ -594,6 +619,15 @@ impl Canvas<'_> {
         if placing && !tool {
             state.drag = None;
             state.grip = None;
+            state.bend = None;
+        } else if !navigating
+            && !tool
+            && self.response.drag_started_by(PointerButton::Primary)
+            && let Some(bend) = self.bends().start(app, self.response, self.at)
+        {
+            // A drag on a grip of the selected note bends its leader, before what lies under it moves:
+            // a section's cutting line, the note or a view.
+            state.bend = Some(bend);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -683,9 +717,12 @@ impl Canvas<'_> {
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
                 .and_then(|point| {
-                    balloon_tip_at(self.balloons, only, point, self.at).map(|(id, _)| id).or_else(|| {
-                        drawing_scene::hit_sheet(self.objects, self.cuts, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object)
-                    })
+                    balloon_tip_at(self.balloons, only, point, self.at)
+                        .map(|(id, _)| id)
+                        .or_else(|| self.bends().hit(app, self.at, point).map(|hit| hit.object))
+                        .or_else(|| {
+                            drawing_scene::hit_sheet(self.objects, self.cuts, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object)
+                        })
                 })
                 .filter(|object| self.drawing.has_object(*object));
             crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
@@ -694,11 +731,15 @@ impl Canvas<'_> {
         if let Some(live) = state.grip.take() {
             state.grip = grips::follow(app, ui, self.response, self.at, live);
         }
+        if let Some(bend) = state.bend.take() {
+            state.bend = super::note_bends::drag(app, ui, self.response, self.at, bend);
+        }
         let mut refused = None;
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let words = grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
             refused = hover.zip(words);
+            self.bends().paint(app, ui, self.painter, self.at, state.bend.as_ref(), hover);
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -778,7 +819,9 @@ impl Canvas<'_> {
     /// with no balloon tip or object placed on the view over it.
     fn auto_mark_clicked(&self, app: &SolveApp) -> Option<drawing_scene::AutoMarkState> {
         let point = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point))?;
-        if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some() {
+        if balloon_tip_at(self.balloons, sole_selected_balloon(app, self.drawing), point, self.at).is_some()
+            || self.bends().hit(app, self.at, point).is_some()
+        {
             return None;
         }
         let paper = self.at.paper(point);

@@ -156,6 +156,7 @@ fn a_callout_on_a_view_of_the_model_reads_the_record() {
         align: None,
         rotation: 0.0,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: Some(solidcraft_doc::drawing::hardware_callout::HardwareRef { feature: first, copy: 0 }),
         format: false,
     };

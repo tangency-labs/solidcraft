@@ -100,6 +100,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         align: Some(HAlign::Left),
         rotation: 0.0,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: Some(hole),
         format: false,
     };

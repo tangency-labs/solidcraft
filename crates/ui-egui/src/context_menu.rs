@@ -434,6 +434,8 @@ pub struct MenuState {
     /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
     /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
     pub(crate) title_cell: Option<(u64, String, bool)>,
+    /// The leader of the note selected a right-click on the sheet landed on, which the menu bends (#37703).
+    pub(crate) note_leader: Option<crate::drawing_sheet_page::note_bends::Under>,
     /// The sketch of the 3D Brush stroke under the right-click.
     ink_sketch: Option<u64>,
     /// The exact point of the model under the right-click: Add Note Here anchors a note there.
@@ -1544,6 +1546,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.drawingEdit", "Edit Text", "edit").with(object));
         } else if drawing.notes.by_id(*one).is_some() {
             v.push(act("ui.drawingEdit", "Edit Note", "edit").with(object));
+            // On its leader, what bends it there, in a submenu: the first list stays short.
+            if let Some(leader) = app.menu.note_leader.as_ref().filter(|leader| leader.note == *one) {
+                v.push(group("Leader", "drawing_note", crate::drawing_sheet_page::note_bends::menu(app, leader)));
+            }
         } else if let Some(balloon) = drawing.balloons.by_id(*one) {
             v.push(act("ui.drawingEdit", "Edit Balloon", "edit").with(object));
             if balloon.tip.is_some() {
@@ -4330,6 +4336,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             },
         };
         let list = list.filter(|list| chosen.is_none_or(|object| object == *list));
+        // The selected note's leader is the note's, over the view it points into, unless Select Other chose
+        // something else here.
+        let leader = if list.is_none() { crate::drawing_sheet_page::note_leader_under(app) } else { None };
+        let leader = leader.filter(|leader| chosen.is_none_or(|object| object == leader.note));
+        let mark = mark.filter(|_| leader.is_none());
         let chosen =
             chosen.and_then(|id| app.session.selection.iter().find(|sel| matches!(sel, Sel::Drawing { object, .. } if *object == id)).cloned());
         let under = chosen.or_else(|| crate::drawing_sheet_page::hovered(app));
@@ -4338,14 +4349,14 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        let line = if over_view && mark.is_none() && leader.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
         let before = app.session.selection.clone();
         let picks = mark.as_ref().is_some_and(|mark| !auto_marks::is_picked(app, &auto_marks::Which::of(mark)));
         if let Some(mark) = &mark {
             auto_marks::pick(app, mark.clone());
         }
-        open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
+        open_on_sheet(app, at, held, if mark.is_some() || leader.is_some() { None } else { under });
         // The mark took the selection's place: Select Other goes back to what was selected before.
         if picks {
             app.menu.picked = Some(MenuSelection { at, before, made: app.session.selection.clone(), ink_paths: Default::default() });
@@ -4355,6 +4366,7 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
         app.menu.parts_list = list;
         app.menu.over_geometry = !all.is_empty();
         app.menu.title_cell = cell;
+        app.menu.note_leader = leader;
         return;
     }
     if crate::viewport::view_gizmo_at(app, at) {
@@ -4491,6 +4503,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.auto_mark = None;
     app.menu.parts_list = None;
     app.menu.title_cell = None;
+    app.menu.note_leader = None;
     crate::select_other::close(app);
     if let Some(sel) = under {
         let before = app.session.selection.clone();

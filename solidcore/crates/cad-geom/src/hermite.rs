@@ -8,6 +8,7 @@
 //! `−κ²T + κ'N + κτB`, ...), which depend on the curve's shape alone. [`blend_bezier`] puts them
 //! together: the blend whose arc-length derivatives at each end are the curve's there, so it
 //! meets each curve with G1 to G4 continuity whatever either curve's parameterisation.
+//! [`arriving_along`] turns a cubic's end onto a line it runs on into.
 
 use std::ops::{Add, Mul, Sub};
 
@@ -51,6 +52,16 @@ impl JetVector for Vec3 {
 /// `(−1)^(m + 1)`: the sign an m-th difference expansion carries in a Bézier's endpoint identity.
 fn odd_sign(m: usize) -> f64 {
     if m % 2 == 1 { 1.0 } else { -1.0 }
+}
+
+/// The cubic Bézier `p` turned at its end to arrive along `way`, so that it runs on without a corner
+/// into a straight line that goes that way. Its ends, the way it starts and the length of its last leg
+/// stay. `None` when `way` has no direction or a value is not finite.
+#[must_use]
+pub fn arriving_along(p: [Vec2; 4], way: Vec2) -> Option<[Vec2; 4]> {
+    let [start, out, before, end] = p;
+    let turned = [start, out, end - way.normalized()? * before.dist(end), end];
+    turned.iter().all(|q| q.is_finite()).then_some(turned)
 }
 
 /// Control points of the Bézier of degree `2k + 1`, `k = d0.len()`, that starts at `p0` with

@@ -40,6 +40,7 @@ pub mod cage_limit;
 pub mod cage_profile;
 pub mod cage_symmetry;
 pub mod carried;
+pub mod catmull_rom;
 pub mod chain;
 pub mod channel_walls;
 pub mod chord_step;

@@ -188,6 +188,7 @@ fn a_lost_property_a_formats_note_reads_comes_back() {
         align: None,
         rotation: 0.0,
         branches: Vec::new(),
+        leaders: Vec::new(),
         hardware: None,
         format: true,
     };

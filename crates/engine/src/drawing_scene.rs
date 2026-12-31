@@ -119,6 +119,7 @@ use solidcraft_sketch::PaperFonts;
 use solidcraft_viewport::surface::OpaqueSurface;
 
 use crate::drawing_dimension_paper::{ViewShape, text_box};
+use crate::drawing_note_paper::NoteLeader;
 use crate::drawing_picture::{PictureRows, over_budget, picture_items, view_parts, view_pictures};
 use crate::drawing_table_paper::SheetTables;
 use crate::drawing_view::{
@@ -354,6 +355,9 @@ pub struct NoteState {
     pub drawn: bool,
     /// Why not, or why its text or leader is left out.
     pub why: Option<String>,
+    /// Each of its leaders drawn, on the sheet in millimetres, for the grips that bend them (#37703).
+    /// None for a note on the sheet.
+    pub leaders: Vec<NoteLeader>,
 }
 
 /// One centre annotation omitted from the paper scene and the reason it was omitted.
@@ -4062,7 +4066,11 @@ impl Assembly {
             }
             let status = one.status.clone();
             match one.kind {
-                ObjectKind::Note => self.notes.push(NoteState { note: one.dimension, view: Some(one.view), status, drawn, why }),
+                ObjectKind::Note => {
+                    let centre = placed_centre.filter(|_| drawn);
+                    let leaders = centre.map(|by| one.layout.leaders.iter().map(|leader| leader.moved(by)).collect()).unwrap_or_default();
+                    self.notes.push(NoteState { note: one.dimension, view: Some(one.view), status, drawn, why, leaders })
+                }
                 ObjectKind::Balloon => {
                     let row = one.row.clone().unwrap_or(RowRead::NoList(Vec::new()));
                     let tip_mm = placed_centre.zip(one.tip_mm).map(|(centre, tip)| centre + tip);
@@ -4098,7 +4106,7 @@ impl Assembly {
                 };
             match kind {
                 ObjectKind::RevisionTag => self.tags.push(TagState { tag: one.object, drawn, why }),
-                _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why }),
+                _ => self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn, why, leaders: Vec::new() }),
             }
         }
     }
