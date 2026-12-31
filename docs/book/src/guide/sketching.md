@@ -877,6 +877,12 @@ text there and keeps the value box focused; a click on another point or line mak
 dimension a distance or angle instead; Tab leaves the picks waiting for a click to place the
 text.
 
+To keep new values in the middle, turn on **Values in the middle** under **More** in the Sketch
+Palette. The value then goes halfway between the ends of its dimension line, or halfway round an
+angle or arc, and the cursor sets only how far out it goes. A radius or diameter still goes where
+the cursor is. The option starts off and is kept for the next time. It moves no dimension you
+already have, and you can still drag a value along its line afterwards.
+
 To change a dimension you already have, double-click it, or, with Sketch Dimension on and
 nothing picked yet, click it once: its value box opens with the value selected, Enter applies,
 and the tool stays on for the next dimension. The dimension's text always takes the click; its
@@ -978,6 +984,10 @@ Under-constrained geometry is blue and fully constrained geometry turns dark, an
 shows the remaining degrees of freedom. A constraint or dimension that would over-constrain the
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
+
+If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
+draws them up to three times as thick, in the open sketch and in finished ones. The colours come
+from the theme (Preferences › Appearance).
 
 A sketch's constraints can still come to conflict through a change elsewhere: a parameter, or an
 earlier sketch that projected geometry follows. While they do, the curves and points a failing

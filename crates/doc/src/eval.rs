@@ -2232,7 +2232,8 @@ pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
 /// Say in `warning` how far `what` ("patch", "surface"), filled over a loop, leaves the heights of
 /// that loop, where the fill's `report` tells it ([`kernel::PatchReport::past`]).
 fn note_past_loop(warning: &mut Option<String>, what: &str, report: &kernel::PatchReport) {
-    let Some(past) = report.past else { return };
+    // A kernel that didn't measure it has nothing to say here.
+    let kernel::PastHeights::Past(past) = report.past else { return };
     // Found to a thousandth of itself: three figures.
     let mm = |v: f64| show_mm(format!("{v:.2e}").parse().unwrap_or(v));
     append_warning(
@@ -3189,7 +3190,7 @@ impl ModelState {
     /// `body` moved by `matrix` into a feature's frame. The evaluator that made this state keeps
     /// the moved body, so an unchanged body under an unchanged placement is moved (and meshed)
     /// once rather than on every evaluation.
-    pub(crate) fn body_in_frame(&self, body: &ModelBody, matrix: &Mat) -> Result<ModelBody> {
+    pub fn body_in_frame(&self, body: &ModelBody, matrix: &Mat) -> Result<ModelBody> {
         if crate::is_identity(matrix) {
             return Ok(body.clone());
         }
@@ -5550,7 +5551,7 @@ pub struct FeatureResult {
 
 impl FeatureResult {
     /// It is the feature's own result, evaluated on the current inputs without failing.
-    fn stands(&self) -> bool {
+    pub(crate) fn stands(&self) -> bool {
         self.error.is_none() && !(self.skipped || self.stale || self.unkept)
     }
 
@@ -5930,6 +5931,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if let Some(places) = copy_places::kept_apart(doc, vals, f) {
         ("copy places", places).hash(&mut h);
+    }
+    // A modelled thread only listed, for a view that draws it as a symbol, is another result.
+    if doc.threads_as_symbols && matches!(f.kind, FeatureKind::Thread { modeled: true, .. } | FeatureKind::Hole { modeled: true, .. }) {
+        "threads-as-symbols".hash(&mut h);
     }
     // An import read, and a Repair evaluated, with the tolerance heal off are other results.
     if steps.heal_off && matches!(f.kind, FeatureKind::Import { .. } | FeatureKind::Repair { .. }) {
@@ -7491,6 +7496,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         least_face_piece_order,
         guessed_side_names,
         numbered_piece_order,
+        piece_axes,
         name_kept_by,
         section_face_order,
         section_whole_sides,
@@ -7547,6 +7553,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *least_face_piece_order == b.least_face_piece_order
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
+        && *piece_axes == b.piece_axes
         && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *section_whole_sides == b.section_whole_sides
@@ -13450,7 +13457,7 @@ fn ms_since(start: web_time::Instant) -> f64 {
 /// failed, a corner refused after its surfaces were built), but these types came back the same
 /// every time they were measured:
 /// - the input a feature reads before it builds anything (a name that is unknown, a reference
-///   to reselect, a projection whose source is gone);
+///   to reselect, a projection whose source is gone, a feature that was deleted);
 /// - the kernel's refusal of the input ([`kernel::KernelError::Invalid`]: a smooth edge, a
 ///   setback shorter than its corner needs, a corner of a kind no blend builds) and a size too
 ///   large for the faces around it ([`kernel::KernelError::TooLarge`]);
@@ -13494,6 +13501,7 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
                 | DocError::Unknown(_)
                 | DocError::Reselect { .. }
                 | DocError::LostProjections { .. }
+                | DocError::Deleted { .. }
         )
 }
 
@@ -17663,6 +17671,66 @@ fn drafted_closed_wall(
 /// How far past each end the inner side of a tapered closed thin wall is built before it is cut
 /// out ([`drafted_closed_wall`]), as a share of the extrude's length (of 1 mm for a shorter one).
 const CLOSED_WALL_PAST: f64 = 1e-3;
+
+/// The thin wall of `regions` extruded over `span` (levels along the sketch's normal, the low one
+/// first), with a plate as thick as the wall across the space it goes round at its low end and at
+/// its high end where `closed` says so (#8649). Each wall is its filled outline extruded, less the
+/// space inside it from plate to plate, so wall and plates are one solid with no seam between them.
+#[allow(clippy::too_many_arguments)]
+fn closed_thin_walls(
+    ss: &SolvedSketch,
+    regions: &[Region2],
+    (lo, hi): (f64, f64),
+    thickness: f64,
+    closed: [bool; 2],
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    cap_roles: CapRoles,
+    one_sided: Option<crate::Direction>,
+    certified: Option<(u64, u64, &[String])>,
+) -> Result<Vec<Traced>> {
+    let walls = solidcraft_sketch::closable_walls(regions);
+    if walls.iter().all(|w| w.rooms.is_empty()) {
+        return Err(DocError::Invalid(
+            "the wall goes round no closed area, so it has no ends to close; close its curves or leave the ends open".into(),
+        ));
+    }
+    // An open end is cut through: the space runs past it.
+    let past = thickness + 1.0;
+    let from = if closed[0] { lo + thickness } else { lo - past };
+    let to = if closed[1] { hi - thickness } else { hi + past };
+    if to.min(hi) - from.max(lo) <= 1e-6 {
+        let plates = if closed == [true, true] { "its two closed ends" } else { "its closed end" };
+        return Err(DocError::Invalid(format!("the extrude is {} mm long, no longer than {plates}: no space is left inside", show_mm(hi - lo))));
+    }
+    let mut tools = Vec::new();
+    for wall in &walls {
+        let filled = centered_extrude(&ss.plane, &wall.filled, lo, hi, Some(ss), thin, cap_roles, one_sided)?;
+        if wall.rooms.is_empty() {
+            tools.extend(filled);
+            continue;
+        }
+        let mut rooms = Vec::new();
+        for room in &wall.rooms {
+            rooms.extend(centered_extrude(&ss.plane, room, from, to, Some(ss), thin, CapRoles::Named(["inside:low", "inside:high"]), None)?);
+        }
+        for mut tool in filled {
+            // Certified before the cut, which keeps the certificates of the ends it leaves.
+            if let Some((feature, sketch, curves)) = certified {
+                let caps = crate::config::thin_extrude_cap_bindings(curves, regions.len(), std::slice::from_ref(&tool.body));
+                if let Some(caps) = caps.first() {
+                    tool.body = tool.body.with_extrude_cap_certificates(feature, sketch, caps)?;
+                }
+            }
+            for room in &rooms {
+                let made = kernel::boolean(&tool.body, &room.body, BoolOp::Cut)?
+                    .ok_or_else(|| DocError::Invalid("no solid is left of the closed thin wall".into()))?;
+                tool = Traced::step(made, &[&tool, room]);
+            }
+            tools.push(tool);
+        }
+    }
+    Ok(tools)
+}
 
 /// The corner rule a taper takes for profile `r` of `ss` when the user chose none: preserve
 /// curvature, unless a corner of the profile cannot keep it exactly (a curve that is neither a
@@ -22503,6 +22571,7 @@ pub(crate) fn blend_edges_on(
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
     let mut found_by_name: Option<Vec<Option<usize>>> = None;
+    let picked_alone = matches!(&f.kind, FeatureKind::Fillet { tangent_chain: false, .. } | FeatureKind::Chamfer { tangent_chain: false, .. });
     for &i in idx {
         let p = pick(i);
         let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) else {
@@ -22537,6 +22606,15 @@ pub(crate) fn blend_edges_on(
             !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
+        // Without its tangent chain the blend is on the picked piece of a projected rim alone. The
+        // rim's pieces laid out anew are others, and none says which part was picked (#26530).
+        if picked_alone && named.is_some_and(|n| crate::name_lookup::named_by_earlier_side(mb, n)) {
+            if collect_lost {
+                lost.push(i);
+                continue;
+            }
+            return Err(lost_blend_edge(doc, stored.as_str()));
+        }
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
         // numbers is that edge: the numbers moved, not the edge (#22230). So is a pick on an edge
         // named by its faces' numbers, past the naming depth limit, that runs the way the picked
@@ -23686,13 +23764,12 @@ fn construction_axis_in_with(
     author: u64,
     frame: Option<&Mat>,
 ) -> Result<(Vec3, Vec3)> {
-    // A missing axis is named as the design knew it (#28953): a deleted one by the name it had.
+    // A missing axis is named as the design knew it (#28953); a deleted one is refused as deleted.
     let label = || doc.map_or_else(|| format!("#{}", feature.0), |d| d.feature_label(feature.0));
-    let c = st
-        .construct
-        .iter()
-        .find(|c| c.feature == feature.0)
-        .ok_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))?;
+    let c = st.construct.iter().find(|c| c.feature == feature.0).ok_or_else(|| {
+        doc.and_then(|d| d.deleted_reference(feature.0, "construction axis", "axis"))
+            .unwrap_or_else(|| DocError::Unknown(format!("construction axis `{}` (it must come earlier in the timeline)", label())))
+    })?;
     let crate::construct::ConstructGeom::Axis { origin, dir } = &c.geom else {
         return Err(DocError::Invalid(format!("`{}` is not a construction axis", c.name)));
     };
@@ -26595,12 +26672,6 @@ fn revolve_to_at(
     component: u64,
     r: &crate::ObjectRef,
 ) -> Result<crate::construct::ObjectAt> {
-    // A deleted plane leaves nothing to name it by, so the error says it is gone.
-    if let crate::construct::GeoRef::Plane { plane: PlaneRef::Construction { feature, .. } } = &r.0
-        && doc.feature(feature.0).is_none()
-    {
-        return Err(DocError::Invalid("revolve to plane: the plane it turns to was deleted; pick another plane".into()));
-    }
     if let crate::construct::GeoRef::Plane { plane } = &r.0
         && let Some(anchor) = crate::face_anchor::plane_face_anchor(plane)
     {
@@ -27668,6 +27739,15 @@ fn feature_tools_with_constructor(
                 Some(tp) => val(vals, tp, Kind::Angle)? != 0.0,
                 None => false,
             };
+            // Which ends of a thin wall are closed (#8649).
+            let close_ends = thin.as_ref().map(|t| t.close_ends).unwrap_or_default();
+            let ends_open = |why: &str| DocError::Invalid(format!("not supported yet: closing the ends of a thin extrude {why}"));
+            if !close_ends.is_none() && extent.to_next {
+                return Err(ends_open("To Next"));
+            }
+            if !close_ends.is_none() && tapered {
+                return Err(ends_open("with a taper"));
+            }
             // To Next: each profile region runs on until it first meets a solid body's material,
             // or, where it starts inside it, until it leaves it.
             if extent.to_next {
@@ -27916,6 +27996,11 @@ fn feature_tools_with_constructor(
                 (Some(_), Some(e)) => val(vals, e, Kind::Length)?,
                 _ => 0.0,
             };
+            if !close_ends.is_none()
+                && (curved.is_some() || from_to.is_some() || from_slope.is_some() || (curved_from.is_some() && curved_level_because.is_none()))
+            {
+                return Err(ends_open("that starts or ends on a slanted or curved face"));
+            }
             // Set when the tools ended at the To face's body instead of on the face (`cut_stops_short`).
             let mut at_body = false;
             // Reuse To Object's exact on-face section test at both translated ends.
@@ -28410,6 +28495,9 @@ fn feature_tools_with_constructor(
             if is_symmetric_offset && extent.from.is_some() {
                 return Err(DocError::Invalid("not supported yet: symmetric offset with From Object".into()));
             }
+            if is_symmetric_offset && !close_ends.is_none() {
+                return Err(ends_open("with symmetric offset"));
+            }
             let symmetric_intervals = is_symmetric_offset.then(|| cad_geom::extrude::symmetric_offset_intervals(off, hi));
             // Through all, the tool is the same straight prism, run past the bodies: its interval is
             // where its caps are, so a cut through a sheet made from surfaces goes into the panel's
@@ -28464,18 +28552,39 @@ fn feature_tools_with_constructor(
                     (None, None) => (lo, hi),
                 };
                 extrude_within_reach([run_lo + off, run_hi + off])?;
-                for r in &regions {
-                    let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
-                    tools.extend(centered_extrude(
-                        &ss.plane,
-                        r,
-                        run_lo + off,
-                        run_hi + off,
-                        Some(&ss),
-                        thin_roles.as_ref(),
-                        cap_roles,
-                        extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none()),
-                    )?);
+                let cap_roles = if extent.distance2.is_some() { CapRoles::TwoSided } else { CapRoles::ByHeight };
+                let one_sided = extent.one_sided_direction.filter(|_| direction == crate::Direction::Symmetric && extent.distance2.is_none());
+                if let (Some(thin), false) = (thin, close_ends.is_none()) {
+                    // `a` is where the extrude starts, but for a negative direction with no second side,
+                    // whose far end `extent_sides` gives first. A symmetric one runs both ways from the
+                    // sketch: its start is its low end, whatever the sign of its distance.
+                    let starts_high = match (direction, &extent.distance2) {
+                        (crate::Direction::Symmetric, None) => false,
+                        (crate::Direction::Negative, None) => b > a,
+                        _ => a > b,
+                    };
+                    let (inside, outside) = thin_distances(vals, thin)?;
+                    let closed = if starts_high { [close_ends.end(), close_ends.start()] } else { [close_ends.start(), close_ends.end()] };
+                    let span = (run_lo + off, run_hi + off);
+                    let certified = (matches!(operation, Operation::NewBody | Operation::Join) && crate::config::untapered(extent)).then_some((
+                        f.id,
+                        sketch.0,
+                        thin.curves.as_slice(),
+                    ));
+                    tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
+                } else {
+                    for r in &regions {
+                        tools.extend(centered_extrude(
+                            &ss.plane,
+                            r,
+                            run_lo + off,
+                            run_hi + off,
+                            Some(&ss),
+                            thin_roles.as_ref(),
+                            cap_roles,
+                            one_sided,
+                        )?);
+                    }
                 }
                 if let Some((fp, tp, d)) = &from_to {
                     tools = trim_between_planes(tools, fp, tp, n, d.signum())?;
@@ -31410,8 +31519,8 @@ enum PatternPrepError {
 }
 
 /// Whether `name` is made by a suppressed feature before `f` in the timeline.
-fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
-    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
+pub(crate) fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> bool {
+    doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.made_names().any(|n| n == name))
 }
 
 /// Why a pattern or mirror cannot copy Combine `f`, if it cannot: its tools are placed with
@@ -40558,6 +40667,7 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 pub mod openscad;
 #[path = "eval_surface.rs"]
 mod surface;
+pub use surface::BoundarySide;
 #[path = "eval_sweep_tools.rs"]
 mod sweep_tools;
 pub use surface::{boundary_notice, plane_in_component};
@@ -40710,7 +40820,7 @@ fn hole_threads(
     // pattern makes. Every spot is planned on the uncut model first; a spot that cannot be
     // planned, or tools that meet, leave the spots to the one-by-one loop below.
     let collecting = collect.is_some();
-    if *modeled && (collecting || spots.len() > 1) {
+    if *modeled && !doc.threads_as_symbols && (collecting || spots.len() > 1) {
         let mut own = TapBatch::default();
         let into: &mut TapBatch = match collect {
             Some(caller) => caller,
@@ -40744,6 +40854,9 @@ fn hole_threads(
             continue;
         }
         let done = plan(st, p, walls, reach, leaves).and_then(|t| match t {
+            Tapped::Cut(on) if doc.threads_as_symbols => {
+                on.iter().try_for_each(|o| thread::list_as_symbol(st, o, (crate::thread_forms::ThreadTip::None, None, None), false).map(|_| ()))
+            }
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
                 thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;
@@ -40794,7 +40907,7 @@ fn hole_threads_copies(
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
     let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
-    if modeled && axes.len() > 1 {
+    if modeled && !doc.threads_as_symbols && axes.len() > 1 {
         let mut batch = TapBatch::default();
         for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
             if let Some((_, d)) = on.first() {
@@ -43996,7 +44109,7 @@ fn eval_feature_kind(
             Ok(())
         }
         FeatureKind::BodyTransfer { bodies, from, to, transform } => {
-            crate::body_transfer::evaluate(doc, st, &crate::plain(bodies), *from, *to, *transform)
+            crate::body_transfer::evaluate(doc, st, f, &crate::plain(bodies), *from, *to, *transform, warning)
         }
         FeatureKind::SheetBase { .. }
         | FeatureKind::SheetContour { .. }
@@ -47923,6 +48036,7 @@ pub fn combine_tool_placement(
             constraint: Some(c.rule),
             center_faces: false,
             dynamics: Vec::new(),
+            reverse: false,
         };
         rules.push(PlacementJoint { joint, a: fa, b: fb });
     }

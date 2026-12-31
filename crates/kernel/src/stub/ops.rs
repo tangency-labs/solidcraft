@@ -2849,6 +2849,19 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
     refused("boundary surface")
 }
 
+/// How a boundary surface meets the faces beside `curve`'s edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn boundary_side_seams(
+    _made: &Body,
+    _curve: &BoundaryCurve,
+    _samples: usize,
+    _tolerances: crate::ContinuityTolerances,
+) -> Result<Option<crate::ContinuityReport>> {
+    refused("continuity")
+}
+
 /// [`boundary_surface`], with what the caller may want to say about it.
 ///
 /// # Errors

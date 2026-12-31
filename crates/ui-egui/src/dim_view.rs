@@ -502,9 +502,14 @@ pub(crate) fn reversed_taper(k: &ConstraintKind, ratio: Option<&str>) -> Option<
 /// is drawn as a radius, as before, instead of to its minor axis end. `text` is the stored text
 /// position: an angle's arc goes in the sector of its value that the text sits in.
 pub(crate) fn shown_frame(half_axes: bool, sk: &solidcraft_engine::sketch::Sketch, k: &ConstraintKind, text: Option<Vec2>) -> Option<DimFrame> {
-    match dim_frame_at(sk, k, text)? {
-        DimFrame::HalfAxis { center, len, .. } if !half_axes => Some(DimFrame::Radial { center, radius: len, diameter: false, arc: None }),
-        frame => Some(frame),
+    dim_frame_at(sk, k, text).map(|frame| frame_as_drawn(half_axes, frame))
+}
+
+/// `frame` as [`shown_frame`] draws it.
+fn frame_as_drawn(half_axes: bool, frame: DimFrame) -> DimFrame {
+    match frame {
+        DimFrame::HalfAxis { center, len, .. } if !half_axes => DimFrame::Radial { center, radius: len, diameter: false, arc: None },
+        frame => frame,
     }
 }
 
@@ -561,6 +566,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
                 clicked_on_the_previewed_side(&frame, clicked, pointer)
             }
         };
+        if let Some(kind) = draft.kind(&param) {
+            middle_spot_follows_click(app, &param, &draft, &kind, at);
+        }
         if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind, |stored, pointer| in_clicked_sector(&kind, stored, pointer))) {
             apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
         }
@@ -2048,6 +2056,36 @@ pub(crate) fn set_auto_place(on: bool) {
     }
 }
 
+/// Whether the Dimension tool chooses where the value being placed goes, rather than the pointer
+/// alone: Automatic placement (#29994), or the option that keeps new values in the middle (#26661).
+fn places_value(app: &SolveApp) -> bool {
+    (auto_place() || app.preferences.dimension_values_centred) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
+}
+
+/// Moves the spot kept for `key` to where a click at `at` puts it when only the middle is chosen
+/// for the dimension (#26661): at the click's distance, which the preview may not have caught up
+/// with. The middle is that of the dimension as `draft`'s preview draws it: an ellipse's radius
+/// has none with Draw ellipses with their axes off. One between midpoints, which the design does
+/// not hold yet, is read from the preview.
+fn middle_spot_follows_click(app: &SolveApp, key: &str, draft: &DimensionDraft, kind: &ConstraintKind, at: Vec2) {
+    if auto_place() || !app.preferences.dimension_values_centred {
+        return;
+    }
+    let previewed = || solidcraft_engine::sketch::dim_frame(&draft.preview.sketch(draft.sketch)?.sketch, kind);
+    let Some(frame) = unsolved_frame(app, kind).or_else(previewed) else { return };
+    let frame = frame_as_drawn(draft.half_axes, frame);
+    let clicked = solidcraft_engine::sketch::encode_text(&frame, at);
+    let frame = unsolved_sector(app, kind, clicked).unwrap_or(frame);
+    let spot = auto_place::in_the_middle(&frame, clicked);
+    AUTO_SPOT.with(|s| {
+        if let Some(kept) = s.borrow_mut().as_mut().filter(|(k, _, shown, ..)| k == key && shown == kind) {
+            kept.1 = spot;
+            kept.4 = solidcraft_engine::sketch::decode_text(&frame, spot);
+            kept.5 = clicked;
+        }
+    });
+}
+
 /// The sector an angle between two lines measures for the pointer's text spot `pointer`
 /// (stored form), in the sketch as the design holds it before the dimension is solved: the one
 /// `sketch.dimension` reads `text_at` against. None for any other dimension.
@@ -2944,7 +2982,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && pointer_here && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && pointer_here && places_value(app) {
+            let centred = app.preferences.dimension_values_centred;
             let others: Vec<([Pos2; 2], bool)> = drawn
                 .iter()
                 .flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs)).chain(d.marks.iter().map(|s| (*s, false))))
@@ -2966,7 +3005,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                     && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
                     && keeps_sector(&c.kind, sector, s)
             };
-            let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
+            let automatic = if auto_place() {
+                let same = |s: Vec2| (!centred || auto_place::is_in_the_middle(&frame, s)) && same(s);
+                auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene)
+            } else {
+                None
+            };
+            // The middle at the pointer's distance (#26661), also when no automatic spot is clear.
+            let spot = automatic.or_else(|| centred.then(|| auto_place::in_the_middle(&frame, pointer)).filter(|s| same(*s)));
             if let Some(spot) = spot {
                 text = Some(spot);
             }
@@ -2980,7 +3026,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot), pointer))
             });
-        } else if is_draft && auto_place() && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        } else if is_draft && places_value(app) {
             // The pointer is over a panel or in another view: the spot chosen in the view the
             // pointer left is still what Enter adds, so it is what this draft shows (#29997
             // review).
@@ -3860,10 +3906,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                     // panel) changes it, and the preview then shows the manual spot (#29997 review).
                     // Only while Automatic placement is on for the Dimension tool, as when it
                     // was drawn: a preference turned off since shows the manual spot.
-                    if auto_place()
-                        && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension)
-                        && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true))
-                    {
+                    if places_value(app) && draft.kind(&e.param).is_some_and(|kind| auto_spot_is_for(&e.param, &kind, |_, _| true)) {
                         apply_auto_spot(&e.param, &mut params, |k| unsolved_frame(app, k));
                     }
                     draft

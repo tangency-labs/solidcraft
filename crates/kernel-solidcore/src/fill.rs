@@ -21,7 +21,7 @@ use solidcore_ops::eval_surface::{ExactSurface, Starts};
 use solidcore_record::brep::{self as b, Curve2};
 use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::bspline::{HPoint, SplineError};
-use solidcraft_geom::fill_general::{Across, MAX_FILL_POINTS, Station};
+use solidcraft_geom::fill_general::{Across, Station};
 use solidcraft_geom::fill_iso::{IsoEdge, IsoFill, IsoSpec};
 use solidcraft_geom::fill_matched::{MatchedFill, MatchedSpec};
 use solidcraft_geom::prelude::*;
@@ -36,7 +36,7 @@ use crate::{KernelError, Result};
 use solidcore_nurbs::fill_mirror::{corner_clash, square_to};
 use solidcore_nurbs::loop_bulge::{past_patches, past_sheet, turning_joints};
 use solidcore_nurbs::loop_dome::{dome_loop, dome_loop_again, opens_inward};
-pub use solidcraft_kernel_api::op_values::{PatchReport, PatchSpec};
+pub use solidcraft_kernel_api::op_values::{PastHeights, PatchReport, PatchSpec};
 
 mod path;
 mod rechart;
@@ -161,13 +161,23 @@ pub fn patch_edges_with(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<Bo
 /// on that, each edge with a continuity of its own found on the sewn surfaces (#36444); otherwise
 /// on the first. With it, what the fill achieved.
 pub fn patch_edges_across(bodies: &[&Body], at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
-    if let Some(owners) = loop_owners(bodies, at) {
-        let parts: Vec<&Body> = owners.iter().filter_map(|k| bodies.get(*k).copied()).collect();
-        let joined = crate::surfaces::stitch(&parts, 0.0)?;
-        return patch_edges_report(&joined, at, spec);
+    match patch_parts(bodies, at)?[..] {
+        [one] => patch_edges_report(one, at, spec),
+        ref parts => patch_edges_report(&crate::surfaces::stitch(parts, 0.0)?, at, spec),
     }
-    patch_edges_report(first, at, spec)
+}
+
+/// The surfaces of `bodies` the loop picked at `at` runs over, as [`patch_edges_across`] takes them:
+/// the first alone, or the first and the others that hold a pick, to be sewn together.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for no body.
+pub fn patch_parts<'a>(bodies: &[&'a Body], at: &[Vec3]) -> Result<Vec<&'a Body>> {
+    let first = *bodies.first().ok_or_else(|| KernelError::Invalid("a patch needs a body".into()))?;
+    Ok(match loop_owners(bodies, at) {
+        Some(owners) => owners.iter().filter_map(|k| bodies.get(*k).copied()).collect(),
+        None => vec![first],
+    })
 }
 
 /// How far from an edge of `body` a pick may lie and still be that edge's: the features before
@@ -208,22 +218,7 @@ fn loop_owners(bodies: &[&Body], at: &[Vec3]) -> Option<Vec<usize>> {
 
 /// [`patch_edges_with`] and what the fill achieved.
 pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<(Body, PatchReport)> {
-    if at.is_empty() || at.len() > 10_000 {
-        return Err(KernelError::Invalid("pick the edges of a closed loop".into()));
-    }
-    // A range test also throws out NaN.
-    if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&spec.crown) {
-        return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
-    }
-    if spec.edges.len() > 10_000 || spec.edges.iter().any(|(p, _)| !p.is_finite()) {
-        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their continuity".into()));
-    }
-    if spec.mirrors.len() > 10_000 || spec.mirrors.iter().any(|(p, _)| !p.is_finite()) {
-        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their mirror plane".into()));
-    }
-    if spec.points.len() > MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
-    }
+    crate::checks::patch_edges_with(at, spec)?;
     if spec.is_plain() {
         body.require_brep("patch")?;
         let record = crate::native::shared_brep_record(body)?;
@@ -407,22 +402,24 @@ fn general_fill(
         }
     }
     let a = fill.achieved;
-    // A neighbour's tangent plane or a point may ask the fill to leave the loop's heights.
+    // A neighbour's tangent plane or a point may ask the fill to leave the loop's heights: not measured.
     let plain = points.is_empty() && orders.iter().all(|g| *g == Continuity::G0);
     let patches: Vec<_> = fill.patches.iter().map(|p| &p.surface).collect();
     let past = if plain {
-        loop_points(&mut loop_sides(record, chain)?, HEIGHT_POINTS).and_then(|p| past_patches(&p, &patches, PATCH_ANGLE_TOL_DEG.to_radians()))
+        loop_points(&mut loop_sides(record, chain)?, HEIGHT_POINTS)
+            .and_then(|p| past_patches(&p, &patches, PATCH_ANGLE_TOL_DEG.to_radians()))
+            .map_or(PastHeights::Within, PastHeights::Past)
     } else {
-        None
+        PastHeights::NotMeasured
     };
     let report = PatchReport {
         general: true,
-        gap: 0.0,
+        gap: Some(0.0),
         normal_deviation_deg: a.normal_deviation.to_degrees(),
         normal_deviation_all_deg: a.normal_deviation_all.to_degrees(),
         normal_excess_deg: a.normal_excess.to_degrees(),
         jumps: a.jumps,
-        point_gap: a.point_deviation,
+        point_gap: Some(a.point_deviation),
         tangent_corners: a.edge_corners,
         past,
     };
@@ -964,10 +961,13 @@ fn has_corners(sides: &[Side]) -> bool {
 /// passed on.
 fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], crown: f64, sheet: Option<SheetLoop>) -> Result<(Body, PatchReport)> {
     let mut sides = loop_sides(record, chain)?;
-    let mut report = PatchReport::default();
+    let mut report = PatchReport { gap: Some(0.0), point_gap: Some(0.0), ..PatchReport::default() };
     let plane = if sheet.is_none() { planar(record, chain, &mut sides, planarity_tolerance(body)) } else { None };
     let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match plane {
-        Some(plane) => (plane, true, None),
+        Some(plane) => {
+            report.past = PastHeights::Within;
+            (plane, true, None)
+        }
         None => {
             let tol = face_tolerance(body);
             let general = |least_degree| general_fill(body, record, chain, (&vec![Continuity::G0; chain.len()], &[]), &[], 0.0, least_degree);
@@ -1017,8 +1017,10 @@ fn fill_chain_report(body: &Body, record: &b::Brep, chain: &[(usize, bool)], cro
                 Err(e) => return Err(spline_error(e)),
             };
             if sheet.is_none() {
-                report.past = loop_points(&mut sides, HEIGHT_POINTS).and_then(|p| past_sheet(&p, &fill, PATCH_ANGLE_TOL_DEG.to_radians()));
-                if report.past.is_some() && crown == 0.0 && has_corners(&sides) {
+                report.past = loop_points(&mut sides, HEIGHT_POINTS)
+                    .and_then(|p| past_sheet(&p, &fill, PATCH_ANGLE_TOL_DEG.to_radians()))
+                    .map_or(PastHeights::Within, PastHeights::Past);
+                if matches!(report.past, PastHeights::Past(_)) && crown == 0.0 && has_corners(&sides) {
                     // At degree two at once: lines fill at degree one only after many halvings, if at all.
                     match general(2) {
                         Err(KernelError::Invalid(_)) => {}
@@ -2759,7 +2761,7 @@ mod tests {
         let patch = || super::patch_edges_report(&body, &rim, &super::PatchSpec::default());
 
         let (whole, report) = patch().unwrap();
-        assert!(whole.face_count() == 1 && report.past.is_some(), "{} faces, {report:?}", whole.face_count());
+        assert!(whole.face_count() == 1 && matches!(report.past, super::PastHeights::Past(_)), "{} faces, {report:?}", whole.face_count());
         for limit in [0, 1, 4] {
             let made = crate::watch::watching(Arc::new(CancelAt(AtomicUsize::new(0), limit)), patch);
             assert!(matches!(made, Err(crate::KernelError::Stopped(_))), "at check {limit}: {:?}", made.map(|(b, _)| b.face_count()));

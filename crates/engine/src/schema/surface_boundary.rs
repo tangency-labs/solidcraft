@@ -275,7 +275,7 @@ network_direction!(
 
 fn network_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = generator.subschema_for::<Point3>();
-    let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too), or on any curve mirror (it lies in a mirror plane, `plane`, which the surface leaves at a right angle, so that its mirror image carries on from it smoothly).", "type": "string", "pattern": "^([gG][0-2]|[mM][iI][rR][rR][oO][rR])$"});
+    let continuity = json!({"description": "g0 (the default), or on a body's edges g1 (tangent to the face beside a surface's open edge) or g2 (its curvature too), on up to all four sides, or on any curve mirror (it lies in a mirror plane, `plane`, which the surface leaves at a right angle, so that its mirror image carries on from it smoothly).", "type": "string", "pattern": "^([gG][0-2]|[mM][iI][rR][rR][oO][rR])$"});
     let plane = surface_mirror::plane_schema(generator);
     let strength = json!({"description": format!("With g1, g2 or mirror: the tangent strength, a factor on the length of the surface's tangent across the curve (default 1, the step to the next curve; less turns sooner after the edge, more follows the face further; left at 1, it is shortened where the surface would turn back over itself beside the edge, with a warning). A number from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH} or an expression."), "anyOf": [{"type": "number", "minimum": MIN_TANGENT_STRENGTH, "maximum": MAX_TANGENT_STRENGTH}, {"type": "string"}, {"type": "null"}]});
     // The handler takes a strength only with g1 or g2 on a body's edges, or mirror (`network`):

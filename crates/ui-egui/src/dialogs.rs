@@ -13,7 +13,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{
     AxisRef, Direction, DomeShape, FeatureKind, FilletStyle, HoleKind, Operation, PatternAddress, PatternDistance, PatternKind, PatternMember,
-    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinSide,
+    PlaneRef, ProfileSel, RibEndMode, RibGrowth, ThinEnds, ThinSide,
 };
 use solidcraft_engine::geom::Aabb3;
 
@@ -245,6 +245,9 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
+/// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
+const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
+const WALL_END_LABELS: [&str; 4] = ["ui.extrude_ends_none", "ui.extrude_ends_start", "ui.extrude_ends_far", "ui.extrude_ends_both"];
 /// What a section plane keeps: the side against its normal, the other side, or a slice about it.
 const SECTION_KEEP: [&str; 3] = ["This side", "Other side", "Slice"];
 /// Split Body's choices of what a face tool cuts with, as message ids, in the order of
@@ -429,6 +432,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 wall_side: usize,
                 /// The thickness outside, with Two Sides.
                 wall2: String,
+                /// The closed ends: an index into [`WALL_ENDS`].
+                wall_ends: usize,
             },
             Revolve {
                 angle: String,
@@ -1921,6 +1926,7 @@ impl Dialog {
                     wall: length_default(s, "2"),
                     wall_side: 0,
                     wall2: length_default(s, "1"),
+                    wall_ends: 0,
                 },
                 vec![SelInput::new("Profiles", EXTRUDE_ACCEPT, true)],
             )
@@ -3884,6 +3890,27 @@ impl Dialog {
         true
     }
 
+    /// A sketch pattern clicked in the Browser or History while Profiles is waiting: the profiles
+    /// its sources and copies make are added to those picked, as a box round them adds them
+    /// (#18704). False when the active input takes no profiles, or the pattern makes none.
+    pub(crate) fn pick_sketch_pattern(&mut self, s: &Session, sketch: u64, pattern: &str) -> bool {
+        if self.active_input().is_none_or(|input| input.accept & PROFILES == 0) {
+            return false;
+        }
+        let profiles = pattern_profiles(s, sketch, pattern);
+        if profiles.is_empty() {
+            return false;
+        }
+        // Also what Invert goes by, as for the whole sketch.
+        if matches!(self.kind, Kind::Extrude { .. }) {
+            self.profile_invert_sketch = Some(sketch);
+        }
+        self.take_box(s, profiles, true);
+        self.focus = true;
+        self.error = None;
+        true
+    }
+
     /// A sketch clicked (in the view, the Browser or the History) while a pattern or Mirror waits
     /// for its bodies or features: a sketch is neither, so the dialog says what to do instead of
     /// taking nothing in silence (#10057). False when the click is not one of those.
@@ -5057,6 +5084,18 @@ pub(crate) fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
         .sketch(id)
         .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
         .unwrap_or_default()
+}
+
+/// The Profiles picks a pattern of sketch `id` stands for: every profile whose outline is made of
+/// the pattern's sources and copies alone, leaving out the islands inside their holes.
+fn pattern_profiles(s: &Session, id: u64, pattern: &str) -> Vec<Sel> {
+    let world = crate::open_meshing::session_world(s);
+    let Some(ss) = world.sketch(id) else { return Vec::new() };
+    let Some(pattern) = ss.sketch.patterns.iter().find(|p| p.id == pattern) else { return Vec::new() };
+    let curves: std::collections::BTreeSet<&String> = pattern.entities.iter().chain(pattern.instances.iter().flat_map(|i| &i.curves)).collect();
+    let (indices, own): (Vec<usize>, Vec<_>) =
+        ss.profiles.iter().enumerate().filter(|(_, p)| p.outer_curves.iter().all(|c| curves.contains(c))).map(|(i, p)| (i, p.clone())).unzip();
+    outermost_profiles(&own).filter_map(|i| indices.get(i)).map(|&index| Sel::Profile { sketch: id, index }).collect()
 }
 
 /// The profiles of `ss` that make up what was drawn, as `profiles: "all"` takes it (#15521):
@@ -10839,8 +10878,8 @@ pub(crate) struct ModeDrafts {
     start_offset: String,
     /// Path Pattern: the length of the Distance Type not shown (a pitch or an extent).
     path_length_other: Option<String>,
-    /// Scale To size: the picks `present` was measured for.
-    scale_picks: Option<Vec<Sel>>,
+    /// Scale To size: the design's revision and the picks `present` was measured for.
+    scale_measured: Option<(u64, Vec<Sel>)>,
     /// The axes of Scale's To size whose size was typed: they keep it whatever is picked next.
     scale_typed: [bool; 3],
     /// Coil: the height of the measure not shown (centre line or overall).
@@ -13156,6 +13195,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             wall,
             wall_side,
             wall2,
+            wall_ends,
             ..
         } => {
             need(0, if *thin { "curves or profiles" } else { "profiles or a planar face" })?;
@@ -13238,7 +13278,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 && areas.iter().all(|(id, _)| areas.first().is_some_and(|(first, _)| first == id));
             if *thin && one_sketch_of_areas {
                 let (sketch, indices) = profiles();
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "profiles": indices, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -13269,7 +13309,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     Some(id) if has_all(id) => id,
                     _ => picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?,
                 };
-                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center")});
+                let mut wall_params = json!({"sketch": sketch, "thin": true, "curves": curves, "thickness": wall, "side": WALL_SIDES.get(*wall_side).copied().unwrap_or("center"), "close_ends": WALL_ENDS.get(*wall_ends).copied().unwrap_or("none")});
                 if *wall_side == 3 {
                     wall_params["thickness2"] = json!(wall2);
                 }
@@ -17081,6 +17121,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 wall: thin.as_ref().map_or_else(|| length_default(s, "2"), |t| t.thickness.to_string()),
                 wall_side: thin.as_ref().map_or(0, |t| WALL_SIDES.iter().position(|w| ThinSide::parse(w) == Some(t.side)).unwrap_or(0)),
                 wall2: thin.as_ref().and_then(|t| t.thickness2.as_deref().map(str::to_string)).unwrap_or_else(|| length_default(s, "1")),
+                wall_ends: thin.as_ref().map_or(0, |t| WALL_ENDS.iter().position(|e| ThinEnds::parse(e) == Some(t.close_ends)).unwrap_or(0)),
             };
             d.extra.insert("convention".into(), json!(extent.convention));
             if extent.extend_to_face {
