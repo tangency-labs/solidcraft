@@ -12780,7 +12780,8 @@ fn run_script_surfaces_post_marker_failure_from_delete_reply() {
 /// `name` before falling back to `"a feature"`, so each broken feature appears once in `problems`.
 #[test]
 fn batch_delta_lists_newly_failing_feature_once() {
-    let mut s = server();
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
     let _ = tool(
         &mut s,
         "batch",
@@ -12794,9 +12795,8 @@ fn batch_delta_lists_newly_failing_feature_once() {
     );
     let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
     assert_eq!(r["result"]["isError"], true, "{r}");
-    let broken: Value = serde_json::from_str(r["result"]["content"][1]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(broken["delta"]["valid"], false, "{broken}");
-    let problems = broken["delta"]["problems"].as_array().expect("delta problems");
+    let broken: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let problems = broken["problems"].as_array().expect("problems");
     assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
     assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
 }
