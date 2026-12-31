@@ -2296,6 +2296,8 @@ pub struct Session {
     made_bodies: MadeBodies,
     /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
     piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
+    /// The picks of a Split Body whose piece could not be told ([`cmd::split_picks::settle`]).
+    split_picks_asked: cmd::split_picks::SplitPicksAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
     placement_index_cache: std::sync::Mutex<Option<occurrences::PlacementIndex>>,
@@ -3667,6 +3669,7 @@ impl Session {
             hardware_holes_cache: Default::default(),
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: Default::default(),
             removed_later_cache: Default::default(),
             occurrence_bodies_cache: Default::default(),
             placement_index_cache: Default::default(),
@@ -6228,8 +6231,8 @@ impl Session {
                 split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
-            // the face order: it holds from now on (#29302).
-            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty)
+            // the face order: it holds from now on (#29302). So does the piece picked by a point (#45358).
+            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || solidcraft_doc::split_pick_unrecorded(f))
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
@@ -7395,6 +7398,7 @@ impl Session {
         // Before the first edit, while the model still is the one the design was saved with.
         if spec.undoable {
             cmd::old_sections::settle(self);
+            cmd::split_picks::settle(self);
         }
         // Bodies are made with their names trimmed, so a command given one with its spaces finds it.
         let mut trimmed = params.clone();
@@ -8538,6 +8542,7 @@ impl Session {
             // large design (the rover, evaluated ahead) for no change in what it pins.
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: self.split_picks_asked.clone(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: self.noted_patterns.clone(),
@@ -8851,6 +8856,7 @@ impl Session {
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             piece_axes_asked: Default::default(),
+            split_picks_asked: Default::default(),
             names_pinned: None,
             names_in_file: None,
             noted_patterns: Default::default(),

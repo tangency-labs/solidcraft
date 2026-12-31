@@ -3716,6 +3716,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
             .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
+    super::split_picks::after_edit(s, &f, &mut nf);
     edit_pattern_names(s, &f, &mut nf, set.get("body_names").is_some());
     if let FeatureKind::Mirror { bodies: old, combine: false, .. } = &f.kind
         && set.get("body_names").is_none()
@@ -7976,6 +7977,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.added_by_open = None;
         }
         slot.kind = kind;
+        super::split_picks::after_edit(s, &old, slot);
         edit_pattern_names(s, &old, slot, names_given);
         if let FeatureKind::Mirror { bodies: old_bodies, combine: false, .. } = &old.kind
             && !names_given

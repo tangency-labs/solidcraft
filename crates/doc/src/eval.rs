@@ -45254,7 +45254,10 @@ fn eval_feature_kind(
             if let Some(trim) = plane_trim {
                 let cells = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
                 if let Some(piece) = &trim.keep_piece {
-                    let kept = plane_trim::retain(cells, piece)?;
+                    let (kept, record) = plane_trim::retain(cells, piece, &mb, st, f)?;
+                    if let Some(record) = record {
+                        st.name_kept_by.insert(f.id, record);
+                    }
                     if let Some(slot) = st.bodies.get_mut(i) {
                         *slot = mb.remade(kept);
                     }
@@ -51045,8 +51048,9 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 }
 
 /// Put the piece of `source` that keeps its name first, preserving the order of the others, and give
-/// the place it had: the piece at the saved `point` or, without one, the piece
-/// [`crate::lineage::kept_split_piece`] finds, which is noted in `st` for the session to store.
+/// the place it had: the piece that was at the saved `point` when it was picked
+/// ([`crate::lineage::picked_split_piece`]), the one there now where that is not recorded or, without a
+/// point, the piece [`crate::lineage::kept_split_piece`] finds. It is noted in `st` for the session to store.
 fn put_name_keeping_piece_first(
     st: &mut ModelState,
     f: &Feature,
@@ -51054,20 +51058,26 @@ fn put_name_keeping_piece_first(
     parts: &mut [Traced],
     point: Option<&crate::Position>,
 ) -> Result<usize> {
-    if let Some(point) = point {
-        return put_named_split_piece_first(parts, point.0);
-    }
-    let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
+    let (at, record) = if let Some(point) = point {
+        let at = match crate::lineage::picked_split_piece(parts, source, st, f) {
+            Some(at) => at,
+            None => named_split_piece(parts, point.0)?,
+        };
+        (at, crate::lineage::split_pick_record(parts, source, st, at))
+    } else {
+        let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
+        (at, vec![record])
+    };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);
     }
-    st.name_kept_by.insert(f.id, vec![record]);
+    st.name_kept_by.insert(f.id, record);
     Ok(at)
 }
 
-/// Put the piece at the saved point first, preserving the order of the other pieces. Inspect
-/// the exact material of each solid, or the exact trimmed faces of an open surface piece.
-fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usize> {
+/// The place of the piece at the saved point. Inspect the exact material of each solid, or the exact
+/// trimmed faces of an open surface piece.
+fn named_split_piece(parts: &[Traced], point: Vec3) -> Result<usize> {
     let mut matched = None;
     for (index, part) in parts.iter().enumerate() {
         let body = &part.body;
@@ -51077,11 +51087,8 @@ fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usiz
             return Err(DocError::Invalid("keep_name_at lies on more than one split piece; choose a point on only one piece".into()));
         }
     }
-    let ordered = matched.and_then(|index| parts.get_mut(..=index)).ok_or_else(|| {
-        DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into())
-    })?;
-    ordered.rotate_right(1);
-    Ok(ordered.len() - 1)
+    matched
+        .ok_or_else(|| DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into()))
 }
 
 /// Whether the middle of one of a sheet's perforation `holes`, which its solid does not have, lies on `piece`

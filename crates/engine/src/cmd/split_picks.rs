@@ -1,0 +1,121 @@
+//! Which piece of a Split Body was picked by its point, in a design that doesn't say it yet (#45358).
+//!
+//! A split made now stores the piece at the point ([`solidcraft_doc::split_pick_unrecorded`]), and that piece is
+//! the picked one from then on. A design an older build saved has the point alone. Its first edit can move the
+//! point into another piece, so the piece is stored before it, by the design as it is.
+
+use std::collections::BTreeSet;
+
+use solidcraft_doc::{Feature, FeatureKind, PlaneRef};
+
+use crate::Session;
+
+/// Store the picked pieces the design leaves open. It is no unsaved change and no undo step, and no body
+/// changes. The model a file keeps doesn't say which side of its tool a piece was on: for one from a file the
+/// design is evaluated here, up to the last such split and once. A split that is suppressed, rolled back or
+/// fails stays open.
+pub(crate) fn settle(s: &mut Session) {
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let open = |s: &Session| -> Vec<(usize, u64)> {
+        let features = s.doc.features.iter().enumerate().take(marker);
+        features
+            .filter(|(_, f)| !f.suppressed && solidcraft_doc::split_pick_unrecorded(f) && !s.split_picks_asked.contains(&f.id))
+            .map(|(at, f)| (at, f.id))
+            .collect()
+    };
+    if open(s).is_empty() {
+        return;
+    }
+    if s.model.is_stale() || s.model.results.is_empty() {
+        s.refresh();
+    }
+    let mut found: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
+    let mut unread: Vec<(usize, u64)> = Vec::new();
+    for (at, id) in open(s) {
+        let Some(r) = s.model.result(id).filter(|r| !r.skipped && r.error.is_none()) else { continue };
+        match r.state.name_kept_by(id) {
+            Some(record) => found.push((id, record.to_vec())),
+            None => unread.push((at, id)),
+        }
+    }
+    if let Some((last, _)) = unread.last() {
+        let mut doc = (*s.doc).clone();
+        doc.marker = Some(last + 1);
+        let mut model = solidcraft_doc::Model::new();
+        model.set_validation(s.validation());
+        model.take_last_imports(&s.model);
+        model.evaluate(&doc);
+        if solidcraft_doc::progress::cancelled() {
+            return;
+        }
+        for (_, id) in &unread {
+            let record = model.result(*id).filter(|r| r.error.is_none()).and_then(|r| r.state.name_kept_by(*id).map(<[_]>::to_vec));
+            found.extend(record.map(|record| (*id, record)));
+        }
+        // One nothing tells is not looked for again before every edit.
+        s.split_picks_asked.extend(unread.iter().map(|(_, id)| *id));
+    }
+    if found.is_empty() {
+        return;
+    }
+    let clean = !s.document_differs();
+    let ids: Vec<u64> = found.iter().map(|(id, _)| *id).collect();
+    let keep = s.model.pinned_prefix(&s.doc, &ids);
+    let doc = s.doc_mut();
+    for (id, record) in found {
+        if let Some(f) = doc.feature_mut(id) {
+            f.name_kept_by = Some(record);
+        }
+    }
+    s.model.refingerprint_shared(&s.doc, keep);
+    if clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
+}
+
+/// The splits [`settle`] looked at and couldn't tell the piece of.
+pub(crate) type SplitPicksAsked = BTreeSet<u64>;
+
+/// Split Body `new` is `old` edited: where the pick is another one, or where the tool is no longer the one the
+/// piece was recorded for, the point decides again. A plane that only moved keeps its sides, so the piece
+/// that was picked stays the picked one.
+pub(super) fn after_edit(s: &Session, old: &Feature, new: &mut Feature) {
+    let (FeatureKind::Split { keep_name_at: was, plane_trim: had, .. }, FeatureKind::Split { keep_name_at: now, plane_trim: has, .. }) =
+        (&old.kind, &new.kind)
+    else {
+        return;
+    };
+    let kept = |trim: &Option<solidcraft_doc::PlaneTrim>| trim.as_ref().and_then(|trim| trim.keep_piece.clone());
+    let same_pick = was == now && kept(had) == kept(has);
+    // The one piece a trim keeps is known by a face of the body, whichever way its planes look.
+    let same_sides = now.is_none() || keeps_sides(s, old, &new.kind);
+    if !same_pick || !same_sides {
+        new.name_kept_by = Some(Vec::new());
+    }
+}
+
+/// Whether the tool of `new` cuts as that of `old` does, each side still on its side: the same tool, or planes
+/// that look the same way.
+fn keeps_sides(s: &Session, old: &Feature, new: &FeatureKind) -> bool {
+    let (mut was, mut now) = (old.kind.clone(), new.clone());
+    let (before, after) = (take_planes(&mut was), take_planes(&mut now));
+    if was != now || before.len() != after.len() {
+        return false;
+    }
+    let values = s.doc.evaluation_values();
+    let state = s.model.state_before(old.id);
+    let normal = |plane: &PlaneRef| s.doc.resolve_plane_in(&values, plane, 0, old.component, Some(&state)).ok().map(|plane| plane.normal());
+    before
+        .iter()
+        .zip(&after)
+        .all(|(was, now)| was == now || normal(was).zip(normal(now)).is_some_and(|(was, now)| !cad_geom::facing::opposed(was, now)))
+}
+
+/// The planes a Split Body cuts by, taken out of `kind`.
+fn take_planes(kind: &mut FeatureKind) -> Vec<PlaneRef> {
+    let FeatureKind::Split { plane, plane_trim, .. } = kind else { return Vec::new() };
+    let plane = std::mem::replace(plane, PlaneRef::Origin { name: "XY".into() });
+    let trim = plane_trim.as_mut().map(|trim| std::mem::take(&mut trim.planes));
+    std::iter::once(plane).chain(trim.into_iter().flatten()).collect()
+}

@@ -4,7 +4,7 @@ use super::{
     ModelBody, ModelState, Traced, body_world, construction_planes_in_frame, construction_state, half_space_traced, placed_plane,
     plane_reads_geometry, square_to_axes,
 };
-use crate::{DocError, Document, MAX_PLANE_TRIM_PLANES, PlaneTrim, PlaneTrimPiece, Position, Result, expr, lineage::Lineage};
+use crate::{DocError, Document, Feature, MAX_PLANE_TRIM_PLANES, PlaneTrim, PlaneTrimPiece, Position, Result, expr, lineage::Lineage};
 use cad_values::Vec3;
 use solidcraft_kernel::PointClass;
 use std::collections::BTreeMap;
@@ -113,15 +113,30 @@ pub(super) fn preview_pieces(cells: Vec<Cell>) -> Result<(Vec<Traced>, Vec<Plane
     Ok((parts, pieces))
 }
 
-pub(super) fn retain(cells: Vec<Cell>, piece: &PlaneTrimPiece) -> Result<Traced> {
+/// The piece of `source` that Split Body `f` keeps, and what to store of it for later rebuilds. Of several
+/// pieces on the chosen sides it is the one that was at the saved point when it was picked, or where that
+/// is not recorded the one there now.
+pub(super) fn retain(
+    cells: Vec<Cell>,
+    piece: &PlaneTrimPiece,
+    source: &ModelBody,
+    before: &ModelState,
+    f: &Feature,
+) -> Result<(Traced, Option<Vec<(u64, String)>>)> {
     if let Some(cell) = cells.into_iter().next() {
         let index = match piece.at {
-            Some(at) => unique_piece_at(&cell.parts, at.0)?,
+            Some(at) => match crate::lineage::picked_split_piece(&cell.parts, source, before, f) {
+                Some(index) => Some(index),
+                None => unique_piece_at(&cell.parts, at.0)?,
+            },
             None if cell.parts.len() == 1 => Some(0),
             None => None,
         };
-        if let Some(part) = index.and_then(|i| cell.parts.into_iter().nth(i)) {
-            return Ok(part);
+        if let Some(index) = index {
+            let record = piece.at.and_then(|_| crate::lineage::trim_pick_record(&cell.parts, source, before, index));
+            if let Some(part) = cell.parts.into_iter().nth(index) {
+                return Ok((part, record));
+            }
         }
     }
     Err(DocError::Invalid("the selected trim piece can no longer be identified".into()))

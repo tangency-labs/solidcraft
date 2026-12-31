@@ -2611,6 +2611,11 @@ fn first_largest(pieces: &[&crate::ModelBody], what: &str) -> Option<usize> {
 /// ([`kept_split_piece`]). No face name has this form.
 const SPLIT_PLACE: &str = "piece:";
 
+/// The second entry of the record of a Split Body whose piece was picked by a point: the first names the
+/// piece at the point when the pick was made (#45358). Without it the record says nothing of the point.
+/// No face name has this form.
+const SPLIT_PICKED: &str = "picked";
+
 /// The piece of `parts`, what Split Body `f` cut `source` into, that keeps the body's name (#39553),
 /// with what [`crate::Feature::name_kept_by`] records of it. The first time it is the largest. From
 /// then on it is the piece the record names, whatever an upstream edit does to the sizes. `None`
@@ -2629,28 +2634,71 @@ pub(crate) fn kept_split_piece(
     f: &crate::Feature,
 ) -> Option<(usize, (u64, String))> {
     let record = f.name_kept_by.as_deref().filter(|_| parts.len() > 1)?;
-    let own = || -> Vec<std::collections::BTreeSet<String>> {
-        let body = std::collections::BTreeSet::from([source.name.clone()]);
-        parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
-    };
     if record.is_empty() {
         let pieces: Vec<crate::ModelBody> = parts.iter().map(|p| source.remade(p.clone())).collect();
         let at = first_largest(&pieces.iter().collect::<Vec<_>>(), &f.name)?;
-        let face = if parts.len() > 2 { own_face(&own(), at) } else { None };
-        return Some((at, (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))));
+        return Some((at, split_piece_entry(parts, source, before, at)));
     }
     // A split cuts one body, so its one entry is that body's, also where another feature than the
     // recorded one makes the body now: its history was removed, or came in with Break Link.
     let entry = record.first()?;
-    let at = match entry.1.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
-        Some(place) => Some(place).filter(|place| *place < parts.len()),
-        None => {
-            let own = own();
-            let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(&entry.1)).map(|(at, _)| at);
-            with.next().filter(|_| with.next().is_none())
-        }
-    }?;
-    Some((at, entry.clone()))
+    Some((recorded_split_piece(parts, source, before, &entry.1)?, entry.clone()))
+}
+
+/// The faces of `source`, a body of the model `before`, that each of `parts` holds.
+fn faces_of_parts(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState) -> Vec<std::collections::BTreeSet<String>> {
+    let body = std::collections::BTreeSet::from([source.name.clone()]);
+    parts.iter().map(|p| p.lineage.as_ref().map(|l| l.faces_held(&body, before, crate::naming::face_names)).unwrap_or_default()).collect()
+}
+
+/// What records the piece at `at` of `parts` ([`kept_split_piece`]).
+fn split_piece_entry(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> (u64, String) {
+    let face = if parts.len() > 2 { own_face(&faces_of_parts(parts, source, before), at) } else { None };
+    (source.feature, face.unwrap_or_else(|| format!("{SPLIT_PLACE}{at}")))
+}
+
+/// The place in `parts` of the one `piece` records ([`split_piece_entry`]).
+fn recorded_split_piece(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, piece: &str) -> Option<usize> {
+    if let Some(place) = piece.strip_prefix(SPLIT_PLACE).and_then(|place| place.parse::<usize>().ok()) {
+        return Some(place).filter(|place| *place < parts.len());
+    }
+    let own = faces_of_parts(parts, source, before);
+    let mut with = own.iter().enumerate().filter(|(_, faces)| faces.contains(piece)).map(|(at, _)| at);
+    with.next().filter(|_| with.next().is_none())
+}
+
+/// Whether Split Body `f` has its piece picked by a point, and no record yet of the piece that was at the
+/// point when it was picked (#45358): it is one just made or edited, or an older build saved it.
+pub fn split_pick_unrecorded(f: &crate::Feature) -> bool {
+    let crate::FeatureKind::Split { keep_name_at, plane_trim, .. } = &f.kind else { return false };
+    let kept = || plane_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).is_some_and(|piece| piece.at.is_some());
+    (keep_name_at.is_some() || kept()) && picked_piece(f).is_none()
+}
+
+/// The piece that the record of `f` says was picked by its point.
+fn picked_piece(f: &crate::Feature) -> Option<&str> {
+    let record = f.name_kept_by.as_deref()?;
+    record.iter().any(|(_, entry)| entry == SPLIT_PICKED).then(|| record.first()).flatten().map(|(_, piece)| piece.as_str())
+}
+
+/// The piece of `parts`, what Split Body `f` cut `source` into, that was at its point when the pick was
+/// made (#45358), wherever the point lies now. `None` where that is not recorded or no piece matches: the
+/// point decides then.
+pub(crate) fn picked_split_piece(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, f: &crate::Feature) -> Option<usize> {
+    recorded_split_piece(parts, source, before, picked_piece(f)?)
+}
+
+/// What [`crate::Feature::name_kept_by`] stores of the piece at `at`, which has the point.
+pub(crate) fn split_pick_record(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Vec<(u64, String)> {
+    vec![split_piece_entry(parts, source, before, at), (source.feature, SPLIT_PICKED.into())]
+}
+
+/// [`split_pick_record`] of the one piece a plane trim keeps, among the `parts` on its sides of the planes. The
+/// kernel lists those in an order of its own, so only a face the body had tells it: `None` where the piece
+/// has none that the others lack.
+pub(crate) fn trim_pick_record(parts: &[Traced], source: &crate::ModelBody, before: &crate::ModelState, at: usize) -> Option<Vec<(u64, String)>> {
+    let face = own_face(&faces_of_parts(parts, source, before), at)?;
+    Some(vec![(source.feature, face), (source.feature, SPLIT_PICKED.into())])
 }
 
 /// One family of pieces of a body, as [`order_lumps`] sorts them: the places of the pieces in
