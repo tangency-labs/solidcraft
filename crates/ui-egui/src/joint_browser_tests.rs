@@ -3113,7 +3113,8 @@ fn assert_lit(h: &Harness, how: &str, faces: &[([f64; 3], Light)], annotations: 
     let lights = crate::annotation_lights::lights(&h.app);
     let mut got: Vec<(usize, Light)> = lights.parts.iter().map(|(part, light)| (part.index, *light)).collect();
     let mut want: Vec<(usize, Light)> = faces.iter().map(|(at, light)| (plate_face(h, *at), *light)).collect();
-    (got.sort_by_key(|x| x.0), want.sort_by_key(|x| x.0));
+    got.sort_by_key(|x| x.0);
+    want.sort_by_key(|x| x.0);
     assert_eq!(got, want, "{how}: faces");
     assert_eq!(lights.annotations.len(), annotations.len(), "{how}: {:?}", lights.annotations);
     for (what, light) in annotations {
@@ -3225,7 +3226,7 @@ fn an_annotations_row_selects_lights_and_opens_it() {
     assert!(h.app.dialog.is_none());
     h.step(&json!({"click": [frame.x, frame.y], "double": true})).unwrap();
     h.frames(3);
-    let AnnotationId::Frame(id) = of_plate(&h, "position") else { unreachable!() };
+    let AnnotationId::Frame(id) = of_plate(&h, "position") else { panic!("the position annotation") };
     assert_eq!(crate::model_gdt::editing(&h.app), Some(id), "a double-click opens it");
 }
 
@@ -3235,7 +3236,7 @@ fn an_annotations_row_selects_lights_and_opens_it() {
 fn a_hidden_annotation_is_counted_and_shown_on_request() {
     let (mut h, _) = annotated_plate(["A", "B", "C"]);
     // B on a plane of its own, hidden.
-    let AnnotationId::Datum(b) = of_plate(&h, "B") else { unreachable!() };
+    let AnnotationId::Datum(b) = of_plate(&h, "B") else { panic!("the B annotation") };
     h.app.run("annotation.datum.delete", json!({"datum": b})).unwrap();
     let front = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
     h.app.run("annotation.datum.add", json!({"plane": front, "controls": {"face": FRONT}, "at": [50, -10], "letters": "B"})).unwrap();
@@ -3311,8 +3312,8 @@ fn delete_takes_the_selected_annotation_and_a_picked_face_lets_it_go() {
     assert!(crate::annotation_lights::selected(&h.app).is_none(), "the face took its place");
 }
 
-/// #44980: with 100 annotations, moving the pointer asks the engine nothing new, and frames take no longer than
-/// they do with the annotations hidden, give or take their drawing.
+/// #44980: with 100 annotations, moving the pointer over the model asks the engine nothing new. The time of the
+/// frames, with them shown and hidden, is printed only.
 #[test]
 fn a_hundred_annotations_dont_slow_the_pointer() {
     let (mut h, plane) = annotated_plate(["A", "B", "C"]);
