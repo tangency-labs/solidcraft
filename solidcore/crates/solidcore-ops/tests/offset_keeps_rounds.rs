@@ -258,3 +258,173 @@ fn a_wall_whose_round_would_leave_the_next_one_stays() {
         }
     }
 }
+
+/// solidcraft#43491: a stepped pocket whose lower round rolls directly into the upper round (no
+/// flat wall between them). Moving the step's lower wall on the rolled side keeps the exact
+/// two-round section; moving it past where the two rounds touch (where a flat piece of wall would
+/// have to come back) is refused instead of letting the lower round undercut the back of the upper
+/// round's cylinder. Covers both the defeature take-off path (`H_step >= ru`, including the report
+/// and comment pockets plus rotated/scaled variants) and the exact-removal path (`H_step < ru`,
+/// where the upper round was clipped short of 90° and only crosses its equator during the move).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form test area, not ops computing geometry
+fn a_pocket_wall_moved_past_touching_rounds_is_refused_without_undercut() {
+    let pocket_body =
+        |w: f64, h: f64, depth: f64, pad: f64, sx: f64, sy: f64, ru: f64, rl: f64, turn: f64| {
+            let block = make_box([-pad, -pad, 0.0], [w + 2.0 * pad, h + 2.0 * pad, depth]).unwrap();
+            let p1 = make_box([0.0, 0.0, -1.0], [w, sy, depth + 2.0]).unwrap();
+            let p2 = make_box([sx, 0.0, -1.0], [w - sx, h, depth + 2.0]).unwrap();
+            let pocket = boolean(p1, p2, BooleanOp::Union).unwrap().unwrap();
+            let b = boolean(block, pocket, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let e_up = common::edge_at(&b, [sx, h, depth / 2.0]);
+            blend(&b, Blend::Round, &[e_up], &[ru], &[], Corners::Filled).unwrap();
+            let e_lo = common::edge_at(&b, [sx, sy, depth / 2.0]);
+            blend(&b, Blend::Round, &[e_lo], &[rl], &[], Corners::Filled).unwrap();
+            if turn != 0.0 {
+                b.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+                    .unwrap();
+            }
+            b
+        };
+
+    // Exact solid volume of the pocket block on the rolled side (sy_now > h - ru - rl).
+    let rolled_volume =
+        |w: f64, h: f64, depth: f64, pad: f64, sx: f64, sy_now: f64, ru: f64, rl: f64| {
+            let step = RolledStep {
+                long: w,
+                wall: sx,
+                top: h,
+                outer: ru,
+                inner: rl,
+            };
+            // The pocket cut equals the complement of the step in [0, w] x [0, h] mirrored;
+            // specifically the solid kept inside [0, w] x [0, h] is w*h - step.area(sy_now)
+            // because the step occupies the upper-left corner [0, sx] x [sy_now, h].
+            let block_area = (w + 2.0 * pad) * (h + 2.0 * pad);
+            let pocket_area = step.area(sy_now);
+            (block_area - pocket_area) * depth
+        };
+
+    // 1. Report's pocket (#43491), upright and rotated 37°, plus 10x scale (~400 mm).
+    for (scale, turn) in [(1.0, 0.0), (1.0, 0.65), (10.0, 0.0)] {
+        let (w, h, depth, pad, sx, sy, ru, rl) = (
+            40.0 * scale,
+            20.0 * scale,
+            14.475 * scale,
+            4.0 * scale,
+            12.652 * scale,
+            13.534 * scale,
+            4.074 * scale,
+            2.657 * scale,
+        );
+        let b = pocket_body(w, h, depth, pad, sx, sy, ru, rl, turn);
+        let before = b.volume(1e-10).unwrap();
+        let want_before = rolled_volume(w, h, depth, pad, sx, sy, ru, rl);
+        assert!(
+            (before - want_before).abs() < 1e-7 * want_before,
+            "scale={scale} turn={turn}: before {before} != {want_before}"
+        );
+        let (s, c) = turn.sin_cos();
+        let at = [
+            0.8 * scale * c - sy * s,
+            0.8 * scale * s + sy * c,
+            depth / 2.0,
+        ];
+        // Rolled-side moves stay exact.
+        for d in [-0.5 * scale, 0.25 * scale] {
+            let m = moved(&b, at, d);
+            let want = rolled_volume(w, h, depth, pad, sx, sy - d, ru, rl);
+            let got = m.volume(1e-10).unwrap();
+            assert!(
+                (got - want).abs() < 1e-7 * want,
+                "scale={scale} turn={turn} d={d}: got {got}, want {want}"
+            );
+        }
+        // Moves past threshold (d > sy - (h - ru - rl) = 0.265 * scale) are refused, unchanged.
+        for d in [0.28 * scale, 1.4874 * scale] {
+            let copy = b.copy().unwrap();
+            let order = copy.to_record().unwrap().1;
+            let f = copy
+                .face_at(&order, at, 1e-2 * scale)
+                .unwrap()
+                .expect("wall");
+            let refused = offset_faces(&copy, &order, &[f], d)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("would no longer meet the round it runs into"),
+                "scale={scale} turn={turn} d={d}: {refused}"
+            );
+            assert!(
+                (copy.volume(1e-10).unwrap() - before).abs() < 1e-9 * before,
+                "scale={scale} turn={turn} d={d}: body changed on refusal"
+            );
+        }
+    }
+
+    // 2. Comment pocket: 60x30x12, step 20x9, rounds 6 and 3.5 (threshold d = 0.5).
+    {
+        let b = pocket_body(60.0, 30.0, 12.0, 4.0, 20.0, 21.0, 6.0, 3.5, 0.0);
+        let before = b.volume(1e-10).unwrap();
+        let at = [2.0, 21.0, 6.0];
+        let ok = moved(&b, at, 0.4);
+        let want = rolled_volume(60.0, 30.0, 12.0, 4.0, 20.0, 20.6, 6.0, 3.5);
+        assert!((ok.volume(1e-10).unwrap() - want).abs() < 1e-7 * want);
+        for d in [0.6, 2.0, 4.0] {
+            let copy = b.copy().unwrap();
+            let order = copy.to_record().unwrap().1;
+            let f = copy.face_at(&order, at, 1e-3).unwrap().expect("wall");
+            assert!(offset_faces(&copy, &order, &[f], d).is_err(), "d={d}");
+            assert!((copy.volume(1e-10).unwrap() - before).abs() < 1e-9 * before);
+        }
+    }
+
+    // 3. Flat wall already between rounds: must continue to succeed with exact volume.
+    {
+        let b = pocket_body(50.0, 24.0, 10.0, 4.0, 15.0, 16.0, 4.0, 3.4, 0.0);
+        let m = moved(&b, [2.0, 16.0, 5.0], 1.5);
+        // Block 58x32 = 1856; pocket 50x24 = 1200 less step 15x9.5 = 142.5,
+        // plus upper concave round +4^2*(1-pi/4) minus lower convex round -3.4^2*(1-pi/4).
+        let want = (58.0 * 32.0 - 50.0 * 24.0
+            + 15.0 * 9.5
+            + (4.0_f64.powi(2) - 3.4_f64.powi(2)) * (1.0 - PI / 4.0))
+            * 10.0;
+        let got = m.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-7 * want, "got {got}, want {want}");
+    }
+
+    // 4. Exact-removal path (H_step = 5.5 < ru = 6.0): the upper round is a cliff fillet through
+    // (12, 14.5) tangent to y = 20, so its axis sits at x = 12 + sqrt(6^2 - 0.5^2). A rolled-side
+    // move d = 3.5 stays valid (contact still above the 90° equator), while d = 4.1 and d = 5.0
+    // (past 90°) are refused.
+    {
+        let b = pocket_body(40.0, 20.0, 12.0, 4.0, 12.0, 14.5, 6.0, 3.5, 0.0);
+        let before = b.volume(1e-10).unwrap();
+        let sx_eff = 12.0 + (6.0_f64.powi(2) - 0.5_f64.powi(2)).sqrt() - 6.0;
+        let want_before = rolled_volume(40.0, 20.0, 12.0, 4.0, sx_eff, 14.5, 6.0, 3.5);
+        assert!((before - want_before).abs() < 1e-7 * want_before);
+        let at = [2.0, 14.5, 6.0];
+        let ok = moved(&b, at, 3.5);
+        let want = rolled_volume(40.0, 20.0, 12.0, 4.0, sx_eff, 11.0, 6.0, 3.5);
+        let got = ok.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "path1 rolled d=3.5: got {got}, want {want}"
+        );
+        for d in [4.1, 5.0] {
+            let copy = b.copy().unwrap();
+            let order = copy.to_record().unwrap().1;
+            let f = copy.face_at(&order, at, 1e-3).unwrap().expect("wall");
+            let refused = offset_faces(&copy, &order, &[f], d)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refused.contains("would no longer meet the round it runs into"),
+                "path1 d={d}: {refused}"
+            );
+            assert!((copy.volume(1e-10).unwrap() - before).abs() < 1e-9 * before);
+        }
+    }
+}
