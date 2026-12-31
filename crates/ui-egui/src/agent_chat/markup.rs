@@ -431,6 +431,13 @@ fn around(edge: f32) -> [Vec2; 8] {
     [(edge, 0.0), (d, d), (0.0, edge), (-d, d), (-edge, 0.0), (-d, -d), (0.0, -edge), (d, -d)].map(|(x, y)| vec2(x, y))
 }
 
+/// A line cut into equal pieces a few times as long as `near`, so that their boxes hold little
+/// besides the line: how many, and the way from one to the next.
+fn pieces(a: Pos2, b: Pos2, near: f32) -> (usize, Vec2) {
+    let count = ((b - a).length() / (4.0 * near)).ceil().max(1.0);
+    (count as usize, (b - a) / count)
+}
+
 /// How much of each pixel in a part of a picture a mark covers.
 struct Cover {
     /// Left, top, right and bottom, in pixels.
@@ -462,17 +469,15 @@ impl Cover {
     /// A line from `a` to `b` with round ends, `half` its width.
     fn line(&mut self, a: Pos2, b: Pos2, half: f32) {
         let [left, top, right, bottom] = self.part;
-        let near = half + 1.0;
-        let reach = Rect::from_two_pos(a, b).expand(near);
-        for y in (reach.top().max(0.0) as usize).max(top)..(reach.bottom().ceil().max(0.0) as usize).min(bottom) {
-            // Only the pixels near the part of the line that is near this row.
-            let row = y as f32 + 0.5;
-            let along = |to: f32| egui::lerp(a.x..=b.x, ((to - a.y) / (b.y - a.y)).clamp(0.0, 1.0));
-            let (from, to) = if a.y == b.y { (a.x, b.x) } else { (along(row - near), along(row + near)) };
-            let (from, to) = (from.min(to) - near, from.max(to) + near);
-            for x in (from.max(0.0) as usize).max(left)..(to.ceil().max(0.0) as usize).min(right) {
-                let away = crate::canvas::to_segment(pos2(x as f32 + 0.5, row), a, b);
-                self.raise(x, y, ((half + 0.5 - away).clamp(0.0, 1.0) * 255.0) as u8);
+        let (count, step) = pieces(a, b, half + 1.0);
+        // Only the pixels near one of its pieces.
+        for start in (0..count).map(|n| a + step * n as f32) {
+            let reach = Rect::from_two_pos(start, start + step).expand(half + 1.0);
+            for y in (reach.top().max(0.0) as usize).max(top)..(reach.bottom().ceil().max(0.0) as usize).min(bottom) {
+                for x in (reach.left().max(0.0) as usize).max(left)..(reach.right().ceil().max(0.0) as usize).min(right) {
+                    let away = crate::canvas::to_segment(pos2(x as f32 + 0.5, y as f32 + 0.5), a, b);
+                    self.raise(x, y, ((half + 0.5 - away).clamp(0.0, 1.0) * 255.0) as u8);
+                }
             }
         }
     }
@@ -492,19 +497,23 @@ impl Cover {
 
 /// How many pixels [`paint`] goes over for a mark on a picture of `size`, at most.
 fn work(mark: &MarkupMark, size: Vec2, scale: f32) -> f64 {
-    let whole = f64::from(size.x) * f64::from(size.y);
+    let picture = Rect::from_min_size(Pos2::ZERO, size);
+    let whole = f64::from(picture.area());
     if mark.kind == MarkKind::Text {
         // Its letters, and eight times around them for the edge.
         let letters = mark.text.as_ref().map_or(0, |text| text.chars().count()) as f64;
         return whole * 2.0 + 9.0 * letters * f64::from(text_size(mark) * scale).powi(2);
     }
-    let wide = f64::from(line_width(mark) * scale) + 2.0 * f64::from(EDGE * scale + 1.0);
-    let lines = lines(mark, Rect::from_min_size(Pos2::ZERO, size), scale);
-    let near = |pair: &[Pos2]| match pair {
-        [a, b] => wide * (f64::from((b.x - a.x).abs() + (b.y - a.y).abs()) + wide),
+    let near = (line_width(mark) * 0.5 + EDGE) * scale + 1.0;
+    let lines = lines(mark, picture, scale);
+    let boxes = |pair: &[Pos2]| match pair {
+        [a, b] => {
+            let (count, step) = pieces(*a, *b, near);
+            count as f64 * f64::from(Rect::from_two_pos(Pos2::ZERO, step.to_pos2()).expand(near).area())
+        }
         _ => 0.0,
     };
-    2.0 * (whole + lines.iter().flat_map(|line| line.windows(2)).map(near).sum::<f64>())
+    2.0 * (whole + lines.iter().flat_map(|line| line.windows(2)).map(boxes).sum::<f64>())
 }
 
 /// Draw the marks onto a picture of the view, `scale` pixels to a point: their edges first, so
