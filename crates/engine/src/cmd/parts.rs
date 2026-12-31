@@ -4613,7 +4613,7 @@ impl BuiltAnew for BuiltAgain {
 /// is now another face's name. Nothing moves over when the features are not built the same way,
 /// since the n-th of a kind is then another solid.
 pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)], new: &[(u64, &'static str)], drawn: &[Outline]) {
-    use solidcraft_doc::joints::{Coupling, JointOrigin, Size};
+    use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap};
     if !old.iter().zip(new).all(|(a, b)| a.1 == b.1) {
         return;
     }
@@ -4635,19 +4635,20 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
     let state = s.model.state();
     let again = BuiltAgain { features, sides, world: s.world_state().unwrap_or_else(|_| state.clone()), state };
-    let follow = |o: &mut JointOrigin| {
-        if let Some(sketch) = o.snap.sketch_feature_mut() {
+    let follow_snap = |snap: &mut Snap| {
+        if let Some(sketch) = snap.sketch_feature_mut() {
             *sketch = sketches.get(sketch).copied().unwrap_or(*sketch);
         }
-        if let Some(feature) = o.snap.secondary_axis_feature_mut() {
+        if let Some(feature) = snap.secondary_axis_feature_mut() {
             *feature = sketches.get(feature).copied().unwrap_or(*feature);
         }
-        for face in o.snap.face_names_mut() {
+        for face in snap.face_names_mut() {
             if let Some(name) = again.name(face) {
                 *face = name;
             }
         }
     };
+    let follow = |o: &mut JointOrigin| follow_snap(&mut o.snap);
     let mut assembly = s.doc.assembly.clone();
     for j in &mut assembly.joints {
         follow(&mut j.a);
@@ -4655,6 +4656,9 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
     for o in &mut assembly.origins {
         follow(&mut o.origin);
+    }
+    for (_, snap) in assembly.published_snaps_mut() {
+        follow_snap(snap);
     }
     for c in assembly.links.iter_mut().filter_map(|l| l.coupling.as_mut()) {
         for size in c.sizes_mut() {

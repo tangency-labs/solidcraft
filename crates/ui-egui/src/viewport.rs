@@ -10783,7 +10783,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
         | Sel::Occurrence { .. }
         | Sel::SketchConstraint { .. }
         | Sel::Drawing { .. }
-        | Sel::JointOrigin { .. } => return None,
+        | Sel::JointOrigin { .. }
+        | Sel::Published { .. } => return None,
     })
 }
 
@@ -11892,6 +11893,7 @@ fn highlighted_cow(app: &SolveApp) -> std::borrow::Cow<'_, [Sel]> {
         && crate::joint_handles::began_on(app).is_none()
         && crate::agent_chat::hovered_chip(app).is_empty()
         && crate::sketch_tools::highlighted(app).is_empty()
+        && !crate::published_refs::lights(app)
     {
         std::borrow::Cow::Borrowed(&app.session.selection)
     } else {
@@ -11999,6 +12001,11 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
         Sel::JointOrigin { name } => {
             19u8.hash(h);
             name.hash(h);
+        }
+        Sel::Published { path, id } => {
+            23u8.hash(h);
+            path.hash(h);
+            id.hash(h);
         }
         Sel::CutFace { body, plane, point } | Sel::CutEdge { body, plane, point } | Sel::CutVertex { body, plane, point } => {
             match sel {
@@ -16603,6 +16610,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
     crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);
+    crate::published_refs::overlay(app, &painter, &proj);
     if !crate::joint_handles::visible(app) {
         crate::dialogs_assembly::joint_glyphs(app, &painter, &proj, &marker_frames);
     }

@@ -976,6 +976,9 @@ fn sync_joint_side_inputs(app: &SolveApp, was: [bool; 2], f: &JointForm, inputs:
 /// shows its component.
 pub(crate) fn side_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
     let s = &app.session;
+    if let Some(id) = o.published {
+        return Some(Sel::Published { path: origin_placement(s, o)?, id });
+    }
     let (pick, face, edge) = match &o.snap {
         Snap::FaceCenter { pick, face, .. } | Snap::CircleCenter { pick, face, .. } => (*pick, face.as_deref(), None),
         Snap::Edge { pick, edge, .. } => (*pick, None, edge.as_deref()),
@@ -1049,7 +1052,7 @@ pub(crate) fn between_face_picks(app: &SolveApp, o: &JointOrigin) -> Option<[Opt
 /// The saved optional snap reference of a between-faces origin, as a pick in Edit Joint.
 fn between_snap_pick(app: &SolveApp, o: &JointOrigin) -> Option<Sel> {
     let Snap::BetweenFaces { snap: Some(inner), .. } = &o.snap else { return None };
-    side_pick(app, &JointOrigin { occurrence: o.occurrence, inside: o.inside.clone(), snap: inner.as_ref().clone() })
+    side_pick(app, &JointOrigin { occurrence: o.occurrence, inside: o.inside.clone(), published: None, snap: inner.as_ref().clone() })
 }
 
 fn placed_geometry_pick(s: &Session, o: &JointOrigin, pick: Vec3, face: Option<&str>, edge: Option<&str>) -> Option<Sel> {
@@ -1648,6 +1651,19 @@ pub(crate) fn snap_tag(s: &SnapPt) -> &'static str {
 /// The snap a picked item stands for: `at` and `z` in world coordinates as the viewport shows
 /// them, `param` where the design has the part.
 pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
+    if let Sel::Published { path, id } = sel {
+        let frame = s.published_frame(path, *id).ok()?;
+        let kind = match s.doc.assembly.published_ref(*id).ok()?.kind {
+            solidcraft_engine::doc::joints::published::PublishedKind::Axis => SnapKind::EdgeMid,
+            _ => SnapKind::FaceCenter,
+        };
+        return Some(SnapPt {
+            at: solidcraft_engine::doc::apply_point(&frame, Vec3::ZERO),
+            z: solidcraft_engine::doc::apply_vector(&frame, Vec3::Z),
+            kind,
+            param: json!({"published": id, "occurrence": path.last().copied().unwrap_or(0), "path": path}),
+        });
+    }
     let model_st = s.model.state();
     let st = crate::open_meshing::session_world(s);
     let (body, mut snap) = match sel {
@@ -2307,6 +2323,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 if unground {
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
+            }
+            if !f.as_built {
+                let sides: Vec<usize> = (0..2).filter(|row| !f.between_faces[*row]).map(|row| f.side_start(row)).collect();
+                crate::published_refs::picker(app, host, inputs, active, &sides);
             }
             refresh_lost_sides(&app.session, f, inputs);
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
@@ -4014,6 +4034,7 @@ pub(crate) fn neither_moves(doc: &solidcraft_engine::doc::Document, joint: &str,
 fn side_occurrence(s: &Session, pick: &Sel) -> Option<u64> {
     match pick {
         Sel::Plane { .. } | Sel::Axis { .. } => snap_of(s, pick)?.param.get("occurrence")?.as_u64(),
+        Sel::Published { path, .. } => Some(solidcraft_engine::doc::joints::origin_anchor(&s.doc, path).0),
         _ => placement_of_body(s, body_of(pick)?).map(|path| solidcraft_engine::doc::joints::origin_anchor(&s.doc, &path).0),
     }
 }

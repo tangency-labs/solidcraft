@@ -380,13 +380,17 @@ fn check_tooth_picks(s: &Session, profile: u64, solid: u64, cmd: &str) -> Result
             return Err(blocked(&f.name));
         }
     }
-    let picked = |o: &JointOrigin| {
-        let mut snap = o.snap.clone();
+    let picked_snap = |snap: &solidcraft_doc::joints::Snap| {
+        let mut snap = snap.clone();
         snap.sketch_feature_mut().is_some_and(|id| *id == profile)
             || snap.secondary_axis_feature_mut().is_some_and(|id| *id == profile)
             || snap.face_names().iter().any(|name| name.contains(&side))
     };
+    let picked = |o: &JointOrigin| picked_snap(&o.snap);
     let assembly = &s.doc.assembly;
+    if assembly.published_snaps().any(|(_, snap)| picked_snap(snap)) {
+        return Err(blocked("published reference"));
+    }
     for j in &assembly.joints {
         if picked(&j.a) || picked(&j.b) {
             return Err(blocked(&j.name));

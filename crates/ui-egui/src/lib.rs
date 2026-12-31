@@ -431,6 +431,7 @@ mod primitive_placement;
 #[cfg(test)]
 mod primitive_units_tests;
 mod print_face_ui;
+pub mod published_refs;
 pub(crate) mod quick_measure;
 #[cfg(test)]
 mod quick_measure_tests;
@@ -1212,6 +1213,10 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// The Published References window, when it is open (#44937).
+    pub published_refs: Option<published_refs::PublishedRefs>,
+    /// The Replace Component window, when it is open (#44937).
+    pub replace_component: Option<published_refs::ReplaceComponent>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1841,6 +1846,8 @@ impl SolveApp {
             pending_drawing_file: None,
             sketch_report: None,
             design_report: None,
+            published_refs: None,
+            replace_component: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -4596,6 +4603,14 @@ impl SolveApp {
             design_report::open(self);
             return;
         }
+        if id == "published.create" {
+            published_refs::open_on_selection(self);
+            return;
+        }
+        if id == "occurrence.replace" {
+            published_refs::open_replace_on_selection(self);
+            return;
+        }
         if id == "assembly.bom" {
             if bom_panel::available(self) {
                 bom_panel::set_focus_pending(self, true);
@@ -5681,6 +5696,7 @@ impl SolveApp {
         if !self.tree.picked_joints.is_empty() {
             v.extend(joint_references::references_of(self, self.tree.picked_joints.iter().copied()));
         }
+        v.extend(published_refs::lit(self));
         v
     }
 
@@ -7641,6 +7657,7 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        published_refs::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());
@@ -8574,6 +8591,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "joint.limits",
     "joint.reach",
     "occurrence.properties",
+    "occurrence.replace",
     "select.filter",
     "select.mode",
     "sketch.toggle_diameter",

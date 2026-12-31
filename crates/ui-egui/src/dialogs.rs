@@ -1658,6 +1658,8 @@ pub(crate) fn fits(a: Accept, s: &Sel) -> bool {
         Sel::PlacedSketchPoint { .. } => a & selection::SNAP_POINTS != 0,
         // An annotation plane's dimension, never a constraint of the open sketch.
         Sel::SketchConstraint { .. } => a & selection::DIMENSIONS != 0 && crate::model_gdt::plane_dimension(s).is_some(),
+        // Any input that takes a joint's origin takes a published one.
+        Sel::Published { .. } => a & selection::SNAP_POINTS != 0,
         Sel::Drawing { .. } | Sel::SketchMidpoint { .. } | Sel::Occurrence { .. } | Sel::JointOrigin { .. } => false,
     }
 }
@@ -6716,6 +6718,7 @@ pub(crate) fn selection_label(s: &Session, names: crate::prefs::OriginPlaneNames
         }
         Sel::Plane { name, .. } => names.label(name).to_string(),
         Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } | Sel::Body { name } | Sel::JointOrigin { name } => name.clone(),
+        Sel::Published { path, id } => crate::published_refs::label(s, path, *id),
         Sel::Face { body, index, .. } if matches!(d.kind, Kind::Section { .. }) && (axis || inp.multi) => {
             let number = solidcraft_engine::doc::face_numbers::number(*index);
             let face = tr!("ui.surface_types_face", index = &number.to_string(), body = body);

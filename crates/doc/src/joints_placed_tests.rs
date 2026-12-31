@@ -135,7 +135,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
 /// the first place of component 4 (102).
 fn two_flexible() -> Document {
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), snap: frame() };
+    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), published: None, snap: frame() };
     let slider = |id: u64, a: JointOrigin, b: JointOrigin, value: f64| Joint {
         id,
         name: format!("J{id}"),
@@ -240,7 +240,7 @@ fn each_flexible_occurrence_has_its_own_copy_in_the_solve_and_the_design_is_not_
 fn a_joint_side_is_on_a_copy_on_what_carries_it_or_on_a_second_place() {
     let doc = two_flexible();
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), snap: frame() };
+    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), published: None, snap: frame() };
     let sides = [side(11, &[21]), side(11, &[20]), side(10, &[30, 40]), side(10, &[31, 40]), side(21, &[]), side(10, &[]), side(11, &[30, 40])];
     assert_eq!(
         doc.sides_inside(&sides.iter().collect::<Vec<_>>()),
@@ -319,7 +319,7 @@ fn a_pose_kept_from_the_linked_design_shows_where_no_pose_of_this_design_says_ot
 /// at 8. The linked design was saved with the first hinge's arm at 4 (the pose for 20).
 fn two_hinges_in_a_unit() -> Document {
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), snap: frame() };
+    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), published: None, snap: frame() };
     let slider = |id: u64, hinge: u64, value: f64| Joint {
         id,
         name: format!("J{id}"),
@@ -422,7 +422,7 @@ fn a_flexible_occurrence_has_a_copy_under_each_flexible_occurrence_inside_it() {
     assert_eq!((stood(&[10, 20, 31]), stood(&[10, 21, 31]), stood(&[11, 20, 31])), (32, 33, 11));
     // A side on each copy is its own; two sides on one copy are moved together.
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), snap: frame() };
+    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), published: None, snap: frame() };
     let sides = [side(&[20, 31]), side(&[21, 31]), side(&[20])];
     assert_eq!(
         doc.sides_inside(&sides.iter().collect::<Vec<_>>()),
@@ -446,7 +446,7 @@ fn a_flexible_occurrence_has_a_copy_under_each_flexible_occurrence_inside_it() {
 /// was saved with the arm at x 1 and z 2 in the carriage (the pose for 21).
 fn an_arm_on_a_carriage_that_moves() -> Document {
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), snap: frame() };
+    let side = |inside: &[u64]| JointOrigin { occurrence: 10, inside: inside.to_vec(), published: None, snap: frame() };
     let slider = |id: u64, a: JointOrigin, b: JointOrigin, value: f64| Joint {
         id,
         name: format!("J{id}"),
@@ -861,8 +861,8 @@ fn sides_as_solved_with_reason_separates_elsewhere_from_not_found() {
     let st = ModelState::default();
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
     let bad = JointOrigin::new(10, Snap::Frame { origin: Vec3::ZERO, z: Vec3::ZERO, x: None });
-    let on_base = JointOrigin { occurrence: 10, inside: vec![20], snap: frame() };
-    let on_second = JointOrigin { occurrence: 10, inside: vec![31, 40], snap: frame() };
+    let on_base = JointOrigin { occurrence: 10, inside: vec![20], published: None, snap: frame() };
+    let on_second = JointOrigin { occurrence: 10, inside: vec![31, 40], published: None, snap: frame() };
     let got = doc.sides_as_solved_with_reason(&st, &[&on_base, &on_second, &bad]);
     assert!(matches!(got[0], SolvedSide::Resolved(ref o) if o.occurrence == 10 && o.inside.is_empty()), "{got:?}");
     assert_eq!(got[1], SolvedSide::Elsewhere);

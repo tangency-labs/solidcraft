@@ -47,11 +47,12 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// How rule `c` is kept between these references, or why it is refused.
-fn kept(st: &solidcraft_doc::ModelState, c: Constraint, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<Fit> {
+fn kept(s: &Session, c: Constraint, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<Fit> {
     if c == Constraint::Center && !matches!((&a.snap, &b.snap), (Snap::BetweenFaces { .. }, _) | (_, Snap::BetweenFaces { .. })) {
         return Err(bad(cmd, "center takes a between-faces reference: two faces of one part, as `faces`"));
     }
-    c.fit(RefShape::of_in(st, &a.snap), RefShape::of_in(st, &b.snap)).ok_or_else(|| bad(cmd, format!("{} needs {}", c.name(), needs(c))))
+    let st = s.model.state();
+    c.fit(s.doc.side_shape(&st, a), s.doc.side_shape(&st, b)).ok_or_else(|| bad(cmd, format!("{} needs {}", c.name(), needs(c))))
 }
 
 /// Whether a reference is a pick of a planar face: its snap is the face's own centre. A datum
@@ -158,7 +159,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut swap = false;
     if let Some(c) = c {
-        let rule = kept(&s.model.state(), c, &j.a, &j.b, cmd)?;
+        let rule = kept(s, c, &j.a, &j.b, cmd)?;
         let (a, b) = if rule.swap { (&j.b, &j.a) } else { (&j.a, &j.b) };
         if c == Constraint::Angle && p.get("angle").is_none() && j.kind != JointKind::Angle {
             return Err(bad(cmd, "angle needs `angle`"));
@@ -229,6 +230,7 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[S
                 Some(r) if saved_reference(r) => saved_origin(s, r).map_err(|e| at(format!("`{key}`: {e}")))?,
                 r => constraint_origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
             };
+            super::own_geometry(&o, cmd).map_err(|e| at(e.to_string()))?;
             // A reference on a body's face must be on the body it is named for: one picked on a
             // third body would place the tool against that body instead.
             let body = if key == "target" { target } else { tool_body.as_str() };
@@ -239,7 +241,7 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[S
         };
         let saved = ["target", "tool"].iter().all(|k| item.get(*k).is_some_and(saved_reference));
         let (target, tool) = (reference("target")?, reference("tool")?);
-        let rule = kept(&state, c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
+        let rule = kept(s, c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
         if c == Constraint::Distance && item.get("offset").is_none_or(Value::is_null) {
             return Err(at("distance needs `offset`".into()));
         }
@@ -330,7 +332,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
             value(s, v, angle, cmd)?;
         }
     }
-    let rule = kept(&s.model.state(), c, &a, &b, cmd)?;
+    let rule = kept(s, c, &a, &b, cmd)?;
     let (a, b) = if rule.swap { (b, a) } else { (a, b) };
     if c == Constraint::Distance && p.get("offset").is_none() {
         return Err(bad(cmd, "distance needs `offset`"));

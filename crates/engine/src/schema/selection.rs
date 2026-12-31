@@ -57,6 +57,7 @@ impl JsonSchema for SelectionItem {
         let kinds = [
             "occurrence",
             "joint_origin",
+            "published",
             "body",
             "edge",
             "face",

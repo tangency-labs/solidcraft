@@ -270,6 +270,8 @@ const READ_ON_A_COPY: &[&str] = &[
     // Every kept measurement, 1,000 at most, each a measure of two faces, edges or bodies. The
     // copy shares what the design measured before.
     "measurement.list",
+    // Resolves every published reference, and measures the diameters.
+    "published.list",
 ];
 
 /// Exports and readings computing at once on copies; more wait held until one ends.

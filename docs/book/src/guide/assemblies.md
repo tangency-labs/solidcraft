@@ -280,6 +280,31 @@ copy it was picked on. A joint at it holds or moves that copy as a whole, since 
 the part inside. Scripts give the copy with `"path"`: the occurrence ids from the root down to the
 part, as `occurrence.properties` reports them.
 
+A component can **publish references** for the assemblies it is placed in: an oriented frame, a
+plane, an axis or a bore diameter. Right-click it in the Browser and choose **Component > Published
+References…**, select the geometry in the view, choose the kind and press **Publish**. A subassembly
+can pass on a reference of a component placed directly in it under a name of its own: choose that
+reference under **From** instead of the selection. In the Joint and Constrain dialogs, **Published
+reference** lists the published items only, each with the placement it is on, and the picked one
+lights the geometry it comes from.
+
+A joint on a published reference follows it. Rename the reference, move the subassembly or change
+the part, and the joint stays on the same reference of the same placement. A joint that turns needs a
+frame, since a plane or an axis does not say how the part is turned. Constraints take planes and
+axes too. An ordinary joint origin is not affected: a joint made at one keeps its own copy.
+
+To put another component where one is, right-click it and choose **Component > Replace Component…**.
+The window lists what uses the component and asks which reference takes the place of each one that is
+in use. It never chooses by name. It shows the old and the new frame in the view, how far each one
+moves and turns, and both bore diameters. **Replace** stays off while a reference has no
+replacement, is lost, points the other way or is of another kind. The joints keep their values and
+limits, and one undo puts everything back. If a reference is lost later, its joints stop with an
+error that names it, and **Remap** in Published References puts it on other geometry.
+
+Scripts use `published.create`, `published.list`, `published.rename`, `published.remap`,
+`published.show` and `published.delete`, a joint side `{"occurrence": "Cartridge:1", "published":
+"Output"}`, and `occurrence.replace_check` before `occurrence.replace`.
+
 A joint origin on a face or a hole keeps the turn it had when it was picked: when the face tilts
 (a bend angle or a rotation changing with a parameter) the part on it tilts with the face but
 doesn't spin about it.

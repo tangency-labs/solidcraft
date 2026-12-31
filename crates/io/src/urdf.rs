@@ -2020,7 +2020,7 @@ fn on_copy(doc: &Document, side: &JointOrigin) -> Option<JointOrigin> {
     let part = side.part();
     let mut path = canonical(doc, side.occurrence);
     path.extend(side.inside.iter().copied());
-    (canonical(doc, part) == path).then(|| JointOrigin::new(part, side.snap.clone()))
+    (canonical(doc, part) == path).then(|| JointOrigin { published: side.published, ..JointOrigin::new(part, side.snap.clone()) })
 }
 
 /// Whether a side is on a flexible occurrence's copy that the tree has no links for: the copy

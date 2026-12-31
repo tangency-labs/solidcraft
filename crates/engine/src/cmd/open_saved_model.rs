@@ -1176,7 +1176,7 @@ fn keeps_named_faces(doc: &Document, saved: &ModelBody, rebuilt: &ModelBody) -> 
         return false;
     }
     let body = saved.definition_name();
-    let joints = serde_json::to_value((&doc.assembly.joints, &doc.assembly.origins));
+    let joints = serde_json::to_value((&doc.assembly.joints, &doc.assembly.origins, &doc.assembly.published));
     let Ok(joints) = joints else { return false };
     let mut wanted = BTreeSet::new();
     strings(&joints, &mut wanted);
@@ -2781,6 +2781,11 @@ fn keep_bodies(
         for origin in &mut doc.assembly.origins {
             if let Err(e) = moved(origin, &rename) {
                 warnings.push(format!("{}: a joint origin on it could not move to its saved faces: {e}", k.body));
+            }
+        }
+        for published in &mut doc.assembly.published {
+            if let Err(e) = moved(published, &rename) {
+                warnings.push(format!("{}: a published reference on it could not move to its saved faces: {e}", k.body));
             }
         }
         for face in doc.appearances.faces.iter_mut().filter(|face| face.body == k.body) {

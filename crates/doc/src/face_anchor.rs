@@ -325,15 +325,22 @@ impl Document {
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
         for &(feature, before, after) in links {
-            for origin in self
-                .assembly
+            let placed = |part: u64| self.occurrences.iter().find(|o| o.id == part).map(|o| o.component);
+            let assembly = &mut self.assembly;
+            let published = assembly.published.iter_mut().filter_map(|r| match &mut r.source {
+                crate::joints::published::PublishedSource::Geometry { snap } => Some((Some(r.component), snap)),
+                crate::joints::published::PublishedSource::Placement { .. } => None,
+            });
+            for (component, snap) in assembly
                 .joints
                 .iter_mut()
                 .flat_map(|joint| [&mut joint.a, &mut joint.b])
-                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin))
+                .chain(assembly.origins.iter_mut().map(|named| &mut named.origin))
+                .map(|origin| (placed(origin.part()), &mut origin.snap))
+                .chain(published)
             {
-                let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
-                for (name, pick) in joint_face_picks(&mut origin.snap) {
+                let Some(component) = component else { continue };
+                for (name, pick) in joint_face_picks(snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
                         let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
                         if crate::naming::faces_with_stem(new, name).len() == 1 {

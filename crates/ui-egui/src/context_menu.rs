@@ -2682,7 +2682,8 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             item.enabled = !selected_bodies.is_empty() && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
         // The new group shows under this placement's row, which may not be the component's first.
-        "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "ui.newGroup" | "ui.publishedRefs" => item.params = Some(json!({"component": placement.component, "path": path})),
+        "ui.replaceComponent" => item.params = Some(json!({ "path": path })),
         // New Group makes a group for this component's bodies; no group holds placements. With
         // several placements selected it is left out, as it would read as grouping them (#27732).
         "ui.group.organize" if selected_paths.len() > 1 => {
@@ -2960,6 +2961,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     if id == 0 {
         own.push(act("ui.splitPartFiles", "Split into Part Files", "export").off_because(crate::linked_source::split_refusal(app)));
+    }
+    own.push(act("ui.publishedRefs", "published.menu", "joint_origin").with(json!({"component": id, "path": doc.first_path(id)})));
+    if id != 0 {
+        own.push(act("ui.replaceComponent", "published.replace_menu", "component").with(json!({"path": doc.first_path(id)})).on(occ.is_some()));
     }
     own.push(Item::sep());
     own.push(

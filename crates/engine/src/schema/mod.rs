@@ -183,6 +183,7 @@ pub mod plugin_storage;
 pub mod point_cloud;
 pub mod point_cloud_deviation;
 pub mod print_face;
+pub mod published;
 pub mod pulleys;
 pub mod render;
 pub mod render_bindings;

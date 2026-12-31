@@ -127,6 +127,7 @@ impl JsonSchema for SelectionItems {
                 item("occurrence", &[("path", &path)], &[]),
                 item("body", &[("name", &text)], &[]),
                 item("joint_origin", &[("name", &text)], &[]),
+                item("published", &[("path", &path), ("id", &count)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("cut_face", &[("body", &text), ("plane", &count), ("point", &point)], &[]),

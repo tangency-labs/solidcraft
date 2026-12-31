@@ -80,6 +80,9 @@ fn collect<'a>(snap: &'a Snap, n: &mut Names<'a>, depth: usize) {
 }
 
 fn side_references(app: &SolveApp, side: &JointOrigin, out: &mut Vec<Sel>) {
+    // One on a published reference lights the geometry it comes from, on the part that has it.
+    let Ok(side) = side.sourced(&app.session.doc) else { return };
+    let side = side.as_ref();
     let n = names(&side.snap);
     if let Some(plane) = n.plane
         && let Some((name, feature)) = plane_name(app, side, plane)

@@ -5014,7 +5014,7 @@ fn source_tree_names_second_place_joint_and_keeps_it_separate_from_not_found() {
     };
     let comp = |id: u64, name: &str, parent: u64| Component { id, name: name.into(), parent, ..Component::default() };
     let frame = || Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) };
-    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), snap: frame() };
+    let side = |top: u64, inside: &[u64]| JointOrigin { occurrence: top, inside: inside.to_vec(), published: None, snap: frame() };
     let slider = |id: u64, name: &str, a: JointOrigin, b: JointOrigin| Joint {
         id,
         name: name.into(),

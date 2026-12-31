@@ -256,7 +256,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 pub fn resolve(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    settle_cams(s, |s| resolve_holding(s, &BTreeMap::new()))
+    settle_published(s, |s| resolve_holding(s, &BTreeMap::new()))
 }
 
 /// Update placements after an edit without computing a DOF report that the caller discards.
@@ -264,7 +264,7 @@ pub fn resolve(s: &mut Session) -> joints::Solution {
 pub fn place(s: &mut Session) -> joints::Solution {
     reexpress(s);
     recouple(s);
-    settle_cams(s, |s| place_holding(s, &BTreeMap::new()))
+    settle_published(s, |s| place_holding(s, &BTreeMap::new()))
 }
 
 /// After a Move/Copy moved bodies inside `components` (#26624): the joints with a side on one of
@@ -647,6 +647,51 @@ pub(super) fn cam_rounds(seats: &CamSeats) -> usize {
     seats.len().min(MOST)
 }
 
+/// How many times a design is solved again at most for published references that the solve itself
+/// moves: one may come through a part that a joint on another one placed.
+const PUBLISHED_ROUNDS: usize = 16;
+
+/// Places the design of `s` by `solve`, and once more where that moved a published reference a
+/// joint is on inside the component that publishes it (#44937): the solve read it where it was.
+fn settle_published(s: &mut Session, mut solve: impl FnMut(&mut Session) -> joints::Solution) -> joints::Solution {
+    keep_published_frames(s);
+    let mut sol = settle_cams(s, &mut solve);
+    for _ in 0..PUBLISHED_ROUNDS {
+        if !keep_published_frames(s) {
+            break;
+        }
+        sol = settle_cams(s, &mut solve);
+    }
+    sol
+}
+
+/// Places the parts again that a drive left behind on published references its own position moved,
+/// with the values in `held` as they are. `None` when none moved.
+pub(super) fn follow_published(s: &mut Session, held: &joints::Held) -> Option<joints::Solution> {
+    let mut sol = None;
+    for _ in 0..PUBLISHED_ROUNDS {
+        if !keep_published_frames(s) {
+            break;
+        }
+        let next = drive_solution(s, held);
+        apply_solution(s, &next, false);
+        super::component::mirror::follow_in_drive(s);
+        sol = Some(next);
+    }
+    sol
+}
+
+/// Writes the frames that the joint sides on published references have now into the design, for a
+/// release that cannot follow a reference. True when one had moved.
+pub(super) fn keep_published_frames(s: &mut Session) -> bool {
+    let behind = s.doc.published_frames_behind(&s.model.state());
+    if behind.is_empty() {
+        return false;
+    }
+    s.doc_mut().keep_published_frames(behind);
+    true
+}
+
 /// Places the design of `s` by `solve`, its cam tables just worked out, and once more, with the
 /// new table, where that moved the part a cam turns on.
 fn settle_cams(s: &mut Session, mut solve: impl FnMut(&mut Session) -> joints::Solution) -> joints::Solution {
@@ -669,6 +714,20 @@ fn settle_cams(s: &mut Session, mut solve: impl FnMut(&mut Session) -> joints::S
 /// does a session's: its cam tables just worked out, and once more, with the new table, where that
 /// moved the part a cam turns on. Returns where its cam tables were worked out at.
 fn place_in(doc: &mut Document, st: &ModelState) -> CamSeats {
+    let mut seats = place_in_once(doc, st);
+    for _ in 0..PUBLISHED_ROUNDS {
+        let behind = doc.published_frames_behind(st);
+        if behind.is_empty() {
+            break;
+        }
+        doc.keep_published_frames(behind);
+        seats = place_in_once(doc, st);
+    }
+    seats
+}
+
+/// [`place_in`] with the published references read where they are.
+fn place_in_once(doc: &mut Document, st: &ModelState) -> CamSeats {
     let mut seats = cam_seats(doc);
     for round in 0..=cam_rounds(&seats) {
         if round > 0 {
@@ -767,7 +826,7 @@ fn recouple_from_settled(s: &mut Session) {
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
     recouple_from_settled(s);
-    settle_cams(s, |s| resolve_with_analysis(s, &BTreeMap::new(), analysis, false))
+    settle_published(s, |s| resolve_with_analysis(s, &BTreeMap::new(), analysis, false))
 }
 
 fn solution(s: &Session, held: &joints::Held, analysis: joints::Analysis) -> joints::Solution {
@@ -1890,7 +1949,7 @@ fn on_placement(s: &Session, mut snap: Snap, occurrence: u64, placement: Option<
     if own && let Some(datum) = datum_path(&mut snap) {
         *datum = path;
     }
-    Ok(JointOrigin { occurrence: anchor, inside, snap })
+    Ok(JointOrigin { occurrence: anchor, inside, published: None, snap })
 }
 
 /// A joint origin on an axis: a construction axis by name, a placement's datum key
@@ -1943,7 +2002,7 @@ fn sketch_origin_with_path(s: &Session, v: &Value, cmd: &str) -> Result<JointOri
         m.insert("occurrence".into(), json!(path.last().copied().unwrap_or(0)));
     }
     let o = sketch_origin(s, &on_part, cmd)?;
-    Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, snap: o.snap } })
+    Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, published: None, snap: o.snap } })
 }
 
 /// [`sketch_origin_with_path`] on one occurrence's own component.
@@ -2051,6 +2110,15 @@ fn origin_param_with_options(s: &Session, v: Option<&Value>, cmd: &str, allow_op
     Ok(origin)
 }
 
+/// Refuses an origin on a published reference where the geometry itself is asked for: a joint's
+/// side follows a reference, a feature or another origin's midplane does not.
+pub(super) fn own_geometry(o: &JointOrigin, cmd: &str) -> Result<()> {
+    match o.published {
+        Some(_) => Err(bad(cmd, "a published reference can be used by joints only: pick the geometry itself here")),
+        None => Ok(()),
+    }
+}
+
 fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
     let v = v.ok_or_else(|| bad(cmd, "joint origins `a` and `b` are required"))?;
     if let Some(m) = v.as_object() {
@@ -2064,6 +2132,9 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
             return Ok(o);
         }
         return Err(bad(cmd, format!("no joint origin `{name}`")));
+    }
+    if v.get("published").is_some_and(|p| !p.is_null()) {
+        return super::published::side(s, v, cmd);
     }
     let faces = crate::schema::joints::faces_param(v).map_err(|e| bad(cmd, e))?;
     // A sketch point origin given in object form.
@@ -2094,7 +2165,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
                 // Kept with the copy's path, as a pick that names its placement is, so it resolves
                 // on the copy picked, not on the part's first placement.
                 let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
-                return Ok(JointOrigin { occurrence, inside, snap: o.snap });
+                return Ok(JointOrigin { occurrence, inside, published: None, snap: o.snap });
             }
         }
         return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
@@ -2112,6 +2183,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
                     if found.origin.occurrence != occurrence || found.origin.inside != inside {
                         return Err(bad(cmd, "between-faces `snap` must be on the same occurrence"));
                     }
+                    own_geometry(&found.origin, cmd)?;
                     if matches!(found.origin.snap, Snap::BetweenFaces { .. }) {
                         return Err(bad(cmd, "between-faces `snap` cannot nest another `faces` origin"));
                     }
@@ -2152,7 +2224,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
         *snap = Some(Box::new(inner));
         joints::resolve_origin(&s.doc, &s.model.state(), &o).map_err(|e| bad(cmd, e.to_string()))?;
     }
-    Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, snap: o.snap } })
+    Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, published: None, snap: o.snap } })
 }
 
 /// An origin refused on the `occurrence` it names, picked on a part placed inside that
@@ -2236,6 +2308,7 @@ fn read_inner_snap(s: &Session, snap_val: &Value, occurrence: u64, cmd: &str) ->
         m.insert("occurrence".into(), json!(occurrence));
     }
     let inner = read_origin_param(s, Some(&inner_val), cmd, false)?;
+    own_geometry(&inner, cmd)?;
     if !inner.inside.is_empty() || inner.occurrence != occurrence {
         return Err(bad(cmd, "between-faces `snap` must be on the same occurrence"));
     }
@@ -3029,6 +3102,9 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
     check_sides(s, &j.a, &j.b, cmd)?;
+    if let Some(why) = s.doc.published_misfit(&j) {
+        return Err(bad(cmd, why));
+    }
     // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
     for side in [&j.a, &j.b] {
         not_placed_by_mirror(s, side, cmd)?;
@@ -3361,6 +3437,9 @@ pub(crate) fn alignment_param(s: &Session, mut origin: JointOrigin, alignment: O
             Some(XRef::Planar { planar_face: name.into(), reverse })
         }
     };
+    if origin.published.is_some() && !v.is_null() {
+        return Err(bad(cmd, "a published reference has its own turn: align it in the component that publishes it"));
+    }
     match &mut origin.snap {
         Snap::FaceCenter { x: slot, .. } | Snap::CircleCenter { x: slot, .. } | Snap::Plane { x: slot, .. } | Snap::Axis { x: slot, .. } => *slot = x,
         Snap::SketchPoint { x: slot, .. } if v.is_null() => {
@@ -3416,6 +3495,7 @@ fn retain_alignment(
 ) -> Result<Option<JointOrigin>> {
     let Some(origin) = replacement else { return Ok(None) };
     if origin.occurrence != saved.occurrence
+        || origin.published.is_some()
         || origin.inside != saved.inside
         || input.is_some_and(|v| v.is_string() || v.get("x").is_some())
         || persistent_alignment(&origin).is_some()
@@ -5777,6 +5857,9 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
                 format!("lateral offsets require a plain joint; assembly constraints keep their reference geometry (lateral offset {lat_err:.4} mm)"),
             ));
         }
+        if let Some(why) = s.doc.published_misfit(&candidate) {
+            return Err(bad(cmd, why));
+        }
         candidate.flip = kept.flip;
         candidate.offset_xy = kept.offset_xy;
         candidate.offset = kept.offset;
@@ -5918,6 +6001,11 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     }
     if let Some(n) = name {
         j.name = n;
+    }
+    if (sides || kind.is_some())
+        && let Some(why) = s.doc.assembly.joints.iter().find(|j| j.id == id).and_then(|j| s.doc.published_misfit(j))
+    {
+        return Err(bad(cmd, why));
     }
     if let Some(x) = bool_(p, "suppressed") {
         suppress_joints(s.doc_mut(), &[id], x);

@@ -157,7 +157,7 @@ pub(crate) fn shape(s: &SnapPt) -> RefShape {
     match s.kind {
         SnapKind::FaceCenter => RefShape::Plane,
         SnapKind::CircleCenter => RefShape::Round,
-        SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("axis").is_some() => RefShape::Axis,
+        SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("axis").is_some() || s.param.get("published").is_some() => RefShape::Axis,
         SnapKind::EdgeMid | SnapKind::Vertex if s.param.get("edge").is_some() => RefShape::Edge,
         SnapKind::EdgeMid | SnapKind::Vertex => RefShape::Point,
     }
@@ -247,7 +247,7 @@ fn refs(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Refs> 
         let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
         let st = app.session.model.state();
         return Some(Refs {
-            shapes: [RefShape::of_in(&st, &j.a.snap), RefShape::of_in(&st, &j.b.snap)],
+            shapes: [app.session.doc.side_shape(&st, &j.a), app.session.doc.side_shape(&st, &j.b)],
             faces: [matches!(j.a.snap, joints::Snap::FaceCenter { .. }), matches!(j.b.snap, joints::Snap::FaceCenter { .. })],
             parts: [j.a.part(), j.b.part()],
             params: None,
@@ -491,6 +491,9 @@ impl ListedRule {
 /// The dialog's rows; true when Enter was pressed in a value.
 pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize) -> bool {
     let mut enter = false;
+    if !f.center {
+        crate::published_refs::picker(app, host, inputs, active, &[0, 1]);
+    }
     let was = (f.center, f.center_pair);
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();

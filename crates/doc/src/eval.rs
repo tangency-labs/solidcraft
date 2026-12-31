@@ -16251,6 +16251,12 @@ impl CaptureStepper {
             if has_active_joints {
                 for j in d.assembly.joints.iter().filter(|j| !j.suppressed) {
                     for o in [&j.a, &j.b] {
+                        // A published reference can be on the geometry of any part inside.
+                        if o.published.is_some() {
+                            any_component_dirty = true;
+                            any_sketch_dirty = true;
+                            any_construct_dirty = true;
+                        }
                         let part = o.part();
                         let comp = if part == 0 { Some(0) } else { d.occurrences.iter().find(|x| x.id == part).map(|x| x.component) };
                         let note_comp = |joint_components: &mut std::collections::HashSet<u64>, any_component_dirty: &mut bool| match comp {

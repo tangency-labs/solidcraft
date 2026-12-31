@@ -179,6 +179,16 @@ impl<'a> Context<'a> {
                     v.insert("position".into(), json!(position));
                 }
             }
+            Sel::Published { path, id } => {
+                if let Ok(r) = self.s.doc.assembly.published_ref(*id) {
+                    v.insert("name".into(), json!(r.name));
+                    v.insert("reference_kind".into(), json!(r.kind.word()));
+                    v.insert("component".into(), self.component(r.component));
+                }
+                if let Ok(frame) = self.s.published_frame(path, *id) {
+                    v.insert("position".into(), json!(solidcraft_doc::apply_point(&frame, Vec3::ZERO)));
+                }
+            }
             Sel::PointCloudPoint { cloud, point, .. } => {
                 if let Some(c) = self.s.doc.point_clouds.iter().find(|c| c.id == *cloud) {
                     v.insert("cloud_name".into(), json!(c.name));
@@ -315,6 +325,7 @@ fn anchor_of(s: &Session, sel: &Sel) -> Option<Vec3> {
             let frame = s.placed_document().origin_world(&s.model.state(), &origin.origin).ok()?;
             Some(solidcraft_doc::apply_point(&frame, Vec3::ZERO))
         }
+        Sel::Published { path, id } => s.published_frame(path, *id).ok().map(|frame| solidcraft_doc::apply_point(&frame, Vec3::ZERO)),
         // A construction or origin point: where it sits.
         Sel::ConstructionPoint { name, feature } => super::measure_sel::construction_point_at(s, name, *feature),
         // A datum plane or axis: the point it passes through.

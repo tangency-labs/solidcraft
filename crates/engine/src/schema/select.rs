@@ -88,6 +88,7 @@ impl JsonSchema for SelectItem {
             "anyOf": [
                 variant("body", "A body, by name.", serde_json::json!({"name": text()}), &["name"]),
                 variant("joint_origin", "A named joint origin, by its exact name.", serde_json::json!({"name": text()}), &["name"]),
+                variant("published", "A published reference on one placement of the component that publishes it: `path` as `occurrence` takes it.", serde_json::json!({"path": {"type": "array", "items": count()}, "id": count()}), &["path", "id"]),
                 pick("face", "A face of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 pick("edge", "An edge of a body, by index or by a point on it (world mm, within Measure's pick tolerance)."),
                 variant("vertex", "A vertex of a body, at a point.", serde_json::json!({"body": text(), "point": point()}), &["body", "point"]),

@@ -626,13 +626,18 @@ pub struct JointOrigin {
     /// Empty: the snap is on `occurrence`'s own component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inside: Vec<u64>,
+    /// The id of the published reference it follows ([`published`], #44937), one of the component
+    /// [`JointOrigin::part`] places. `snap` is then only the frame the reference had last, for a
+    /// release that cannot read this field: nothing here places a part by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<u64>,
     pub snap: Snap,
 }
 
 impl JointOrigin {
     /// An origin on `occurrence`'s own component.
     pub fn new(occurrence: u64, snap: Snap) -> Self {
-        JointOrigin { occurrence, inside: Vec::new(), snap }
+        JointOrigin { occurrence, inside: Vec::new(), published: None, snap }
     }
 
     /// The occurrence whose component the snap's geometry and face names belong to.
@@ -649,7 +654,7 @@ impl JointOrigin {
 impl Snap {
     /// The persistent names of the faces the snap itself is on (a face's, a hole's, an edge's
     /// face, a between-faces pick's two walls), not those that only turn it.
-    fn own_faces(&self) -> Vec<&String> {
+    pub fn own_faces(&self) -> Vec<&String> {
         match self {
             Snap::Point { slot_faces: Some(names), .. } => names.iter().collect(),
             Snap::FaceCenter { face, .. } | Snap::CircleCenter { face, .. } | Snap::Edge { face, .. } => face.iter().collect(),
@@ -1721,6 +1726,9 @@ pub struct Assembly {
     /// Occurrences placed as the mirror image of others, following them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirrors: Vec<crate::occurrence_mirror::OccurrenceMirror>,
+    /// What components offer to the assemblies they are placed in ([`published`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published: Vec<published::PublishedRef>,
 }
 
 impl Snap {
@@ -1881,6 +1889,7 @@ impl Assembly {
             && self.item_numbers.is_empty()
             && self.poses.is_empty()
             && self.mirrors.is_empty()
+            && self.published.is_empty()
     }
 }
 
@@ -2269,6 +2278,7 @@ fn origin_frame<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     bodies_for: &impl Fn(u64) -> B,
     params: &Params,
 ) -> Result<Mat> {
+    let o = &*o.sourced(doc)?;
     let on_part = resolve_on_part_with(doc, st, o, bodies_for, params)?;
     if o.inside.is_empty() {
         return Ok(on_part);
@@ -2400,6 +2410,7 @@ fn origin_key<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
 /// Bypass that cache so a frame match can reject the same pick. Body features
 /// use the designed placement, assembly picks the current world placement.
 pub fn resolve_for_align(doc: &Document, st: &ModelState, side: &JointOrigin, world: bool) -> Result<Mat> {
+    let side = &*side.sourced(doc)?;
     let part = JointOrigin::new(side.part(), side.snap.clone());
     let mut m = resolve_snap(doc, st, &part, side, &Params::new(doc), true)?;
     if !side.inside.is_empty() {
@@ -2628,6 +2639,7 @@ fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Ro
 
 /// The cylindrical face of a circle-centre snap (component coordinates).
 fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcraft_kernel::CylinderFace> {
+    let o = &*o.sourced(doc)?;
     round_of(doc, st, o)?.cylinder.ok_or_else(|| DocError::Invalid("joint origin: a torus face has no single cylinder radius".into()))
 }
 
@@ -2635,6 +2647,7 @@ fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcr
 /// another snap, no name, or the named face is gone or neither a cylinder nor a cone). Unlike
 /// [`resolve_origin`], it never looks for a cylinder beside the named face.
 pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<f64> {
+    let o = &*o.sourced(doc).ok()?;
     let Snap::CircleCenter { pick, face: Some(name), .. } = &o.snap else { return None };
     let comp = component_of(doc, o.part()).ok()?;
     // The end does not change the radius: none is looked for.
@@ -2648,6 +2661,7 @@ pub fn named_round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> O
 /// no face or no end named, or the named face is gone or not round. By the names alone, as
 /// [`named_round_radius`].
 pub fn named_end_kept(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<bool> {
+    let o = &*o.sourced(doc).ok()?;
     let Snap::CircleCenter { pick, face: Some(name), end: Some(end), past_chamfer, .. } = &o.snap else { return None };
     let comp = component_of(doc, o.part()).ok()?;
     face::named_end_meets(doc, st, comp, *pick, name, end, *past_chamfer)
@@ -5519,7 +5533,7 @@ fn build<'a>(
     let params = Params::new(doc);
     let mut resolve = |o: &JointOrigin| -> Result<Mat> {
         // A frame given as it is needs nothing found: it is not looked up, nor kept.
-        if let (Snap::Frame { origin, z, x }, true) = (&o.snap, o.inside.is_empty()) {
+        if let (Snap::Frame { origin, z, x }, true, None) = (&o.snap, o.inside.is_empty(), o.published) {
             return frame(*origin, *z, *x).ok_or_else(|| DocError::Invalid("joint origin: degenerate frame".into()));
         }
         let Ok(comp) = component_of(doc, o.occurrence) else { return origin_frame(doc, st, o, false, &bodies_for, &params) };
@@ -5532,11 +5546,11 @@ fn build<'a>(
         // them, which two occurrences of one linked subassembly can differ in (a pose).
         let keyed = match &o.snap {
             Snap::Plane { .. } | Snap::Axis { .. } => o.occurrence,
-            _ if !o.inside.is_empty() => o.occurrence,
+            _ if !o.inside.is_empty() || o.published.is_some() => o.occurrence,
             _ => comp,
         };
         found
-            .entry((keyed, format!("{:?}", (&o.inside, &o.snap))))
+            .entry((keyed, format!("{:?}", (&o.inside, o.published, &o.snap))))
             .or_insert_with(|| origin_frame(doc, st, o, false, &bodies_for, &params).map_err(|e| e.to_string()))
             .clone()
             .map_err(DocError::Invalid)
@@ -5552,6 +5566,10 @@ fn build<'a>(
             && let Err(e) = expressed(&params, j).and_then(|_| expressed_limits(&params, j))
         {
             sol.errors.push((j.id, j.name.clone(), e.to_string()));
+            continue;
+        }
+        if let Some(why) = doc.published_misfit(j) {
+            sol.errors.push((j.id, j.name.clone(), why));
             continue;
         }
         match (resolve(&j.a), resolve(&j.b)) {
@@ -6012,6 +6030,9 @@ pub mod cam;
 
 #[path = "joints_placed.rs"]
 pub(crate) mod placed;
+
+#[path = "joints_published.rs"]
+pub mod published;
 pub use placed::{Inside, PlacedCopy, PlacedPose, SolvedSide, both_datums, frame_snap, occurrence_worlds};
 
 #[path = "joints_edge.rs"]
@@ -6641,6 +6662,7 @@ mod tests {
         let side = |occurrence: u64, inside: Vec<u64>| JointOrigin {
             occurrence,
             inside,
+            published: None,
             snap: Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None },
         };
         let template = chain(1, 0.0).joints[0].clone();

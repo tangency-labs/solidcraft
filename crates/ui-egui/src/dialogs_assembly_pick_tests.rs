@@ -38,7 +38,7 @@ fn many_boxes(n: usize) -> Session {
 
 fn origin(s: &Session, name: Option<&str>, snap: Snap) -> JointOrigin {
     let occurrence = name.map_or(0, |n| s.doc.occurrence_of(s.doc.find_component(n).unwrap()).unwrap().id);
-    JointOrigin { occurrence, inside: Vec::new(), snap }
+    JointOrigin { occurrence, inside: Vec::new(), published: None, snap }
 }
 
 fn face_snap(pick: Vec3) -> Snap {
@@ -129,7 +129,7 @@ fn copies_of_a_sub_assembly_pick_as_before() {
     for (occurrence, inside) in &origins {
         for pick in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(5.0, 35.0, 10.0), Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(1e300, 0.0, 0.0)] {
             for snap in [face_snap(pick), edge_snap(pick)] {
-                let o = JointOrigin { occurrence: *occurrence, inside: inside.clone(), snap };
+                let o = JointOrigin { occurrence: *occurrence, inside: inside.clone(), published: None, snap };
                 let new = placed_geometry_pick(&s, &o, pick, None, None);
                 let old = old_placed_geometry_pick(&s, &o, pick, None, None);
                 assert_eq!(format!("{new:?}"), format!("{old:?}"), "{occurrence} {inside:?} {pick:?}");

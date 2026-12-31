@@ -5928,6 +5928,7 @@ fn a_joint_to_a_plane_offset_beside_a_parameter_reads_it_in_the_designs_unit() {
     let origin = solidcraft_doc::joints::JointOrigin {
         occurrence: 0,
         inside: Vec::new(),
+        published: None,
         snap: solidcraft_doc::joints::Snap::Plane {
             plane: Box::new(solidcraft_doc::PlaneRef::Construction { feature: plane.into(), placement: None }),
             pick: None,

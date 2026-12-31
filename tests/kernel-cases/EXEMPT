@@ -1017,9 +1017,17 @@ inspect.section.save              display: saved Section Analyses; crates/engine
 inspect.section.show              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 motion.trace.edit                 assemblies: motion results
 motion.trace.keep                 assemblies: motion results
+occurrence.replace                places another existing component at an occurrence; no geometry built (crates/engine/src/cmd/published_tests.rs)
+occurrence.replace_check          read-only check of occurrence.replace: tested in crates/engine/src/cmd/published_tests.rs
 parts.fastener                    standard parts: a fastener body
 parts.insert                      standard parts: a part body
 parts.resize                      standard parts: a part resized
+published.create                  names geometry a component already has for joints; no geometry built (crates/engine/src/cmd/published_tests.rs)
+published.delete                  removes a published reference; no geometry built (crates/engine/src/cmd/published_tests.rs)
+published.list                    read-only list of published references: tested in crates/engine/src/cmd/published_tests.rs
+published.remap                   puts a published reference on other geometry; no geometry built (crates/engine/src/cmd/published_tests.rs)
+published.rename                  name of a published reference; no geometry built (crates/engine/src/cmd/published_tests.rs)
+published.show                    selection of a published reference's faces: tested in crates/engine/src/cmd/published_tests.rs
 sketch.arc3d                      sketch: a curve kind no case profiles yet
 sketch.auto_project               sketch from the model: curves the kernel computes from bodies
 sketch.conic                      sketch: a curve kind no case profiles yet

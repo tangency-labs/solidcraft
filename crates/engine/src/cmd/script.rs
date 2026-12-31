@@ -714,7 +714,7 @@ script_fields! {
 script_fields! {
     solidcraft_doc::joints::Assembly,
     handled: [joints, origins, links],
-    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors],
+    reported: [contact_sets, contact_enabled, contact_all, intended_contacts, clash_review, studies, traces, exploded, item_numbers, mirrors, published],
     other: [
         // Grouped STEP imports and their clones contain nested components, which script export
         // refuses before collecting omissions.
@@ -1341,6 +1341,7 @@ fn timeline_steps(
     // Joints come after placements (a move after a joint can be re-solved) and
     // after parameters (joint expressions evaluate at creation). Values are
     // stored in radians and millimetres; commands read degrees and millimetres.
+    omitted.extend(doc.assembly.published.iter().map(|r| format!("published reference `{}`", r.name)));
     for origin in &doc.assembly.origins {
         if let Some(arg) = joint_origin_arg(&origin.origin, doc)? {
             let mut params = json!({"name": origin.name});
@@ -1738,6 +1739,9 @@ pub(crate) fn remap_replay_refs(value: &mut Value, components: &BTreeMap<u64, u6
 /// from the component-local snap. `None` when the snap is outside this export.
 fn joint_origin_arg(origin: &solidcraft_doc::joints::JointOrigin, doc: &Document) -> Result<Option<Value>> {
     use solidcraft_doc::joints::Snap;
+    if origin.published.is_some() {
+        return Err(not_supported("a joint on a published reference"));
+    }
     if !origin.inside.is_empty() {
         return Err(not_supported("a nested occurrence path (an origin on another copy of a sub-assembly)"));
     }

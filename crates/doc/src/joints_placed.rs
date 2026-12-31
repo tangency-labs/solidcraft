@@ -389,7 +389,7 @@ impl Document {
         if below.is_empty() || inside.len() > MAX_PLACEMENT_DEPTH {
             return side.clone();
         }
-        JointOrigin { occurrence: top.id, inside, snap: side.snap.clone() }
+        JointOrigin { occurrence: top.id, inside, published: side.published, snap: side.snap.clone() }
     }
 
     /// [`Self::through_subassembly`] for many joint sides at once, indexing occurrences once.
@@ -574,7 +574,7 @@ impl Document {
         let Some(copies) = Copies::of(self, true) else { return sides.iter().map(|_| Inside::Outside).collect() };
         sides
             .iter()
-            .map(|side| match copies.on(side) {
+            .map(|side| match copies.on(&side.sourced(self).unwrap_or(std::borrow::Cow::Borrowed(side))) {
                 On::Outside => Inside::Outside,
                 On::Elsewhere(top) => Inside::Elsewhere { top: top.id },
                 On::Inside { top, body, inside, from } if body != top.id => {
@@ -616,22 +616,25 @@ impl Document {
         let Some(copies) = Copies::of(self, true) else { return sides.iter().map(|side| own(side)).collect() };
         sides
             .iter()
-            .map(|side| match copies.on(side) {
-                On::Outside => own(side),
-                On::Elsewhere(_) => SolvedSide::Elsewhere,
-                On::Inside { top, body, inside, from } => {
-                    let Ok(on_part) = resolve_on_part(self, st, side, &|comp| component_bodies(self, st, comp)) else {
-                        return SolvedSide::NotFound;
-                    };
-                    let from = if body == top.id { 0 } else { from };
-                    let Some(carried) = copies.index.down(copies.poses.as_ref(), top, &inside, from) else {
-                        return SolvedSide::NotFound;
-                    };
-                    let Some(path) = inside.get(..from) else {
-                        return SolvedSide::NotFound;
-                    };
-                    let snap = frame_snap(&mat_mul(&carried, &on_part));
-                    SolvedSide::Resolved(JointOrigin { occurrence: top.id, inside: path.to_vec(), snap })
+            .map(|side| {
+                let Ok(side) = side.sourced(self) else { return SolvedSide::NotFound };
+                match copies.on(&side) {
+                    On::Outside => own(&side),
+                    On::Elsewhere(_) => SolvedSide::Elsewhere,
+                    On::Inside { top, body, inside, from } => {
+                        let Ok(on_part) = resolve_on_part(self, st, &side, &|comp| component_bodies(self, st, comp)) else {
+                            return SolvedSide::NotFound;
+                        };
+                        let from = if body == top.id { 0 } else { from };
+                        let Some(carried) = copies.index.down(copies.poses.as_ref(), top, &inside, from) else {
+                            return SolvedSide::NotFound;
+                        };
+                        let Some(path) = inside.get(..from) else {
+                            return SolvedSide::NotFound;
+                        };
+                        let snap = frame_snap(&mat_mul(&carried, &on_part));
+                        SolvedSide::Resolved(JointOrigin { occurrence: top.id, inside: path.to_vec(), published: None, snap })
+                    }
                 }
             })
             .collect()
@@ -1078,6 +1081,16 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
     let mut refused: Vec<(usize, String)> = Vec::new();
     for (at, j) in joints.iter().enumerate().filter(|(_, j)| !j.suppressed) {
         for (second, side) in [(false, &j.a), (true, &j.b)] {
+            // A side on a published reference is on the geometry behind it. A reference that is
+            // gone holds nothing: the joint says which one.
+            let side = match side.sourced(doc) {
+                Ok(side) => side,
+                Err(why) => {
+                    refused.push((at, why.to_string()));
+                    continue;
+                }
+            };
+            let side = &*side;
             match copies.on(side) {
                 On::Outside => {}
                 On::Elsewhere(top) => refused.push((

@@ -35,7 +35,9 @@ fn fixed_on_part(snap: &Snap) -> bool {
 
 impl Marker {
     fn new(doc: &Document, state: &ModelState, origin: &JointOrigin, indices: &HashMap<u64, usize>) -> Self {
-        if fixed_on_part(&origin.snap)
+        // A published reference moves with the parts it comes through, not with its component alone.
+        if origin.published.is_none()
+            && fixed_on_part(&origin.snap)
             && let Some(marker) = Self::on_part(doc, state, origin, indices)
         {
             return marker;

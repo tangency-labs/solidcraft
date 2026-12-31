@@ -293,6 +293,9 @@ impl Document {
             }
         }
         self.assembly.rigid_groups.retain(|g| !inside.contains(&g.component));
+        // What the removed components published goes with them. A reference another component
+        // forwards from one of them stays, and says that its placement is gone.
+        self.assembly.published.retain(|r| !inside.contains(&r.component));
         self.parts.retain(|c, _| !removed_components.contains(c));
         self.gears.retain(|c, _| !removed_components.contains(c));
         self.links.retain(|c, _| !removed_components.contains(c));

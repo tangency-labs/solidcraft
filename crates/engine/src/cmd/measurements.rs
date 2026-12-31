@@ -609,6 +609,7 @@ impl Session {
             | Sel::ConstructionPoint { .. }
             | Sel::Axis { .. }
             | Sel::JointOrigin { .. }
+            | Sel::Published { .. }
             | Sel::Occurrence { .. }
             | Sel::Feature { .. }
             | Sel::Drawing { .. } => Some(NotKept::Construction),

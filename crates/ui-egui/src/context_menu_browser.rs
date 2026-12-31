@@ -354,6 +354,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
             }
         }
+        "ui.publishedRefs" | "ui.replaceComponent" => {
+            let path: Vec<u64> = p.get("path").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+            if item.id == "ui.replaceComponent" {
+                crate::published_refs::open_replace(app, path);
+            } else {
+                crate::published_refs::open(app, id_of(p, "component").unwrap_or(0), path);
+            }
+        }
         "ui.editLink" => {
             if let Some(index) = p.get("link").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
                 && let Some(d) = crate::dialogs_assembly::edit_link(app, index)

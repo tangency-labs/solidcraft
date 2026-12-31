@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::Document;
 use solidcraft_doc::joints::cam::CamProfile;
+use solidcraft_doc::joints::published::{PublishedRef, PublishedSource};
 use solidcraft_doc::joints::{Assembly, Coupling, JointOrigin, Size};
 use solidcraft_doc::persistent_name::{Base, FaceName, FeatureId, Place};
 
@@ -42,6 +43,7 @@ fn budget(assembly: &Assembly) -> Result<()> {
         assembly.studies.len(),
         assembly.exploded.len(),
         assembly.rigid_groups.len(),
+        assembly.published.len(),
     ];
     if counts.iter().any(|n| *n > MAX_RECORDS) {
         return Err(invalid("too many assembly records"));
@@ -60,6 +62,17 @@ fn budget(assembly: &Assembly) -> Result<()> {
         text(&origin.name)?;
         for face in origin.origin.snap.face_names() {
             text(face)?;
+        }
+    }
+    for published in &assembly.published {
+        text(&published.name)?;
+        if let PublishedSource::Geometry { snap } = &published.source {
+            if !snap.is_finite() {
+                return Err(invalid("published reference contains non-finite geometry"));
+            }
+            for face in snap.face_names() {
+                text(face)?;
+            }
         }
     }
     for joint in &assembly.joints {
@@ -241,13 +254,14 @@ pub(super) fn face_name(name: &str, features: &BTreeMap<u64, u64>, bodies: &BTre
     Some(out)
 }
 
-fn origin(
-    origin: &JointOrigin,
+/// A snap with its placements, features and bodies as the copy has them.
+fn copied_snap(
+    snap: &solidcraft_doc::joints::Snap,
     occurrences: &BTreeMap<u64, u64>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
     doc: &Document,
-) -> Option<JointOrigin> {
+) -> Option<solidcraft_doc::joints::Snap> {
     fn datum_side(snap: &mut solidcraft_doc::joints::Snap, occurrences: &BTreeMap<u64, u64>, doc: &Document) -> Option<()> {
         let remap = |d: &mut solidcraft_doc::construct::DatumRef| -> Option<()> {
             // A datum side names an exact placement by its complete occurrence path. A path that
@@ -275,20 +289,106 @@ fn origin(
         }
         Some(())
     }
-    let mut out = origin.clone();
-    out.occurrence = *occurrences.get(&origin.occurrence)?;
-    out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
-    datum_side(&mut out.snap, occurrences, doc)?;
-    if let Some(feature) = out.snap.secondary_axis_feature_mut() {
+    let mut out = snap.clone();
+    datum_side(&mut out, occurrences, doc)?;
+    if let Some(feature) = out.secondary_axis_feature_mut() {
         *feature = *features.get(feature)?;
     }
-    if let Some(sketch) = out.snap.sketch_feature_mut() {
+    if let Some(sketch) = out.sketch_feature_mut() {
         *sketch = *features.get(sketch)?;
     }
-    for face in out.snap.face_names_mut() {
+    for face in out.face_names_mut() {
         *face = face_name(face, features, bodies)?;
     }
     Some(out)
+}
+
+fn origin(
+    origin: &JointOrigin,
+    occurrences: &BTreeMap<u64, u64>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    doc: &Document,
+) -> Option<JointOrigin> {
+    let mut out = origin.clone();
+    out.occurrence = *occurrences.get(&origin.occurrence)?;
+    out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
+    out.snap = copied_snap(&origin.snap, occurrences, features, bodies, doc)?;
+    Some(out)
+}
+
+/// [`origin`] on the published reference that `published` says it follows in the copy.
+fn followed_origin(
+    old: &JointOrigin,
+    occurrences: &BTreeMap<u64, u64>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    published: &BTreeMap<u64, u64>,
+    doc: &Document,
+) -> Option<JointOrigin> {
+    let mut out = origin(old, occurrences, features, bodies, doc)?;
+    if let Some(id) = old.published {
+        out.published = Some(*published.get(&id)?);
+    }
+    Some(out)
+}
+
+/// Copies the published references of the copied `components` into `a`, each with a new id.
+/// Returns what each is now, for the joints and joint origins that follow one. A component the
+/// copy shares with the design keeps its references as they are.
+#[allow(clippy::too_many_arguments)]
+fn copy_published(
+    a: &mut Assembly,
+    source: &Assembly,
+    components: &BTreeMap<u64, u64>,
+    occurrences: &BTreeMap<u64, u64>,
+    features: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    doc: &Document,
+    item_id: &mut u64,
+    messages: &mut Vec<String>,
+) -> Result<BTreeMap<u64, u64>> {
+    unique_ids(source.published.iter().map(|r| r.id))?;
+    unique_ids(a.published.iter().map(|r| r.id))?;
+    let mut ids = BTreeMap::new();
+    let mut copied = Vec::new();
+    for old in &source.published {
+        // Not copied, but in the design already: a side on another placement of it still follows it.
+        let shared = a.published.contains(old);
+        let Some(component) = components.get(&old.component).copied().filter(|now| !(shared && *now == old.component)) else {
+            if shared {
+                ids.insert(old.id, old.id);
+            }
+            continue;
+        };
+        let source = match &old.source {
+            PublishedSource::Geometry { snap } => {
+                copied_snap(snap, occurrences, features, bodies, doc).map(|snap| PublishedSource::Geometry { snap })
+            }
+            PublishedSource::Placement { occurrence, item } => {
+                occurrences.get(occurrence).map(|o| PublishedSource::Placement { occurrence: *o, item: *item })
+            }
+        };
+        let Some(source) = source else {
+            report(messages, "published reference", &old.name);
+            continue;
+        };
+        let id = next_id(item_id)?;
+        ids.insert(old.id, id);
+        copied.push(PublishedRef { id, component, source, ..old.clone() });
+    }
+    for mut item in copied {
+        if let PublishedSource::Placement { item: from, .. } = &mut item.source {
+            let Some(now) = ids.get(from) else {
+                report(messages, "published reference", &item.name);
+                ids.retain(|_, now| *now != item.id);
+                continue;
+            };
+            *from = *now;
+        }
+        a.published.push(item);
+    }
+    Ok(ids)
 }
 
 fn report(messages: &mut Vec<String>, kind: &str, name: &str) {
@@ -306,13 +406,15 @@ pub(super) fn clone_assembly(
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
 ) -> Result<Vec<String>> {
-    clone_assembly_with_joint_ids(doc, source, occurrences, features, bodies).map(|(messages, _)| messages)
+    clone_assembly_with_joint_ids(doc, source, &BTreeMap::new(), occurrences, features, bodies).map(|(messages, _)| messages)
 }
 
 /// The copied joint identity map is also needed when extracting saved timeline folders.
+/// `components`: what each copied component is in the copy.
 pub(super) fn clone_assembly_with_joint_ids(
     doc: &mut Document,
     source: &Document,
+    components: &BTreeMap<u64, u64>,
     occurrences: &BTreeMap<u64, u64>,
     features: &BTreeMap<u64, u64>,
     bodies: &BTreeMap<String, String>,
@@ -347,12 +449,13 @@ pub(super) fn clone_assembly_with_joint_ids(
     let mut item_id = doc.next_item_id()?.saturating_sub(1);
     let mut a = doc.assembly.clone();
     let mut messages = Vec::new();
+    let published = copy_published(&mut a, &source.assembly, components, occurrences, features, bodies, doc, &mut item_id, &mut messages)?;
     let mut origin_names = a.origins.iter().map(|o| o.name.clone()).collect();
     for old in &source.assembly.origins {
         if !occurrences.contains_key(&old.origin.occurrence) {
             continue;
         }
-        if let Some(new) = origin(&old.origin, occurrences, features, bodies, doc) {
+        if let Some(new) = followed_origin(&old.origin, occurrences, features, bodies, &published, doc) {
             let mut item = old.clone();
             item.name = unique_name(&old.name, &mut origin_names)?;
             item.origin = new;
@@ -379,7 +482,10 @@ pub(super) fn clone_assembly_with_joint_ids(
             continue;
         }
         touched_joints.insert(old.id);
-        match (origin(&old.a, occurrences, features, bodies, doc), origin(&old.b, occurrences, features, bodies, doc)) {
+        match (
+            followed_origin(&old.a, occurrences, features, bodies, &published, doc),
+            followed_origin(&old.b, occurrences, features, bodies, &published, doc),
+        ) {
             (Some(aa), Some(bb)) => {
                 let mut item = old.clone();
                 item.id = next_id(&mut item_id)?;
@@ -401,12 +507,12 @@ pub(super) fn clone_assembly_with_joint_ids(
         // profile and its follower's tip.
         let faces = item.coupling.as_mut().is_none_or(|c| {
             let sizes = c.sizes_mut().into_iter().all(|size| match size {
-                Size::Circle(o) => origin(o, occurrences, features, bodies, doc).map(|new| *o = new).is_some(),
+                Size::Circle(o) => followed_origin(o, occurrences, features, bodies, &published, doc).map(|new| *o = new).is_some(),
                 _ => true,
             });
             let Coupling::Cam(cam) = c else { return sizes };
             let tip = match &mut cam.tip {
-                Some(t) => origin(t, occurrences, features, bodies, doc).map(|new| *t = new).is_some(),
+                Some(t) => followed_origin(t, occurrences, features, bodies, &published, doc).map(|new| *t = new).is_some(),
                 None => true,
             };
             let profile = match &mut cam.profile {

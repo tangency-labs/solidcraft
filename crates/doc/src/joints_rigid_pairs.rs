@@ -125,7 +125,7 @@ fn resolve<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     o: &JointOrigin,
     bodies_for: &impl Fn(u64) -> B,
 ) -> Option<Mat> {
-    if let (Snap::Frame { origin, z, x }, true) = (&o.snap, o.inside.is_empty()) {
+    if let (Snap::Frame { origin, z, x }, true, None) = (&o.snap, o.inside.is_empty(), o.published) {
         return frame(*origin, *z, *x);
     }
     resolve_origin_with(doc, st, o, bodies_for).ok()

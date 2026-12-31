@@ -250,6 +250,11 @@ fn rename_on_result(doc: &mut Document, to: Rename<'_>) {
             rename(name, None, None, &mut *to);
         }
     }
+    for (_, snap) in doc.assembly.published_snaps_mut() {
+        for name in snap.face_names_mut() {
+            rename(name, None, None, &mut *to);
+        }
+    }
     for look in &mut doc.appearances.faces {
         if let Some(name) = &mut look.name {
             rename(name, Some(look.point), Some(&look.body), &mut *to);

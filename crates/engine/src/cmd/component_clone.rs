@@ -2045,7 +2045,7 @@ fn build_to(
     let a = &scratch.doc.assembly;
     let (joints_before, links_before, studies_before) = (a.joints.len(), a.links.len(), a.studies.len());
     let (mut notices, joint_map) =
-        super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+        super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &components, &occurrences, &features, &bodies)?;
     if into.is_some() {
         rename_motion_parameters(scratch.doc_mut(), (joints_before, links_before, studies_before), &parameters);
     }

@@ -574,6 +574,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             Sel::JointOrigin { name } => {
                 origins.insert(name.as_str());
             }
+            Sel::Published { .. } => skip("a published reference is deleted with published.delete".into()),
             Sel::Body { name } => bodies.push(own_name(name)),
             Sel::Face { body, point, .. } => match faces.iter_mut().find(|(b, _)| b == body) {
                 Some((_, ps)) => ps.push(*point),

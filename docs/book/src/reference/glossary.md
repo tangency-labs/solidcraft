@@ -1312,6 +1312,20 @@ at Z = 0, with the centre of mass over the origin; the design itself does not mo
 - **Elsewhere:** place on face, lay flat, bed face.
 - **For translators:** the face the part stands on while it prints, not the printer's bed.
 
+### published reference
+
+A frame, plane, axis or diameter that a component offers by name to the assemblies it is placed in.
+
+A subassembly can pass on (*forward*) a reference of a component placed directly in it under a name
+of its own. A joint on a published reference follows it by its id, so a rename changes nothing.
+
+- **In SolidCraft:** `published.create`, `published.list`, `published.rename`, `published.remap`,
+  `published.show`, `published.delete`; `published` in a joint side; `assembly.published` in the
+  design file.
+- **Don't use:** publication, export, connector, port.
+- **Elsewhere:** publication, mate connector, published geometry.
+- **For translators:** published to the assembly around the component, not to the web or a file.
+
 ### Pull
 
 A Form edit that moves points of a Form onto a body, or to a set distance from it, and tells

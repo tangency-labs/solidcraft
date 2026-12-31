@@ -598,6 +598,48 @@ fn check_sketch_origin(m: &Map<String, Value>) -> Result<(), String> {
     origin_end(m, false)
 }
 
+/// Whether an origin is on a published reference.
+fn on_published(m: &Map<String, Value>) -> bool {
+    m.get("published").is_some_and(|p| !p.is_null())
+}
+
+/// The keys of an origin on a published reference (`{published: id|name, occurrence?, path?}`): it
+/// says where it is and how it is turned, so no other reference or direction goes with it.
+fn check_published_origin(m: &Map<String, Value>) -> Result<(), String> {
+    match m.get("published") {
+        Some(Value::Number(n)) if n.as_u64().is_some() => {}
+        Some(Value::String(s)) if !s.is_empty() => {}
+        _ => return Err("`published` must be a published reference's id or name".into()),
+    }
+    if let Some(occ) = m.get("occurrence").filter(|o| !o.is_null()) {
+        OccurrenceKey::read(occ)?;
+    }
+    let others = [
+        "face",
+        "circle",
+        "edge",
+        "point",
+        "slot_faces",
+        "sketch",
+        "curve",
+        "plane",
+        "axis",
+        "frame",
+        "faces",
+        "snap",
+        "z",
+        "x",
+        "end",
+        "on",
+        "corner",
+        "body",
+    ];
+    match others.into_iter().find(|k| m.get(*k).is_some_and(|v| !v.is_null())) {
+        Some(k) => Err(format!("a published reference takes `occurrence` or `path` only, not `{k}`")),
+        None => Ok(()),
+    }
+}
+
 /// A slot point identifies one rim and both of its round walls on the picked component.
 pub(crate) fn check_slot_faces(m: &Map<String, Value>) -> Result<(), String> {
     let Some(names) = m.get("slot_faces").filter(|v| !v.is_null()) else { return Ok(()) };
@@ -625,6 +667,10 @@ impl JointOriginArg {
         }
         check_past_chamfer(v)?;
         if v.is_string() {
+            return Ok(JointOriginArg(v.clone()));
+        }
+        if let Some(m) = v.as_object().filter(|m| on_published(m)) {
+            check_published_origin(m)?;
             return Ok(JointOriginArg(v.clone()));
         }
         if faces_param(v)?.is_some() {
@@ -670,7 +716,7 @@ impl JsonSchema for JointOriginArg {
         let point = json!({"anyOf": forms});
         let at = |description: &str| json!({"description": description, "anyOf": forms});
         json_schema!({
-            "description": "A joint origin: the name of a joint origin made with joint.origin, or an object that says where it is, in world coordinates. Give one of face, circle, edge, point, sketch (with point or curve), plane or axis (a point [x, y, z]; for face and circle also a face's name; a plane or axis by name or definition object), faces (two points, one on each of two faces of one part: the plane midway between them, with optional `snap` projected onto that midplane), or a frame {origin, z, x?}.",
+            "description": "A joint origin: the name of a joint origin made with joint.origin, or an object that says where it is, in world coordinates. Give one of face, circle, edge, point, sketch (with point or curve), published (a reference a component publishes), plane or axis (a point [x, y, z]; for face and circle also a face's name; a plane or axis by name or definition object), faces (two points, one on each of two faces of one part: the plane midway between them, with optional `snap` projected onto that midplane), or a frame {origin, z, x?}.",
             "anyOf": [
                 {"type": "string", "description": "The name of a joint origin."},
                 {
@@ -679,6 +725,7 @@ impl JsonSchema for JointOriginArg {
                     "properties": {
                         "occurrence": {"description": "The occurrence the origin is on, by id or name. Default: the placement of `body`, else found from the point, or the named face's or sketch's component.", "type": ["number", "string"]},
                         "path": {"description": "The placement picked, as occurrence ids from the top of the assembly down to occurrence: says which copy of a sub-assembly placed more than once.", "anyOf": [path, {"type": "null"}]},
+                        "published": {"description": "A reference that the occurrence's component publishes (published.create), by id or name: the joint follows it, also through the placements it was forwarded from. Only occurrence and path go with it.", "type": ["number", "string"]},
                         "face": {"description": "The centre of a planar face, or a round end of a round face: a point on it [x, y, z], or its name. A planar face's centre moves with the face's outline, not with a hole in it.", "anyOf": [point, {"type": "string"}]},
                         "circle": {"description": "The centre of a round end: a point [x, y, z] on its wall, rim or centre, or the round face's name. The usual form for a screw, pin or shaft in a hole: it follows the hole when the part changes.", "anyOf": [point, {"type": "string"}]},
                         "faces": {"description": "Two distinct parallel planar faces of one occurrence, a world point on each. Defines the midplane, independent of their order. Do not also give another reference, x or z.", "allOf": [faces]},
@@ -1993,7 +2040,7 @@ pub struct Reference {
 }
 
 /// A joint origin's frame in the world.
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct WorldFrame {
     /// The origin [x, y, z], in mm.
     pub origin: [f64; 3],
@@ -2023,8 +2070,13 @@ pub struct JointSide {
     /// The snap as saved, in the component's coordinates.
     #[schemars(with = "SnapShape")]
     pub snap: Snap,
-    /// The persistent names the snap holds.
+    /// The persistent names the snap holds; for an origin on a published reference, the ones of
+    /// the geometry behind it.
     pub references: Vec<Reference>,
+    /// The published reference the origin follows. `snap` is then where it was last. Left out for
+    /// an origin on the geometry itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<super::published::FollowedReference>,
     /// Whether the origin is found now.
     pub resolves: bool,
     /// Where it is in the world. Left out when it is not found.
@@ -2774,6 +2826,12 @@ pub struct MakeJointOriginParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<OccurrencePath>")]
     pub path: Option<Value>,
+    /// A reference that the occurrence's component publishes (`published.create`), by id or name:
+    /// the origin follows it, also through the placements it was forwarded from. Only
+    /// `occurrence` and `path` go with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<IdOrName>")]
+    pub published: Option<Value>,
     /// The centre of a planar face, or a round end of a round face: a point on it, or its name.
     /// The first of `face` and `circle` given by name wins; then the first given as a point of
     /// `face`, `circle`, `edge` and `point`.
@@ -2899,7 +2957,7 @@ fn origin_required(schema: &mut Schema) {
     // The handler refuses a call with none of them.
     schema.insert(
         "anyOf".into(),
-        json!([{"required": ["face"]}, {"required": ["circle"]}, {"required": ["edge"]}, {"required": ["point"]}, {"required": ["sketch"]}, {"required": ["plane"]}, {"required": ["axis"]}, {"required": ["frame"]}, {"required": ["faces"]}]),
+        json!([{"required": ["face"]}, {"required": ["circle"]}, {"required": ["edge"]}, {"required": ["point"]}, {"required": ["sketch"]}, {"required": ["plane"]}, {"required": ["axis"]}, {"required": ["frame"]}, {"required": ["faces"]}, {"required": ["published"]}]),
     );
 }
 
@@ -3012,6 +3070,9 @@ impl MakeJointOriginParams {
         if let Some(path) = m.get("path").filter(|p| !p.is_null()) {
             OccurrencePath::deserialize(path).map_err(|_| "`path` must list 1..64 occurrence ids")?;
         }
+        if on_published(m) {
+            return check_published_origin(m);
+        }
         if faces_from_fields(|k| m.get(k))?.is_some() {
             return check_between_faces_origin(m);
         }
@@ -3114,6 +3175,7 @@ impl<'de> Deserialize<'de> for MakeJointOriginParams {
             occurrence: m.get("occurrence").and_then(|v| OccurrenceKey::read(v).ok()),
             // Read by the handler's path parser, which `occurrence.move` shares.
             path: raw("path"),
+            published: raw("published"),
             face: raw("face"),
             faces: raw("faces"),
             snap: raw("snap"),

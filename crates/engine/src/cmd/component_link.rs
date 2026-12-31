@@ -7439,7 +7439,19 @@ fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: 
     };
     let joints = s.doc.assembly.joints.iter().filter(|j| on(&j.a) || on(&j.b)).map(|j| format!("joint {}", j.name));
     let origins = s.doc.assembly.origins.iter().filter(|o| on(&o.origin)).map(|o| format!("joint origin {}", o.name));
-    joints.chain(origins).collect()
+    let named = |n: &&String| n.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK).starts_with(&numbered);
+    joints.chain(origins).chain(published_on(s, comp, |snap| snap.face_names().iter().any(&named))).collect()
+}
+
+/// The published references on the geometry of `comp` or of a component within it that `on` says
+/// yes to.
+fn published_on(s: &Session, comp: u64, on: impl Fn(&solidcraft_doc::joints::Snap) -> bool) -> Vec<String> {
+    let doc = &s.doc;
+    let own = |r: &&solidcraft_doc::joints::published::PublishedRef| match &r.source {
+        solidcraft_doc::joints::published::PublishedSource::Geometry { snap } => doc.component_within(r.component, comp) && on(snap),
+        solidcraft_doc::joints::published::PublishedSource::Placement { .. } => false,
+    };
+    doc.assembly.published.iter().filter(own).map(|r| format!("published reference {}", r.name)).collect()
 }
 
 /// Whether `name` references a linked face of Import feature `feature` (`F<feature>:link:...`,
@@ -7500,6 +7512,9 @@ fn snapshot_linked_joints_in(
     let mut out = Vec::new();
     for j in &s.doc.assembly.joints {
         for (is_a, side) in [(true, &j.a), (false, &j.b)] {
+            // A side on a published reference is on the faces that reference comes from.
+            let Ok(side) = side.sourced(&s.doc) else { continue };
+            let side = side.as_ref();
             if let Some((face_name, tie_numbered)) = linked_face(side) {
                 let before = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side).ok();
                 let before_radius = solidcraft_doc::joints::named_round_radius(&s.doc, &st, side);
@@ -7532,6 +7547,9 @@ fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponen
                 && o.origin.snap.face_names().iter().any(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature))
         })
         .map(|o| format!("joint origin {}", o.name))
+        .chain(published_on(s, comp, |snap| {
+            snap.face_names().iter().any(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature))
+        }))
         .collect()
 }
 
@@ -7546,7 +7564,8 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
     let mut out = Vec::new();
     for entry in sides {
         let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == entry.joint_id) else { continue };
-        let side = if entry.is_a { &j.a } else { &j.b };
+        let Ok(side) = if entry.is_a { &j.a } else { &j.b }.sourced(&s.doc) else { continue };
+        let side = side.as_ref();
         let Ok(after) = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side) else { continue };
         if !entry.tie_numbered {
             // A face moved along by the update is followed in silence; one of another size or
@@ -8543,7 +8562,8 @@ fn relink_joint_deviations(
     let mut out = Vec::new();
     for entry in before {
         let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == entry.joint_id) else { continue };
-        let side = if entry.is_a { &j.a } else { &j.b };
+        let Ok(side) = if entry.is_a { &j.a } else { &j.b }.sourced(&s.doc) else { continue };
+        let side = side.as_ref();
         let Ok(after) = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side) else { continue };
         let (origin_shift_mm, normal_angle_deg) = frame_deviation(&entry.before, &after);
         let shifted = origin_shift_mm > RELINK_SHIFT_TOL_MM;

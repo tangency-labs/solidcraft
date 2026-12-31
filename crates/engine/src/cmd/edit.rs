@@ -4169,6 +4169,9 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad("select.set", format!("no joint origin `{name}`")));
                 }
             }
+            Sel::Published { path, id } => {
+                s.published_frame(path, *id).map_err(|e| bad("select.set", e.to_string()))?;
+            }
             // A selection may not name a body that isn't there: left selected it would delete
             // nothing, or the next body to take that name (#9737).
             other => {
@@ -4258,6 +4261,7 @@ fn sel_hash(x: &Sel) -> u64 {
     match x {
         Sel::Occurrence { path } => path.hash(&mut h),
         Sel::JointOrigin { name } => name.hash(&mut h),
+        Sel::Published { path, id } => (path, id).hash(&mut h),
         Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
         Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
             name.hash(&mut h)

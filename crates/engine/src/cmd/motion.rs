@@ -875,10 +875,13 @@ fn drive_with_contact_within(
         }
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
-        if on_layout {
+        // A joint on a published reference that this position moved is placed on it where it is
+        // now. That changes more than a layout puts back, so the next position starts anew.
+        let followed = super::joints::follow_published(s, &held);
+        if on_layout && followed.is_none() {
             placed_in.placed(&s.doc);
         }
-        sol
+        followed.unwrap_or(sol)
     };
     // A position that moves the part a cam turns on is placed again from the start, with the cam's
     // table for where the part stands there: the follower goes with it, and contacts see it so.

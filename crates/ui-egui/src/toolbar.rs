@@ -114,6 +114,8 @@ const OPEN_WINDOWS: &[OpenWindow] = &[
     },
     OpenWindow { commands: &["sketch.inspect"], open: |app| app.sketch_report.is_some(), close: |app| app.sketch_report = None },
     OpenWindow { commands: &["document.inspect"], open: |app| app.design_report.is_some(), close: |app| app.design_report = None },
+    OpenWindow { commands: &["published.create"], open: |app| app.published_refs.is_some(), close: |app| app.published_refs = None },
+    OpenWindow { commands: &["occurrence.replace"], open: |app| app.replace_component.is_some(), close: |app| app.replace_component = None },
     OpenWindow { commands: &["view.parts_library"], open: |app| app.preferences.library_open, close: |app| app.preferences.library_open = false },
     OpenWindow {
         commands: &["view.shots_strip"],

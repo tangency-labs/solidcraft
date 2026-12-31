@@ -360,6 +360,7 @@ pub fn is_gone(session: &Session, entry: &Entry, names: &mut NameCache) -> bool 
         Sel::Body { name } => state.body(name).is_none(),
         Sel::Feature { id } => session.doc.feature(*id).is_none(),
         Sel::JointOrigin { name } => !session.doc.assembly.origins.iter().any(|origin| &origin.name == name),
+        Sel::Published { id, .. } => session.doc.assembly.published_ref(*id).is_err(),
         Sel::CutFace { .. } | Sel::CutEdge { .. } | Sel::CutVertex { .. } => cut_is_gone(session, entry),
         Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
             let Some(model_body) = state.body(body) else { return true };

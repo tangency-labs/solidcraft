@@ -821,6 +821,17 @@ pub(super) fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64,
     rename_lost_corners(s, old);
 }
 
+/// Fixes the published references on a component's own geometry as `fix` does a joint origin there:
+/// each as an origin on a placement of its component.
+fn fix_published(doc: &Document, asm: &mut solidcraft_doc::joints::Assembly, fix: &dyn Fn(&mut solidcraft_doc::joints::JointOrigin)) {
+    for (component, snap) in asm.published_snaps_mut() {
+        let Some(on) = doc.occurrence_of(component).map(|o| o.id).or((component == 0).then_some(0)) else { continue };
+        let mut origin = solidcraft_doc::joints::JointOrigin::new(on, snap.clone());
+        fix(&mut origin);
+        *snap = origin.snap;
+    }
+}
+
 /// A component's history that becomes one import can bring the parts after it back under the naming
 /// limit, where their faces have names and not only numbers. A joint origin on a corner of such a
 /// part that no longer finds the corner's other edge takes the name that edge has now.
@@ -846,6 +857,7 @@ fn rename_lost_corners(s: &mut Session, old: &ModelState) {
     for o in &mut asm.origins {
         fix(&mut o.origin);
     }
+    fix_published(doc, &mut asm, &fix);
     if asm != doc.assembly {
         s.doc_mut().assembly = asm;
         super::super::joints::resolve(s);
@@ -897,6 +909,7 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
     for o in &mut asm.origins {
         fix(&mut o.origin);
     }
+    fix_published(&doc, &mut asm, &fix);
     for coupling in asm.links.iter_mut().filter_map(|l| l.coupling.as_mut()) {
         for size in coupling.sizes_mut() {
             if let Size::Circle(o) = size {
@@ -920,6 +933,8 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
     }
     let joints = asm.joints.iter().filter(|j| doc.assembly.joints.iter().any(|was| was.id == j.id && was != *j)).map(|j| format!("joint {}", j.name));
     let origins = asm.origins.iter().filter(|o| !doc.assembly.origins.iter().any(|was| was == *o)).map(|o| format!("joint origin {}", o.name));
+    let published =
+        asm.published.iter().zip(&doc.assembly.published).filter(|(now, was)| now != was).map(|(r, _)| format!("published reference {}", r.name));
     // A motion link whose gear or rack circle, cam tip or cam profile was renamed, by its joints.
     let joint_name = |id: u64| asm.joints.iter().find(|j| j.id == id).map_or_else(|| format!("#{id}"), |j| j.name.clone());
     let links = asm
@@ -928,7 +943,7 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
         .zip(&doc.assembly.links)
         .filter(|(now, was)| now != was)
         .map(|(l, _)| format!("motion link {} -> {}", joint_name(l.a), joint_name(l.b)));
-    let moved: Vec<String> = joints.chain(origins).chain(links).collect();
+    let moved: Vec<String> = joints.chain(origins).chain(published).chain(links).collect();
     // Let go of the copy before the design is written, so it is not copied again.
     drop(doc);
     if asm != s.doc.assembly {
@@ -1309,6 +1324,16 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     {
         return Err(bad(cmd, format!("joint {} connects a part of {name} to the rest of the design", j.name)));
     }
+    // One forwarded from a part inside goes with that part, so nothing outside may follow it.
+    for r in source.assembly.published.iter().filter(|r| r.component == comp) {
+        if !matches!(r.source, solidcraft_doc::joints::published::PublishedSource::Placement { occurrence, .. } if inner.contains(&occurrence)) {
+            continue;
+        }
+        let outside = source.published_users(r.id).into_iter().find(|user| !user.occurrences.iter().all(|o| inner.contains(o)));
+        if let Some(user) = outside {
+            return Err(bad(cmd, format!("{} uses the published reference {}, which comes from a part inside {name}", user.label(), r.name)));
+        }
+    }
     let mut bodies = BTreeSet::new();
     let mut along_bodies = BTreeSet::new();
     for b in &state.bodies {
@@ -1526,8 +1551,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     scope.assembly.origins.retain(|o| o.origin.occurrences().all(|o| mapped(&o)));
     scope.assembly.contact_sets.retain(|c| c.occurrences.iter().all(mapped));
     scope.assembly.exploded.retain(|v| v.moves.iter().all(|(o, _)| mapped(o)));
+    let components: BTreeMap<u64, u64> = sc.children.iter().chain(&sc.along).map(|c| (*c, *c)).chain([(comp, 0)]).collect();
     let (mut notices, joints) =
-        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &sc.occurrences, &features, &body_map)?;
+        super::super::component_clone_assembly::clone_assembly_with_joint_ids(&mut part, &scope, &components, &sc.occurrences, &features, &body_map)?;
     // Extracted joints receive new ids. References to joints outside the extracted part go away.
     for group in &mut part.timeline_groups {
         group.joints = group.joints.iter().filter_map(|id| joints.get(id).copied()).collect();
@@ -1676,6 +1702,12 @@ fn clear_history(s: &mut Session, sc: &Scope) {
     }
     a.joints.retain(|j| !j.uses_any_occurrence(inner));
     a.origins.retain(|o| !o.origin.occurrences().any(|id| inner.contains(&id)));
+    // What the parts inside published went to the new design with them, and so did what the
+    // component forwarded from them: `scope_of` refused when something here still uses it.
+    a.published.retain(|r| {
+        !children.contains(&r.component)
+            && !matches!(r.source, solidcraft_doc::joints::published::PublishedSource::Placement { occurrence, .. } if inner.contains(&occurrence))
+    });
     let joints: BTreeSet<u64> = a.joints.iter().map(|j| j.id).collect();
     a.links.retain(|l| joints.contains(&l.a) && joints.contains(&l.b));
     a.studies.retain(|study| study.keys.iter().all(|k| joints.contains(&k.joint)));
