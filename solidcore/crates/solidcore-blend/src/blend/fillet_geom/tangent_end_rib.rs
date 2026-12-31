@@ -1171,6 +1171,10 @@ fn tangent_end_rib_with(
         _ => None,
     };
     let certified = faces.is_some();
+    // the sections' length, one for the rib's stations, its curves and their certificate
+    let d_sigma = faces.as_ref().map_or(sigma1 - sigma0, |(fillet, _)| {
+        fillet.sections(sigma0, sigma1)
+    });
 
     let transverse = if standoff.is_none() && !zero_speed {
         transverse_start(
@@ -1181,7 +1185,7 @@ fn tangent_end_rib_with(
             order,
             fil0,
             end0,
-            sigma1 - sigma0,
+            d_sigma,
             alpha1 - alpha0,
         )?
     } else {
@@ -1198,13 +1202,13 @@ fn tangent_end_rib_with(
         } else {
             t
         };
-        sigma0 + (sigma1 - sigma0) * s
+        sigma0 + d_sigma * s
     };
     let adaptive = zero_speed || transverse.adaptive;
     let (d2_x, d2_fil, d2_end) = if zero_speed {
         let (_, f_u, f_v) = first_derivs(k, fillet, fil0)?;
         let (_, e_u, e_v) = first_derivs(k, end, end0)?;
-        let two_d_sigma = 2.0 * (sigma1 - sigma0);
+        let two_d_sigma = 2.0 * d_sigma;
         let d2_x = (if section == 0 { f_u } else { f_v }) * two_d_sigma;
         let d2_fil = if section == 0 {
             Vec3::new(two_d_sigma, 0.0, 0.0)
@@ -1434,7 +1438,7 @@ fn tangent_end_rib_with(
                 end,
                 section,
                 sigma0,
-                d_sigma: fillet.sections(sigma0, sigma1),
+                d_sigma,
                 sigma_lin,
                 odd,
                 order,

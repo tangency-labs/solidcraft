@@ -5958,11 +5958,16 @@ fn chamfers_beside_a_rounded_slope(fall: f64, foot: f64, d: f64) -> f64 {
 /// out and another one where the part was turned, and many had a second shell. A slope with sharp
 /// edges is the check beside it.
 ///
-/// The faces are the block's six, the slope, the slanted face, the two chamfers and the slope's
-/// two rounds: both chamfers' ends lie on the slope and its rounds, and add none.
+/// The faces are the block's six, the slope, the slanted face and the two chamfers, all flat, and
+/// the slope's two rounds: both chamfers' ends lie on the slope and its rounds, and add none. The
+/// corners are seven of the block, three where the chamfers meet and the edge between top and back
+/// ends on one of them, three at each chamfer's end (its two contacts, and where its end passes
+/// from the round to the slope, or the round's far end on the slanted face for a smaller one) and
+/// four of the rounds at x = 110; without the rounds two at each end and two there.
 #[test]
 fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
     use solidcore_ops::affine::{apply_point, rotation};
+    use solidcore_record::brep::Surface;
 
     all_fixes();
     let map = rotation([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 0.6).unwrap();
@@ -5984,7 +5989,12 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
         let turned = lying.copy().unwrap();
         turned.transform(&map).unwrap();
         let turned_picks = picks.map(|p| apply_point(&map, p));
-        let faces = if foot > 0.0 { 12 } else { 10 };
+        // [faces, edges, vertices], and the faces on cylinders of the rounds' radius
+        let (counts, rounds) = if foot > 0.0 {
+            ([12, 30, 20], 2)
+        } else {
+            ([10, 24, 16], 0)
+        };
         let solid = kernel_copy(&lying).1.shells().len();
         for d in sizes {
             let want = chamfers_beside_a_rounded_slope(fall, foot, d);
@@ -5999,12 +6009,26 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
                 }
                 let taken = part.volume(1e-12).unwrap() - b.volume(1e-12).unwrap();
                 let (_, brep) = kernel_copy(&b);
-                let (made, shells) = (brep.face_list().len(), brep.shells().len());
+                let (made, shells) = (b.counts().unwrap(), brep.shells().len());
+                let record = b.to_record().unwrap().0;
+                let of_kind = |flat: bool| {
+                    let on = |s: &Surface| match s {
+                        Surface::Plane { .. } => flat,
+                        Surface::Cylinder { radius, .. } => !flat && (radius - foot).abs() < 1e-9,
+                        _ => false,
+                    };
+                    record.faces.iter().filter(|f| on(&f.surface)).count()
+                };
+                let kinds = [of_kind(true), of_kind(false)];
                 let valid = b.check(CheckLevel::All).unwrap().is_valid();
-                if (taken - want).abs() > 1e-5 * want || made != faces || shells != solid || !valid
+                if (taken - want).abs() > 1e-5 * want
+                    || made != counts
+                    || kinds != [10, rounds]
+                    || shells != solid
+                    || !valid
                 {
                     wrong.push(format!(
-                        "{what}: {taken:.6} for {want:.6}, {made} faces for {faces}, \
+                        "{what}: {taken:.6} for {want:.6}, {made:?} for {counts:?}, {kinds:?}, \
                          {shells} shells for {solid}, valid {valid}"
                     ));
                 }
