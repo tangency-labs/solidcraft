@@ -16964,7 +16964,8 @@ fn refill_plane_input(s: &Session, d: &mut Dialog, component: u64, base: &PlaneR
 fn keep_saved_face_plane(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::Feature, plane: &PlaneRef, index: usize, key: &str) {
     let PlaneRef::Face { at, plane: made, .. } = plane else { return };
     let vals = s.doc.evaluation_values();
-    let now = s.doc.resolve_plane_in(&vals, plane, 0, f.component, Some(&s.model.state())).unwrap_or(*made);
+    let state = s.model.state();
+    let now = s.doc.resolve_attached_plane(&vals, plane, f.component, &state, &state).unwrap_or(*made);
     let mut saved = fixed_plane_value(&feature_frame(s, f.component), &now);
     saved["saved"] = json!(true);
     let shown = {
