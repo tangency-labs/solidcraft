@@ -1208,7 +1208,7 @@ mod tests {
                 focus: Some(super::super::size::Focus { within, tol: 0.1, turn: None }),
             };
             let mut tris = old;
-            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None, None);
             tris != old
         };
         let mut everywhere = old;
@@ -1250,7 +1250,7 @@ mod tests {
             let reaches = |t: [u32; 3]| (&rules).turn_over(t.map(|i| pos[i as usize])).is_some();
             assert_eq!([old[0], old[1], [0, 3, 2], [3, 1, 2]].map(reaches), [false, false, true, false]);
             let mut tris = old;
-            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None);
+            flip_with_pos(&face, &rules, &poles, &pos, &uv, &mut tris, None, None);
             tris != old
         };
         assert!(flipped(35.0), "a box that takes the sides of 30 degrees");
