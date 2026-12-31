@@ -72,33 +72,34 @@ fn a_plane_split_saved_before_and_given_a_ring_gives_the_part_passed_by_once() {
 /// mesh converted to a body, a slab 20 x 20 x 10 with a five-sided tower 5 high, split on the plane
 /// z = 0 of the slab's top. The top is flat but for one corner 0.000014 above the plane, and the
 /// tower's foot turns by 0.06 degrees where the raised facets meet it. 0.78.0 drew the crossing of
-/// those facets beside the foot once more and left a sliver face in the slab: 7 faces.
+/// those facets beside the foot once more and left a sliver face in the slab: 7 faces, and one more
+/// corner in the piece between the plane and the raised facets.
 ///
 /// The slab is 4000 mm³, the tower on its foot of 54.96 mm² is 274.8, and the raised facets, 140.07
 /// mm² seen from above, hold 140.07 * 0.000014 / 3; the converted facets lie within 1e-7 of the
-/// mesh's. The design opens as saved, says what came out differently, and Undo shows the slab with
-/// its six faces.
+/// mesh's. The design opens as saved. Built again, the slab has its six faces; the piece whose
+/// corner is gone is kept as saved, and the note names it; Undo shows it without that corner.
 #[test]
 fn a_mesh_split_on_its_flat_top_saved_by_0_78_0_loses_the_sliver_beside_the_foot() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/flat-top-turned-foot-0.78.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-    let holds = |s: &mut Session, when: &str, slab_faces: u64| {
+    let holds = |s: &mut Session, when: &str, slab: [u64; 2], piece: [u64; 2]| {
         let m = run(s, "inspect.measure", json!({}));
         let wedge = 140.07 * 0.000014 / 3.0;
         let bodies = m["bodies"].as_array().unwrap();
         assert_eq!(bodies.len(), 3, "{when}: {m}");
-        for (name, volume, faces) in [("Tower", 4000.0, slab_faces), ("Tower (1)", wedge, 5), ("Tower (2)", 274.8, 7)] {
+        for (name, volume, counts) in [("Tower", 4000.0, slab), ("Tower (1)", wedge, piece), ("Tower (2)", 274.8, [7, 10])] {
             let b = bodies.iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{when}, no {name}: {m}"));
             assert!((b["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-7 * 89.97, "{when}, {name}, not {volume}: {b}");
-            assert_eq!(b["faces"], faces, "{when}, {name}: {b}");
+            assert_eq!([&b["faces"], &b["vertices"]], counts, "{when}, {name}: {b}");
         }
     };
     run(&mut s, "doc.open", json!({"path": path}));
-    holds(&mut s, "shown as saved", 7);
+    holds(&mut s, "shown as saved", [7, 11], [5, 7]);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
-    holds(&mut s, "kept as saved", 7);
+    assert!(said.contains("Tower (1) came out differently") && !said.contains("Tower came"), "{said}");
+    holds(&mut s, "built again", [6, 8], [5, 7]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
-    holds(&mut s, "rebuilt", 6);
+    holds(&mut s, "after Undo", [6, 8], [5, 6]);
 }
