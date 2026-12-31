@@ -6921,6 +6921,9 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
 
     h.step(&json!({"start": "sketch.dimension"})).unwrap();
     h.frames(2);
+    // Selecting a linear orientation before enabling three-point angle must not break angle creation,
+    // and disabling three-point angle must preserve the prior orientation choice.
+    crate::dim_view::set_dimension_orientation(&mut h.app, crate::dim_view::DimensionOrientation::Horizontal);
     crate::dim_view::set_three_point_angle(&mut h.app, true);
     h.frames(2);
     assert!(!crate::dim_view::supports_orientation(&h.app, h.app.tool.as_ref().unwrap()), "orientation hides in 3-point angle mode");
@@ -6952,6 +6955,12 @@ fn three_point_angle_palette_option_picks_three_points_and_drives_angle() {
         })
         .expect("three-point angle constraint created");
     assert!((angle - 45.0).abs() < 1e-4, "expected 45 deg, got {angle}");
+    crate::dim_view::set_three_point_angle(&mut h.app, false);
+    assert_eq!(
+        crate::dim_view::active_orientation(&h.app),
+        crate::dim_view::DimensionOrientation::Horizontal,
+        "disabling three-point angle preserves the chosen linear orientation"
+    );
 
     // Clicking a foreign-sketch curve in three-point angle mode must not project it or add an undo step.
     h.app.run("sketch.finish", json!({})).unwrap();

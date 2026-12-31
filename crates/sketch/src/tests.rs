@@ -8950,4 +8950,21 @@ fn three_point_angle_with_collapsed_arm_is_not_solved() {
     sk.add_constraint(ConstraintKind::AnglePoints { a, vertex, b, value: 0.0 }, None).unwrap();
     let rep = solve(&mut sk);
     assert!(!rep.ok(), "collapsed arm must not report solved: {rep:?}");
+
+    // A named driven three-point angle with a collapsed arm exposes no stale measurement.
+    let mut driven_sk = Sketch::new();
+    let da = driven_sk.add_point(v(10.0, 0.0), None).unwrap();
+    let dv = driven_sk.add_point(v(0.0, 0.0), None).unwrap();
+    let db = driven_sk.add_point(v(0.0, 10.0), None).unwrap();
+    let cid = driven_sk.add_constraint(ConstraintKind::AnglePoints { a: da, vertex: dv, b: db, value: std::f64::consts::FRAC_PI_2 }, None).unwrap();
+    if let Some(c) = driven_sk.constraints.iter_mut().find(|c| c.id == cid) {
+        c.driven = true;
+        c.driven_param = Some("ref_ang".into());
+    }
+    assert!(driven_sk.driven_dimensions().iter().any(|(_, n, val, _)| *n == "ref_ang" && val.is_some()));
+    driven_sk.points[da].pos = v(0.0, 0.0);
+    assert!(
+        driven_sk.driven_dimensions().iter().any(|(_, n, val, _)| *n == "ref_ang" && val.is_none()),
+        "collapsed driven three-point angle must not expose stale value"
+    );
 }

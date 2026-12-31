@@ -777,6 +777,7 @@ fn dimension_draft(
     if entities.is_empty() || entities.len() > 3 || at.is_some_and(|at| !at.x.is_finite() || !at.y.is_finite()) {
         return Err("Pick one edge, two entities, or three points, then place the dimension".into());
     }
+    let orientation = if entities.len() == 3 { DimensionOrientation::Auto } else { orientation };
     let radial_diameter = radial_curve_default(app, &entities).and(radial_diameter);
     // A dimension the sketch can't take (it would over-constrain it) becomes a driven one,
     // which only measures; when that fails too, the first refusal is the one to report.
