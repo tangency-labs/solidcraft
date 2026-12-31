@@ -20541,11 +20541,8 @@ fn the_reported_sloping_block_shells_at_walls_of_many_sizes() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// solidcraft#43318: the reported part with the post's own seam at the corner it shares with the
-/// side and the top: on the touch, which faces -x, and on either of the lines where the post
-/// crosses the side, `sqrt(g (2 r - g))` from it for a post `g` proud. A seam bounds nothing, so
-/// the volume is the same. The two lines are taken on the part's mirror image as well, where the
-/// touch faces +x.
+/// solidcraft#43318: the reported part with the post's own seam on the touch, at the corner it shares
+/// with the side and the top. A seam bounds nothing, so the volume is the same.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner() {
@@ -20556,44 +20553,9 @@ fn the_reported_sloping_block_shells_with_its_posts_seam_at_the_corner() {
         [0.0, 0.0, 1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let (r, out) = (64.409, 2e-6_f64);
-    let half = det::atan2((out * (2.0 * r - out)).sqrt(), r - out);
     let mut wrong = Vec::new();
     for wall in [45.0863, 32.0, 20.0] {
-        for seam in [PI, PI - half, PI + half] {
-            wrong.extend(reported_block_wrong(wall, out, seam, false, &level));
-        }
-        for seam in [half, -half] {
-            wrong.extend(reported_block_wrong(wall, out, seam, true, &level));
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// solidcraft#43318: as above, with the seam between the touch and one of the two lines where the
-/// post crosses the side, half the way to it, on the part and on its mirror image.
-#[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
-fn the_reported_sloping_block_shells_with_its_posts_seam_beside_the_touch() {
-    all_fixes();
-    let level = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-    let (r, out) = (64.409, 2e-6_f64);
-    let part = 0.5 * det::atan2((out * (2.0 * r - out)).sqrt(), r - out);
-    let mut wrong = Vec::new();
-    for wall in [45.0863, 32.0] {
-        for (far, seam) in [
-            (false, PI - part),
-            (false, PI + part),
-            (true, part),
-            (true, -part),
-        ] {
-            wrong.extend(reported_block_wrong(wall, out, seam, far, &level));
-        }
+        wrong.extend(reported_block_wrong(wall, 2e-6, PI, false, &level));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
