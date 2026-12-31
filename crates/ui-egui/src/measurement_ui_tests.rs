@@ -1632,7 +1632,7 @@ fn kept_readings_follow_the_pin_with_measure_closed() {
         assert_painted(&mut h, &["Pin gap · Updating"], &["0.100 mm", "9.800 mm"]);
     }
     crate::kept_measurements::settle(&mut h);
-    assert_painted(&mut h, &["Pin gap · 0.200 mm", "Stop gap · 0.300 mm", "Pin diameter · 9.600 mm"], &["0.100 mm"]);
+    assert_painted(&mut h, &["Pin gap · 0.200 mm", "Stop gap · 0.300 mm", "Pin diameter · ⌀9.600 mm"], &["0.100 mm"]);
     let table = crate::kept_measurements::table(&h.app).unwrap();
     assert_eq!(table.lines().count(), 4);
     assert!(table.contains(&format!("{}\tPin gap\t0.200 mm", ids[0])));
@@ -2112,6 +2112,10 @@ fn browser_kept_measurements_menu_acts_on_its_own_row() {
     assert_eq!(h.app.tree.picked_measurement, Some((h.app.session.uid, ids[0])));
     h.app.run("edit.undo", json!({})).unwrap();
     crate::kept_measurements::settle(&mut h);
+    for shown in [true, false] {
+        run_item(&mut h.app, action("measurement.callout"), egui::Pos2::ZERO);
+        assert_eq!(h.app.session.doc.measurements.iter().map(|m| m.show_callout).collect::<Vec<_>>(), [false, shown, false]);
+    }
     run_item(&mut h.app, action("ui.editMeasurement"), egui::Pos2::ZERO);
     h.frames(5);
     assert_eq!(crate::kept_measurements::chosen(&h), Some(ids[1]));
@@ -2434,4 +2438,202 @@ fn a_drawn_value_follows_the_design_and_the_units() {
     h.frames(2);
     let text = painted_text(&mut h);
     assert!(text.iter().any(|s| s.starts_with("⌀12.000 mm [") && s.contains("0.47")), "{text:?}");
+}
+
+/// Whether one of the drawn lines joins these two points of the model.
+fn line_joins(h: &mut Harness, a: [f64; 3], b: [f64; 3]) -> bool {
+    let lines = painted_spans(h);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [a, b] = [a, b].map(|p| proj.to_screen(p.into()).unwrap());
+    let near = |p: egui::Pos2, q: egui::Pos2| p.distance(q) < 1.0;
+    lines.iter().any(|[p, q]| (near(*p, a) && near(*q, b)) || (near(*p, b) && near(*q, a)))
+}
+
+fn callout_rect(id: solidcraft_engine::doc::ids::ObjectId) -> Option<egui::Rect> {
+    crate::scenario::rect_of(&format!("measure:callout:{id}"))
+}
+
+/// Keep, in the open Measure window, the value of the row `row` of `items`, and close it.
+fn keep_row(h: &mut Harness, items: Vec<Sel>, row: &str) -> solidcraft_engine::doc::ids::ObjectId {
+    h.app.start("inspect.measure");
+    measure_only(h, items);
+    press(h, &format!("measure:keep:{row}"));
+    h.app.dialog = None;
+    crate::kept_measurements::settle(h);
+    h.app.session.doc.measurements.last().unwrap().id
+}
+
+/// #44973: what Keep keeps shows at once and stays when Measure is closed, drawn as what it is with
+/// its name, and follows the design. A wider hole's line reaches the new rim, a suppressed one's
+/// is gone and comes back.
+#[test]
+fn a_kept_diameter_shows_at_once_and_follows_the_hole() {
+    let mut h = plate_pin_and_stop();
+    h.app.run("browser.visibility", json!({"items": ["Pin", "Stop"], "visible": false})).unwrap();
+    let steps = h.app.session.undo.len();
+    let wall = face_of(&h, "Plate", [25.0, 20.0, 5.0]);
+    let id = keep_row(&mut h, vec![wall], "measure_item_0_0");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "keeping and showing are one step");
+    assert_painted(&mut h, &["Diameter 1 · ⌀10.000 mm"], &[]);
+    assert!(line_joins(&mut h, [15.0, 20.0, 5.0], [25.0, 20.0, 5.0]), "across the hole: {:?}", painted_spans(&mut h));
+    let label = callout_rect(id).unwrap();
+    let held = crate::kept_measurements::hold(&h);
+    {
+        let _wait = held.lock().unwrap();
+        h.app.run("timeline.edit", json!({"feature": "Hole", "set": {"radius": "6"}})).unwrap();
+        h.frames(4);
+        assert_painted(&mut h, &["Diameter 1 · Updating"], &["10.000 mm"]);
+        assert!(painted_spans(&mut h).is_empty(), "no old drawing while it is measured");
+        assert_eq!(callout_rect(id).unwrap().min, label.min, "its label waits where it was");
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Diameter 1 · ⌀12.000 mm"], &["10.000 mm"]);
+    assert!(line_joins(&mut h, [14.0, 20.0, 5.0], [26.0, 20.0, 5.0]), "on the new wall: {:?}", painted_spans(&mut h));
+    h.app.run("timeline.suppress", json!({"features": ["Hole"], "suppressed": true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    assert!(painted_spans(&mut h).is_empty(), "no old drawing");
+    assert_painted(&mut h, &["Diameter 1 · Not now", "Not now"], &["12.000 mm"]);
+    h.app.run("timeline.suppress", json!({"features": ["Hole"], "suppressed": false})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    assert!(line_joins(&mut h, [14.0, 20.0, 5.0], [26.0, 20.0, 5.0]));
+    assert!(callout_rect(id).is_some());
+}
+
+fn face_of(h: &Harness, body: &str, at: [f64; 3]) -> Sel {
+    let point = cad_values::Vec3::from(at);
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let index = solidcraft_engine::doc::appearance::face_index_at(st.body(body).unwrap(), point).unwrap();
+    Sel::Face { body: body.into(), index, point }
+}
+
+/// Every kind of kept value is drawn in its own way, and no label covers another.
+#[test]
+fn every_kept_value_is_drawn_as_what_it_is() {
+    use solidcraft_engine::MeasureDrawing as D;
+    let mut h = plate_pin_and_stop();
+    let edge = plate_pick(&h, "edge", LONG_EDGE.1);
+    let (top, front) = (face_of(&h, "Plate", TOP.1), face_of(&h, "Plate", FRONT.1));
+    let (wall, pin) = (face_of(&h, "Plate", [25.0, 20.0, 5.0]), face_of(&h, "Pin", [24.9, 20.0, 5.0]));
+    let drawn: [(Vec<Sel>, &str, fn(&D) -> bool); 5] = [
+        (vec![wall.clone()], "measure_item_0_0", |d| matches!(d, D::Across { .. })),
+        (vec![wall, pin], "distance_mm", |d| matches!(d, D::Span { .. })),
+        (vec![edge], "measure_item_0_0", |d| matches!(d, D::Beside { .. })),
+        (vec![top.clone(), front], "angle", |d| matches!(d, D::Arc { meets: true, .. })),
+        (vec![top], "measure_item_0_0", |d| matches!(d, D::Face { .. })),
+    ];
+    let mut ids = Vec::new();
+    for (items, row, is) in drawn {
+        let id = keep_row(&mut h, items, row);
+        let drawing = crate::kept_measurements::drawing(&h, id).unwrap_or_else(|| panic!("{row} is drawn"));
+        assert!(is(&drawing), "{row}: {drawing:?}");
+        ids.push(id);
+    }
+    h.frames(2);
+    let view = h.app.viewport.rect.unwrap();
+    let labels: Vec<_> = ids.iter().map(|id| callout_rect(*id).unwrap()).collect();
+    for (i, label) in labels.iter().enumerate() {
+        assert!(view.contains_rect(*label), "{i}: {label:?} in {view:?}");
+        assert!(labels.iter().skip(i + 1).all(|other| !other.shrink(0.5).intersects(*label)), "{i}: {labels:?}");
+    }
+    // In a small window the plate runs under the Browser: the labels stay beside it.
+    h.call("ui.resize", json!({"width": 800, "height": 600}));
+    h.call("ui.camera", json!({"yaw": -1.05, "pitch": 0.62, "distance": 125, "target": [30, 18, 5]}));
+    h.frames(3);
+    let cards = crate::shell::left_panels(&h.app);
+    assert!(!cards.is_empty());
+    for id in &ids {
+        let label = callout_rect(*id).unwrap();
+        assert!(cards.iter().all(|card| !card.intersects(label)), "{label:?} is under {cards:?}");
+    }
+    // A command keeps without showing, unless it is asked to.
+    let hole = json!([{"type": "face", "body": "Plate", "at": [25.0, 20.0, 5.0]}]);
+    let quiet = h.app.run("measurement.add", json!({"value": "radius", "items": hole})).unwrap();
+    assert!(quiet.get("show_callout").is_none(), "{quiet}");
+    let shown = h.app.run("measurement.add", json!({"value": "radius", "items": hole, "show_callout": true})).unwrap();
+    assert_eq!(shown["show_callout"], true);
+    crate::kept_measurements::settle(&mut h);
+    assert_painted(&mut h, &["Radius 2 · R5.000 mm"], &["Radius 1"]);
+}
+
+/// The Browser's eyes: one hides one drawing, the folder's hides them all and gives back what
+/// showed, each label where it was. Every click is one step, and a saved design opens the same.
+#[test]
+fn the_browsers_eyes_hide_kept_drawings_and_keep_their_places() {
+    let mut h = plate_pin_and_stop();
+    let gap = vec![face_of(&h, "Pin", [24.9, 20.0, 5.0]), face_of(&h, "Plate", [25.0, 20.0, 5.0])];
+    let pin = vec![face_of(&h, "Pin", [24.9, 20.0, 14.0])];
+    let ids = [keep_row(&mut h, gap, "distance_mm"), keep_row(&mut h, pin, "measure_item_0_0")];
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("measurement.callout", json!({"measurement": ids[0], "visible": true, "position": [0.6, 0.7]})).unwrap();
+    press(&mut h, "fold:measurements");
+    crate::kept_measurements::settle(&mut h);
+    let places = || ids.map(callout_rect);
+    let [Some(first), Some(second)] = places() else { panic!("both show: {:?}", places()) };
+    let row = format!("eye:measurement:{}", ids[0]);
+    let steps = h.app.session.undo.len();
+    press(&mut h, &row);
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(places(), [None, Some(second)], "its own eye");
+    press(&mut h, "eye:measurements");
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(places(), [None, None], "the folder's eye");
+    assert!(painted_spans(&mut h).is_empty());
+    assert_eq!(h.app.session.doc.measurements.len(), 2, "hiding keeps the measurements");
+    press(&mut h, "eye:measurements");
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(places(), [None, Some(second)], "the folder gives back what showed");
+    press(&mut h, &row);
+    crate::kept_measurements::settle(&mut h);
+    assert_eq!(places(), [Some(first), Some(second)], "each where its label was");
+    assert_eq!(h.app.session.undo.len(), steps + 4);
+    for expected in [[None, Some(second)], [None, None], [None, Some(second)], [Some(first), Some(second)]] {
+        h.app.run("edit.undo", json!({})).unwrap();
+        crate::kept_measurements::settle(&mut h);
+        assert_eq!(places(), expected);
+    }
+    // The folder hidden, a new one still shows: the folder comes back with it.
+    press(&mut h, "eye:measurements");
+    let hole = vec![face_of(&h, "Plate", [25.0, 20.0, 5.0])];
+    let new = keep_row(&mut h, hole, "measure_item_0_0");
+    assert!(callout_rect(new).is_some() && !h.app.session.folder_hidden(solidcraft_engine::MEASUREMENTS_FOLDER));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.folder_hidden(solidcraft_engine::MEASUREMENTS_FOLDER), "one step takes both back");
+    h.app.run("edit.undo", json!({})).unwrap();
+
+    h.app.run("measurement.callout", json!({"measurement": ids[1], "visible": false})).unwrap();
+    let file = h.dir.join("kept-eyes.sc");
+    for hidden in [false, true] {
+        if hidden {
+            crate::browser::toggle_folder(&mut h.app, solidcraft_engine::MEASUREMENTS_FOLDER);
+        }
+        h.app.run("file.save", json!({"path": file})).unwrap();
+        h.app.run("doc.open", json!({"path": file})).unwrap();
+        crate::kept_measurements::settle(&mut h);
+        let shown = ids.map(|id| callout_rect(id).is_some());
+        assert_eq!(shown, [!hidden, false], "the same ones show after opening");
+    }
+}
+
+/// Turning the view with fifty shown measurements only projects them: nothing is measured or
+/// worked out again.
+#[test]
+fn fifty_drawn_measurements_are_only_projected_when_the_view_turns() {
+    let mut h = plate_pin_and_stop();
+    h.app.dialog = None;
+    let hole = json!([{"type": "face", "body": "Plate", "at": [25.0, 20.0, 5.0]}]);
+    for _ in 0..50 {
+        h.app.run("measurement.add", json!({"value": "diameter", "items": hole, "show_callout": true})).unwrap();
+    }
+    crate::kept_measurements::settle(&mut h);
+    assert!(line_joins(&mut h, [15.0, 20.0, 5.0], [25.0, 20.0, 5.0]));
+    let runs = crate::kept_measurements::runs(&h);
+    for turn in 1..=10 {
+        h.app.cam.yaw += 0.05 * f64::from(turn);
+        h.frames(1);
+        assert!(!crate::kept_measurements::measuring(&h));
+    }
+    assert_eq!(crate::kept_measurements::runs(&h), runs);
+    assert!(line_joins(&mut h, [15.0, 20.0, 5.0], [25.0, 20.0, 5.0]), "and they turn with it");
 }

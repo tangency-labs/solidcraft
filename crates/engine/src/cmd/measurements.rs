@@ -44,7 +44,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("measure")
         .contract(&ADD)
         .output(output_schema_for::<MeasurementRow>)
-        .params("name?; value: distance|center_distance|max_distance|angle (of two items) or diameter|radius|length|area|volume|angle (of one); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?} → the measurement, as measurement.list gives it"),
+        .params("name?; value: distance|center_distance|max_distance|angle (of two items) or diameter|radius|length|area|volume|angle (of one); items: one or two of {type: face|edge|body, body, at?: [x,y,z] on the face or edge, index?}; show_callout?: bool (show it in the view, and the Measurements folder with it; default false) → the measurement, as measurement.list gives it"),
     CommandSpec::new("measurement.list", "List Kept Measurements", crate::checked!("measurement.list", list))
         .icon("list")
         .contract(&LIST)
@@ -70,6 +70,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .params("measurement: id → deleted: id"),
 ];
+
+/// The Browser's Measurements folder (`Visibility::hidden_folders`): hidden, it keeps every callout
+/// out of the view and changes none of them.
+pub const MEASUREMENTS_FOLDER: &str = "c0/measurements";
 
 /// How what a measurement measures is looked for, and how a reason speaks of it.
 const MEASURED: Words = Words { renamed: false, on_it: "", done: "measured", gone: "no longer exists" };
@@ -773,12 +777,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let scene = Scene::new(s)?;
     let items = capture(s, &scene, &given.items, CMD)?;
     let value = serde_json::to_value(given.value).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, show_callout: false, callout_position: None };
+    let mut kept = KeptMeasurement { id: ObjectId::numbered(0), name, value, items, show_callout: given.show_callout, callout_position: None };
     let mut row = measured(s, &scene, &kept, CMD)?;
     let d = s.doc_mut();
     kept.id = d.new_object_id()?;
     row.id = kept.id;
     d.measurements.push(kept);
+    if given.show_callout {
+        s.visibility.hidden_folders.retain(|key| key != MEASUREMENTS_FOLDER);
+    }
     reply(row, CMD)
 }
 

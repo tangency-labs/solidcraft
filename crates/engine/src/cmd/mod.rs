@@ -449,7 +449,7 @@ pub(crate) use measure_sel::measure_selections;
 pub use measure_sel::{MeasureDrawing, Reading};
 pub(crate) use measure_sel::{face_surface_of, shape_of};
 pub(crate) use measure_shape::Shape;
-pub use measurements::NotKept;
+pub use measurements::{MEASUREMENTS_FOLDER, NotKept};
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;

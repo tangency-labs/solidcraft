@@ -15,6 +15,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::kept_measurements::edit(app, id);
             }
         }
+        "measurement.callout" => {
+            if let Some(id) = p.get("measurement").and_then(ObjectId::from_json) {
+                crate::kept_measurements::toggle_shown(app, id);
+            }
+        }
         "measurement.delete" => {
             if let Some(id) = p.get("measurement").and_then(ObjectId::from_json) {
                 crate::kept_measurements::delete(app, id);

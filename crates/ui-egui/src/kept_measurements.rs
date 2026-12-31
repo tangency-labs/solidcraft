@@ -17,12 +17,14 @@ use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::joints::PlacedPose;
 use solidcraft_engine::doc::measurements::{KeptMeasurement, MAX_MEASUREMENTS};
 use solidcraft_engine::doc::progress::Progress;
-use solidcraft_engine::{NotKept, Sel, Session};
+use solidcraft_engine::doc::tolerance::DIAMETER_SIGN;
+use solidcraft_engine::{MEASUREMENTS_FOLDER, MeasureDrawing, NotKept, Reading, Sel, Session};
 use solidcraft_ui_intent::form::{Accessory, Content, Control, Field, Readout, ReadoutAction};
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind, measured_design};
+use crate::measure_drawing;
 
 /// What a list was measured in: the design ([`measured_design`]) with its parts where they showed,
 /// as the results above the list are measured (an exploded view, a motion being previewed).
@@ -37,7 +39,11 @@ struct Design {
 
 impl Design {
     fn matches(&self, s: &Session) -> bool {
-        self.session == s.uid && self.model == measured_design(s) && self.moves == s.pending_moves && &self.dragged == s.drag_moves() && self.poses == s.pending_poses
+        self.session == s.uid
+            && self.model == measured_design(s)
+            && self.moves == s.pending_moves
+            && &self.dragged == s.drag_moves()
+            && self.poses == s.pending_poses
     }
 
     fn shown(s: &Session) -> Self {
@@ -62,6 +68,11 @@ pub struct Kept {
     listed: bool,
     /// The current row's resolved references, including every piece of a split face.
     lit: Option<(ObjectId, Vec<Sel>)>,
+    /// Where each label was last in its view, so it waits there while its value is measured again.
+    places: HashMap<(Option<u64>, ObjectId), Rect>,
+    /// How many measurings were started.
+    #[cfg(test)]
+    runs: usize,
     /// A test holds this to keep a measuring from ending.
     #[cfg(test)]
     held: Arc<std::sync::Mutex<()>>,
@@ -71,13 +82,16 @@ struct Measured {
     design: Design,
     /// Each measurement by its id, as `measurement.list` gives it, or why they could not be measured.
     rows: Result<HashMap<ObjectId, Value>, String>,
+    /// How the ones shown in the view are drawn, worked out once with their numbers. `None`: it
+    /// has no drawing, such as a volume.
+    drawings: HashMap<ObjectId, Option<MeasureDrawing>>,
 }
 
 /// A measuring beside the window. Dropped, it stops at its next check.
 struct Job {
     design: Design,
     progress: Arc<Progress>,
-    reply: Receiver<Result<Value, String>>,
+    reply: Receiver<Result<(HashMap<ObjectId, Value>, HashMap<ObjectId, Option<MeasureDrawing>>), String>>,
 }
 
 impl Drop for Job {
@@ -181,6 +195,11 @@ fn not_kept(why: NotKept) -> &'static str {
 pub(crate) fn keep(app: &mut SolveApp, d: &mut Dialog, params: Value) {
     let draft = &mut d.kept_measurements;
     draft.error.clear();
+    // Kept to go on being seen: it shows in the view from now on.
+    let mut params = params;
+    if let Some(params) = params.as_object_mut() {
+        params.insert("show_callout".into(), json!(true));
+    }
     match change(app, "measurement.add", params) {
         Ok(row) => {
             let name = row["name"].as_str().unwrap_or_default();
@@ -215,18 +234,42 @@ fn change(app: &mut SolveApp, command: &str, params: Value) -> Result<Value, Str
         // Only presentation changed. The in-flight answers are still useful.
         job.design = now.clone();
     }
-    if let Some(Measured { design, rows: Ok(rows) }) = &mut kept.measured
+    if let Some(Measured { design, rows: Ok(rows), drawings }) = &mut kept.measured
         && *design == before
     {
         if let Some(id) = id_of(&reply) {
             kept.lit = None;
             rows.insert(id, reply.clone());
+            drawings.remove(&id);
         } else if let Some(id) = deleted {
             rows.remove(&id);
+            drawings.remove(&id);
         }
         *design = now;
+        draw_shown(app);
     }
     Ok(reply)
+}
+
+/// Work out the drawings still missing of the measured ones shown: of one that shows since it was
+/// measured. A click's worth of work.
+fn draw_shown(app: &mut SolveApp) {
+    let Some(Measured { rows: Ok(rows), drawings, .. }) = &mut app.kept_measurements.measured else { return };
+    for kept in app.session.doc.measurements.iter().filter(|m| m.show_callout) {
+        if !drawings.contains_key(&kept.id)
+            && let Some(row) = rows.get(&kept.id)
+        {
+            drawings.insert(kept.id, drawing_of(&app.session, row));
+        }
+    }
+}
+
+/// Show a kept measurement in the view, or hide it where it shows. It keeps its place.
+pub(crate) fn toggle_shown(app: &mut SolveApp, id: ObjectId) {
+    let Some(shown) = app.session.doc.measurements.iter().find(|m| m.id == id).map(|m| m.show_callout) else { return };
+    if let Err(e) = change(app, "measurement.callout", json!({"measurement": id, "visible": !shown})) {
+        app.set_localized_status(e, true);
+    }
 }
 
 /// Keep the highlight out of the model selection, where Delete could act on the measured parts.
@@ -259,7 +302,9 @@ fn update_light(app: &mut SolveApp) -> bool {
 }
 
 fn visible(app: &SolveApp) -> bool {
-    app.session.doc.measurements.iter().take(MAX_MEASUREMENTS).any(|m| m.show_callout) && crate::sketch_view::active_sketch(app).is_none()
+    app.session.doc.measurements.iter().take(MAX_MEASUREMENTS).any(|m| m.show_callout)
+        && !app.session.folder_hidden(MEASUREMENTS_FOLDER)
+        && crate::sketch_view::active_sketch(app).is_none()
 }
 
 /// The lists, clipboard and callouts all use the same snapshot. A pending rebuild
@@ -361,18 +406,20 @@ fn measure(app: &mut SolveApp) -> bool {
             reply => {
                 // One that was stopped says nothing, even where an undo brought its design back.
                 if job.design.matches(&app.session) && !job.progress.is_cancelled() {
-                    let rows = match reply {
-                        Ok(reply) => reply.map(by_id),
-                        Err(_) => Err(tr!("measure.kept_failed").to_owned()),
+                    let (rows, drawings) = match reply {
+                        Ok(Ok((rows, drawings))) => (Ok(rows), drawings),
+                        Ok(Err(why)) => (Err(why), HashMap::new()),
+                        Err(_) => (Err(tr!("measure.kept_failed").to_owned()), HashMap::new()),
                     };
                     kept.lit = None;
-                    kept.measured = Some(Measured { design: job.design.clone(), rows });
+                    kept.measured = Some(Measured { design: job.design.clone(), rows, drawings });
                 }
             }
         }
         kept.job = None;
     }
     if kept.measured.as_ref().is_some_and(|m| m.design.matches(&app.session)) {
+        draw_shown(app);
         return false;
     }
     start(app, Design::shown(&app.session));
@@ -397,11 +444,20 @@ fn start(app: &mut SolveApp, design: Design) {
     let (tx, reply) = std::sync::mpsc::channel();
     #[cfg(test)]
     let held = app.kept_measurements.held.clone();
+    #[cfg(test)]
+    {
+        app.kept_measurements.runs += 1;
+    }
     let measure = move || {
-        let list = solidcraft_engine::doc::progress::watch(watched, || copy.execute("measurement.list", &json!({})));
+        let list = solidcraft_engine::doc::progress::watch(watched, || {
+            let rows = by_id(copy.execute("measurement.list", &json!({})).map_err(|e| e.to_string())?);
+            let shown = copy.doc.measurements.iter().filter(|m| m.show_callout).take_while(|_| !solidcraft_engine::doc::progress::cancelled());
+            let drawings = shown.filter_map(|m| Some((m.id, drawing_of(&copy, rows.get(&m.id)?)))).collect();
+            Ok((rows, drawings))
+        });
         #[cfg(test)]
         drop(held.lock());
-        let _ = tx.send(list.map_err(|e| e.to_string()));
+        let _ = tx.send(list);
     };
     #[cfg(not(target_arch = "wasm32"))]
     let started = std::thread::Builder::new().name("kept measurements".into()).spawn(measure).is_ok();
@@ -414,13 +470,18 @@ fn start(app: &mut SolveApp, design: Design) {
         app.kept_measurements.job = Some(Job { design, progress, reply });
     } else {
         app.kept_measurements.lit = None;
-        app.kept_measurements.measured = Some(Measured { design, rows: Err(tr!("measure.kept_failed").to_owned()) });
+        app.kept_measurements.measured = Some(Measured { design, rows: Err(tr!("measure.kept_failed").to_owned()), drawings: HashMap::new() });
     }
 }
 
 /// A measured row's value in the design's units, marked where it was read off the display mesh, or
 /// where the measurement stands: only one that was found and measured has a number.
 fn value_text(app: &SolveApp, row: &Value) -> String {
+    signed_text(app, row, "")
+}
+
+/// [`value_text`] with `sign`, such as a diameter's, before the number.
+fn signed_text(app: &SolveApp, row: &Value, sign: &str) -> String {
     let number = |key: &str| row[key].as_f64();
     let value = match row["state"].as_str() {
         Some("ok") => number("mm")
@@ -432,7 +493,7 @@ fn value_text(app: &SolveApp, row: &Value) -> String {
         Some("lost") => return tr!("measure.kept_lost").to_owned(),
         _ => None,
     };
-    match value {
+    match value.map(|value| format!("{sign}{value}")) {
         Some(value) if row["exact"].as_bool() == Some(false) => tr!("measure.kept_about", value = &value),
         Some(value) => value,
         None => tr!("measure.kept_unmeasured").to_owned(),
@@ -450,6 +511,31 @@ pub(crate) fn table(app: &SolveApp) -> Option<String> {
         lines.push(format!("{}\t{name}\t{}", kept.id, value_text(app, row)));
     }
     Some(lines.join("\n"))
+}
+
+/// The value of an item that a kept one is; `None` for a distance and a volume.
+fn reading_of(value: &str) -> Option<Reading> {
+    Some(match value {
+        "diameter" => Reading::Diameter,
+        "radius" => Reading::Radius,
+        "length" => Reading::Length,
+        "angle" => Reading::Angle,
+        "area" => Reading::Area,
+        _ => return None,
+    })
+}
+
+/// How a measured row is drawn in the view: as Measure draws the same value (#44972). `None` for
+/// one that could not be measured, and for a volume.
+fn drawing_of(session: &Session, row: &Value) -> Option<MeasureDrawing> {
+    if row["state"] != "ok" {
+        return None;
+    }
+    let end = |key: &str| crate::dialogs::vec3_of(&row[key]);
+    if let (Some(from), Some(to)) = (end("from"), end("to")) {
+        return Some(MeasureDrawing::Span { from, to });
+    }
+    session.measure_drawing(&measured_items(row), reading_of(row["value"].as_str()?)?)
 }
 
 /// Only project the points supplied by the current reading. The stored pick is
@@ -486,7 +572,7 @@ pub(crate) fn cancel_drag(ctx: &egui::Context) -> bool {
 
 /// Drag in view coordinates. Preview only until release, so a drag is one undo.
 /// The grab belongs to this document, revision, tile and measurement.
-fn place(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Option<[f32; 2]> {
+fn place_label(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Option<[f32; 2]> {
     let r = crate::motion::handle(ui, *rect, id, egui::Sense::click_and_drag());
     if r.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -513,9 +599,34 @@ fn place(ui: &egui::Ui, id: egui::Id, travel: Rect, rect: &mut Rect) -> Option<[
     })
 }
 
-/// Unplaced callouts fill columns beside the part. Placed ones stay in the
-/// same part of the view when it is resized. Moving the camera only projects
-/// the current points again, never touching the measurement worker.
+/// Whether a label shown in this view lies at `p`: what is under it is not what the pointer means.
+pub(crate) fn label_at(app: &SolveApp, p: Pos2) -> bool {
+    let tile = app.viewport.tile;
+    visible(app) && app.kept_measurements.places.iter().any(|((of, _), rect)| *of == tile && rect.contains(p))
+}
+
+/// `rect` moved down until it covers none of `taken`, within `travel` for its corner; where it was
+/// when there is no room below.
+fn clear_of(taken: &[Rect], rect: Rect, travel: Rect) -> Rect {
+    let mut clear = rect;
+    // Each step goes below one more of them.
+    for _ in 0..=taken.len() {
+        let Some(under) = taken.iter().filter(|other| other.shrink(0.5).intersects(clear)).map(|other| other.bottom()).reduce(f32::max) else {
+            return clear;
+        };
+        clear = Rect::from_min_size(egui::pos2(clear.left(), under + 2.0), clear.size());
+        if clear.top() > travel.bottom() {
+            break;
+        }
+    }
+    rect
+}
+
+/// Each kept measurement shown is drawn as what it measures, its label beside it as in Measure
+/// (#44972). One without a drawing (being measured, gone, a volume) keeps its label alone: where
+/// it was, or in a column beside the part. Placed labels stay in the same part of the view when it
+/// is resized. Moving the camera only projects the current points again, never touching the
+/// measurement worker.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     if !visible(app) {
         return;
@@ -526,14 +637,18 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
     }
     let t = solidcraft_theme::Tokens::get();
     let model = measured_design(&app.session);
-    let mut corner = bounds.lerp_inside([0.82, 0.12]);
-    let mut width = 0.0_f32;
-    let mut moved = None;
     let measured = current(app);
+    // Every drawing first: no line runs over a label.
+    let mut labels = Vec::new();
     for kept in app.session.doc.measurements.iter().take(MAX_MEASUREMENTS).filter(|m| m.show_callout) {
         let row = measured.and_then(|m| m.rows.as_ref().ok()?.get(&kept.id));
+        let sign = match reading_of(&kept.value) {
+            Some(Reading::Diameter) => DIAMETER_SIGN,
+            Some(Reading::Radius) => "R",
+            _ => "",
+        };
         let reading = match (measured, row) {
-            (_, Some(row)) => value_text(app, row),
+            (_, Some(row)) => signed_text(app, row, sign),
             (None, _) => tr!("measure.kept_updating").to_owned(),
             _ => tr!("measure.kept_unmeasured").to_owned(),
         };
@@ -541,28 +656,62 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         let wrap = crate::viewport::NOTE_WRAP_WIDTH.min((bounds.width() - 12.0).max(1.0));
         let galley = painter.layout(text, egui::FontId::proportional(t.font_small), t.text, wrap);
         let size = galley.size() + vec2(12.0, 8.0);
+        let drawing = measured.and_then(|m| m.drawings.get(&kept.id)?.as_ref());
+        let place = drawing.and_then(|drawing| measure_drawing::paint(painter, proj, drawing, size)).filter(|place| bounds.contains(place.at));
+        labels.push((kept, row, galley, size, place));
+    }
+    let mut corner = bounds.lerp_inside([0.82, 0.12]);
+    let mut width = 0.0_f32;
+    let mut moved = None;
+    let mut taken: Vec<Rect> = match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Measure { labels, .. }) => labels.places().collect(),
+        _ => Vec::new(),
+    };
+    let tile = app.viewport.tile;
+    let mut places = HashMap::new();
+    for (kept, row, galley, size, place) in labels {
         let travel = Rect::from_min_max(bounds.min, (bounds.max - size).max(bounds.min));
-        // Reserve the original slot even after a drag so its neighbour
-        // does not jump under the pointer when the button is released.
-        let mut slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
-        if slot.bottom() > bounds.bottom() {
-            corner = egui::pos2(corner.x - width - 6.0, bounds.top());
-            slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
-            width = 0.0;
-        }
-        width = width.max(slot.width());
-        corner = slot.right_bottom() + vec2(0.0, 4.0);
-        let min = kept.callout_position.map_or(slot.min, |at| travel.lerp_inside(at));
+        let own = match (&place, measured, app.kept_measurements.places.get(&(tile, kept.id))) {
+            (Some(place), ..) => {
+                clear_of(&taken, crate::canvas::label_in_sight(app, proj, Rect::from_min_size(travel.clamp(place.beside.min), size)), travel).min
+            }
+            (None, None, Some(before)) => before.min,
+            _ => {
+                let mut slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
+                if slot.bottom() > bounds.bottom() {
+                    corner = egui::pos2(corner.x - width - 6.0, bounds.top());
+                    slot = egui::Align2::RIGHT_TOP.anchor_size(corner, size);
+                    width = 0.0;
+                }
+                width = width.max(slot.width());
+                corner = slot.right_bottom() + vec2(0.0, 4.0);
+                slot.min
+            }
+        };
+        let min = kept.callout_position.map_or(own, |at| travel.lerp_inside(at));
         let mut rect = Rect::from_min_size(travel.clamp(min), size);
+        // Its own place stays reserved while it is dragged, so no other label jumps there.
+        taken.push(Rect::from_min_size(own, size));
         let id = egui::Id::unique(("kept_callout", &model, app.viewport.tile, kept.id));
-        if let Some(position) = place(ui, id, travel, &mut rect) {
+        if let Some(position) = place_label(ui, id, travel, &mut rect) {
             moved = Some((kept.id, position));
         }
+        places.insert((tile, kept.id), rect);
         crate::scenario::publish_target(&format!("measure:callout:{}", kept.id), rect);
-        let leader = row.and_then(|r| anchor(r, proj)).map(|at| [at, rect.clamp(at)]);
         let outline = egui::Stroke::new(1.0, t.accent);
+        let leader = match &place {
+            Some(place) => {
+                if place.leads || rect.min != place.beside.min {
+                    painter.line_segment([place.at, rect.clamp(place.at)], egui::Stroke::new(1.0, t.manipulator));
+                }
+                None
+            }
+            None => row.and_then(|r| anchor(r, proj)).map(|at| [at, rect.clamp(at)]),
+        };
         crate::viewport::draw_callout(painter, rect, galley, (t.panel, t.text), outline, leader);
     }
+    app.kept_measurements.places.retain(|(of, _), _| *of != tile);
+    app.kept_measurements.places.extend(places);
     if let Some((id, position)) = moved {
         if let Err(e) = change(app, "measurement.callout", json!({"measurement": id, "visible": true, "position": position})) {
             app.set_localized_status(e, true);
@@ -703,13 +852,27 @@ pub(crate) fn browser_rows(
     }
     let key = FOLDER;
     let open = is_open(app, key, false);
+    // The folder's eye is its own: each measurement keeps its eye while the folder hides them all.
+    let folder_shown = !app.session.folder_hidden(MEASUREMENTS_FOLDER);
     let hit = node_row(
         rows,
         Spec { key, ..Default::default() },
-        Row { depth, fold: Some(open), handle: Some(key), icon: "folder", label: tr!("browser.measurements"), ..Default::default() },
+        Row {
+            depth,
+            fold: Some(open),
+            eye: Some(folder_shown),
+            handle: Some(key),
+            icon: "folder",
+            label: tr!("browser.measurements"),
+            dim: !folder_shown,
+            ..Default::default()
+        },
     );
     if hit.fold || hit.clicked {
         toggle(app, key, false);
+    }
+    if hit.eye {
+        crate::browser::toggle_folder(app, MEASUREMENTS_FOLDER);
     }
     if !is_open(app, key, false) {
         return None;
@@ -720,6 +883,7 @@ pub(crate) fn browser_rows(
     let selected = picked(app);
     let mut menu = None;
     let mut click = None;
+    let mut eye = None;
     let measured = current(app);
     for record in records(&doc.measurements, measured) {
         let kept = record.kept;
@@ -732,6 +896,7 @@ pub(crate) fn browser_rows(
             Spec { key: &key, item: record.unique, class: class::MEASUREMENT, ..Default::default() },
             Row {
                 depth: depth + 1,
+                eye: record.unique.then_some(kept.show_callout),
                 icon: "measure",
                 label: &kept.name,
                 name: true,
@@ -741,12 +906,15 @@ pub(crate) fn browser_rows(
                 selected: selected == Some(kept.id),
                 status: tip.as_ref().map(|_| Status::Warning),
                 status_tip: tip.as_ref(),
-                dim: !record.unique,
+                dim: !record.unique || !folder_shown || !kept.show_callout,
                 ..Default::default()
             },
         );
         if !record.unique {
             continue;
+        }
+        if hit.eye {
+            eye = Some(kept.id);
         }
         if hit.clicked {
             click = Some((kept.id, hit.double, hit.keyed));
@@ -754,6 +922,10 @@ pub(crate) fn browser_rows(
         if let Some(pos) = hit.secondary {
             menu = Some((pos, crate::context_menu::Target::Measurement { id: kept.id }));
         }
+    }
+    if let Some(id) = eye {
+        toggle_shown(app, id);
+        rows.ui().ctx().request_repaint();
     }
     if let Some((id, double, keyed)) = click
         && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, Kind::Measure { .. }))
@@ -924,6 +1096,8 @@ fn chosen_rows(
             draft.error =
                 change(app, "measurement.callout", json!({"measurement": kept.id, "visible": !kept.show_callout})).err().unwrap_or_default();
             chosen.name = (name != kept.name).then_some(name);
+            // The buttons below are left out of this frame: they are brought into view again.
+            chosen.shown = None;
             host.request_repaint();
             return;
         }
@@ -995,4 +1169,15 @@ pub(crate) fn chosen(h: &crate::scenario::Harness) -> Option<ObjectId> {
 #[cfg(test)]
 pub(crate) fn measuring(h: &crate::scenario::Harness) -> bool {
     h.app.kept_measurements.job.is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn runs(h: &crate::scenario::Harness) -> usize {
+    h.app.kept_measurements.runs
+}
+
+/// How the kept measurement `id` is drawn in the view.
+#[cfg(test)]
+pub(crate) fn drawing(h: &crate::scenario::Harness, id: ObjectId) -> Option<MeasureDrawing> {
+    current(&h.app)?.drawings.get(&id).cloned()?
 }

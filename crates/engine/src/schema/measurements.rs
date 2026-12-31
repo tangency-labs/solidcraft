@@ -74,6 +74,9 @@ pub struct MeasurementAddParams {
     /// The one or two things to measure.
     #[schemars(length(min = 1, max = 2))]
     pub items: Vec<MeasurementPick>,
+    /// Show it in the model view, as `measurement.callout` does. Default: false.
+    #[serde(default)]
+    pub show_callout: bool,
 }
 
 /// Measure every kept measurement in the design as it is shown now (takes nothing).

@@ -122,7 +122,9 @@ holes measure together: the gap between each neighbouring pair in order along th
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
+Press **Keep** next to a result in Measure to keep it with the design. It is drawn on the model with
+its name from then on, also with Measure closed. The eyes under **Measurements** in the Browser hide
+or show one or all of them. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that
 can't be measured any more says why and shows no number.

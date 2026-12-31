@@ -1083,6 +1083,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::NamedSelection { name } => crate::browser::named_selection_items(app, name),
         Target::Measurement { id } => vec![
             Item::action("ui.editMeasurement", tr!("cmd.measurement_edit"), "measure").with(json!({"measurement": id})),
+            Item::action("measurement.callout", "Show/Hide", "eye").with(json!({"measurement": id})),
             Item::action("measurement.delete", tr!("ui.delete"), "delete").with(json!({"measurement": id})),
         ],
         Target::ExplodedViews => crate::browser::exploded_views_items(app),

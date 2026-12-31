@@ -4,7 +4,7 @@ A distance, a diameter or another figure that the design remembers and measures 
 
 ## In the Measure window
 
-Every result in **Measure** that a design can keep has a **Keep** button: a pair's distance, centre distance, closest and farthest distance and angle, and each picked item's own diameter, radius, length, area or arc angle. A click keeps that value under a default name, such as `Distance 1`.
+Every result in **Measure** that a design can keep has a **Keep** button: a pair's distance, centre distance, closest and farthest distance and angle, and each picked item's own diameter, radius, length, area or arc angle. A click keeps that value under a default name, such as `Distance 1`, and shows it in the view from then on ([below](#in-the-view)).
 
 The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, a face or edge of a mesh body, or the cut face of a section, which goes with the section. Offsets in X, Y and Z, perimeters, the area inside several edges, slot sizes, second moments of area and positions are no kept values and have no button.
 
@@ -24,16 +24,23 @@ Open **Measurements** to see each saved name, quantity and current value or stat
 
 Double-click a row or press F2 to open its name and **Pick again** in Measure. With Measure closed, select a row and press Delete to remove just that measurement. Undo restores it. You can also edit or delete a measurement from its row menu. When both lists are closed, the selection and highlight clear and measurements stop updating until you open either list again.
 
+## In the view
+
+A kept measurement that shows is drawn as Measure draws the same value: a distance between its two ends, a diameter or a radius across the circle or the hole, a length beside the edge, an angle as an arc, an area on its face, with its name in front of the value. A volume has no such drawing and shows its label alone. It stays when Measure is closed. Drag the label to place it.
+
+The eye of a row under **Measurements** in the Browser hides or shows one, and the eye of the folder all of them: the folder gives back the ones that showed. Hiding keeps the measurement and the place of its label. Each is one undo step and is saved with the design. While a value is measured again, and when it is not there now or lost, there is no drawing, and the label says so in place of the number.
+
 ## Commands
 
 | Command | Does |
 |---|---|
-| `measurement.add` | keeps a measurement: `value`, one or two `items`, and a `name` (default: what it measures and a number, such as `Distance 1`) |
+| `measurement.add` | keeps a measurement: `value`, one or two `items`, and a `name` (default: what it measures and a number, such as `Distance 1`); `show_callout: true` shows it in the view |
 | `measurement.list` | measures every kept measurement in the design as it is shown now; it changes nothing and adds no undo step |
 | `measurement.edit` | renames a measurement, or picks what it measures again (`items`), under the same id |
+| `measurement.callout` | shows or hides one in the view (`visible`) and places its label (`position`) |
 | `measurement.delete` | takes one out of the design |
 
-Adding, editing and deleting are one undo step each. All four need no window and open no dialog, so they run the same from a script, MCP and the control channel:
+Adding, editing, showing, placing and deleting are one undo step each. `browser.visibility` with `tree_folders: ["c0/measurements"]` hides or shows them all. All need no window and open no dialog, so they run the same from a script, MCP and the control channel:
 
 ```json
 {"commands": [

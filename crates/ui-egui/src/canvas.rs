@@ -4154,6 +4154,11 @@ impl MeasureLabels {
         self.drawn.iter().chain(&self.gap_drawn).flatten().any(|r| r.contains(p))
     }
 
+    /// Where the labels were in the last frame, for what else is written in the view to stay clear.
+    pub(crate) fn places(&self) -> impl Iterator<Item = egui::Rect> {
+        self.drawn.iter().chain(&self.gap_drawn).flatten().copied()
+    }
+
     /// How far label `i` was dragged (zero: in its own place).
     pub(crate) fn offset(&self, i: usize) -> egui::Vec2 {
         let offset = if i < PAIR_LABELS { self.offset.get(i) } else { self.gap_offset.get(i - PAIR_LABELS) };
@@ -4241,13 +4246,18 @@ fn label_in_view(proj: &Proj, moved: egui::Rect) -> egui::Rect {
     egui::Rect::from_min_size(min, moved.size())
 }
 
-/// `label` inside the view, and beside the open window where it would be under it and there is room.
+/// `label` inside the view, and beside the open window or the Browser where it would be under one
+/// and there is room.
 pub(crate) fn label_in_sight(app: &SolveApp, proj: &Proj, label: egui::Rect) -> egui::Rect {
-    let label = label_in_view(proj, label);
-    let Some(window) = app.viewport.dialog_rect.filter(|window| window.intersects(label)) else { return label };
-    let beside =
-        [window.left() - 4.0 - label.width(), window.right() + 4.0].map(|x| egui::Rect::from_min_size(egui::pos2(x, label.top()), label.size()));
-    beside.into_iter().find(|label| label_in_view(proj, *label) == *label).unwrap_or(label)
+    let covers = app.viewport.dialog_rect.into_iter().chain(crate::shell::left_panels(app));
+    covers.fold(label_in_view(proj, label), |label, cover| {
+        if !cover.intersects(label) {
+            return label;
+        }
+        let beside =
+            [cover.left() - 4.0 - label.width(), cover.right() + 4.0].map(|x| egui::Rect::from_min_size(egui::pos2(x, label.top()), label.size()));
+        beside.into_iter().find(|label| label_in_view(proj, *label) == *label).unwrap_or(label)
+    })
 }
 
 /// The value of a measurement shown on the model: a line between the ends of the shown distance
