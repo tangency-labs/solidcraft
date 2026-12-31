@@ -268,6 +268,11 @@ pub struct DocumentUnitsResult {
     /// The unit-less parameters now written with the old unit, so the lengths that read them
     /// stay where they were. Empty when nothing needed it, or the units didn't change.
     pub kept: Vec<String>,
+    /// Model feature control frames that need attention now: the design's units give their
+    /// component another standard (ASME in inches and feet, ISO in any other), which refuses them.
+    /// They are kept. A component that has chosen its standard (`annotation.standard`) keeps it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs_attention: Vec<u64>,
     /// The lengths of features, each with its feature's name, that read otherwise in the new unit and that the old one
     /// could not be written into (`round(w)`), so their size may have changed; and the sketches with an equation curve
     /// whose plain numbers follow the unit. Absent when there is none.
@@ -1454,7 +1459,21 @@ pub struct BrowserOpacityParams {
     pub paths: Option<PlacementPaths>,
 }
 
-/// What `browser.opacity` returns.
+/// Draw bodies and placements see-through, or as opaque as their appearances say once all of them
+/// are see-through: the ones given, or the selection. The percentages are `browser.opacity`'s.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSeeThroughParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "OpacityBodies")]
+    pub bodies: Option<OpacityBodies>,
+    /// Exact placements, each by its occurrence ids: each with everything in it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PlacementPaths")]
+    pub paths: Option<PlacementPaths>,
+}
+
+/// What `browser.opacity` and `browser.see_through` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserOpacityResult {
     /// What was asked for.
