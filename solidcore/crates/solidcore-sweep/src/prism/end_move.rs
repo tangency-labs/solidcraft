@@ -2,9 +2,10 @@
 //! Not upstream.
 //!
 //! **When it is taken.** A caller asks after its general face move has refused. The kernel
-//! proves the body a uniform prism along the moved face's normal ([`measure::section`]): two
-//! flat caps square to that normal, and every other face a wall that runs straight along it
-//! between them. The moved faces are one cap or both, and the prism keeps a height. Anything
+//! proves the body a uniform prism along the moved face's normal ([`measure::section_simple`]):
+//! two flat caps square to that normal, and every other face a wall that runs straight along it
+//! between them. The section is one outline of lines and arcs, with or without holes of lines and
+//! arcs. The moved faces are one cap or both, and the prism keeps a height. Anything
 //! else is `None`.
 //!
 //! **What it makes.** The same section extruded between the new levels. No two surfaces are
@@ -19,10 +20,11 @@
 //! Deviations: none (no upstream counterpart). Recursion: none.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::TAU;
 
 use super::extrude::extrude_region;
 use super::measure::{self, PrismSection};
-use super::profile::height;
+use super::profile::{height, Seg2};
 use super::shell::{clone_propagated, edge_mid_point, frame_of, only_face, Place};
 use crate::geom::attribute::Behavior;
 use crate::geom::vector3d::Vec3;
@@ -74,7 +76,7 @@ fn route(
     let Some(frame) = frame_of(b, first)? else {
         return Ok(None);
     };
-    let Some(s) = measure::section(k, b, &frame) else {
+    let Some(mut s) = measure::section_simple(k, b, &frame) else {
         return Ok(None);
     };
     let segments: usize = s.region.loops().map(|lp| lp.segs.len()).sum();
@@ -83,6 +85,7 @@ fn route(
     }
     let tol = s.tolerance.max(b.tolerance());
     let place = Place { frame: &frame };
+    join_closed_circles(k, b, &mut s, &place, tol)?;
     let Some(old) = faces_in_order(k, b, &s, &place, (s.lo, s.hi), tol)? else {
         return Ok(None);
     };
@@ -126,6 +129,47 @@ fn route(
         return Ok(None);
     }
     Ok(Some(made))
+}
+
+/// Makes each circle of the section `s` that is one closed edge of `b` one segment again: the
+/// section reads such an edge as two halves, which lie on one wall. A circle of two edges has a
+/// wall for each and keeps its halves.
+fn join_closed_circles(
+    k: &Kernel,
+    b: &mut Brep,
+    s: &mut PrismSection,
+    place: &Place<'_>,
+    tol: f64,
+) -> crate::Result<()> {
+    let mid = (s.lo + s.hi) / 2.0;
+    for lp in std::iter::once(&mut s.region.outer).chain(&mut s.region.holes) {
+        let &[first @ Seg2::Arc {
+            center,
+            radius,
+            start,
+            sweep,
+        }, second @ Seg2::Arc {
+            center: c,
+            radius: r,
+            ..
+        }] = lp.segs.as_slice()
+        else {
+            continue;
+        };
+        if c != center || r != radius {
+            continue;
+        }
+        let wall = only_face(k, b, place.at(first.point_at(0.5), mid), tol)?;
+        if wall.is_some() && wall == only_face(k, b, place.at(second.point_at(0.5), mid), tol)? {
+            lp.segs = vec![Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep: TAU.copysign(sweep),
+            }];
+        }
+    }
+    Ok(())
 }
 
 /// The faces of the prism `b` between `levels`: a wall for each section segment, in the section's
