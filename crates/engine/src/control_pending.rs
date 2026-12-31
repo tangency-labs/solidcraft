@@ -62,6 +62,7 @@ pub fn command_reads_only(id: &str) -> bool {
         || id.ends_with(".list")
         || id == "document.revision"
         || id == "view.status_items"
+        || id == "view.camera"
         || matches!(
             id,
             "doc.info"
@@ -77,6 +78,8 @@ pub fn command_reads_only(id: &str) -> bool {
                 | "render.settings.get"
                 | "file.slicers"
                 | "file.apps"
+                | "tolerance.study.evaluate"
+                | "tolerance.study.simulate"
                 | "timeline.inspect_pick"
         )
 }
@@ -86,6 +89,8 @@ pub fn command_reads_only(id: &str) -> bool {
 /// only answers with its contents. `file.locks` lists lock files, and deletes the stale ones only
 /// when `prune_stale` is true: a write of files, never a change to the design. `motion.simulate`,
 /// `motion.load_case` and `motion.motor_check` given an `output_path` write their result there.
+/// `inspect.parameter_variants` only compares, unless it is given an `export`: then it writes the
+/// selected variant's mesh files.
 pub fn command_effect(id: &str, params: &Value) -> Effect {
     let id = crate::find_command(id).map_or(id, |c| c.id);
     if id == "file.locks" {
@@ -100,6 +105,9 @@ pub fn command_effect(id: &str, params: &Value) -> Effect {
     }
     let exports = id.split('.').skip(1).any(|part| part.starts_with("export"));
     let given = |key: &str| params.get(key).is_some_and(|p| !p.is_null());
+    if id == "inspect.parameter_variants" && given("export") {
+        return Effect::WritesFile;
+    }
     if FILE_COMMANDS.contains(&id) || (exports && given("path")) || (OUTPUT_PATH_COMMANDS.contains(&id) && given("output_path")) {
         Effect::WritesFile
     } else if command_reads_only(id) || exports {
@@ -178,6 +186,7 @@ mod tests {
             ("engine.execute", json!({"command": "component.links", "params": {}})),
             ("engine.execute", json!({"command": "pointcloud.deviation", "params": {"mesh": "Scan", "body": "Box"}})),
             ("engine.execute", json!({"command": "parameters.export", "params": {"format": "csv"}})),
+            ("engine.execute", json!({"command": "tolerance.study.evaluate"})),
             ("engine.execute", json!({"command": "file.export_parts", "params": {"folder": "/tmp/parts", "dry_run": true}})),
         ] {
             assert!(reads_only(m, &p), "{m} {p}");
@@ -185,6 +194,8 @@ mod tests {
         }
         for (m, p) in [
             ("engine.execute", json!({"command": "solid.fillet"})),
+            // Evaluating a study reads; a command that saves one would not.
+            ("engine.execute", json!({"command": "tolerance.study.create"})),
             ("engine.execute", json!({})),
             ("engine.batch", json!({"commands": []})),
             ("ui.click", json!({"x": 1, "y": 2})),
