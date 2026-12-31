@@ -449,6 +449,38 @@ impl WireConstraintKind {
         }
     }
 
+    /// The fit points it names by their index, for a curve whose points are numbered anew. The
+    /// curves it names whole, or by an end of their own, are not in it.
+    pub(crate) fn named_points_mut(&mut self) -> Vec<&mut WirePoint> {
+        match self {
+            WireConstraintKind::Coincident { a, b }
+            | WireConstraintKind::Symmetric { a, b, .. }
+            | WireConstraintKind::Distance { a, b, .. }
+            | WireConstraintKind::AxisDistance { a, b, .. } => vec![a, b],
+            WireConstraintKind::PointOnLine { p, .. }
+            | WireConstraintKind::Midpoint { p, .. }
+            | WireConstraintKind::Fix { p, .. }
+            | WireConstraintKind::OnPlane { p, .. }
+            | WireConstraintKind::PlaneDistance { p, .. }
+            | WireConstraintKind::PointOnCurve { p, .. } => vec![p],
+            WireConstraintKind::AlongAxis { .. }
+            | WireConstraintKind::Angle { .. }
+            | WireConstraintKind::Radius { .. }
+            | WireConstraintKind::Diameter { .. }
+            | WireConstraintKind::ArcLength { .. }
+            | WireConstraintKind::Parallel { .. }
+            | WireConstraintKind::Perpendicular { .. }
+            | WireConstraintKind::Collinear { .. }
+            | WireConstraintKind::Equal { .. }
+            | WireConstraintKind::Tangent { .. }
+            | WireConstraintKind::ParallelToPlane { .. }
+            | WireConstraintKind::PerpendicularToPlane { .. }
+            | WireConstraintKind::PlaneAngle { .. }
+            | WireConstraintKind::TangentCurve { .. }
+            | WireConstraintKind::TangentToPlane { .. } => Vec::new(),
+        }
+    }
+
     /// The model plane it is held to, if any.
     pub fn model_plane(&self) -> Option<&ModelPlane> {
         self.plane().and_then(PlaneOf::model)

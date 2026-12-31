@@ -351,13 +351,29 @@ impl Sketch {
 
     /// Give a 3D equation curve new points (its formulas were edited), keeping its id: the drawn
     /// curve's fit points are replaced (however many the new formulas need) and its polyline is
-    /// made from them again.
+    /// made from them again. What a 3D constraint joins to its start or end stays joined there,
+    /// as on a plane equation curve ([`Sketch::replace_equation_curve`]); with another number of
+    /// points, the ones in between are made again and the constraints on the old ones go (#45626).
     pub fn replace_equation_wire(&mut self, wire: &str, at: &[Vec3], mut equation: EquationCurve) -> Result<()> {
         let index = self.wire_index(wire).ok_or_else(|| SketchError::Invalid("unknown 3D curve".into()))?;
-        if self.wires.get(index).is_none_or(|w| w.link.is_some()) {
+        let Some(count) = self.wires.get(index).filter(|w| w.link.is_none()).map(|w| w.fit.len()) else {
             return Err(SketchError::Invalid("a linked 3D curve is not an equation curve".into()));
-        }
+        };
         self.set_equation_wire_fit(index, at)?;
+        if count != at.len() {
+            // A 3D constraint names a fit point by its index, and the end has another one now.
+            let (old_end, end) = (count.saturating_sub(1), at.len().saturating_sub(1));
+            self.wire_constraints.retain_mut(|c| {
+                c.kind.named_points_mut().into_iter().filter(|p| p.wire == wire).all(|p| match p.index {
+                    0 => true,
+                    i if i == old_end => {
+                        p.index = end;
+                        true
+                    }
+                    _ => false,
+                })
+            });
+        }
         equation.curve = wire.to_string();
         self.equations.retain(|e| e.curve != wire);
         self.equations.push(equation);

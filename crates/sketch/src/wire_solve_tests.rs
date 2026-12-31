@@ -130,6 +130,52 @@ fn conflicting_constraints_fail_name_the_conflict_and_move_nothing() {
     assert_eq!(sk.wires, before);
 }
 
+/// The formulas of a 3D equation curve edited, so it has another number of points (#45626): the
+/// line joined to its end stays on its end and the one joined to its start on its start, for more
+/// points and for fewer. A constraint on a point in between, which is made again, goes; it does
+/// not pass to the end that has its number now. With as many points as before it stays.
+#[test]
+fn a_3d_equation_curve_with_another_number_of_points_keeps_what_is_joined_to_its_ends() {
+    let equation = || crate::EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "0".into(),
+        z: Some("0".into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.01,
+        variable_unit: crate::VariableUnit::Number,
+        radians_trig: false,
+        units: None,
+        coordinates: crate::Coordinates::Cartesian,
+    };
+    // Points 10 mm apart along X, `n` of them.
+    let along_x = |n: usize| (0..n).map(|i| v(10.0 * i as f64, 0.0, 0.0)).collect::<Vec<_>>();
+    for (n, middle_kept) in [(9, false), (3, false), (5, true)] {
+        let mut sk = Sketch::new();
+        let c = sk.add_equation_wire(&along_x(5), equation()).unwrap();
+        let first = line(&mut sk, v(0.0, 0.0, 0.0), v(0.0, 30.0, 0.0));
+        let last = line(&mut sk, v(40.0, 0.0, 0.0), v(40.0, 30.0, 0.0));
+        let middle = line(&mut sk, v(20.0, 0.0, 0.0), v(20.0, 30.0, 0.0));
+        let mut joints = Vec::new();
+        for (l, index) in [(&first, 0), (&last, 4), (&middle, 2)] {
+            let (a, b) = (WirePoint { wire: l.clone(), index: 0 }, WirePoint { wire: c.clone(), index });
+            joints.push(sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap());
+        }
+        if !middle_kept {
+            joints.pop();
+        }
+        sk.replace_equation_wire(&c, &along_x(n), equation()).unwrap();
+        assert_eq!(sk.wire_constraints.iter().map(|k| k.id.clone()).collect::<Vec<_>>(), joints, "{n} points");
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{n} points: {rep:?}");
+        assert_eq!(sk.wires[sk.wire_index(&c).unwrap()].fit, along_x(n));
+        assert_eq!(at(&sk, &format!("{first}.start")), v(0.0, 0.0, 0.0));
+        assert_eq!(at(&sk, &format!("{last}.start")), v(10.0 * (n - 1) as f64, 0.0, 0.0), "{n} points");
+        assert_eq!(at(&sk, &format!("{middle}.start")), v(20.0, 0.0, 0.0));
+    }
+}
+
 #[test]
 fn a_held_point_stays_where_it_was_put_and_the_rest_follows() {
     // Two joined lines; dragging the free end of the second one keeps the joint and the first
