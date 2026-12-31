@@ -14,6 +14,8 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::doc::{apply_point, apply_vector};
+use solidcraft_engine::geom::Vec3Geom as _;
 use solidcraft_engine::sketch::LinkSource;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::form::registration::{Input, Registration, Route, Visit};
@@ -149,23 +151,26 @@ pub fn command(app: &SolveApp, o: &DraftCurveOpts, inputs: &[SelInput]) -> Resul
 }
 
 /// The dialog's values and picks for the curves `link` whose stored source is `source`: its faces
-/// picked again where they are stored, its direction as the axis it runs along or kept as it is.
-/// `None` when `source` is no draft angle curve.
+/// picked again where they are shown, its direction as the axis it runs along or kept as it is. The
+/// link has both in the frame of its sketch's component, the dialog in the world. `None` when `source` is no draft angle curve.
 pub fn for_link(app: &SolveApp, link: &str, source: &LinkSource) -> Option<(DraftCurveOpts, Vec<SelInput>)> {
     let LinkSource::DraftCurve { body, faces, pull, angle } = source else { return None };
     let only = (!body.is_empty()).then_some(body.as_str());
-    let axis = [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == *pull || -*a == *pull);
+    let frame = solidcraft_engine::frames::sketch_frame(&app.session);
+    let pull = apply_vector(&frame, *pull);
+    // (within rounding: a turn takes an axis to one whose zeros are not quite 0)
+    let axis = [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| (*a - pull).len().min((*a + pull).len()) < 1e-12);
     let mut ins = inputs();
     if let Some(input) = ins.get_mut(PICKED_FACES) {
-        input.items = faces.iter().filter_map(|at| crate::dialogs::face_sel_on(&app.session, only, *at)).collect();
+        input.items = faces.iter().filter_map(|at| crate::dialogs::face_sel_on(&app.session, only, apply_point(&frame, *at))).collect();
     }
     if let Some(input) = ins.get_mut(PULL) {
         input.items = axis.iter().map(|(name, _)| Sel::Axis { name: (*name).into(), feature: None }).collect();
     }
     let o = DraftCurveOpts {
         angle: format!("{angle} deg"),
-        flip: axis.is_some_and(|(_, a)| a != *pull),
-        pull: axis.is_none().then_some(*pull),
+        flip: axis.is_some_and(|(_, a)| a.dot(pull) < 0.0),
+        pull: axis.is_none().then_some(pull),
         link: Some(link.to_string()),
     };
     Some((o, ins))

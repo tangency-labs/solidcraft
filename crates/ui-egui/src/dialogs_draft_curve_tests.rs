@@ -6,6 +6,7 @@
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::LinkSource;
 
 use super::*;
@@ -151,6 +152,86 @@ fn the_pull_direction_is_picked() {
     assert!(ins[PULL].items.is_empty());
     let (_, p) = command(&h.app, &o, &ins).unwrap();
     assert_eq!((&p["pull"], &p["angle"], &p["link"]), (&json!([1.0, 0.0, 1.0]), &json!(12.5), &json!("l")));
+}
+
+/// A sketch of a part that has been moved, and of one that has been turned by 90 degrees too: the dialog
+/// reopens with the faces where they are shown and the direction the world has them in, and OK
+/// without a change leaves faces, pull and curve as they were, to the last digit.
+#[test]
+fn an_edit_in_a_moved_or_turned_part_changes_nothing_by_itself() {
+    for turned in [false, true] {
+        for (pull, axis, flip) in [
+            (json!([0, 0, 1]), Some("Z"), false),
+            (json!([0, 0, -1]), Some("Z"), true),
+            (json!([0, 1, 0]), Some("Y"), false),
+            (json!([0.6, 0, 0.8]), None, false),
+        ] {
+            let mut h = Harness::new();
+            let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+            run(&mut h, "component.create", json!({"name": "Part", "parent": "root", "grounded": true}));
+            let doc = &h.app.session.doc;
+            let part = doc.occurrence_of(doc.find_component("Part").unwrap()).unwrap().id;
+            run(&mut h, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+            let mut to = json!({"occurrence": part, "translate": [100, 0, 20], "move_grounded": true});
+            if turned {
+                to["axis"] = json!([1, 0, 0]);
+                to["angle"] = json!("90 deg");
+            }
+            run(&mut h, "occurrence.move", to);
+            run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+            // (100 + 8, 0, 20 + 6) is on the ball as it is shown.
+            run(&mut h, COMMAND, json!({"faces": [[108, 0, 26]], "body": "Ball", "pull": pull, "angle": 30}));
+            h.settle();
+            let points = |h: &Harness| {
+                let st = h.app.session.model.state();
+                st.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.wires[0].pts.clone()
+            };
+            let (before, curve) = (links(&h), points(&h));
+            assert!(edit(&mut h.app, &before[0].0));
+            h.settle();
+            let case = format!("turned {turned}, pull {pull}");
+            let o = opts_mut(&mut h).clone();
+            assert_eq!((o.flip, o.pull.is_none()), (flip, axis.is_some()), "{case}");
+            let ins = &h.app.dialog.as_ref().unwrap().inputs;
+            let [Sel::Face { body, point, .. }] = ins[PICKED_FACES].items.as_slice() else { panic!("{case}: no face") };
+            assert!(body == "Ball" && point.dist(Vec3::new(108.0, 0.0, 26.0)) < 1e-9, "{case}: {body} {point:?}");
+            match (ins[PULL].items.as_slice(), axis) {
+                ([Sel::Axis { name, .. }], Some(axis)) => assert_eq!(name, axis, "{case}"),
+                ([], None) => {}
+                (items, _) => panic!("{case}: {items:?}"),
+            }
+            let along = sent(&h)["pull"].clone();
+            for i in 0..3 {
+                assert!((along[i].as_f64().unwrap() - pull[i].as_f64().unwrap()).abs() < 1e-12, "{case}: {along}");
+            }
+            ok(&mut h);
+            assert_eq!(links(&h), before, "{case}");
+            assert_eq!(points(&h), curve, "{case}");
+        }
+    }
+}
+
+/// The tool started again after an edit has the angle of that edit, not the direction stored on the
+/// curve that was edited: with no pull picked it asks for one.
+#[test]
+fn a_new_start_has_no_direction_of_an_edited_curve() {
+    let mut h = ball();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run(COMMAND, json!({"faces": [[10, 0, 0]], "body": "Ball", "pull": [0.6, 0, 0.8], "angle": 12})).unwrap();
+    let link = links(&h)[0].0.clone();
+    assert!(edit(&mut h.app, &link));
+    h.settle();
+    assert!(opts_mut(&mut h).pull.is_some());
+    ok(&mut h);
+    h.app.start(COMMAND);
+    h.settle();
+    let o = opts_mut(&mut h).clone();
+    assert_eq!((o.angle.as_str(), o.pull, o.link), ("12 deg", None, None));
+    let on_ball = face(&h, "Ball", Vec3::new(10.0, 0.0, 0.0));
+    pick(&mut h, PICKED_FACES, vec![on_ball]);
+    assert!(is_z(&sent(&h)["pull"], 1.0));
+    pick(&mut h, PULL, Vec::new());
+    assert_eq!(refusal(&h), tr!("ui.draft_curve_pick_pull").to_string());
 }
 
 /// A refusal keeps the dialog open with the reason and the sketch as it was: a flat top never has

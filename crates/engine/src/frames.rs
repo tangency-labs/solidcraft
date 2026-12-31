@@ -107,6 +107,9 @@ enum K {
     /// turned into that sketch's component frame, as its `Here` points go. A direction by name
     /// (`u`, `v`, `sketch`, `curve`) stays as it is.
     HereDir,
+    /// A world direction for the sketch being made or edited (a draft angle curve's pull): X, Y, Z or
+    /// `[x, y, z]`, the world's Z when none is given, turned into that sketch's component frame.
+    HereAxis,
 }
 
 use K::*;
@@ -313,8 +316,8 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sketch.project" | "sketch.intersect" | "sketch.include_3d" | "sketch.repair_link" => &[("refs", Here), ("ref", Here)],
         "sketch.project_to_surface" => &[("face", Here), ("faces", Here), ("direction", HereDir)],
         "sketch.isoparametric_curve" => &[("face", Here), ("direction", HereDir)],
+        "sketch.draft_curve" => &[("faces", Here), ("pull", HereAxis)],
         // A helix's face and its start and end points (`{point}`; an `{angle}` stays as it is).
-        "sketch.draft_curve" => &[("faces", Here), ("pull", HereDir)],
         "sketch.helix" => &[("face", Here), ("start", Here), ("end", Here)],
         "sketch.intersection_curve" => &[("a", Here), ("b", Here)],
         "surface.offset_curve" => &[("face", Here), ("from", Here)],
@@ -383,10 +386,16 @@ struct Frames {
 }
 
 fn frames(s: &Session) -> Frames {
-    let sketch_comp = s.active_sketch.and_then(|id| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
-    let active = s.active_component_frame();
-    let sketch = if sketch_comp == s.active_component { active } else { s.placed_document().component_transform(sketch_comp) };
-    Frames { bodies: std::cell::OnceCell::new(), active, sketch }
+    Frames { bodies: std::cell::OnceCell::new(), active: s.active_component_frame(), sketch: sketch_frame(s) }
+}
+
+/// The frame the sketch being edited keeps the points and directions of its links in: that of its
+/// component where the design shows it, else the active component's.
+pub fn sketch_frame(s: &Session) -> Mat {
+    match s.active_sketch.and_then(|id| s.doc.feature(id)).map(|f| f.component) {
+        Some(component) if component != s.active_component => s.placed_document().component_transform(component),
+        _ => s.active_component_frame(),
+    }
 }
 
 impl Frames {
@@ -2639,7 +2648,8 @@ fn map_local_with_input(
     // Picks first: their frame turns the directions.
     for pass in [true, false] {
         for (k, kind) in keys {
-            let Some(v) = obj.get(*k) else { continue };
+            let missing = Value::Null;
+            let Some(v) = obj.get(*k).or_else(|| matches!(kind, HereAxis).then_some(&missing)) else { continue };
             // Exact face capture retains world coordinates and occurrence identity (#27739).
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
@@ -2690,6 +2700,12 @@ fn map_local_with_input(
                 HereDir => {
                     let frame = m.f.sketch;
                     m.local_dir(&frame, v)
+                }
+                // One that is no direction stays, for the command to refuse.
+                HereAxis => {
+                    let frame = m.f.sketch;
+                    let d = if v.is_null() { Ok(Vec3::Z) } else { crate::cmd::axis_dir_form(v) };
+                    d.ok().and_then(|d| m.local_dir(&frame, &pt(d)))
                 }
                 Dir => m.dir(v),
                 // An axis holding expressions (#18822), as `[x, y, z]` or `{x, y, z}`, turns with

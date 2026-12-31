@@ -6,6 +6,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
+use solidcraft_geom::Vec3Geom as _;
 use solidcraft_kernel::FaceDraft;
 use solidcraft_sketch::{LinkKind, LinkSource};
 
@@ -15,6 +16,10 @@ use crate::params::{bad, num, str_, vec3};
 use crate::schema::sketch_draft_curve::{DraftCurveParams, DraftCurveResult, FaceWithout};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+/// Two points (in mm, by their size where they are far out) or unit directions this close are one:
+/// rounding, far below what a pick or a typed value tells apart.
+const SAME: f64 = 1e-9;
 
 const DRAFT_CURVE_CONTRACT: TypedContract<DraftCurveParams> = TypedContract::new();
 
@@ -30,12 +35,28 @@ pub static COMMANDS: &[CommandSpec] =
             "pull?: [x,y,z]|X|Y|Z the pull direction (default Z); angle?: degrees, more than -90 and less than 90 (default 0): ",
             "0 is a wall along the pull, more a face that looks along it, less one that hangs over, as Draft Analysis measures it; ",
             "link?: id (a draft angle curve's link in the active sketch: change it to these values, keeping its ids). ",
-            "The curves go on over the edges between the faces; lines and circles are exact, others cubic splines within 0.00001 mm. ",
+            "The curves go on over the edges between the faces; lines and circles are exact, others cubic splines fitted to 0.00001 mm, measured at five places of each piece. ",
             "Needs an active sketch: linked 3D curves that follow the body. The reply lists the faces that have the angle everywhere ",
             "(a flat wall, a cone), those that never reach it and places where a curve may be missing; when no face gives a curve the ",
             "command is refused, saying so, and the sketch stays as it was",
             created_doc!()
         ))];
+
+/// Points and a pull direction that are those of `old` but for rounding are the ones it has: an edit
+/// gives them in the world, and into a moved or turned part's frame and back they come a last digit
+/// off. So what is not changed keeps its value, however often it is edited.
+fn keep_stored(old: &LinkSource, new: &mut LinkSource) {
+    let (LinkSource::DraftCurve { faces: was, pull: along, .. }, LinkSource::DraftCurve { faces, pull, .. }) = (old, new) else { return };
+    let same = |a: Vec3, b: Vec3| (a - b).len() <= SAME * a.len().max(1.0);
+    for at in faces.iter_mut() {
+        if let Some(stored) = was.iter().find(|p| same(**p, *at)) {
+            *at = *stored;
+        }
+    }
+    if same(*along, *pull) {
+        *pull = *along;
+    }
+}
 
 fn draft_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.draft_curve";
@@ -88,7 +109,17 @@ fn draft_curve(s: &mut Session, p: &Value) -> Result<Value> {
             .map_err(|e| bad(cmd, e.to_string()))?;
             (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
-        Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::DraftCurve { .. }), |st, _, src| report(st, src))?,
+        Some(link) => relink(
+            s,
+            cmd,
+            &link,
+            src,
+            |old| matches!(old, LinkSource::DraftCurve { .. }),
+            |st, old, src| {
+                keep_stored(old, src);
+                report(st, src)
+            },
+        )?,
     };
     let with = |state: FaceDraft| {
         let faces = picked.iter().zip(&faces).filter(|(_, (has, _))| *has == state);

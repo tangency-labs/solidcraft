@@ -2506,7 +2506,9 @@ pub fn draft_curve(st: &ModelState, src: &LinkSource) -> Result<DraftCurveFound>
     let mut moved = Vec::with_capacity(faces.len());
     for at in faces {
         let (_, face) = target.body.nearest_face(*at).filter(|(d, _)| *d <= size * 0.25).ok_or_else(|| lost("a face"))?;
-        moved.push(target.body.point_lies_on_face(face, *at, size * 0.25)?.unwrap_or(*at));
+        // (a point that is on the face stays as it is, to the last digit)
+        let on = target.body.point_lies_on_face(face, *at, size * 0.25)?;
+        moved.push(on.filter(|on| on.dist(*at) > (size * 1e-12).max(1e-9)).unwrap_or(*at));
         picked.push(indices.iter().position(|f| *f == face).unwrap_or(indices.len()));
         if !indices.contains(&face) {
             indices.push(face);

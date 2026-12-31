@@ -383,6 +383,97 @@ fn a_moved_parts_curve_is_where_the_part_is_shown() {
     }
 }
 
+/// A part with a ball at its origin and a sketch of its own, moved by (100, 0, 20) and, `turned`, by 90
+/// degrees about the world's X: the part's (x, y, z) is then shown at (100 + x, -z, 20 + y).
+fn part_with_its_own_sketch(turned: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "grounded": true}));
+    let part = s.doc.occurrence_of(s.doc.find_component("Part").unwrap()).unwrap().id;
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    let mut to = json!({"occurrence": part, "translate": [100, 0, 20], "move_grounded": true});
+    if turned {
+        to["axis"] = json!([1, 0, 0]);
+        to["angle"] = json!("90 deg");
+    }
+    run(&mut s, "occurrence.move", to);
+    sketch(&mut s, "Lines");
+    s
+}
+
+/// The one link of the sketch being edited, as stored.
+fn stored(s: &Session) -> (String, solidcraft_sketch::LinkSource) {
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    assert_eq!(sk.links.len(), 1);
+    (sk.links[0].id.clone(), sk.links[0].source.clone())
+}
+
+/// The pull is a direction of the world however it is written, also in a sketch of a part that has
+/// been moved or turned: Z, `[0, 0, 1]` and none at all are one direction, and the ball's circle at 30
+/// degrees is 5 over its middle as it is shown.
+#[test]
+fn a_pull_by_name_by_numbers_or_none_is_the_worlds() {
+    for turned in [false, true] {
+        let mut sources = Vec::new();
+        for pull in [json!([0, 0, 1]), json!("Z"), json!(" z "), json!({"x": 0, "y": 0, "z": 2}), Value::Null, json!("none")] {
+            let mut s = part_with_its_own_sketch(turned);
+            let mut p = json!({"faces": [[110, 0, 20]], "body": "Ball", "angle": 30, "pull": pull});
+            if pull == json!("none") {
+                p.as_object_mut().unwrap().remove("pull");
+            }
+            run(&mut s, "sketch.draft_curve", p);
+            for q in &points_of(&s, "Lines", 40)[0] {
+                // Up in the world is the turned part's y.
+                let (up, side) = if turned { (q.y, q.z) } else { (q.z, q.y) };
+                assert!((up - 5.0).abs() < 1e-4 && (q.x.det_hypot(side) - 75.0_f64.sqrt()).abs() < 1e-4, "{turned} {pull}: {q:?}");
+            }
+            sources.push(stored(&s).1);
+        }
+        assert!(sources.iter().all(|x| *x == sources[0]), "{turned}: {sources:?}");
+        // The other axes too: X stays X in both, the world's Y is the turned part's -z.
+        let mut s = part_with_its_own_sketch(turned);
+        run(&mut s, "sketch.draft_curve", json!({"faces": [[110, 0, 20]], "body": "Ball", "angle": 30, "pull": "Y"}));
+        for q in &points_of(&s, "Lines", 40)[0] {
+            let along = if turned { -q.z } else { q.y };
+            assert!((along - 5.0).abs() < 1e-4, "{turned}: {q:?}");
+        }
+        assert!(s.execute("sketch.draft_curve", &json!({"faces": [[110, 0, 20]], "body": "Ball", "pull": "up"})).is_err());
+    }
+}
+
+/// An edit that gives the same faces and the same pull in the world keeps the stored ones to the
+/// last digit, however often, in a part that is moved, turned or both by crooked values.
+#[test]
+fn an_edit_without_a_change_keeps_what_is_stored() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "grounded": true}));
+    let part = s.doc.occurrence_of(s.doc.find_component("Part").unwrap()).unwrap().id;
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "body_name": "Ball"}));
+    let to = json!({"occurrence": part, "translate": [1234.567, -0.1, 20.3], "axis": [1, 2, 3], "angle": "37 deg", "move_grounded": true});
+    run(&mut s, "occurrence.move", to);
+    sketch(&mut s, "Lines");
+    let frame = s.doc.component_transform(s.doc.find_component("Part").unwrap());
+    let shown = |p: Vec3| solidcraft_doc::apply_point(&frame, p);
+    let turned = |v: Vec3| solidcraft_doc::apply_vector(&frame, v);
+    // Three points on the ball in the part, and a slanted pull.
+    let spots = [Vec3::new(6.0, 0.0, 8.0), Vec3::new(0.0, -10.0, 0.0), Vec3::new(-4.8, 3.6, 8.0)].map(shown);
+    let pull = Vec3::new(0.3, -0.7, 0.9);
+    let point = |p: Vec3| json!([p.x, p.y, p.z]);
+    run(&mut s, "sketch.draft_curve", json!({"faces": spots.map(point), "body": "Ball", "angle": 30, "pull": point(pull)}));
+    let (link, first) = stored(&s);
+    let curve = points_of(&s, "Lines", 16);
+    for _ in 0..5 {
+        let solidcraft_sketch::LinkSource::DraftCurve { faces, pull, .. } = stored(&s).1 else { panic!() };
+        let faces: Vec<Value> = faces.iter().map(|p| point(shown(*p))).collect();
+        run(&mut s, "sketch.draft_curve", json!({"faces": faces, "body": "Ball", "angle": 30, "pull": point(turned(pull)), "link": link}));
+        assert_eq!(stored(&s), (link.clone(), first.clone()));
+        assert_eq!(points_of(&s, "Lines", 16), curve);
+    }
+    // A change is one, a small one too.
+    let near = Vec3::new(pull.x + 1e-6, pull.y, pull.z);
+    run(&mut s, "sketch.draft_curve", json!({"faces": spots.map(point), "body": "Ball", "angle": 30, "pull": point(near), "link": link}));
+    assert_ne!(stored(&s).1, first);
+}
+
 /// Split Face takes the curve: the ball at 30 degrees falls into a cap `2 π r (r - 5)` and the rest.
 #[test]
 fn split_face_takes_the_curve() {
