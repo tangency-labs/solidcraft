@@ -126,17 +126,8 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    let case = |name, keys, shaft, volume, size, width, face_height, rise, faces| Case {
-        name,
-        keys,
-        shaft,
-        volume,
-        size,
-        width,
-        face_height,
-        rise,
-        faces,
-    };
+    let case =
+        |name, keys, shaft, volume, size, width, face_height, rise, faces| Case { name, keys, shaft, volume, size, width, face_height, rise, faces };
     let (d30, d12, d100) = ([30.0, 40.0, 40.0, 20.0], [12.0, 20.0, 30.0, 15.0], [100.0, 120.0, 60.0, 30.0]);
     vec![
         case("E08x03_d30", json!({}), d30, 53_365.553_075, "0.8x0.3", 2.5, None, 0.5, 8),

@@ -150,11 +150,12 @@ pub struct ReliefGrooveNumbers {
 }
 
 /// What `relief_groove.insert` returns: a feature command's reply (the one Relief Groove feature and the body it
-/// changed), with the groove's numbers.
+/// changed), with the groove's numbers (omitted only when the feature was kept in a failed state via
+/// `Session::set_keep_failed_features` because the shoulder edge was not found).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ReliefGrooveAdded {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    #[serde(flatten)]
-    pub numbers: ReliefGrooveNumbers,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub numbers: Option<ReliefGrooveNumbers>,
 }

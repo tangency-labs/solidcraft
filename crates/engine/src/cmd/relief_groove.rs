@@ -33,6 +33,7 @@ const CONTRACT: TypedContract<ReliefGrooveParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] =
     &[CommandSpec::new("relief_groove.insert", "Relief Groove", crate::checked!("relief_groove.insert", relief_groove))
+        .icon("shaft_spline")
         .contract(&CONTRACT)
         .output(output_schema_for::<ReliefGrooveAdded>)
         .from_selection(super::model_selection::one_edge)
@@ -69,7 +70,7 @@ fn worked_out(s: &Session, p: &Value, key: &str) -> Result<Option<(Expr, f64)>> 
     }
     let e = req_expr(CMD, p, key)?;
     let typed = s.doc.with_design_unit(&e, Kind::Length);
-    let v = crate::cmd::features::typed_value(&s.doc, &typed, Kind::Length).map_err(|err| bad(CMD, format!("{key}: {err}")))?;
+    let v = crate::cmd::features::built_length(s, &typed).map_err(|err| bad(CMD, format!("{key}: {err}")))?;
     Ok(Some((e, v)))
 }
 

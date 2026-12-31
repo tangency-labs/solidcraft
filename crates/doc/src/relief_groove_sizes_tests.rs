@@ -83,14 +83,9 @@ fn a_diameter_takes_the_size_of_its_range_series_1_first() {
         assert_eq!(name(E, normal, d), want, "E normal {d}");
         assert_eq!(name(F, normal, d), want, "F normal {d}");
     }
-    for (d, want) in [
-        (18.0, None),
-        (30.0, Some("1.2x0.2")),
-        (50.0, Some("1.2x0.2")),
-        (50.1, Some("1.6x0.3")),
-        (125.0, Some("2.5x0.4")),
-        (125.1, Some("4x0.5")),
-    ] {
+    for (d, want) in
+        [(18.0, None), (30.0, Some("1.2x0.2")), (50.0, Some("1.2x0.2")), (50.1, Some("1.6x0.3")), (125.0, Some("2.5x0.4")), (125.1, Some("4x0.5"))]
+    {
         assert_eq!(name(E, fatigue, d), want, "E fatigue {d}");
     }
     assert_eq!(name(G, normal, 12.0), Some("0.4x0.2"));

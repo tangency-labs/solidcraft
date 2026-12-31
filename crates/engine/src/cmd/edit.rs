@@ -3439,8 +3439,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let point = a.0;
         let kept = body == was && b.0.dist(point) < 1e-9 && {
             let mut on = before.bodies.iter().filter(|m| body.as_ref().is_none_or(|named| named.0 == m.name));
-            solidcraft_doc::trusted_edge_name(&f, 0, point)
-                .is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, point).is_ok()))
+            solidcraft_doc::trusted_edge_name(&f, 0, point).is_some_and(|n| on.any(|m| solidcraft_doc::naming::find_edge(m, n, point).is_ok()))
         };
         if kept {
             nf.edge_refs = f.edge_refs.clone();

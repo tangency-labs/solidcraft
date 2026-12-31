@@ -158,13 +158,8 @@ fn edge_at(
     body: Option<&str>,
     warning: &mut Option<String>,
 ) -> Result<(usize, usize, Vec3)> {
-    let usable: Vec<usize> = st
-        .bodies
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|n| b.name == n))
-        .map(|(i, _)| i)
-        .collect();
+    let usable: Vec<usize> =
+        st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|n| b.name == n)).map(|(i, _)| i).collect();
     if let Some(n) = body
         && usable.is_empty()
     {
@@ -199,14 +194,7 @@ fn edge_at(
 
 /// The shaft at the edge picked at `p` ([`edge_at`]), checked: the edge is a whole circle between the outside of
 /// a round face of its radius and a flat face square to its axis that stands out past the shaft (a shoulder).
-fn seat_at(
-    st: &ModelState,
-    component: u64,
-    p: Vec3,
-    saved: Option<SavedEdge<'_>>,
-    body: Option<&str>,
-    warning: &mut Option<String>,
-) -> Result<Seat> {
+fn seat_at(st: &ModelState, component: u64, p: Vec3, saved: Option<SavedEdge<'_>>, body: Option<&str>, warning: &mut Option<String>) -> Result<Seat> {
     let (i, edge, at) = edge_at(st, component, p, saved, body, warning)?;
     let b = st.bodies.get(i).ok_or_else(|| DocError::Invalid("the shaft's body is gone".into()))?;
     let refused = |why: &str| DocError::Invalid(format!("`edge`: {why}; {PICK_AGAIN}"));
@@ -310,6 +298,8 @@ fn cut(st: &mut ModelState, seat: &Seat, k: &GroovePlan) -> Result<()> {
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(gone()) };
     let input = mb.traced();
     let rounded = kernel::fillet(&input.body, &[corner], k.radius)?;
+    // Keep the intermediate cut stage so its supporting face names also name the new round.
+    let _names = crate::lineage::CopiedBlendNames::on(true);
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = mb.remade(input.then(rounded));
     }

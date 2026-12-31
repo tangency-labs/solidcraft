@@ -269,7 +269,10 @@ pub fn size_named(form: GrooveForm, name: &str) -> Result<GrooveSize, GrooveRefu
     if let Some(letter) = letter
         && letter != form
     {
-        return Err(refused("size", format!("`size` names form {}, and `form` is {}: give the same letter, or none", letter.letter(), form.letter())));
+        return Err(refused(
+            "size",
+            format!("`size` names form {}, and `form` is {}: give the same letter, or none", letter.letter(), form.letter()),
+        ));
     }
     sizes::by_numbers(form, radius, depth).ok_or_else(|| {
         refused(
@@ -416,9 +419,7 @@ pub fn plan(n: &GrooveNumbers) -> Result<GroovePlan, GrooveRefusal> {
 fn section_refusal(why: Refusal, n: &section::Numbers, named: &dyn Fn(&'static str) -> &'static str) -> GrooveRefusal {
     let mm = show_mm;
     match why {
-        Refusal::Number(Quantity::ShaftRadius | Quantity::Room) => {
-            GrooveRefusal { key: None, words: "the shaft's round face has no size".into() }
-        }
+        Refusal::Number(Quantity::ShaftRadius | Quantity::Room) => GrooveRefusal { key: None, words: "the shaft's round face has no size".into() },
         Refusal::Number(Quantity::ShoulderRadius) => {
             refused("edge", "`edge`: the edge picked is not at a shoulder: nothing stands over the shaft past it".into())
         }
