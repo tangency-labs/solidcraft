@@ -500,7 +500,7 @@ fn apply_keeps_the_section_and_the_dialog_open_for_the_next() {
 }
 
 #[test]
-fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
+fn section_shift_click_applies_once_and_cancel_discards_only_the_new_preview() {
     let mut h = harness();
     h.app.run("solid.box", json!({"corner":[25,25,25],"length":20,"width":20,"height":10})).unwrap();
     // Centre the view on the box so the preview's rotation rings leave the origin planes clear.
@@ -528,7 +528,7 @@ fn section_shift_click_applies_once_and_done_discards_only_the_new_preview() {
     set_offset(&mut h, "7 mm");
     h.settle();
     assert_eq!(crate::viewport::section_planes(&h.app).len(), 2);
-    h.step(&json!({"widget":"Done"})).unwrap();
+    h.step(&json!({"widget":"Cancel"})).unwrap();
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.section.len(), 1);
     h.app.run("edit.undo", json!({})).unwrap();
