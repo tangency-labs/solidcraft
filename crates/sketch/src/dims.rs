@@ -213,13 +213,17 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let p0 = if matches!(k, LinearDiameter { .. }) { foot * 2.0 - q } else { foot };
             DimFrame::Linear { p0, p1: q, dir: unit(q - foot, d.perp()) }
         }
-        LineCircleDistance { l, c, far, .. } => {
+        LineCircleDistance { l, c, far, side, .. } => {
             // From the line to the circle's edge point nearest it (beyond it when the line cuts
             // the circle), or with `far` the one farthest from it, along the line's normal.
             let (a, b) = line_ends(sk, l)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
             let d = unit(b - a, Vec2::X);
-            let normal = unit(centre - (a + d * (centre - a).dot(d)), d.perp());
+            let normal = match side {
+                Some(true) => d.perp(),
+                Some(false) => -d.perp(),
+                None => unit(centre - (a + d * (centre - a).dot(d)), d.perp()),
+            };
             let p1 = if far { centre + normal * r } else { centre - normal * r };
             let p0 = a + d * (p1 - a).dot(d);
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, normal) }

@@ -6654,15 +6654,21 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             ((None, Some(l)), Some((None, Some(c)))) | ((None, Some(c)), Some((None, Some(l)))) if is_line(l) && is_round(c) => {
                 let (a, b) = line_pts(sk, l).unwrap_or_default();
                 let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
-                let d = (b - a).normalized().map(|u| u.cross(centre - a).abs()).ok_or_else(|| bad(cmd, "that line has no length"))?;
+                let u = (b - a).normalized().ok_or_else(|| bad(cmd, "that line has no length"))?;
+                let signed = u.cross(centre - a);
+                let d = signed.abs();
+                // The dimension keeps the side of the line the centre is on (#45442). A centre
+                // on the line takes the side the arc bulges to, or a circle the text's side.
+                let toward = if d > 1e-6 { signed } else { arc_middle(sk, c).or(text_at).map(|q| u.cross(q - a)).unwrap_or(1.0) };
+                let side = Some(toward >= 0.0);
                 if far(c) {
                     far_taken = true;
-                    (ConstraintKind::LineCircleDistance { l, c, value: d + r, inside: false, far: true }, d + r)
+                    (ConstraintKind::LineCircleDistance { l, c, value: d + r, inside: false, far: true, side }, d + r)
                 } else {
                     // A line that cuts the circle measures how far its edge reaches past the line.
                     let inside = d < r;
                     let gap = (d - r).abs();
-                    (ConstraintKind::LineCircleDistance { l, c, value: gap, inside, far: false }, gap)
+                    (ConstraintKind::LineCircleDistance { l, c, value: gap, inside, far: false, side }, gap)
                 }
             }
             // A point and a circle or arc: the distance from the point to its edge, along the
@@ -7273,6 +7279,15 @@ fn dimension_text(s: &mut Session, p: &Value) -> Result<Value> {
 /// (unless a plain distance was asked for) or when a diameter was asked for.
 fn diameter_about(sk: &Sketch, l: usize, ty: &str) -> bool {
     ty == "diameter" || (ty == "auto" && sk.curves.get(l).is_some_and(|c| c.centerline))
+}
+
+/// The point halfway round arc `c`; `None` for a circle.
+fn arc_middle(sk: &Sketch, c: usize) -> Option<Vec2> {
+    let CurveKind::Arc { c: centre, a, b } = sk.curves.get(c)?.kind else { return None };
+    let (centre, a, b) = (sk.point(centre)?, sk.point(a)?, sk.point(b)?);
+    let from = (a - centre).angle();
+    let sweep = ((b - centre).angle() - from).rem_euclid(std::f64::consts::TAU);
+    Some(centre + Vec2::from_angle(from + sweep / 2.0) * sk.radius(c)?)
 }
 
 fn arc_len(sk: &Sketch, c: usize) -> Option<f64> {

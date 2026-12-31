@@ -785,10 +785,15 @@ impl State<'_> {
     /// What a line-to-circle distance measures: the gap from line `l` to the edge of circle or
     /// arc `c`, or (`inside`) how far the edge reaches past the line, or (`far`) the distance
     /// to the far edge of the circle.
-    fn line_circle_gap(&self, l: usize, c: usize, inside: bool, far: bool) -> f64 {
+    fn line_circle_gap(&self, l: usize, c: usize, inside: bool, far: bool, side: Option<bool>) -> f64 {
         let (a, b) = self.line(l);
         let (cc, r) = self.round(c);
-        let d = line_dist(cc, a, b).abs();
+        let d = line_dist(cc, a, b);
+        let d = match side {
+            Some(true) => d,
+            Some(false) => -d,
+            None => d.abs(),
+        };
         if far {
             d + r
         } else if inside {
@@ -1206,7 +1211,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             // At zero this is point-on-line; the signed distance retains its slope.
             out.push(if value.abs() <= TOL { d } else { d.abs() - value });
         }
-        LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
+        LineCircleDistance { l, c, value, inside, far, side } => out.push(s.line_circle_gap(l, c, inside, far, side) - value),
         PointCircleDistance { p, c, value, inside, far, axis } => out.push(s.point_circle_gap(p, c, inside, far, axis) - value),
         CircleCircleDistance { a, b, value, circles, axis } => out.push(s.circle_circle_gap(a, b, circles, axis) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
@@ -1282,7 +1287,11 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             line_dist(s.p(p), a, b).abs()
         }
-        LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
+        LineCircleDistance { l, c, inside, far, side, .. } => {
+            let gap = s.line_circle_gap(l, c, inside, far, side);
+            // With a side of its own, a reference whose circle has since crossed still reads a distance.
+            if side.is_some() { gap.abs() } else { gap }
+        }
         // A reference dimension whose point has since crossed the edge still reads a distance.
         PointCircleDistance { p, c, inside, far, axis, .. } => s.point_circle_gap(p, c, inside, far, axis).abs(),
         CircleCircleDistance { a, b, circles, axis, .. } => s.circle_circle_measured(a, b, circles, axis),
@@ -4793,8 +4802,9 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                     out.push((side, vec![*ci]));
                 }
             }
-            // The circle stays on its side of the line: the distance is unsigned.
-            ConstraintKind::LineCircleDistance { l, c, value, far, .. } => {
+            // The circle stays on its side of the line: the distance is unsigned. One with a
+            // side of its own is signed, and leaves nothing open.
+            ConstraintKind::LineCircleDistance { l, c, value, far, side: None, .. } => {
                 if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind) {
                     let r = s.round(c).1;
                     out.push((Orient::OfLine(*centre, l, if far { value - r } else { value + r }), vec![*ci]));
