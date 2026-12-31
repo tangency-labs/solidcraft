@@ -394,14 +394,21 @@ impl NameCell {
             pending.push(NamingAncestor::Copy(source));
         }
     }
-}
-impl Drop for NameCell {
-    fn drop(&mut self) {
+    /// Release the history iteratively, both on drop and when keeping a detached snapshot.
+    fn release_ancestors(&mut self) {
         if self.origin.is_none() && self.copy_of.is_none() {
             return;
         }
         let mut pending = Vec::new();
-        self.detach_ancestors(&mut pending);
+        // The live timeline normally still owns the copy source. Avoid allocating the
+        // work list just to discover that we have no ancestors to release.
+        if self.origin.is_none() {
+            if let Some(mut source) = self.copy_of.take().and_then(Arc::into_inner) {
+                source.names.detach_ancestors(&mut pending);
+            }
+        } else {
+            self.detach_ancestors(&mut pending);
+        }
         while let Some(ancestor) = pending.pop() {
             match ancestor {
                 NamingAncestor::State(state) => {
@@ -421,6 +428,11 @@ impl Drop for NameCell {
         // Arc::into_inner, unlike try_unwrap(...).ok(), cannot accidentally
         // recursively drop the inner value after a racing final-owner release.
         // Ordinary naming caches/lineage remain governed by their original Arcs.
+    }
+}
+impl Drop for NameCell {
+    fn drop(&mut self) {
+        self.release_ancestors();
     }
 }
 
@@ -1214,10 +1226,10 @@ pub(crate) fn makes_body_alone(kind: &FeatureKind) -> bool {
     )
 }
 
-/// Returns a detached `NameCell` for storing `b` inside `EvalCache` without pinning
+/// Detaches the names of the cache copy `b` in place without pinning
 /// `NamingOrigin::before` or `copy_of` chains, when `b`'s exact names can be materialized
 /// without meshing and no downstream compatibility path needs its live `origin`.
-pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
+pub(crate) fn try_detach_for_cache(b: &mut ModelBody) -> Option<()> {
     if !b.names.retains_ancestors() || b.frame_member_line.is_some() {
         return None;
     }
@@ -1231,20 +1243,18 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         let o = b.names.origin.as_ref()?;
         (o.feature.id == b.feature && makes_body_alone(&o.feature.kind) && o.before.body(&b.name).is_none()).then_some(o.feature.id)
     });
-    Some(NameCell {
-        origin: None,
-        cached_construction,
-        lineage: None,
-        names: b.names.names.clone(),
-        edge_names: b.names.edge_names.clone(),
-        vertex_names: b.names.vertex_names.clone(),
-        copy_of: None,
-        copy_moved: None,
-        saved_depth: b.names.depth(),
-        chain: b.names.chain,
-        saved: true,
-        lines_under: crate::merged_side_names::all_lines_under(b),
-    })
+    // Resolve everything that reads the source before releasing it. Keep the existing
+    // face, edge and vertex cells and chain length of this snapshot.
+    let lines = crate::merged_side_names::all_lines_under(b);
+    let cell = &mut b.names;
+    cell.saved_depth = cell.depth();
+    cell.cached_construction = cached_construction;
+    cell.lines_under = lines;
+    cell.release_ancestors();
+    cell.lineage = None;
+    cell.copy_moved = None;
+    cell.saved = true;
+    Some(())
 }
 
 /// A body's names, with what finding them again needs: from the history of the feature that
@@ -2707,6 +2717,30 @@ mod tests {
     fn same_hit(a: &FaceHit, b: &FaceHit) {
         assert_eq!((a.body, a.face, a.point), (b.body, b.face, b.point));
         assert_eq!((a.verified, a.on_point), (b.verified, b.on_point));
+    }
+
+    #[test]
+    fn detaching_a_copy_keeps_its_name_cells_and_leaves_the_live_source_intact() {
+        let mut source = ModelBody::new("Box".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let mut live = source.clone();
+        live.names = NameCell::same(&source).moved_by(&crate::IDENTITY);
+        let mut unresolved = live.clone();
+        assert!(try_detach_for_cache(&mut unresolved).is_none());
+        assert!(unresolved.names.moved_source().is_some());
+        source.names = NameCell::known(Arc::new((0..6).map(|i| format!("F1:face:{i}")).collect()));
+        live.names = NameCell::same(&source).moved_by(&crate::IDENTITY);
+        live.names.saved_at(7);
+        let mut cached = live.clone();
+        try_detach_for_cache(&mut cached).unwrap();
+        assert!(cached.names.is_saved());
+        assert!(!cached.names.retains_ancestors());
+        assert!(live.names.moved_source().is_some());
+        assert_eq!(cached.names.depth(), Some(7));
+        assert_eq!(cached.names.chain(), live.names.chain());
+        assert_eq!(face_names(&cached), face_names(&source));
+        assert!(Arc::ptr_eq(&cached.names.names, &live.names.names));
+        assert!(Arc::ptr_eq(&cached.names.edge_names, &live.names.edge_names));
+        assert!(Arc::ptr_eq(&cached.names.vertex_names, &live.names.vertex_names));
     }
 
     #[test]

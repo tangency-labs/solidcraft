@@ -3293,9 +3293,7 @@ impl ModelState {
                     stock.names = crate::naming::NameCell::traced(Some(origin.clone()), Some(lineage));
                     stock.made = crate::lineage::Made::Before;
                     stock.bytes = stock.body.retained_bytes();
-                    if let Some(cell) = crate::naming::try_detach_for_cache(stock) {
-                        stock.names = cell;
-                    }
+                    let _ = crate::naming::try_detach_for_cache(stock);
                 }
             }
         }
@@ -4950,11 +4948,8 @@ fn detach_state_for_cache(state: &Arc<ModelState>) -> Arc<ModelState> {
             b.cuts = Arc::default();
             b.sections = Arc::default();
             let keep_made = b.names.origin.as_ref().is_some_and(|o| o.feature.shell_piece_order);
-            if let Some(cell) = crate::naming::try_detach_for_cache(b) {
-                b.names = cell;
-                if !keep_made {
-                    b.made = crate::lineage::Made::Before;
-                }
+            if crate::naming::try_detach_for_cache(b).is_some() && !keep_made {
+                b.made = crate::lineage::Made::Before;
             }
         }
         Arc::new(detached)
@@ -10708,7 +10703,7 @@ fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
     copy.sections = Arc::default();
     if matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
         if copy.names.retains_ancestors() {
-            copy.names = crate::naming::try_detach_for_cache(b)?;
+            crate::naming::try_detach_for_cache(&mut copy)?;
         }
     } else if !copy.names.is_saved() {
         copy.names = crate::naming::NameCell::default();
