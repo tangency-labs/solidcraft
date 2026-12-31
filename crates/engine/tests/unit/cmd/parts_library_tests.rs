@@ -873,6 +873,23 @@ fn hexalobular_screws_are_built_in_every_size() {
     assert!(e.contains("counts its head"), "{e}");
 }
 
+/// A hexalobular countersunk screw too short for a shank between its head and the chamfer at its tip
+/// is refused, and the next listed length is built with its thread, however little shank it has.
+#[test]
+fn a_hexalobular_countersunk_screw_has_a_shank_past_its_head_and_tip() {
+    for (size, short, next) in [("M3.5", 2.5, 3.0), ("M4", 3.0, 4.0), ("M5", 3.0, 4.0), ("M6", 3.0, 4.0), ("M8", 5.0, 6.0), ("M10", 5.0, 6.0)] {
+        let insert = |length: f64| json!({"family": "countersunk_screw_hexalobular", "size": size, "length": length});
+        let e = crate::session().execute("parts.insert", &insert(short)).unwrap_err().to_string();
+        assert!(e.contains("chamfer at its tip"), "{size}x{short}: {e}");
+        let mut s = crate::session();
+        run(&mut s, "parts.insert", insert(next));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{size}x{next}");
+        let (lo, hi) = bounds(&s, &format!("Torx CSK {size}x{next}"));
+        assert!((lo[2] + next).abs() < 1e-6 && hi[2].abs() < 1e-6, "{size}x{next}: {lo:?} {hi:?}");
+        assert!(s.model.state().threads.iter().any(|t| t.designation == size), "{size}x{next}");
+    }
+}
+
 /// The thread of a hexalobular screw can be cut into its body, and in a hole the screw takes the
 /// size the hole was made for.
 #[test]

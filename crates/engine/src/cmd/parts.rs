@@ -1983,17 +1983,15 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
             let (_, dk, k, no, t) = TORX_CSK.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 14581"))?;
             let len = len(d);
-            if len <= k {
-                return Err(format!("a {size} countersunk screw's length counts its head, so it must be over {k} mm (it is {len} mm)"));
+            let tip = thread_chamfer(pitch);
+            // Shorter than its head and the chamfer at its tip, the screw has no shank between them.
+            let least = k + tip;
+            if len <= least {
+                return Err(format!(
+                    "a {size} countersunk screw's length counts its head and the chamfer at its tip, so it must be over {least:.2} mm (it is {len} mm)"
+                ));
             }
-            Shape::Screw {
-                d,
-                pitch: Some(pitch),
-                len,
-                head: Head::Countersunk { dk, k, rim: 0.0 },
-                socket: hexalobular(no, t),
-                tip: thread_chamfer(pitch),
-            }
+            Shape::Screw { d, pitch: Some(pitch), len, head: Head::Countersunk { dk, k, rim: 0.0 }, socket: hexalobular(no, t), tip }
         }
         "hex_bolt" => {
             let PartThread { nominal, d, pitch, .. } = part_thread(family, size).ok_or_else(|| need("metric"))?;
@@ -2781,13 +2779,15 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
             }
             if let Some(p) = pitch {
                 // The shank, which a countersunk head leaves shorter than the length; the face is
-                // picked halfway down it, and a modelled thread starts at the tip.
+                // picked halfway down it, or on one so short that this is on the tip's chamfer,
+                // halfway between the chamfer and the head. A modelled thread starts at the tip.
                 let shank = match head {
                     Head::Countersunk { k, .. } => len - k,
                     _ => len,
                 };
                 let length = if mode == ThreadMode::Modeled { thread_length(family, d, p, shank) } else { None };
-                let (at, start) = (Vec3::new(d / 2.0, 0.0, shank / 2.0 - len), Vec3::new(d / 2.0, 0.0, -len + 0.1 * shank));
+                let up = if shank > 2.0 * tip { shank / 2.0 } else { (shank + tip) / 2.0 };
+                let (at, start) = (Vec3::new(d / 2.0, 0.0, up - len), Vec3::new(d / 2.0, 0.0, -len + 0.1 * shank));
                 thread(s, mode, (d, p), at, start, length, true)?;
             }
         }
