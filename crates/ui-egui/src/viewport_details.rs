@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
     geom::prelude::*,
+    schema::{section::SectionReference, surface_analysis::ZebraPattern},
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
@@ -96,8 +97,18 @@ pub(crate) fn description(app: &SolveApp, effect: &StatusItem) -> Details {
                 field("angle", "ui.details_overhang_limit", number(angle_deg, 0.0, 90.0, "°")),
             ];
         }
-        StatusSetting::Zebra { stripes } => {
-            details.caption = Some(tr(msg!("ui.details_zebra_caption")));
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            details.caption = Some(match pattern {
+                ZebraPattern::Reflection => tr(msg!("ui.details_zebra_caption")),
+                ZebraPattern::Isophote => tr(msg!("ui.details_zebra_isophotes_caption")),
+            });
+            let options = vec![tr(msg!("ui.details_zebra_reflection")), tr(msg!("ui.details_zebra_isophotes"))];
+            let selected = usize::from(pattern == ZebraPattern::Isophote);
+            details.settings.push(field("pattern", "ui.details_zebra_pattern", DetailValue::Choice { selected, options }));
+            // A reflection has no light to place.
+            if let Some(light) = light {
+                details.settings.push(field("light", "ui.details_zebra_light", axis(light.direction)));
+            }
             details.settings.push(field("stripes", "ui.details_stripes", DetailValue::Slider { value: stripes, min: 1.0, max: 200.0 }));
         }
         StatusSetting::Accessibility { direction } => {
@@ -325,8 +336,24 @@ fn direction_params(effect: &StatusItem, direction: Vec3) -> Option<Value> {
 /// All of them are unit vectors.
 fn selected_direction(app: &SolveApp) -> Option<Vec3> {
     let [sel] = app.session.selection.as_slice() else { return None };
+    // A short arc can look straight to the chord check in picked_axis. Use its
+    // exact axis first, oriented the same way as other round picks.
+    if let Sel::Edge { body, index, .. } = sel
+        && let Some(part) = crate::open_meshing::session_world(&app.session).body(body)
+        && !part.body.is_mesh()
+        && let solidcraft_kernel::EdgeCurveKind::Circle { axis, .. } = part.body.edge_curve_kind(*index)
+    {
+        return Some(solidcraft_engine::doc::construct::canonical_dir(*axis));
+    }
     Some(match sel {
-        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)?.normal(),
+        // A part's origin plane picked by its Browser row counts while the part's Origin folder is
+        // off, as its origin axes do.
+        Sel::Plane { name, feature } => crate::dialogs::plane_of_pick(&app.session, name, *feature)
+            .or_else(|| {
+                let origin = feature.is_none() && app.session.doc.find_feature(name).is_none();
+                origin.then(|| app.session.origin_plane(name)).flatten()
+            })?
+            .normal(),
         Sel::Face { body, index, .. } => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, normal)) => normal,
             None => crate::dialogs::axis_of(app, sel)?.1,
@@ -350,7 +377,21 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             };
             Some(json!({"direction":direction,"angle":angle,"angle_tolerance_deg":angle_tolerance_deg}))
         }
-        StatusSetting::Zebra { stripes } => Some(json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}})),
+        StatusSetting::Zebra { stripes, pattern, light } => {
+            let mut params = json!({"stripes":if id=="stripes"{scalar(value)?}else{stripes}});
+            let pattern = match (id, value) {
+                ("pattern", DetailValue::Choice { selected: 1, .. }) => ZebraPattern::Isophote,
+                ("pattern", _) => ZebraPattern::Reflection,
+                _ => pattern,
+            };
+            if pattern == ZebraPattern::Isophote {
+                params["pattern"] = json!(pattern);
+                if let Some(light) = light {
+                    params["light"] = json!({"direction":if id=="light"{axis_value(value)?}else{light.direction}});
+                }
+            }
+            Some(params)
+        }
         StatusSetting::Accessibility { direction } => Some(json!({"direction":if id=="direction"{axis_value(value)?}else{direction}})),
         StatusSetting::Curvature { radius_mm } => Some(json!({"radius":if id=="radius"{scalar(value)?}else{radius_mm}})),
         // Lengths in mm, said so: a bare number would be read in the design's unit.
@@ -374,9 +415,14 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             };
             let focus = if id == "focus" { check(value)? } else { focus };
             let edge_margin = if id == "edge_margin" { scalar(value)?.max(0.0) } else { edge_margin_mm };
-            let mut params = json!({ "min": format!("{min} mm") });
+            // A limit not edited here goes back as it was given, so one from a parameter still follows it.
+            let kept = app.session.thickness_limit_expressions();
+            let limit = |i: usize, key: &str, value: f64| {
+                kept.get(i).copied().flatten().filter(|_| id != key).map_or_else(|| format!("{value} mm"), str::to_string)
+            };
+            let mut params = json!({ "min": limit(0, "min", min) });
             if let Some(max) = max {
-                params["max"] = json!(format!("{max} mm"));
+                params["max"] = json!(limit(1, "max", max));
             }
             if method == solidcraft_engine::ThicknessMethod::Ball {
                 params["method"] = json!("ball");
@@ -384,8 +430,8 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
             if focus {
                 params["focus"] = json!(true);
             }
-            if edge_margin > 0.0 {
-                params["edge_margin"] = json!(format!("{edge_margin} mm"));
+            if edge_margin > 0.0 || (id != "edge_margin" && kept[2].is_some()) {
+                params["edge_margin"] = json!(limit(2, "edge_margin", edge_margin));
             }
             Some(params)
         }
@@ -409,6 +455,7 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
                     params["slice"] = json!(t);
                 }
+                keep_following(app, plane.id, None, &mut params);
             }
             Some(params)
         }
@@ -438,6 +485,9 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
                     params["slice"] = json!(if id == "thickness" { scalar(value)?.max(0.0) } else { *t });
                 }
+                // Distance and Plane move the cut; the other fields leave it where it is.
+                let flipped = (id == "flip").then(|| check(value)).flatten().is_some_and(|on| on != flip);
+                keep_following(app, plane.id, (!matches!(id, "offset" | "plane")).then_some(flipped), &mut params);
             }
             Some(params)
         }
@@ -454,6 +504,28 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
     }
 }
+/// A saved section's plane that follows a face or a construction plane goes on following it:
+/// saving without `follow` would fix the cut in world space. `stays` says the edit leaves the
+/// plane where it is, so the offset stays as typed (and follows its parameters), and whether it
+/// turns over. A plane the card moved is taken where `params` puts it.
+fn keep_following(app: &SolveApp, id: u64, stays: Option<bool>, params: &mut Value) {
+    let Some(&(saved, plane)) = app.session.section_sources.get(&id) else { return };
+    let Some(attached) = app.session.saved_section_plane(saved, plane).and_then(|p| p.attachment.as_ref()) else { return };
+    let pick = SectionReference::Saved { saved, plane };
+    params["follow"] = json!(pick);
+    // With the support gone the command refuses, as the Section Analysis dialog does.
+    let Some(flipped) = stays else { return };
+    let Some((_, frame)) = app.session.section_support(&pick) else { return };
+    let Some((base, pivot)) = attached.placed(&frame) else { return };
+    params["plane"] = json!({"origin": base.origin, "normal": base.normal()});
+    params["x_direction"] = json!(base.x);
+    params["offset"] = json!(attached.offset);
+    params["flip"] = json!(attached.flip != flipped);
+    if let Some(pivot) = pivot {
+        params["pivot"] = json!(pivot);
+    }
+}
+
 fn scalar(value: &DetailValue) -> Option<f64> {
     match value {
         DetailValue::Number { value, .. } | DetailValue::Length { value, .. } | DetailValue::Slider { value, .. } | DetailValue::Angle(value) => {

@@ -573,7 +573,7 @@ fn a_note_field_is_as_wide_as_asked_and_scrolls_a_long_note() {
             let (mut frame, mut field) = (Rect::NOTHING, Rect::NOTHING);
             raw_frame(&ctx, RawInput { time: Some(time), events, ..Default::default() }, |ui| {
                 assert!(ui.available_width() > 2.0 * WIDTH, "there is room for a frame that is too wide");
-                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", WIDTH, HEIGHT).0.rect);
+                let shown = egui::Frame::NONE.inner_margin(MARGIN).show(ui, |ui| note_field(ui, id, &mut value, "", None, WIDTH, HEIGHT).0.rect);
                 (frame, field) = (shown.response.rect, shown.inner);
             });
             (frame, field)
@@ -983,6 +983,92 @@ fn searchable_dropdown_empty_match_keeps_enter_and_escape_in_the_popup() {
     frame(&ctx, vec![], &mut draw);
     assert!(registry::handle_at("dialog:Font search").is_none());
     assert!(picked.is_none());
+}
+
+#[test]
+fn searchable_dropdown_keeps_the_current_of_two_options_shown_by_one_name() {
+    /// Knows the option in use by its value.
+    struct InUse;
+    impl SearchRowPainter for InUse {
+        fn is_current(&self, option: &SearchOption<'_>) -> Option<bool> {
+            Some(option.value == "second")
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = ["first", "second"].map(|value| SearchOption { value, label: "Same", handle: None });
+    for (known, wanted) in [(true, "second"), (false, "first")] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let picked = std::cell::RefCell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| {
+                let value = if known {
+                    searchable_dropdown_fitting_with_painter(ui, "same_names", "Same", &mut filter, &options, None, true, &mut InUse)
+                } else {
+                    searchable_dropdown_fitting(ui, "same_names", "Same", &mut filter, &options, None, true)
+                };
+                if value.is_some() {
+                    *picked.borrow_mut() = value;
+                }
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, key(egui::Key::Enter), &mut draw);
+        assert_eq!(picked.borrow().as_deref(), Some(wanted), "Enter keeps the option in use, known by value: {known}");
+    }
+}
+
+#[test]
+fn searchable_dropdown_finds_an_option_by_what_its_painter_knows_it_as() {
+    /// Knows the option by its value as well, as the font lists know a family's other names.
+    struct Known;
+    impl SearchRowPainter for Known {
+        fn also_found(&self, option: &SearchOption<'_>, query: &str) -> bool {
+            option.value.to_lowercase().contains(query)
+        }
+        fn paint_row(&mut self, _ui: &mut Ui, _rect: egui::Rect, _option: &SearchOption<'_>, _ink: egui::Color32) -> SearchRowPaint {
+            SearchRowPaint::Fallback
+        }
+    }
+    let options = [
+        SearchOption { value: "Arial", label: "Arial", handle: Some("other:arial") },
+        SearchOption { value: "SimSun", label: "宋体", handle: Some("other:simsun") },
+    ];
+    for (fitting, query, known, listed) in [
+        (false, "simsun", true, [false, true]),
+        (true, "SimSun", true, [false, true]),
+        (true, "宋", true, [false, true]),
+        (true, "arial", true, [true, false]),
+        // Without a painter an option is known by its label alone.
+        (true, "simsun", false, [false, false]),
+    ] {
+        let ctx = crate::test_support::context();
+        let mut filter = String::new();
+        let mut draw = |ui: &mut Ui| {
+            row(ui, "Font", |ui| match (fitting, known) {
+                (_, false) => searchable_dropdown_fitting(ui, "other_names", "", &mut filter, &options, None, true),
+                (true, true) => searchable_dropdown_fitting_with_painter(ui, "other_names", "", &mut filter, &options, None, true, &mut Known),
+                (false, true) => searchable_dropdown_with_painter(ui, "other_names", "", &mut filter, &options, None, None, &mut Known),
+            });
+        };
+        frame(&ctx, vec![], &mut draw);
+        let at = registry::handle_at("dialog:Font").unwrap();
+        frame(&ctx, pointer(at, true), &mut draw);
+        frame(&ctx, pointer(at, false), &mut draw);
+        frame(&ctx, vec![], &mut draw);
+        frame(&ctx, vec![egui::Event::Text(query.into())], &mut draw);
+        for _ in 0..3 {
+            frame(&ctx, vec![], &mut draw);
+        }
+        let shown = ["other:arial", "other:simsun"].map(|handle| registry::handle_at(handle).is_some());
+        assert_eq!(shown, listed, "{query}, fitting {fitting}, painter {known}");
+    }
 }
 
 #[test]
@@ -2709,4 +2795,65 @@ fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
     };
     assert_eq!(focused(value_id), Some(value_id));
     assert_eq!(focused(text_id), None);
+}
+
+/// Tab puts the focus ring around a pick field in each of its looks, and Space and Enter click it
+/// and leave it the keyboard. A pointer click takes the keyboard off it (#39320).
+#[test]
+fn a_pick_field_takes_the_keyboard_and_shows_the_focus_ring_in_every_look() {
+    for (active, filled) in [(true, true), (true, false), (false, true), (false, false)] {
+        let ctx = context();
+        let draw = |events: Vec<egui::Event>| {
+            let mut response = None;
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| response = Some(selection_field(ui, "Axis", Selection { active, filled })));
+            });
+            let response = response.unwrap();
+            let ring = egui::Stroke::new(1.5, solidcraft_theme::Tokens::get().accent);
+            let ringed = output.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.rect == response.rect && r.stroke == ring && r.stroke_kind == egui::StrokeKind::Middle)
+            });
+            (response.clicked(), response.has_focus(), ringed, response.rect.center())
+        };
+        let look = format!("active: {active}, filled: {filled}");
+        let (clicked, focused, ringed, at) = draw(vec![]);
+        assert_eq!((clicked, focused, ringed), (false, false, false), "{look}: at rest");
+        let (clicked, focused, ringed, _) = draw(key(egui::Key::Tab));
+        assert_eq!((clicked, focused, ringed), (false, true, true), "{look}: Tab");
+        assert!(pick_field_has_focus(&ctx), "{look}");
+        for press in [egui::Key::Space, egui::Key::Enter] {
+            let (clicked, focused, ringed, _) = draw(key(press));
+            assert_eq!((clicked, focused, ringed), (true, true, true), "{look}: {press:?}");
+        }
+        draw(pointer(at, true));
+        let (clicked, focused, ringed, _) = draw(pointer(at, false));
+        assert_eq!((clicked, focused, ringed), (true, false, false), "{look}: a pointer click");
+        assert!(!pick_field_has_focus(&ctx), "{look}");
+    }
+}
+
+/// A Tab sent past the pick fields lands on the control after them; Shift+Tab goes back to the field.
+#[test]
+fn a_tab_past_the_pick_fields_leaves_them_to_shift_tab() {
+    let ctx = context();
+    let draw = |events: Vec<egui::Event>, past: bool| {
+        let mut focus = (false, false);
+        let _ = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            if past {
+                tab_past_pick_fields(ui.ctx());
+            }
+            scope(ui, |ui| {
+                let field = selection_field(ui, "Axis", Selection { active: true, filled: false });
+                let next = ui.button("Next");
+                focus = (field.has_focus(), next.has_focus());
+            });
+        });
+        focus
+    };
+    draw(vec![], false);
+    assert_eq!(draw(key(egui::Key::Tab), true), (false, true));
+    let back = egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
+    draw(vec![back], false);
+    assert_eq!(draw(vec![], false), (true, false));
 }
