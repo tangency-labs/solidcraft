@@ -2924,6 +2924,38 @@ fn a_rib_ending_a_hair_inside_a_post_does_not_cross_a_gap_just_past_its_face() {
     assert!(!in_body(&s, "Body1", [9.999, 0.0, 9.0]) && !in_body(&s, "Body1", [9.999, 2.5, 9.0]), "the gap");
 }
 
+/// Slanted ribs that run on to a boss with a round at its foot and at its top. Where a rib's end
+/// comes near the end of a round, the round's torus carried on lies a hair from the boss's side or
+/// top. Taken for a second face there, it gave the rib slivers, and its join was refused. The
+/// volumes are those of 0.76.0, which looked for the rib's end without the exact faces.
+#[test]
+#[cfg(feature = "solidcore")]
+fn slanted_ribs_beside_a_boss_rounded_at_its_foot_and_top_join() {
+    // plate radius and height; boss radius and height; foot and top round; the rib's line and thickness
+    for (plate, boss, rounds, line, thickness, want) in [
+        ([38.7003, 2.5], [5.8206, 11.482], [0.9927, 5.2385], [[13.7352, 0.845], [6.8682, 10.2992]], 0.846, 12863.0518),
+        ([39.2789, 2.4902], [5.7744, 11.3888], [0.9876, 5.2995], [[13.6523, 0.8587], [6.8084, 10.4016]], 0.8433, 13139.1878),
+        ([38.0196, 2.5], [5.9131, 22.9363], [1.3655, 2.9566], [[13.0398, 2.2245], [6.561, 16.6741]], 1.1406, 13909.6924),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": plate[0], "height": plate[1], "base": [0, 0, -plate[1]], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": boss[0], "height": boss[1], "base": [0, 0, 0], "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[boss[0], 0, 0]], "radius": rounds[0]}));
+        run(&mut s, "solid.fillet", json!({"edges": [[boss[0], 0, boss[1]]], "radius": rounds[1]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "RibSketch"}));
+        run(&mut s, "sketch.line", json!({"points": line, "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": thickness, "extend": true}));
+        assert_eq!(measure(&mut s)["body_count"], 1);
+        let got = volume(&mut s);
+        assert!(rel(got, want) < 1e-6, "{got} against {want}");
+    }
+}
+
 /// A round post barely thicker than the rib, r 3.005 against 6: at the rib's faces it is only
 /// 2 sqrt(3.005^2 - 9) = 0.35 deep, so the end stops inside it and not past its far side. The rib adds
 /// 40 x 6 x 10 less the half of the post it runs into: 10 times 3 sqrt(r^2 - 9) + r^2 asin(3 / r).
@@ -4116,6 +4148,47 @@ fn emboss_with_no_face_carries_a_profile_off_a_flat_top_round_the_side_beside_it
     let reply = run(&mut s, "solid.emboss", json!({"sketch": "Side", "depth": 1}));
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("stands off `b`")), "{reply}");
     assert!((volume(&mut s) - before - 144.0).abs() < 1e-6);
+}
+
+#[test]
+fn emboss_carries_a_profile_from_one_round_onto_the_next() {
+    // #44420: a side of two rounds, radius 10 and then 20, tangent at (10, 0). A label across that
+    // line was refused, or left as a block of its own where the sketch touches the line itself.
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [-10, 0], "end": [10, 0], "connect": false}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-10, 0], "start": [10, 0], "end": [-10, 20], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 20], [-10, 0]], "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "profiles": [0], "operation": "new", "distance": 10}));
+        s
+    };
+    // A slice of a ring on each round, 4 high and 0.5 thick, `small` and `big` long.
+    let by_hand = |small: f64, big: f64| 4.0 * (small * (10.5 * 10.5 - 100.0) / 20.0 + big * (20.5 * 20.5 - 400.0) / 40.0);
+    let line = 5.0 * std::f64::consts::PI;
+    let (small, big) = (json!([0, -10, 5]), json!([4.142135623730951, 14.142135623730951, 5]));
+    // The sketch touches the small round at (0, -10), or both rounds on the line they share.
+    let inside = (json!({"origin": [0, -10, 5], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), [12.0, 19.0], by_hand(line - 12.0, 19.0 - line));
+    let shared = (json!({"origin": [10, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), [-4.0, 4.0], by_hand(4.0, 4.0));
+    for ((plane, [x0, x1], want), faces) in [(inside, [None, Some(&small)].to_vec()), (shared, [None, Some(&small), Some(&big)].to_vec())] {
+        for face in faces {
+            let mut s = part();
+            let before = volume(&mut s);
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": "Label"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, -2], "p1": [x1, 2]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut params = json!({"sketch": "Label", "depth": 0.5});
+            if let Some(face) = face {
+                params["face"] = face.clone();
+            }
+            let reply = run(&mut s, "solid.emboss", params);
+            let added = volume(&mut s) - before;
+            assert!((added - want).abs() < 1e-6, "{plane} {face:?}: {added}, not {want}");
+            assert!(reply["warning"].is_null(), "{plane} {face:?}: {reply}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{plane} {face:?}");
+        }
+    }
 }
 
 #[test]
@@ -5956,6 +6029,87 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     let m = solidcraft_kernel::measure(hull).unwrap();
     assert!(m.volume > cone * 1.02 && m.volume < PI * 225.0 * 30.0, "a bowed rail: {} against the cone's {cone}", m.volume);
     assert_ne!(before, s.doc.to_json(), "the rail sketches were added");
+}
+
+/// A sweep's guide rail is followed from its end by the path's start, in whatever order its curves
+/// were picked (#12106): a right triangle 8 across and 6 tall along 40, a quarter turn of radius 20
+/// and 20 more, its far corner on the outline 8 inside. From either end, and with the path picked
+/// from its far end too, it is the area, 24, times the way its middle goes, a third of the 8 inside.
+#[test]
+fn a_sweeps_guide_rail_is_followed_from_either_end() {
+    use std::f64::consts::PI;
+    let half = 0.5f64.sqrt();
+    let turn = |r: f64| json!([40.0 + r * half, 20.0 - r * half]);
+    let volume = 24.0 * (60.0 + (20.0 - 8.0 / 3.0) * PI / 2.0);
+    for (path, rail) in [(["p1", "p2", "p3"], ["r1", "r2", "r3"]), (["p1", "p2", "p3"], ["r3", "r2", "r1"]), (["p3", "p2", "p1"], ["r1", "r2", "r3"])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        for (name, inside) in [("p", 0.0), ("r", 8.0)] {
+            let id = |i: usize| format!("{name}{i}");
+            run(&mut s, "sketch.line", json!({"points": [[0, inside], [40, inside]], "ids": [id(1)]}));
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": [40, inside], "through": turn(20.0 - inside), "end": [60.0 - inside, 20], "id": id(2)}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[60.0 - inside, 20], [60.0 - inside, 40]], "ids": [id(3)]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Wedge"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [8, 0], [0, 6], [0, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sweep =
+            json!({"sketch": "Wedge", "path_sketch": "Path", "path": path, "rails": [{"curves": rail}], "operation": "new", "body_name": "Trim"});
+        run(&mut s, "solid.sweep", sweep);
+        let got = body_volume(&s, "Trim");
+        assert!(rel(got, volume) < 1e-3, "{path:?} {rail:?}: {got}, want {volume}");
+    }
+}
+
+/// A sweep along a guide rail joins a wall that the rail follows (#12106). An L of two walls 2 thick
+/// and 20 tall, 62 and 72 long, meets in a corner of radius 8 outside and 6 inside. A right triangle
+/// 2 wide and 10 tall runs along the inside at the top: the path 2 off the wall, the rail on it. The
+/// railed walls are splines a few micrometres off the corner, and the join was refused. Beside a
+/// path at one distance the rail changes nothing, so it is the wall, 2 (134 + 7 pi/2) 20, and the
+/// triangle's 10 along 134 and a quarter turn of radius 16/3 (its middle is 4/3 off the path).
+#[test]
+fn a_sweep_joins_the_wall_its_guide_rail_follows() {
+    use std::f64::consts::PI;
+    let half = 0.5f64.sqrt();
+    // from (60 - inside, -30) round the corner about (52, 32) to (-20, 40 - inside)
+    let outline = |s: &mut Session, name: &str, inside: f64| {
+        let (r, id) = (8.0 - inside, |i: usize| format!("{name}{i}"));
+        run(s, "sketch.line", json!({"points": [[60.0 - inside, -30], [60.0 - inside, 32]], "ids": [id(1)]}));
+        let through = [52.0 + r * half, 32.0 + r * half];
+        run(s, "sketch.arc.three_point", json!({"start": [60.0 - inside, 32], "through": through, "end": [52, 40.0 - inside], "id": id(2)}));
+        run(s, "sketch.line", json!({"points": [[52, 40.0 - inside], [-20, 40.0 - inside]], "ids": [id(3)]}));
+    };
+    let wall = 40.0 * (134.0 + 7.0 * PI / 2.0);
+    let strip = 10.0 * (134.0 + 16.0 / 3.0 * PI / 2.0);
+    for (y, rail) in [(-30, ["r1", "r2", "r3"]), (0, ["r1", "r2", "r3"]), (-30, ["r3", "r2", "r1"])] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+        outline(&mut s, "o", 0.0);
+        outline(&mut s, "i", 2.0);
+        run(&mut s, "sketch.line", json!({"points": [[60, -30], [58, -30]]}));
+        run(&mut s, "sketch.line", json!({"points": [[-20, 40], [-20, 38]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Wall", "profiles": [0], "distance": 20, "operation": "new", "body_name": "Wall"}));
+        assert!(rel(body_volume(&s, "Wall"), wall) < 1e-9);
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Path"}));
+        outline(&mut s, "p", 4.0);
+        outline(&mut s, "r", 2.0);
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Strip"}));
+        run(&mut s, "sketch.line", json!({"points": [[56, 20], [58, 20], [58, 10], [56, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sweep = json!({"sketch": "Strip", "path_sketch": "Path", "path": ["p1", "p2", "p3"], "rails": [{"curves": rail}], "operation": "join"});
+        run(&mut s, "solid.sweep", sweep);
+        let got = body_volume(&s, "Wall");
+        assert!(rel(got, wall + strip) < 1e-9, "{y} {rail:?}: {got}, want {}", wall + strip);
+        assert_eq!(s.model.state().bodies.len(), 1);
+    }
 }
 
 /// #34991 review: a loft to a point whose point is not past its last section is refused, with
@@ -16624,6 +16778,41 @@ fn a_number_added_to_a_parameter_in_a_scales_size_is_in_the_designs_unit() {
     run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["w + 1", null, null], "name": "Sized"}));
     assert_box(&s, [0.0; 3], [51.0, 20.0, 10.0], "in mm");
     assert_eq!(sizes_shown(&s, "Sized"), Some([Some("w + 1".to_string()), None, None]));
+}
+
+/// A size typed as `long = 100` makes the parameter `long` and is driven by it, as a box's length is:
+/// 100 mm, then 80 mm. A bare number is in the design's unit, 2 in = 50.8 mm, also beside a parameter.
+#[test]
+fn a_scales_size_can_define_a_parameter() {
+    let mut s = box_to_size(json!(40));
+    let made = run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["long = 100", null, null], "name": "Sized"}));
+    assert_eq!((made["defined"].as_str(), made["definitions"].as_array().map(Vec::len)), (Some("long"), Some(1)), "{made}");
+    assert_box(&s, [0.0; 3], [100.0, 20.0, 10.0], "made");
+    assert_eq!(sizes_shown(&s, "Sized"), Some([Some("long".to_string()), None, None]));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "80 mm"}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "the parameter changed");
+    let mut s = box_to_size(json!("40 mm"));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.scale", json!({"bodies": ["B"], "size": ["long = 2", "wide = w + 1", null], "name": "Sized"}));
+    assert_box(&s, [0.0; 3], [50.8, 75.4, 10.0], "in inches: 2 in, and 50 mm + 1 in");
+    let e = s.execute("solid.scale", &json!({"bodies": ["B"], "size": ["w = 3", null, null]})).unwrap_err().to_string();
+    assert!(e.contains("already a parameter `w`"), "{e}");
+}
+
+/// Two copies of one part picked together are the same body: 40 mm asked to be 80 is 80 in both, not
+/// scaled twice to 160, and the size it has is found although the copies are placed apart.
+#[test]
+fn a_scales_size_counts_copies_of_one_part_once() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Arm"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": part}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"component": "Arm", "translate": [300, 0, 0]}));
+    let picked = ["B".to_string(), "B (Arm:2)".to_string()];
+    assert_eq!(crate::cmd::scale_size::present_size(&s, &picked, &[], None).unwrap(), [40.0, 20.0, 10.0]);
+    run(&mut s, "solid.scale", json!({"bodies": picked, "size": [80, null, null]}));
+    assert_box(&s, [0.0; 3], [80.0, 20.0, 10.0], "both copies");
 }
 
 /// A Scale is edited as sizes only while asking for them again gives the factors it has. The factor
