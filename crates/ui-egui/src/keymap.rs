@@ -49,8 +49,6 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
-    "Alt+Left",
-    "Alt+Right",
     "Alt+Shift+Left",
     "Alt+Shift+Right",
     "Ctrl+8",
@@ -86,6 +84,8 @@ pub struct Keymap {
     recording_level: bool,
     /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
     pub(crate) level_down: Option<egui::Key>,
+    /// The X, Y and Z keys pressed during an orbit drag (`axis_orbit::track`).
+    pub(crate) axis_keys: crate::prefs::axis_orbit::Keys,
     /// Why that row refused the last key pressed.
     pub(crate) level_error: Option<String>,
 }
@@ -346,6 +346,21 @@ pub fn key_name(key: egui::Key, mods: egui::Modifiers) -> String {
     let mut s = modifier_prefix(mods, modifier);
     s.push_str(modifier.map_or_else(|| key.name(), |m| m.name()));
     s
+}
+
+/// Whether `key` is the one a shortcut calls `name`: either side of a modifier key, `Shift` say.
+pub(crate) fn is_key(key: egui::Key, name: &str) -> bool {
+    Modifier::of(key).map_or_else(|| egui::Key::from_name(name) == Some(key), |m| m.name() == name)
+}
+
+/// Whether `name`, as a shortcut names it, is a key [`key_held`] can follow.
+pub(crate) fn known_key(name: &str) -> bool {
+    egui::Key::from_name(name).is_some() || egui::Key::ALL.iter().any(|key| is_key(*key, name))
+}
+
+/// Whether the key a shortcut calls `name` is down.
+pub(crate) fn key_held(input: &egui::InputState, name: &str) -> bool {
+    input.keys_down.iter().any(|key| is_key(*key, name))
 }
 
 /// The modifiers in a shortcut name, before the key. `modifier` is the modifier the pressed key
@@ -731,11 +746,20 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
             }
             return;
         }
+        if id == crate::snap_cycle::HOLD {
+            crate::snap_cycle::press(app, key, repeat);
+            return;
+        }
         if repeat && matches!(id, "sketch.line.segment_kind" | "tab.view.pop_out" | "tab.view.move_to_window" | "view.wireframe") {
             return;
         }
         if id == DRAG_ZOOM {
             // The viewport reads the held chord. A key press must not latch Zoom.
+            return;
+        }
+        if crate::navigation::rolls_view(id).is_some() {
+            // `navigation::view_key` has rolled the view already, or left it alone while a menu
+            // or a rendered result is up.
             return;
         }
         // Pressed again while a tool of the same family is out, with Preferences › Sketch asking

@@ -500,6 +500,9 @@ pub struct ModeResult {
 #[serde(deny_unknown_fields)]
 #[schemars(deny_unknown_fields)]
 pub struct CheckParams {
+    /// Include the per-occurrence rule report for annotation.check.compare.
+    #[serde(default)]
+    pub coverage: bool,
     /// Only this component's annotations (default: every component's).
     #[serde(default)]
     pub component: Option<u64>,
@@ -616,9 +619,91 @@ pub struct UncheckedResult {
 /// What `annotation.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CheckResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
     pub findings: Vec<CheckFinding>,
     pub counts: Vec<CheckCount>,
     /// What the rules couldn't judge (left out when there is none).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<UncheckedResult>,
+}
+
+/// Snapshot of the checks actually offered by this checker. No inspection or compliance result.
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageReport {
+    pub format: u32,
+    /// SHA-256 of the saved file, or `unsaved:` plus a digest valid only for this checker version.
+    pub design_sha256: String,
+    /// `all` or `component:<id>`.
+    pub scope: String,
+    pub standards: Vec<CoverageStandard>,
+    pub checker_version: String,
+    pub rows: Vec<CoverageRow>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageStandard {
+    pub component: u64,
+    pub standard: String,
+    pub edition: String,
+}
+
+/// Stable within one design. Neither the order of the rows nor a rule revision identifies a check.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageKey {
+    pub component: u64,
+    /// Full path of occurrence IDs. Empty at the root.
+    pub occurrence: Vec<u64>,
+    pub plane: Option<u64>,
+    pub sketch: Option<u64>,
+    pub kind: String,
+    pub id: String,
+    /// Target kind and a digest of its saved reference, without paths or body names in clear text.
+    pub target: String,
+    pub rule: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Evaluated,
+    Finding(String),
+    NotApplicable,
+    Unchecked(String),
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageRow {
+    pub key: CoverageKey,
+    pub revision: u32,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompareChecks {
+    pub before: CoverageReport,
+    pub after: CoverageReport,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CoverageChange {
+    pub key: CoverageKey,
+    /// Null means that the report did not include this row.
+    pub before: Option<Outcome>,
+    pub after: Option<Outcome>,
+}
+
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct CoverageDiff {
+    /// Any entry prevents comparison.
+    pub incompatible: Vec<String>,
+    pub lost_coverage: Vec<CoverageChange>,
+    pub newly_evaluated: Vec<CoverageChange>,
+    pub changed_findings: Vec<CoverageChange>,
+    pub unknown: Vec<CoverageChange>,
 }
