@@ -2,6 +2,7 @@
 //! One formula supplies scalar, second derivative and interval evaluation.
 
 mod fit;
+pub mod runtime;
 pub use fit::{SplineFace, fit};
 
 use crate::{
@@ -96,6 +97,7 @@ pub trait Scalar:
     /// Sine and cosine in that order.
     fn trig(self) -> (Self, Self);
     /// Square with a nonnegative range for intervals.
+    #[must_use]
     fn square(self) -> Self {
         self * self
     }
@@ -162,7 +164,7 @@ pub trait Patch {
     /// Closed intervals for u and v.
     fn domain(&self) -> [[f64; 2]; 2];
     /// Raw formula for validated coordinates.
-    fn formula<T: Scalar>(&self, u: T, v: T) -> Result<[T; 3], Error>;
+    fn formula<T: runtime::Value>(&self, u: T, v: T) -> Result<[T; 3], Error>;
     /// Validate a closed parameter rectangle.
     fn check(&self, cell: [[f64; 2]; 2]) -> Result<(), Error> {
         for ([a, b], [lo, hi]) in cell.into_iter().zip(self.domain()) {
@@ -293,7 +295,8 @@ impl Recipe {
                     elevation, bands, ..
                 } = self
                 {
-                    if !(radius - amplitude.abs() - elevation.abs() > 1e-5) || bands == 0 {
+                    let clearance = radius - amplitude.abs() - elevation.abs();
+                    if !clearance.is_finite() || clearance <= 1e-5 || bands == 0 {
                         return Err(Error::Parameters);
                     }
                     if bands > 16 {
@@ -363,7 +366,7 @@ impl Patch for Chart {
                 let [x, y, z] = d;
                 let (mut a, mut b) = (one, zero);
                 for _ in 0..k {
-                    (a, b) = (a * x - b * y, a * y + b * x)
+                    (a, b) = (a * x - b * y, a * y + b * x);
                 }
                 let (s, p) = c(phase).trig();
                 let mut r = c(radius) + c(amplitude) * (a * p - b * s);
@@ -495,7 +498,7 @@ mod tests {
         }
     }
     fn close(a: f64, b: f64) {
-        assert!((a - b).abs() < 1e-10 * b.abs().max(1.), "{a} != {b}")
+        assert!((a - b).abs() < 1e-10 * b.abs().max(1.), "{a} != {b}");
     }
     fn check(p: &impl Patch) {
         let cell = p.domain();
@@ -552,7 +555,7 @@ mod tests {
                         (a.uv, b.uv),
                         (a.vv, b.vv),
                     ] {
-                        close(l, r)
+                        close(l, r);
                     }
                 }
             }
@@ -582,10 +585,10 @@ mod tests {
             let b = recipe.chart(2).unwrap().derivatives(-1., t).unwrap();
             for (x, y) in a.into_iter().zip(b) {
                 close(x.value, y.value);
-                close(x.v, y.v)
+                close(x.v, y.v);
             }
             for (x, y) in normal(a).unwrap().into_iter().zip(normal(b).unwrap()) {
-                close(x, y)
+                close(x, y);
             }
         }
     }
@@ -760,10 +763,10 @@ mod tests {
                 .into_iter()
                 .zip([x, y, -z])
             {
-                close(a, b)
+                close(a, b);
             }
             for (a, b) in phase.point(u, v).unwrap().into_iter().zip([x, y, z]) {
-                close(a, b)
+                close(a, b);
             }
         }
     }
@@ -811,11 +814,11 @@ mod tests {
             close(normal(p).unwrap()[2], sign);
         }
         for t in [-1_f64, -0.7, 0., 0.31, 1.] {
-            let lat = t.atan();
-            let expected =
-                25. + 5. * lat.cos().powi(5) + 3. * lat.cos().powi(2) * (10. * lat).cos();
+            let lat = det::atan(t);
+            let c = det::cos(lat);
+            let expected = 25. + 5. * det::powi(c, 5) + 3. * det::powi(c, 2) * det::cos(10. * lat);
             let [x, _, z] = recipe.chart(0).unwrap().point(0., t).unwrap();
-            close(x.hypot(z), expected);
+            close(det::hypot(x, z), expected);
         }
     }
 }

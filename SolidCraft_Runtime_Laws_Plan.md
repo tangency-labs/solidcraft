@@ -1,5 +1,7 @@
 # SolidCraft runtime laws for curves and surfaces
 
+[Goal](SolidCraft_Runtime_Laws_Goal.md) · [Implementation tracker](SolidCraft_Runtime_Laws_Implementation_Tracker.md) · [Learnings](SolidCraft_Runtime_Laws_Learnings.md)
+
 **Decision proposed for the fork** — Start with one small evaluator for
 curves and surfaces. Demonstrate a NACA 0012 profile as the first aerofoil
 and a torus with a user-defined tube radius as the first surface.
@@ -367,6 +369,27 @@ also gives interpolated ordinates at common x coordinates.
 Only the four-digit family is in scope here. Defer five-digit and
 six-series sections until these checks pass.
 
+## Individual patch faces for sheets and solids
+
+After R2, develop this path independently of radial solid templates.
+Keep geometry in SolidCore and route both front ends through commands.
+Begin with a graph over a rectangle. Require a verified regular and
+injective mapping for more general patches before making a face.
+
+| Step | Deliverable | Acceptance |
+|---|---|---|
+| P1 | Evaluate three coordinate laws on a bounded rectangle. Inspect all five partials, normals and boundary curves. | Use the box lid below. Test a nonperiodic endpoint at 2π, reversed orientation, a fold and a zero Jacobian. |
+| P2 | Fit a bounded graph and build an open sheet face with consistent parameter curves, 3D edges and vertices. | Check trim orientation and shared endpoints, join two patches into a sheet, trim it and round-trip the sheet. Verify boundary and internal edge use counts separately. |
+| P3 | Combine a law-defined face with ordinary planar faces. | Sew the box below. Check topology, volume, sections, Boolean results and a deliberately mismatched edge. Never silently cap a gap. |
+| P4 | Deliver curve and patch features through the SolidCraft UI and generated Python commands. | Create and edit from both interfaces, select faces and edges, test preview cancellation, downstream references, save, reopen, invalid edit rollback and exchange. Use the shared UI controls and existing command schemas. |
+
+For the lid use u and v in [0, 1] and coordinates
+`(40*u, 30*v, 10 + 16*A*u*(1-u)*v*(1-v))` in mm. With A in [0, 5]
+all four boundaries stay at z = 10. The central height is 10 + A.
+The polynomial is biquadratic. A bicubic Hermite patch can reproduce it.
+With a base at z = 0 the volume is `1200*(10 + 4*A/9)` mm³, exactly
+13,600 mm³ at A = 3. Check this before testing a non-polynomial lid.
+
 ## Surface geometry acceptance
 
 For a torus with major radius R, require a proven positive margin on
@@ -397,7 +420,7 @@ over both angles gives `100 + (A² + B²)/2` because the harmonics are
 distinct. The exact volume is `2π² R [100 + (A² + B²)/2]`. Use that
 answer before comparing with any numerical fit.
 
-## Test design and run log
+## Test design
 
 - **Every change** — Keep table-driven unit tests beside the module.
   Use `u*u - v*v` at (2, 3) to check the tuple
@@ -431,10 +454,5 @@ For R1 onwards, also run the focused tests with
 `cargo +1.100.1 test --manifest-path solidcore/Cargo.toml --locked -p cad-geom --lib law::`.
 Verify that the intended new tests actually ran.
 
-| Step | Revision | Evidence | Decision |
-|---|---|---|---|
-| R0 | `4361033466a` | Independent volume integrals agree for T0–T3 and S0–S4. All 10 focused unit tests and five release integration tests passed. Largest position bound was 0.002865 mm on S4, rounded up. | Preserve as the compiled reference. These results do not certify any runtime law. |
-
-**Next change** — R1 only. Show one successful evaluation, one parameter
-edit and one precise error location. Review the language size and test
-results before taking on geometry.
+See the [implementation tracker](SolidCraft_Runtime_Laws_Implementation_Tracker.md)
+for results and the next change.

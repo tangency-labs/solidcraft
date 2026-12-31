@@ -1,6 +1,8 @@
 //! Check the multi-span fit against the single-cell construction, including
 //! the whole control hull rather than just samples on the resulting surface.
 
+#![cfg(test)]
+
 use cad_geom::law::{Recipe, SplineFace, fit, visit_grid};
 use std::collections::BTreeSet;
 

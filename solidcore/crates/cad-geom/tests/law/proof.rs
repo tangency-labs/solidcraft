@@ -3,7 +3,10 @@
 //! rounded. No assumption about floating-point accuracy of the fitter.
 use cad_geom::{
     interval::Ivl as I,
-    law::{Chart, Error, Patch, Scalar, fit},
+    law::{
+        Chart, Error, Patch, Scalar, fit,
+        runtime::{Law, Reason, Value},
+    },
 };
 use std::{
     array::from_fn,
@@ -55,6 +58,30 @@ impl Series {
         })
     }
 }
+impl Value for Series {
+    fn valid(self) -> bool {
+        self.0.into_iter().all(I::is_finite)
+    }
+    fn ln_value(self) -> Result<Self, Reason> {
+        let x = self.0[0];
+        let y = x.ln_value()?;
+        let a = ONE / x;
+        let b = a * a;
+        // f^(j) / j! for log at x.
+        Ok(self.compose([
+            y,
+            a,
+            (Z - b) / I::from(2.),
+            b * a / I::from(3.),
+            (Z - b * b) / I::from(4.),
+        ]))
+    }
+    fn exp_value(self) -> Result<Self, Reason> {
+        let y = self.0[0].exp_value()?;
+        Ok(self.compose([y, y, y / I::from(2.), y / I::from(6.), y / I::from(24.)]))
+    }
+}
+
 impl Scalar for Series {
     fn trig(self) -> (Self, Self) {
         let (s, c) = self.0[0].trig();
@@ -94,6 +121,61 @@ impl Scalar for Series {
 type Point = [I; 3];
 type Block = [[Point; 4]; 4];
 type Domain = [[I; 2]; 2];
+
+#[test]
+fn runtime_chart_uses_the_same_hermite_fit_and_interval_checker() {
+    use cad_geom::law::{hermite, normal};
+    let domain = [[0., 1.]; 2];
+    let patch = Law::parse(["40*u", "30*v", "10+48*u*(1-u)*v*(1-v)"], domain, &[]).unwrap();
+    let chart = patch.surface().unwrap();
+    let controls = hermite(&chart, domain).unwrap();
+    let net = controls.map(|row| row.map(|p| p.map(I::from)));
+    let upper = bound(chart, [[Z, ONE]; 2], &net);
+    eprintln!("Runtime box lid position bound {upper:e} mm");
+    assert!(upper < 1e-9);
+    let height_sum: f64 = controls.iter().flatten().map(|p| p[2]).sum();
+    // Each cubic Bernstein basis function integrates to 1/4.
+    assert!((1200. * height_sum / 16. - 13600.).abs() < 1e-9);
+    let center = chart.derivatives(0.5, 0.5).unwrap();
+    assert_eq!(normal(center).unwrap(), [0., 0., 1.]);
+    let reversed = Law::parse(["40*v", "30*u", "10"], domain, &[]).unwrap();
+    assert_eq!(
+        normal(reversed.derivatives([0.5; 2]).unwrap()).unwrap(),
+        [0., 0., -1.]
+    );
+    let fold = Law::parse(["(u-0.5)*(u-0.5)", "v", "0"], domain, &[]).unwrap();
+    assert_eq!(
+        normal(fold.derivatives([0.5; 2]).unwrap()),
+        Err(Error::Singular)
+    );
+    let end = std::f64::consts::TAU;
+    let strips = Law::parse(["u", "v", "0"], [[0., end], [0., 1.]], &[]).unwrap();
+    let strip = strips.surface().unwrap();
+    assert_eq!(
+        hermite(&strip, strip.domain()).unwrap()[3][3],
+        [end, 1., 0.]
+    );
+}
+
+#[test]
+fn runtime_fourth_coefficients_include_the_analytic_values() {
+    let expr = Law::parse(["ln(1+u)", "exp(v)", "exp(ln(1+u))"], [[0., 1.]; 2], &[]).unwrap();
+    let chart = expr.surface().unwrap();
+    let t = Series([Z, ONE, Z, Z, Z]);
+    let [log, exp, id] = chart.formula(t, t).unwrap();
+    for (series, expected) in [
+        (log, [0., 1., -0.5, 1. / 3., -0.25]),
+        (exp, [1., 1., 0.5, 1. / 6., 1. / 24.]),
+        (id, [1., 1., 0., 0., 0.]),
+    ] {
+        for (box_, x) in series.0.into_iter().zip(expected) {
+            assert!(
+                box_.lo <= x && box_.hi >= x && box_.hi - box_.lo < 1e-10,
+                "{box_:?} {x}"
+            );
+        }
+    }
+}
 fn lerp(a: I, b: I, t: I) -> I {
     a + (b - a) * t
 }
@@ -136,7 +218,7 @@ fn curve([a, b, c, d]: [Point; 4], t: I) -> Point {
     })
 }
 
-fn fourth(chart: Chart, dom: Domain, axis: usize) -> Point {
+fn fourth(chart: &impl Patch, dom: Domain, axis: usize) -> Point {
     let [u, v] = from_fn(|i| {
         let [a, b] = dom[i];
         Series([a.hull(b), if i == axis { b - a } else { Z }, Z, Z, Z])
@@ -150,7 +232,7 @@ fn fourth(chart: Chart, dom: Domain, axis: usize) -> Point {
 // on the outer intervals the lone negative weight is >= -1/6.
 // Apply (1-Lu) + Lu(1-Lv) to the residual. The spline's fourth
 // partials vanish on each closed polynomial piece.
-fn bound(chart: Chart, dom: Domain, net: &Block) -> f64 {
+fn bound(chart: impl Patch + Copy, dom: Domain, net: &Block) -> f64 {
     let nodes = [0., 0.25, 0.75, 1.].map(I::from);
     let [[a, b], [c, d]] = dom;
     let errors = nodes.map(|u| {
@@ -160,8 +242,8 @@ fn bound(chart: Chart, dom: Domain, net: &Block) -> f64 {
             [0, 1, 2].map(|i| p[i] - q[i])
         })
     });
-    let m = fourth(chart, dom, 0);
-    let n = fourth(chart, dom, 1);
+    let m = fourth(&chart, dom, 0);
+    let n = fourth(&chart, dom, 1);
     let mut sq = Z;
     for i in 0..3 {
         let rows = errors.map(|row| controls(row.map(|p| p[i])));
