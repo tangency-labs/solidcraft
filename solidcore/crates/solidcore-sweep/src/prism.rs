@@ -33,6 +33,7 @@ pub use solidcore_kernel::prism::profile;
 pub use solidcore_kernel::prism::reach;
 pub use solidcore_kernel::prism::read;
 pub use solidcore_kernel::prism::section;
+pub use solidcore_kernel::prism::section_measure;
 pub mod recognition;
 pub use solidcore_kernel::prism::sheet;
 pub mod shell;

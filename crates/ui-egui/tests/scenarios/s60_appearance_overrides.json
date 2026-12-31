@@ -32,5 +32,15 @@
   {"expect": {"query": {"command": "appearance.list", "path": ["bodies"], "value": {}}}},
   {"call": "engine.execute", "params": {"command": "edit.undo", "params": {}}},
   {"expect": {"query": {"command": "appearance.list", "path": ["bodies", "Body1", "color"], "value": "#c42824"}}},
-  {"expect": {"query": {"command": "appearance.list", "path": ["bodies", "Body2", "color"], "value": "#c42824"}}}
+  {"expect": {"query": {"command": "appearance.list", "path": ["bodies", "Body2", "color"], "value": "#c42824"}}},
+  {"note": "The Component Colors swatches for a body and its feature leave the assigned finish alone."},
+  {"call": "engine.execute", "params": {"command": "select.clear", "params": {}}},
+  {"call": "ui.menu", "params": {"x": 180, "y": 260, "target": {"type": "timeline", "feature": 1}}},
+  {"call": "ui.menuPick", "params": {"item": "#E65C5C"}},
+  {"call": "ui.menu", "params": {"x": 180, "y": 260, "target": {"type": "body", "name": "Body1"}}},
+  {"call": "ui.menuPick", "params": {"item": "#5C5CE6"}},
+  {"call": "ui.menu", "params": {"x": 180, "y": 260, "target": {"type": "body", "name": "Body1"}}},
+  {"call": "ui.menuPick", "params": {"item": "Show one color"}},
+  {"call": "engine.execute", "params": {"command": "inspect.colored_components", "params": {"enabled": false}}},
+  {"expect": {"errors": 0, "query": {"command": "appearance.list", "path": ["bodies", "Body1", "color"], "value": "#c42824"}}}
 ]

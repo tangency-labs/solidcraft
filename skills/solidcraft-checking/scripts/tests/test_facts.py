@@ -339,7 +339,7 @@ def test_slot_ids_count_on_from_the_curves_before_it():
         cmd("sketch.slot.overall", p0=[-10, 0], p1=[10, 0], width=4),
     ])[-2]["created"]
     assert created["curves"] == ["l5", "a1", "l6", "a2", "l7"]
-    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center", "p9"]
+    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center", "p9", "p10", "p11"]
 
 
 def test_two_concentric_circles_extrude_as_a_ring():
