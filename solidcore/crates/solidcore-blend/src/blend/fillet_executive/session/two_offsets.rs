@@ -159,6 +159,7 @@ struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
     section_feet: Option<[[f64; 2]; 2]>,
+    asked_feet: Option<[[f64; 2]; 2]>,
     held: Option<ChamferDefinition>,
 }
 
@@ -1477,7 +1478,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -1491,6 +1492,7 @@ impl FilletSession<'_> {
         on_curves: &[bool],
         laws: &[Option<OffsetLaws>],
         section_feet: &[Option<[[f64; 2]; 2]>],
+        asked_feet: &[Option<[[f64; 2]; 2]>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1605,6 +1607,7 @@ impl FilletSession<'_> {
                     on_curves.get(index).copied().unwrap_or(false);
                 retained.base_mut().chamfer_section_feet =
                     section_feet.get(index).copied().flatten();
+                retained.base_mut().chamfer_asked_feet = asked_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2782,6 +2785,7 @@ impl FilletSession<'_> {
                 asked
             };
             let mut section_feet = None;
+            let mut asked_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2890,6 +2894,10 @@ impl FilletSession<'_> {
                                         return Err(self.larger_than_face(id, Some(face)));
                                     }
                                 }
+                                asked_feet = chamfer_section::feet_coordinates(wedge, bends, size);
+                                if on_second {
+                                    asked_feet = asked_feet.map(|[a, b]| [b, a]);
+                                }
                                 None
                             }
                         }
@@ -2901,6 +2909,7 @@ impl FilletSession<'_> {
                 straight: chamfer,
                 curved,
                 section_feet,
+                asked_feet,
                 held: match size {
                     _ if !stationwise => None,
                     // measured from the support the distance is along, 1 or 2
@@ -2934,11 +2943,13 @@ impl FilletSession<'_> {
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
         let mut section_contacts = Vec::new();
+        let mut asked_contacts = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         let mut laws: Vec<Option<OffsetLaws>> = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             laws.push(None);
+            asked_contacts.push(None);
             let entry = built
                 .get(index)
                 .copied()
@@ -2947,6 +2958,7 @@ impl FilletSession<'_> {
                 straight,
                 curved,
                 section_feet,
+                asked_feet,
                 held,
             }) = entry
             else {
@@ -3008,6 +3020,11 @@ impl FilletSession<'_> {
             };
             on_curves.push(on_curve);
             section_contacts.push(if on_curve { section_feet } else { None });
+            if held.is_none() {
+                if let Some(slot) = asked_contacts.last_mut() {
+                    *slot = asked_feet;
+                }
+            }
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -3034,6 +3051,7 @@ impl FilletSession<'_> {
             &on_curves,
             &laws,
             &section_contacts,
+            &asked_contacts,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)

@@ -14440,6 +14440,171 @@ mod round_consumes_small_arc {
         }
     }
 
+    /// What a chamfer leaves that ends `down` along the wall and `along` from the edge, straight, on
+    /// the R3 arc carried on past its end, its flat run on to the R20 arc. The outline is that arc
+    /// from 0 to where the flat meets it, the flat down to the wall, and the two axis segments.
+    fn volume_after_flat(down: f64, along: f64) -> f64 {
+        let h = small_height();
+        let a = [0.0, wall_end() - down];
+        // round from the edge by the chord `along`
+        let t = det::atan2(wall_end() - h, -2.5) - 2.0 * (along / 6.0).asin();
+        assert!(t < det::atan2(h, -9.5), "{along} ends on the small arc");
+        let b = [2.5 + 3.0 * det::cos(t), h + 3.0 * det::sin(t)];
+        // |a + s (b - a) - (12, 0)| = 20
+        let (u, v) = ([b[0] - a[0], b[1] - a[1]], [a[0] - 12.0, a[1]]);
+        let (uu, uv) = (u[0] * u[0] + u[1] * u[1], u[0] * v[0] + u[1] * v[1]);
+        let s = (-uv + (uv * uv - uu * (v[0] * v[0] + v[1] * v[1] - 400.0)).sqrt()) / uu;
+        let q = [a[0] + s * u[0], a[1] + s * u[1]];
+        let flat = 0.5 * (q[0] * a[1] - a[0] * q[1]);
+        6.0 * (arc(12.0, 0.0, 20.0, 0.0, det::atan2(q[1], q[0] - 12.0)) + flat)
+    }
+
+    /// The plate with the edge at the wall's end chamfered, `down` along the wall and `along` on the
+    /// small arc, turned out of its plane where `turned`.
+    fn chamfered(scale: f64, turned: bool, [down, along]: [f64; 2]) -> solidcore_ops::Result<Body> {
+        use solidcore_ops::{chamfer_sides_facing, ChamferSecond};
+        let b = part(scale);
+        let mut pick = [0.0, scale * wall_end(), scale * 3.0];
+        let mut wall = [-1.0, 0.0, 0.0];
+        if turned {
+            b.transform(&[
+                [0.0, 0.0, -1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [40.0, -10.0, 25.0, 1.0],
+            ])
+            .unwrap();
+            pick = [pick[2] + 40.0, pick[1] - 10.0, 25.0 - pick[0]];
+            wall = [0.0, 0.0, 1.0];
+        }
+        let e = edge_at(&b, pick);
+        if down == along {
+            blend(
+                &b,
+                Blend::Chamfer,
+                &[e],
+                &[down * scale],
+                &[],
+                Corners::Filled,
+            )?;
+        } else {
+            let second = ChamferSecond::Distance(along * scale);
+            chamfer_sides_facing(&b, &[e], down * scale, second, wall)?;
+        }
+        Ok(b)
+    }
+
+    /// A chamfer longer than the R3 arc beside its edge keeps its flat and runs on to the R20 arc.
+    /// From 1.658, where its foot on the wall is level with the small arc's centre, no offsets from
+    /// the faces hold it, and it was rolled on by those of a flat section: 4 took 9.143 off
+    /// the wall and left 2677.76.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_its_flat_on_to_the_next_arc() {
+        fixes();
+        for size in [1.67, 2.0, 2.5, 3.0, 4.0, 4.8] {
+            let b = chamfered(1.0, false, [size, size]).unwrap_or_else(|e| panic!("{size}: {e}"));
+            check(&b, volume_after_flat(size, size));
+        }
+        for (scale, turned) in [(2.0, false), (1.0, true), (0.5, true)] {
+            for size in [2.0, 4.0] {
+                let b = chamfered(scale, turned, [size, size])
+                    .unwrap_or_else(|e| panic!("{size} at {scale}: {e}"));
+                check(&b, volume_after_flat(size, size) * scale.powi(3));
+            }
+        }
+    }
+
+    /// The same with two distances, the longer one on either face.
+    #[test]
+    fn a_two_distance_chamfer_past_a_short_arc_keeps_its_flat() {
+        fixes();
+        for sizes in [[2.0, 3.0], [3.0, 2.0], [5.0, 1.5], [1.8, 4.0]] {
+            for turned in [false, true] {
+                let b = chamfered(1.0, turned, sizes).unwrap_or_else(|e| panic!("{sizes:?}: {e}"));
+                check(&b, volume_after_flat(sizes[0], sizes[1]));
+            }
+        }
+    }
+
+    /// The inside corner of a pocket of the plate's outline: the chamfer fills what the plate's
+    /// takes off, its flat run on to the R20 wall.
+    #[test]
+    fn a_chamfer_in_a_pocket_s_corner_past_a_short_arc_keeps_its_flat() {
+        fixes();
+        for size in [1.67, 2.0, 3.0, 4.0] {
+            let corners = [[-10.0, -10.0], [42.0, -10.0], [42.0, 30.0], [-10.0, 30.0]];
+            let outer = Region2 {
+                outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+                holes: vec![],
+            };
+            let plane = Plane {
+                origin: Vec3::new(0.0, 0.0, 0.0),
+                x: Vec3::new(1.0, 0.0, 0.0),
+                y: Vec3::new(0.0, 1.0, 0.0),
+            };
+            let block = extrude_planar_regions(&plane, &[outer], 0.0, 6.0).unwrap();
+            let b = boolean(block, part(1.0), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let whole = 52.0 * 40.0 * 6.0;
+            check(&b, whole - initial_volume());
+            let e = edge_at(&b, [0.0, wall_end(), 3.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}: {e}"));
+            check(&b, whole - volume_after_flat(size, size));
+        }
+    }
+
+    /// The short arc runs into a flat side instead: the wall `x = 0` up to `y = 10`, an arc of radius
+    /// 3 about (2.5, 10 - s) with `s = sqrt(3^2 - 2.5^2)`, from the wall round to 125 degrees,
+    /// and its tangent there on to `x = 30`. The chamfer's flat is run on to that side, by hand as
+    /// two lines that meet.
+    #[test]
+    fn a_chamfer_past_a_short_arc_keeps_its_flat_on_to_a_flat_side() {
+        fixes();
+        let c = [2.5, 10.0 - (9.0_f64 - 6.25).sqrt()];
+        let start = det::atan2(10.0 - c[1], -2.5);
+        let end = 125.0_f64.to_radians();
+        let far = [c[0] + 3.0 * det::cos(end), c[1] + 3.0 * det::sin(end)];
+        let slope = -det::cos(end) / det::sin(end);
+        let last = far[1] + slope * (30.0 - far[0]);
+        let b = || {
+            common::built(|k| {
+                let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+                let curves = [
+                    KCurve::from(create_line_segment(p(0.0, 0.0), p(30.0, 0.0))?),
+                    KCurve::from(create_line_segment(p(30.0, 0.0), p(30.0, last))?),
+                    KCurve::from(create_line_segment(p(30.0, last), p(far[0], far[1]))?),
+                    KCurve::from(create_arc(p(c[0], c[1]), 3.0, 125.0, start.to_degrees())?),
+                    KCurve::from(create_line_segment(p(0.0, 10.0), p(0.0, 0.0))?),
+                ];
+                let refs: Vec<Option<&KCurve>> = curves.iter().map(Some).collect();
+                create_linear_sweep(k, &refs, solidcore::Vec3::Z, 6.0, true)
+            })
+        };
+        // twice a polygon's area over the axes' corner: the sides x = 30 and the slope, then `rest`
+        let sides = |from: [f64; 2]| 30.0 * last + (30.0 * from[1] - from[0] * last);
+        check(
+            &b(),
+            3.0 * sides(far) + 6.0 * arc(c[0], c[1], 3.0, end, start),
+        );
+        let long = 3.0 * (start - end);
+        for size in [1.67, 2.0, 3.0, 4.0, 5.0] {
+            let t = start - 2.0 * (size / 6.0_f64).asin();
+            assert!(3.0 * (start - t) > long, "{size} ends on the arc");
+            let a = [0.0, 10.0 - size];
+            let u = [c[0] + 3.0 * det::cos(t), c[1] + 3.0 * det::sin(t) - a[1]];
+            // a + s u on the side y = far.y + slope (x - far.x)
+            let s = (far[1] - slope * far[0] - a[1]) / (u[1] - slope * u[0]);
+            let q = [s * u[0], a[1] + s * u[1]];
+            let b = b();
+            let e = edge_at(&b, [0.0, 10.0, 3.0]);
+            blend(&b, Blend::Chamfer, &[e], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size}: {e}"));
+            check(&b, 3.0 * (sides(q) + q[0] * a[1]));
+        }
+    }
+
     #[test]
     fn nearest_existing_round_and_round_on_small_arc_keep_their_volume() {
         fixes();

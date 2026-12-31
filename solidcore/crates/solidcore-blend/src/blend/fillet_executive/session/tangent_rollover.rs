@@ -56,7 +56,7 @@ use crate::blend::fillet_solver::p1::{
 use crate::blend::fillet_solver::p5::edge_ride::balls_held_by_edge;
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{
-    carried_flat_offsets, tangent_rollover_supports, CarriedFlat, Rollover,
+    carried_flat_offsets, flat_past_round_sides, tangent_rollover_supports, CarriedFlat, Rollover,
 };
 use crate::curve::curve::p9::CurveSolveOptions;
 use crate::curve::curve::Curve;
@@ -403,6 +403,32 @@ impl FilletSession<'_> {
                 })
             })
             .collect();
+        // a chamfer that no offsets from its round face hold keeps the flat between its two feet,
+        // run on over that face where it is the shorter, or isn't rolled over it at all
+        let mut flats: Vec<Option<CarriedFlat>> = vec![None; ids.len()];
+        for (((own, decision), flat), &id) in all_inputs
+            .iter()
+            .zip(&mut own_decisions)
+            .zip(&mut flats)
+            .zip(&ids)
+        {
+            let asked = self.objects.solver(id)?.base().chamfer_asked_feet;
+            let (Some(own), Some(asked), Some(Ok(Some(sides)))) = (own, asked, decision) else {
+                continue;
+            };
+            if !own.chamfer {
+                continue;
+            }
+            (*sides, *flat) = flat_past_round_sides(
+                k,
+                &mut *self.objects.target,
+                (own.edge, own.faces),
+                own.offsets,
+                asked,
+                *sides,
+                own.tangency,
+            )?;
+        }
         for decision in &mut own_decisions {
             // only a cancellation or an unported step stops here, as `ignored` lets through;
             // any other failure is the round's own to report where it is decided
@@ -479,7 +505,11 @@ impl FilletSession<'_> {
             // (tangency-labs/solidcraft#42206) a chamfer that adds material, rolled over a convex
             // crease between flat faces, keeps its own flat, carried on to the faces it rolls
             // onto: the offsets that put its feet there ([`carried_flat_offsets`])
-            let mut flat = None;
+            let mut flat = if closed.is_some() {
+                flats.get_mut(i).and_then(Option::take)
+            } else {
+                None
+            };
             let mut rollovers = if let Some(rollovers) = beside_rolled {
                 rollovers
             } else if let Some(rollovers) = closed.filter(|_| !sharp) {
