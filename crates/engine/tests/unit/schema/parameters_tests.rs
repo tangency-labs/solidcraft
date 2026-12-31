@@ -16,7 +16,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ParamRenameParams>(), &["name", "new_name"]);
     assert_keys(input_schema_for::<ParamNameParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamCommentParams>(), &["comment", "name"]);
-    assert_keys(input_schema_for::<ParamFavoriteParams>(), &["favorite", "name"]);
+    assert_keys(input_schema_for::<ParamFavoriteParams>(), &["favorite", "name", "slider"]);
     assert_keys(input_schema_for::<ParamMoveParams>(), &["after", "before", "name"]);
     assert_keys(
         input_schema_for::<ParamChangeParams>(),
@@ -58,6 +58,7 @@ fn strict_keeps_todays_errors() {
         ("parameters.comment", json!({"name": "W", "comment": 5})),
         ("parameters.favorite", json!({"name": []})),
         ("parameters.favorite", json!({"name": "Nope"})),
+        ("parameters.favorite", json!({"name": "W", "slider": {"min": 5, "max": 5}})),
         ("parameters.move", json!({"name": "W"})),
         ("parameters.move", json!({"name": "W", "before": "A", "after": "B"})),
         ("parameters.move", json!({"name": "W", "before": 5})),
@@ -175,6 +176,8 @@ fn parameter_edits_reply_with_their_schemas() {
     run("parameters.comment", json!({"name": "H", "comment": "Height"}), output_schema_for::<ParamCommented>());
     let r = run("parameters.favorite", json!({"name": "H", "favorite": false}), output_schema_for::<ParamFavorited>());
     assert_eq!(r["favorite"], false, "{r}");
+    let r = run("parameters.favorite", json!({"name": "H", "slider": {"min": 1, "max": 9}}), output_schema_for::<ParamFavorited>());
+    assert_eq!(r["slider"], json!({"min": 1.0, "max": 9.0, "unit": "mm"}), "{r}");
     let r = run("parameters.move", json!({"name": "H", "before": "W"}), output_schema_for::<ParamMoved>());
     let at = |name: &str| r["order"].as_array().and_then(|order| order.iter().position(|n| n == name));
     assert!(at("H").is_some() && at("H") < at("W"), "{r}");

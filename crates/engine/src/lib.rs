@@ -10799,6 +10799,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         links,
         configs,
         favorites,
+        slider_ranges,
         canvases,
         point_clouds,
         param_comments,
@@ -10888,6 +10889,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *links == b.links
         && *configs == b.configs
         && *favorites == b.favorites
+        && *slider_ranges == b.slider_ranges
         && *canvases == b.canvases
         && *point_clouds == b.point_clouds
         && *param_comments == b.param_comments

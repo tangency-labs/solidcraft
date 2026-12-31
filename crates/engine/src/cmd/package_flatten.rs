@@ -227,6 +227,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.user_parameter_groups = Default::default();
     flat.param_comments.clear();
     flat.favorites.clear();
+    flat.slider_ranges.clear();
     flat.configs = Default::default();
     flat.parts.clear();
     flat.links.clear();

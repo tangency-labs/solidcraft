@@ -2737,6 +2737,129 @@ mod tests {
         assert!(h.app.params.as_ref().unwrap().error.is_none());
     }
 
+    /// #28295: a key parameter's slider keeps to the range typed for it: its ends and its steps
+    /// are reached by dragging, they hold still during the drag, and the value typed past the
+    /// range stays until the slider moves. Emptied boxes take the range off again.
+    #[test]
+    fn a_key_parameters_slider_keeps_to_the_range_typed_for_it() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"gap","expression":"5 mm","favorite":true})).unwrap();
+        h.app.params.as_mut().unwrap().redesign.compact = Some(Default::default());
+        h.frames(6);
+        let gap = |h: &crate::scenario::Harness| h.app.session.doc.eval("gap", solidcraft_engine::doc::expr::Kind::Length).unwrap();
+        let drag = |h: &mut crate::scenario::Harness, from: f32, to: f32| {
+            let r = crate::scenario::rect_of("params:key:slider:gap").unwrap();
+            let at = |x: f32| egui::pos2(r.left() + r.width() * x, r.center().y);
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            h.frame_with(vec![egui::Event::PointerMoved(at(from))]);
+            h.frame_with(vec![button(at(from), true)]);
+            for k in 1..=6 {
+                h.frame_with(vec![egui::Event::PointerMoved(at(from + (to - from) * k as f32 / 6.0))]);
+            }
+            h.frame_with(vec![button(at(to), false)]);
+            h.frames(3);
+        };
+        let set = |h: &mut crate::scenario::Harness, texts: [&str; 3]| {
+            for (label, text) in ["Minimum", "Maximum", "Step"].into_iter().zip(texts) {
+                h.step(&json!({"click":{"handle":format!("params:key:range:{label}:gap")}})).unwrap();
+                h.step(&json!({"key":"A","cmd":true})).unwrap();
+                if text.is_empty() {
+                    h.step(&json!({"key":"Backspace"})).unwrap();
+                } else {
+                    h.step(&json!({"text":text})).unwrap();
+                }
+                h.step(&json!({"key":"Enter"})).unwrap();
+                h.frames(3);
+            }
+        };
+        h.step(&json!({"click":{"handle":"params:key:range:gap"}})).unwrap();
+        h.frames(3);
+        set(&mut h, ["2", "12 mm", "2.5"]);
+        assert!(h.app.params.as_ref().unwrap().error.is_none(), "{:?}", h.app.params.as_ref().unwrap().error);
+        let range = h.app.session.doc.slider_ranges.get("gap").cloned().unwrap();
+        assert_eq!((range.min, range.max, range.step, range.unit.as_str()), (Some(2.0), Some(12.0), Some(2.5), "mm"));
+        assert_eq!(gap(&h), 5.0, "setting the range changes no value");
+        drag(&mut h, 0.3, 0.98);
+        assert_eq!(gap(&h), 12.0);
+        drag(&mut h, 0.98, 0.52);
+        assert_eq!(gap(&h), 7.0, "two steps above the minimum");
+        drag(&mut h, 0.5, 0.02);
+        assert_eq!(gap(&h), 2.0);
+        // A minimum that is tiny beside the step stays itself: zero would be outside the range.
+        set(&mut h, ["2e-10", "2", "1"]);
+        drag(&mut h, 0.9, 0.02);
+        assert_eq!(gap(&h), 2e-10);
+        // Without a maximum the far end is twice the value the drag began at, however far it goes.
+        set(&mut h, ["2", "", ""]);
+        h.app.run("parameters.change", json!({"name":"gap","expression":"5 mm"})).unwrap();
+        h.frames(3);
+        drag(&mut h, 0.4, 0.99);
+        assert!((gap(&h) - 10.0).abs() < 0.3, "{}", gap(&h));
+        // Text that is no number is refused with the reason, and the range stays.
+        set(&mut h, ["two", "", ""]);
+        assert!(h.app.params.as_ref().unwrap().error.is_some());
+        assert_eq!(h.app.session.doc.slider_ranges.get("gap").unwrap().min, Some(2.0));
+        for endless in ["inf", "NaN", "1e999"] {
+            set(&mut h, [endless, "", ""]);
+            assert!(h.app.params.as_ref().unwrap().error.is_some(), "{endless}");
+            assert_eq!(h.app.session.doc.slider_ranges.get("gap").unwrap().min, Some(2.0), "{endless}");
+        }
+        set(&mut h, ["", "", ""]);
+        assert!(h.app.session.doc.slider_ranges.is_empty() && h.app.params.as_ref().unwrap().error.is_none());
+
+        // A step that doesn't divide the range: the slider stops at the last one within it.
+        h.app.run("parameters.favorite", json!({"name":"gap","slider":{"min":2,"max":12,"step":6}})).unwrap();
+        h.frames(3);
+        drag(&mut h, 0.4, 0.99);
+        assert_eq!(gap(&h), 8.0);
+        // Set elsewhere while the boxes are open, the range shows in them, and leaving one untouched
+        // writes nothing back.
+        let saved = |h: &crate::scenario::Harness| h.app.session.doc.slider_ranges.get("gap").map(|r| (r.min, r.max, r.step));
+        h.app.run("parameters.favorite", json!({"name":"gap","slider":{"min":3,"max":1.0/0.3 * 5.0}})).unwrap();
+        let undo = h.app.session.undo.len();
+        h.frames(3);
+        h.step(&json!({"click":{"handle":"params:key:range:Minimum:gap"}})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert_eq!((saved(&h), h.app.session.undo.len()), (Some((Some(3.0), Some(1.0 / 0.3 * 5.0), None)), undo));
+        // Text typed in a box is saved when the … closes the boxes, and the maximum keeps all its digits.
+        h.step(&json!({"click":{"handle":"params:key:range:Minimum:gap"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"4"})).unwrap();
+        h.step(&json!({"click":{"handle":"params:key:range:gap"}})).unwrap();
+        h.frames(3);
+        assert_eq!(saved(&h), Some((Some(4.0), Some(1.0 / 0.3 * 5.0), None)));
+        assert!(crate::scenario::rect_of("params:key:range:Minimum:gap").is_none(), "the boxes are closed");
+    }
+
+    /// The ends a range leaves open: twice the value, past the other end, and on a step.
+    #[test]
+    fn an_open_end_of_a_slider_is_past_the_other_and_on_a_step() {
+        let ends = |value, min, max, step| {
+            let range = solidcraft_engine::doc::slider_range::SliderRange { min, max, step, unit: "mm".into() };
+            super::redesign::slider_ends(value, Some(&range))
+        };
+        assert_eq!(super::redesign::slider_ends(5.0, None), (-10.0, 10.0), "without a range as before");
+        assert_eq!(ends(5.0, Some(2.0), Some(9.0), None), (2.0, 9.0));
+        assert_eq!(ends(5.0, Some(2.0), None, None), (2.0, 10.0));
+        assert_eq!(ends(5.0, Some(50.0), None, None), (50.0, 60.0));
+        assert_eq!(ends(5.0, None, Some(-50.0), None), (-60.0, -50.0));
+        assert_eq!(ends(5.0, None, None, Some(3.0)), (-12.0, 12.0));
+        // The last step within the range is the far end: past it the slider would leave the range.
+        assert_eq!(ends(5.0, None, Some(7.0), Some(3.0)), (-12.0, 6.0));
+        assert_eq!(ends(5.0, Some(2.0), Some(12.0), Some(6.0)), (2.0, 8.0));
+        assert_eq!(ends(0.1, Some(0.0), Some(0.3), Some(0.1)), (0.0, 0.3), "three steps, but for rounding");
+        assert_eq!(ends(5.0, Some(2.0), None, Some(3.0)), (2.0, 11.0));
+        // Small numbers stay; only what adding steps leaves behind goes.
+        let clean = super::redesign::without_dust;
+        assert_eq!((clean(4e-10, 1e-10), clean(0.1 + 0.2, 0.0), clean(-0.3 + 3.0 * 0.1, -0.3)), (4e-10, 0.3, 0.0));
+        assert_eq!((clean(2e-10, 2e-10), clean(-2e-10, -2e-10)), (2e-10, -2e-10), "a small end beside a large step");
+        assert_eq!(clean(-1000.0 + 10_001.0 * 0.1, -1000.0), 0.1);
+        assert_eq!((clean(0.0, 0.0), clean(5e-324, 0.0), clean(1e300, 0.0)), (0.0, 5e-324, 1e300));
+        assert_eq!(clean(1_000_000.000_000_1, 0.0), 1_000_000.000_000_1);
+    }
+
     /// #28574: the filter and export bar stays put while the rows scroll under it.
     #[test]
     fn params_filter_bar_stays_at_the_top_while_the_rows_scroll() {

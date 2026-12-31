@@ -697,7 +697,8 @@ script_fields! {
     Document,
     handled: [
         name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
-        features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
+        features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, slider_ranges,
+        param_comments,
         materials, user_materials, body_components, body_offsets,
     ],
     reported: [
@@ -1536,6 +1537,16 @@ fn timeline_steps(
         doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(doc.text_params.iter().map(|p| p.name.as_str())).collect();
     for name in doc.favorites.iter().filter(|n| !users.contains(n.as_str())) {
         out.push(step("parameters.favorite", json!({"name": name, "favorite": true})));
+    }
+    let units: BTreeMap<String, String> =
+        if doc.slider_ranges.is_empty() { BTreeMap::new() } else { doc.param_rows().into_iter().map(|row| (row.name, row.unit)).collect() };
+    for (name, range) in &doc.slider_ranges {
+        // Kept from when the parameter measured something else: the command would refuse it.
+        if units.get(name).is_none_or(|unit| range.in_unit(unit).is_none()) {
+            omitted.push(format!("the slider range of `{name}` (in `{}`, which the parameter no longer is)", range.unit));
+            continue;
+        }
+        out.push(step("parameters.favorite", json!({"name": name, "favorite": doc.favorites.contains(name), "slider": range})));
     }
 
     // Materials and plastic rules of bodies, once the bodies exist. The
