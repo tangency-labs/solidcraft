@@ -1705,6 +1705,20 @@ struct LeftWithout {
     /// The asked edges blended together in the pass that left those out, where they are two or
     /// more: each one's place in `input`'s list, its size.
     together: Vec<(usize, f64)>,
+    /// The middle of one of `edges` that no blend beside it runs past
+    /// ([`rounds_end_within`](solidcore::blend::run_out::rounds_end_within)): a part without its
+    /// round is wrong, not one where a larger round took the edge along, and is refused.
+    must_have: Option<Vec3>,
+}
+
+/// A blend that is a refusal without the edges of its [`LeftWithout`]: what was made, on a copy.
+struct Unfinished {
+    /// The body as blended without them.
+    body: Brep,
+    /// That blend.
+    made: Blended,
+    /// The refusal where they cannot be added.
+    refusal: Error,
 }
 
 /// The untouched body before an overflowing pass left an asked round out, for cutting
@@ -4291,6 +4305,30 @@ fn or_nothing<T>(step: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
     }
 }
 
+/// The middle of the first of `asked` (the places of edges in `input`'s list `order`, each with its
+/// round's radius), where the rounds of the others that meet it stop within it
+/// ([`rounds_end_within`](solidcore::blend::run_out::rounds_end_within)).
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn stopped_within(
+    k: &mut Kernel,
+    input: &mut Brep,
+    order: &[EdgeId],
+    asked: impl Iterator<Item = (usize, f64)>,
+) -> solidcore::Result<Option<Vec3>> {
+    let (places, sizes): (Vec<usize>, Vec<f64>) = asked.unzip();
+    let edges: Option<Vec<EdgeId>> = places.iter().map(|&at| order.get(at).copied()).collect();
+    let Some(edges) = edges else {
+        return Ok(None);
+    };
+    let within = solidcore::blend::run_out::rounds_end_within(k, input, &edges, &sizes);
+    match (or_nothing(within)?, edges.first()) {
+        (Some(true), Some(&e)) => Ok(edge_end_points(input, e)?.map(|[p, q]| p + (q - p) * 0.5)),
+        _ => Ok(None),
+    }
+}
+
 /// Where [`own_blend_missing`] reads each line across a face, as fractions of the line: close to its
 /// ends too, as the larger blend may leave no more of the smaller one's than a corner at its end.
 const OWN_BLEND_SAMPLES: [f64; 7] = [0.5, 0.005, 0.995, 0.05, 0.95, 0.25, 0.75];
@@ -4311,7 +4349,7 @@ fn on_the_boundary(size: f64) -> f64 {
 /// blend took all that this one would (the other piece of one rim, rounded by the same ball), they
 /// lie on `made`'s own faces or clear of it, and nothing is missing. Read at the points of
 /// [`interior_line_samples`] on each face; one nearer `made`'s boundary than a ten-thousandth of
-/// `size` is on it. A blend that does not build alone says nothing: `false`.
+/// `size` is on it. A blend that does not build alone says nothing: `None`.
 ///
 /// # Errors
 /// A cancellation, or the fuel run out.
@@ -4322,7 +4360,7 @@ fn own_blend_missing(
     alone: Pass<'_>,
     place: usize,
     size: f64,
-) -> solidcore::Result<bool> {
+) -> solidcore::Result<Option<bool>> {
     // the faces logged and the refusal noted are the body's that is returned, not this copy's
     let log = k.blend_face_log.clone();
     let note = crate::session::note();
@@ -4355,17 +4393,17 @@ fn own_blend_missing(
     let (concave, points) = match built {
         Ok(Some(built)) => built,
         Err(e) if e.is_cancelled() => return Err(e),
-        Ok(None) | Err(_) => return Ok(false),
+        Ok(None) | Err(_) => return Ok(None),
     };
     let near = on_the_boundary(size);
     let points: Vec<([f64; 3], f64)> = points.into_iter().map(|p| (p, near)).collect();
     let placed = crate::measure::locate_points_with_tolerances(k, made, &points);
-    Ok(placed.into_iter().any(|at| {
+    Ok(Some(placed.into_iter().any(|at| {
         matches!(
             at,
             Ok(crate::measure::Located::InRegion { material: Some(material), .. }) if material != concave
         )
-    }))
+    })))
 }
 
 /// The picks `all` (edges of `b`, sizes, turns) in one pass on `whole` (the untouched input, a
@@ -12571,11 +12609,29 @@ fn blend_session(
     split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
+        // (not upstream, solidcraft#45899) what is no result without another edge's blend is kept
+        // aside and the body put back, until that blend is added
+        let mut unfinished = None;
+        let before = (crate::session::note(), crate::session::failed_so_far());
         let ran = with_body("blend", body, |k, b| {
-            blend_session_on(
+            let made = blend_session_on(
                 k, b, order, kind, edges, each, edge_turns, setbacks, corners, options, crossing,
                 trim,
-            )
+            )?;
+            let must_have = match &*trim.left_without.borrow() {
+                Some(left) if setbacks.is_empty() && corners == Corners::Filled => left.must_have,
+                _ => None,
+            };
+            let (Ok(made), Some(at)) = (&made, must_have) else {
+                return Ok(made);
+            };
+            let refusal = left_without_its_round(at);
+            unfinished = Some(Unfinished {
+                body: brep_copy(k, b)?,
+                made: made.clone(),
+                refusal: refusal.clone(),
+            });
+            Ok(Err(refusal))
         });
         if trim.auto_turn_asked.get() {
             auto_turn_asked.set(true);
@@ -12588,6 +12644,32 @@ fn blend_session(
         all.at |= noted.at;
         all.near |= noted.near;
         limit.set(all);
+        if let Some(Unfinished {
+            body: blended,
+            made,
+            refusal,
+        }) = unfinished
+        {
+            let Some(left) = trim.left_without.take() else {
+                return Err(refusal);
+            };
+            let (_, seen) = body.copy_counted()?;
+            let blended = Body::new(blended);
+            let added: Vec<usize> = left.edges.iter().map(|&(place, ..)| place).collect();
+            let made = or_without_them(&blended, kind, options, made, left)?;
+            if added
+                .iter()
+                .any(|&place| made.dropped.get(place) == Some(&true))
+            {
+                return Err(refusal);
+            }
+            crate::session::note_back(before.0);
+            crate::session::failure_back(before.1);
+            if !body.take_from_unchanged(&blended, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            return Ok(made);
+        }
         let made = ran??;
         // (not upstream, #33887) an asked edge a larger blend took off whole, its own blend
         // missing: both built. Where that fails, the blend without it stands, and says so
@@ -12743,6 +12825,18 @@ fn blend_session(
         let made = whole_blend(sides, crossing);
         (made, kept.get())
     })
+}
+
+/// The refusal of a round that leaves the edge whose middle is `at` without its own.
+fn left_without_its_round(at: Vec3) -> Error {
+    Error::BlendFailed {
+        class: solidcore::error::ErrorKind::Failed,
+        status: solidcore::error::SM_ERR,
+        phrase: format!(
+            "the edge at ({:.3}, {:.3}, {:.3}) would be left without its round, because the round of the edge it meets reaches its far end",
+            at.x, at.y, at.z
+        ),
+    }
 }
 
 /// `made`, the blend on `body` that an overflowing blend took the edges of `left` out of, with
@@ -13691,6 +13785,13 @@ fn blend_on_body_inner(
                     let order = input.edge_list().to_vec();
                     let at = |e: &EdgeId| input_order.iter().position(|x| x == e);
                     // (what cannot be told of them leaves the blend that is made as it is)
+                    let mut kept: Vec<(usize, f64)> = Vec::new();
+                    for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| !gone) {
+                        if let (Some(at), Some(&size)) = (picked.get(i).and_then(at), each.get(i)) {
+                            kept.push((at, size));
+                        }
+                    }
+                    let mut must_have = None;
                     let mut left = Vec::new();
                     for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| gone) {
                         let (Some(e), Some(&size), Some(&place)) =
@@ -13709,9 +13810,21 @@ fn blend_on_body_inner(
                             contract,
                             trim,
                         );
-                        if own_blend_missing(k, &input, b, alone, at, size)? {
+                        let missing = own_blend_missing(k, &input, b, alone, at, size)?;
+                        if missing == Some(false) {
+                            continue;
+                        }
+                        // no larger round took it along: its own is missing even where that
+                        // does not build alone, which says nothing
+                        let asked = std::iter::once((at, size)).chain(kept.iter().copied());
+                        let middle = match kind {
+                            Blend::Round => stopped_within(k, &mut input, &order, asked)?,
+                            _ => None,
+                        };
+                        if missing == Some(true) || middle.is_some() {
                             left.push((place, at, size));
                         }
+                        must_have = must_have.or(middle);
                     }
                     // a concave edge's blend adds material, which no intersection keeps
                     let mut convex = !left.is_empty();
@@ -13725,14 +13838,6 @@ fn blend_on_body_inner(
                             };
                     }
                     if convex {
-                        let mut kept: Vec<(usize, f64)> = Vec::new();
-                        for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| !gone) {
-                            if let (Some(at), Some(&size)) =
-                                (picked.get(i).and_then(at), each.get(i))
-                            {
-                                kept.push((at, size));
-                            }
-                        }
                         // one blend alone runs through no other
                         if kept.len() < 2 {
                             kept.clear();
@@ -13741,6 +13846,7 @@ fn blend_on_body_inner(
                             input,
                             edges: left,
                             together: kept,
+                            must_have,
                         }));
                     }
                 }
