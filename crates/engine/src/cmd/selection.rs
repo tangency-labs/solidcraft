@@ -59,6 +59,31 @@ fn selection_get(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// A command changed the model from `before`: an edge's number is its place among its body's
+/// edges, so each selected edge whose number is now another edge's takes the number its name has
+/// now. One whose edge is gone, or whose name several edges have, is left as it was.
+pub(crate) fn follow_edge_picks(s: &mut Session, before: &solidcraft_doc::ModelState) {
+    let Ok(after) = s.world_state() else { return };
+    // Each body's edge names before and after, worked out once, and only where the body changed.
+    let mut names: BTreeMap<String, Option<(Vec<String>, Vec<String>)>> = BTreeMap::new();
+    for sel in &mut s.selection {
+        let Sel::Edge { body, index, .. } = sel else { continue };
+        let pair = names.entry(body.clone()).or_insert_with(|| {
+            let (old, new) = (before.body(body)?, after.body(body)?);
+            (!old.body.same_shape(&new.body)).then(|| (solidcraft_doc::naming::edge_names(old), solidcraft_doc::naming::edge_names(new)))
+        });
+        let Some((old, new)) = pair else { continue };
+        let Some(name) = old.get(*index).filter(|n| !n.is_empty()) else { continue };
+        if new.get(*index) == Some(name) {
+            continue;
+        }
+        let mut named = new.iter().enumerate().filter(|(_, n)| *n == name);
+        if let (Some((now, _)), None) = (named.next(), named.next()) {
+            *index = now;
+        }
+    }
+}
+
 /// The selection item as `select.set` takes it, with `kind` naming what it is.
 fn identity(sel: &Sel) -> Map<String, Value> {
     let mut v = match serde_json::to_value(sel) {
