@@ -385,7 +385,7 @@ mod tests {
             relief_depth: 1.0,
             bend_relief: BendReliefShape::Rectangular,
         };
-        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[] }, &[], false, &IDENTITY).unwrap();
+        let conv = convert_surfaces(&mb, &|_| Ok(rule), &[], SheetFaces::Sheet { face: None, skip: &[], keep_radii: false }, &[], false, &IDENTITY).unwrap();
         let (mut sheet, _) = SurfaceSheet::converted("Plate", "T1", &conv, 1, &crate::naming::face_names(&mb)).unwrap();
         let field = |feature, diameter, pitch, model| SheetPerforation {
             feature,
