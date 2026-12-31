@@ -12,7 +12,9 @@
 //! an angle in the sector the pointer is in ([`in_sector`]). A circle or an arc picked with a line
 //! or another is measured from its centre, or from its near or far side by the panel's choice
 //! ([`RoundEnd`]). A straight edge picked with a sphere's outline measures from the flat face beside
-//! the edge to the sphere's far side. A click on another edge of the same view while one is picked
+//! the edge to the sphere's far side. A cylinder's outline picked with a straight edge or another
+//! cylinder's outline measures as two edges do: the angle between them, or the distance across to
+//! the side picked. A click on another edge of the same view while one is picked
 //! takes it as the second pick. A first click on a
 //! pitch circle, nearer than the model line there or as near, picks the circle alone, for its
 //! diameter, the PCD ([`centre_at`]). A centre mark or a centre line picked that way, or one
@@ -98,7 +100,7 @@ pub(super) struct CentreDraft {
 #[derive(Clone)]
 enum CentrePicked {
     Centre(CentreHit),
-    Model(Picked),
+    Model(Box<Picked>),
 }
 
 impl CentrePicked {
@@ -325,7 +327,7 @@ fn second_end(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draft: &Ce
     if let Some(hit) = centre_at(app, sheet, point, band, stroke).filter(|hit| hit.view == draft.view && Some(hit.object) != first) {
         return Some(CentrePicked::Centre(hit));
     }
-    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(picked))?;
+    let model = line.filter(|(view, _)| *view == draft.view).map(|(_, picked)| CentrePicked::Model(Box::new(picked)))?;
     model.end(app, draft.view).is_some().then_some(model)
 }
 
@@ -444,7 +446,8 @@ impl Draft {
                 && match one.on_view() {
                     Shape::Straight(_) => true,
                     Shape::Round(_) => one.has_centre(app, None),
-                    Shape::Other => false,
+                    // A circle drawn as an ellipse is measured from its centre only.
+                    Shape::Ellipse(_) | Shape::Other => false,
                 }
         };
         matches!(self.picks.as_slice(), [a, b] if (round(a) || round(b)) && takes(a) && takes(b))
@@ -458,9 +461,11 @@ impl Draft {
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
     /// has no size alone: past its ends it waits for a second line to measure to (#27328). Beside
-    /// it, where it shows its own length (#23177), a preview shows instead.
+    /// it, where it shows its own length (#23177), a preview shows instead. So is a lone ellipse a
+    /// tilted circle makes, picked for its centre (#33120).
     fn waits_for_second(&self) -> bool {
-        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+        let waits = |one: &Picked| one.is_part_of_cylinder() || matches!(one.shape, Shape::Ellipse(_));
+        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if waits(one))
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -575,6 +580,39 @@ fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
     stroke_centre(&picked.stroke).map(Shape::Round)
 }
 
+/// A circle the view shows as an ellipse (a tilted circle's edge, #33120) is picked all the same
+/// where the engine finds its centre: it pairs with a line or a circle by that centre, though it has
+/// no radius in this view to measure alone ([`Shape::Ellipse`]). Its centre on paper only tells which
+/// way a dimension between two centres runs, and is exact only for a closed stroke (the middle of
+/// its bounds); an arc of the ellipse, drawn where hidden lines cut it, has no centre that three of
+/// its points give, so none is read and such a pair measures aligned.
+fn centre_round(app: &SolveApp, picked: &Picked) -> Option<Shape> {
+    if !picked.has_centre(app, None) {
+        return None;
+    }
+    let (first, last) = (picked.stroke.first()?.point_at(0.0), picked.stroke.last()?.point_at(1.0));
+    if first.dist(last) > 1e-6 {
+        return Some(Shape::Ellipse(None));
+    }
+    let points = picked.stroke.iter().flat_map(|seg| (0..=24).map(|i| seg.point_at(f64::from(i) / 24.0)));
+    let (lo, hi) = points.fold((first, first), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
+    Some(Shape::Ellipse(Some((lo + hi) * 0.5)))
+}
+
+/// Whether a shape has a centre to pair by ([`Picked::has_centre`] asks the engine).
+fn is_round(shape: Shape) -> bool {
+    matches!(shape, Shape::Round(_) | Shape::Ellipse(_))
+}
+
+/// Its centre on paper, where the shape reads one.
+fn paper_centre(shape: Shape) -> Option<Vec2> {
+    match shape {
+        Shape::Round(centre) => Some(centre),
+        Shape::Ellipse(centre) => centre,
+        _ => None,
+    }
+}
+
 /// The centre on paper of the circle through a stroke's start, a point in its middle and its end,
 /// as the engine finds an edge's centre (`edge_circle`). The middle point is where the middle
 /// piece starts, a point the view drew on the curve, or the middle of a stroke drawn as one piece
@@ -682,7 +720,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
         [one] => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
-            Shape::Other => return None,
+            Shape::Ellipse(_) | Shape::Other => return None,
         },
         [first, second] => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
@@ -696,14 +734,18 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
                     json!({"linear": {"a": first.end(app, view)?, "b": second.end(app, view)?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app, Some(view)) => {
+            (Shape::Straight([p, q]), Shape::Round(_) | Shape::Ellipse(_)) if second.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": second.centre(), "b": first.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app, Some(view)) => {
+            (Shape::Round(_) | Shape::Ellipse(_), Shape::Straight([p, q])) if first.has_centre(app, Some(view)) => {
                 json!({"linear": {"a": first.centre(), "b": second.end(app, view)?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
-                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
+            (a, b) if is_round(a) && is_round(b) && first.has_centre(app, Some(view)) && second.has_centre(app, Some(view)) => {
+                let direction = match (paper_centre(a), paper_centre(b)) {
+                    (Some(c), Some(d)) => axis_name(linear_axis(c, d, at)),
+                    _ => "aligned",
+                };
+                json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": direction}})
             }
             _ => return None,
         },
@@ -715,7 +757,7 @@ pub(crate) fn kind_for(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) ->
 /// them ending at `end`.
 fn made_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, end: RoundEnd) -> Option<Value> {
     match end {
-        RoundEnd::Centre => sphere_kind(app, view, picks).or_else(|| kind_for(app, view, picks, at)),
+        RoundEnd::Centre => sphere_kind(app, view, picks).or_else(|| cylinder_kind(app, view, picks, at)).or_else(|| kind_for(app, view, picks, at)),
         RoundEnd::Near => side_kind(app, view, picks, at, false),
         RoundEnd::Far => side_kind(app, view, picks, at, true),
     }
@@ -733,6 +775,61 @@ fn sphere_kind(app: &SolveApp, view: u64, picks: &[Picked]) -> Option<Value> {
     let Shape::Straight([p, q]) = line.on_view() else { return None };
     let (direction, axis) = across_axis(line_direction(p, q)?);
     Some(json!({"faces": {"a": line.face_across(app, view, axis)?, "b": ball.edge(), "direction": direction}}))
+}
+
+/// A cylinder's outline line with another line or a circle, as the same picks of straight edges read:
+/// at an angle, the angle between them, the outline's read at the cylinder's axis, which runs
+/// beside it; parallel, the distance across to the side of the cylinder picked, near or far; with a
+/// circle, from its centre. Where no round edge ends the cylinder (a mitred or coped tube), the
+/// distance to its far side runs from the flat face beside the edge, and the near side has nothing
+/// to end on. `None` for other picks: two parallel outlines are [`outline_kind`]'s, and a cone's
+/// line, which runs at an angle to its axis, pairs with nothing.
+fn cylinder_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2) -> Option<Value> {
+    let [first, second] = picks else { return None };
+    let outline = |p: &Picked| if p.is_outline() && p.round == Some(RoundFace::Cylinder) { p.outline } else { None };
+    if picks.iter().any(|p| outline(p).is_none() && !matches!(p.of, Of::Edge(_))) {
+        return None;
+    }
+    let (round, other) = match (outline(first), outline(second)) {
+        (Some(_), _) => (first, second),
+        (None, Some(_)) => (second, first),
+        (None, None) => return None,
+    };
+    let at = first.turn.back(at);
+    let offset = outline(round)?.offset();
+    let Shape::Straight(on_round) = round.on_view() else { return None };
+    match other.on_view() {
+        Shape::Straight(on_other) if smaller_angle(on_round, on_other).is_some() => {
+            let line = |p: &Picked| match (p.on_view(), outline(p)) {
+                (Shape::Straight(on), Some(outline)) => Some((on.map(|q| q - outline.offset()), json!({"axis": p.edge()}))),
+                (Shape::Straight(on), None) => Some((on, p.edge())),
+                _ => None,
+            };
+            let ((on_a, a), (on_b, b)) = (line(first)?, line(second)?);
+            let (vertex, d0, sweep) = smaller_angle(on_a, on_b)?;
+            let t = at - vertex;
+            let other_side = !(in_sector(d0, sweep, t) || in_sector(-d0, sweep, t));
+            Some(json!({"angle": {"a": a, "b": b, "other_side": other_side}}))
+        }
+        Shape::Straight([p, q]) if outline(other).is_none() => {
+            let (direction, axis) = across_axis(line_direction(p, q)?);
+            let high = along(offset, axis) > 0.0;
+            if let (Some(a), Some(b)) = (round.outline_end(app, view, axis, high, at), other.end(app, view)) {
+                return Some(json!({"linear": {"a": a, "b": b, "direction": direction}}));
+            }
+            let ahead = along(on_round[0] - offset - p, axis) >= 0.0;
+            if ahead != high {
+                return None;
+            }
+            Some(json!({"faces": {"a": other.face_across(app, view, axis)?, "b": round.edge(), "direction": direction}}))
+        }
+        Shape::Round(_) if other.has_centre(app, Some(view)) => {
+            let (direction, axis) = across_axis(line_direction(on_round[0], on_round[1])?);
+            let end = round.outline_end(app, view, axis, along(offset, axis) > 0.0, at)?;
+            Some(json!({"linear": {"a": other.centre(), "b": end, "direction": direction}}))
+        }
+        _ => None,
+    }
 }
 
 /// A circle or an arc with a straight edge or another, ending on the near or the `far` side of each
@@ -782,9 +879,10 @@ fn side_kind(app: &SolveApp, view: u64, picks: &[Picked], at: Vec2, far: bool) -
 /// picked (#27328); an outline of any other surface (a torus) is never picked (`no_size` in
 /// [`on_sheet`]). Two outlines of different cylinders, parallel on paper, are the distance across
 /// them, each by the silhouette it is
-/// ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). An outline with an
-/// edge measures nothing as an outline; the tool then takes it as the edge it traces, where it
-/// traces one ([`dimensionable`]).
+/// ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). A cylinder's outline
+/// with an edge, or with another at an angle, is [`cylinder_kind`]'s; any other outline with an edge
+/// measures nothing, and the tool then takes it as the edge it traces, where it traces one
+/// ([`dimensionable`]).
 fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
     // engine's own reason shows.
@@ -1111,7 +1209,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         {
             let view = hit.view;
             let (first, second) = match first {
-                Some((_, line)) => (CentrePicked::Model(line), Some(CentrePicked::Centre(hit))),
+                Some((_, line)) => (CentrePicked::Model(Box::new(line)), Some(CentrePicked::Centre(hit))),
                 None => (CentrePicked::Centre(hit), None),
             };
             // A line with no one point or line to measure from (an outline) keeps its picks.
@@ -1125,11 +1223,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             return;
         }
         // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
-        // picked as round when the engine measures its radius all the same ([`measured_round`]);
-        // otherwise the tool says it can't be dimensioned rather than pick it.
+        // picked as round when the engine measures its radius all the same ([`measured_round`]),
+        // or as an ellipse when the engine finds its centre ([`centre_round`]); otherwise the tool
+        // says it can't be dimensioned rather than pick it.
         let hit = match hit {
             Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
                 Some(shape) => Some((view, Picked { shape, ..picked })),
+                None if let Some(shape) = centre_round(app, &picked) => Some((view, Picked { shape, ..picked })),
                 None => {
                     app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
                     None
@@ -1679,7 +1779,7 @@ mod tests {
                 let d = &app.session.doc.drawings[0];
                 let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
                 let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-                let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+                let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
                 let paper = |(x, z): (f64, f64)| frame.to_paper(Vec3::new(x, 0.0, z));
                 let what = format!("turned {turn}: {over:?}, the pointer at {pointer:?}");
                 let picks: Vec<Picked> = over
@@ -1762,6 +1862,111 @@ mod tests {
         }
     }
 
+    /// Two tubes of radius 21.2 at right angles: one along X from x = 0 to 250 at z = 0, one along
+    /// Z from z = 100 to 400 at x = 0. From the first's end at x = 250 the second's near side is
+    /// 250 - 21.2 = 228.8 away and its far side 271.2, whichever is picked first and however the view
+    /// is turned; the outlines are at 90 degrees to each other, and to each other's ends.
+    #[test]
+    fn a_tubes_outline_measures_with_an_edge_to_the_side_picked_and_at_an_angle() {
+        let mut s = solidcraft_engine_app::session();
+        for (axis, base, height, name) in [("X", [0, 0, 0], 250, "Rail"), ("Z", [0, 0, 100], 300, "Post")] {
+            let tube = json!({"radius": 21.2, "height": height, "base": base, "axis": axis, "operation": "new", "body_name": name});
+            s.execute("solid.cylinder", &tube).unwrap();
+        }
+        s.execute("drawing.create", &json!({})).unwrap();
+        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:5", "position_mm": [200, 150]});
+        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        for turn in [0.0_f64, 30.0, 90.0, 180.0, 270.0] {
+            app.session.execute("drawing.view.edit", &json!({"view": view, "set": {"rotation": turn}})).unwrap();
+            // Where the turned view draws the parts' point (x, z) on the sheet.
+            let d = &app.session.doc.drawings[0];
+            let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
+            let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
+            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
+            let place = |x: f64, z: f64| frame.to_paper(Vec3::new(x, 0.0, z));
+            let mut picked = |x: f64, z: f64, outline: bool| {
+                let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
+                assert_eq!(picked.is_outline(), outline, "at {x}, {z}: {picked:?}");
+                with_outline(&app, picked_view, picked)
+            };
+            let end = picked(250.0, 5.0, false);
+            let (near, far, rail) = (picked(21.2, 250.0, true), picked(-21.2, 250.0, true), picked(150.0, 21.2, true));
+            let post_top = picked(5.0, 400.0, false);
+            let beside = place(120.0, 300.0);
+            for (picks, want, kind_name) in [
+                ([end.clone(), near.clone()], 228.8, "linear"),
+                ([near.clone(), end.clone()], 228.8, "linear"),
+                ([end.clone(), far.clone()], 271.2, "linear"),
+                ([far.clone(), end], 271.2, "linear"),
+                ([rail.clone(), post_top.clone()], 400.0 - 21.2, "linear"),
+                ([near.clone(), rail.clone()], 90.0, "angle"),
+                ([post_top, near], 90.0, "angle"),
+            ] {
+                let kind = made_kind(&app, id, &picks, beside, RoundEnd::Centre).unwrap_or_else(|| panic!("no kind at {turn}: {picks:?}"));
+                assert!(kind.get(kind_name).is_some(), "{kind_name} at {turn}: {kind}");
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "at {turn} got {value}, expected {want}: {kind}");
+            }
+        }
+    }
+
+    /// A post of radius 20 at x = 0 between a plate with a hole and a block. Whole, the hole's centre
+    /// at x = -100 is 80 from its near side and 120 from its far one. Coped at both ends, no round
+    /// edge ends it: from the block's face at x = 100 its far side is still 120 away, and its near
+    /// side has nothing to end on and is refused.
+    #[test]
+    fn a_tubes_outline_measures_from_a_hole_and_a_coped_tubes_far_side_from_an_edge() {
+        for coped in [false, true] {
+            let mut s = solidcraft_engine_app::session();
+            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+            run("solid.cylinder", json!({"radius": 20, "height": 300, "base": [0, 0, 0], "axis": "Z", "operation": "new", "body_name": "Post"}));
+            run("solid.box", json!({"length": 40, "width": 10, "height": 40, "corner": [-120, -5, 130], "operation": "new", "body_name": "Plate"}));
+            run(
+                "solid.cylinder",
+                json!({"radius": 8, "height": 40, "base": [-100, -20, 150], "axis": "Y", "operation": "cut", "targets": ["Plate"]}),
+            );
+            run("solid.box", json!({"length": 40, "width": 40, "height": 300, "corner": [100, -20, 0], "operation": "new", "body_name": "Block"}));
+            if coped {
+                for z in [0, 300] {
+                    let across = json!({"radius": 25, "height": 100, "base": [0, -50, z], "axis": "Y", "operation": "cut", "targets": ["Post"]});
+                    run("solid.cylinder", across);
+                }
+            }
+            run("drawing.create", json!({}));
+            let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:2", "position_mm": [200, 150]});
+            let view = run("drawing.view.base", base)["view"].clone();
+            let mut app = SolveApp::new(s, crate::Services::default());
+            let (sheet, id) = (app.session.doc.drawings[0].sheets[0].id, app.session.doc.drawings[0].views[0].id);
+            // At 1:2 the parts' box (x -120..140, z 0..300) is centred on (200, 150).
+            let place = |x: f64, z: f64| Vec2::new(200.0 + (x - 10.0) / 2.0, 150.0 + (z - 150.0) / 2.0);
+            let mut picked = |x: f64, z: f64| {
+                let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
+                with_outline(&app, picked_view, picked)
+            };
+            let (left, right, hole, face) = (picked(-20.0, 200.0), picked(20.0, 200.0), picked(-92.0, 150.0), picked(100.0, 200.0));
+            assert!(left.is_outline() && right.is_outline() && !hole.is_outline() && !face.is_outline());
+            let cases = if coped {
+                vec![([face.clone(), left], Some(120.0)), ([face, right], None)]
+            } else {
+                vec![([hole.clone(), left], Some(80.0)), ([right.clone(), hole], Some(120.0)), ([face, right], Some(80.0))]
+            };
+            for (picks, want) in cases {
+                let kind = made_kind(&app, id, &picks, place(50.0, 350.0), RoundEnd::Centre);
+                let Some(want) = want else {
+                    assert_eq!(kind, None, "a coped tube's near side");
+                    continue;
+                };
+                let kind = kind.unwrap_or_else(|| panic!("coped {coped}: no kind for {picks:?}"));
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "coped {coped}: got {value}, expected {want}: {kind}");
+            }
+        }
+    }
+
     /// One outline line with the pointer beside it gives its own length (#23177): in the Sample
     /// Plate's front view, the boss's side line its 14 mm height (from the plate's top at z = 8 to
     /// its own at z = 22), a rounded corner's line the plate's 8 mm thickness. Past the line's end
@@ -1828,7 +2033,7 @@ mod tests {
             let d = &app.session.doc.drawings[0];
             let (id, centre) = (d.views[0].id, d.view_centre(d.views[0].id).unwrap());
             let on = solidcraft_engine::drawing_view::on_sheet(&app.session, d, id, "test").unwrap();
-            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents.model, centre, "test").unwrap();
+            let frame = solidcraft_engine::drawing_view::view_frame(&d.resolve_view(id).unwrap(), &on.extents, centre, "test").unwrap();
             let mut picked = |x: f64, z: f64| {
                 let at = frame.to_paper(Vec3::new(x, 25.0, z));
                 let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("{turn}: nothing at {at:?}"));

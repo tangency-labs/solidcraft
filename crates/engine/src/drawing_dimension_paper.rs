@@ -28,7 +28,7 @@ use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::gdt::Standard;
 use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
-use solidcraft_geom::paper::line::{LineGroup, LineKind};
+use solidcraft_geom::paper::line::{LineKind, Pen, Pens};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::paper::{Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
@@ -117,8 +117,6 @@ pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
 }
 /// How far short of the common line an ordinate leader whose number was moved turns towards it.
 const JOG_MM: f64 = 2.0;
-/// What an ordinate set's origin reads.
-pub(crate) const ORIGIN_TEXT: &str = "0";
 
 /// The room each way between an exact (basic) dimension's text and the box drawn round it, at
 /// [`TEXT_MM`]; it grows with the text.
@@ -173,8 +171,23 @@ struct Edges<'a> {
     lines: Option<&'a Group>,
     /// The view's turn: its lines are drawn turned, and a layout is worked out on its own axes.
     turn: Turn,
-    /// A visible edge's width in the view's line group.
+    /// A visible edge's width in the view's line group: a solid stroke at least this wide is one.
     width_mm: f64,
+    /// With a visible or tangent line weight of its own (#25625), the widths of the view's visible and
+    /// tangent edges instead: only a solid stroke of one of them is an edge, since a thinner visible
+    /// weight would otherwise admit its thin reference lines, and a thinner tangent one leave out its
+    /// tangent edges.
+    own: Option<[f64; 2]>,
+}
+
+impl Edges<'_> {
+    /// Whether a solid stroke `width_mm` wide is one of the view's visible edges.
+    fn is_edge(&self, width_mm: f64) -> bool {
+        match self.own {
+            None => width_mm >= self.width_mm,
+            Some(widths) => widths.iter().any(|w| (width_mm - w).abs() <= 1e-9),
+        }
+    }
 }
 
 impl<'a> Edges<'a> {
@@ -184,7 +197,7 @@ impl<'a> Edges<'a> {
     /// no visible edge is in line, or the view's lines aren't known.
     fn reach(self, p: Vec2, across: Vec2) -> Option<(Vec2, Vec2)> {
         let visible = move |item: &'a Item| match item {
-            Item::Stroke { path, width_mm, pattern: None, .. } if *width_mm >= self.width_mm => Some(path),
+            Item::Stroke { path, width_mm, pattern: None, .. } if self.is_edge(*width_mm) => Some(path),
             _ => None,
         };
         let strokes = self.lines?.items.iter().filter_map(visible).flatten();
@@ -311,6 +324,13 @@ pub struct Layout {
     pub measures: Vec<u64>,
 }
 
+impl Layout {
+    /// Its dimension lines alone: where a datum feature on the dimension puts its triangle.
+    pub(crate) fn dimension_lines(&self) -> Vec<Vec<Vec2>> {
+        self.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).map(|(_, line)| line.clone()).collect()
+    }
+}
+
 /// A dimension's lines, arrowheads and texts as its layout gives them, before its lines are stroked,
 /// and where they sit ([`Layout`]): laid out on its view's own axes, kept turned with the view.
 #[derive(Default)]
@@ -415,7 +435,7 @@ pub fn paper_group(
     frame: &ViewFrame,
     rotation: f64,
     breaks: Option<&BreakMap>,
-    group: LineGroup,
+    pens: impl Into<Pens>,
     ends: [EndStyle; 2],
     text_direction: TextDirection,
     lettering: &PaperFonts,
@@ -423,8 +443,8 @@ pub fn paper_group(
     text_height_mm: f64,
 ) -> Option<OnPaper> {
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
-    let text = || set_dimension_text(resolved, dimension.role, lettering, text_height_mm);
-    laid_out(dimension, resolved, frame, rotation, breaks, group, ends, text_direction, shape, text_height_mm, &set, &text)
+    let text = || set_dimension_text(resolved, lettering, text_height_mm);
+    laid_out(dimension, resolved, frame, rotation, breaks, pens, ends, text_direction, shape, text_height_mm, &set, &text)
 }
 
 /// [`paper_group`] with its texts from `set` (a chain's or a set's members', an ordinate set's numbers)
@@ -436,7 +456,7 @@ pub(crate) fn laid_out(
     frame: &ViewFrame,
     rotation: f64,
     breaks: Option<&BreakMap>,
-    group: LineGroup,
+    pens: impl Into<Pens>,
     ends: [EndStyle; 2],
     text_direction: TextDirection,
     shape: ViewShape<'_>,
@@ -444,7 +464,8 @@ pub(crate) fn laid_out(
     set: &dyn Fn(Option<&str>) -> Text,
     text: &dyn Fn() -> Text,
 ) -> Option<OnPaper> {
-    let line_mm = LineKind::Thin.width_mm(group);
+    let pens = pens.into();
+    let line_mm = pens.width_mm(Pen::Dimension);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
     // A break that turns one of an angle's lines, crossing it at a slant, leaves no place to show
@@ -468,7 +489,7 @@ pub(crate) fn laid_out(
     let mut drawn = Drawn {
         turn: if in_paper { Turn::default() } else { turn },
         text_mm: text_height_mm,
-        framed: dimension.role == DimensionRole::Exact,
+        framed: resolved.shows.role == DimensionRole::Exact,
         ..Drawn::default()
     };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
@@ -477,7 +498,9 @@ pub(crate) fn laid_out(
     } else {
         // A dimension from an older drawing starts its extension lines from its points, as it did.
         let lines = if dimension.extension_from_point { None } else { shape.lines };
-        let edges = Edges { lines, turn, width_mm: LineKind::Visible.width_mm(group) };
+        let own =
+            (pens.weights.visible.is_some() || pens.weights.tangent.is_some()).then(|| [pens.width_mm(Pen::Visible), pens.width_mm(Pen::Tangent)]);
+        let edges = Edges { lines, turn, width_mm: LineKind::Visible.width_mm(pens.group), own };
         let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
             shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
         } else {
@@ -616,11 +639,11 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
 /// stacked ISO 129-1 deviations or limits when present; an exact one's with room each way for the
 /// box round it, so its arrows, its text box and a drag fit round the box as they fit round a text.
-pub(crate) fn set_dimension_text(resolved: &Resolved, role: DimensionRole, lettering: &PaperFonts, cap_mm: f64) -> Text {
+pub(crate) fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     #[cfg(test)]
     dimension_texts::count();
     let mut text = set_toleranced_text(resolved, lettering, cap_mm);
-    if role == DimensionRole::Exact && !text.runs.is_empty() {
+    if resolved.shows.role == DimensionRole::Exact && !text.runs.is_empty() {
         let pad = BOX_PAD_MM * cap_mm / TEXT_MM;
         for run in &mut text.runs {
             run.origin.x += pad;
@@ -958,7 +981,7 @@ pub(crate) fn dragged(
     text_height_mm: f64,
 ) -> Result<(f64, TextPlace), NotDragged> {
     // The text's half size, which a linear one's lift above its line depends on: set only when asked.
-    let half = || half_of(&set_dimension_text(resolved, dimension.role, lettering, text_height_mm));
+    let half = || half_of(&set_dimension_text(resolved, lettering, text_height_mm));
     dragged_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, &half)
 }
 
@@ -1312,7 +1335,7 @@ fn ordinate(
 ) -> Option<()> {
     let (origin, targets) = points.split_first()?;
     let coords = set_coords(points, direction)?;
-    let mut places = vec![(*origin, set(Some(ORIGIN_TEXT)))];
+    let mut places = vec![(*origin, set(Some(&resolved.origin)))];
     // The origin's 0 also covers targets at the same distance along the measured axis; a target on
     // either side of it keeps its own number (#15539).
     places.extend(
@@ -1544,7 +1567,10 @@ fn angular(a: [Vec2; 2], b: [Vec2; 2], other_side: bool, offset: f64, place: &Te
     // A place with no direction from the vertex (on it) gives none: the text goes as an unplaced one.
     let towards = at_of(place).and_then(|at| (at - vertex).normalized());
     let at = towards.map_or(DimText::Across(offset.abs()), |u| DimText::At(u * offset.abs()));
-    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach: [None, None], swapped: cross < 0.0, text })
+    // Pair each ray with its own measured edge segment so extension-line gaps sit at the closest
+    // geometry ends rather than at the intersection vertex.
+    let reach = if cross >= 0.0 { [Some((a0, a1)), Some((b0, b1))] } else { [Some((b0, b1)), Some((a0, a1))] };
+    Some(Piece { frame: DimFrame::Angular { vertex, d0, sweep }, at, reach, swapped: cross < 0.0, text })
 }
 
 /// The angle at a pitch circle's centre between two of its radii (each from one end to the other):

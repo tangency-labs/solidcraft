@@ -175,6 +175,7 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
             ConstraintKind::LineAngle { l, value } if reversed.contains(&l) => {
                 k.kind = ConstraintKind::LineAngle { l, value: (value + 2.0 * PI).rem_euclid(TAU) - PI };
             }
+            ConstraintKind::EqualLineArc { a, .. } if in_run(a) => return false,
             ConstraintKind::Equal { a, b } | ConstraintKind::SlotOverallLength { a, b, .. } if in_run(a) || in_run(b) => return false,
             _ => {}
         }

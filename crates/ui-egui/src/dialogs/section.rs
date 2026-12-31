@@ -28,11 +28,18 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// The plane already turned to the view ([`face_view`]): each is turned once.
+    pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
     point_types: Vec<(Sel, &'static str)>,
 }
 
 impl Placement {
+    /// Follow reference, or the pivot's Pick choice, asked for the next pick itself.
+    pub(crate) fn waits_for_pick(&self) -> bool {
+        self.reattach || self.target != 0
+    }
+
     pub(super) fn coordinates(&self, s: &Session) -> Result<Option<Vec2>, String> {
         let Some([x, y]) = &self.xy else { return Ok(None) };
         let read = |v: &str| crate::length_input::eval(&s.doc, v, ValueKind::Length).map_err(|e| e.to_string());
@@ -189,6 +196,30 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
     }
 }
 
+/// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
+pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
+    matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
+}
+
+/// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
+/// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
+/// (#44065); every other dialog offers them all along.
+pub(crate) fn offers_picks(d: &Dialog) -> bool {
+    let Kind::Section { placement, .. } = &d.kind else { return true };
+    placement.waits_for_pick() || !d.picks_idle
+}
+
+/// Whether the pivot's Pick choice waits for a point.
+pub(crate) fn picks_pivot(d: &Dialog) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
+}
+
+/// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
+/// picks, and until there is a plane. Otherwise the plane would change with nothing to show it first.
+pub(crate) fn takes_picks(s: &Session, d: &Dialog) -> bool {
+    offers_picks(d) || awaits_plane(s, d)
+}
+
 pub(super) fn remove(s: &Session, d: &mut Dialog, row: usize) {
     let Kind::Section { placement, .. } = &mut d.kind else { return };
     if let Some(input) = d.inputs.first_mut()
@@ -305,6 +336,41 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
     }
 }
 
+/// With Face the View on, a new cut keeps the side away from the viewer, so its cut face is in
+/// sight (#30096). Each plane picked is turned once: Keep, the angles and a turn of the view
+/// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
+/// kept side changed.
+pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    let on = app.preferences.section_faces_view;
+    let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
+    let faced = placement.faced;
+    if !on || !*add || edit.is_some() {
+        if faced.is_some()
+            && let Kind::Section { placement, .. } = &mut d.kind
+        {
+            placement.faced = None;
+        }
+        return false;
+    }
+    let s = &app.session;
+    let Ok(picked) = base(s, d, false) else { return false };
+    // A point or line that joins the pick moves the origin within the plane: still the same one.
+    if faced.is_some_and(|last| {
+        solidcraft_kernel::planar::same_plane(&last, &picked) && super::same_cut((Vec3::ZERO, last.normal()), (Vec3::ZERO, picked.normal()))
+    }) {
+        return false;
+    }
+    let (Ok((cut, _)), Ok(depth)) = (section_cut(s, d), crate::length_input::eval_or_zero(&s.doc, offset, ValueKind::Length)) else { return false };
+    let side = super::eye_side(app, cut.offset(-depth).origin, cut.normal());
+    let Kind::Section { flip, slice, placement, .. } = &mut d.kind else { return false };
+    placement.faced = Some(picked);
+    let turned = side.abs() > 1e-9 && !*slice && *flip != (side < 0.0);
+    if turned {
+        *flip = !*flip;
+    }
+    turned
+}
+
 pub(super) fn set_pivot(d: &mut Dialog, p: Vec3) {
     d.extra.insert("pivot".into(), json!([p.x, p.y, p.z]));
     if let Kind::Section { placement, .. } = &mut d.kind {
@@ -327,7 +393,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
 /// A ghost is deliberately separate from the clipping state. Clipping a bore on
 /// hover could remove the very rim under the pointer before the click arrives.
 pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
-    if d.list_hover.is_some() {
+    if d.list_hover.is_some() || !offers_picks(d) {
         return None;
     }
     d.candidate(&app.session, app.viewport.hover.as_ref()?)

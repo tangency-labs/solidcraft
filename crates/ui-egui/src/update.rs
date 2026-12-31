@@ -1181,7 +1181,7 @@ fn poll_install(app: &mut SolveApp) {
             // Windows the installer is followed by the new version (see install::relaunch_after).
             let launch = match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe)),
+                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file(&exe), std::process::id()),
                 _ => (program.clone(), args.clone()),
             };
             hand_off(app, launch);
@@ -1305,6 +1305,17 @@ pub fn restart_graphics(app: &mut SolveApp) {
 /// Whether the pending launch applies graphics settings, consumed by the native host.
 pub fn take_graphics_restart(app: &mut SolveApp) -> bool {
     std::mem::take(&mut app.updater.graphics_restart) && app.updater.launch.is_some()
+}
+
+/// For the Windows host, as SolidCraft closes and its window still shows: the command that runs the
+/// downloaded installer, if that is what comes next. Windows opens the installer's permission
+/// prompt behind other windows unless it is started by the program in front. The command waits for
+/// this process to end ([`install::relaunch_after`]). Every other start is left to [`take_launch`].
+pub fn take_installer(app: &mut SolveApp) -> Option<(PathBuf, Vec<String>)> {
+    if app.updater.graphics_restart || !matches!(app.updater.installed, Some(Ok(install::Outcome::Installer(..)))) {
+        return None;
+    }
+    app.updater.launch.take()
 }
 
 /// For the host, as SolidCraft exits: the program to start (the new version, an installer).

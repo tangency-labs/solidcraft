@@ -311,18 +311,28 @@ struct PrefsWriter {
     /// changed them (recent colours are shared at the start of the next frame), and that frame
     /// may have only pointer motion.
     trailing: bool,
+    /// A previous write failed: retry even if `written` already equals the desired JSON, without
+    /// discarding the confirmed merge baseline in `written` (#33554).
+    force_retry: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PrefsWriter {
+    /// Whether `prefs` differs from the last confirmed stored settings or a retry is owed.
+    fn should_write(&self, prefs: &str) -> bool {
+        self.force_retry || self.written.as_deref() != Some(prefs)
+    }
+
     /// `prefs` if they are not the settings written or loaded last (they count as written from
     /// now on).
+    #[cfg(test)]
     fn take(&mut self, prefs: String) -> Option<String> {
-        if self.written.as_deref() == Some(prefs.as_str()) {
+        if !self.should_write(&prefs) {
             return None;
         }
         self.written = Some(prefs.clone());
         self.trailing = true;
+        self.force_retry = false;
         Some(prefs)
     }
 
@@ -344,14 +354,27 @@ impl PrefsWriter {
         self.trailing = true;
     }
 
-    /// The browser's storage refused the settings: write them again at the next chance.
+    /// The browser's storage refused the settings: write them again at the next chance while
+    /// preserving the last confirmed merge baseline in `written` (#33554).
     fn refused(&mut self) {
-        *self = Self { written: None, trailing: true };
+        self.trailing = true;
+        self.force_retry = true;
     }
 
-    /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
+    /// The settings confirmed in storage after a write or load from another tab.
     fn loaded(&mut self, prefs: String) {
         self.written = Some(prefs);
+        self.trailing = true;
+        self.force_retry = false;
+    }
+
+    /// Update the baseline after a merge save. When the merged settings were not reloaded (for
+    /// example because Preferences is open), keep `ours` as the baseline so the next frame does
+    /// not treat entries from another tab as deleted here (#33554).
+    fn record_after_merge(&mut self, ours: String, merged: String, wrote: bool, reloaded: bool) {
+        self.written = Some(if reloaded { merged } else { ours });
+        self.trailing = wrote;
+        self.force_retry = false;
     }
 }
 
@@ -682,6 +705,9 @@ mod web {
         form_restoring: Option<FormRestoring>,
         /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
         loading_tone: Option<bool>,
+        /// The browser is still making the pipelines the app asked for as it started: no frame is
+        /// drawn yet ([`pipelines_made`]).
+        pipelines_pending: Rc<std::cell::Cell<bool>>,
     }
 
     impl Shell {
@@ -714,6 +740,32 @@ mod web {
             storage.get_item(&crate::prefs_key()).map_err(|_| "browser settings could not be read".to_owned())
         }
 
+        /// Load `prefs` into `self.app`, preserving an active session-only language fallback and
+        /// leaving an open Preferences dialog's unapplied draft untouched (#33554). Returns
+        /// `false` when the reload was skipped because Preferences is open.
+        fn reload_merged_prefs(&mut self, prefs: &str) -> bool {
+            if solidcraft_ui_egui::prefs::dialog_open(&self.app) {
+                return false;
+            }
+            let live = self.font.has_language_fallback().then(|| self.app.preferences.language.clone());
+            self.app.load_prefs(prefs);
+            if let Some(live) = live {
+                self.app.preferences.language = live;
+            }
+            true
+        }
+
+        fn warn_dropped_libraries(&mut self, dropped: usize) {
+            if dropped > 0 {
+                let max = solidcraft_ui_egui::prefs::MAX_MERGED_LIBRARY_ENTRIES;
+                log::warn!("settings: merged personal libraries reached the {max}-entry limit; {dropped} entries were not kept");
+                self.app.set_status(
+                    solidcraft_ui_egui::tr!(self.app, "prefs.library_merge_dropped", max = &max.to_string(), count = &dropped.to_string()),
+                    true,
+                );
+            }
+        }
+
         /// A settings change goes to the browser's storage in the frame it is made, and from
         /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
         /// none, or with only pointer motion, is skipped unless it follows one with input or a
@@ -731,12 +783,25 @@ mod web {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
-            let Some(prefs) = self.prefs_writer.take(prefs) else { return };
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
-            if !matches!(stored, Some(Ok(()))) {
-                log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer.refused();
+            let stored_now = Self::stored_prefs().ok().flatten();
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let changed_by_other = merged != prefs;
+            if !self.prefs_writer.should_write(&merged) {
+                return;
             }
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = !changed_by_other || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
         }
 
         /// Settings another tab wrote replace this tab's, so this tab's own saves keep them
@@ -1702,6 +1767,9 @@ mod web {
 
     impl eframe::App for Shell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if self.pipelines_pending.get() {
+                return;
+            }
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
@@ -1723,6 +1791,12 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            // Draw nothing until the pipelines are made (`pipelines_made`): egui treats the page as
+            // a hidden tab, which paints nothing and keeps the input for the first frame.
+            if self.pipelines_pending.get() {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+                return;
+            }
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // Match named and unnamed pen mirrors before duplicate-press recovery runs.
@@ -1785,8 +1859,22 @@ mod web {
             if !self.launch.persists() {
                 return;
             }
-            let Some(prefs) = self.persisted_prefs(|| Ok(storage.get_string(&crate::prefs_key()))) else { return };
-            storage.set_string(&crate::prefs_key(), prefs);
+            let stored_now = storage.get_string(&crate::prefs_key());
+            let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = merged == prefs || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
@@ -1841,6 +1929,18 @@ mod web {
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
+    /// Ready when the browser has made the pipelines asked for so far; it never blocks the page.
+    ///
+    /// Safari compiles them in order in its GPU process, and a call that waits for that process,
+    /// as setting up the canvas for the first frame does, gives up after 15 s with nothing.
+    /// Popping an error scope takes its turn in the same order. On WebGL it is ready at once.
+    fn pipelines_made(device: &eframe::wgpu::Device) -> impl std::future::Future<Output = ()> + use<> {
+        let made = device.push_error_scope(eframe::wgpu::ErrorFilter::Validation).pop();
+        async move {
+            made.await;
+        }
+    }
+
     /// Fetch font bytes asynchronously through the browser.
     async fn fetch_font_bytes(url: &str) -> Result<Vec<u8>, String> {
         let window = web_sys::window().ok_or("no window")?;
@@ -1890,6 +1990,11 @@ mod web {
                 });
             }
             let mouse_canvas = canvas.clone();
+            // The app's pipelines are asked for as it is created, below; the first frame waits for them.
+            let pipelines_pending = Rc::new(std::cell::Cell::new(false));
+            let pending = pipelines_pending.clone();
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let making = made.clone();
             let runner = eframe::WebRunner::new();
             let result = runner
                 .start(
@@ -2014,6 +2119,8 @@ mod web {
                         }
                         if let Some(rs) = &cc.wgpu_render_state {
                             install_viewport(&mut app, rs);
+                            pending.set(true);
+                            *making.borrow_mut() = Some((pipelines_made(&rs.device), cc.egui_ctx.clone()));
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -2085,6 +2192,7 @@ mod web {
                             restoring: None,
                             form_restoring: None,
                             loading_tone: None,
+                            pipelines_pending: pending,
                         }))
                     }),
                 )
@@ -2094,6 +2202,14 @@ mod web {
                 && let Some(window) = web_sys::window()
             {
                 keep_when_hidden(&window, &runner);
+            }
+            let making = made.borrow_mut().take();
+            if result.is_ok()
+                && let Some((made, ctx)) = making
+            {
+                made.await;
+                pipelines_pending.set(false);
+                ctx.request_repaint();
             }
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
                 match result {
@@ -2111,8 +2227,10 @@ mod web {
 fn main() {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    // The commit, build date and evaluation source, stamped by this crate's build script, not the
+    // library crates'.
     solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_engine::io::set_evaluation_source(env!("SOLIDCRAFT_EVALUATION_SOURCE"));
     solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
@@ -2536,6 +2654,35 @@ mod tests {
         assert_eq!(settings_written(key, Some(key), None), None, "removed settings leave this tab's");
         assert_eq!(settings_written(key, None, None), None, "clearing all storage leaves this tab's settings");
         assert_eq!(settings_written(key, Some("rc:solidcraft.prefs"), Some("{}".into())), None, "another channel's settings are not loaded");
+    }
+
+    /// With Preferences open in tab B, another tab's new preset `A` must stay in storage on
+    /// subsequent frames instead of looking like a deletion from tab B (#33554).
+    #[test]
+    fn open_preferences_does_not_delete_another_tabs_preset_across_frames() {
+        let without_a = serde_json::json!({"preferences": {"hole_presets": []}}).to_string();
+        let with_a = serde_json::json!({"preferences": {"hole_presets": [{"name": "A"}]}}).to_string();
+        let mut writer = PrefsWriter::default();
+        writer.loaded(without_a.clone());
+        let mut stored = with_a.clone();
+        // Two frames while Preferences is open (`reloaded = false`).
+        for _ in 0..2 {
+            let (merged, dropped) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+            assert_eq!(dropped, 0);
+            let need_write = stored != merged;
+            if need_write {
+                stored = merged.clone();
+            }
+            let reloaded = merged == without_a;
+            writer.record_after_merge(without_a.clone(), merged, need_write, reloaded);
+            assert_eq!(stored, with_a, "preset A stays in storage while Preferences is open");
+            assert_eq!(writer.written.as_deref(), Some(without_a.as_str()));
+        }
+        // Once Preferences closes, the merge reloads `A` and advances the baseline to match.
+        let (merged, _) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+        assert_eq!(merged, with_a);
+        writer.record_after_merge(without_a, merged.clone(), stored != merged, true);
+        assert_eq!(writer.written.as_deref(), Some(with_a.as_str()));
     }
 
     /// Each font a drawing's text can ask for on the web is one index.html copies, from an asset

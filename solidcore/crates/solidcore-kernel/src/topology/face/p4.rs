@@ -758,6 +758,50 @@ fn face_classify_uv_line(
     Ok(cc.intervals().to_vec())
 }
 
+/// The rectangle of its parameters face `face` is trimmed to, the whole of it and nothing else
+/// (not upstream): [`super::p1::find_if_rectangular_trim`]'s, where that is the box of the trims
+/// as they are (it clamps to the surface's domain) and its middle is inside the face (it does not
+/// read which way round the loop goes, and a loop round a hole of a closed surface is one too).
+/// `None` for any other face.
+///
+/// # Errors
+/// Those of the two boxes and of the classification.
+pub(crate) fn trimmed_rectangle(
+    k: &Kernel,
+    brep: &mut Brep,
+    face: FaceId,
+) -> Result<Option<Extent2d>> {
+    /// The share of a side the two boxes may differ by, for the curves' own rounding.
+    const SAME: f64 = 1e-6;
+    let key_of = |entity| crate::topology::brep::p3::topology_ref(0, entity);
+    let trim = super::p1::find_if_rectangular_trim(k, brep, face, &key_of)?;
+    let (rectangle, size) = (trim.uv_domain, trim.uv_domain.size());
+    if !(trim.rectangular && size.x > 0.0 && size.y > 0.0) {
+        return Ok(None);
+    }
+    let whole =
+        super::p1::calculate_uv_domain_from_uv_trim_curves(k, brep, face, false, false, false)?
+            .domain;
+    let apart = |a: f64, b: f64, side: f64| (a - b).abs() > SAME * side;
+    let (lo, hi, wlo, whi) = (rectangle.min(), rectangle.max(), whole.min(), whole.max());
+    if apart(lo.x, wlo.x, size.x)
+        || apart(hi.x, whi.x, size.x)
+        || apart(lo.y, wlo.y, size.y)
+        || apart(hi.y, whi.y, size.y)
+    {
+        return Ok(None);
+    }
+    let tolerance = tol::zone_tol3d(k, tol::USE_DEFAULT);
+    let mut pc = PointClassification::<EntityRef>::new(tolerance);
+    let options = PointClassifyOptions {
+        src_zone_tol_3d: tolerance,
+        do_boundary_intersections: true,
+        ..PointClassifyOptions::default()
+    };
+    point_classify(k, brep, face, rectangle.mid(), &mut pc, options)?;
+    Ok((pc.point_class() == PointClassType::Face).then_some(rectangle))
+}
+
 /// Access to a face's exact trim intervals and surface derivatives within one kernel call.
 pub struct TrimmedFace<'a> {
     kernel: &'a Kernel,
@@ -823,6 +867,26 @@ impl<'a> TrimmedFace<'a> {
             rectangular,
             reverse,
         })
+    }
+
+    /// The face with its rectangle looked for where its record does not say whether it is trimmed
+    /// to one ([`trimmed_rectangle`]), as an imported face's does not: its lines then need no
+    /// classification. The face as it was where it is none, or that cannot be told.
+    ///
+    /// # Errors
+    /// A cancellation.
+    pub fn with_rectangle(mut self) -> Result<Self> {
+        if self.rectangular
+            || super::p2::rectangular_trim(self.brep, self.face)? != super::p2::UNSURE
+        {
+            return Ok(self);
+        }
+        let found = trimmed_rectangle(self.kernel, self.brep, self.face);
+        if let Some(rectangle) = crate::query::face::p1::probe(found)?.flatten() {
+            self.bounds = rectangle;
+            self.rectangular = true;
+        }
+        Ok(self)
     }
 
     /// Parameter ranges in u, v order.
@@ -1008,9 +1072,18 @@ impl<'a> TrimmedFace<'a> {
     /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
     /// vertices.
     ///
+    /// The points of the strips from the `from`th on, until there are `about` of them or more (a
+    /// strip is not split), with the strip to go on from; the trims' come with the last strip's,
+    /// and then there is none to go on from.
+    ///
     /// # Errors
     /// Counts of zero, or failure to classify a line, sample a trim or evaluate the surface.
-    pub fn area_samples(&mut self, counts: [u32; 2]) -> Result<Vec<(Point3, f64)>> {
+    pub fn area_samples(
+        &mut self,
+        counts: [u32; 2],
+        from: u32,
+        about: usize,
+    ) -> Result<AreaStrips> {
         let [nu, nv] = counts;
         if nu == 0 || nv == 0 {
             return Err(null("cut the face into at least one piece each way"));
@@ -1019,7 +1092,10 @@ impl<'a> TrimmedFace<'a> {
         let du = (u1 - u0) / f64::from(nu);
         let longest = (v1 - v0) / f64::from(nv);
         let mut out = Vec::new();
-        for i in 0..nu {
+        for i in from..nu {
+            if out.len() >= about.max(1) {
+                return Ok((out, Some(i)));
+            }
             let u = u0 + (f64::from(i) + 0.5) * du;
             for [a, b] in self.v_spans(u)? {
                 let pieces = ((b - a) / longest).ceil().max(1.0).min(f64::from(nv));
@@ -1044,9 +1120,13 @@ impl<'a> TrimmedFace<'a> {
             let uv = self.natural.clamp_point(Point2::new(u, v));
             out.push((surface.evaluate_point(self.kernel, uv)?, 0.0));
         }
-        Ok(out)
+        Ok((out, None))
     }
 }
+
+/// Points of a face, each with the area it stands for, and the strip the rest start at, if any
+/// ([`TrimmedFace::area_samples`]).
+pub type AreaStrips = (Vec<(Point3, f64)>, Option<u32>);
 
 /// Points a side of [`TrimmedFace::parameter_lengths`]' grid has: the corners and middle of
 /// the box and the quarters between, so a surface whose derivative peaks inside the box (a

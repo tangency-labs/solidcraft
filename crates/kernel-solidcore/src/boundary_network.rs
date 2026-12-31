@@ -1093,7 +1093,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
                 pieces.push(solidcore_record::brep::OrientedEdge {
                     edge: index(edge)?,
                     forward,
-                    pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval),
+                    pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval).into(),
                 });
             }
             if !forward {
@@ -1127,7 +1127,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
             let edge = index(parts.edges.len())?;
             let vertices = [index(e[0])?, index(e[1])?];
             parts.edges.push(solidcore_record::brep::Edge { nurbs: None, curve: curve.clone(), interval, vertices, tolerance, uses: Vec::new() });
-            pieces.push(solidcore_record::brep::OrientedEdge { edge, forward, pcurve: uv_line(uv(w[0]), uv(w[1]), interval) });
+            pieces.push(solidcore_record::brep::OrientedEdge { edge, forward, pcurve: uv_line(uv(w[0]), uv(w[1]), interval).into() });
         }
         if !forward {
             pieces.reverse();

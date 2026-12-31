@@ -7,11 +7,11 @@
     "ui.drawing_settings.dates_help": "How a revision's date shows in the title block and the revision table. A date typed in this format is saved as YYYY-MM-DD, so changing the format shows every date again; other text, such as TBC, shows as typed. A new title block shows the format, small, beside the date's label, where there is room for it."
   },
   "ar": {
-    "revision.date_unread": "أُبقي «{date}» كما كُتب، إذ لا يمكن قراءته كيوم واحد في هذا الرسم. الصيغة الواضحة هي {format}.",
+    "revision.date_unread": "أُبقي «{date}» كما كُتب، إذ لا يمكن قراءته كيوم واحد في هذه اللوحة. الصيغة الواضحة هي {format}.",
     "ui.drawing_settings.dates": "التواريخ بصيغة",
     "ui.drawing_settings.dates_computer": "كما يكتبه هذا الحاسوب",
     "ui.drawing_settings.dates_computer_help": "يُكتب التاريخ الجديد بالترتيب الذي يستخدمه هذا الحاسوب ويُحفظ نصًا، ولا تُطبع أي صيغة بجانبه. اختر صيغة لحفظ التواريخ الجديدة كأيام؛ وتبقى التواريخ الموجودة كما هي.",
-    "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في إطار العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. يعرض إطار العنوان الجديد الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
+    "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في خانة العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. تعرض خانة العنوان الجديدة الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
   },
   "de": {
     "revision.date_unread": "„{date}“ bleibt wie eingegeben: In dieser Zeichnung ist es nicht eindeutig ein Tag. Eindeutig ist {format}.",
