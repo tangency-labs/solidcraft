@@ -1002,6 +1002,27 @@ fn a_tool_window_opens_at_its_top_and_retains_user_scroll() {
     }
 }
 
+/// Move/Copy starts over when its Object changes between bodies and faces: at its first row too.
+#[test]
+fn move_copy_goes_to_its_top_when_its_object_changes() {
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1280,"height":420}));
+    h.app.start("solid.move");
+    h.frames(8);
+    for object in ["Faces", "Bodies"] {
+        // Little enough that the Object row stays in view.
+        scroll_card(&mut h, -12.0);
+        let offset = scenario::count_of("dialog:body:scroll_y").unwrap();
+        assert!(offset > 0.0, "{object}: the form must be taller than its window");
+        h.step(&json!({"click":{"handle":"dialog:Object"}})).unwrap();
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(offset), "{object}: opening the list moves nothing");
+        h.step(&json!({"click":{"handle":format!("dialog:Object:{object}")}})).unwrap();
+        h.frames(8);
+        assert_eq!(h.app.dialog.as_ref().is_some_and(crate::dialogs_move::moving_faces), object == "Faces");
+        assert_eq!(scenario::count_of("dialog:body:scroll_y"), Some(0.0), "{object}");
+    }
+}
+
 #[test]
 fn parameters_header_drag_retains_offset_and_bounds_the_card() {
     for layout in [LayoutMode::Docked, LayoutMode::Floating] {
