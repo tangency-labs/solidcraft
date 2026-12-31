@@ -1,6 +1,10 @@
 //! A spline face that runs along the direction of sight, seen in a hidden-line drawing: it is one
 //! curve on screen, drawn by its edges, or once where no edge is there to draw it.
-#![allow(clippy::indexing_slicing, clippy::unwrap_used)]
+#![allow(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::disallowed_methods
+)] // test: the lengths drawn are measured, and compared with closed forms
 
 use solidcore::math::det;
 use solidcore_ops::hlr::{hidden_lines, prepare, Options, Placement, View, Visibility};
@@ -35,10 +39,13 @@ fn drawn_along(b: &Brep, d: Vec3, up: Vec3) -> [f64; 3] {
             .geometry
             .iter()
             .map(|s| {
-                let n = if matches!(s, Seg2::Line { .. }) { 1 } else { 512 };
-                let at = |i: u32| {
-                    solidcore_ops::prism::segment_point(s, f64::from(i) / f64::from(n))
+                let n = if matches!(s, Seg2::Line { .. }) {
+                    1
+                } else {
+                    512
                 };
+                let at =
+                    |i: u32| solidcore_ops::prism::segment_point(s, f64::from(i) / f64::from(n));
                 (0..n)
                     .map(|i| (at(i), at(i + 1)))
                     .map(|(a, b)| det::hypot(b.x - a.x, b.y - a.y))
@@ -66,7 +73,10 @@ fn walled_prism(wall: Seg2, long: f64, wide: f64, tall: f64) -> Brep {
             wall,
             Seg2::Line { a, b },
             Seg2::Line { a: b, b: c },
-            Seg2::Line { a: c, b: Vec2::ZERO },
+            Seg2::Line {
+                a: c,
+                b: Vec2::ZERO,
+            },
         ],
     };
     let base = Region2 {
@@ -103,7 +113,10 @@ fn a_spline_wall_seen_along_its_extrusion_draws_its_edges_alone() {
     for d in [-Vec3::Z, Vec3::Z] {
         let [seen, hidden, unsure] = drawn_along(&body, d, Vec3::Y);
         assert!((seen - outline).abs() < 1e-3, "{seen} of {outline} seen");
-        assert!(hidden + unsure < 1e-6, "{hidden} hidden, {unsure} undecided");
+        assert!(
+            hidden + unsure < 1e-6,
+            "{hidden} hidden, {unsure} undecided"
+        );
     }
     let bulged = Seg2::Cubic {
         p0: Vec2::ZERO,
@@ -115,31 +128,46 @@ fn a_spline_wall_seen_along_its_extrusion_draws_its_edges_alone() {
     let [seen, hidden, unsure] = drawn_along(&body, Vec3::X, Vec3::Z);
     let expected = 2. * (wide + 0.75 * 0.0116 + tall) + tall;
     assert!((seen - expected).abs() < 1e-3, "{seen} of {expected} seen");
-    assert!(hidden + unsure < 1e-6, "{hidden} hidden, {unsure} undecided");
+    assert!(
+        hidden + unsure < 1e-6,
+        "{hidden} hidden, {unsure} undecided"
+    );
 }
 
 /// A block `deep` along y and `tall` whose wall at the far x leaves the upright x = `wide` by `lean`
-/// (a cubic of 6 even spans on these control points), its middle two spans upright.
-fn banded_block(wide: f64, deep: f64, tall: f64, lean: [f64; 9]) -> Brep {
+/// (a cubic of 6 even spans on these control points), its middle two spans upright. Its profile runs
+/// up that wall, or down it when `turned`.
+fn banded_block(wide: f64, deep: f64, tall: f64, lean: [f64; 9], turned: bool) -> Brep {
     let xs = lean.map(|x| wide + x);
     let ts = [0., 0., 0., 0., 1., 2., 3., 4., 5., 6., 6., 6., 6.].map(|t| t / 6.);
-    let points: Vec<[f64; 4]> = xs
+    let mut points: Vec<[f64; 4]> = xs
         .iter()
         .zip(ts.windows(4))
         .map(|(x, w)| [*x, 0., tall * (w[1] + w[2] + w[3]) / 3., 1.])
         .collect();
-    let line = |start, end| Curve::Line { start, end };
-    let profile = [
-        Curve::Nurbs {
-            degree: 3,
-            points,
-            knots: ts.to_vec(),
-        },
-        line([xs[8], 0., tall], [0., 0., tall]),
-        line([0., 0., tall], [0.; 3]),
-        line([0.; 3], [xs[0], 0., 0.]),
-    ];
-    let body = extrude(&profile, [0., 1., 0.], deep, 0., DraftCorner::default(), true);
+    let mut corners = [[xs[8], 0., tall], [0., 0., tall], [0.; 3], [xs[0], 0., 0.]];
+    if turned {
+        points.reverse();
+        corners.reverse();
+    }
+    let wall = Curve::Nurbs {
+        degree: 3,
+        points,
+        knots: ts.to_vec(),
+    };
+    let sides = corners.windows(2).map(|w| Curve::Line {
+        start: w[0],
+        end: w[1],
+    });
+    let profile: Vec<Curve> = std::iter::once(wall).chain(sides).collect();
+    let body = extrude(
+        &profile,
+        [0., 1., 0.],
+        deep,
+        0.,
+        DraftCorner::default(),
+        true,
+    );
     body.unwrap().to_record().unwrap().0
 }
 
@@ -162,11 +190,16 @@ fn a_wall_along_the_view_over_a_band_draws_the_band_where_it_is_the_outline() {
         (leaning, Vec3::Z, 2. * (wide + far) + 2. * deep, deep),
     ];
     for (lean, d, seen, hidden) in cases {
-        let body = banded_block(wide, deep, tall, lean);
-        let drawn = drawn_along(&body, d, Vec3::Y);
-        for (drawn, expected) in drawn.into_iter().zip([seen, hidden, 0.]) {
-            let off = (drawn - expected).abs();
-            assert!(off < 1e-3, "{lean:?} along {d:?}: {drawn} for {expected}");
+        for turned in [false, true] {
+            let body = banded_block(wide, deep, tall, lean, turned);
+            let drawn = drawn_along(&body, d, Vec3::Y);
+            for (drawn, expected) in drawn.into_iter().zip([seen, hidden, 0.]) {
+                let off = (drawn - expected).abs();
+                assert!(
+                    off < 1e-3,
+                    "{lean:?} {turned} along {d:?}: {drawn} for {expected}"
+                );
+            }
         }
     }
 }
