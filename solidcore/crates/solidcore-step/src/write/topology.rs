@@ -77,6 +77,13 @@ impl Map {
         [a[0] * u + a[1] * v + self.t[0], b[0] * u + b[1] * v + self.t[1]]
     }
 
+    /// The map to `surface`'s parameters in a file whose length unit is `mm` millimetres.
+    fn in_unit(self, surface: &Surface, mm: f64) -> Self {
+        let [u, v] = super::uv_lengths(surface).map(|length| if length { mm } else { 1.0 });
+        let [a, b] = self.m;
+        Self { m: [a.map(|x| x / u), b.map(|x| x / v)], t: [self.t[0] / u, self.t[1] / v] }
+    }
+
     /// The record's natural normal is the STEP surface's (both are ∂S/∂u × ∂S/∂v, so they differ
     /// by the sign of the map's determinant).
     pub fn keeps_normal(&self) -> bool {
@@ -371,12 +378,12 @@ fn singular_torus(surface: &BSurface, tolerance: f64) -> bool {
 }
 
 /// Whether a face keeps its NURBS parameters and pcurves: a procedural definition or a
-/// singular torus cannot be written as an ordinary analytic STEP surface. The CADIR writer makes
-/// the same choice, as its own policy: CADIR's torus takes equal radii, but the face is kept on
-/// its NURBS form there too.
+/// singular torus cannot be written as an ordinary analytic STEP surface. For a recognised
+/// revolution the original spline parameters need not be angles, and its normal need not
+/// point away from the axis. Keep its exact form and trims together.
 pub fn as_form(face: &Face, tolerance: f64) -> bool {
     face.nurbs.is_some()
-        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. })
+        && (matches!(face.surface, BSurface::BallPatch { .. } | BSurface::Blend { .. } | BSurface::Sweep { .. } | BSurface::PlacedRevolution { .. })
             || singular_torus(&face.surface, tolerance))
 }
 
@@ -548,7 +555,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
     let mut out = b.clone();
     for face in out.faces.iter_mut().filter(|f| candidate(f)) {
         let invalid = |e: solidcore_record::brep::Invalid| format!("a round's analytic surface: {}", e.0);
-        let form = face.nurbs.as_ref().unwrap_or(&face.surface);
+        let form = face.nurbs.as_deref().unwrap_or(&face.surface);
         let net = solidcore_convert::surface(form).map_err(invalid)?;
         let proof = |e: solidcore::error::SolidError| format!("a round's analytic surface: {e}");
         let label = match analytic_label(&k, &net, face.domain).map_err(proof)? {
@@ -564,7 +571,7 @@ fn analytic_rounds(b: &Brep) -> R<Cow<'_, Brep>> {
             if singular_torus(&label, b.tolerance) {
                 continue;
             }
-            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            let form = face.nurbs.take().unwrap_or_else(|| face.surface.clone().into());
             face.surface = label;
             face.nurbs = Some(form);
         }
@@ -606,7 +613,7 @@ fn named_brep(
     let mut record = analytic_rounds(b)?;
     if record.faces.iter().any(|face| use_form(&face.surface)) {
         for face in record.to_mut().faces.iter_mut().filter(|face| use_form(&face.surface)) {
-            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?;
+            face.surface = face.nurbs.take().ok_or_else(|| unsupported("analytic face without its parameter surface"))?.into_inner();
         }
     }
     let b = record.as_ref();
@@ -738,7 +745,7 @@ impl BrepWriter<'_, '_, '_> {
         let (s, map) = surface(&face.surface, self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?;
         // A face on its NURBS form is written as the analytic surface it is, with no pcurves
         // (STEP's are in the angle); only which way its normal points carries over.
-        let map = match &face.nurbs {
+        let map = match face.nurbs.as_deref() {
             Some(n) => form_map(&face.surface, n, face.domain, map).ok_or_else(|| format!("face {f}: its NURBS form has no normal"))?,
             // STEP's torus has no tube start: its pcurves would be off by it.
             None if matches!(face.surface, BSurface::Torus { tube_start, .. } if tube_start != 0.0) => {
@@ -812,7 +819,8 @@ impl BrepWriter<'_, '_, '_> {
                 return Err(format!("face {}: loop {} is no edge loop", u.face, u.r#loop));
             };
             let used = edges.get(u.position as usize).ok_or_else(|| format!("face {}: no use at {}", u.face, u.position))?;
-            let (_, map) = self.surface(u.face)?;
+            let (surface, map) = self.surface(u.face)?;
+            let map = map.in_unit(&surface, self.g.mm());
             pcurves.push((u.face, pcurve(&used.pcurve, map)?));
         }
         if pcurves.is_empty() {

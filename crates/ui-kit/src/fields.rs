@@ -652,8 +652,17 @@ pub fn multiline_text_field(ui: &mut Ui, label: &str, id: egui::Id, value: &mut 
 /// A short text typed in place on the canvas (a model note at its callout): it wraps at
 /// `width` and grows with its lines up to `max_height`, then scrolls (the caret stays in sight).
 /// Shift+Enter starts a new line; a plain Enter, returned with the response, is the caller's (it
-/// commits the text). Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
-pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, max_height: f32) -> (Response, bool) {
+/// commits the text). `look` is the fill and the ink of a note with its own colour; without it the
+/// field looks as every other. Tokens: `control_fill`, `form_ink`, `font_small`, `form_inset`, `space_4`.
+pub fn note_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    look: Option<(egui::Color32, egui::Color32)>,
+    width: f32,
+    max_height: f32,
+) -> (Response, bool) {
     let t = Tokens::get();
     let focused = ui.memory(|m| m.has_focus(id));
     let enter = focused
@@ -670,6 +679,12 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
         .max_height(dimension(max_height).max(t.control_height))
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            let (fill, ink) = look.unwrap_or((t.input_fill(), t.form_ink));
+            if look.is_some() {
+                // The theme's own caret and hint may not show on the note's colour.
+                ui.visuals_mut().weak_text_color = Some(ink);
+                ui.visuals_mut().text_cursor.stroke.color = ink;
+            }
             ui.add(
                 egui::TextEdit::multiline(value)
                     .id(id)
@@ -678,8 +693,8 @@ pub fn note_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, wid
                     .desired_width(dimension(width))
                     .desired_rows(1)
                     .margin(vec2(t.form_inset, t.space_4))
-                    .text_color(t.form_ink)
-                    .background_color(t.input_fill())
+                    .text_color(ink)
+                    .background_color(fill)
                     .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
             )
         })
@@ -769,6 +784,16 @@ pub enum SearchRowPaint {
 /// Optional custom row painter for a searchable dropdown (for example, rendering font names in
 /// their own typeface). Invoked only for rows inside or near the scroll viewport.
 pub trait SearchRowPainter {
+    /// Does `query`, in lower case, find `option` by something other than its label (for example,
+    /// a font's name in another language)?
+    fn also_found(&self, _option: &SearchOption<'_>, _query: &str) -> bool {
+        false
+    }
+    /// Is `option` the one in use, where its label can't tell: two options may be shown by one
+    /// name. None: the one whose label is the text the closed control shows.
+    fn is_current(&self, _option: &SearchOption<'_>) -> Option<bool> {
+        None
+    }
     /// Called once per frame while the popup is open, before visible rows paint.
     fn begin(&mut self, _ui: &Ui, _row_size: egui::Vec2) {}
     /// Paint `option` inside `rect` using `ink`.
@@ -889,6 +914,16 @@ struct SearchMenu<'a> {
     painter: Option<&'a mut dyn SearchRowPainter>,
 }
 
+/// Does `query`, in lower case, find `option` in a search list?
+fn search_finds(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, query: &str) -> bool {
+    option.label.to_lowercase().contains(query) || painter.is_some_and(|painter| painter.also_found(option, query))
+}
+
+/// Is `option` the one in use in a search list whose closed control shows `current`?
+fn is_current_option(painter: Option<&dyn SearchRowPainter>, option: &SearchOption<'_>, current: &str) -> bool {
+    painter.and_then(|painter| painter.is_current(option)).unwrap_or(option.label == current)
+}
+
 fn searchable_dropdown_with(
     ui: &mut Ui,
     id: &str,
@@ -914,7 +949,7 @@ fn searchable_dropdown_with(
     let state = ui.make_persistent_id(egui::IdSalt::new(id)).with("search_keyboard");
     if fit_contents {
         let query = filter.to_lowercase();
-        let layout = (options.iter().filter(|option| option.label.to_lowercase().contains(&query)).count(), pending.is_some());
+        let layout = (options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).count(), pending.is_some());
         let changed = ui.data_mut(|data| {
             let previous = data.get_temp::<(usize, bool)>(state.with("layout"));
             data.insert_temp(state.with("layout"), layout);
@@ -999,9 +1034,9 @@ fn searchable_dropdown_with(
             return;
         }
         let query = filter.to_lowercase();
-        let visible: Vec<_> = options.iter().filter(|o| o.label.to_lowercase().contains(&query)).collect();
+        let visible: Vec<_> = options.iter().filter(|option| search_finds(painter.as_deref(), option, &query)).collect();
         let cursor_id = state.with("cursor");
-        let initial = if query.is_empty() { visible.iter().position(|option| option.label == current) } else { None };
+        let initial = if query.is_empty() { visible.iter().position(|option| is_current_option(painter.as_deref(), option, current)) } else { None };
         // Only deliberate arrow navigation is stored. Until then, discovery can add the
         // current value and update its automatic highlight without leaving a stale cursor.
         let mut cursor = initial;
@@ -1064,7 +1099,7 @@ fn searchable_dropdown_with(
                 for index in visible_start..visible_end {
                     let Some(option) = visible.get(index) else { continue };
                     let row_rect = egui::Rect::from_min_size(egui::pos2(origin.x, origin.y + index as f32 * stride), vec2(list_width, item_h));
-                    let selected = cursor.map_or(current == option.label, |cursor| cursor == index);
+                    let selected = cursor.map_or_else(|| is_current_option(Some(&*row_painter), option, current), |cursor| cursor == index);
                     let row_id = ui.make_persistent_id(("search_row", index, option.value));
                     let response = ui.interact(row_rect, row_id, egui::Sense::click());
                     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, option.label));
@@ -2026,6 +2061,17 @@ pub fn compact_dropdown_menu(ui: &mut Ui, id: impl egui::AsIdSalt, current: &str
     dropdown_menu_width(ui, id, current, None, true, egui::PopupCloseBehavior::CloseOnClick, add)
 }
 
+/// [`compact_dropdown_menu`] with explicit dismissal behavior, as [`dropdown_menu_with_close_behavior`].
+pub fn compact_dropdown_menu_with_close_behavior(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    current: &str,
+    close_behavior: egui::PopupCloseBehavior,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    dropdown_menu_width(ui, id, current, None, true, close_behavior, add)
+}
+
 fn dropdown_menu_width(
     ui: &mut Ui,
     id: impl egui::AsIdSalt,
@@ -2091,10 +2137,17 @@ pub struct Selection {
 }
 
 /// Three looks: the active input in accent, a filled one in a quiet neutral tint, an empty one plain.
+/// Tab reaches it, and the focus ring goes around any of the three. Enter or Space clicks it and
+/// leaves it the keyboard; a pointer click does not, as on the icon buttons.
 pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response {
     let Selection { active, filled } = options;
     let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::CLICK);
+    let sense = if crate::value_focus::tab_passes_pick_fields(ui.ctx()) { egui::Sense::CLICK } else { egui::Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), sense);
+    crate::value_focus::note_pick_field(&response);
+    if response.clicked_by(egui::PointerButton::Primary) {
+        response.surrender_focus();
+    }
     // A separate action fill lets two-colour palettes reserve the focus accent for inverted ink.
     let inverted = t.form_primary_fill != t.form_primary;
     if active && !filled && !inverted {
@@ -2138,6 +2191,9 @@ pub fn selection_field(ui: &mut Ui, text: &str, options: Selection) -> Response 
         },
         false,
     );
+    if response.has_focus() {
+        crate::app_bar::paint_focus(ui.painter(), rect, t.control_radius);
+    }
     publish(ui, &response, egui::Role::Button);
     solidcraft_ui_registry::publish_rect(&format!("dialog:field:{}", label(ui)), rect);
     solidcraft_ui_registry::publish_count(&format!("dialog:selection:{}:filled", label(ui)), f64::from(filled));
@@ -2186,10 +2242,20 @@ fn paired_fields(
 ) -> bool {
     let t = Tokens::get();
     super::row(ui, label, |ui| {
-        let width = ((dimension(ui.available_width()) - t.space_8) / 2.0).max(0.0);
+        // A word before one value only ("to") takes its room from both, so the editors stay alike.
+        let captions = if axes[0].is_empty() == axes[1].is_empty() {
+            [0.0; 2]
+        } else {
+            axes.map(|axis| match axis {
+                "" => 0.0,
+                _ => ui.painter().layout_no_wrap(axis.to_owned(), egui::FontId::proportional(t.font_label), t.dialog_label).size().x + t.space_8,
+            })
+        };
+        let width = ((dimension(ui.available_width()) - t.space_8 - captions[0] - captions[1]) / 2.0).max(0.0);
         let mut enter = false;
         ui.spacing_mut().item_spacing.x = t.space_8;
         for (index, ((axis, value), name)) in axes.into_iter().zip(values).zip(names).enumerate() {
+            let width = width + captions[index];
             ui.allocate_ui_with_layout(vec2(width, row_height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
                 if !axis.is_empty() {
@@ -2821,10 +2887,10 @@ impl Default for Slider {
     }
 }
 
-/// The static display suffix a slider's formatter appends to an unscaled value (such as `"×"`,
-/// `"pt"` or `"°"`), or `None` when the formatter has no suffix or scales the number (such as
-/// `"100%"` for `1.0`).
-fn format_suffix(format: fn(f64) -> String) -> Option<String> {
+/// The static display suffix a slider's formatter appends (such as `"×"`, `"pt"` or `"°"`), and
+/// how many times the value the number before it is: 100 for a value shown in percent (`"100%"`
+/// for `1.0`), else 1. `None` when the formatter has no suffix or scales the number otherwise.
+fn format_suffix(format: fn(f64) -> String) -> Option<(f64, String)> {
     let split = |v: f64| -> Option<(f64, String)> {
         let s: String = format(v).chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
         let num_end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(s.len());
@@ -2834,15 +2900,25 @@ fn format_suffix(format: fn(f64) -> String) -> Option<String> {
     };
     let (n1, s1) = split(1.0)?;
     let (n2, s2) = split(2.0)?;
-    if !s1.is_empty() && s1 == s2 && (n1 - 1.0).abs() < 1e-6 && (n2 - 2.0).abs() < 1e-6 { Some(s1) } else { None }
+    let shown_as = |scale: f64| (n1 - scale).abs() < 1e-6 && (n2 - 2.0 * scale).abs() < 1e-6;
+    let scale = if shown_as(1.0) {
+        1.0
+    } else if s1 == "%" && shown_as(100.0) {
+        100.0
+    } else {
+        return None;
+    };
+    (!s1.is_empty() && s1 == s2).then_some((scale, s1))
 }
 
 /// A number typed into a slider's value box, read as egui's own parser reads it: spaces are
-/// ignored, "−" is a minus, and an unscaled display suffix (such as `"×"` or `"pt"`) is stripped.
-fn typed_number(text: &str, suffix: Option<&str>) -> Option<f64> {
+/// ignored, "−" is a minus, and a display suffix (such as `"×"` or `"pt"`) is stripped. A value
+/// shown in percent is typed in percent, with or without the `%`: `150` is 1.5.
+fn typed_number(text: &str, suffix: Option<&(f64, String)>) -> Option<f64> {
     let text: String = text.chars().filter(|c| !c.is_whitespace()).map(|c| if c == '\u{2212}' { '-' } else { c }).collect();
-    let trimmed = suffix.and_then(|s| text.strip_suffix(s)).unwrap_or(&text);
-    trimmed.parse().ok()
+    let trimmed = suffix.and_then(|(_, s)| text.strip_suffix(s.as_str())).unwrap_or(&text);
+    let typed: f64 = trimmed.parse().ok()?;
+    Some(typed / suffix.map_or(1.0, |(scale, _)| *scale))
 }
 
 /// Whether `event` changes the text of a focused editor.
@@ -2939,7 +3015,7 @@ pub(crate) fn slider_with_clamping<T: egui::emath::Numeric>(
                         }
                     }
                     ctx.data_mut(|data| data.insert_temp(edited, true));
-                    let mut parsed = typed_number(text, suffix.as_deref())?;
+                    let mut parsed = typed_number(text, suffix.as_ref())?;
                     // Quantize to the stored representation (clamping, step grid, integer and `T`)
                     // so `DragValue`'s `EditState::value` equals what `Slider::get_value` reads
                     // back on the next frame instead of clobbering typed text mid-edit on `f32`

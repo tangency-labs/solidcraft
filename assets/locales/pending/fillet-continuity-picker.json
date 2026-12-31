@@ -29,7 +29,7 @@
   },
   "fr": {
     "ui.fillet_continuity_curvature_note": "Continuité de courbure : une section sans cassure des reflets à la jonction avec les faces adjacentes (G2).",
-    "ui.fillet_types_tip": "Rayon constant : un seul rayon sur toute l’arête.\nLongueur de corde : la largeur de l’arrondi reste identique, quel que soit l’angle entre les faces.\nRayon variable : un rayon à chaque extrémité, et d’autres le long de l’arête si vous en ajoutez.\nSpline : le rayon le long de l’arête suit les rayons de contrôle que vous définissez."
+    "ui.fillet_types_tip": "Rayon constant : un seul rayon sur toute l’arête.\nLongueur de corde : la largeur de l’arrondi reste identique, quel que soit l’angle entre les faces.\nRayon variable : un rayon à chaque extrémité et, si nécessaire, des rayons intermédiaires le long de l’arête.\nSpline : le rayon varie le long de l’arête selon les rayons de contrôle définis.\nDeux distances : vous définissez un retrait pour chacune des deux faces adjacentes."
   },
   "he": {
     "ui.fillet_continuity_curvature_note": "רציף בעקמומיות: חתך בלי שבר בהשתקפויות היכן שהוא פוגש פאות סמוכות (G2).",

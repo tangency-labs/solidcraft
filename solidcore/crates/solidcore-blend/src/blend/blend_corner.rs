@@ -95,6 +95,7 @@ pub mod step_ends;
 pub mod support_ball;
 pub mod swept;
 pub mod tight_corner;
+pub use solidcore_kernel::blend::blend_corner::tight_smooth;
 pub use solidcore_kernel::blend::blend_corner::tight_spec;
 
 const OP_CLASSIFY: &str = "blend::blend_corner::classify";

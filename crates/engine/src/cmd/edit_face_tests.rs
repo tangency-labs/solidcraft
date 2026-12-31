@@ -157,6 +157,145 @@ fn ruled_strips_saved_by_0_72_0_are_as_wide_as_asked_and_keep_their_handles() {
     assert_eq!(r["errors"], json!(0), "{r}");
 }
 
+/// #41463: `ruled-round-corner-between-walls-0.73.0.sc` was saved by the 0.73.0 release CLI from the
+/// issue's script: two walls 20 high along (-10, 0), (0, 0) and (6.427876, -7.660444), which turn
+/// by 50 degrees, and a `surface.ruled` strip `R` 1 wide off their top edges at 1 degree with a round
+/// corner, then `surface.offset` of that corner by 0.1 (`O`). There the corner went up and over,
+/// 0.647 mm², `R` was 20.6469 mm² and `O` 0.3994.
+///
+/// Opened, both are kept as saved and said to have come out differently, and Undo shows them
+/// rebuilt: the corner leans by 1 degree all round, 1² / 2 · cos 1° · 50° = 0.43626 mm² beside the
+/// strips' 20, and the offset, whose pick lay on the corner, is still the corner's: moved by 0.1
+/// along a cone that leans by 1 degree, it changes by 0.1 · sin 1° · 50° = 0.0015 mm² at most.
+#[test]
+fn a_ruled_round_corner_saved_by_0_73_0_is_kept_and_leans_as_its_strips_when_rebuilt() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-round-corner-between-walls-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let areas = |s: &Session| {
+        let st = s.world_state().unwrap();
+        ["R", "O"].map(|name| st.body(name).unwrap().measure().unwrap().area)
+    };
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.646_85).abs() < 1e-3 && (offset - 0.399_35).abs() < 1e-3, "kept as saved: {strip}, {offset}");
+    run(&mut s, "edit.undo", json!({}));
+    let corner = 0.436_266;
+    let [strip, offset] = areas(&s);
+    assert!((strip - 20.0 - corner).abs() < 5e-3, "rebuilt: {strip}");
+    assert!((offset - corner).abs() < 5e-3, "rebuilt: {offset}");
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
+/// `ruled-round-corners-with-picks-0.73.0.sc`, saved by the 0.73.0 release CLI: strips 1 wide with
+/// round corners off walls 20 high that turn by 50 degrees, `R1`, `R5` and `R20` at 1, 5 and 20
+/// degrees off two walls and `RT` at 1 degree off three. Each corner is offset by -0.1 (`O1`, `O5`,
+/// `O20`, `OT`, `OTb`: steps 13 to 17), and `E` is a strip 0.5 wide off the far edge of `R1`'s corner.
+#[cfg(feature = "solidcore")]
+fn corners_with_picks() -> (solidcraft_doc::Document, solidcraft_doc::SavedModel) {
+    let bytes = include_bytes!("../tests/fixtures/ruled-round-corners-with-picks-0.73.0.sc");
+    solidcraft_io::read_design_with_stale_model(bytes).expect("another build's model")
+}
+
+/// #41463: a step on a corner keeps its pick though the corner leans another way now and is up to a
+/// third smaller. Leaning by `a`, a corner moved by d is `T / 2 · (cos a + d · sin a)² / cos a`, with
+/// T the turn of 50 degrees, and the strip that carries `R1`'s corner on from 1 to 1.5 is
+/// `T / 2 · cos 1° · (1.5² - 1)`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn steps_on_ruled_corners_saved_by_0_73_0_find_them_again() {
+    use cad_geom::det::DetMath;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/ruled-round-corners-with-picks-0.73.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    while !s.undo.is_empty() {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let half_turn = 25f64.to_radians();
+    let moved = |a: f64| {
+        let (sin, cos) = DetMath::det_sin_cos(a.to_radians());
+        half_turn * (cos - 0.1 * sin).det_powi(2) / cos
+    };
+    let carried_on = half_turn * DetMath::det_cos(1f64.to_radians()) * (1.5 * 1.5 - 1.0);
+    for (name, want) in [("O1", moved(1.0)), ("O5", moved(5.0)), ("O20", moved(20.0)), ("OT", moved(1.0)), ("OTb", moved(1.0)), ("E", carried_on)] {
+        let area = s.world_state().unwrap().body(name).unwrap_or_else(|| panic!("no {name}: {said}")).measure().unwrap().area;
+        assert!((area - want).abs() < 1e-4, "{name}: {area}, by hand {want}");
+    }
+    let r = run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(r["errors"], json!(0), "{r}");
+}
+
+/// A pick is kept only on the same corner. Where the design was changed since its bodies were saved, so
+/// that the corner is another one (a wider strip, another angle, the strip off other walls), the step
+/// says that its face is gone, as it does where the saved bodies are no older than this build's.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_step_on_another_ruled_corner_than_the_saved_one_loses_its_pick() {
+    let (doc, saved) = corners_with_picks();
+    let was = saved.states_after().unwrap();
+    // The steps 13 to 17 whose corner is lost, with step `strip` changed by `change`.
+    let lost = |strip: u64, change: &dyn Fn(&mut Value), older: &std::collections::BTreeSet<u64>| {
+        let mut changed: Value = serde_json::from_str(&doc.to_json()).unwrap();
+        change(changed["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(strip)).unwrap());
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&changed.to_string()).unwrap());
+        s.refresh();
+        let now = s.model.result(12).unwrap();
+        assert!(now.error.is_none(), "{:?}", now.error);
+        let mut lost = Vec::new();
+        for step in 13..=17 {
+            for (id, old, new) in s.doc.renamed_round_pieces(step, was[11].as_deref(), &now.state, older) {
+                assert_eq!(new, format!("?{old}"));
+                lost.push(id);
+            }
+        }
+        lost
+    };
+    let older = saved.made_by_older_kernel();
+    let none: &[u64] = &[];
+    assert_eq!(lost(3, &|_| {}, &older), none, "as it was saved");
+    assert_eq!(lost(3, &|_| {}, &std::collections::BTreeSet::new()), [13, 14, 15, 16, 17], "the saved bodies no older");
+    assert_eq!(lost(3, &|strip| strip["distance"] = json!("2"), &older), [13], "twice as wide");
+    assert_eq!(lost(3, &|strip| strip["angle"] = json!("30 deg"), &older), [13], "at 30 degrees");
+    // Off the second and third wall alone, only the second corner is there.
+    let second_corner = |strip: &mut Value| {
+        strip["edges"].as_array_mut().unwrap().remove(0);
+    };
+    assert_eq!(lost(12, &second_corner, &older), [16], "off the other two walls");
+}
+
+/// A ruled corner and its far edge have one name each, in whichever order the strip's edges are
+/// picked, and that name stays where the strip's angle changes.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_ruled_corner_is_named_alike_in_both_orders_of_its_edges() {
+    let named = |edges: Value, angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [0, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [6.427876, -7.660444]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": ["l1", "l2"], "distance": 20, "body_name": "W"}));
+        let strip =
+            json!({"body": "W", "edges": edges, "mode": "angle", "angle": angle, "distance": 1, "flip": true, "corners": "round", "body_name": "R"});
+        run(&mut s, "surface.ruled", strip);
+        let corner = "F3:blend(F2:side:l2~3)#[F3:blend(F2:side:l1~3)]";
+        ["model.faces", "model.edges"].map(|list| {
+            let r = run(&mut s, list, json!({"body": "R"}));
+            let items = r[if list == "model.faces" { "faces" } else { "edges" }].as_array().unwrap();
+            items.iter().filter(|x| x["name"] == corner).count()
+        })
+    };
+    let (first, second) = (json!([-5, 0, 20]), json!([3.213938, -3.830222, 20]));
+    for angle in ["1 deg", "20 deg", "80 deg"] {
+        assert_eq!(named(json!([first, second]), angle), [1, 1], "{angle}");
+        assert_eq!(named(json!([second, first]), angle), [1, 1], "{angle}, the other order");
+    }
+}
+
 /// #40675: a flat strip 6 wide inside a spline bent like a horseshoe, 10 wide at its neck. Its
 /// tightest bend on that side has a radius of 8.06, so no ruling reaches another beside it, but at
 /// the neck the strip's two arms would run over each other: its far edge would cross itself, which
@@ -291,6 +430,328 @@ fn a_named_occurrence_keeps_the_pick_where_another_occurrence_coincides() {
     });
     let pick = pick.expect("the Edit Face");
     assert!(pick.x.abs() < 1e-9 && pick.y.abs() < 1e-9 && (pick.z - 15.0).abs() < 1e-9, "picked on the copy: {pick:?}");
+}
+
+/// As above whichever placement is hidden, and in Form mode: at (0, 0, 5) `Panel` is picked at
+/// (0, 0, 5) of its own frame and the copy, 10 lower, at (0, 0, 15). The Form's cage lies on the
+/// placement named, which starts at z = 0 or at z = -10.
+#[test]
+fn a_named_occurrence_keeps_the_pick_whichever_is_hidden() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let cases: [&[&str]; 3] = [&[first], &[copy], &[first, copy]];
+    for hidden in cases {
+        for (name, own, lowest) in [(first, 5.0, 0.0), (copy, 15.0, -10.0)] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part"}));
+            panel(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+            let opened = run(&mut s, "form.edit_face", json!({"face": [0, 0, 5], "body": name}));
+            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+            let low = points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+            assert!((low - lowest).abs() < 1e-9, "{name} named, {hidden:?} hidden: the cage starts at {low}");
+            let face = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap().face;
+            assert!(near(face, [0.0, 0.0, own]), "{name} named, {hidden:?} hidden: {face:?}");
+            run(&mut s, "form.prototype.close", json!({}));
+
+            run(&mut s, "surface.edit_face", json!({"face": [0, 0, 5], "body": name, "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]}));
+            let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+                _ => None,
+            });
+            let pick = pick.expect("the Edit Face");
+            assert!(near(pick, [0.0, 0.0, own]), "{name} named, {hidden:?} hidden: {pick:?}");
+        }
+    }
+}
+
+/// A 10 mm cube at x = 20 in a part placed twice, the copy turned 90 degrees about Z (at x -10 to 0,
+/// y 20 to 30). Form mode given the name of one placement and a point on the other's top refuses it and
+/// opens nothing, whichever of the two are hidden: the name stands for one placement.
+#[test]
+fn form_mode_refuses_a_pick_off_the_placement_named() {
+    let (first, copy) = ("Box", "Box (Part:2)");
+    let cases: [&[&str]; 4] = [&[], &[first], &[copy], &[first, copy]];
+    for hidden in cases {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+        if !hidden.is_empty() {
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        }
+        for (named, at) in [(first, [-5, 25, 10]), (copy, [25, 5, 10])] {
+            let why = format!("{named} named, {hidden:?} hidden");
+            let e = s.execute("form.edit_face", &json!({"face": at, "body": named, "freeform": true})).expect_err(&why).to_string();
+            assert!(e.contains("no face of `Box`"), "{why}: {e}");
+            assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+        }
+    }
+}
+
+/// The panel's part placed three times: as made, turned 90 degrees about Z and standing at x = 100,
+/// and 40 along -Y. With `without_first` the active configuration leaves the first placement out, so
+/// that no body shown has the panel's own name.
+fn three_panels(s: &mut Session, without_first: bool) {
+    let first = run(s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    panel(s);
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+    run(s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "translate": [100, 0, 0]}));
+    run(s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, -40, 0]}));
+    if without_first {
+        run(s, "config.configure", json!({"occurrences": [first]}));
+        run(s, "config.row", json!({"name": "Without first", "values": {format!("suppress_occurrence:{first}"): true}}));
+        run(s, "config.activate", json!({"row": "Without first"}));
+    }
+}
+
+/// The three placements of [`three_panels`] without the first. The panel's end (30, 0, 5) is at
+/// (100, 30, 5) on the second and at (30, -40, 5) on the third.
+///
+/// Form mode named one placement and picked on the other finds the other's face, and its cage is
+/// drawn there: over y 0 to 30 on the second, over x 0 to 30 on the third. Every point dragged 3 along
+/// the world's Y and finished is (3, 0, 0) in the frame of the second, (0, 3, 0) in the third's, so
+/// the sheet picked on is moved 3 along Y as drawn. Where both are hidden the one named is the only
+/// one it is found on: a pick on the other is refused and opens nothing.
+#[test]
+fn form_mode_draws_the_cage_on_the_placement_the_face_was_found_on() {
+    let (second, third) = ("Panel (Part:2)", "Panel (Part:3)");
+    // the axis along which the sheet's 30 lies, and the move kept
+    let on_second = (second, [100.0, 30.0, 5.0], 1, [3.0, 0.0, 0.0]);
+    let on_third = (third, [30.0, -40.0, 5.0], 0, [0.0, 3.0, 0.0]);
+    let cases: [&[&str]; 2] = [&[], &[second, third]];
+    for hidden in cases {
+        for (stands, at, along, kept) in [on_second, on_third] {
+            for named in [second, third] {
+                let mut s = Session::default();
+                three_panels(&mut s, true);
+                if !hidden.is_empty() {
+                    run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+                }
+                let why = format!("{named} named, picked on {stands}, {hidden:?} hidden");
+                if named != stands && !hidden.is_empty() {
+                    let e = s.execute("form.edit_face", &json!({"face": at, "body": named})).expect_err(&why).to_string();
+                    assert!(e.contains(&format!("no face of `{named}`")), "{why}: {e}");
+                    assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+                    continue;
+                }
+                let opened = run(&mut s, "form.edit_face", json!({"face": at, "body": named}));
+                let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+                let low = points.iter().map(|p| p[along]).fold(f64::INFINITY, f64::min);
+                let high = points.iter().map(|p| p[along]).fold(f64::NEG_INFINITY, f64::max);
+                assert!(low.abs() < 1e-9 && (high - 30.0).abs() < 1e-9, "{why}: the cage runs from {low} to {high}");
+                let ids: Vec<usize> = (0..points.len()).collect();
+                let dragged: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 3.0, 0.0], p)).collect();
+                run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": dragged}));
+                run(&mut s, "form.prototype.commit", json!({}));
+
+                let vectors = s.doc.features.iter().find_map(|f| match &f.kind {
+                    solidcraft_doc::FeatureKind::EditFace { field, .. } => Some(field.vectors.clone()),
+                    _ => None,
+                });
+                let vectors = vectors.expect("the Edit Face");
+                assert!(!vectors.is_empty() && vectors.iter().all(|&v| near(v, kept)), "{why}: {vectors:?}");
+                let bounds = s.world_state().unwrap().body(stands).unwrap().body.exact_bounds().unwrap();
+                let (low, high) = if along == 1 { (bounds.min.y - 3.0, bounds.max.y - 3.0) } else { (bounds.min.x, bounds.max.x) };
+                assert!(low.abs() < 1e-6 && (high - 30.0).abs() < 1e-6, "{why}: the sheet runs from {low} to {high}");
+            }
+        }
+    }
+}
+
+/// The panel's face given by its name, which says nothing of the placement. The net spans x 0 to 30
+/// and y -10 to 10 in the panel's frame, so the cage's lowest x and y are (0, -10) on the first
+/// placement of [`three_panels`], (90, 0) on the second and (0, -50) on the third. It lies on the
+/// placement named, hidden or not; else on the first of the shown ones, or the first of all where
+/// none is shown. Every point dragged 3 along the world's Y is saved as (3, 0, 0) from the second,
+/// turned one, and as (0, 3, 0) from the others.
+#[test]
+fn form_mode_given_a_face_by_name_draws_the_cage_on_a_shown_placement() {
+    let (first, second, third) = ("Panel", "Panel (Part:2)", "Panel (Part:3)");
+    let on_first = ([0.0, -10.0], [0.0, 3.0, 0.0]);
+    let on_second = ([90.0, 0.0], [3.0, 0.0, 0.0]);
+    let on_third = ([0.0, -50.0], [0.0, 3.0, 0.0]);
+    type Case<'a> = (bool, &'a [&'a str], Option<&'a str>, ([f64; 2], [f64; 3]));
+    let cases: [Case; 15] = [
+        // the first placement left out: the panel's own name is no placement's
+        (true, &[], None, on_second),
+        (true, &[], Some(first), on_second),
+        (true, &[], Some(second), on_second),
+        (true, &[], Some(third), on_third),
+        (true, &[second], None, on_third),
+        (true, &[second], Some(first), on_third),
+        (true, &[second], Some(second), on_second),
+        (true, &[second, third], None, on_second),
+        (true, &[second, third], Some(third), on_third),
+        // all three there
+        (false, &[], None, on_first),
+        (false, &[], Some(first), on_first),
+        (false, &[], Some(second), on_second),
+        (false, &[first], None, on_second),
+        (false, &[first], Some(first), on_first),
+        (false, &[first, second, third], None, on_first),
+    ];
+    for (without_first, hidden, named, (corner, kept)) in cases {
+        let why = format!("first left out {without_first}, {hidden:?} hidden, {named:?} named");
+        let mut s = Session::default();
+        three_panels(&mut s, without_first);
+        if !hidden.is_empty() {
+            run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        }
+        let name = solidcraft_doc::naming::face_names(s.model.state().body(first).unwrap())[0].clone();
+        let mut asked = json!({"face": {"name": name}});
+        if let Some(named) = named {
+            asked["body"] = json!(named);
+        }
+        let opened = run(&mut s, "form.edit_face", asked);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        for (axis, low) in corner.into_iter().enumerate() {
+            let lowest = points.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+            assert!((lowest - low).abs() < 1e-9, "{why}: the cage starts at {lowest} along axis {axis}, not {low}");
+        }
+        let ids: Vec<usize> = (0..points.len()).collect();
+        let dragged: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 3.0, 0.0], p)).collect();
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": dragged}));
+        run(&mut s, "form.prototype.commit", json!({}));
+        let vectors = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { field, .. } => Some(field.vectors.clone()),
+            _ => None,
+        });
+        let vectors = vectors.expect("the Edit Face");
+        assert!(!vectors.is_empty() && vectors.iter().all(|&v| near(v, kept)), "{why}: {vectors:?}");
+    }
+}
+
+/// A hidden body given by name has its face edited, on the model and in Form mode, as one on a
+/// moved part already did: a 10 cube's top raised by 2 makes 10 x 10 x 12 = 1200 mm^3. Without the
+/// name the pick is one on screen, and is refused.
+#[test]
+fn a_face_of_a_hidden_body_given_by_name_is_edited() {
+    for in_form in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "browser.visibility", json!({"items": ["Box"], "visible": false}));
+        let top = [5, 5, 10];
+        if in_form {
+            let e = s.execute("form.edit_face", &json!({"face": top, "freeform": true})).unwrap_err().to_string();
+            assert!(e.contains("no face of a shown body"), "{e}");
+            let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box", "freeform": true}));
+            let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+            let ids: Vec<usize> = (0..points.len()).collect();
+            let raised: Vec<[f64; 3]> = points.iter().map(|&p| moved([0.0, 0.0, 2.0], p)).collect();
+            run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+            run(&mut s, "form.prototype.commit", json!({}));
+        } else {
+            let points = edit_points(&mut s, "Box", [5.0, 5.0, 10.0]);
+            let moves: Vec<Value> = points.into_iter().map(|(at, _)| json!({"at": at, "by": [0, 0, 2]})).collect();
+            let mut asked = json!({"face": top, "freeform": true, "moves": moves});
+            let e = refused(&mut s, asked.clone());
+            assert!(e.contains("no face of a shown body"), "{e}");
+            asked["body"] = json!("Box");
+            run(&mut s, "surface.edit_face", asked);
+        }
+        let v = volume(&s, "Box");
+        assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "in Form mode {in_form}: {v}");
+        assert!(!s.body_visible("Box"), "in Form mode {in_form}: still hidden");
+    }
+}
+
+/// A hidden placement takes a pick by its name and never without one, side by side. A box 10 x 20
+/// centred on the Z axis is placed twice, the copy turned 90 degrees about Z: the middle of the top,
+/// (0, 0, 10), is on both and is the same point in either frame, so only the frame the cage is drawn in
+/// tells them apart: its lowest x is -5 on the first and -10 on the copy. Named, each is taken
+/// whichever is hidden. Without a name it is the shown one, and with both hidden the pick is refused.
+#[test]
+fn a_hidden_placement_takes_a_pick_only_by_its_name() {
+    let (first, copy) = ("Box", "Box (Part:2)");
+    let (on_first, on_copy) = (Some(-5.0), Some(-10.0));
+    type Case<'a> = (&'a [&'a str], Option<&'a str>, Option<f64>);
+    let cases: [Case; 9] = [
+        (&[first], None, on_copy),
+        (&[first], Some(first), on_first),
+        (&[first], Some(copy), on_copy),
+        (&[copy], None, on_first),
+        (&[copy], Some(first), on_first),
+        (&[copy], Some(copy), on_copy),
+        (&[first, copy], None, None),
+        (&[first, copy], Some(first), on_first),
+        (&[first, copy], Some(copy), on_copy),
+    ];
+    for (hidden, named, lowest) in cases {
+        let why = format!("{hidden:?} hidden, {named:?} named");
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [-5, -10, 0], "length": 10, "width": 20, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:2", "space": "world", "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        let mut asked = json!({"face": [0, 0, 10], "freeform": true});
+        if let Some(named) = named {
+            asked["body"] = json!(named);
+        }
+        let Some(lowest) = lowest else {
+            let e = s.execute("form.edit_face", &asked).expect_err(&why).to_string();
+            assert!(e.contains("no face of a shown body"), "{why}: {e}");
+            assert!(s.forms_prototype.is_none(), "{why}: no Form is open");
+            continue;
+        };
+        let opened = run(&mut s, "form.edit_face", asked);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        let low = points.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+        assert!((low - lowest).abs() < 1e-9, "{why}: the cage starts at x = {low}, not {lowest}");
+    }
+}
+
+/// #41753: without `body` a pick takes a face of a shown body, also where the part is placed more
+/// than once. The panel and its copy, 10 mm lower, both have a face through (0, 0, 5): the one shown
+/// is picked, at (0, 0, 5) of the panel's own frame on the first placement and (0, 0, 15) on the
+/// copy, on the model and in Form mode. With both hidden, or the only one there, nothing is picked.
+#[test]
+fn a_hidden_occurrence_does_not_take_a_pick_that_names_no_body() {
+    let (first, copy) = ("Panel", "Panel (Part:2)");
+    let placed = |hidden: &[&str]| {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        panel(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [0, 0, -10]}));
+        run(&mut s, "browser.visibility", json!({"items": hidden, "visible": false}));
+        s
+    };
+    let edit = json!({"face": [0, 0, 5], "moves": [{"at": [1, 1], "by": [0.0, 4.0, 3.0]}]});
+    for (hidden, own) in [(first, 15.0), (copy, 5.0)] {
+        let mut s = placed(&[hidden]);
+        run(&mut s, "form.edit_face", json!({"face": [0, 0, 5]}));
+        let source = s.forms_prototype.as_ref().and_then(|f| f.edit_face.as_ref()).unwrap();
+        assert!(near(source.face, [0.0, 0.0, own]), "Form mode, {hidden} hidden: {:?}", source.face);
+        // The cage is placed where the shown one is.
+        let at = source.frame.origin;
+        assert!(near([at.x, at.y, at.z], [0.0, 0.0, 5.0 - own]), "Form mode, {hidden} hidden: the cage at {at:?}");
+        run(&mut s, "form.prototype.close", json!({}));
+        run(&mut s, "surface.edit_face", edit.clone());
+        let pick = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::EditFace { face, .. } => Some([face.0.x, face.0.y, face.0.z]),
+            _ => None,
+        });
+        let pick = pick.expect("the Edit Face");
+        assert!(near(pick, [0.0, 0.0, own]), "{hidden} hidden: {pick:?}");
+    }
+    // (0, 0, 15) is on the first placement alone, (0, 0, -5) on the copy alone.
+    for (hidden, at) in [(vec![first, copy], [0, 0, 5]), (vec![first], [0, 0, 15]), (vec![copy], [0, 0, -5])] {
+        let mut s = placed(&hidden);
+        for (command, params) in [("surface.edit_face", edit.clone()), ("form.edit_face", json!({}))] {
+            let mut params = params;
+            params["face"] = json!(at);
+            let e = s.execute(command, &params).expect_err(command).to_string();
+            assert!(e.contains("no face of a shown body"), "{command}, {hidden:?} hidden: {e}");
+        }
+    }
 }
 
 fn volume(s: &Session, name: &str) -> f64 {
@@ -1049,13 +1510,12 @@ fn an_open_triangle_edit_saved_by_0_72_0_rebuilds_with_its_upright_edge() {
     assert!((length - 39.0).abs() <= 1e-9, "{length}");
 }
 
-/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with
-/// an Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the
-/// other way round, where that release refused the Edit Face (vertices out of canonical order)
-/// and left the wall flat, area 200. This build makes the edit: point (1, 1) is now the corner
-/// (0, 0, 0), so the left side is 19 long and the right 20, 10 apart: area 195. Opened, the
-/// design is shown as saved, its recheck says the wall came out differently, and Undo shows it
-/// rebuilt.
+/// SolidCraft 0.69.0 saved `edit-face-flat-wall-refused-0.69.0.sc` from a flat 10 by 20 loft with an
+/// Edit Face raising its net point (1, 1) by 1, the loft then redefined with its sections the other way
+/// round, where that release refused the Edit Face (vertices out of canonical order) and left the wall
+/// flat, area 200. This build makes the edit: point (1, 1) is now the corner (0, 0, 0), so the left
+/// side is 19 long and the right 20, 10 apart: area 195. Opened, the design is shown as saved; the
+/// recheck shows the wall rebuilt, naming the edit that builds now, and Undo shows it as saved.
 #[test]
 fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/edit-face-flat-wall-refused-0.69.0.sc");
@@ -1064,13 +1524,13 @@ fn a_refused_wall_edit_saved_by_0_69_0_says_it_came_out_differently() {
     let saved = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((saved - 200.0).abs() <= 1e-6, "shown as 0.69.0 saved it at first: {saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Wall came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
     // Kept as saved, the wall is a base feature's body, whose one face has that feature's name.
     let faces = run(&mut opened, "model.faces", json!({"body": "Wall"}));
     assert_eq!(faces["faces"].as_array().map(Vec::len), Some(1), "{faces}");
     let kept = faces["faces"][0]["area"].as_f64().unwrap();
     assert!((kept - 200.0).abs() <= 1e-6, "kept as saved: {kept}");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     let rebuilt = face_area(&mut opened, "Wall", "F4:side:l1");
     assert!((rebuilt - 195.0).abs() <= 1e-6, "rebuilt with the edit: {rebuilt}");
 }
@@ -1803,5 +2263,88 @@ fn a_falloff_stops_at_a_locked_side_and_a_wrong_one_is_refused() {
         [json!({}), json!({"radius": -1}), json!({"radius": 4097}), json!({"radius": 1, "shape": "sharp"}), json!({"radius": 1, "x": 1}), json!(2)]
     {
         assert!(refused(&mut s, lift(wrong.clone())).contains("`moves` must list"), "{wrong}");
+    }
+}
+
+/// #42539: the quadratic net's corners are its corner control points. Adding (5,0,0)
+/// and (-5,0,0) gives (5,0,0) and (15,20,0). For the large patch the middle control
+/// point is (500,500,0.4); its Bernstein weight at the centre is 1/2 × 1/2,
+/// hence a 0.1 mm bump. Organising features must preserve every world control point.
+#[test]
+fn move_features_keeps_edit_face_world_control_points() {
+    let cases = [
+        ([0, 0, 1], 90, false, true),
+        ([0, 0, 1], -90, false, true),
+        // The single-corner neighbour used to be refused instead of silently changing shape.
+        ([0, 0, 1], 90, false, false),
+        ([1, 0, 0], 90, true, false),
+        ([1, 0, 0], -90, true, false),
+    ];
+    for (axis, angle, bump, opposite) in cases {
+        for moving in [vec!["Net"], vec!["Edit"], vec!["Net", "Edit"]] {
+            for expressions in [false, true] {
+                let what = format!("{axis:?} {angle}, {moving:?}, bump {bump}, expressions {expressions}");
+                let mut s = Session::default();
+                let span = if bump { 1000.0 } else { 20.0 };
+                let amount = if bump { 0.4 } else { 5.0 };
+                let points: Vec<Vec<[f64; 3]>> =
+                    (0..3).map(|i| (0..3).map(|j| [f64::from(i) * span / 2.0, f64::from(j) * span / 2.0, 0.0]).collect()).collect();
+                run(
+                    &mut s,
+                    "surface.from_net",
+                    json!({"net": {"degree": {"u": 2, "v": 2}, "control_points": points}, "body_name": "P", "name": "Net"}),
+                );
+                if expressions {
+                    run(&mut s, "parameters.add", json!({"name": "lift", "expression": format!("{amount} mm")}));
+                }
+                let distance = if expressions { json!("lift") } else { json!(amount) };
+                let mut moves =
+                    if bump { vec![json!({"at": [1, 1], "by": [0, 0, distance]})] } else { vec![json!({"at": [0, 0], "by": [distance, 0, 0]})] };
+                if opposite {
+                    let negative = if expressions { json!("-lift") } else { json!(-amount) };
+                    moves.push(json!({"at": [2, 2], "by": [negative, 0, 0]}));
+                }
+                run(&mut s, "surface.edit_face", json!({"face": [span / 4.0, span / 4.0, 0], "body": "P", "moves": moves, "name": "Edit"}));
+                let check = |s: &mut Session, amount: f64| {
+                    let reply = run(s, "model.control_net", json!({"body": "P", "face": {"index": 0}}));
+                    let got: Vec<Vec<[f64; 3]>> = serde_json::from_value(reply["control_points"].clone()).unwrap();
+                    let mut want = points.clone();
+                    if bump {
+                        want[1][1][2] = amount;
+                    } else {
+                        want[0][0][0] = amount;
+                        if opposite {
+                            want[2][2][0] -= amount;
+                        }
+                    }
+                    assert_eq!(got.len(), want.len(), "{what}: {reply}");
+                    for (row, expected) in got.iter().zip(&want) {
+                        assert_eq!(row.len(), expected.len(), "{what}: {reply}");
+                        assert!(row.iter().zip(expected).all(|(&p, &w)| near(p, w)), "{what}: {got:?}, want {want:?}");
+                    }
+                };
+                check(&mut s, amount);
+                let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+                run(
+                    &mut s,
+                    "occurrence.move",
+                    json!({"occurrence": part["occurrence"], "space": "world", "axis": axis, "angle": format!("{angle} deg"), "origin": [0, 0, 0]}),
+                );
+                let result = s.execute("component.move_features", &json!({"features": moving, "component": part["component"]}));
+                assert!(result.is_ok(), "{what}: {result:?}");
+                check(&mut s, amount);
+                run(&mut s, "edit.undo", json!({}));
+                check(&mut s, amount);
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, amount);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                reopened.refresh();
+                check(&mut reopened, amount);
+                if expressions {
+                    set_lift(&mut reopened, if bump { "0.8 mm" } else { "6 mm" });
+                    check(&mut reopened, if bump { 0.8 } else { 6.0 });
+                }
+            }
+        }
     }
 }
