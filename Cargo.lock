@@ -7993,6 +7993,7 @@ dependencies = [
  "syn 2.0.119",
  "tiny-skia",
  "ttf-parser",
+ "unicode-normalization",
  "wat",
  "web-time",
  "winreg",
