@@ -115,10 +115,10 @@ impl ChamferReach {
         edges: &[EdgeId],
         sizes: &[ChamferSize],
     ) -> Result<Option<Self>> {
-        let mut wedges = Vec::with_capacity(edges.len());
+        let mut wedges = Vec::new();
         for &e in edges {
             let interval = b.edge(e)?.interval;
-            let mut here = Vec::with_capacity(PLACES.len());
+            let mut here = Vec::new();
             for t in PLACES {
                 // the setback rays' angle is the supplement of the outward normals'
                 here.push(PI - wedge_at(k, b, e, interval.evaluate(t))?);
@@ -126,7 +126,7 @@ impl ChamferReach {
             wedges.push(here);
         }
         let all: Vec<f64> = wedges.iter().flatten().copied().collect();
-        let mut boxes = Vec::with_capacity(edges.len());
+        let mut boxes = Vec::new();
         for (i, (&e, here)) in edges.iter().zip(&wedges).enumerate() {
             let Some(&size) = sizes.get(i).or_else(|| sizes.first()) else {
                 return Ok(None);
