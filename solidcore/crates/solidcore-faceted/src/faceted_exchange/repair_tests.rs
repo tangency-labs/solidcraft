@@ -5245,6 +5245,30 @@ fn the_facets_made_by_splitting_edges_are_held_to_a_limit() {
 }
 
 #[test]
+fn a_test_made_in_a_round_that_splits_counts_once() {
+    // 20 long facets over a strip of 9,000: every round tests many times POLL_CHECKS corners.
+    let (points, mut triangles) = long_edges_over_a_strip(20, 9_000);
+    let asked = std::cell::Cell::new(0u64);
+    let ask = || {
+        asked.set(asked.get() + 1);
+        Ok(())
+    };
+    let (mut work, mut pieces) = (0, Vec::new());
+    let split = split_at_corners(&points, &mut triangles, &mut work, &mut pieces, &ask).unwrap();
+    assert!(split >= 20, "{split}");
+    // Cancel is asked for once every POLL_CHECKS tests of a round, so the questions tell the
+    // tests to within one POLL_CHECKS a round. What is left of the work is the facets made.
+    let tests = work - pieces.len() as u64 * SPLIT_PIECE_WORK;
+    let rounds = MOST_SPLIT_ROUNDS as u64;
+    assert!(asked.get() > 4 * rounds, "{}", asked.get());
+    assert!(
+        (asked.get() * POLL_CHECKS..(asked.get() + rounds) * POLL_CHECKS).contains(&tests),
+        "{tests} tests counted, {} questions",
+        asked.get()
+    );
+}
+
+#[test]
 fn slivers_and_folds_are_held_to_cancel() {
     // Two thin tetrahedra apart, each with two needles over its 0.05 µm edge: a stop at the
     // second question ends the step there.

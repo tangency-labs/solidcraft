@@ -1305,7 +1305,7 @@ fn split_at_corners(
             }
         }
         *tris = next;
-        *work = work.saturating_add(tests.get());
+        *work = done();
         if !any {
             break;
         }
