@@ -65,7 +65,7 @@ pub const PART_NOTE: &str = "drawing.paper.template.part_note";
 /// The built-in message of the general tolerances an assembly's built-ins carry.
 pub const ASSEMBLY_NOTE: &str = "drawing.paper.template.assembly_note";
 /// The title block cell the notes are given over.
-const TOLERANCES_CELL: &str = "general_tolerances";
+pub const TOLERANCES_CELL: &str = "general_tolerances";
 /// The built-in messages a part's built-ins and an assembly's call their document by ("Part drawing",
 /// "Assembly" in English), over the block's type cell.
 pub const PART_TYPE: &str = "drawing.paper.template.part_type";

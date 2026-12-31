@@ -19,8 +19,10 @@
 //!   ([`Status::Lost`]); nothing is deleted or moved to other geometry. The findings a drawing's GD&T
 //!   gives (a letter no datum has, a grammar the standard refuses, a repeated letter) are the same
 //!   here, per component ([`Attention`]).
+//! - **A component can have a general tolerance** ([`general`]): what a dimension or a face without a
+//!   tolerance of its own takes.
 //!
-//! The rules, beside the records': ids are unique among planes, frames and datums; a plane's
+//! The rules, beside the records': ids are unique among planes, frames, datums and general tolerances; a plane's
 //! component and name (1 to [`MAX_NAME_BYTES`] bytes, no control characters); references keep a
 //! drawing dimension's reference rules; places and offsets are finite and at most [`MAX_REAL`] each
 //! way; a leader's place along an edge is from 0 to 1; a datum's letters are one or two capitals
@@ -44,6 +46,10 @@ use crate::naming::strip_edge_piece;
 use crate::persistent_name::{EdgeName, FaceName, FeatureId};
 use crate::{DocError, Document, Model, PlaneRef, Result};
 
+pub mod general;
+
+pub use general::{GeneralSpecification, GeneralSurface};
+
 /// The most annotation planes a design may have.
 pub const MAX_PLANES: usize = 1_000;
 /// The most frames, and the most datums, one plane may hold.
@@ -61,6 +67,9 @@ pub struct Annotations {
     pub standards: BTreeMap<u64, Standard>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub planes: Vec<AnnotationPlane>,
+    /// The components' general tolerances, at most one for each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub general: Vec<GeneralSpecification>,
 }
 
 /// What an annotation plane lies on.
@@ -143,7 +152,7 @@ impl ModelControls {
 }
 
 /// Which annotation of a design this is, for a list outside it such as an inspection report:
-/// `frame/7`, `datum/5` or `dimension/4/k1` (the plane, then the dimension on it).
+/// `frame/7`, `datum/5`, `general/9` or `dimension/4/k1` (the plane, then the dimension on it).
 ///
 /// Made of the ids the design saves and nothing else, so it is the same after a step is moved, a body
 /// renamed, an annotation edited or the design saved and opened, and it needs no list of its own.
@@ -154,6 +163,7 @@ pub enum AnnotationId {
     Frame(u64),
     Datum(u64),
     Dimension { plane: u64, constraint: String },
+    General(u64),
 }
 
 impl std::fmt::Display for AnnotationId {
@@ -162,6 +172,7 @@ impl std::fmt::Display for AnnotationId {
             AnnotationId::Frame(id) => write!(f, "frame/{id}"),
             AnnotationId::Datum(id) => write!(f, "datum/{id}"),
             AnnotationId::Dimension { plane, constraint } => write!(f, "dimension/{plane}/{constraint}"),
+            AnnotationId::General(id) => write!(f, "general/{id}"),
         }
     }
 }
@@ -495,11 +506,11 @@ fn sketch_is_empty(sketch: &Sketch) -> bool {
 
 impl Annotations {
     pub fn is_empty(&self) -> bool {
-        self.standards.is_empty() && self.planes.is_empty()
+        self.standards.is_empty() && self.planes.is_empty() && self.general.is_empty()
     }
 
     /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
-    /// PMI can hold. An empty annotation plane and a note are not.
+    /// PMI can hold. An empty annotation plane, a note and a general tolerance are not.
     pub fn has_pmi(&self) -> bool {
         self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
     }
@@ -515,8 +526,9 @@ impl Annotations {
     }
 
     /// Follow simultaneous body renames (old name to new) in what frames and datums are on, in the
-    /// faces planes lie on, in the faces of a frame's saved flatness checks, and in the model
-    /// geometry a plane's dimensions are on, as a drawing's references do (#44672).
+    /// faces planes lie on, in the faces of a frame's saved flatness checks, in the faces a general
+    /// tolerance leaves out, and in the model geometry a plane's dimensions are on, as a drawing's
+    /// references do (#44672).
     pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
         if renames.is_empty() {
             return;
@@ -527,6 +539,9 @@ impl Annotations {
             }
         };
         let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
+        for face in self.general.iter_mut().filter_map(|general| general.surface.as_mut()).flat_map(|surface| &mut surface.except) {
+            follow(&mut face.body);
+        }
         for plane in &mut self.planes {
             if let PlaneSource::Face { face, .. } = &mut plane.on {
                 follow(&mut face.body);
@@ -548,9 +563,13 @@ impl Annotations {
         }
     }
 
-    /// Every id the annotations use: planes, frames and datums.
+    /// Every id the annotations use: planes, frames, datums and general tolerances.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.planes.iter().flat_map(|p| std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)))
+        let on_planes = |p: &AnnotationPlane| {
+            let ids: Vec<u64> = std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)).collect();
+            ids
+        };
+        self.planes.iter().flat_map(on_planes).chain(self.general.iter().map(|general| general.id))
     }
 
     pub fn plane(&self, id: u64) -> Option<&AnnotationPlane> {
@@ -684,7 +703,7 @@ impl Annotations {
                 check_letters(&datum.letters)?;
             }
         }
-        Ok(())
+        self.validate_general(&mut ids)
     }
 }
 

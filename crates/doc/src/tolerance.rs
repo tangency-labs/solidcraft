@@ -12,7 +12,7 @@ pub(crate) const SPHERICAL_DIAMETER: &str = "S⌀";
 /// The largest deviation a tolerance or a general tolerance may give, in internal units.
 const MAX_DEVIATION: f64 = 1e6;
 /// The most rows a general tolerance has, and the largest end a range may have (mm).
-const MAX_ROWS: usize = 64;
+pub const MAX_ROWS: usize = 64;
 const MAX_SIZE_MM: f64 = 1e12;
 
 /// Deviations are offsets from the unrounded nominal, in internal units (mm or rad).
@@ -486,13 +486,25 @@ impl GeneralTolerance {
             Self::ByDecimals { linear, .. } if scale(unit) == scale(&style.unit) => {
                 linear.iter().find(|row| row.decimals == style.decimals).map(|row| row.deviation)
             }
-            Self::ByRange { ranges, .. } => {
-                let end_mm = scale(unit);
-                let within = |size: f64, up: f64| end_mm.is_some_and(|scale| size <= up * scale + solidcraft_geom::EPS);
-                size_mm.and_then(|size| ranges.iter().find(|row| row.up_to.is_none_or(|up| within(size, up))).map(|row| row.deviation))
-            }
+            Self::ByRange { .. } => size_mm.and_then(|size| self.of_length(size)),
             _ => None,
         })
+    }
+
+    /// The ± (mm) a length of `size_mm` takes from the range that covers it. None where no range does,
+    /// and for a block by decimal places, which reads the number shown instead of the length.
+    pub fn of_length(&self, size_mm: f64) -> Option<f64> {
+        let Self::ByRange { unit, ranges, .. } = self else { return None };
+        let (_, scale) = expr::unit_info(unit)?;
+        ranges.iter().find(|row| row.up_to.is_none_or(|up| size_mm.abs() <= up * scale + solidcraft_geom::EPS)).map(|row| row.deviation)
+    }
+
+    /// The ± (radians) an angle takes.
+    pub fn of_angle(&self) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::ByDecimals { angle, .. } | Self::ByRange { angle, .. } => *angle,
+        }
     }
 }
 

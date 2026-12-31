@@ -375,6 +375,7 @@ impl Document {
         let gone_planes: BTreeSet<u64> = self.annotations.planes.iter().filter(|p| removed_components.contains(&p.component)).map(|p| p.id).collect();
         self.annotations.planes.retain(|p| !gone_planes.contains(&p.id));
         self.annotations.standards.retain(|c, _| !removed_components.contains(c));
+        self.annotations.general.retain(|general| !removed_components.contains(&general.component));
         self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
             self.features.iter().flat_map(|f| f.stored_body_names().cloned()).chain(self.body_components.keys().cloned()).collect();

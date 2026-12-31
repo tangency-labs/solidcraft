@@ -519,6 +519,13 @@ pub struct Dimension {
 }
 
 impl Dimension {
+    /// What a length of `mm` reads on it in `drawing`, whose lengths are in `units`
+    /// ([`super::Document::drawing_units`]), read back in model millimetres: rounded as it is written.
+    pub fn shown_mm(&self, drawing: &Drawing, units: &str, mm: f64) -> f64 {
+        let format = self.length_format.unwrap_or(drawing.length_format);
+        length_shown_mm(mm, units, self.decimals, format, &drawing.dimension_number_format(units))
+    }
+
     /// The second unit its lengths show (#22084): its own choice, else the drawing's.
     pub fn second_unit<'a>(&'a self, drawing: &'a Drawing) -> Option<&'a AlternateUnit> {
         match &self.alternate_unit {
@@ -3211,6 +3218,19 @@ pub struct ReferencePart {
     path: Vec<u64>,
     edge: bool,
     index: usize,
+}
+
+impl ReferencePart {
+    /// The body it is on, by its index in the model's bodies, and its own index among that body's faces;
+    /// none for an edge.
+    pub fn face(&self) -> Option<(usize, usize)> {
+        (!self.edge).then_some((self.body, self.index))
+    }
+
+    /// As [`ReferencePart::face`], for an edge.
+    pub fn edge(&self) -> Option<(usize, usize)> {
+        self.edge.then_some((self.body, self.index))
+    }
 }
 
 /// Points of an edge on its own curve ([`Document::exact_edge_points`]).

@@ -24,7 +24,8 @@ use crate::ids;
 
 /// The built-in paper messages and their English text: the labels of the built-in title blocks
 /// (`drawing.paper.cell.<cell>`), the headings of a new table (`drawing.paper.heading.<column>`), the
-/// words a built-in template gives its cells (`drawing.paper.template.*`), the words of a new view
+/// words a built-in template gives its cells (`drawing.paper.template.*`), those of a part's general
+/// tolerance in the title block (`drawing.paper.general.*`), the words of a new view
 /// label (`drawing.paper.view_label.*`), a callout's (`drawing.paper.callout.*`), a parts list's
 /// press-in hardware (`drawing.paper.hardware.*`), a flat pattern's bend notes (`drawing.paper.bend.*`)
 /// and the description a placed revision table gives its first row. Sorted by id.
@@ -56,6 +57,11 @@ pub const MESSAGES: &[(&str, &str)] = &[
     ("drawing.paper.cell.sheet", "Sheet"),
     ("drawing.paper.cell.title", "Title"),
     ("drawing.paper.cell.units", "Dimensions in"),
+    ("drawing.paper.general.angles", "Angles"),
+    ("drawing.paper.general.distances", "Distances"),
+    ("drawing.paper.general.left_out", "faces left out"),
+    ("drawing.paper.general.sizes", "Sizes"),
+    ("drawing.paper.general.surface", "Surfaces"),
     ("drawing.paper.hardware.flush_nut", "Flush nut"),
     ("drawing.paper.hardware.nut", "Self-clinching nut"),
     ("drawing.paper.hardware.standoff", "Standoff"),
