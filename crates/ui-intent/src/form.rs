@@ -387,6 +387,8 @@ pub struct PickList<'a> {
     /// A row's own turn in degrees, for a row that has one (a Frame Member's path line): shown in an angle box with
     /// a button that turns it another 90°.
     pub turn: Option<&'a dyn Fn(usize) -> Option<f64>>,
+    /// The turn's button flips the row's item half a turn (⇅: an Endplate Connector's plate), not a quarter.
+    pub flip: bool,
     /// How many rows show before the list scrolls; None: ten.
     pub rows: Option<u8>,
 }
@@ -471,6 +473,8 @@ pub enum Accessory<'a> {
         rows: Vec<Readout>,
         chosen: &'a mut Option<usize>,
         hovered: &'a mut Option<usize>,
+        /// The row whose [`Readout::action`] was pressed.
+        acted: &'a mut Option<usize>,
     },
     ValidatedExpression {
         label: &'a str,
@@ -516,6 +520,8 @@ pub enum Accessory<'a> {
         items: Vec<CatalogItem>,
         selected: Option<&'a str>,
         chosen: &'a mut Option<String>,
+        /// Set when the row was chosen by a double-click.
+        activated: &'a mut bool,
         visible_rows: usize,
     },
     /// A named preset can be recalled, or the edited parameters saved over the selected entry.
@@ -696,6 +702,7 @@ impl Report {
 }
 
 /// A named value that can be copied, selected or linked to an object under the pointer.
+#[derive(Default)]
 pub struct Readout {
     pub key: String,
     pub name: String,
@@ -707,6 +714,22 @@ pub struct Readout {
     /// Drawn in the error colour: a row standing for something refused (a face the view rings
     /// in that colour while the row is under the pointer).
     pub flagged: bool,
+    /// The row's own button at its end, such as Keep.
+    pub action: Option<ReadoutAction>,
+    /// A line under the row, such as why it has no value: in the error colour when `flagged`.
+    pub note: Option<String>,
+}
+
+/// A button at the end of a [`Readout`]'s row. `{namespace}:{key}:{row key}` names it for
+/// automation.
+pub struct ReadoutAction {
+    pub key: &'static str,
+    pub label: String,
+    /// Drawn in place of the label.
+    pub icon: Option<&'static str>,
+    /// What it does, or why it is off.
+    pub help: String,
+    pub enabled: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.
@@ -720,19 +743,30 @@ pub struct SymbolOption {
 }
 
 /// A grouped two-column result table with explanations for individual values.
+#[derive(Default)]
 pub struct ResultGroup {
     pub key: String,
     pub label: String,
     pub severity: ResultSeverity,
     pub rows: Vec<ResultRow>,
+    /// Closed until it is opened: rows that need no attention.
+    pub folded: bool,
 }
+#[derive(Default)]
 pub struct ResultRow {
     pub label: String,
     pub value: String,
     pub help: String,
+    /// What the two cells do not say, on a line of its own under them.
+    pub note: Option<String>,
+    /// The severity of this row, where it is not its group's.
+    pub severity: Option<ResultSeverity>,
+    /// What a click on the row picks ([`Control::Results`]); `None`: the row can't be picked.
+    pub pick: Option<usize>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResultSeverity {
+    #[default]
     Normal,
     Warning,
     Error,
@@ -798,6 +832,10 @@ pub enum Control<'a> {
         id: &'a str,
         columns: [&'a str; 2],
         groups: Vec<ResultGroup>,
+        /// The row picked, by its [`ResultRow::pick`]; `None`: a list to read only.
+        picked: Option<&'a mut Option<usize>>,
+        /// Whether to scroll to the picked row, as one picked for the user; off once it is seen.
+        reveal: Option<&'a mut bool>,
     },
     FocusedExpression {
         id: &'a str,

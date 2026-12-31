@@ -70,16 +70,15 @@ pub fn run(app: &mut SolveApp, f: &UrdfExport) -> Result<(), String> {
     app.pick_save(&name, &["urdf"], move |app, path| {
         let Some(path) = path else { return };
         let Ok(p) = params(&form, &path) else { return };
-        if let Ok(r) = app.run("file.export", p) {
-            report(app, &path, &r);
-        }
+        // Written on the file worker. A refused export leaves the command's own message.
+        crate::file_load::export_command(app, &path, "file.export", p, false, crate::file_load::ExportReport::Urdf);
     });
     Ok(())
 }
 
 /// The export's status. What the URDF leaves out (a free coupled joint, a body without
 /// collision) is said, each warning in the output.
-fn report(app: &mut SolveApp, path: &str, r: &Value) {
+pub(crate) fn report(app: &mut SolveApp, path: &str, r: &Value) {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     let shown = crate::display_user_path(path);
     let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -188,6 +187,8 @@ mod tests {
         h.app.start("file.export_urdf_options");
         let open = h.app.dialog.as_ref().map(|d| &d.kind);
         assert!(matches!(open, Some(Kind::UrdfExport(UrdfExport { mimic: true, place_meshes: true, .. }))), "{open:?}");
+        // The panel is headed by the command that opened it, not by File > Export.
+        assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some("file.export_urdf_options"));
     }
 
     /// Two boxes on revolute joints to a grounded one, the second driven by the first.
