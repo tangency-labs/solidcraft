@@ -35,7 +35,7 @@ use crate::schema::file::GpgKeyInfo;
 use crate::schema::file::{
     ExportResult, GpgKeysParams, GpgKeysResult, NewerFileReport, OpenElsewhere, OpenReply, OpenResult, OpenedDesign, OpenedDrawing, OpenedFile,
     OpenedPointCloud, RecoverParams, RecoverResult, RecoveredDesign, RecoveryDiscardParams, RecoveryDiscardResult, RecoveryListParams,
-    RecoveryListResult, SignatureRecord, SignatureReport, VerifyParams, VerifyResult,
+    RecoveryListResult, SignatureRecord, SignatureReport, StepPmiForm, VerifyParams, VerifyResult,
 };
 use crate::schema::insert_mesh::{InsertMeshParams, MeshInserted};
 use crate::schema::insert_step::{InsertStepParams, StepImportHeader, StepInserted, StepTask, SurfaceBody};
@@ -6832,6 +6832,13 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// The longest side of the box round the bodies an export writes, `bodies` by name or all of them, mm.
+fn longest_side(state: &solidcraft_doc::ModelState, bodies: &[String]) -> f64 {
+    let written = state.bodies.iter().filter(|b| bodies.is_empty() || bodies.contains(&b.name));
+    let bounds = written.map(|b| b.body.outline_bounds()).reduce(|all, one| all.union(&one));
+    bounds.map(|b| b.size()).map_or(0.0, |side| side.x.max(side.y).max(side.z))
+}
+
 /// [`export_step`], the file declaring `edition`.
 fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraft_kernel::Ap242Edition) -> Result<Value> {
     let path = path_arg(p, cmd)?;
@@ -6861,6 +6868,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         None | Some(Value::Null) => false,
         Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`pmi` must be true or false"))?,
     };
+    let pmi_as = crate::schema::file::pmi_as(p.get("pmi_form"), p.get("pmi_text_height_mm"), pmi).map_err(|e| bad(cmd, e))?;
     let mut names: solidcraft_io::StepFaceNames = match p.get("face_names").filter(|value| !value.is_null()) {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| bad(cmd, format!("face_names: {e}")))?,
         None => solidcraft_io::StepFaceNames::new(),
@@ -6928,6 +6936,18 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             plane.sketch.constraints.retain(|c| !fresh.lost.contains(&c.id));
         }
         let sketches = s.doc.sketch_pmi(&s.model);
+        // One lettering height for the whole file, which the largest side of the bodies written gives
+        // unless the call does.
+        let height = pmi_as.text_height_mm.unwrap_or_else(|| crate::pmi_drawing::text_height(longest_side(&state, &bodies)));
+        let drawings = match pmi_as.form {
+            StepPmiForm::Data => solidcraft_io::PmiDrawings::new(),
+            StepPmiForm::Both | StepPmiForm::Drawings => crate::pmi_drawing::drawings(s, &state, &now, &sketches, height),
+        };
+        let content = match pmi_as.form {
+            StepPmiForm::Data => solidcraft_io::PmiContent::Data,
+            StepPmiForm::Both => solidcraft_io::PmiContent::Both(&drawings),
+            StepPmiForm::Drawings => solidcraft_io::PmiContent::Drawings(&drawings),
+        };
         let (bytes, mut warnings, mut report) = solidcraft_io::export_step_with_pmi(
             &state,
             &bodies,
@@ -6940,6 +6960,7 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             &now,
             &sketches,
             &s.doc.units,
+            content,
         )?;
         warnings.extend(said);
         report.not_written.extend(gone);
@@ -6955,6 +6976,9 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
             datums: report.datums,
             tolerances: report.tolerances,
             dimensions: report.dimensions,
+            drawings: (pmi_as.form != StepPmiForm::Data).then_some(report.drawings),
+            linked: (pmi_as.form == StepPmiForm::Both).then_some(report.linked),
+            text_height_mm: (report.drawings > 0).then_some(height),
             not_written: report.not_written,
         })
         .map_err(|e| EngineError::Other(e.to_string()))?;

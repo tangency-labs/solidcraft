@@ -27,6 +27,8 @@ fn schemas_and_the_key_check_agree() {
             "path",
             "persistent_face_names",
             "pmi",
+            "pmi_form",
+            "pmi_text_height_mm",
             "sketch_curves",
             "stamp",
             "structure",

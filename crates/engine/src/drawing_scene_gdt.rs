@@ -36,12 +36,12 @@ use crate::drawing_view::ViewOnSheet;
 /// (D27), so a frame is 7 mm high.
 pub const TEXT_HEIGHT_MM: f64 = 3.5;
 /// A leader's line width: thin (ISO 128 line group 0.5).
-const LEADER_MM: f64 = 0.25;
+pub(crate) const LEADER_MM: f64 = 0.25;
 /// A frame's arrowhead: 3 mm long, its sides 20° apart.
-const ARROW_MM: f64 = 3.0;
-const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
+pub(crate) const ARROW_MM: f64 = 3.0;
+pub(crate) const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// A datum triangle's height and half its base.
-const TRIANGLE_MM: f64 = 2.5;
+pub(crate) const TRIANGLE_MM: f64 = 2.5;
 
 /// A tolerance as the frame writes it: up to four decimals with no trailing zeros, a point for the
 /// decimal sign, and the value it reads as.
@@ -109,7 +109,7 @@ pub(super) fn leader_end(
 }
 
 /// The point of the box `min`..`max` nearest `to`, on its outline: where a leader leaves it.
-fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
+pub(crate) fn nearest_side(min: Vec2, max: Vec2, to: Vec2) -> Vec2 {
     let middle_y = (min.y + max.y) / 2.0;
     if to.x < min.x {
         Vec2::new(min.x, middle_y)

@@ -281,7 +281,7 @@ pub use safe_write::backup_path;
 pub use safe_write::write_atomic;
 pub use sketch2d::Geom2;
 pub use sketch2d::MAX_DRAWING_BYTES;
-pub use step_pmi::PmiReport;
+pub use step_pmi::{PmiContent, PmiDrawings, PmiKey, PmiReport};
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
@@ -2370,7 +2370,7 @@ pub fn export_named_step_with_curves(
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
 /// datums, geometric tolerances and dimensions, and the sketch dimensions `sketches`
-/// ([`solidcraft_doc::Document::sketch_pmi`]), as AP242 semantic PMI (RFC 0025 S3), and face names when
+/// ([`solidcraft_doc::Document::sketch_pmi`]), as AP242 PMI: records, drawings or both as `content` says, and face names when
 /// `names` has any or `persistent` asks for them (as [`export_named_step`]), and `curves` beside
 /// the bodies. What could not be written is listed in the report, never dropped silently.
 #[allow(clippy::too_many_arguments)]
@@ -2386,6 +2386,7 @@ pub fn export_step_with_pmi(
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
+    content: PmiContent<'_>,
 ) -> Result<(Vec<u8>, Vec<String>, PmiReport)> {
     let none = StepFaceNames::new();
     let names = match names.filter(|n| !n.is_empty()) {
@@ -2393,7 +2394,7 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units, content)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
 }
 
@@ -2404,7 +2405,7 @@ fn export_step_bodies(
     meta: &Metadata,
     edition: Ap242Edition,
     names: Option<(&StepFaceNames, bool)>,
-    pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
+    pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str, PmiContent<'_>)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
     let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
@@ -2443,8 +2444,8 @@ fn export_step_bodies(
         }
     }
     let (pmi, report) = match pmi {
-        Some((annotations, sketches, units)) => {
-            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
+        Some((annotations, sketches, units, content)) => {
+            let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies, content);
             (pmi, Some(report))
         }
         None => (solidcraft_kernel::StepPmi::default(), None),

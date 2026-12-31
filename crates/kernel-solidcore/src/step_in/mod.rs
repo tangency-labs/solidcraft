@@ -832,6 +832,11 @@ impl Reader {
             if name.eq_ignore_ascii_case("material property") {
                 continue;
             }
+            // One of an item within a representation is about a drawing, such as the text of a drawn
+            // annotation ([`pmi::step_read_callout_text`] reads it), and no product's.
+            if self.ex.get(definition).is_some_and(|e| e.has("CHARACTERIZED_ITEM_WITHIN_REPRESENTATION")) {
+                continue;
+            }
             let Some(representation) = property_reps.get(&property).copied() else { continue };
             let Some(value) = self.property_value(representation) else {
                 if !name.eq_ignore_ascii_case("geometric validation property") {

@@ -5586,7 +5586,7 @@ fn step_export_with_pmi_leaves_out_a_distance_that_its_two_ends_do_not_have() {
             match apart {
                 None => written += 1,
                 Some(apart) => left_out.push(format!(
-                    "dimension {id} on Top: it measures {measures} mm as its plane shows it, and its two ends on the model are {apart} mm apart; only the straight distance between them is written yet"
+                    "dimension {id} on Top: drawing only, it measures {measures} mm as its plane shows it, and its two ends on the model are {apart} mm apart; only the straight distance between them is written yet"
                 )),
             }
         }

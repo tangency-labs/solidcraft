@@ -32,6 +32,8 @@
 //!   that applies to itself, with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
+//!
+//! An annotation's drawing is written beside its record and linked to it ([`drawn`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -42,9 +44,11 @@ use solidcore_step::write::{real, string};
 
 use crate::{KernelError, Result};
 
+mod drawn;
+
 pub use solidcraft_kernel_api::step_export::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiCallout, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMarks, PmiMaterial, PmiMeasured, PmiQualifier, PmiShown,
+    PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// What the STEP writer reads of a [`PmiMaterial`].
@@ -256,7 +260,8 @@ pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, 
             PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } => from.iter().chain(to).collect(),
         }
     });
-    let items = pmi.datums.iter().flat_map(|d| &d.items).chain(pmi.tolerances.iter().flat_map(|t| &t.items)).chain(measured);
+    let drawn = pmi.callouts.iter().flat_map(|c| &c.items);
+    let items = pmi.datums.iter().flat_map(|d| &d.items).chain(pmi.tolerances.iter().flat_map(|t| &t.items)).chain(measured).chain(drawn);
     let mut out = BTreeSet::new();
     for item in items {
         match item {
@@ -372,6 +377,8 @@ pub fn write_pmi(
         ),
     };
 
+    // What each record's drawing is linked to, in the records' order.
+    let mut written = drawn::Written::default();
     let mut datums: BTreeMap<&str, u64> = BTreeMap::new();
     for d in &pmi.datums {
         if d.label.is_empty() || datums.contains_key(d.label.as_str()) {
@@ -382,11 +389,13 @@ pub fn write_pmi(
         let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(&d.label), r(pds), string(&d.label)));
         out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
         datums.insert(&d.label, datum);
+        // The datum feature is itself the aspect its faces are identified with.
+        written.datums.push(drawn::Record { record: feature, aspects: Vec::new() });
     }
 
     // A cylinder face's centre of symmetry: a `CENTRE_OF_SYMMETRY` derived from a shape aspect of
     // the face, identified with the face's axis as supplemental geometry (RP 4.1, §5.1.4).
-    let centre = |out: &mut Lines, f: &PmiFace| -> Result<(u64, u64)> {
+    let centre = |out: &mut Lines, f: &PmiFace| -> Result<(u64, u64, u64)> {
         let record = records.get(f.body).ok_or_else(|| invalid(format!("body {} was not written", f.body)))?;
         let Some(crate::FaceSurface::Cylinder { origin, axis, .. }) = crate::surface_kind::surface_of(record, f.face) else {
             return Err(invalid(format!("face {} of body {} is not a cylinder, so it has no axis to measure from", f.face, f.body)));
@@ -403,16 +412,21 @@ pub fn write_pmi(
         let supplemental = out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',{},{})", refs(&[line]), r(context)));
         out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION_RELATIONSHIP('supplemental geometry','',{},{})", r(rep), r(supplemental)));
         out.add(&format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',{},{},{})", r(derived), r(supplemental), r(line)));
-        Ok((derived, rep))
+        Ok((derived, rep, source))
     };
 
     // Dimensions before tolerances: a sized feature may establish a datum a frame names.
     for d in &pmi.dimensions {
-        let aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
+        // The aspects of the faces, edges and vertices it is on.
+        let mut on = Vec::new();
+        let mut aspect = |out: &mut Lines, items: &[PmiItem]| -> Result<(u64, u64)> {
             if let [PmiItem::Centre(f)] = items {
-                return centre(out, f);
+                let (derived, rep, source) = centre(out, f)?;
+                on.push(source);
+                return Ok((derived, rep));
             }
             let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+            on.push(aspect);
             Ok((aspect, usages(out, aspect, items)?))
         };
         let (dimension, rep) = match &d.measured {
@@ -525,6 +539,7 @@ pub fn write_pmi(
             let class = out.add(&format!("LIMITS_AND_FITS({},'{zone}',{},'')", string(&fit.deviation), string(&fit.grade)));
             out.add(&format!("PLUS_MINUS_TOLERANCE({},{})", r(class), r(dimension)));
         }
+        written.dimensions.push(drawn::Record { record: dimension, aspects: on });
     }
 
     for t in &pmi.tolerances {
@@ -573,6 +588,7 @@ pub fn write_pmi(
             let body: String = records.iter().map(|(name, params)| format!("{name}({params})")).collect();
             out.add(&format!("({body})"))
         };
+        written.tolerances.push(drawn::Record { record: tolerance, aspects: vec![aspect] });
         let form = match t.zone {
             PmiZone::Width => None,
             PmiZone::Diameter => Some("cylindrical or circular"),
@@ -584,9 +600,22 @@ pub fn write_pmi(
         }
     }
 
-    let mut written = String::with_capacity(text.len() + out.text.len());
-    written.push_str(&text[..end]);
-    written.push_str(&out.text);
-    written.push_str(&text[end..]);
-    Ok(written)
+    if !pmi.callouts.is_empty() {
+        let on = |out: &mut Lines, items: &[PmiItem]| -> Result<u64> {
+            let aspect = out.add(&format!("SHAPE_ASPECT('','',{},.T.)", r(pds)));
+            // A drawing is about the hole or boss itself, not its axis.
+            let items: Vec<PmiItem> = items.iter().map(|item| if let PmiItem::Centre(f) = item { PmiItem::Face(*f) } else { *item }).collect();
+            usages(out, aspect, &items)?;
+            Ok(aspect)
+        };
+        // Every body of a flat export is measured in the one context.
+        let context = at.context_of_rep.values().next().copied().ok_or_else(|| invalid("the export has no shape to draw annotations on"))?;
+        drawn::write(&mut out, &pmi.callouts, &written, context, on)?;
+    }
+
+    let mut whole = String::with_capacity(text.len() + out.text.len());
+    whole.push_str(&text[..end]);
+    whole.push_str(&out.text);
+    whole.push_str(&text[end..]);
+    Ok(whole)
 }

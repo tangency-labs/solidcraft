@@ -102,6 +102,7 @@ fn every_kind() -> (Vec<Body>, StepPmi) {
             ),
             tolerance(PmiToleranceKind::Position, "F6", 0.3, PmiZone::SphericalDiameter, None, vec![to("A", None)], vec![face(0, false)]),
         ],
+        callouts: vec![],
     };
     let mut bodies = vec![block];
     bodies.extend(pins);
@@ -118,6 +119,7 @@ fn export(bodies: &[Body], pmi: &StepPmi) -> crate::StepExport {
 fn renamed(pmi: &StepPmi, rename: impl Fn(&PmiItem) -> PmiItem) -> StepPmi {
     let all = |items: &[PmiItem]| items.iter().map(&rename).collect::<Vec<_>>();
     StepPmi {
+        callouts: pmi.callouts.clone(),
         datums: pmi.datums.iter().map(|d| PmiDatum { items: all(&d.items), ..d.clone() }).collect(),
         tolerances: pmi.tolerances.iter().map(|t| PmiTolerance { items: all(&t.items), ..t.clone() }).collect(),
         dimensions: pmi
@@ -1001,4 +1003,116 @@ fn drawn_pmi_reads_names_and_literals_on_simple_and_complex_items() {
         let text = &row.texts[0];
         assert_eq!((text.owner, text.record, text.text.as_str(), text.placement), (owner, 202, "10", Some(17)));
     }
+}
+
+/// #36564: every record of [`every_kind`] with a drawing of its own, and one annotation that is
+/// only drawn. In each edition the records read back as without drawings, each drawing is linked to
+/// the very record it shows and to its faces, has its own text, and lies where it was put, and the
+/// solids come in as before.
+#[test]
+fn every_drawing_is_linked_to_the_record_it_shows_in_every_edition() {
+    use crate::{Ap242Edition, PmiCallout, PmiMarks, PmiShown};
+    use cad_geom::plane_geom::PlaneGeom as _;
+    use solidcore_record::{Plane, Vec2};
+    let (bodies, plain) = every_kind();
+    let v2 = Vec2::new;
+    let marks = |plane| PmiMarks {
+        plane,
+        lines: vec![vec![v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 2.0)]],
+        areas: vec![[v2(0.0, 0.0), v2(1.0, 0.0), v2(0.0, 1.0)]],
+    };
+    let at = |i: usize| Plane::new(Vec3::new(i as f64, -20.0, 5.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+    let mut shows: Vec<PmiShown> = (0..plain.datums.len()).map(PmiShown::Datum).collect();
+    shows.extend((0..plain.tolerances.len()).map(PmiShown::Tolerance));
+    shows.extend((0..plain.dimensions.len()).map(PmiShown::Dimension));
+    let mut pmi = plain.clone();
+    let drawing = |i: usize, shows, items| PmiCallout {
+        name: format!("drawing {i}"),
+        kind: "position".into(),
+        text: format!("FCF\\w⌖\\w⌀0.{i}Ⓜ\\wA"),
+        width_mm: 0.35,
+        // The second one's leader leaves its plane.
+        marks: if i == 1 {
+            vec![marks(at(i)), marks(Plane::new(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)).unwrap())]
+        } else {
+            vec![marks(at(i))]
+        },
+        shows,
+        items,
+    };
+    pmi.callouts = shows.iter().enumerate().map(|(i, shown)| drawing(i, Some(*shown), vec![])).collect();
+    let only = pmi.callouts.len();
+    let top = PmiFace { body: 0, face: box_face(&bodies[0], 2, true) };
+    pmi.callouts.push(drawing(only, None, vec![PmiItem::Face(top)]));
+
+    for edition in [Ap242Edition::First, Ap242Edition::Second, Ap242Edition::Third, Ap242Edition::Fourth] {
+        let names = ["Block", "Pin", "Pin 2"];
+        let named: Vec<ExportBody> = bodies.iter().zip(names).map(|(body, name)| ExportBody { name: name.into(), body, color: None }).collect();
+        let header = StepHeader { edition, ..StepHeader::default() };
+        let without = step_export_bodies_with_pmi(&named, &header, |_, _| String::new(), &plain).unwrap();
+        let written = step_export_bodies_with_pmi(&named, &header, |_, _| String::new(), &pmi).unwrap();
+        // The drawings come after everything the file has without them.
+        let shared = without.text.rfind("ENDSEC;").unwrap();
+        assert_eq!(written.text[..shared], without.text[..shared], "{edition:?}");
+
+        let ex = p21::parse(&written.text).unwrap();
+        assert!(ex.duplicates.is_empty());
+        let import = crate::step_import(&written.text).unwrap();
+        assert!(import.warnings.is_empty(), "{edition:?}: {:?}", import.warnings);
+        assert_eq!(import.bodies.len(), 3, "{edition:?}: a drawing is no body");
+        let ids = |text: &str| read_ids(&p21::parse(text).unwrap());
+        let (read, _, not_read) = ids(&written.text);
+        let (as_before, _, _) = ids(&without.text);
+        assert_eq!(read, as_before, "{edition:?}");
+        assert_eq!(not_read.len(), 1, "{edition:?}: only the one without a record is listed: {not_read:?}");
+
+        let readings = step_read_callout_text(&written.text).unwrap();
+        assert_eq!(readings.len(), pmi.callouts.len(), "{edition:?}");
+        let mut records = Vec::new();
+        for (reading, drawn) in readings.iter().zip(&pmi.callouts) {
+            assert_eq!(reading.name, drawn.name, "{edition:?}");
+            assert_eq!(reading.occurrences.len(), drawn.marks.len(), "{edition:?} {}", drawn.name);
+            assert!(reading.missing.is_empty(), "{edition:?} {}: {:?}", drawn.name, reading.missing);
+            assert_eq!(reading.texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), [drawn.text.as_str()], "{edition:?}");
+            assert_eq!(reading.planes.len(), 1, "{edition:?} {}", drawn.name);
+            let kinds: Vec<&str> = reading.semantic.iter().map(|id| ex.get(*id).unwrap().name()).collect();
+            match drawn.shows {
+                Some(_) => records.push((reading.semantic.clone(), kinds.join(" "))),
+                None => {
+                    assert_eq!(reading.faces, [written.face_ids[0][top.face]], "{edition:?}: on the face it was given");
+                    assert!(!kinds.iter().any(|k| k.contains("TOLERANCE") || k.contains("DATUM") || k.contains("DIMENSIONAL")), "{kinds:?}");
+                }
+            }
+        }
+        // No two drawings of different records lead to the same ones.
+        for (i, a) in records.iter().enumerate() {
+            assert!(!a.0.is_empty(), "{edition:?} {i}");
+            assert!(records[..i].iter().all(|b| b.0 != a.0), "{edition:?} {i}: {a:?}");
+        }
+        // The plane a drawing lies on is the one it was given, its normal towards the reader.
+        let sets: Vec<_> = ex.entities.values().filter(|e| e.has("REPOSITIONED_TESSELLATED_ITEM")).collect();
+        assert_eq!(sets.len(), pmi.callouts.len() + 1, "{edition:?}");
+        let place = ex.get(sets[3].record("REPOSITIONED_TESSELLATED_ITEM").unwrap()[0].as_ref_id().unwrap()).unwrap();
+        let triple = |i: usize| -> Vec<f64> {
+            let of = ex.get(place.params()[i].as_ref_id().unwrap()).unwrap();
+            of.params()[1].as_list().unwrap().iter().map(|v| v.as_f64().unwrap()).collect()
+        };
+        // The third set is the second drawing's leader.
+        assert_eq!((triple(1), triple(2), triple(3)), (vec![2.0, -20.0, 5.0], vec![0.0, -1.0, 0.0], vec![1.0, 0.0, 0.0]), "{edition:?}");
+        assert_eq!(written.text.matches("=TESSELLATED_SHAPE_REPRESENTATION(").count(), 1, "{edition:?}: the sets have their unit");
+    }
+
+    // What can't be drawn is refused, not written as something else.
+    let header = StepHeader::default();
+    let block = [ExportBody { name: "Block".into(), body: &bodies[0], color: None }];
+    let refused = |edit: &dyn Fn(&mut PmiCallout)| {
+        let mut callout = drawing(0, None, vec![]);
+        edit(&mut callout);
+        let pmi = StepPmi { callouts: vec![callout], ..StepPmi::default() };
+        step_export_bodies_with_pmi(&block, &header, |_, _| String::new(), &pmi).map(|_| ()).unwrap_err().to_string()
+    };
+    assert!(refused(&|c| c.shows = Some(PmiShown::Datum(0))).contains("not written"));
+    assert!(refused(&|c| c.marks.clear()).contains("no marks"));
+    assert!(refused(&|c| c.marks[0].lines[0][1].x = f64::NAN).contains("no number"));
+    assert!(refused(&|c| c.width_mm = 0.0).contains("width"));
 }

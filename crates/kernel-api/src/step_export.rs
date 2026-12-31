@@ -1,11 +1,12 @@
 //! What a STEP or IGES export is given and gives back, as plain data: the bodies and products
 //! to write ([`ExportBody`], [`ExportProduct`]), the file's header ([`StepHeader`]), the text and
 //! the written identity of each body's faces, edges and vertices ([`StepExport`]), and the AP242
-//! semantic PMI written on them ([`StepPmi`] and its parts), with the like round features a
+//! PMI written on them, as records and as drawings ([`StepPmi`] and its parts), with the like round features a
 //! pattern size counts ([`RoundFeature`]), and the curves written beside the bodies or without any
 //! ([`CurveSet`]: a sketch's). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+use cad_values::{Plane, Vec2};
 pub use solidcore_record::curve_set::{CurveSet, SetCurve};
 pub use solidcore_record::step::protocol::Ap242Edition;
 use std::collections::BTreeSet;
@@ -255,19 +256,61 @@ pub struct PmiDimension {
     pub datum: Option<String>,
 }
 
-/// The semantic PMI to write with an export.
+/// The record of a [`StepPmi`] a drawn annotation shows, by its place in its list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmiShown {
+    Datum(usize),
+    Tolerance(usize),
+    /// A dimension, or the datum its size establishes ([`PmiDimension::datum`]).
+    Dimension(usize),
+}
+
+/// Lines and filled areas on one plane of the model, in its coordinates, mm.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmiMarks {
+    /// `x` is the reading direction and the normal points to whoever reads it.
+    pub plane: Plane,
+    /// Each at least two points.
+    pub lines: Vec<Vec<Vec2>>,
+    /// The triangles the filled areas are cut into.
+    pub areas: Vec<[Vec2; 3]>,
+}
+
+/// One annotation as it is drawn, written as a `DRAUGHTING_CALLOUT`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PmiCallout {
+    /// The annotation's name in the file.
+    pub name: String,
+    /// What kind of annotation it is, in the words of the CAx-IF recommended practice (`flatness`).
+    pub kind: String,
+    /// What it says, as plain text (`FCF\w⏥\w0.05`), for a program that compares it with what it shows.
+    pub text: String,
+    /// How wide its lines are, mm.
+    pub width_mm: f64,
+    /// Its main plane, with the symbol or the text, then what is not on that plane, as a leader to a
+    /// point in front of or behind it. At least one.
+    pub marks: Vec<PmiMarks>,
+    /// The record it shows; none for an annotation the file has as a drawing only.
+    pub shows: Option<PmiShown>,
+    /// The faces, edges and vertices it is about, for one that shows no record.
+    pub items: Vec<PmiItem>,
+}
+
+/// The PMI to write with an export: its records and its drawings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StepPmi {
     pub datums: Vec<PmiDatum>,
     pub tolerances: Vec<PmiTolerance>,
     pub dimensions: Vec<PmiDimension>,
+    /// The annotations as they are drawn. A read never fills it.
+    pub callouts: Vec<PmiCallout>,
 }
 
 impl StepPmi {
     /// Whether there is nothing to write.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty()
+        self.datums.is_empty() && self.tolerances.is_empty() && self.dimensions.is_empty() && self.callouts.is_empty()
     }
 }
 

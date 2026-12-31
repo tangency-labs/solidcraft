@@ -57,6 +57,7 @@ pub mod params;
 mod pattern_names;
 pub mod pick_pieces;
 pub mod plugin;
+mod pmi_drawing;
 pub mod point_cloud_pick;
 pub mod product_scene;
 pub mod recovery;

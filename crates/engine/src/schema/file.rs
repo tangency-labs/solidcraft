@@ -191,6 +191,16 @@ pub struct ExportStepParams {
     /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
     #[serde(default)]
     pub pmi: Option<bool>,
+    /// With `pmi: true`, what is written of each annotation: `both`, `data` that a program reads or
+    /// `drawings` that are only looked at. Written both ways, each drawing is linked to its data and
+    /// to the faces it is about. Default: both.
+    #[serde(default)]
+    pub pmi_form: Option<StepPmiForm>,
+    /// The height of the lettering of the drawings on the part, in mm: 0.05 to 1000. Default: one of
+    /// the usual heights, at most 2.5 % of the longest side of the bodies written.
+    #[serde(default)]
+    #[schemars(range(min = 0.05, max = 1000.0))]
+    pub pmi_text_height_mm: Option<f64>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
     /// `component` exports the only top-level occurrence as the root. It must have no rotation
     /// or translation, the design must have no root bodies, no bodies may be selected, and with
@@ -334,7 +344,51 @@ pub(crate) fn step_edition(value: Option<&Value>) -> Result<Option<Ap242Edition>
     }
 }
 
-/// What `file.export_step` with `pmi: true` wrote as semantic PMI.
+/// What a STEP file has of each annotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum StepPmiForm {
+    /// Data and drawings.
+    #[default]
+    Both,
+    /// Data only.
+    Data,
+    /// Drawings only.
+    Drawings,
+}
+
+/// How an export writes the annotations: [`ExportStepParams::pmi_form`] and
+/// [`ExportStepParams::pmi_text_height_mm`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PmiAs {
+    pub form: StepPmiForm,
+    pub text_height_mm: Option<f64>,
+}
+
+/// Reads `pmi_form` and `pmi_text_height_mm` of an export with `pmi`, which they need.
+pub(crate) fn pmi_as(form: Option<&Value>, height: Option<&Value>, pmi: bool) -> Result<PmiAs, String> {
+    let (form, height) = (form.filter(|v| !v.is_null()), height.filter(|v| !v.is_null()));
+    if !pmi && (form.is_some() || height.is_some()) {
+        return Err("`pmi_form` and `pmi_text_height_mm` say how `pmi: true` is written: add it".to_owned());
+    }
+    let form = match form {
+        None => StepPmiForm::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| format!("`pmi_form` must be both, data or drawings, not {v}"))?,
+    };
+    let heights = crate::pmi_drawing::TEXT_HEIGHTS;
+    let text_height_mm = height
+        .map(|v| {
+            let given = v.as_f64().filter(|h| heights.contains(h));
+            given.ok_or_else(|| format!("`pmi_text_height_mm` must be a number from {} to {}, not {v}", heights.start(), heights.end()))
+        })
+        .transpose()?;
+    if text_height_mm.is_some() && form == StepPmiForm::Data {
+        return Err("`pmi_text_height_mm` is for drawings, and `pmi_form: data` writes none".to_owned());
+    }
+    Ok(PmiAs { form, text_height_mm })
+}
+
+/// What `file.export_step` with `pmi: true` wrote as PMI.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct PmiWritten {
     /// Datums written, each with its datum feature.
@@ -343,8 +397,18 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Annotations drawn, with `pmi_form` both or drawings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawings: Option<usize>,
+    /// How many of the drawings are linked to their data, with `pmi_form: both`. The others are of
+    /// annotations that can only be drawn: `not_written` has a line for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked: Option<usize>,
+    /// The height of the lettering of the drawings, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height_mm: Option<f64>,
+    /// Each datum, frame or dimension not written, or written as only data or only a drawing, with
+    /// why, and one line with how many notes were left out (notes are not written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -2510,7 +2574,7 @@ pub struct RecoveryDiscardResult {
 #[serde(untagged)]
 pub enum FileExportResult {
     /// STL, OBJ, STEP, 3MF, GLB or design JSON.
-    File(ExportResult),
+    File(Box<ExportResult>),
     /// URDF.
     Urdf(UrdfExportResult),
     /// A format an exporter plugin writes.

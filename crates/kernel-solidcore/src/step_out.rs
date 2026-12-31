@@ -11,8 +11,8 @@ use crate::{KernelError, Result};
 
 mod pmi;
 pub use pmi::{
-    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
-    PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
+    PmiCallout, PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMarks, PmiMaterial, PmiMeasured, PmiQualifier, PmiShown,
+    PmiSize, PmiTolerance, PmiToleranceKind, PmiVertex, PmiZone, StepPmi,
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
@@ -629,7 +629,7 @@ mod tests {
                 ),
                 tolerance(PmiToleranceKind::CircularRunout, "F4", 0.02, PmiZone::Width, None, vec![to("A", None)], vec![face(1, false)]),
             ],
-            dimensions: vec![],
+            ..StepPmi::default()
         }
     }
 
