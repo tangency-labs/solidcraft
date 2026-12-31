@@ -1,1 +1,0 @@
-offset: a cut's tool grown with its edges rounded no longer takes a round that continued a low wall's plane past its smooth top; it keeps the core's refusal (#42288)
