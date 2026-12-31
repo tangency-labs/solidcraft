@@ -109,7 +109,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 return;
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, APPLY, &error),
         }
     }
     let (picked, browse) = asked;
@@ -175,7 +175,7 @@ fn answer(ui: &mut egui::Ui, drawing: &Drawing, reply: &Result<Value, String>) {
     for change in changed {
         let id = change["sheet"].as_str().and_then(ids::decode);
         let Some(sheet) = drawing.sheets.iter().find(|sheet| Some(sheet.id) == id) else { continue };
-        let line = solidcraft_ui_text::format("ui.drawing_template.changes", &[("sheet", &sheet.name)]);
+        let line = solidcraft_ui_text::format("ui.drawing_template.changes", &[("sheet", &crate::i18n::tr_sheet_name(&sheet.name))]);
         ui_kit::text(ui, &line, ui_kit::Text::Report("drawing_template_changes", false));
         let lost: Vec<Cow<str>> = change["lost"]
             .as_array()
@@ -238,7 +238,7 @@ pub(super) fn save(app: &mut SolveApp) {
                 let written = reply["path"].as_str().unwrap_or(&path);
                 app.set_status(solidcraft_ui_text::format("ui.drawing_template.saved", &[("path", written)]), false);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => super::say_refused(app, SAVE, &error),
         }
     });
 }

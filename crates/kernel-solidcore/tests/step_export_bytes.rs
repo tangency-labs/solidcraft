@@ -205,6 +205,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// `thin_plate_spline_round.step` 1.0166965944475413e-4 -> 1.0164963260401626e-4,
 /// `thread_crest_band.step` 7.33824834479552e-5 -> 7.332980942880122e-5 and
 /// `torus_ring_flat_one_loop.step` 2.5115022963742735e-4 -> 2.512526447711912e-4.
+/// The same four move with #42762, which gives such an edge 1e-9 mm of room over its proved gap.
+/// Measured the same way, again only line #8 differs, and each number is 2e-9 higher.
 /// The gap between an edge and its pcurve is now also measured in the middle of each of a spline's
 /// knot spans, where the kernel does not prove it (#42078). Measured as the exports' text just
 /// before and just after, three rows move, in line #8 alone, the uncertainty, which is the widest
@@ -212,6 +214,19 @@ const NO_READ_BACK: &[&str] = &[];
 /// 0.035140351871938716 and both `rod_doubled_edge.step` exports 0.2140708595187045 ->
 /// 0.214283057298345. The new points show those edges 4.1e-5 mm and 7.1e-5 mm further off, so the
 /// tolerance that covers them is wider. Every point, curve, surface and face is the same text.
+/// On this branch, `lens-loft-rims-the-kernel-trims-hold.step` moves the same way with that change:
+/// 2 `DIRECTION` lines, by at most 3.9e-31 a number (components of about 1e-15).
+///
+/// `lofted-bend-arc-on-a-loft-row.step` moved when main came in: the pcurve of its circle at
+/// z = 57 has 201 points in place of 65 and is up to 9.66e-6 mm from the circle, not 9.68e-5 mm, and
+/// the edge's tolerance stays the file's 2e-5 mm. Worked out from the exported text alone,
+/// at 20,001 equal parameters, the circle was up to 9.68e-5 mm from its face with 65 points and is
+/// up to 9.66e-6 mm from it with 201 (4.14e-2 mm with the row's plain straight line).
+///
+/// Three of them move again with #37028, whose bound is tighter where a trim crosses a knot of its
+/// face and rounds less. Measured as the exports' text of the two builds, only line #8 differs:
+/// `thin_plate_spline_round.step` by -6.2e-13, `thread_crest_band.step` by -1.7e-13 and
+/// `torus_ring_flat_one_loop.step` by -2.3e-14.
 /// Nineteen exports move with #42543: a body states what it needs to be read back sound, no longer
 /// its loosest edge or vertex tolerance. The exports' text with and without it differs only in the
 /// uncertainty (line #8).
@@ -222,6 +237,8 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "d24337364b1c676a"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cylinder-cross-hole-occ.step", "3d5e36248565489c"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0b968627d063e992"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/lens-loft-rims-the-kernel-trims-hold.step", "cd70e3c221083ef9"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/lofted-bend-arc-on-a-loft-row.step", "f57f0918bda6f4d4"),
     ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "1eba17acf9df55a9"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty (then twice the widest edge's proved distance from its trims, 1e-6
@@ -230,6 +247,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "9afcfcaa522da3b7"),
     ("solidcore/crates/solidcore-step/tests/fixtures/ruled-spline-patch-reparametrised.step", "3efb101ccda94324"),
     ("solidcore/crates/solidcore-step/tests/fixtures/stepped_tapered_hole.step", "dfba907fbd37efb2"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/u-section-loft-half-circle-rims.step", "ce59dba4e23d0950"),
     ("tests/kernel-cases/import/1721-closed-bspline-tube-face/input.step", "f55e475a97e6fc98"),
     ("tests/kernel-cases/import/2043-outer-bound-opposing-surface-sense/input.step", "a4b0fec26512f855"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "cffc334cd839f926"),
@@ -267,6 +285,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "59b990ca76b7ea8a"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "ac641b8da17808d7"),
     ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
+    ("tests/step-regressions/bar_side_hole_swept_walls.step", "95f94f77dd41b72f"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "6f9ed7d251b04484"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "4af9aea60e0a3173"),
@@ -314,6 +333,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/tube_fitted_edge_seam_vertex.step", "c2cc4af53981046a"),
     ("tests/step-regressions/tube_patch_shorter_than_its_face.step", "0ec89ef8a9a91b29"),
     ("tests/step-regressions/tube_windows_covering_every_angle.step", "1316f683b5c0bd50"),
+    ("tests/step-regressions/two_prisms_overlapping_at_an_edge.step", "9f60bd5dca1e7c85"),
     // Line #8, the uncertainty, follows the widest edge's proved distance from its trims, 4.5497e-4 mm
     // on the flat end faces. The two wavy edges stand 4.1288e-4 mm off their trims on the wall (the
     // largest at 20,001 parameters) and `certified_lift` proves 4.4069e-4 for those.
