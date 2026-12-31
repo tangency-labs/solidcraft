@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_geom::affine::directions_parallel;
 use cad_geom::axis_geom::is_square_to;
+use cad_geom::vector::directions_aligned;
 use solidcore_record::brep::{Curve, Loop, Shell};
 use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
@@ -63,14 +64,17 @@ pub(crate) fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
 /// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
 /// faces that are not turned (`along`, how far they moved along their outward normals), and where
 /// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another and
-/// it has every piece of `body`. Solids of `body` that touch stay the solids they are where `moved`
-/// has them right. Where a solid is lost and the swept space does not tell, `alone` is asked.
+/// it has every piece of `body`; where a face is not flat, only the pieces are asked. Solids of `body`
+/// that touch stay the solids they are where `moved` has them right. Where a solid is lost and the
+/// swept space does not tell, `alone` is asked.
 ///
 /// # Errors
 /// A face ran through another face of `body`, or a piece of `body` is lost in `moved`
 /// ([`loses_a_piece`]), and the space the face swept cannot be trimmed, or a stop.
 pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body, alone: Alone<'_>) -> Result<Option<Body>> {
-    let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
+    let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else {
+        return keeps_its_solids(op, body, faces, moved, alone);
+    };
     // A move of a body of separate pieces or with a hollow can lose the face it moves (#38145): where
     // the faces beside it run along the move, the way it should have gone counts too.
     let several = body.shell_count() > 1;
@@ -108,12 +112,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         }
     }
     if lost {
-        if let Some(made) = alone()? {
-            return Ok(Some(made));
-        }
-        // (another distance loses the other solid as well)
-        let way = if body.material_region_count() > 1 { solids_first("move the face") } else { "try another distance or angle".into() };
-        return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; {way}")));
+        return instead_of_a_lost_piece(op, body, alone).map(Some);
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
     let mut through = moved.material_region_count() > body.material_region_count();
@@ -144,6 +143,35 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
     }
     Ok(None)
+}
+
+/// [`settled`] for faces that are not all flat: a collar round a plug, its outer side moved, can come
+/// out as a hollow in the solids it touches (#43775). `None` where `moved` has every solid and hollow
+/// of `body`.
+///
+/// # Errors
+/// A solid is lost and `alone` makes no body, or a stop.
+fn keeps_its_solids(op: &str, body: &Body, faces: &[usize], moved: &Body, alone: Alone<'_>) -> Result<Option<Body>> {
+    if body.shell_count() < 2 {
+        return Ok(None);
+    }
+    let (before, after) = (body.face_boxes(), moved.face_boxes());
+    let space =
+        faces.iter().try_fold(Aabb3::EMPTY, |space, &f| Some(space.union(&swept_box(f, before.as_deref()?, after.as_deref()?, moved, None)?)));
+    if !loses_a_piece(body, faces, space.as_ref(), moved)? {
+        return Ok(None);
+    }
+    instead_of_a_lost_piece(op, body, alone).map(Some)
+}
+
+/// What `alone` makes of `body`, of which the kernel's move lost a piece.
+///
+/// # Errors
+/// It makes none, or a stop.
+fn instead_of_a_lost_piece(op: &str, body: &Body, alone: Alone<'_>) -> Result<Body> {
+    // (another distance loses the other solid as well)
+    let way = || if body.material_region_count() > 1 { solids_first("move the face") } else { "try another distance or angle".into() };
+    alone()?.ok_or_else(|| KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; {}", way())))
 }
 
 /// The body with its flat face `face` moved out by `along`, where the kernel refused the move:
@@ -545,7 +573,7 @@ pub(crate) fn tells_the_solid(op: &str, body: &Body, faces: &[usize], at: &[Vec3
             let Some(normal) = normal else { return Ok(false) };
             normals.push((faces.contains(&f), normal));
         }
-        let facing = |n: Vec3| normals.iter().any(|&(picked, m)| !picked && n.dot(m) < -0.999);
+        let facing = |n: Vec3| normals.iter().any(|&(picked, m)| !picked && directions_aligned(n.into(), (-m).into(), 0.999, false));
         if normals.iter().any(|&(picked, n)| picked && facing(n)) {
             return Err(KernelError::Invalid(format!(
                 "{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it, or {}",
@@ -666,8 +694,8 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: Op
 /// `body` with its faces `faces` moved through `space`, the box round what they swept (`None` where
 /// it has none): no face of a piece that holds no moved face is left, though the piece reaches out
 /// of `space` and so was not moved over whole, or the faces left of a piece are inside out, which
-/// makes it a hollow. The moved faces themselves are not asked. A piece that cannot be told, and a
-/// `result` without a history, counts as kept.
+/// makes it a hollow, or those left of a hollow, which makes it a solid. The moved faces themselves
+/// are not asked. A piece that cannot be told, and a `result` without a history, counts as kept.
 ///
 /// # Errors
 /// A stop.
@@ -688,9 +716,16 @@ pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>,
     let mut left = Vec::new();
     for region in record.material_regions() {
         // a region's first shell is its outer one
-        let outer = record.regions.get(region).and_then(|r| r.shells.first()).and_then(|&s| record.shells.get(s as usize));
-        let Some(Shell::Faces { faces: skin, .. }) = outer else { continue };
-        let skin: Vec<usize> = skin.iter().map(|f| f.face as usize).collect();
+        let shells = record.regions.get(region).map_or(&[][..], |r| &r.shells);
+        let mut skins = shells.iter().map(|&s| match record.shells.get(s as usize) {
+            Some(Shell::Faces { faces: skin, .. }) => skin.iter().map(|f| f.face as usize).collect(),
+            _ => Vec::new(),
+        });
+        let mut kept = |skin: &[usize]| {
+            let kept: Vec<(usize, usize)> = skin.iter().filter(|f| !faces.contains(f)).filter_map(|&f| Some((f, *now.get(&f)?))).collect();
+            left.push(kept.into_iter());
+        };
+        let Some(skin) = skins.next() else { continue };
         if !skin.iter().any(|f| now.contains_key(f)) {
             let boxes = || boxes.get_or_init(|| body.face_boxes()).as_deref();
             if !skin.iter().any(|f| faces.contains(f)) && reaches_out_of(boxes(), &skin, space, body.tolerance()) {
@@ -698,8 +733,9 @@ pub(crate) fn loses_a_piece(body: &Body, faces: &[usize], space: Option<&Aabb3>,
             }
             continue;
         }
-        let kept: Vec<(usize, usize)> = skin.iter().filter(|f| !faces.contains(f)).filter_map(|&f| Some((f, *now.get(&f)?))).collect();
-        left.push(kept.into_iter());
+        kept(&skin);
+        // the others are its hollows: inside out, one would be a solid
+        skins.for_each(|hollow| kept(&hollow));
     }
     any_inside_out(body, result, left)
 }

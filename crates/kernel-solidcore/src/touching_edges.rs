@@ -3,6 +3,7 @@
 //! means the edge of both, and a blend is made on each solid by itself.
 
 use cad_geom::det::DetMath;
+use cad_geom::vector::directions_aligned;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 
@@ -328,8 +329,9 @@ fn runs_on(solid: &Body, a: usize, b: usize) -> bool {
         Some([(curve.point(t0)?, curve.tangent(t0)?), (curve.point(t1)?, -curve.tangent(t1)?)])
     };
     let (Some(of_a), Some(of_b)) = (leaving(a), leaving(b)) else { return false };
-    let on = -solidcraft_geom::TANGENT_CHAIN.det_cos();
-    of_a.into_iter().any(|(p, way)| of_b.into_iter().any(|(q, other)| p.dist(q) <= tolerance && way.dot(other) <= on))
+    let least = solidcraft_geom::TANGENT_CHAIN.det_cos();
+    of_a.into_iter()
+        .any(|(p, way)| of_b.into_iter().any(|(q, other)| p.dist(q) <= tolerance && directions_aligned(way.into(), (-other).into(), least, false)))
 }
 
 /// What helps where the blend is too large for one of the solids that touch along its edge, and

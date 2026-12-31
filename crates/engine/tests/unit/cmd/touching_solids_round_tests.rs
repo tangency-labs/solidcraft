@@ -315,6 +315,53 @@ fn a_face_moved_on_one_of_two_stitched_halves_keeps_the_other_half() {
     }
 }
 
+/// A block with a plug through its hole and a collar round the plug, their faces stitched to one body
+/// in eight orders, and the collar's round side moved. The collar came out as a hollow in four of the
+/// orders, with no message: 134,144 where 172,855 is right. The volumes are those of the block and the
+/// plug, which fills its hole, and of the ring.
+#[test]
+fn a_collar_round_a_plug_stays_a_solid_when_its_side_moves() {
+    use std::f64::consts::PI;
+    let (l, w, h, r, k, t) = (69.76, 56.88, 35.42, 14.95, 24.11, 53.87);
+    let with_collar = |k: f64| l * w * h + PI * k * k * (t - h);
+    let orders: [[usize; 14]; 8] = [
+        [1, 10, 11, 12, 13, 14, 2, 3, 4, 5, 6, 7, 8, 9],
+        [9, 6, 1, 8, 2, 14, 12, 4, 3, 7, 13, 10, 5, 11],
+        [5, 12, 2, 8, 6, 3, 4, 13, 11, 14, 7, 10, 1, 9],
+        [7, 8, 2, 6, 9, 1, 13, 10, 3, 14, 11, 4, 5, 12],
+        [5, 8, 14, 4, 9, 6, 1, 7, 11, 3, 2, 10, 13, 12],
+        [11, 12, 8, 6, 9, 10, 2, 3, 1, 4, 14, 7, 13, 5],
+        [6, 2, 11, 12, 9, 14, 7, 4, 1, 13, 3, 10, 5, 8],
+        [12, 7, 9, 3, 5, 13, 8, 4, 10, 1, 6, 2, 11, 14],
+    ];
+    for order in orders {
+        let mut s = crate::session();
+        block(&mut s, "P", ([0.0; 3], [l, w, h]));
+        let mut cylinder = |radius: f64, z: f64, height: f64, how: Value| {
+            let mut p = json!({"base": [l / 2.0, w / 2.0, z], "radius": radius, "height": height, "axis": [0, 0, 1]});
+            p.as_object_mut().unwrap().extend(how.as_object().unwrap().clone());
+            run(&mut s, "solid.cylinder", p);
+        };
+        cylinder(r, -1.0, h + 2.0, json!({"operation": "cut", "targets": ["P"]}));
+        cylinder(r, 0.0, t, json!({"operation": "new", "body_name": "Q"}));
+        cylinder(k, h, t - h, json!({"operation": "new", "body_name": "K"}));
+        cylinder(r, h - 1.0, t - h + 2.0, json!({"operation": "cut", "targets": ["K"]}));
+        for name in ["P", "Q", "K"] {
+            run(&mut s, "surface.unstitch", json!({"body": name}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": order.map(|n| format!("Body{n}")), "body_name": "Sewn"}));
+        assert_volume(&mut s, with_collar(k), &format!("stitched, {order:?}"));
+        // a point of the side away from its seam
+        let side = [l / 2.0 + k * 0.6, w / 2.0 + k * 0.8, (h + t) / 2.0];
+        run(&mut s, "solid.offset_face", json!({"faces": [side], "distance": -0.5, "body": "Sewn"}));
+        assert_volume(&mut s, with_collar(k - 0.5), &format!("moved in, {order:?}"));
+        // and out again, past where it was
+        let side = [l / 2.0 + (k - 0.5) * 0.6, w / 2.0 + (k - 0.5) * 0.8, (h + t) / 2.0];
+        run(&mut s, "solid.offset_face", json!({"faces": [side], "distance": 1.0, "body": "Sewn"}));
+        assert_volume(&mut s, with_collar(k + 0.5), &format!("moved out, {order:?}"));
+    }
+}
+
 /// A block cut in two by a slanted plane, both halves stitched to one body, and an edge along the
 /// cut's rim blended: each half has its own edge there, and both are blended, as they are where each
 /// half is blended before the Stitch. The pick was refused as a point where two edges meet.
