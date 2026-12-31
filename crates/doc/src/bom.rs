@@ -31,7 +31,8 @@
 //!
 //! A part whose bodies a body pattern or mirror in an assembly around it copied through one of its
 //! placements, the copies joining the part, is that many parts: each whole copy of its bodies counts
-//! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`).
+//! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`). A copy
+//! that a later feature gave another shape is another part, and doesn't count.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -573,6 +574,64 @@ fn same_copy_as_seed<'a>(
     true
 }
 
+/// How far apart two solids of one shape can measure, relative to their size: each number is the
+/// kernel's own, good to its measuring accuracy. Equal parts cut and turned on their own came within
+/// 1e-12 (2026-12-29); a 4 mm hole set 2 mm further out in a plate 1 m long changes one radius by 5e-8.
+const SAME_SHAPE: f64 = 2.0 * cad_geom::expected_measure::MEASURE_ACCURACY;
+
+/// The same for their areas, relative. Where drills cross, the area of equal parts came out up to
+/// 5e-8 apart.
+const SAME_AREA: f64 = 1e-6;
+
+/// Whether two bodies have one shape, by numbers that are the same wherever a body is and however it
+/// is turned: volume, area and the spread of the material about its centre ([`ModelBody::radii`]).
+/// Each is measured once for the model, in one integration. A body and its mirror image have the same
+/// numbers ([`its_own_mirror_image`] tells those). A surface body encloses nothing to compare, so it
+/// goes by its area, and a mesh body by volume and area. Bodies that can't be measured are not known
+/// to be the same.
+fn same_shape(a: &ModelBody, b: &ModelBody) -> bool {
+    let within = |a: f64, b: f64, accuracy: f64| (a - b).abs() <= accuracy * a.abs().max(b.abs());
+    let solid = a.is_closed();
+    if solid != b.is_closed() {
+        return false;
+    }
+    // First, as a design opened from a file has the volumes at hand.
+    if solid && !a.volume().zip(b.volume()).is_some_and(|(a, b)| within(a, b, SAME_SHAPE)) {
+        return false;
+    }
+    let (Ok(measured_a), Ok(measured_b)) = (a.measure(), b.measure()) else { return false };
+    if !within(measured_a.area, measured_b.area, SAME_AREA) {
+        return false;
+    }
+    if !solid {
+        return true;
+    }
+    match (a.radii(), b.radii()) {
+        (Some(a), Some(b)) => {
+            let size = a.iter().chain(&b).copied().fold(0.0, f64::max);
+            a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= SAME_SHAPE * size)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Where in the timeline each body of `state` was last made or changed, by name, and each feature's
+/// place there.
+fn last_changes<'a>(doc: &Document, state: &'a ModelState) -> (HashMap<&'a str, usize>, HashMap<u64, usize>) {
+    let order: HashMap<u64, usize> = doc.features.iter().enumerate().map(|(at, f)| (f.id, at)).collect();
+    let made = state.bodies.iter().map(|b| (b.feature, b.name.as_str()));
+    let changed = state.feature_bodies.iter().flat_map(|(id, names)| names.iter().map(move |name| (*id, name.as_str())));
+    let mut last: HashMap<&str, usize> = HashMap::new();
+    for (id, name) in made.chain(changed) {
+        if let Some(&at) = order.get(&id) {
+            let kept = last.entry(name).or_insert(at);
+            *kept = at.max(*kept);
+        }
+    }
+    (last, order)
+}
+
 /// Whether the part made of `seeds` (its own bodies, in its frame) is its own mirror image: symmetric
 /// about one of the mid-planes of its frame, as the kernel decides on its exact faces
 /// ([`crate::occurrence_mirror::symmetric_about`]). Its mirror image anywhere is then the part moved,
@@ -587,18 +646,20 @@ fn its_own_mirror_image<'a>(doc: &Document, seeds: impl Iterator<Item = &'a Mode
 /// each copy joining the part itself (it does when the part and what holds it are placed once): a
 /// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
 /// are, every one of its own bodies copied that often and matching its seed physically and visually
-/// ([`same_copy_as_seed`]); those copies come off `bodies`, so one of the part weighs and is made of
-/// what one part is. A mirror image is the other hand of the part, so it counts only when the part is
-/// its own mirror image ([`its_own_mirror_image`]); an image of an image is the part's own hand again.
-/// Left as they are: a part whose bodies were copied unevenly or given a per-copy override (material,
-/// mass, appearance, offset scale, or sheet extras), a handed part's mirror images (a left and a right
-/// bracket are two parts), copies the part's own features made (a part of several bodies), copies
-/// that joined another component, and components that place others.
+/// ([`same_copy_as_seed`]) and in shape; those copies come off `bodies`, so one of the part weighs and
+/// is made of what one part is. A copy that no feature changed since it was made, nor its seed, has its
+/// seed's shape; only the others are measured ([`same_shape`]). A mirror image is the other hand of
+/// the part, so it counts only when the part is its own mirror image ([`its_own_mirror_image`]); an
+/// image of an image is the part's own hand again. Left as they are: a part whose bodies were copied
+/// unevenly or given a per-copy override (material, mass, appearance, offset scale, or sheet extras)
+/// or a change to one copy's shape, a handed part's mirror images (a left and a right bracket are two
+/// parts), copies the part's own features made (a part of several bodies), copies that joined another
+/// component, and components that place others.
 fn copied_parts<'a>(
     doc: &'a Document,
     children: &HashMap<u64, Vec<Placed>>,
     bodies: &mut HashMap<u64, Vec<&'a ModelBody>>,
-    sheets: &crate::SurfaceSheets,
+    state: &'a ModelState,
 ) -> HashMap<u64, usize> {
     let mut copies = HashMap::new();
     // A copy that joined another component than its feature's is transferred there.
@@ -607,6 +668,7 @@ fn copied_parts<'a>(
     }
     let creators = crate::document::BodyCreators::indexed(doc);
     let face_overrides = std::cell::OnceCell::new();
+    let (last_change, order) = last_changes(doc, state);
     // The component an occurrence path from the root leads to.
     let leads_to = |path: &[u64]| {
         let step = |at: u64, id: &u64| children.get(&at)?.iter().find(|p| p.occurrence == *id).map(|p| p.member.component);
@@ -616,16 +678,18 @@ fn copied_parts<'a>(
         if part == 0 || children.contains_key(&part) || !own.iter().any(|b| b.transferred) {
             continue;
         }
-        // Each copy of the part's bodies made through its placement, with the seed it was copied from
-        // and whether a mirror made it.
-        let seeds: HashMap<&'a str, (&'a str, bool)> = own
+        // Each copy of the part's bodies made through its placement, with the seed it was copied from,
+        // whether a mirror made it, and whether both are still as they were then.
+        let seeds: HashMap<&'a str, (&'a str, bool, bool)> = own
             .iter()
             .copied()
             .filter(|b| b.transferred)
             .filter_map(|b| {
                 let (f, seed, path) = creators.placed_copy_source(&b.name)?;
                 let mirrored = matches!(f.kind, crate::FeatureKind::Mirror { .. });
-                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), (seed, mirrored)))
+                let changed_at = |name: &str| last_change.get(name).copied();
+                let as_made = order.get(&f.id).is_some_and(|&made| changed_at(&b.name) == Some(made) && changed_at(seed).is_some_and(|at| at < made));
+                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), (seed, mirrored, as_made)))
             })
             .collect();
         if seeds.is_empty() {
@@ -638,13 +702,16 @@ fn copied_parts<'a>(
         let mut whole = true;
         // Whether a copy is the part's other hand: an odd number of mirrors made it.
         let mut opposite_hand = false;
+        // The copies that changed since they were made, or whose seed did, each with its seed.
+        let mut changed: Vec<(&ModelBody, &ModelBody)> = Vec::new();
         for &copy in seeds.keys() {
-            let (mut from, mut odd) = (copy, false);
+            let (mut from, mut odd, mut as_seed) = (copy, false, true);
             for _ in 0..seeds.len() {
                 match seeds.get(from) {
-                    Some(&(seed, mirrored)) => {
+                    Some(&(seed, mirrored, as_made)) => {
                         from = seed;
                         odd ^= mirrored;
+                        as_seed &= as_made;
                     }
                     None => break,
                 }
@@ -654,9 +721,12 @@ fn copied_parts<'a>(
                 whole = false;
                 break;
             };
-            if !same_copy_as_seed(doc, &creators, &face_overrides, sheets, copy_body, seed_body) {
+            if !same_copy_as_seed(doc, &creators, &face_overrides, &state.surface_sheets, copy_body, seed_body) {
                 whole = false;
                 break;
+            }
+            if !as_seed {
+                changed.push((copy_body, seed_body));
             }
             *n += 1;
         }
@@ -664,6 +734,11 @@ fn copied_parts<'a>(
         let Some(n) = counts.next() else { continue };
         if whole && n > 0 && counts.all(|m| m == n) {
             if opposite_hand && !its_own_mirror_image(doc, own.iter().copied().filter(|b| !seeds.contains_key(b.name.as_str()))) {
+                continue;
+            }
+            // Last, as only this measures bodies.
+            let same = solidcraft_kernel::map_on_threads(&changed, 16, |(copy, seed)| same_shape(copy, seed));
+            if same.iter().any(|same| *same != Some(true)) {
                 continue;
             }
             own.retain(|b| !seeds.contains_key(b.name.as_str()));
@@ -686,7 +761,8 @@ fn suppressed_links(doc: &Document) -> impl Iterator<Item = (u64, &crate::Design
         .map(|(id, link)| (*id, link))
 }
 
-/// The component of each suppressed feature before the marker, including those in linked designs.
+/// The component of each suppressed feature before the marker, including those in linked designs,
+/// and each component a body was to be moved into whose maker is suppressed.
 /// A link brings in its parts without their timelines, so it records these ids when it reads the
 /// design; a link that is itself suppressed suppresses every component it brought in. As with local
 /// parts, only a leaf without bodies is switched off in the bill of materials, and a subassembly of
@@ -699,7 +775,7 @@ pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ 
         .filter_map(|link| link.tree.as_ref())
         .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
     let whole = suppressed_links(doc).filter_map(|(_, link)| link.tree.as_ref()).flat_map(|tree| tree.components.values().copied());
-    own.chain(linked).chain(whole)
+    own.chain(linked).chain(whole).chain(crate::body_transfer::switched_off_destinations(doc))
 }
 
 /// The subassemblies that suppressed links switch off: the linked component and those inside it,
@@ -752,7 +828,7 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
-        let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
+        let copies = copied_parts(doc, &children, &mut bodies, state);
         let suppressing = suppressing_components(doc).collect();
         let assemblies_off = switched_off_assemblies(doc, &children, &bodies, &suppressing);
         let values = std::cell::OnceCell::new();
@@ -774,7 +850,7 @@ impl<'a> Tree<'a> {
     }
 
     /// Component `id` is a part a configuration switches off (it places nothing and has no bodies,
-    /// and a feature of its own is suppressed), or a subassembly a suppressed link does. Lists leave
+    /// and a feature of its own, or the maker of a body moved into it, is suppressed), or a subassembly a suppressed link does. Lists leave
     /// it out unless they ask for it ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
         self.assemblies_off.contains(&id) || !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
@@ -867,7 +943,9 @@ impl<'a> Tree<'a> {
         }
     }
 
-    fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
+    /// The bodies one of component `id` has: its own, without the copies that count as more of it
+    /// ([`copied_parts`]).
+    pub fn own_bodies(&self, id: u64) -> &[&'a ModelBody] {
         self.bodies.get(&id).map_or(&[], Vec::as_slice)
     }
 

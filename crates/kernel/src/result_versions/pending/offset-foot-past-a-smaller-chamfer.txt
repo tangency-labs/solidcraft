@@ -1,0 +1,1 @@
+offset: a round or chamfer of a wall's foot put back after a face move, wider than the chamfer of the foot beside it round the wall's corner, builds as a new Fillet or Chamfer does (#2269)
