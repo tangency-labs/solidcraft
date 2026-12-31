@@ -33,8 +33,8 @@ pub(crate) use assert_valid::{assert_test_face34, edge_ends, edges_read_in_radia
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
     check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
-    validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
-    ValidityScope,
+    edge_curve_assert_valid, validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass,
+    ToleranceGaps, ValidityScope,
 };
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
@@ -43,7 +43,7 @@ pub use pointers::{
     vertex_ball_reaches, PointerCheck,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
-pub use soundness::{empty_parameters, lost_manifold};
+pub use soundness::{cover_rounding_gaps, empty_parameters, lost_manifold};
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 

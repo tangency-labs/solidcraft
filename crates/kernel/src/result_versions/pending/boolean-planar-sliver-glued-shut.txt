@@ -1,1 +1,0 @@
-boolean: two planar regions whose outlines nearly coincide are combined where a sliver between them is narrower than the tolerance, instead of failing with "solidcore failed (status 1001)" (#31849)
