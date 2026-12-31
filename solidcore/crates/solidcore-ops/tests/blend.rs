@@ -27837,7 +27837,7 @@ fn narrow_slot_rim_round_takes_off(upright: f64, lean: f64, inner: f64, r: f64) 
             let short = (inner + lean * t) / square;
             let width = arc(r, t.min(r));
             let u = if short > 0.0 {
-                width.min(arc(upright, short.min(upright)))
+                width.min(arc(upright, short.min(upright))).max(0.0)
             } else {
                 width
             };
@@ -27968,8 +27968,11 @@ fn a_slot_rim_round_on_the_reported_plate_ends_on_the_slot_s_next_wall() {
             (faces + 2, edges + 6, vertices + 4),
             "r {r}"
         );
+        // (the rounded foot's face, run on for the end, is written as a spline on its cylinder: at
+        // its own radius, 0.5, the round's face takes its place in the count)
+        let foot = usize::from((r - 0.5_f64).abs() < 1e-9);
         assert_eq!(
-            faces_on_cylinders_of(&after, r),
+            faces_on_cylinders_of(&after, r) + foot,
             faces_on_cylinders_of(&record, r) + 1,
             "r {r}"
         );
