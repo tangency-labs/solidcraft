@@ -334,8 +334,9 @@ impl Draft {
                 return Ok(Vec::new());
             }
         } else if !moving.paths.is_empty() {
-            return moving
-                .paths
+            return app
+                .session
+                .without_carried_copies(moving.paths.clone())
                 .iter()
                 .map(|path| {
                     let occurrence = path.last().ok_or_else(|| tr!("align.free_part").to_owned())?;

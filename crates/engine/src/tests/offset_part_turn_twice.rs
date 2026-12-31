@@ -380,6 +380,53 @@ fn a_spline_wall_the_end_meets_twice_keeps_its_lip() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The turned part of #44991, a full turn: its wall falls 0.0106 mm from the flat end's edge and rises
+/// again to a crest 0.976 mm past it. Moved out by less than the groove is deep, the wall met the end's
+/// plane without length at the end's own edge, and the meeting past the crest was taken: the crest was cut
+/// away without a message (7623.610 at 0.004). Those moves are refused and the part stays as it was; a
+/// shorter or a longer move is built as before.
+#[test]
+fn a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_kept() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[10, 0], [12, -0.3], [13, 6], [17, -10]], "connect": false}));
+        for line in [[[17, -10], [0, -10]], [[0, -10], [0, 0]], [[0, 0], [10, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        s
+    };
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        (m["total"]["volume_mm3"].as_f64().unwrap(), m["total"]["faces"].as_u64())
+    };
+    let wall = json!({"faces": [[-13.384, 0, -0.3456]]});
+    let moved = |d: f64| {
+        let mut params = wall.clone();
+        params["distance"] = json!(d);
+        params
+    };
+    for d in [0.001, 0.004, 0.005] {
+        let mut s = part();
+        let before = measured(&mut s);
+        assert!((before.0 - 7_764.658_675).abs() < 1e-4 && before.1 == Some(3), "{before:?}");
+        match s.execute("solid.offset_face", &moved(d)) {
+            Ok(done) => panic!("by {d}: built, {:?}: {done}", measured(&mut s)),
+            Err(e) => assert!(e.to_string().contains("meet nowhere near their edge"), "by {d}: {e}"),
+        }
+        let after = measured(&mut s);
+        assert!((after.0 - 7_764.658_675).abs() < 1e-4 && after.1 == Some(3), "by {d}: {after:?}");
+    }
+    for (d, want) in [(0.0006, 7_765.470_256), (0.006, 7_772.769_665)] {
+        let mut s = part();
+        run(&mut s, "solid.offset_face", moved(d));
+        let after = measured(&mut s);
+        assert!((after.0 - want).abs() < 1e-3 && after.1 == Some(3), "by {d}: {after:?}, not {want}");
+    }
+}
+
 /// Three more parts whose wall leans over the moved end by 0.0024, 0.0093 and 0.0198 mm. Two moves in
 /// give the volume of one, or the second is refused. The volumes are half the turn times the integral of
 /// the radius squared round the wall's circle, from the inside of the lip; from its far side they would
