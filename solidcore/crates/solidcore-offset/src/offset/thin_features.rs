@@ -78,7 +78,7 @@ use crate::primitive::api_primitives::{create_cylinder_on, create_sphere};
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::regions;
-use crate::topology::brep::p2::is_manifold_solid;
+use crate::topology::brep::p2::{is_closed_manifold, is_manifold_solid};
 use crate::topology::brep::validation::{standing, tolerance_too_wide};
 use crate::topology::brep::vertex_fans::split_kept_face_pinches;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
@@ -1565,7 +1565,7 @@ fn only_sharp_corners(made: SimpleShell) -> (Brep, ShellNotes) {
 /// meet inwards, as in the notch between two overlapping bosses, whether their hollows still meet
 /// or the wall parts them ([`parted_row`]): that is the shell asked for.
 ///
-/// Where flat faces of `b` side by side lie less than half a degree apart and the shell is
+/// Where flat faces of a closed `b` side by side lie less than half a degree apart and the shell is
 /// refused, or gives a body that fails the validity check, it is made again with those taken for
 /// the corners they are ([`finer_tangency`], solidcraft#37984), and kept only if it passes the check.
 ///
@@ -1581,6 +1581,10 @@ pub fn shell_brep_noted(
     let first = shell_with_parted_rows(k, b, options, open);
     // (an offset whose walls touch is refused as an unported case: that is tried again too)
     if first.as_ref().is_err_and(SolidError::is_cancelled) {
+        return first;
+    }
+    // (a sheet given a wall is no shell: its caller has its own ways where this one is refused)
+    if !is_closed_manifold(b)? {
         return first;
     }
     let Some(finer) = ignored(finer_tangency(b))?.flatten() else {
