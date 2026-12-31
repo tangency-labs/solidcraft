@@ -1301,11 +1301,14 @@ pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<Str
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
+        let first = w.first().and_then(Value::as_str).unwrap_or("");
+        // Of many steps to check only the first few are named here; Messages has them all.
+        let short = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(first).map(|picks| picks.short().message());
         Some(tr!(
             language,
             "ui.import_warning_status",
             count = &w.len().to_string(),
-            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+            warning = &language.diagnostic(short.as_deref().unwrap_or(first))
         ))
     })
 }
