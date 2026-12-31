@@ -1567,7 +1567,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this plugin")),
                 "{path}: {refused:?}"
             );
         }
@@ -4609,6 +4609,51 @@ mod native {
         }
     }
 
+    /// #43666: a file outside the plugin's folders is refused in words for the person who runs it,
+    /// and in the agent's words when an agent does. Either way nothing is written.
+    #[test]
+    fn a_plugins_refused_file_is_explained_to_whoever_runs_it() {
+        for agent in [false, true] {
+            let f = Fixture::new("call $box");
+            let outbox = f.0.join("outbox");
+            std::fs::create_dir_all(&outbox).unwrap();
+            let target = f.0.join("elsewhere.sc");
+            let args = json!({"path": target.to_string_lossy().replace('\\', "/")}).to_string();
+            let command = "file.save_as";
+            let call = format!("      i32.const 2048 i32.const {} i32.const 3072 i32.const {} i32.const 0 call $run\n", command.len(), args.len());
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &call)
+                .replace("\"file.export\"", &format!("\"{command}\")\n    (data (i32.const 3072) \"{}\"", args.replace('"', "\\22")));
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut m = manifest();
+            m["runtime"]["commands"] = json!([command]);
+            m["runtime"]["permissions"] = json!({"command_groups":["file"],"files":[{"name":"outbox","read":true,"write":true}]});
+            std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length":2,"width":3,"height":4})).unwrap();
+            s.plugin_state.grants.insert(
+                "sample".into(),
+                Grants {
+                    package_hash: Some(read_package(&f.path()).unwrap().approval),
+                    command_groups: BTreeSet::from(["file".into()]),
+                    folders: vec![FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true }],
+                    fuel: None,
+                    memory_mib: None,
+                    input_folder: false,
+                },
+            );
+            let scope = agent.then(|| solidcraft_io::vfs::PathScope::new([f.0.clone()]));
+            let error = solidcraft_io::vfs::scoped(scope, || f.run(&mut s)).unwrap_err().to_string();
+            if agent {
+                assert!(error.contains("outside the folders this agent may use"), "{error}");
+            } else {
+                assert!(error.contains("outside the folders this plugin may use") && error.contains("Preferences > Plugins"), "{error}");
+                assert!(error.contains("outbox") && !error.contains("--allow-path") && !error.contains(r"\\?\"), "{error}");
+            }
+            assert!(!target.exists());
+        }
+    }
+
     #[test]
     fn hand_installed_plugins_get_no_legacy_or_other_plugins_folder_grants() {
         let f = Fixture::new("call $box");
@@ -5648,6 +5693,11 @@ mod native {
         assert!(denied.contains("this session"), "{denied}");
         assert!(!denied.contains("private-output") && !denied.contains(tools::APPROVE), "{denied}");
         assert!(structured_tool_error(&denied).is_none(), "{denied}");
+        // It says how to let the agent into the folder: approving the plugin again changes nothing.
+        assert!(denied.contains("needs no new approval") && denied.contains("--allow-path") && !denied.contains("Preferences"), "{denied}");
+        let assistant = call(&mut s, PathScope::default().for_assistant()).unwrap_err().to_string();
+        assert!(assistant.contains("Preferences > Assistant > Allowed folders"), "{assistant}");
+        assert!(!target.exists());
 
         call(&mut s, PathScope::new([parent])).unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"changed");
@@ -5676,6 +5726,7 @@ mod native {
             Some(json!({"plugin":"sample","grant":"files.write:project","approve":tools::APPROVE})),
             "{missing}"
         );
+        assert!(missing.contains("--keep-plugin-approvals"), "a local run reads stored approvals only with it: {missing}");
         // A read entry with the folder granted for writing is still refused the write.
         m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
         std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
