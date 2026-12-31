@@ -755,6 +755,31 @@ fn a_point_placed_from_a_removed_points_coordinate_stops_the_rebuild() {
     assert!(why.contains("whose coordinates place `over`"), "{why}");
 }
 
+/// A point the user named (#34665) that the rebuild takes away stops it while an expression outside
+/// the sketch reads its coordinate, and what reads it is named. A name nothing reads does not, nor
+/// does one on the spline's end, which stays with its name.
+#[test]
+fn a_named_point_the_rebuild_takes_away_stops_it_while_its_coordinate_is_read() {
+    for (at, read) in [(20, true), (20, false), (30, true)] {
+        let (mut s, side, id, points) = side_spline();
+        run(&mut s, "parameters.name_point", json!({"sketch": side, "point": points[at], "name": "mount"}));
+        run(&mut s, "sketch.edit", json!({"sketch": side}));
+        if read {
+            bar(&mut s, "100 mm + mount.x");
+        }
+        let before = s.doc.to_json();
+        if at == 20 && read {
+            let why = refusal(&mut s, json!({"curve": id, "points": 12}));
+            assert!(why.contains("takes away the point `mount`, whose coordinate `mount.x` is used by Bar ("), "{why}");
+            assert_eq!(s.doc.to_json(), before, "a refusal leaves the design");
+            continue;
+        }
+        run(&mut s, CMD, json!({"curve": id, "points": 12}));
+        let kept: Vec<String> = sketch(&s).named_points().map(|(_, name)| name.to_string()).collect();
+        assert_eq!(kept, if at == 30 { vec!["mount"] } else { vec![] }, "{at} {read}");
+    }
+}
+
 /// `Side` open for editing, the distance of the spline's point `at` from the origin measured as
 /// `reach`.
 fn side_spline_measured(at: usize) -> (Session, String, Vec<String>) {
