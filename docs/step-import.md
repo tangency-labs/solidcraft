@@ -56,7 +56,7 @@ The window says where the file ends or which lines were not read, and how many f
 }
 ```
 
-`unreadable` lists the first 100 records. For a STEP XML assembly each has the part file's path in `source_file`. `faces_missing_at_least` counts the faces the file still names; what stood in a missing part of the file is not known. A script that needs whole files checks this one field.
+`unreadable` lists the first 100 records. `unit_assumed: true` is there when the length unit was lost too. For a STEP XML assembly each record has the part file's path in `source_file`, `files` lists the damaged part files, and `faces_read` counts the faces of its whole part files too. `faces_missing_at_least` counts the faces the file still names; what stood in a missing part of the file is not known. A script that needs whole files checks this one field.
 
 A file is refused, with the reason, when no face can be read, when more than 1 % of its records or more than 1,000 are unreadable, or when it is not certain where a damaged record ends (a missing quote or bracket in the middle of the file).
 

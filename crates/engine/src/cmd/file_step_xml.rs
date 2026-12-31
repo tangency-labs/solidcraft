@@ -549,6 +549,7 @@ impl Build<'_> {
         let (mut features, mut surface_bodies) = (Vec::new(), Vec::new());
         // Report each selected file once, however many parts use it. Entity numbers are local to that file.
         let (mut representations, mut incomplete, mut step_tasks, mut told) = (Vec::new(), None, Vec::new(), HashSet::new());
+        let mut faces_read = 0;
         // Deleting an import that made its component deletes all there is in it: not for one that
         // shares it with another file of the part, or with the parts of an assembly.
         let assemblies: HashSet<Option<usize>> = plan.places.iter().map(|place| place.parent).collect();
@@ -567,9 +568,9 @@ impl Build<'_> {
                 surface_bodies.extend(super::surfaced_bodies(&sf.import, &sf.body_names));
                 if told.insert(key.as_str()) {
                     representations.extend(sf.import.representations.iter().map(Into::into));
-                    if let Some(lost) = &sf.import.report.incomplete {
-                        incomplete = Some(Incomplete::add(incomplete, lost, Some(key)));
-                    }
+                    // Whole files count too: the reply is about the faces of the assembly.
+                    faces_read += bodies.iter().flat_map(|b| &b.face_origin).collect::<HashSet<_>>().len();
+                    incomplete = Incomplete::add(incomplete, &sf.import.report, Some(key));
                     step_tasks.extend(sf.import.step_tasks.iter().map(|record| StepTask::from_record(record, Some(key))));
                 }
                 let (id, below) = import::add_into_component(
@@ -633,6 +634,9 @@ impl Build<'_> {
             _ => None,
         };
         let created: Vec<String> = s.model.state().bodies.iter().filter(|b| features.contains(&b.feature)).map(|b| b.name.clone()).collect();
+        if let Some(lost) = &mut incomplete {
+            lost.faces_read = faces_read;
+        }
         let reply = StepInserted {
             path: path.to_string(),
             feature: first,

@@ -684,6 +684,46 @@ fn a_step_xml_part_file_with_an_alternative_mesh_gives_one_body_and_lists_both_s
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #39295: of three part files one is whole, one stops before its closing lines and one has lost its
+/// length unit. The reply counts the faces of all three and says which file lost what.
+#[test]
+fn a_step_xml_assembly_counts_the_faces_of_its_whole_files_beside_the_damaged_ones() {
+    let dir = temp_dir("stpx-damaged");
+    let parts = ["whole.stp", "cut.stp", "unit.stp"];
+    for part in parts {
+        box_file(&dir, part, [10.0; 3]);
+    }
+    let text = std::fs::read_to_string(dir.join("cut.stp")).unwrap();
+    written(&dir, "cut.stp", text.split("ENDSEC;\nEND-ISO").next().unwrap());
+    let unit = text.lines().find(|l| l.contains("LENGTH_UNIT()") && l.contains("SI_UNIT(")).unwrap();
+    written(&dir, "unit.stp", &text.replace(unit, &unit.replace("SI_UNIT(", "SI_UNIT(?")));
+    let placed = [
+        ("Whole", "whole.1", cartesian(NO_TURN, "0 0 0")),
+        ("Whole", "whole.2", cartesian(NO_TURN, "150 0 0")),
+        ("Cut", "cut.1", cartesian(NO_TURN, "50 0 0")),
+        ("Unit", "unit.1", cartesian(NO_TURN, "100 0 0")),
+    ];
+    let all: [(&str, &str, &[_]); 4] = [("Top", "", &placed), ("Whole", parts[0], &[]), ("Cut", parts[1], &[]), ("Unit", parts[2], &[])];
+    let path = written(&dir, "top.stpx", &step_xml("milli metre", &all, ""));
+    for command in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let r = run(&mut s, command, json!({"path": path}));
+        let lost = &r["incomplete"];
+        assert_eq!((&lost["faces_read"], &lost["faces_missing_at_least"]), (&json!(18), &json!(0)), "{command}: {r}");
+        assert_eq!(
+            (&lost["ends_early"], &lost["unit_assumed"], &lost["unreadable_total"]),
+            (&json!(true), &json!(true), &json!(1)),
+            "{command}: {r}"
+        );
+        let mut files = lost["files"].as_array().unwrap().clone();
+        files.sort_by_key(|f| f["source_file"].as_str().unwrap().to_string());
+        let expected =
+            json!([{"source_file": "cut.stp", "ends_early": true}, {"source_file": "unit.stp", "ends_early": false, "unit_assumed": true}]);
+        assert_eq!(json!(files), expected, "{command}: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Two parts use the same file. A third has the same file name and STEP numbers in another folder.
 #[test]
 fn step_tasks_in_xml_keep_the_selected_part_file_with_each_reference() {
@@ -3025,6 +3065,22 @@ fn a_link_names_its_importer_and_older_designs_load_without_one() {
     let unaware = solidcraft_io::read_design(written.to_string().as_bytes()).unwrap();
     assert!(unaware.links.values().all(|l| l.importer.is_none()) && unaware.links.len() == 2);
     assert_eq!(unaware.features.len(), s.doc.features.len(), "the bodies' features are kept");
+}
+
+/// #39295: a damaged file split into designs says in the reply what it lost, the unit too: the
+/// designs it wrote hold whole parts and no longer know.
+#[test]
+fn split_to_files_of_a_damaged_file_keeps_what_it_lost_in_the_reply() {
+    let dir = temp_dir("split-damaged");
+    box_file(&dir, "block.stp", [10.0; 3]);
+    let text = std::fs::read_to_string(dir.join("block.stp")).unwrap();
+    let unit = text.lines().find(|l| l.contains("LENGTH_UNIT()") && l.contains("SI_UNIT(")).unwrap();
+    let path = written(&dir, "block.stp", &text.replace(unit, &unit.replace("SI_UNIT(", "SI_UNIT(?")));
+    let out = dir.join("out");
+    let r = run(&mut Session::default(), "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let lost = &r["incomplete"];
+    assert_eq!((&lost["faces_read"], &lost["unit_assumed"], &lost["unreadable_total"]), (&json!(6), &json!(true), &json!(1)), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `split_to_files` writes each leaf once and each assembly as a linked `.sc`, then inserts the top.

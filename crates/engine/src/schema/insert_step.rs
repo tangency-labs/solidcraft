@@ -503,6 +503,24 @@ pub struct Incomplete {
     pub faces_read: usize,
     /// Faces the file is known to have that did not come in. There can be more.
     pub faces_missing_at_least: usize,
+    /// The length unit could not be read either, so the sizes were taken as millimetres.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unit_assumed: bool,
+    /// For STEP XML, each damaged part file, in the order read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<IncompleteFile>,
+}
+
+/// A damaged part file of a STEP XML assembly.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct IncompleteFile {
+    /// The part file relative to the assembly.
+    pub source_file: String,
+    /// The file stops before its closing line.
+    pub ends_early: bool,
+    /// Its length unit could not be read either, so its sizes were taken as millimetres.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unit_assumed: bool,
 }
 
 /// A STEP record that could not be read.
@@ -520,9 +538,18 @@ pub struct UnreadableRecord {
 }
 
 impl Incomplete {
-    /// The reply of an import that lost `lost`, added to `so_far` (the other files of an assembly).
-    pub(crate) fn add(so_far: Option<Self>, lost: &solidcraft_kernel::api::import::Incomplete, source_file: Option<&str>) -> Self {
+    /// What the import of `report` lost, added to `so_far` (the other files of an assembly). A
+    /// whole file adds nothing.
+    pub(crate) fn add(so_far: Option<Self>, report: &solidcraft_kernel::ImportReport, source_file: Option<&str>) -> Option<Self> {
+        let Some(lost) = &report.incomplete else { return so_far };
         let mut out = so_far.unwrap_or_default();
+        let unit_assumed = report.issues.iter().any(|i| i.kind == solidcraft_kernel::IssueKind::UnitAssumed);
+        out.unit_assumed |= unit_assumed;
+        out.files.extend(source_file.map(|file| IncompleteFile {
+            source_file: file.to_owned(),
+            ends_early: lost.ends_at_line.is_some(),
+            unit_assumed,
+        }));
         out.ends_early |= lost.ends_at_line.is_some();
         let room = 100usize.saturating_sub(out.unreadable.len());
         out.unreadable.extend(lost.unreadable.iter().take(room).map(|u| UnreadableRecord {
@@ -534,7 +561,7 @@ impl Incomplete {
         out.unreadable_total += lost.unreadable_total;
         out.faces_read += lost.faces_read;
         out.faces_missing_at_least += lost.faces_missing_at_least;
-        out
+        Some(out)
     }
 }
 
