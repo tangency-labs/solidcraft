@@ -15006,6 +15006,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 omit_construction: false,
                 measured_ends: true,
                 steady_halves: true,
+                rails_keep_ends: true,
             },
             None,
         )

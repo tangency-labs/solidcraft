@@ -13,6 +13,10 @@
 //! parallel planes, a closed loft's stations that one or two rails' turn would fold back through one another are
 //! turned about the planes' normal instead, so each stays parallel to the sections ([`unfolded`],
 //! #38029).
+//! An open loft's sections may meet at their ends, as the two outlines of a wing tip do. With one or
+//! two rails those ends then guide the stations too, staying where the plain loft has them
+//! ([`kept_ends`], #18246); [`RailFit::LooseScale`] and [`RailFit::LooseStretch`], which lofts
+//! saved before have, carry them off with the station.
 //! At the sections the move is none,
 //! so the sections and the loft's caps stay exactly as drawn; the loft's smooth surfaces then run
 //! through the sections and the stations together. The stations are evenly spaced, twice as
@@ -266,7 +270,7 @@ pub(crate) fn railed(
     fit: RailFit,
     homogeneous_spacing: bool,
 ) -> Result<Vec<Vec<CurveN<4>>>> {
-    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing).map(|(rows, _)| rows)
+    railed_ending(sections, closed, reversed, rails, fit, false, homogeneous_spacing, 0).map(|(rows, _)| rows)
 }
 
 /// The rows of a loft to a point following rails ([`railed_to_point`]): the base and the
@@ -308,7 +312,7 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
     let mut all = sections.to_vec();
     all.push(tip);
     // No loft to a point through several sections is older than the spacing its stations take.
-    let (mut rows, along) = railed_ending(&all, true, point_first, rails, fit, true, false)?;
+    let (mut rows, along) = railed_ending(&all, true, point_first, rails, fit, true, false, 0)?;
     rows.pop();
     Ok((rows, along))
 }
@@ -356,6 +360,7 @@ fn railed_ending(
     fit: RailFit,
     to_point: bool,
     homogeneous_spacing: bool,
+    refine: usize,
 ) -> Result<ToPoint> {
     if rails.is_empty() {
         return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
@@ -376,10 +381,11 @@ fn railed_ending(
     if count < 2 || n == 0 || sections.iter().any(|s| s.curves.len() != n) {
         return Err(KernelError::Invalid("the loft sections have different numbers of curves".into()));
     }
+    let (given, rails_given) = (sections, rails);
     let sections = &unified(sections)?;
     // Three or more rails warp each station, which moves its curves' control points: each curve
     // is given the spans the warp needs first, as solidcore gives its own loft's.
-    let sections = &if many { refined_for_rails(sections, rails.len())? } else { sections.clone() };
+    let sections = &if refine > 0 || many { refined_for_rails(sections, refine.max(rails.len()))? } else { sections.clone() };
     let lead = sections.first().map(|s| &s.curves).ok_or_else(|| fail("sections"))?;
     // Each section's control points in space with their weights (`pctrl`: x, y, z, w) and alone
     // (`ctrl`).
@@ -558,7 +564,7 @@ fn railed_ending(
         };
         // Where two rails guide the same point of the section, the section has no scale unless the
         // rails are at one point there too: past that height it would turn over.
-        if matches!(fit, RailFit::Scale | RailFit::LeaningWarp)
+        if matches!(fit, RailFit::Scale | RailFit::LooseScale | RailFit::LeaningWarp)
             && let [(a0, a1), (b0, b1)] = ends.as_slice()
         {
             let passes = solidcore_ops::sweep::railed::scale_rails_pass([[a0.g, a1.g], [b0.g, b1.g]], n, closed).map_err(|e| match e {
@@ -619,6 +625,51 @@ fn railed_ending(
                     .collect()
             };
             let ends = sections.get(i).zip(sections.get(i + 1)).ok_or_else(|| fail("sections"))?;
+            let kept = if closed || to_point || !planes.is_empty() || matches!(fit, RailFit::LooseScale | RailFit::LooseStretch) {
+                Vec::new()
+            } else {
+                kept_ends(ends, rails.iter().filter_map(|r| r.anchors.get(i).zip(r.anchors.get(i + 1))), n, tol)?
+            };
+            let guides = rails.len() + kept.len();
+            // Moved with three points a station needs spans where a curve has no point of its own
+            // beside each of its joints, so that a smooth joint stays smooth.
+            let coarse = guides == 3 && refine == 0 && lead.iter().any(|c| c.degree < 3);
+            if coarse || (guides > 3 && refine < guides) {
+                return railed_ending(given, closed, reversed, rails_given, fit, to_point, homogeneous_spacing, guides);
+            }
+            if !kept.is_empty() {
+                // Guides that fix no move, such as points along one line, are no reason to refuse: the
+                // ends then go with the rails, as they always did, so a loft that built still builds.
+                // Any other failure is passed on.
+                let row = |(v, g): &(f64, Guided)| -> Result<Option<Vec<CurveN<4>>>> {
+                    let (mid, dir) = middle(*v)?;
+                    let free = moved(&g.station, &g.pairs, (mid, dir), fit, size, &[])?;
+                    let (mut pairs, mut gs) = (g.pairs.clone(), g.gs.clone());
+                    for (k, held) in &kept {
+                        let p = wire_point(&g.station, *k)?;
+                        let to = solidcore_ops::sweep::railed::held_end(wire_point(&free, *k)?.into(), p.into(), *held);
+                        pairs.push((p, to.into()));
+                        gs.push(*k);
+                    }
+                    let guided: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ((*p).into(), (*q).into())).collect();
+                    if !solidcore_ops::sweep::railed::guides_fix_a_move(&guided, g.normal.into(), dir.into(), size) {
+                        return Ok(None);
+                    }
+                    if let ([_], [_, _]) = (g.pairs.as_slice(), kept.as_slice()) {
+                        between_ends(&g.station, &gs, &pairs, g.normal, size, fit)
+                    } else if guides > 2 {
+                        warped(&g.station, &gs, &pairs, g.normal, size, fit)
+                    } else {
+                        moved(&g.station, &pairs, (mid, dir), fit, size, &[])
+                    }
+                    .map(Some)
+                };
+                if let Some(rows) = stations.iter().map(|s| row(s).transpose()).collect::<Option<Result<Vec<_>>>>() {
+                    out.extend(rows?);
+                    out_along.extend(stations.iter().map(|(v, _)| *v));
+                    continue;
+                }
+            }
             // An open sheet keeps its stations as they come: turned about the planes' normal, the
             // skin through them swings past a section (#38029).
             out.extend(if closed { unfolded(ends, (n0, n1), tol, turned)? } else { turned(None)? });
@@ -706,6 +757,31 @@ fn warped(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec
     Ok(moved.into_iter().map(curve_n).collect())
 }
 
+/// `station` moved so that the point one rail guides and its two ends (`pairs` in that order, at
+/// wire parameters `gs`) land where they should, by solidcore (`move_station_between_ends`), which
+/// keeps it from leaning out over the ends where the rail also runs along the line between them.
+fn between_ends(station: &[CurveN<4>], gs: &[f64], pairs: &[(Vec3, Vec3)], normal: Vec3, size: f64, fit: RailFit) -> Result<Vec<CurveN<4>>> {
+    let leaning = fit == RailFit::LeaningWarp;
+    let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
+    let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
+    let moved = solidcore_ops::sweep::railed::move_station_between_ends(&curves, gs, &pairs, [normal.x, normal.y, normal.z], size, leaning)
+        .map_err(|e| KernelError::Invalid(format!("loft along guide rails: {e}")))?;
+    Ok(moved.into_iter().map(curve_n).collect())
+}
+
+/// The ends of an open loft's wire that hardly move between two sections, beside how far the
+/// rails run between them: each with its wire parameter and how firmly it stays, by solidcore
+/// (`ends_held`). The two outlines of a wing tip meet at both ends, and the tip swings about the
+/// line between them: sized about its middle to reach a rail, a station would carry them off, and
+/// the loft would run past both sections.
+fn kept_ends<'a>((a, b): (&Section, &Section), rails: impl Iterator<Item = (&'a Anchor, &'a Anchor)>, n: usize, tol: f64) -> Result<Vec<(f64, f64)>> {
+    let rails: Vec<([f64; 3], [f64; 3])> = rails.map(|(p, q)| (p.on.into(), q.on.into())).collect();
+    let end = |g: f64| -> Result<([f64; 3], [f64; 3])> { Ok((wire_point(&a.curves, g)?.into(), wire_point(&b.curves, g)?.into())) };
+    let last = n as f64;
+    let held = solidcore_ops::sweep::railed::ends_held([end(0.0)?, end(last)?], &rails, tol);
+    Ok([0.0, last].into_iter().zip(held).filter(|(_, held)| *held > 0.0).collect())
+}
+
 /// The planes the loft's stations keep, by solidcore (`loft_side_planes`): a side whose edge lies
 /// in one plane in every section stays in it when one of the rails lies in that plane. Never a
 /// refusal: a column some section has no curve for keeps no plane.
@@ -732,8 +808,8 @@ fn moved(
     let curves: Vec<solidcore_ops::sweep::LoftCurve> = station.iter().map(loft_curve).collect();
     let pairs: Vec<([f64; 3], [f64; 3])> = pairs.iter().map(|(p, q)| ([p.x, p.y, p.z], [q.x, q.y, q.z])).collect();
     let fit = match fit {
-        RailFit::Scale | RailFit::LeaningWarp => solidcore_ops::sweep::railed::RailFit::Scale,
-        RailFit::Stretch => solidcore_ops::sweep::railed::RailFit::Stretch,
+        RailFit::Scale | RailFit::LooseScale | RailFit::LeaningWarp => solidcore_ops::sweep::railed::RailFit::Scale,
+        RailFit::Stretch | RailFit::LooseStretch => solidcore_ops::sweep::railed::RailFit::Stretch,
     };
     let moved =
         solidcore_ops::sweep::railed::move_rail_station(&curves, &pairs, [middle.x, middle.y, middle.z], [dir.x, dir.y, dir.z], fit, size, planes)

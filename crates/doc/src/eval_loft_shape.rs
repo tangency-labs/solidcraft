@@ -831,6 +831,8 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             measured_spacing,
             omit_construction,
             steady_halves,
+            rails_leaning,
+            rails_keep_ends,
             ..
         } => {
             if centerline.is_some() {
@@ -867,7 +869,7 @@ pub fn loft_handles(doc: &Document, st: &ModelState, kind: &FeatureKind, compone
             let joins: Vec<Vec<bool>> = sections.iter().map(|s| super::surface::section_joins(s.ss, s.segs)).collect();
             let rails = rails_as_built(doc, st, rails, component, &sections)?;
             // The frames of the sheet as it is built, through the same sections and rails.
-            let fit = super::kernel_rail_fit(*rail_fit);
+            let fit = super::surface_loft_rail_fit(*rail_fit, *rails_leaning, *rails_keep_ends, rails.len());
             let (frame_joins, frame_rails) = (joins.clone(), rails.clone());
             let homogeneous_spacing = !*measured_spacing;
             let frames: EndFrames = Box::new(move |shape: &kernel::LoftShape, secs: &[(Plane, Vec<Seg2>)]| {

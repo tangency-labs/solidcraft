@@ -354,6 +354,79 @@ pub fn warp_rail_station(
         .map_err(refused)
 }
 
+/// An open loft station's curves moved so that the point one guide rail guides lands on the rail
+/// and the station's two ends keep their places, without the station leaning out over them
+/// ([`solidcore::sweep::loft_rails::move_station_between_ends`]): `pairs` holds the guided point
+/// and the two ends in that order, each with where it goes, at wire parameters `gs`; the rest as
+/// for [`warp_rail_station`].
+///
+/// # Errors
+/// [`Error::Refused`] in the kernel's words: other than three pairs, and what
+/// [`warp_rail_station`] refuses.
+pub fn move_station_between_ends(
+    station: &[super::LoftCurve],
+    gs: &[f64],
+    pairs: &[([f64; 3], [f64; 3])],
+    normal: [f64; 3],
+    size: f64,
+    leaning: bool,
+) -> Result<Vec<super::LoftCurve>> {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    solidcore::sweep::loft_rails::move_station_between_ends(
+        station,
+        gs,
+        &pairs,
+        v(normal),
+        size,
+        leaning,
+    )
+    .map_err(refused)
+}
+
+/// How firmly each end of an open loft stays between two sections, from 1 (it stays where the
+/// plain loft has it) to 0 (it goes with the station)
+/// ([`solidcore::sweep::loft_rails::ends_held`]): `ends` are where each end is on the two
+/// sections, `rails` where each guide rail is, and `tol` how near a rail is to an end it guides.
+#[must_use]
+pub fn ends_held(
+    ends: [([f64; 3], [f64; 3]); 2],
+    rails: &[([f64; 3], [f64; 3])],
+    tol: f64,
+) -> [f64; 2] {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pair = |(p, q): ([f64; 3], [f64; 3])| (v(p), v(q));
+    let rails: Vec<(Vec3, Vec3)> = rails.iter().map(|r| pair(*r)).collect();
+    solidcore::sweep::loft_rails::ends_held(ends.map(pair), &rails, tol)
+}
+
+/// Where a station's end goes that stays as firmly as `held`: from `free` (0), where the move with
+/// the rails takes it, to `plain` (1), where the plain loft has it
+/// ([`solidcore::sweep::loft_rails::held_end`]).
+#[must_use]
+pub fn held_end(free: [f64; 3], plain: [f64; 3], held: f64) -> [f64; 3] {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let at = solidcore::sweep::loft_rails::held_end(v(free), v(plain), held);
+    [at.x, at.y, at.z]
+}
+
+/// Whether the points guided on a loft station (`pairs`, each with where it goes) fix a move for
+/// it, by [`move_rail_station`] (two), or by [`warp_rail_station`] and
+/// [`move_station_between_ends`] (three or more)
+/// ([`solidcore::sweep::loft_rails::guides_fix_a_move`]). `normal` is the station's plane's
+/// normal, `dir` the loft's direction there and `size` the loft's size.
+#[must_use]
+pub fn guides_fix_a_move(
+    pairs: &[([f64; 3], [f64; 3])],
+    normal: [f64; 3],
+    dir: [f64; 3],
+    size: f64,
+) -> bool {
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
+    solidcore::sweep::loft_rails::guides_fix_a_move(&pairs, v(normal), v(dir), size)
+}
+
 /// A plane a railed loft's stations keep: a point of it and its unit normal
 /// ([`solidcore::sweep::loft_rails::side_planes::SidePlane`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
