@@ -620,6 +620,30 @@ fn remember_column_widths(ctx: &egui::Context, keys: &[&str]) {
     });
 }
 
+/// A weld as the column menus offer it: by its name, its number too when it has a name of its
+/// own, and the components it is on (a body in no component by its own name).
+fn weld_choice(app: &SolveApp, weld: &solidcraft_engine::doc::weld::WeldRecord) -> String {
+    const SHOWN: usize = 4;
+    let doc = &app.session.doc;
+    let state = app.session.model.state();
+    let mut on: Vec<String> = Vec::new();
+    for part in doc.parts_at_weld(weld) {
+        let component = state.bodies.iter().find(|b| b.name == part).map_or(0, |b| doc.model_body_component(b));
+        let name = doc.components.iter().find(|c| c.id == component && component != 0).map_or(part, |c| c.name.clone());
+        if !on.contains(&name) {
+            on.push(name);
+        }
+    }
+    if on.len() > SHOWN {
+        on.truncate(SHOWN);
+        on.push("\u{2026}".into());
+    }
+    if weld.label.is_some() {
+        on.insert(0, format!("W{}", weld.number));
+    }
+    if on.is_empty() { weld.name() } else { format!("{} ({})", weld.name(), on.join(", ")) }
+}
+
 fn column_menu(
     app: &mut SolveApp,
     ui: &mut egui::Ui,
@@ -685,6 +709,7 @@ fn column_menu(
         }
     }
     let mut pick: Option<Value> = None;
+    let mut offered_weld: Option<u64> = None;
     let filter = &mut rule_editor.column_filter;
     let was_open = rule_editor.column_menu_open;
     let face_appearance = solidcraft_ui_text::tr_label("Face Appearance");
@@ -693,6 +718,12 @@ fn column_menu(
         // Only build the placement choices while the menu is open. Include suppressed
         // placements too, so another row can keep them in the assembly.
         let listed: std::collections::BTreeSet<_> = columns.iter().map(String::as_str).collect();
+        for weld in &app.session.doc.welds {
+            let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressWeld(weld.id));
+            if !listed.contains(key.as_str()) {
+                options.push((tr!("config.suppress_weld", name = &weld_choice(app, weld)), json!({ "weld": weld.id })));
+            }
+        }
         for (&id, name) in &tb.occurrence_names {
             let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::SuppressOccurrence(id));
             if !listed.contains(key.as_str()) {
@@ -727,6 +758,7 @@ fn column_menu(
                 .map(|(index, (label, params))| ui_kit::Item::action(&format!("column:{index}"), label, "").with(params.clone()))
                 .collect();
             let output = ui_kit::Menu::items(ui, ui.make_persistent_id("config_column_choices"), &choices, !was_open);
+            offered_weld = output.hovered.as_ref().and_then(|item| item.params.as_ref()?.get("weld")?.as_u64());
             if let Some(picked) = output.picked {
                 pick = picked.params;
             }
@@ -801,6 +833,13 @@ fn column_menu(
     if shown.is_none() {
         rule_editor.column_filter.clear();
     }
+    // The weld under the pointer lights up in the model with the parts it joins.
+    let mut lit = Vec::new();
+    if let Some(weld) = offered_weld.and_then(|id| app.session.doc.welds.iter().find(|w| w.id == id)) {
+        lit = app.session.weld_bead_names(&[weld.id]);
+        lit.extend(app.session.doc.parts_at_weld(weld));
+    }
+    crate::semantic_content::offer_bodies(app, ui.ctx(), lit);
     if let Some(p) = pick {
         // The first column starts the table (with a Default row of the current values).
         let (id, p) = if columns.is_empty() {
@@ -816,6 +855,8 @@ fn column_menu(
                     json!({ "occurrences": [n] })
                 } else if let Some(n) = p.get("folder") {
                     json!({ "folders": [n] })
+                } else if let Some(n) = p.get("weld") {
+                    json!({ "welds": [n] })
                 } else if let Some(n) = p.get("material") {
                     json!({ "materials": [n] })
                 } else if let Some(n) = p.get("component_appearance") {
