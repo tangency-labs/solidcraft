@@ -15397,7 +15397,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         // with the picks in the view and the weld it replaces: OK places what the preview shows
-        Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
+        Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), solidcraft_engine::schema::weld::grouped(p))]),
         Kind::WeldLibrary(k) => return crate::dialogs_weld_library::commands(app, k),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::WeldPart(k) => return crate::dialogs_weld_part::commands(app, k, &d.inputs),

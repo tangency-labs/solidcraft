@@ -13,7 +13,7 @@ use super::{
     on_face, picked, piece_walls, point, same, span, straight, toe_edge,
 };
 use crate::weld_contact::loft_pinned;
-use crate::weld_tolerance::{ACCURACY, butt_gap_past};
+use crate::weld_tolerance::ACCURACY;
 
 /// How often a stretch is halved where its corners do not run straight from end to end: the bead's own depth
 /// on a wall that twists, a root gap that closes at one end.
@@ -248,8 +248,10 @@ pub(super) struct Followed {
 /// along does not lie on those lines the two halves are lofted each on its own. `blend`: the parts of a T joint
 /// and how far the toes of the bead run out over them, at each place.
 ///
+/// An end that opens past what a groove weld can bridge is filled too, as a saved weld was (#35749): the caller tells it.
+///
 /// # Errors
-/// [`GrooveRefusal::RootOpeningPastLimit`] at an end; those of a fill and of the kernel.
+/// Those of a fill and of the kernel.
 pub(super) fn body(
     joint: &Joint,
     along: [f64; 2],
@@ -269,9 +271,6 @@ pub(super) fn body(
         let mut walls = walls_at(at);
         if joint.level {
             level_ends(&mut walls, tol);
-        }
-        if depth_normal.is_some() && !joint.through {
-            within_opening(&walls, tol)?;
         }
         let [left, right] = &walls;
         let options = joint.options_at(at, options);
@@ -372,20 +371,4 @@ fn half_way(from: &Section, middle: &Section, to: &Section) -> bool {
             let half = lerp([(0.0, ends(p).0), (1.0, ends(q).0)], 0.5);
             kind(p) == kind(m) && kind(q) == kind(m) && near(half, ends(m).0, ACCURACY)
         })
-}
-
-/// Whether butt plates with `walls` stand no farther apart at the root than a groove weld may bridge, at this
-/// place along the joint too (AWS D1.1:2025 7.21.4.2).
-///
-/// # Errors
-/// [`GrooveRefusal::RootOpeningPastLimit`].
-fn within_opening(walls: &Walls, tol: f64) -> Result<()> {
-    let height = |wall: &[Seg2]| {
-        let (toe, root) = (ends(wall.first()?).0.y, ends(wall.last()?).1.y);
-        Some((toe - root).abs())
-    };
-    let [left, right] = walls;
-    let (Some(opening), Some(l), Some(r)) = (root_gap(walls), height(left), height(right)) else { return Ok(()) };
-    let limit = butt_gap_past(l.min(r));
-    if opening > limit + tol { Err(GrooveRefusal::RootOpeningPastLimit { opening, limit }) } else { Ok(()) }
 }

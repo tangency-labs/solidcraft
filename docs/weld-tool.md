@@ -136,6 +136,11 @@ and **OK** form the normal pair on the right. At narrow widths the left label
 truncates without overlapping the pair. The button retains the `dialog:apply`
 automation target and its tooltip; saving a bead keeps the tool open.
 
+Two groups of `weld.create` hold its less common settings. `joint`: `fuse`, `back_run_after`, `root_height`,
+`root_insert`, `root_insert_note`, `from`, `to`, `depths`, `angle_from`, `corner_sides` and `tolerances`.
+`details`: `finishing`, `three_sides`, `joint_standard`, `weld_code`, `projection`, `fusion_depth`, `fusion_shape`,
+`seam_pitch` and `smooth_edges`. Example: `"details": {"seam_pitch": 3}`. A saved weld has them all side by side.
+
 Butt `groove` is `square`, `v`, `bevel`, `u`, `j`, `y`, `hy`, `x`, `k`, `uu`, `jj`,
 `flare_bevel` or `flare_v`. With `groove` left out, `weld.create` reads the shape from the
 picked plates where it can, and takes `v` otherwise. In the cutout of a corner between bends a `partial` weld lies on the side
@@ -473,6 +478,9 @@ joints along their common line, the inside and the outside corner, each once. Wi
 than two parts picked, `weld_joints::find_joints_among` cuts each run where another of
 the picked parts stands on it (a plate standing in a wall's corner, a gusset), so no run
 goes through a third part.
+
+A resistance spot is laid across no more than 0.2 mm between its sheets (a shop rule: no standard gives a gap). A
+spot weld of an older design keeps its spots across a wider one, with a note, until its spots are edited.
 
 `weld.import_points` reads resistance spot-weld points from a CSV file (`path`) or CSV text
 (`text`) and saves one spot weld (process 21) a row. The file has a header row; columns are

@@ -21373,7 +21373,8 @@ fn a_spot_on_crossed_round_wires_is_refused_as_a_roundbar() {
 /// top, with the lower sheet named by its underside, on sheets 0.5 apart (the upper from 2 to 3)
 /// build from their records instead of being refused, and tell the gap: the lower sheet, the one
 /// after the picked sheet along the weld's line, lies 0.5 from it (#24180: beyond the zone
-/// tolerance the weld builds with a notice). The spot is refused there: past 0.2 (27 Dec 2026).
+/// tolerance the weld builds with a notice). A new spot is refused there: past 0.2 (27 Dec 2026). One
+/// of an older design is laid as it was, and told once.
 #[test]
 fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     let (lower, upper) = (sheet(0.0, 1.5), sheet(2.0, 1.0));
@@ -21387,20 +21388,23 @@ fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
     ] {
         let picks = points.iter().map(|&p| face("upper", top, p)).collect();
         let s = saved(weld_type, &[size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
-        if weld_type == "spot" && process.is_none() {
+        let pressed = weld_type == "spot" && process.is_none();
+        if pressed {
             let why = build_weld(&s, &parts).map(|b| b.bodies.len()).unwrap_err().to_string();
             assert!(why.contains("a spot weld allows at most 0.2"), "{why}");
-            continue;
         }
+        let s = WeldSettings { spots_apart: pressed, ..s };
         let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
         assert!(!got.bodies.is_empty());
+        let kept = got.notices.iter().filter(|n| matches!(n, WeldNotice::SpotKeptApart { gap, max } if (gap - 0.5).abs() < 1e-9 && *max == 0.2));
+        assert_eq!(kept.count(), usize::from(pressed), "{:?}", got.notices);
         let gaps: Vec<f64> = got
             .notices
             .iter()
             .filter_map(|n| match n {
                 WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
                 // the seam's path turns a corner, told as before; the spots' places (pg2-4)
-                WeldNotice::Seam(_) | WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_) => None,
+                WeldNotice::Seam(_) | WeldNotice::Sections { .. } | WeldNotice::SpotLaid(_) | WeldNotice::SpotKeptApart { .. } => None,
                 n => panic!("{weld_type} {process:?}: {n:?}"),
             })
             .collect();
@@ -21832,7 +21836,7 @@ fn spots_through_different_sheet_stacks_say_so() {
     assert!(got.notices.iter().any(|n| matches!(n, WeldNotice::StackDiffers { spot: 3, first_spot: 1, .. })), "{:?}", got.notices);
     // a lone mark picked first, where the lower sheet has ended, joins nothing: spot 3 (2T) is
     // told against spot 2 (3T), the first that joins a stack
-    let short = block([-20.0, -20.0, 0.0], [15.0, 20.0, 1.0]);
+    let short = block([-20.0, -20.0, 0.0], [15.0, 20.0, 1.5]);
     let parts = [("lower", &short), ("upper", &upper), ("bottom", &bottom)];
     let picks = [[18.0, 0.0, 2.5], [-8.0, -6.0, 2.5], [8.0, 6.0, 2.5]].map(|p| face("upper", top, p)).to_vec();
     let got = build_weld(&saved("spot", &[("d", 5.0)], vec![("point", picks)], |_| {}), &parts).unwrap();
@@ -22837,7 +22841,9 @@ fn a_fusion_spot_on_a_dished_sheet_sp17() {
 /// The two shells above. A roll seam's nugget is a lens 3 wide and 1 deep into each sheet, 4.3358 mm2, on the face they meet on, 98 out:
 /// the clicks seen from the first are asin(100 sin 0.2 / 98) = 0.20413 rad apart there, 86.74, and its ends one round lens, 8.116:
 /// 94.85. From 5 on for 10: 0.10247 rad, 51.66. A row of three spots at 5 apart from there: three round lenses, 24.35.
-/// Through three clicks 10 from 14 on go round the corner at 20: 62.02 + 10.381 less the 11.09 there = 61.3, its ends round.
+/// Through three clicks 10 from 14 on go round the corner at 20 in two stretches, 62.02 in all, each with its two round ends,
+/// 2 x 10.381. They share the three quarters of a disc on the corner, 7.786, and the square of 1.05 beside it, 3 deep, 3.307:
+/// 62.02 + 20.762 - 11.093 = 71.69.
 #[test]
 fn a_roll_seam_s_nugget_and_lengths_follow_a_dished_sheet_w968i() {
     let ball = |r: f64| solidcraft_kernel::sphere([0.0; 3].into(), r).unwrap();
@@ -22876,7 +22882,7 @@ fn a_roll_seam_s_nugget_and_lengths_follow_a_dished_sheet_w968i() {
     });
     assert_eq!(turned.bodies.len(), 2);
     let volume = turned.bodies[1].volume_at(1e-9).unwrap();
-    assert!((volume - 61.3).abs() < 1.5, "round the corner: {volume}");
+    assert!((volume - 71.69).abs() < 0.3, "round the corner: {volume}");
 }
 
 /// H120: a flat sheet of 2 on a part flat on top and round below, part of a ball of 100, 2 thick in its middle: an arc seam of 3 from

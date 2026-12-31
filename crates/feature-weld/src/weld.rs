@@ -538,6 +538,11 @@ pub struct WeldSettings {
     /// file when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub back_run_after: bool,
+    /// A resistance spot weld of an older design, which laid its spots across any gap between the sheets: they stay
+    /// where they are laid across more than a new spot weld may bridge, and that is told. Set as such a design is read
+    /// (`keep_spots_apart` in `format.rs`) and kept until its spots are edited. Left out of the file when false.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub spots_apart: bool,
     pub root_gap: Option<f64>,
     pub add_fillet: bool,
     pub picks: BTreeMap<String, Vec<WeldPick>>,
@@ -875,6 +880,7 @@ impl Default for WeldSettings {
             root_insert_note: None,
             tack_mode: "pitch".into(),
             back_run_after: false,
+            spots_apart: false,
             root_gap: None,
             add_fillet: false,
             picks: BTreeMap::new(),

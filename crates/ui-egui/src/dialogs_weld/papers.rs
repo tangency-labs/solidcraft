@@ -67,6 +67,7 @@ pub(super) fn read(app: &SolveApp, d: &mut Dialog) -> bool {
 /// Run `command` with `p` for the panel of `d`. A weld saved with a procedure picked in the panel gives
 /// the design its copy of that, in the same undo step.
 pub(super) fn run(app: &mut SolveApp, d: &Dialog, command: &str, p: Value) -> Result<Value, String> {
+    let p = if command == "weld.create" { solidcraft_engine::schema::weld::grouped(p) } else { p };
     let Kind::Weld(state) = &d.kind else { return app.run(command, p) };
     if state.panel.papers.wanted.is_some() {
         // (no papers are read for a weld that cannot be made: what is wrong with it is told)

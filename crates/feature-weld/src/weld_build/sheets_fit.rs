@@ -39,15 +39,19 @@ pub(super) fn pressed(
 /// hlhsheetmetal.com. No standard gives one: not AWS C1.1:2012, AWS D8.1M:2021 or ISO 14373 (AlexanderMech, 27 Dec 2026).
 const SPOT_GAP: f64 = 0.2;
 
-/// Refuses a resistance spot on sheets farther apart than [`SPOT_GAP`], by what was `off` in its stack.
-pub(super) fn spot_apart(off: &[SpotNotice]) -> Result<()> {
+/// Refuses a resistance spot of `s` on sheets farther apart than [`SPOT_GAP`], by what was `off` in its stack. One of an
+/// older design is laid across it, as it was ([`WeldSettings::spots_apart`]), and told.
+pub(super) fn spot_apart(s: &WeldSettings, off: &[SpotNotice]) -> Result<Option<WeldNotice>> {
     let gaps = off.iter().filter_map(|n| if let SpotNotice::Gap { gap, .. } = *n { Some(gap) } else { None });
     let gap = gaps.fold(0.0, f64::max);
     if gap > SPOT_GAP + GAP_SLACK {
+        if s.spots_apart {
+            return Ok(Some(WeldNotice::SpotKeptApart { gap, max: SPOT_GAP }));
+        }
         let (what, standard) = ("a spot weld", "a shop rule: no standard gives a gap");
         return Err(WeldBuildRefusal::TooFarApart { gap, max: SPOT_GAP, what, standard });
     }
-    Ok(())
+    Ok(None)
 }
 
 /// What a fusion weld melts through on `stack`, and what it is told: the sheets it joins, all of a stack

@@ -426,7 +426,7 @@ mod weld_tests {
         let before = s.doc.clone();
         let unknown = serde_json::from_value::<solidcraft_doc::weld::WeldSettings>(json!({"no_such_setting": 1})).unwrap_err().to_string();
         let mut tries = Vec::new();
-        for name in unknown.split('`').skip(3).step_by(2).chain(["symbol", "replace", "fuse", "over"]) {
+        for name in unknown.split('`').skip(3).step_by(2).chain(["symbol", "replace", "fuse", "over", "joint", "details"]) {
             for value in [json!({"no_such_key": 1}), json!([[[]]])] {
                 let mut p = good.clone();
                 p[name] = value;
@@ -800,6 +800,65 @@ mod weld_tests {
             assert!(s.weld_put_aside(id).is_none() && s.weld_problem(id).is_some(), "{part} deleted");
             assert!(s.weld_beads_in_error().contains(&bead.name), "{part} deleted");
         }
+    }
+    /// A design of an older version with two spots on sheets 0.5 apart opens with both, as many beads and as much metal as on
+    /// sheets that touch, and says so; its weld keeps them when its text is edited and it is saved again. A spot of it moved, a
+    /// copy and a new weld follow the rule: across no more than 0.2, refused and the gap named.
+    #[test]
+    fn an_older_design_s_spots_on_sheets_apart_stay() {
+        let mut s = Session::default();
+        for (name, thick, z) in [("Bottom", 1.5, -1.5), ("Top", 1.0, 0.0)] {
+            let p = json!({"length":60,"width":40,"height":thick,"corner":[-30,-20,z],"operation":"new","name":name,"body_name":name});
+            s.execute("solid.box", &p).unwrap();
+        }
+        let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+        let weld = |x: f64| json!({"weld_type":"spot","size":{"d":5},"picks":{"point":[{"body":"Top","index":face,"face":[x,0,1]},{"body":"Top","index":face,"face":[15,0,1]}]}});
+        s.execute("weld.create", &weld(-15.0)).unwrap();
+        let metal = |s: &Session| {
+            let beads = s.weld_beads();
+            (beads.len(), beads.iter().map(|b| b.body.volume_at(1e-9).unwrap()).sum::<f64>())
+        };
+        let touching = metal(&s);
+        assert!(touching.0 >= 2 && touching.1 > 0.0, "{touching:?}");
+        s.execute("timeline.edit", &json!({"feature":"Bottom","set":{"corner":[-30,-20,-2]}})).unwrap();
+        let status = |s: &mut Session| s.execute("weld.status", &json!({})).unwrap()["welds"][0].clone();
+        let new = status(&mut s);
+        assert!(new["status"] != "built" && new.to_string().contains("at most 0.2"), "a new weld: {new}");
+
+        // as a version before the rule saved it
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        old["format"] = "solidcraft/107".into();
+        old.as_object_mut().unwrap().remove("format_pending");
+        let open = |text: &str| Session::new(solidcraft_doc::Document::from_json(text).unwrap());
+        let kept = |s: &mut Session, when: &str| {
+            let now = metal(s);
+            assert!(now.0 == touching.0 && (now.1 - touching.1).abs() < 1e-6, "{when}: {now:?} for {touching:?}");
+            let told = status(s);
+            assert!(told["status"] == "built" && told.to_string().contains("stand 0.50 mm apart under a spot"), "{when}: {told}");
+        };
+        let mut opened = open(&old.to_string());
+        kept(&mut opened, "opened");
+        let id = opened.doc.welds[0].id;
+        let mut edit = weld(-15.0);
+        (edit["replace"], edit["wps"]) = (json!(id), json!("12"));
+        opened.execute("weld.create", &edit).unwrap();
+        kept(&mut opened, "its text edited");
+        let saved = opened.doc.to_json();
+        kept(&mut open(&saved), "saved again");
+
+        for (command, p) in [
+            ("weld.create", {
+                let mut p = weld(-12.0);
+                p["replace"] = json!(id);
+                p
+            }),
+            ("weld.copy", json!({"id": id, "offset": [0, 10, 0]})),
+            ("weld.create", weld(-5.0)),
+        ] {
+            let why = opened.execute(command, &p).unwrap_err().to_string();
+            assert!(why.contains("0.5") && why.contains("at most 0.2"), "{command}: {why}");
+        }
+        kept(&mut opened, "after the refusals");
     }
     /// W529: a spot picked on the upper sheet, the lower one set 15 mm down: its mark is in error and the row says it
     /// joins nothing, as the status does. The lower sheet suppressed instead: hidden with it, also once the status was
@@ -2259,10 +2318,11 @@ mod weld_tests {
         assert_eq!(r["welds"][0]["status"], "built", "{r}");
         let world = opened.world_state().unwrap();
         let shown = opened.with_weld_beads(world.clone());
+        // (the weld's stretches are pieces of one body or bodies of their own)
+        let pieces: Vec<_> = shown.bodies[world.bodies.len()..].iter().flat_map(|b| b.body.lumps().unwrap()).collect();
         // one stretch on each side: its toe (4√2 out, so 6.19 from the hole's middle) lies on the plate from
         // √(12² − 6.19²) = 10.28 beside the hole's middle on
-        let mut ends: Vec<[f64; 2]> =
-            shown.bodies[world.bodies.len()..].iter().map(|b| b.body.exact_bounds().unwrap()).map(|b| [b.min.x, b.max.x]).collect();
+        let mut ends: Vec<[f64; 2]> = pieces.iter().map(|piece| piece.exact_bounds().unwrap()).map(|b| [b.min.x, b.max.x]).collect();
         ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
         let [[from, left], [right, to]] = ends[..] else { panic!("{ends:?}") };
         assert!((from - -50.0).abs() < 1e-3 && (to - 50.0).abs() < 1e-3, "{ends:?}");
@@ -4663,29 +4723,30 @@ mod weld_tests {
         }
 
         /// The folder is in the file too with the bodies named (usages: Welds, Fillet; 2) and with a product per body (those,
-        /// and Plate, Stem and the bead; 5), as with the weld in a component of its own. The bead alone is one plain part.
+        /// and Plate, Stem and the bead; 5). Bodies named in a design with components keep them (#31156): Plate, Stem, Welds,
+        /// Fillet and the weld's own (5). The bead alone is one plain part, in its own component where it has one (1).
         #[test]
         fn named_bodies_and_products_keep_the_weld_folder_in_step_w961() {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("out.step");
             let mut wrong = Vec::new();
-            for (how, s) in [("no component", joint("fillet").map(|j| j.s)), ("two", in_components(true))] {
+            for (how, s, named, alone) in [("no component", joint("fillet").map(|j| j.s), 2, 0), ("two", in_components(true), 5, 1)] {
                 let mut s = s.unwrap();
                 run(&mut s, "weld.to_bodies", json!({})).unwrap();
                 let all: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
                 let bead = s.doc.weld_bodies.first().map(|b| b.feature).unwrap();
                 let bead = s.world_state().unwrap().bodies.iter().find(|b| b.feature == bead).map(|b| b.name.clone()).unwrap();
                 for (what, params, usages) in [
-                    ("named", json!({"bodies": all}), 2),
+                    ("named", json!({"bodies": all}), named),
                     ("products", json!({"structure": "products"}), 2 + all.len()),
-                    ("alone", json!({"bodies": [bead]}), 0),
+                    ("alone", json!({"bodies": [bead]}), alone),
                 ] {
                     let mut params = params;
                     params["path"] = json!(path.to_str().unwrap());
                     run(&mut s, "file.export_step", params).unwrap();
                     let text = std::fs::read_to_string(&path).unwrap();
                     let found = text.matches("NEXT_ASSEMBLY_USAGE_OCCURRENCE(").count();
-                    if found != usages || (usages > 0) != text.contains("'Welds'") {
+                    if found != usages || (what != "alone") != text.contains("'Welds'") {
                         wrong.push(format!("{how}, {what}: {found} usages in the file, not {usages}"));
                     }
                 }

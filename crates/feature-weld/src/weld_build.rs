@@ -415,6 +415,11 @@ pub enum WeldNotice {
         spot: u32,
         why: String,
     },
+    /// Spots of an older design stay across `gap` between their sheets, past the `max` a new spot is laid across.
+    SpotKeptApart {
+        gap: f64,
+        max: f64,
+    },
     /// Stud `stud` (counted from 1 in the order picked) does not fit where it stands, for `why`: it is left out
     /// and the others are laid.
     StudLeftOut {
@@ -944,6 +949,9 @@ impl WeldNotice {
             }
             Self::PlugGap { gap } => Some(format!("The part below lies {gap:.2} mm under the hole: the gap is not filled.")),
             Self::SpotLeftOut { spot, why } => Some(format!("Spot {spot} is left out: {why}.")),
+            Self::SpotKeptApart { gap, max } => Some(format!(
+                "The sheets stand {gap:.2} mm apart under a spot. A new spot weld bridges at most {max:.2} mm (a shop rule: no standard gives a gap); this one is from an earlier version and keeps its spots. Check them."
+            )),
             Self::StudLeftOut { stud, why } => Some(format!("Stud {stud} is left out: {why}.")),
             Self::SpotRule(rule) => Some(rule.text()),
             Self::SpotJoinsNothing { count } => Some(format!(
@@ -1580,6 +1588,7 @@ impl WeldNotice {
             Self::SheetNotWelded { part } => ("sheet_not_welded", vec![("part", part.to_string())]),
             Self::PlugShut => ("plug_shut", vec![("reach", format!("{NEIGHBOUR_REACH:.0} mm"))]),
             Self::PlugGap { gap } => ("plug_gap", vec![("gap", mm(*gap))]),
+            Self::SpotKeptApart { gap, max } => ("spot_kept_apart", vec![("gap", mm(*gap)), ("most", mm(*max))]),
             Self::Fillet(FilletNotice::SectionsJoined { numbers: [a, b] }) => ("sections_joined", vec![("a", a.to_string()), ("b", b.to_string())]),
             Self::FilletApart(Apart::Gap { smallest, largest, band, standard, asked, legs }) => (
                 "legs_grow_by_gap",
@@ -16704,8 +16713,13 @@ fn each_spot(
                     if let WeldNotice::SpotLaid(laid) = &mut notice {
                         laid.spot = spot;
                     }
-                    if !matches!(notice, WeldNotice::SheetNotWelded { .. } | WeldNotice::SizeReduced { .. } | WeldNotice::FayingSize { .. })
-                        || !built.notices.contains(&notice)
+                    if !matches!(
+                        notice,
+                        WeldNotice::SheetNotWelded { .. }
+                            | WeldNotice::SizeReduced { .. }
+                            | WeldNotice::FayingSize { .. }
+                            | WeldNotice::SpotKeptApart { .. }
+                    ) || !built.notices.contains(&notice)
                     {
                         built.notices.push(notice);
                     }
@@ -16800,7 +16814,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                         built.notices.extend(sheets_fit::pressed(s, notices.iter().map(|&n| (None, n)), &order, parts));
                     }
                     SpotOn::Found(found) => {
-                        sheets_fit::spot_apart(&found.notices)?;
+                        built.notices.extend(sheets_fit::spot_apart(s, &found.notices)?);
                         let laid = crate::weld_spot_rules::laid(s, &sheets, names(), &found.site, d);
                         built.notices.extend(laid.map(|laid| WeldNotice::SpotLaid(Box::new(laid))));
                         let style = spot_look(s).style().within(d, found.site.room);

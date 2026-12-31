@@ -5995,6 +5995,11 @@ fn weld_folders(s: &Session) -> solidcraft_io::Folders {
     folders
 }
 
+/// Whether the whole design is written with the folder of its converted welds, as an assembly.
+fn in_weld_folder(s: &Session) -> bool {
+    !s.doc.weld_bodies.is_empty() && s.model.state().bodies.iter().any(|b| !s.doc.weld_body_group_path(b).is_empty())
+}
+
 fn export_to(
     s: &Session,
     cmd: &str,
@@ -6188,8 +6193,7 @@ fn export_to_stamped(
     }
     // A design with components exports as a STEP assembly, and one with converted welds in their
     // folder too, so the file has that folder; otherwise bodies as placed.
-    let in_weld_folder = || bodies.is_empty() && s.model.state().bodies.iter().any(|b| !s.doc.weld_body_group_path(b).is_empty());
-    if format == Format::STEP && !written.only_curves && (!s.doc.occurrences.is_empty() || in_weld_folder()) {
+    if format == Format::STEP && !written.only_curves && (!s.doc.occurrences.is_empty() || bodies.is_empty() && in_weld_folder(s)) {
         let options = StepAssemblyOptions { instance_suffix, ..Default::default() };
         let delivery = StepDelivery { stamp, ..StepDelivery::default() };
         if !bodies.is_empty() {
@@ -6230,7 +6234,7 @@ fn export_to_stamped(
         let folders = if format == Format::STEP && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
         (bytes, warnings) = solidcraft_profile::scope("export", "write", || {
             if bodies.iter().any(|b| folders.contains_key(b)) {
-                return solidcraft_io::export_step_in_folders(&painted, bodies, &name, &s.doc.metadata, &folders);
+                return solidcraft_io::export_step_in_folders(&painted, bodies, &[], &name, &s.doc.metadata, &folders, Default::default());
             }
             solidcraft_io::export_with_parts_noted(&painted, bodies, parts, format, &name, &s.doc.metadata, quality, thumbnail.as_deref())
         })?;
@@ -7182,8 +7186,10 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
         reply["pmi"] = serde_json::to_value(pmi_written(s, report, gone)).map_err(|e| EngineError::Other(e.to_string()))?;
         return Ok(reply);
     }
-    // Nothing here needs a flat file: a design with components exports as a STEP assembly.
-    if !products && names.is_empty() && !persistent && !only_curves && !s.doc.occurrences.is_empty() {
+    // Nothing here needs a flat file: a design with components exports as a STEP assembly, and one with
+    // converted welds in their folder too, so the file has that folder.
+    let flat = !names.is_empty() || persistent || only_curves;
+    if !products && !flat && (!s.doc.occurrences.is_empty() || bodies.is_empty() && in_weld_folder(s)) {
         let options = StepAssemblyOptions { instance_suffix, edition };
         if !bodies.is_empty() {
             return export_chosen_step(s, cmd, path, delivery, &bodies, options, written.curves.as_ref());
@@ -7210,8 +7216,12 @@ fn export_step_edition(s: &mut Session, cmd: &str, p: &Value, edition: solidcraf
     }
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let proof_notes = if only_curves { Vec::new() } else { prove_for_export(s, &bodies)? };
+    // Several bodies named, a converted weld's among them: in its folder there too.
+    let folders = if products || !flat && bodies.len() > 1 { weld_folders(s) } else { Default::default() };
     let (bytes, mut warnings) = if products {
-        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, &weld_folders(s), edition)?
+        solidcraft_io::export_step_products_with_curves(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, edition)?
+    } else if bodies.iter().any(|b| folders.contains_key(b)) {
+        solidcraft_io::export_step_in_folders(&state, &bodies, &sets, &name, &s.doc.metadata, &folders, edition)?
     } else {
         solidcraft_io::export_named_step_with_curves(&state, &bodies, &sets, &names, persistent, &name, &s.doc.metadata, edition)?
     };

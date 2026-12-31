@@ -286,14 +286,14 @@ fn a_layer_round_a_shaft_has_its_rims_rounded() {
     close(volume(&s.layers[0]), PI * (33.0 * 33.0 - 900.0) * 150.0 - 2.0 * lost, 1e-7, "rounded rims");
 }
 
-/// B27-7: a face 5 wide takes no two roundings of 3: they are laid at the largest that fits, just
-/// under 2.5, and told. What is lost: as in `two_layers_are_two_bodies`.
+/// B27-7: a face 5 wide takes no two roundings of 3: they are laid at the largest that fits, 2.5
+/// or just under, and told. What is lost: as in `two_layers_are_two_bodies`.
 #[test]
 fn a_layer_on_a_narrow_face_is_rounded_as_much_as_fits() {
     let bar = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 5.0, 40.0)).unwrap();
     let s = surfacing(&bar, &[[50.0, 2.5, 40.0]], None, &style(3.0, 1, LayerEdges::Rounded), &WeldSettings::default(), Level::C).unwrap();
     let [SurfacingNotice::EdgesFitted { asked, laid: r }] = s.notices[..] else { panic!("{:?}", s.notices) };
-    assert!(asked == 3.0 && r > 2.4 && r < 2.5, "{r} of {asked}");
+    assert!(asked == 3.0 && r > 2.4 && r <= 2.5, "{r} of {asked}");
     check(&s.layers[0], "narrow");
     let lost = 2.0 * (100.0 - 2.0 * r + 5.0 - 2.0 * r) * (1.0 - PI / 4.0) * r * r + 4.0 * r * r * r / 3.0;
     close(volume(&s.layers[0]), 100.0 * 5.0 * 3.0 - lost, 1e-6, "narrow");

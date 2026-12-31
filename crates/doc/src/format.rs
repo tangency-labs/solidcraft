@@ -706,6 +706,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
         keep_mesh_centres(&mut d, header.version, header.applied.as_deref());
         keep_blended_toes(&mut d, header.version, header.applied.as_deref());
+        keep_spots_apart(&mut d, header.version, header.applied.as_deref());
         mark_sampled_sections(&mut d, header.version, header.applied.as_deref());
         keep_numbered_pieces(&mut d, header.version, header.applied.as_deref());
         renumber_profiles(&mut d, header.version, header.applied.as_deref());
@@ -731,6 +732,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
     keep_mesh_centres(&mut d, version, applied.as_deref());
     keep_blended_toes(&mut d, version, applied.as_deref());
+    keep_spots_apart(&mut d, version, applied.as_deref());
     mark_sampled_sections(&mut d, version, applied.as_deref());
     keep_numbered_pieces(&mut d, version, applied.as_deref());
     renumber_profiles(&mut d, version, applied.as_deref());
@@ -1273,6 +1275,21 @@ fn keep_blended_toes(d: &mut Document, version: u32, applied: Option<&[String]>)
         if let Some(other) = &mut weld.settings.other_side {
             other.blend_toes |= blended && matches!(other.weld_type.as_str(), "fillet" | "butt");
         }
+    }
+}
+
+/// The change since which a resistance spot is laid across no more than a small gap between its sheets.
+const SPOTS_PRESSED: &str = "weld-spots-apart";
+
+/// Have each spot weld of `d`, just read from a design from before then, keep the spots it has across a
+/// wider gap ([`crate::weld::WeldSettings::spots_apart`]). A weld that melts its sheets or has projections
+/// never reads it.
+fn keep_spots_apart(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if !DESIGN.predates_change(version, applied, SPOTS_PRESSED) {
+        return;
+    }
+    for weld in d.welds.iter_mut().filter(|w| w.settings.weld_type == "spot") {
+        weld.settings.spots_apart = true;
     }
 }
 
@@ -4877,6 +4894,28 @@ mod tests {
         assert_eq!(told(shown(), Some(true), before()), 0, "a converted weld");
         assert_eq!(told(shown(), Some(false), before()), 1, "a converted weld whose body is suppressed");
         assert_eq!(told(serde_json::json!([weld(1, false), weld(2, false)]), Some(true), before()), 1, "one of two converted");
+    }
+
+    /// A spot weld from before the gap under a spot had a limit says so, whatever format before it the design is in, and
+    /// still does saved again; no other weld does, nor one saved since.
+    #[test]
+    fn an_older_spot_weld_keeps_its_spots_across_a_wide_gap() {
+        let apart = |weld_type: &str, format: &str| {
+            let mut settings = serde_json::to_value(crate::weld::WeldSettings::default()).unwrap();
+            assert!(settings.get("spots_apart").is_none(), "none saved");
+            settings["weld_type"] = weld_type.into();
+            settings["size"] = if weld_type == "spot" { serde_json::json!({"d": 5.0}) } else { serde_json::json!({"a": 3.0}) };
+            let welds = serde_json::json!([{"id": 1, "number": 1, "settings": settings, "symbol": null}]);
+            let saved = format!(r#"{{"format":"solidcraft/{format},"name":"A","units":"mm","params":[],"features":[],"next_id":2,"welds":{welds}}}"#);
+            let d = read(&saved).unwrap();
+            let apart = |d: &Document| d.welds[0].settings.spots_apart;
+            assert_eq!(apart(&read(&d.to_json()).unwrap()), apart(&d), "saved again");
+            apart(&d)
+        };
+        for before in [r#"107""#, r#"98""#, r#"108","format_pending":["closed-corner-picks"]"#] {
+            assert!(apart("spot", before) && !apart("fillet", before), "{before}");
+        }
+        assert!(!apart("spot", r#"108","format_pending":["weld-spots-apart"]"#), "saved by this version");
     }
 
     /// A weld from before its own other side had toes of its own keeps the blended toes that side was

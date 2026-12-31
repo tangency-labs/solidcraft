@@ -929,7 +929,7 @@ lines"
                 r#"{"path":{"sketch":7,"curves":["c1"],"contours":[["c2"]]},"groove":"u","size":{"t":20,"h":1},"angle":12,"root_gap":2,
                     "root_face":1,"root_radius":5,"root":"melt_through","root_height":2,"flip_up":true}"#,
             ),
-            ("spot", r#"{"picks":{"point":[{"point":[1,2,3],"source":{"id":"SP001","system":"BIW"}}]}}"#),
+            ("spot", r#"{"spots_apart":true,"picks":{"point":[{"point":[1,2,3],"source":{"id":"SP001","system":"BIW"}}]}}"#),
             ("seam", r#"{"nugget_depth":0.3}"#),
             ("surfacing", r#"{"size":{"t":3},"smooth_edges":"run_out"}"#),
             ("spot", r#"{"process":"23","projection":{"shape":"long","length":10.5,"angle":30}}"#),
@@ -1085,7 +1085,6 @@ lines"
             ("surfacing", r#"{"path":{"sketch":7,"curves":["c1"]},"picks":{"area":[{"face":[1,2,3],"body":"Top","index":4}]}}"#),
             ("surfacing", r#"{"size":{"t":3},"picks":{"start":[{"edge":[1,2,3],"body":"Web","index":1}]}}"#),
             ("butt", r#"{"penetration":"partial"}"#),
-            ("plug", r#"{"penetration":"partial"}"#),
             ("fillet", r#"{"size":{}}"#),
             ("fillet", r#"{"size":{"a":100001}}"#),
             ("fillet", r#"{"pass_height":0}"#),
@@ -1134,6 +1133,9 @@ lines"
             ("fillet", r#"{"symbol_look":{"font_size":3.9}}"#),
             ("fillet", r#"{"symbol_look":{"font":{"named":""}}}"#),
         ];
+        // (saved so by older versions, it opens and fills its hole; a new one must say how deep)
+        let plug = read_weld(1, "plug", r#"{"penetration":"partial"}"#).expect("a saved plug with no depth opens");
+        assert!(plug.settings.validate_new().is_err());
         let mut wrong = Vec::new();
         for (weld_type, set) in rows.into_iter().chain(long.iter().map(|set| ("fillet", set.as_str()))) {
             if read_weld(1, weld_type, set).is_ok() {

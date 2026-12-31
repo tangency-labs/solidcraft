@@ -10,7 +10,7 @@ use crate::schema::weld::{
     WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote,
     WeldStatusParams, WeldStatuses, WeldStepParams, WeldStepped, WeldSuppressParams, WeldSuppressed, WeldSymbolDeleteParams, WeldSymbolDeleted,
     WeldSymbolLookParams, WeldSymbolLooked, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
-    WeldToBodiesParams, WeldsToBodies,
+    WeldToBodiesParams, WeldsToBodies, grouped, ungrouped,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -49,7 +49,7 @@ const SYMBOL_VISIBILITY: TypedContract<WeldSymbolVisibilityParams> = TypedContra
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack|interface (over the whole area where two parts touch: picks.area one face of each, any face); replace?: weld id an edit replaces; fuse?: with replace, ids of the other welds it takes in, their picks among picks, removed in the same undo step; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr, a bare number in the design's unit; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; tolerances?: the weld's own values in place of its standard's, {gap?, overlap?, drift?, toe?, misalignment?, convexity?, concavity?: length, tilt?: degrees}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020|jis_z_3021_2016|gb_t_324_2008|gost_2_312_72; joint_standard?, weld_code?: text, for gost_2_312_72: the joint standard's number and the weld's code in it, no symbol without both; groove?, penetration?, root?, tack_mode?: names; back_run_after?: bool, with root backing_run: the run is welded after the groove (default before it); root_height?: length, a melt_through root's; root_insert?: spacer|consumable, in a butt weld's root, on its symbol only; root_insert_note?: its material and dimensions; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; depths?: [{at, depth}], a partial butt weld's depth at places along the joint; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; angle_from?: {plane | direction}, a floating fillet's or groove's angle read from it once, in place of angle; corner_sides?: [inside|outside], a butt weld's side in a bent corner's cutout, for each pick or one for all (default: as clicked); projection?: a projection weld's (process 23) projections, {shape: round|long|ring; length?, angle?: a long one's length and its degrees off the sheet's nearest edge; inner?: a ring's inner diameter}, d its width or outer diameter; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); smooth_edges?: square|run_out|rounded, a smooth surfacing layer's; fusion_depth?: how deep a fusion spot or seam goes into the last sheet, fraction of it (default 0.5, 1 melts through); fusion_shape?: straight|tapered, its melted zone (default by process); seam_pitch?: a resistance seam laid as single spots, one every so far along it (default one band); symbol?: {by_hand: {arrow_side?, other_side?: {sign?, size?: {kind, mm}, length_mm?, count?, pitch_mm?, contour?, gap_mm?, angle_deg?}, all_round?, field?, staggered?, tail?}}: values set on the symbol alone, the bead stays as it is, null leaves one off, what is not given follows the weld as built, {} or null clears them all; or a whole symbol, kept where it differs from the weld's; three_sides?: bool, a mark on the symbol in gb_t_324_2008 and gost_2_312_72; finishing?: chipping|grinding|machining|polishing, a letter by the contour sign in JIS; symbol_look?: the 3D symbol's look, as weld.symbol.look's look → id, number, all?: every weld's id where the picks lie on several joints that do not connect, or a plate steps back at an end of a fillet's joint and the size asked does not fit there: each joint, and each part of that joint, is a weld of its own, such a part in the size asked or the largest that fits, all in one undo step, all or none (an edit stays one weld, but for such a step)"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack|interface (over the whole area where two parts touch: picks.area one face of each, any face); replace?: weld id an edit replaces; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr, a bare number in the design's unit; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020|jis_z_3021_2016|gb_t_324_2008|gost_2_312_72; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; pass_height?: length, each layer no taller; passes_vertical?: bool, layers side by side; add_fillet?: bool; ends?, last_end?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: {by_hand: {arrow_side?, other_side?: {sign?, size?: {kind, mm}, length_mm?, count?, pitch_mm?, contour?, gap_mm?, angle_deg?}, all_round?, field?, staggered?, tail?}}: values set on the symbol alone, the bead stays as it is, null leaves one off, what is not given follows the weld as built, {} or null clears them all; or a whole symbol, kept where it differs from the weld's; symbol_look?: the 3D symbol's look, as weld.symbol.look's look; joint?: {fuse?: with replace, ids of the other welds it takes in, their picks among picks, removed in the same undo step; tolerances?: the weld's own values in place of its standard's, {gap?, overlap?, drift?, toe?, misalignment?, convexity?, concavity?: length, tilt?: degrees}; back_run_after?: bool, with root backing_run: the run is welded after the groove (default before it); root_height?: length, a melt_through root's; root_insert?: spacer|consumable, in a butt weld's root, on its symbol only; root_insert_note?: its material and dimensions; depths?: [{at, depth}], a partial butt weld's depth at places along the joint; angle_from?: {plane | direction}, a floating fillet's or groove's angle read from it once, in place of angle; corner_sides?: [inside|outside], a butt weld's side in a bent corner's cutout, for each pick or one for all (default: as clicked)}; details?: {joint_standard?, weld_code?: text, for gost_2_312_72: the joint standard's number and the weld's code in it, no symbol without both; projection?: a projection weld's (process 23) projections, {shape: round|long|ring; length?, angle?: a long one's length and its degrees off the sheet's nearest edge; inner?: a ring's inner diameter}, d its width or outer diameter; smooth_edges?: square|run_out|rounded, a smooth surfacing layer's; fusion_depth?: how deep a fusion spot or seam goes into the last sheet, fraction of it (default 0.5, 1 melts through); fusion_shape?: straight|tapered, its melted zone (default by process); seam_pitch?: a resistance seam laid as single spots, one every so far along it (default one band); three_sides?: bool, a mark on the symbol in gb_t_324_2008 and gost_2_312_72; finishing?: chipping|grinding|machining|polishing, a letter by the contour sign in JIS} → id, number, all?: every weld's id where the picks lie on several joints that do not connect, or a plate steps back at an end of a fillet's joint and the size asked does not fit there: each joint, and each part of that joint, is a weld of its own, such a part in the size asked or the largest that fits, all in one undo step, all or none (an edit stays one weld, but for such a step)"),
     CommandSpec::new("weld.like", "Weld Like This", crate::checked!("weld.like", like)).begins_edit()
         .icon("weld").contract(&LIKE).output(output_schema_for::<WeldCreated>)
         .params("id: the weld whose settings a new one takes; picks?: as weld.create's; path?: as weld.create's, for a floating weld → id, number, all? as weld.create's. Its picks, From/To, the lengths and corners set one by one, and what is set on its symbol alone stay behind"),
@@ -118,6 +118,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
 
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    let p = &*ungrouped(p).map_err(|e| bad("weld.create", e))?;
     // (which joints the picks lie on, the type and the bead read the same faces and parts: each once, on the world held here)
     let world = s.world_state();
     // (before any joint is read: on curved tubes that took 20 s, for a weld then refused)
@@ -362,6 +363,7 @@ fn liked(s: &Session, p: &Value) -> Result<WeldSettings> {
     }
     let (place, ..) = parse(s, &place)?;
     let mut settings = from.on_another_joint(place.picks, place.path);
+    settings.spots_apart = false;
     // a floating groove sized by its plates' thickness alone has no size left on parts: the basic one
     if settings.size.is_empty() {
         settings.size = place.size;
@@ -385,7 +387,8 @@ pub(crate) fn settings_of(s: &Session, p: &Value) -> Result<WeldSettings> {
 fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option<u64>)> {
     const CMD: &str = "weld.create";
     // Deserialize the contract even in schema-off mode: wrong types must never turn into defaults.
-    let _: WeldCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let p = &*ungrouped(p).map_err(|e| bad(CMD, e))?;
+    let _: WeldCreateParams = serde_json::from_value(grouped(p.clone())).map_err(|e| bad(CMD, e.to_string()))?;
     // the weld an edit replaces is not a setting: taken out before main's settings_from reads them
     let replace = p.get("replace").and_then(Value::as_u64);
     let replaced: Vec<u64> = replace.into_iter().chain(fuse_of(p)).collect();
@@ -412,6 +415,10 @@ fn parse(s: &Session, p: &Value) -> Result<(WeldSettings, Option<Symbol>, Option
     }
     if let Some(saved) = replace.and_then(|id| s.doc.welds.iter().find(|w| w.id == id)) {
         keep_unsaid(&mut settings, &saved.settings, |key| p.get(key).is_none());
+        // (its picks come as the panel opened them: where its parts have moved them)
+        if saved.settings.spots_apart && !settings.spots_apart {
+            settings.spots_apart = s.weld_to_edit(saved.id).is_some_and(|(now, _)| spots_stand(&settings, &now));
+        }
         // (the symbol was made before: its tail names what lies in the root, and a weld-on part)
         if (settings.root_insert.is_some() || settings.on_part.is_some()) && p.get("symbol").is_none_or(Value::is_null) {
             symbol = settings.symbol().ok();
@@ -511,6 +518,19 @@ fn fillet_at_sheet(s: &Session, p: &Value, settings: &mut WeldSettings) -> bool 
     true
 }
 
+/// Whether the spots of `new` are those of `saved`: the same clicks on the same parts, as large and by the same process.
+fn spots_stand(new: &WeldSettings, saved: &WeldSettings) -> bool {
+    let sized = |(key, v): (&String, &f64)| saved.size.get(key).is_some_and(|was| (v - was).abs() < 1e-6);
+    if new.process != saved.process || new.size.len() != saved.size.len() || !new.size.iter().all(sized) {
+        return false;
+    }
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    let at = |p: &WeldPick| p.point.or(p.edge).or(p.face);
+    let same = |a: &WeldPick, b: &WeldPick| a.body == b.body && at(a).zip(at(b)).is_some_and(|(a, b)| near(a, b));
+    let picks = |a: &[WeldPick], b: &[WeldPick]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b));
+    new.picks.len() == saved.picks.len() && new.picks.iter().all(|(group, a)| saved.picks.get(group).is_some_and(|b| picks(a, b)))
+}
+
 /// What an edit (`replace`) keeps of the weld `saved` it replaces, where its parameters leave it
 /// `unsaid`: the settings the Weld panel has no box for, and those weld.create has no parameter
 /// for. A setting of one weld type stays only with that type, and the stretch and the run of its
@@ -549,6 +569,8 @@ pub(super) fn keep_unsaid(new: &mut WeldSettings, saved: &WeldSettings, unsaid: 
     if unsaid("nugget_depth") {
         new.nugget_depth = saved.nugget_depth;
     }
+    // an older design's spots across a wide gap, until they are edited
+    new.spots_apart = saved.spots_apart && spots_stand(new, saved);
     // (another process may press the sheets, where neither is anything: refused, [`not_built`])
     if solidcraft_doc::weld_build::melts_sheets(new) {
         if unsaid("fusion_depth") {
@@ -1243,7 +1265,8 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.copy";
     let params: WeldCopyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let record = s.doc.welds.iter().find(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
-    let (settings, symbol) = (record.settings.clone(), record.symbol.clone());
+    // (a copy is a new weld: across no wider gap than one)
+    let (settings, symbol) = (WeldSettings { spots_apart: false, ..record.settings.clone() }, record.symbol.clone());
     let xyz = |p: &crate::schema::types::Point3| [p.0.x, p.0.y, p.0.z];
     let placing = match (&params.offset, &params.mirror) {
         (Some(d), None) => Placing::Offset(xyz(d)),
@@ -1654,7 +1677,12 @@ fn settings_from(
     p: &Value,
     saved: Option<&WeldSettings>,
 ) -> Result<(WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> {
+    let p = &*ungrouped(p).map_err(|e| bad(cmd, e))?;
     let mut raw = p.as_object().cloned().ok_or_else(|| bad(cmd, "parameters must be an object"))?;
+    // (what only a weld of an older design has)
+    if raw.remove("spots_apart").is_some_and(|v| !v.is_null()) {
+        return Err(bad(cmd, "`spots_apart` is no setting: only a spot weld of an older design keeps its spots across a wide gap"));
+    }
     // (the settings' own name for it, taken here for nothing: it was dropped without a word)
     if raw.remove("symbol_by_hand").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`symbol_by_hand`: values set on the symbol alone are given as `symbol: {\"by_hand\": {...}}`"));
@@ -1689,9 +1717,13 @@ fn settings_from(
         }
     }
     // An expression that names a parameter is kept with the weld, which follows it (#24180 W35);
-    // what the caller sends as `expressions` is not read.
-    raw.remove("expressions");
-    raw.remove("expression_units");
+    // what the caller sends as `expressions` is not read, but one that is no expression is refused.
+    for key in ["expressions", "expression_units"] {
+        if let Some(sent) = raw.remove(key) {
+            serde_json::from_value::<std::collections::BTreeMap<String, String>>(sent)
+                .map_err(|e| bad(cmd, format!("`{key}` must name fields and give each a text: {e}")))?;
+        }
+    }
     let mut expressions = serde_json::Map::new();
     // A weld that names no standard takes the design's; one that names another is refused: a
     // design has one weld standard and every weld follows it (W42, AlexanderMech's review).

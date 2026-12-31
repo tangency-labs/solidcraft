@@ -1757,28 +1757,55 @@ mod tests {
     #[test]
     fn a_saved_weld_s_own_tolerance_values_are_changed_w640() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
-        let mut p = crate::tests::tee_weld(&mut s, 0, json!({"tolerances":{"gap":"2.5 mm","tilt":5}}));
+        let mut p = crate::tests::tee_weld(&mut s, 0, json!({"joint":{"tolerances":{"gap":"2.5 mm","tilt":5}}}));
         let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
         let own = |s: &Session| s.doc.welds[0].settings.tolerances.clone().into_iter().collect::<Vec<(String, f64)>>();
         let both = vec![("gap".to_owned(), 2.5), ("tilt".to_owned(), 5.0)];
         assert_eq!(own(&s), both);
         p["replace"] = json!(id);
-        p.as_object_mut().unwrap().remove("tolerances");
+        p.as_object_mut().unwrap().remove("joint");
         s.execute("weld.create", &p).unwrap();
         assert_eq!(own(&s), both, "nothing said of them");
-        p["tolerances"] = json!({"convexity": 1});
+        p["joint"] = json!({"tolerances":{"convexity": 1}});
         s.execute("weld.create", &p).unwrap();
         assert_eq!(own(&s), vec![("convexity".to_owned(), 1.0)]);
         for wrong in [json!({"width": 1}), json!({"gap": -1}), json!([1])] {
-            p["tolerances"] = wrong;
+            p["joint"] = json!({"tolerances": wrong});
             assert!(s.execute("weld.create", &p).is_err(), "{p}");
         }
-        p["tolerances"] = json!(null);
+        p["joint"] = json!({"tolerances": null});
         s.execute("weld.create", &p).unwrap();
         assert!(own(&s).is_empty(), "{:?}", own(&s));
         s.doc_mut().units = "in".into();
         let inch = crate::cmd::weld::settings_of(&s, &json!({"weld_type":"fillet","tolerances":{"gap":"1/16","tilt":2}})).unwrap().tolerances;
         assert!((inch["gap"] - 1.5875).abs() < 1e-9 && (inch["tilt"] - 2.0).abs() < 1e-9, "{inch:?}");
+    }
+    /// The settings in `joint` and `details` are read as those beside them, which still work, and each group takes what its
+    /// schema has: one given twice, unknown or in no object is refused by name.
+    #[test]
+    fn weld_create_reads_its_settings_in_groups() {
+        use super::{GROUPS, grouped, ungrouped};
+        let schema = serde_json::to_value(schemars::schema_for!(super::WeldCreateParams)).unwrap();
+        for ((group, keys), name) in GROUPS.iter().zip(["WeldJointParams", "WeldDetailParams"]) {
+            let has: std::collections::BTreeSet<&str> =
+                schema["$defs"][name]["properties"].as_object().unwrap_or_else(|| panic!("{schema}")).keys().map(String::as_str).collect();
+            assert_eq!(keys.iter().copied().collect::<std::collections::BTreeSet<_>>(), has, "{group}");
+        }
+        let flat = json!({"weld_type":"seam","size":{"w":5},"seam_pitch":3,"finishing":"grinding","from":null});
+        let in_groups = json!({"weld_type":"seam","size":{"w":5},"details":{"seam_pitch":3,"finishing":"grinding"},"joint":{"from":null}});
+        assert_eq!(grouped(flat.clone()), in_groups);
+        assert_eq!((&*ungrouped(&in_groups).unwrap(), &*ungrouped(&flat).unwrap()), (&flat, &flat));
+        for (wrong, says) in [
+            (json!({"seam_pitch":3,"details":{"seam_pitch":4}}), "twice"),
+            (json!({"joint":{"seam_pitch":4}}), "has no `seam_pitch`"),
+            (json!({"joint":[1]}), "must be an object"),
+        ] {
+            assert!(ungrouped(&wrong).unwrap_err().contains(says), "{wrong}");
+        }
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"details":{"finishing":"grinding"}}));
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(s.doc.welds[0].settings.finishing.as_deref(), Some("grinding"));
     }
     /// W41: the browser's group commands group, move and order welds in the Welds folder and the
     /// weld symbols; a key that is no weld is refused, and a deleted weld leaves its groups.
@@ -2745,16 +2772,13 @@ pub struct WeldCreateParams {
     /// Type id: fillet, butt, edge, plug, spot, seam, stud, surfacing, tack or interface.
     pub weld_type: String,
     /// The weld this one replaces (Edit Weld), keeping its identity and number, and as saved what
-    /// is left out here of treatment, tolerances, nugget_depth, fusion_depth, fusion_shape, seam_pitch, merge_crossing, penetration_shown,
-    /// add_fillet and root_gap (null resets one).
+    /// is left out here of treatment, nugget_depth, merge_crossing, penetration_shown, add_fillet, root_gap, joint's
+    /// tolerances and details' fusion_depth, fusion_shape and seam_pitch (null resets one).
     pub replace: Option<u64>,
-    /// With replace: the other welds it takes in (Fuse), removed in the same undo step. Every pick of
-    /// theirs must be among picks, and a From/To (extent) must cover all they weld.
-    pub fuse: Option<Vec<u64>>,
     /// Symbol convention: iso2553_2019_a (default), iso2553_2019_b or aws_a2_4_2020.
     /// Also jis_z_3021_2016: JIS Z 3021:2016; what it has no sign for is told in the notes.
     /// And gb_t_324_2008: GB/T 324-2008, in the proportions of GB/T 12212-2012; told likewise.
-    /// Also gost_2_312_72, which writes the symbol as text and needs joint_standard and weld_code.
+    /// Also gost_2_312_72, which writes the symbol as text and needs details' joint_standard and weld_code.
     pub symbol_standard: Option<String>,
     /// Butt groove: square, v (default), bevel, u, j, y, hy, x, k, uu (double-U), jj (double-J),
     /// flare_bevel or flare_v.
@@ -2764,25 +2788,10 @@ pub struct WeldCreateParams {
     /// Butt root: as_welded (default), melt_through, backing_run, backing_permanent (backing strip
     /// left in place, ISO 2553 M) or backing_removable (taken off after welding, MR).
     pub root: Option<String>,
-    /// With root backing_run: the run is welded after the groove (a back run), which its symbol
-    /// shows. Default: false, before it (a backing weld).
-    #[serde(default)]
-    pub back_run_after: Option<bool>,
     /// Tack placement: pitch (default), count or points. Size n is a positive integer.
     pub tack_mode: Option<String>,
     /// Optional root gap in mm (zero is allowed).
     pub root_gap: Option<LengthExpr>,
-    /// With root melt_through: how high its root reinforcement is asked (length expression), which the symbol
-    /// then gives (ISO 2553:2019 4.5.5). Omitted: a bead 1 mm high, and no number on the symbol.
-    #[serde(default)]
-    pub root_height: Option<LengthExpr>,
-    /// What lies in a butt weld's root before welding: spacer (a weld on both sides) or consumable (an insert that
-    /// melts into the root bead of a weld on one side). On the symbol only, never drawn in 3D. Default: none.
-    #[serde(default)]
-    pub root_insert: Option<String>,
-    /// With root_insert: its material and dimensions, for the symbol's tail; at most 128 bytes.
-    #[serde(default)]
-    pub root_insert_note: Option<String>,
     /// Add a fillet to the butt weld. Default: false.
     pub add_fillet: Option<bool>,
     /// Pick groups: line, groove, point, hole, ring, area, backing (the face of a butt weld's
@@ -2814,10 +2823,6 @@ pub struct WeldCreateParams {
     /// blend toes. Default: false.
     #[serde(default)]
     pub blend_toes: Option<bool>,
-    /// How the face is finished after welding: chipping, grinding, machining or polishing. Its letter (C, G, M
-    /// or P) stands by the contour sign in JIS Z 3021; no other standard here has letters for it.
-    #[serde(default)]
-    pub finishing: Option<String>,
     /// sheet picked. Default: false.
     #[serde(default)]
     pub sheet_picked: Option<bool>,
@@ -2831,23 +2836,10 @@ pub struct WeldCreateParams {
     /// welds along one run. Omitted: the whole path.
     #[serde(default)]
     pub extent: Option<[LengthExpr; 2]>,
-    /// What the weld runs from: a face, a corner of a part or a plane, which it follows. It takes the place
-    /// of extent's start. On its own, with no extent, the weld runs on to its path's end.
-    #[serde(default)]
-    pub from: Option<WeldLimitParams>,
-    /// What the weld runs to, alike: it takes the place of extent's length. With from, the weld lies between
-    /// the two in either order; round a closed path it runs from the first on to the second.
-    #[serde(default)]
-    pub to: Option<WeldLimitParams>,
     /// Lengths of the intermittent row (spans) set on their own or left out, each by its number
     /// in the row (1 the first from the weld's start). Omitted: the row as laid.
     #[serde(default)]
     pub sections: Option<Vec<WeldSectionParams>>,
-    /// A partial penetration butt weld's depth at two or more places along a straight joint between two
-    /// plates, straight from one to the next over at least four times the change; the first is size s too.
-    /// Omitted: one depth, s.
-    #[serde(default)]
-    pub depths: Option<Vec<WeldDepthParams>>,
     /// A floating weld (fillet, butt, edge, tack or surfacing; spot, seam, plug and stud welds
     /// need their parts): sketch curves it runs along, in place of picks. A floating groove takes
     /// its plates' thickness as size t (s with partial penetration; a flare groove's rounds'
@@ -2860,10 +2852,6 @@ pub struct WeldCreateParams {
     /// 9692-1 Table 1's for a groove.
     #[serde(default)]
     pub angle: Option<f64>,
-    /// With path, in place of angle: the plane or direction the fillet's second leg or the groove's
-    /// flank lies on. The angle is read from it once, at the path's start, and saved as angle.
-    #[serde(default)]
-    pub angle_from: Option<WeldAngleFromParams>,
     /// With path: a groove's root face c, and the radius R at a U's or J's root (mm). Omitted: ISO
     /// 9692-1's.
     #[serde(default)]
@@ -2901,13 +2889,6 @@ pub struct WeldCreateParams {
     /// Corners turned on their own, each by its point. Omitted: every corner as `corners`.
     #[serde(default)]
     pub corners_at: Option<Vec<WeldCornerAtParams>>,
-    /// A butt weld in the cutout of a corner between bends: the side of the sheet that partial penetration lies
-    /// on, inside or outside, for each pick (the groups in alphabetical order; "" for a pick on no corner; the first of a
-    /// corner's picks counts), or one for all of them. (middle: as a pick that tells neither, the inside.) Omitted: the
-    /// side clicked, with replace as saved until clicked anew. `side` other lays it on the other one. Not read under an
-    /// open seam between the walls: there the corner is filled from its root, the inside.
-    #[serde(default)]
-    pub corner_sides: Option<Vec<String>>,
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
@@ -2920,10 +2901,6 @@ pub struct WeldCreateParams {
     /// all around. Default: false.
     #[serde(default)]
     pub all_around: Option<bool>,
-    /// The weld runs round three sides of a part: a mark on a fillet, butt or edge weld's symbol in
-    /// gb_t_324_2008 and gost_2_312_72, not beside all_around; no other standard here has a sign for it. Default: false.
-    #[serde(default)]
-    pub three_sides: Option<bool>,
     /// passes shown. Default: false.
     #[serde(default)]
     pub passes_shown: Option<bool>,
@@ -2965,14 +2942,6 @@ pub struct WeldCreateParams {
     /// Non-destructive testing: methods VT, PT, MT, UT, RT with their extent in per cent, and a note.
     #[serde(default)]
     pub ndt: Option<WeldNdtParams>,
-    /// For symbol_standard gost_2_312_72: the number of the standard the joint is made to, "ГОСТ 5264-80" or
-    /// "5264-80", one line of at most 64 bytes. There is no symbol without it and weld_code; the reply's notes say so.
-    #[serde(default)]
-    pub joint_standard: Option<String>,
-    /// With joint_standard: the weld's code in that standard, the process code after it if wanted ("Т3-РИНп"), one line
-    /// of at most 64 bytes. Not checked against the weld.
-    #[serde(default)]
-    pub weld_code: Option<String>,
     /// Free text for the symbol's tail, one line of at most 256 bytes.
     #[serde(default)]
     pub tail_text: Option<String>,
@@ -2982,11 +2951,6 @@ pub struct WeldCreateParams {
     /// Pre-heat, post-weld heat treatment and low hydrogen, as the WPS or drawing gives them.
     #[serde(default)]
     pub treatment: Option<WeldTreatmentParams>,
-    /// The weld's own tolerance values in place of its standard's, up to which nothing is told: gap,
-    /// overlap, drift, toe, misalignment, convexity and concavity (length expressions), tilt (degrees).
-    /// Given with replace they are all of them.
-    #[serde(default)]
-    pub tolerances: Option<BTreeMap<String, LengthExpr>>,
     /// Spot appearance: marks, ball, marks_ball, marks_pin, pin or dent.
     #[serde(default)]
     pub spot_look: Option<String>,
@@ -2994,27 +2958,10 @@ pub struct WeldCreateParams {
     /// false, one symbol per spot. A stud's or plug weld's: their number and spacing on its symbol (5.6, 5.11).
     #[serde(default)]
     pub spots_grouped: Option<bool>,
-    /// The projections of a projection weld (a spot weld with process 23). Omitted: round ones of diameter d; with
-    /// replace, as saved.
-    #[serde(default)]
-    pub projection: Option<WeldProjectionParams>,
     /// A seam weld's nugget depth: the fraction, over 0 and under 1, of each sheet it reaches
     /// into. Omitted: half. Drawn when spot_look is ball (the nugget alone) or marks_ball.
     #[serde(default)]
     pub nugget_depth: Option<f64>,
-    /// How deep a fusion spot or seam (an arc, friction stir, electron beam or laser process) reaches into
-    /// the last of its sheets: a fraction of that sheet, over 0 and at most 1, where it melts through and
-    /// its root stands off the far side. Omitted: half. A stake weld's depth is size s.
-    #[serde(default)]
-    pub fusion_depth: Option<f64>,
-    /// The shape of its melted zone: straight (as wide all the way down) or tapered (narrowing with depth).
-    /// Omitted: by its process, tapered for a beam or friction stir, straight for an arc.
-    #[serde(default)]
-    pub fusion_shape: Option<String>,
-    /// A resistance seam (process 22) laid as single spots, one every so far along it (length expression):
-    /// overlapping where that is under its width w, apart where it is over. Omitted: one band.
-    #[serde(default)]
-    pub seam_pitch: Option<LengthExpr>,
     /// Reference plane: sketch.
     #[serde(default)]
     pub reference_plane: Option<String>,
@@ -3027,10 +2974,6 @@ pub struct WeldCreateParams {
     /// row), or of blended toes over the parts (omitted: 2).
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
-    /// How a smooth surfacing layer (no size w) ends at its edges: square, run_out (45 degrees) or rounded, as wide as
-    /// one layer is thick. Omitted: rounded on a part, square on a sketch.
-    #[serde(default)]
-    pub smooth_edges: Option<String>,
     /// What the symbol says whatever the weld is: `by_hand`, values set on the symbol alone, the rest
     /// following the weld as it is built; or a whole symbol, kept where it differs from the weld's
     /// own. The bead is the same either way, and the reply's notes tell where symbol and weld differ.
@@ -3049,6 +2992,181 @@ pub struct WeldCreateParams {
     /// The beads without their process's texture. Default: false.
     #[serde(default)]
     pub plain_texture: Option<bool>,
+    /// More of how the joint is prepared and what of it is welded.
+    #[serde(default)]
+    pub joint: Option<WeldJointParams>,
+    /// More of the weld metal and of what its symbol says.
+    #[serde(default)]
+    pub details: Option<WeldDetailParams>,
+}
+
+/// `joint` of `weld.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldJointParams {
+    /// With replace: the other welds it takes in (Fuse), removed in the same undo step. Every pick of
+    /// theirs must be among picks, and a From/To (extent) must cover all they weld.
+    #[serde(default)]
+    pub fuse: Option<Vec<u64>>,
+    /// With root backing_run: the run is welded after the groove (a back run), which its symbol
+    /// shows. Default: false, before it (a backing weld).
+    #[serde(default)]
+    pub back_run_after: Option<bool>,
+    /// With root melt_through: how high its root reinforcement is asked (length expression), which the symbol
+    /// then gives (ISO 2553:2019 4.5.5). Omitted: a bead 1 mm high, and no number on the symbol.
+    #[serde(default)]
+    pub root_height: Option<LengthExpr>,
+    /// What lies in a butt weld's root before welding: spacer (a weld on both sides) or consumable (an insert that
+    /// melts into the root bead of a weld on one side). On the symbol only, never drawn in 3D. Default: none.
+    #[serde(default)]
+    pub root_insert: Option<String>,
+    /// With root_insert: its material and dimensions, for the symbol's tail; at most 128 bytes.
+    #[serde(default)]
+    pub root_insert_note: Option<String>,
+    /// What the weld runs from: a face, a corner of a part or a plane, which it follows. It takes the place
+    /// of extent's start. On its own, with no extent, the weld runs on to its path's end.
+    #[serde(default)]
+    pub from: Option<WeldLimitParams>,
+    /// What the weld runs to, alike: it takes the place of extent's length. With from, the weld lies between
+    /// the two in either order; round a closed path it runs from the first on to the second.
+    #[serde(default)]
+    pub to: Option<WeldLimitParams>,
+    /// A partial penetration butt weld's depth at two or more places along a straight joint between two
+    /// plates, straight from one to the next over at least four times the change; the first is size s too.
+    /// Omitted: one depth, s.
+    #[serde(default)]
+    pub depths: Option<Vec<WeldDepthParams>>,
+    /// With path, in place of angle: the plane or direction the fillet's second leg or the groove's
+    /// flank lies on. The angle is read from it once, at the path's start, and saved as angle.
+    #[serde(default)]
+    pub angle_from: Option<WeldAngleFromParams>,
+    /// A butt weld in the cutout of a corner between bends: the side of the sheet that partial penetration lies
+    /// on, inside or outside, for each pick (the groups in alphabetical order; "" for a pick on no corner; the first of a
+    /// corner's picks counts), or one for all of them. (middle: as a pick that tells neither, the inside.) Omitted: the
+    /// side clicked, with replace as saved until clicked anew. `side` other lays it on the other one. Not read under an
+    /// open seam between the walls: there the corner is filled from its root, the inside.
+    #[serde(default)]
+    pub corner_sides: Option<Vec<String>>,
+    /// The weld's own tolerance values in place of its standard's, up to which nothing is told: gap,
+    /// overlap, drift, toe, misalignment, convexity and concavity (length expressions), tilt (degrees).
+    /// Given with replace they are all of them.
+    #[serde(default)]
+    pub tolerances: Option<BTreeMap<String, LengthExpr>>,
+}
+
+/// `details` of `weld.create`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WeldDetailParams {
+    /// How the face is finished after welding: chipping, grinding, machining or polishing. Its letter (C, G, M
+    /// or P) stands by the contour sign in JIS Z 3021; no other standard here has letters for it.
+    #[serde(default)]
+    pub finishing: Option<String>,
+    /// The weld runs round three sides of a part: a mark on a fillet, butt or edge weld's symbol in
+    /// gb_t_324_2008 and gost_2_312_72, not beside all_around; no other standard here has a sign for it. Default: false.
+    #[serde(default)]
+    pub three_sides: Option<bool>,
+    /// For symbol_standard gost_2_312_72: the number of the standard the joint is made to, "ГОСТ 5264-80" or
+    /// "5264-80", one line of at most 64 bytes. There is no symbol without it and weld_code; the reply's notes say so.
+    #[serde(default)]
+    pub joint_standard: Option<String>,
+    /// With joint_standard: the weld's code in that standard, the process code after it if wanted ("Т3-РИНп"), one line
+    /// of at most 64 bytes. Not checked against the weld.
+    #[serde(default)]
+    pub weld_code: Option<String>,
+    /// The projections of a projection weld (a spot weld with process 23). Omitted: round ones of diameter d; with
+    /// replace, as saved.
+    #[serde(default)]
+    pub projection: Option<WeldProjectionParams>,
+    /// How deep a fusion spot or seam (an arc, friction stir, electron beam or laser process) reaches into
+    /// the last of its sheets: a fraction of that sheet, over 0 and at most 1, where it melts through and
+    /// its root stands off the far side. Omitted: half. A stake weld's depth is size s.
+    #[serde(default)]
+    pub fusion_depth: Option<f64>,
+    /// The shape of its melted zone: straight (as wide all the way down) or tapered (narrowing with depth).
+    /// Omitted: by its process, tapered for a beam or friction stir, straight for an arc.
+    #[serde(default)]
+    pub fusion_shape: Option<String>,
+    /// A resistance seam (process 22) laid as single spots, one every so far along it (length expression):
+    /// overlapping where that is under its width w, apart where it is over. Omitted: one band.
+    #[serde(default)]
+    pub seam_pitch: Option<LengthExpr>,
+    /// How a smooth surfacing layer (no size w) ends at its edges: square, run_out (45 degrees) or rounded, as wide as
+    /// one layer is thick. Omitted: rounded on a part, square on a sketch.
+    #[serde(default)]
+    pub smooth_edges: Option<String>,
+}
+
+/// The groups of `weld.create`'s settings and the keys in each: a call may have 64 keys, and the settings are
+/// more than that.
+const GROUPS: [(&str, &[&str]); 2] = [
+    (
+        "joint",
+        &[
+            "fuse",
+            "back_run_after",
+            "root_height",
+            "root_insert",
+            "root_insert_note",
+            "from",
+            "to",
+            "depths",
+            "angle_from",
+            "corner_sides",
+            "tolerances",
+        ],
+    ),
+    (
+        "details",
+        &["finishing", "three_sides", "joint_standard", "weld_code", "projection", "fusion_depth", "fusion_shape", "seam_pitch", "smooth_edges"],
+    ),
+];
+
+/// The settings of `weld.create` with those in a group taken out of it, as the weld saves them. A call without groups is
+/// as it was.
+///
+/// # Errors
+/// A group that is no object, a key it does not have, and one given beside it too.
+pub(crate) fn ungrouped(p: &serde_json::Value) -> Result<std::borrow::Cow<'_, serde_json::Value>, String> {
+    if !GROUPS.iter().any(|(group, _)| p.get(group).is_some()) {
+        return Ok(std::borrow::Cow::Borrowed(p));
+    }
+    let mut flat = p.clone();
+    let Some(raw) = flat.as_object_mut() else { return Ok(std::borrow::Cow::Borrowed(p)) };
+    for (group, keys) in GROUPS {
+        let inside = match raw.remove(group) {
+            None | Some(serde_json::Value::Null) => continue,
+            Some(serde_json::Value::Object(inside)) => inside,
+            Some(_) => return Err(format!("`{group}` must be an object")),
+        };
+        for (key, value) in inside {
+            if !keys.contains(&key.as_str()) {
+                return Err(format!("`{group}` has no `{key}` (it takes {})", keys.join(", ")));
+            }
+            if raw.contains_key(&key) {
+                return Err(format!("`{key}` is given twice, in `{group}` and beside it"));
+            }
+            raw.insert(key, value);
+        }
+    }
+    Ok(std::borrow::Cow::Owned(flat))
+}
+
+/// `p`, the settings of `weld.create`, with each in its group, as the command's schema has them.
+pub fn grouped(mut p: serde_json::Value) -> serde_json::Value {
+    let Some(raw) = p.as_object_mut() else { return p };
+    for (group, keys) in GROUPS {
+        let inside: serde_json::Map<String, serde_json::Value> =
+            keys.iter().filter_map(|key| raw.remove(*key).map(|value| ((*key).to_owned(), value))).collect();
+        if inside.is_empty() {
+            continue;
+        }
+        match raw.get_mut(group).and_then(serde_json::Value::as_object_mut) {
+            Some(there) => there.extend(inside),
+            None => drop(raw.insert(group.into(), inside.into())),
+        }
+    }
+    p
 }
 
 /// How a weld symbol looks in the 3D view (W79); a part left out takes the design's default, then

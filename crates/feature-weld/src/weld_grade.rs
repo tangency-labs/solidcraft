@@ -182,6 +182,8 @@ impl WeldNotice {
                 SpotNotice::Overlap { overlap, .. } => row("overlap", *overlap, None, "mm", None),
                 SpotNotice::Tilted { angle, .. } => row("tilt", angle.to_degrees(), None, "deg", None),
             },
+            // (the limit is a shop rule: no standard to name)
+            Self::SpotKeptApart { gap, max } => row("gap", *gap, Some(*max), "mm", None),
             Self::SpotJoinsNothing { .. } => plain("joins_nothing"),
             Self::JointsLost { .. } => plain("joints_lost"),
             Self::Inspected(told) => match told.found.as_slice() {

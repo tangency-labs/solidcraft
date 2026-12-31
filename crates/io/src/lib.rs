@@ -2334,11 +2334,13 @@ pub type Folders = std::collections::BTreeMap<String, Vec<String>>;
 pub fn export_step_in_folders(
     state: &ModelState,
     bodies: &[String],
+    curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
     folders: &Folders,
+    edition: Ap242Edition,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    step_in_folders(state, (bodies, &[]), name, meta, folders, Ap242Edition::default(), false)
+    step_in_folders(state, (bodies, curves), name, meta, folders, edition, false)
 }
 
 fn step_in_folders(
@@ -3493,12 +3495,7 @@ pub fn step_assembly_from(
     if root == StepAssemblyRoot::Component && curves.get(&0).is_some_and(|sets| !sets.is_empty()) {
         return Err(IoError::Invalid("`structure: component` needs a design with no sketch curves at the root".into()));
     }
-    // the components that hold nothing but converted welds: they go in the folder themselves
-    let copies: std::collections::HashSet<u64> = doc.weld_bodies.iter().map(|b| b.feature).collect();
-    let owned = |copy: bool| -> std::collections::HashSet<u64> {
-        local.bodies.iter().zip(&owners).filter(|(b, _)| copies.contains(&b.feature) == copy).map(|(_, c)| *c).collect()
-    };
-    let (welds, others) = (owned(true), owned(false));
+    let filed = weld_components(doc, local, &owners);
     let mut folders = std::collections::HashMap::new();
     let all: Vec<&solidcraft_doc::ModelBody> = local.bodies.iter().collect();
     let (_, mut notes) = exact_bodies(&all, "STEP", curves.values().any(|sets| !sets.is_empty()))?;
@@ -3522,8 +3519,7 @@ pub fn step_assembly_from(
         }
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
-        let filed = welds.contains(&o.component) && !others.contains(&o.component);
-        let path = if filed { doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+        let path = if filed.contains(&o.component) { doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
         let parent = in_folders(&mut products, &mut folders, parent, path);
         if let Some(p) = products.get_mut(parent) {
             p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
@@ -3567,6 +3563,17 @@ pub fn step_assembly_from(
         }
     }
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, start, &header)?.into_bytes(), notes))
+}
+
+/// The components of `doc` that hold nothing but converted welds: they go in the welds' folder
+/// themselves. `owners`: the component of each body of `local`.
+fn weld_components(doc: &Document, local: &ModelState, owners: &[u64]) -> std::collections::HashSet<u64> {
+    let copies: std::collections::HashSet<u64> = doc.weld_bodies.iter().map(|b| b.feature).collect();
+    let owned = |copy: bool| -> std::collections::HashSet<u64> {
+        local.bodies.iter().zip(owners).filter(|(b, _)| copies.contains(&b.feature) == copy).map(|(_, c)| *c).collect()
+    };
+    let others = owned(false);
+    owned(true).into_iter().filter(|c| !others.contains(c)).collect()
 }
 
 /// Each body of the model before placing occurrences as a STEP assembly writes it, where that is
@@ -3636,6 +3643,8 @@ impl PlacedCurves {
 /// `curves` go into the products of their placements alone. A placement with curves and no chosen
 /// body is written as well, and placements share a product only where their curves are the same.
 ///
+/// Converted welds keep their folder as in [`step_assembly`], but for a body chosen alone.
+///
 /// `chosen` gives each chosen body's name in the design (its world name). Mesh bodies are left
 /// out with a note each, by that name, one for each placement chosen, as in [`step_assembly`].
 /// Nothing chosen and no curves is [`IoError::Empty`], as for a STEP of bodies.
@@ -3682,6 +3691,8 @@ pub fn step_assembly_of(
         }],
         sets: vec![Vec::new()],
         made: std::collections::HashMap::new(),
+        made_folders: std::collections::HashMap::new(),
+        weld_components: if chosen.len() > 1 { weld_components(doc, local, &owners) } else { Default::default() },
         placements: 0,
         instance_suffix: options.instance_suffix,
     };
@@ -3715,12 +3726,21 @@ struct ChosenContent {
     /// The curves, as indices in [`PlacedCurves::sets`].
     curves: Vec<usize>,
     /// The occurrences, as [`solidcraft_kernel::ExportProduct::children`] lists them.
-    children: Vec<(usize, solidcraft_doc::Mat, String)>,
+    children: Vec<Child>,
 }
 
 /// What makes two placements one product: the component, the bodies, the curves and the children,
 /// each child's placement by its bits ([`mat_bits`]).
-type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<(usize, [u64; 16], String)>);
+type ChosenKey = (u64, Vec<usize>, Vec<usize>, Vec<ChildKey>);
+
+/// A child of a product by its number, its placement's bits and its name.
+type ChildKey = (usize, [u64; 16], String);
+
+/// A child as [`solidcraft_kernel::ExportProduct::children`] lists it.
+type Child = (usize, solidcraft_doc::Mat, String);
+
+/// Items of a placement, each with the folders it is in there, from the top level down.
+type Filed<T> = Vec<(std::collections::VecDeque<String>, T)>;
 
 /// The walk [`step_assembly_of`] makes of a design's placements, keeping what was chosen.
 struct ChosenTree<'d, 'a> {
@@ -3739,6 +3759,10 @@ struct ChosenTree<'d, 'a> {
     /// The product made for each component with the same content, so placements that keep the
     /// same bodies, curves and children share it.
     made: std::collections::HashMap<ChosenKey, usize>,
+    /// The product made for each folder with the same name and content.
+    made_folders: std::collections::HashMap<(String, Vec<usize>, Vec<ChildKey>), usize>,
+    /// The components that go in the welds' folder themselves ([`weld_components`]).
+    weld_components: std::collections::HashSet<u64>,
     /// The placements walked so far, against [`solidcraft_doc::MAX_PLACEMENTS`].
     placements: usize,
     /// Whether exported occurrence names keep their `:n` instance suffix.
@@ -3750,12 +3774,14 @@ impl<'a> ChosenTree<'_, 'a> {
     /// occurrence in it that keeps something, with the product made for that occurrence's
     /// component there.
     fn content(&mut self, component: u64, path: &mut Vec<u64>, depth: usize) -> Result<ChosenContent> {
-        let bodies: Vec<usize> = self
+        // (a body chosen alone is one plain part, in no folder)
+        let folders = |i: usize| self.local.bodies.get(i).filter(|_| self.chosen.len() > 1).map(|b| self.doc.weld_body_group_path(b));
+        let bodies: Filed<usize> = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, owner)| **owner == component && self.chosen.contains_key(&(path.clone(), *i)))
-            .map(|(i, _)| i)
+            .map(|(i, _)| (folders(i).unwrap_or_default().into(), i))
             .collect();
         let curves = self.curves.at.get(path.as_slice()).cloned().unwrap_or_default();
         let mut children = Vec::new();
@@ -3781,9 +3807,51 @@ impl<'a> ChosenTree<'_, 'a> {
                 continue;
             }
             let child = self.product(o.component, kept);
-            children.push((child, placement, step_occurrence_name(self.doc, o, self.instance_suffix)));
+            let filed = self.weld_components.contains(&o.component);
+            let folders = if filed { self.doc.group_path(o.parent, "components", &o.id.to_string()) } else { Vec::new() };
+            children.push((folders.into(), (child, placement, step_occurrence_name(self.doc, o, self.instance_suffix))));
         }
+        let (bodies, children) = self.in_folders(bodies, children);
         Ok(ChosenContent { bodies, curves, children })
+    }
+
+    /// The `bodies` and `children` of a placement that are in no folder, with a child for each folder the
+    /// others are in, the folders in it made the same way.
+    fn in_folders(&mut self, bodies: Filed<usize>, children: Filed<Child>) -> (Vec<usize>, Vec<Child>) {
+        let (mut own, mut kept) = (Vec::new(), Vec::new());
+        let mut folders: std::collections::BTreeMap<String, (Filed<usize>, Filed<Child>)> = std::collections::BTreeMap::new();
+        for (mut path, body) in bodies {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().0.push((path, body)),
+                None => own.push(body),
+            }
+        }
+        for (mut path, child) in children {
+            match path.pop_front() {
+                Some(name) => folders.entry(name).or_default().1.push((path, child)),
+                None => kept.push(child),
+            }
+        }
+        for (name, (bodies, children)) in folders {
+            let (bodies, children) = self.in_folders(bodies, children);
+            let folder = self.folder(name.clone(), bodies, children);
+            kept.push((folder, solidcraft_doc::IDENTITY, name));
+        }
+        (own, kept)
+    }
+
+    /// The product for the folder `name` holding `bodies` and `children`, one already made where it is the same.
+    fn folder(&mut self, name: String, bodies: Vec<usize>, children: Vec<Child>) -> usize {
+        let key = (name.clone(), bodies, child_keys(&children));
+        if let Some(made) = self.made_folders.get(&key) {
+            return *made;
+        }
+        let at = self.products.len();
+        let bodies = key.1.iter().filter_map(|i| chosen_tree_body(self.local, self.framed, *i)).collect();
+        self.products.push(solidcraft_kernel::ExportProduct { name, part_number: String::new(), revision: String::new(), bodies, children });
+        self.sets.push(Vec::new());
+        self.made_folders.insert(key, at);
+        at
     }
 
     /// The curves a product keeps, as the writer takes them.
@@ -3794,8 +3862,7 @@ impl<'a> ChosenTree<'_, 'a> {
     /// The product for `component` keeping `content`: one already made with the same content,
     /// else a new one with the component's name.
     fn product(&mut self, component: u64, ChosenContent { bodies, curves, children }: ChosenContent) -> usize {
-        let key_children = children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect();
-        let key = (component, bodies.clone(), curves, key_children);
+        let key = (component, bodies.clone(), curves, child_keys(&children));
         if let Some(made) = self.made.get(&key) {
             return *made;
         }
@@ -3812,6 +3879,11 @@ impl<'a> ChosenTree<'_, 'a> {
         self.made.insert(key, at);
         at
     }
+}
+
+/// `children` as a product's key holds them.
+fn child_keys(children: &[Child]) -> Vec<ChildKey> {
+    children.iter().map(|(at, m, name)| (*at, mat_bits(m), name.clone())).collect()
 }
 
 /// A placement's numbers as bits, so two placements that are the same number for number are
