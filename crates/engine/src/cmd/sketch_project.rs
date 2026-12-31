@@ -1260,6 +1260,20 @@ pub(super) struct NewLink {
     pub edge_name: Option<String>,
     /// The transform from the source's frame into the sketch's it was read with.
     pub seen: solidcraft_doc::Mat,
+    /// The sketch plane it was read on.
+    pub plane: Plane,
+}
+
+/// A point included on the sketch plane `plane` comes as a flat point. Here it is a point in 3D
+/// space instead, so that what names it still does when its source leaves the plane (#45704).
+fn point_in_space(r: &mut solidcraft_doc::project::Resolved, plane: &Plane) {
+    if r.wires.is_empty()
+        && let [solidcraft_sketch::LinkGeom::Point(p)] = r.geom.as_slice()
+    {
+        r.wires = vec![vec![plane.to_world(*p)]];
+        r.exact = vec![Vec::new()];
+        r.geom.clear();
+    }
 }
 
 /// Resolve a reference to an exact placement of another component for sketch `id`, against
@@ -1300,7 +1314,7 @@ fn resolve_new_placed_fit(
         _ => None,
     };
     let edge_name = solidcraft_doc::project::resolved_edge_name(&raw, &r);
-    Ok(NewLink { resolved: r, face_name, edge_name, seen: relative })
+    Ok(NewLink { resolved: r, face_name, edge_name, seen: relative, plane })
 }
 
 /// The source edges each of `links` (of sketch `id`) is made of now, with the geometry each
@@ -1465,7 +1479,7 @@ pub(super) fn add_link_noting_cut(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<(String, bool)> {
-    match add_link_unless_present(s, doc, id, sk, kind, src, placement, false)? {
+    match add_link_unless_present(s, doc, id, sk, kind, src, placement, false, false)? {
         Added::Link(link, cut) => Ok((link, cut)),
         Added::Present(_) => Ok((String::new(), false)),
         Added::NoTrace(e) => Err(e),
@@ -1494,7 +1508,8 @@ fn has_legacy_mesh_intersect(sk: &Sketch) -> bool {
 
 /// [`add_link`]. With `skip_present`, nothing is added for a reference everything of which is
 /// linked into the sketch already ([`Added::Present`]), nor for a plane with no line on the
-/// sketch plane ([`Added::NoTrace`]).
+/// sketch plane ([`Added::NoTrace`]). With `in_space`, a point on the sketch plane is a point in 3D
+/// space too ([`point_in_space`]).
 fn add_link_unless_present(
     s: &Session,
     doc: &Document,
@@ -1504,10 +1519,14 @@ fn add_link_unless_present(
     src: LinkSource,
     placement: Option<LinkPlacement>,
     skip_present: bool,
+    in_space: bool,
 ) -> Result<Added> {
     if let Some(placement) = placement {
         let new = resolve_new_placed(s, doc, id, kind, &src, &placement)?;
-        let r = new.resolved;
+        let mut r = new.resolved;
+        if in_space {
+            point_in_space(&mut r, &new.plane);
+        }
         let present = match kind {
             LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, Some(placement.source.as_slice())),
             _ => sk.link_geometry_present(&r.geom),
@@ -1553,13 +1572,16 @@ fn add_link_unless_present(
     };
     let plane = sketch_plane_with(&doc, &vals, id, &st)?;
     let frame = sketch_frame(s, &doc, id);
-    let r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
+    let mut r = match resolve_at(&doc, &vals, &st, &plane, kind, &src, frame.as_ref()) {
         Ok(r) => r,
         Err(e) if skip_present && solidcraft_doc::project::plane_has_no_trace(&doc, &vals, &st, &plane, &src, frame.as_ref()) => {
             return Ok(Added::NoTrace(e.into()));
         }
         Err(e) => return Err(e.into()),
     };
+    if in_space {
+        point_in_space(&mut r, &plane);
+    }
     let present = match kind {
         LinkKind::Intersect => sk.link_geometry_or_points_present(&r.geom, &r.source, None),
         _ => sk.link_geometry_present(&r.geom),
@@ -1691,7 +1713,7 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
             let what = src.describe();
             // As the user names it: a construction plane by its name, not its id.
             let named = src.describe_with(&|f| doc.feature_label(f));
-            match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
+            match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect), false) {
                 Ok(Added::Link(l, _)) => {
                     let (curves, points) = link_parts(sk, &l);
                     if construction {
@@ -1784,9 +1806,9 @@ pub(super) fn project_operands(s: &mut Session, p: &Value, cmd: &str, keys: &[&s
     project_operands_with(s, p, cmd, keys, LinkKind::Project)
 }
 
-/// A model edge or vertex (#45704) or another sketch's curve picked against 3D geometry keeps its
-/// 3D position, as in Include 3D Geometry. Another sketch's point uses the sketch's linked point
-/// projection (#30282).
+/// For Coincident and Symmetry in 3D: a model edge or vertex (#45704) or another sketch's curve
+/// picked against 3D geometry keeps its 3D position, as in Include 3D Geometry. Another sketch's
+/// point uses the sketch's linked point projection (#30282).
 pub(super) fn project_3d_coincident_operands(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     project_operands_with(s, p, cmd, &["a", "b"], LinkKind::Include)
 }
@@ -1866,6 +1888,8 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
     let wants_curve = ["edge", "axis", "curve", "plane"].iter().any(|key| v.get(*key).is_some());
+    // A vertex included for 3D geometry is a point in space, on the sketch plane too (#45704).
+    let in_space = kind == LinkKind::Include && v.get("vertex").is_some();
     let link = if kind == LinkKind::Include
         && let Some(existing) = sk.links.iter().find(|l| {
             l.kind == LinkKind::Include
@@ -1873,11 +1897,18 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
                 && !l.lost
                 && l.source == src
                 && l.placement.as_ref().map(|p| p.source.as_slice()) == placement.as_ref().map(|p| p.source.as_slice())
-                && (!sk.link_wires(&l.id).is_empty() || (wants_curve && !sk.link_curves(&l.id).is_empty()) || !sk.link_points(&l.id).is_empty())
+                && (!sk.link_wires(&l.id).is_empty()
+                    || (wants_curve && !sk.link_curves(&l.id).is_empty())
+                    || (!in_space && !sk.link_points(&l.id).is_empty()))
         }) {
         existing.id.clone()
     } else {
-        add_link(s, doc, id, sk, kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?
+        match add_link_unless_present(s, doc, id, sk, kind, src, placement, false, in_space).map_err(|e| bad(cmd, format!("{what}: {e}")))? {
+            Added::Link(link, _) => link,
+            // Only with `skip_present`.
+            Added::Present(_) => String::new(),
+            Added::NoTrace(e) => return Err(bad(cmd, format!("{what}: {e}"))),
+        }
     };
     if kind == LinkKind::Include
         && let Some(wire) = sk.link_wires(&link).first().and_then(|wire| sk.wires.get(*wire))

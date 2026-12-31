@@ -2610,6 +2610,43 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     near(solved_fit(&s, sketch, &line, 0), Vec3::new(0.0, 0.0, 25.0));
 }
 
+/// #45704: a corner that lies on the sketch plane when it is picked is a point in space too, so a
+/// 3D line's end held to it follows the corner when a change of the body takes it off the plane.
+/// The same corner included before as a flat point does not stand in for it.
+#[test]
+fn a_3d_line_end_held_to_a_corner_on_the_plane_follows_it_off_the_plane() {
+    for included_before in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "14 mm"}));
+        run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": "h"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 14], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let sketch = s.active_sketch.unwrap();
+        let line = run(&mut s, "sketch.line3d", json!({"points": [[45, 30, 20], [60, 35, 33]]}))["curves"][0].as_str().unwrap().to_string();
+        let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+        if included_before {
+            run(&mut s, "sketch.include_3d", json!({"refs": [corner]}));
+        }
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": corner}));
+        near(fit(&s, &line, 0), Vec3::new(36.0, 22.0, 14.0));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "27 mm"}));
+        near(solved_fit(&s, sketch, &line, 0), Vec3::new(36.0, 22.0, 27.0));
+    }
+}
+
+/// #45704: Symmetry in 3D takes a corner where it is in space as well.
+#[test]
+fn symmetry_3d_mirrors_a_point_from_a_corner_in_space() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 36, "width": 22, "height": 14}));
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[-30, 20, 10], [-50, 40, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    let corner = json!({"body": "Body1", "vertex": [36, 22, 14]});
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": corner, "b": format!("{line}.start"), "line": "yz"}));
+    near(fit(&s, &line, 0), Vec3::new(-36.0, 22.0, 14.0));
+}
+
 #[test]
 fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     let mut s = Session::default();
