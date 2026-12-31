@@ -17731,8 +17731,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Placed by its saved position: one point picked, or a sketch point that is gone.
             if points.as_ref().is_none_or(|sp| sp.single) && hole_sketch_point(s, &f).is_none() {
                 let (pick, at) = hole_place_sel(s, &f, position.0);
-                // The window has no targets: only a hole in one body can name it without losing another.
-                if points.is_none() && solidcraft_engine::doc::hole_target_names(&s.model.state(), &f).len() == 1 {
+                // The window has no targets: the ones saved are sent along with the place.
+                if points.is_none() {
+                    let mut cuts = serde_json::Map::new();
+                    if !f.participants.is_empty() {
+                        cuts.insert("participants".into(), json!(f.participants));
+                    }
+                    if !f.participant_features.is_empty() {
+                        cuts.insert("target_features".into(), json!(f.participant_features));
+                    }
+                    extra.insert("saved_cuts".into(), Value::Object(cuts));
                     extra.extend(hole_place_body(s, &f, &pick, position.0).map(|body| ("place_body".to_string(), body)));
                 }
                 if let Some(input) = inputs.first_mut() {

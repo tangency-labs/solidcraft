@@ -31,7 +31,7 @@ const PERFORATION_LABELS: [&str; 2] = ["ui.perforate_staggered", "ui.perforate_s
 const HARDWARE_KINDS: [HardwareKind; 4] = [HardwareKind::Nut, HardwareKind::FlushNut, HardwareKind::Stud, HardwareKind::Standoff];
 const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_flush_nut", "ui.hardware_kind_stud", "ui.hardware_kind_standoff"];
 /// What the Hardware dialog passes on to the command's own keys, and the keys it keeps to itself.
-const HARDWARE_OWN_KEYS: [&str; 6] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for", "place_body"];
+const HARDWARE_OWN_KEYS: [&str; 7] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for", "place_body", "saved_cuts"];
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap];
 
@@ -2480,10 +2480,14 @@ fn hardware_commands(
             Sel::Face { point, .. } => places.push(match crate::dialogs::single_point_at(app, extra, *point) {
                 Some((sketch, id)) => json!({"sketch": sketch, "points": [id], "single": true}),
                 // Still at its saved place, on no face of the body it cuts: read in that body's frame.
-                None => match extra.get("place_body").filter(|place| place["point"] == pt(*point)) {
-                    Some(place) => json!({"position": pt(*point), "body": place["body"]}),
-                    None => json!({"position": pt(*point)}),
-                },
+                None => {
+                    let mut at = extra.get("saved_cuts").and_then(Value::as_object).cloned().unwrap_or_default();
+                    at.insert("position".into(), pt(*point));
+                    if let Some(place) = extra.get("place_body").filter(|place| place["point"] == pt(*point)) {
+                        at.insert("body".into(), place["body"].clone());
+                    }
+                    Value::Object(at)
+                }
             }),
             _ => {}
         }

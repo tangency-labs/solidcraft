@@ -4035,6 +4035,47 @@ fn editing_press_in_hardware_over_an_opening_leaves_it_in_a_moved_sheet() {
     assert_eq!(after.1, before.1, "the sheet it is in");
 }
 
+/// #44929: a nut picked on a cover, through two sheets under it, and the cover slid since. OK keeps
+/// its place and what it cuts, named or given by the features that made the sheets.
+#[test]
+fn editing_press_in_hardware_picked_on_a_cover_that_slid_changes_nothing() {
+    for by_feature in [false, true] {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.run("component.create", json!({"name": "Panel", "grounded": false})).unwrap();
+        app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Upper"})).unwrap();
+        let (mut names, mut features) = (Vec::new(), Vec::new());
+        for (plane, outline) in [("XY", "Outline"), ("Upper", "Outline2")] {
+            app.run("sketch.create", json!({"plane": plane, "name": outline})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            features.push(app.run("sheet.flange", json!({"sketch": outline})).unwrap()["feature"].clone());
+            names.push(app.session.model.state().bodies.last().unwrap().name.clone());
+        }
+        app.run("component.activate", json!({"component": "root"})).unwrap();
+        let cover = app.run("component.create", json!({"name": "Cover", "grounded": false})).unwrap()["occurrence"].clone();
+        let slab = json!({"length": 100, "width": 60, "height": 5, "corner": [0, 0, 20], "operation": "new", "body_name": "CoverBody"});
+        app.run("solid.box", slab).unwrap();
+        app.run("component.activate", json!({"component": "root"})).unwrap();
+        let mut nut = json!({"kind": "nut", "thread": "M3", "position": [50, 30, 25], "name": "Nut"});
+        nut[if by_feature { "target_features" } else { "targets" }] = if by_feature { json!(features) } else { json!(names) };
+        app.run("sheet.hardware", nut).unwrap();
+        app.run("occurrence.move", json!({"occurrence": cover, "translate": [7, 0, 0]})).unwrap();
+        let id = app.session.doc.find_feature("Nut").unwrap().id;
+        let saved = |app: &SolveApp| {
+            let f = app.session.doc.feature(id).unwrap();
+            let FeatureKind::Hole { position, .. } = &f.kind else { panic!("a hardware hole") };
+            (position.0, f.participants.clone(), f.participant_features.clone())
+        };
+        let before = saved(&app);
+        let d = edit_dialog(&app, id, None).expect("the Hardware window");
+        let commands = apply_commands(&app, &d).unwrap();
+        run_all(&mut app, commands);
+        let after = saved(&app);
+        assert!(after.0.dist(before.0) < 1e-6, "by feature {by_feature}: OK keeps it at {:?}, not at {:?}", before.0, after.0);
+        assert_eq!((after.1, after.2), (before.1, before.2), "by feature {by_feature}: what it cuts");
+    }
+}
+
 /// The form: a nut has no length row and a stud has one; its thread is one the table has for the
 /// kind (a thread the new kind lacks falls back to its first); the table's numbers show.
 #[test]
