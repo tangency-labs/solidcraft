@@ -1,8 +1,8 @@
-//! Not upstream: a chamfer of the rim where a bore meets a ball that runs down the bore its whole
-//! length, so the bore is gone (brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore`).
-//! The blend executives refuse it as larger than its faces allow (the bore leaves no room past
-//! the chamfer's line); it is built as the cut by the chamfer's cone from the bore's far rim to
-//! its foot on the ball. The kernel decides where that applies and lays out the cone's section
+//! Not upstream: a chamfer of the rim where a bore meets a ball, either running down the bore
+//! its whole length (brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore`) or stopping
+//! partway along the bore where the blend executives cannot hold it by offsets (`solidcraft#42464`).
+//! It is built as the cut by the chamfer's cone from its foot on the bore to its foot on the
+//! ball. The kernel decides where that applies and lays out the cone's section
 //! ([`solidcore::blend::bore_cone`]); this turns the section about the axis, checks that the
 //! part's material within it is the chamfer's alone, and cuts it.
 
@@ -31,9 +31,20 @@ pub(super) enum Sizes<'a> {
     },
 }
 
+/// Which bore-cone plans a call accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum When {
+    /// Whole-bore chamfers and partial-bore chamfers whose section has no offsets: tried before
+    /// the blend executives, which cannot hold them.
+    WholeOrUnheld,
+    /// Partial-bore chamfers whose section has offsets: tried only after the blend executives
+    /// refuse them.
+    HeldPartial,
+}
+
 /// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
 /// `sizes`, as the cut by its cone ([`BoreCone`]) where the geometry is that construction's
-/// ([`plan`]). `None`, `body` untouched, where it does not apply.
+/// ([`plan`]) and matches `when`. `None`, `body` untouched, where it does not apply.
 ///
 /// # Errors
 /// Once the plan applies, `body` untouched: [`Error::TooLarge`] (no size named, why
@@ -47,13 +58,9 @@ pub(super) fn chamfer_through_bore(
     order: Option<&crate::Order>,
     edges: &[usize],
     sizes: Sizes<'_>,
+    when: When,
     contract: Contract,
 ) -> Result<Option<Vec<usize>>> {
-    if let Sizes::Sides { second, .. } = sizes {
-        if !matches!(second, ChamferSecond::Distance(_)) {
-            return Ok(None);
-        }
-    }
     // a cheap read first: the first pick between a cylinder and a sphere, so a chamfer of any
     // other edges costs no copy
     let candidate = read_body("chamfer_through_bore", body, |_, b| {
@@ -103,11 +110,37 @@ pub(super) fn chamfer_through_bore(
                     second,
                 }
             }
-            Sizes::Sides { .. } => return Ok(Ok(None)),
+            Sizes::Sides {
+                along,
+                distance,
+                second: ChamferSecond::Angle(angle),
+            } => {
+                let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
+                    return Ok(Ok(None));
+                };
+                let Some((&first, rest)) = faces.split_first() else {
+                    return Ok(Ok(None));
+                };
+                if faces.len() != picked.len() || rest.iter().any(|&f| f != first) {
+                    return Ok(Ok(None));
+                }
+                BoreSizes::Angle {
+                    first,
+                    distance,
+                    angle,
+                }
+            }
         };
         let Some(cone) = plan(k, b, &picked, bore_sizes)? else {
             return Ok(Ok(None));
         };
+        let applies = match when {
+            When::WholeOrUnheld => cone.whole_bore || !cone.held,
+            When::HeldPartial => !cone.whole_bore && cone.held,
+        };
+        if !applies {
+            return Ok(Ok(None));
+        }
         // a valid input is held to a valid result, as every other chamfer is
         let expect = blend_expect(k, b, contract)?;
         Ok(Ok::<_, Error>(Some((cone, expect))))

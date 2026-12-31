@@ -21289,6 +21289,213 @@ fn a_large_bored_ball_rim_chamfer_keeps_its_component_above_a_bore_step() {
     }
 }
 
+/// Closed-form volume of the radius-10 ball bored to radius 6, cut flat at `z_floor`, and
+/// chamfered from `(6, 8)` to `P = (6, p)` on the bore and `Q = (q, h)` on the ball:
+/// `V/pi = 100(h - z_floor) - (h^3 - z_floor^3)/3 - 36(p - z_floor) - (h - p)(36 + 6q + q^2)/3`.
+fn trimmed_bored_ball_volume_at_feet(z_floor: f64, p: f64, q: f64, h: f64) -> f64 {
+    PI * (100.0 * (h - z_floor)
+        - (h.powi(3) - z_floor.powi(3)) / 3.0
+        - 36.0 * (p - z_floor)
+        - (h - p) * (36.0 + 6.0 * q + q * q) / 3.0)
+}
+
+/// #42464: between 8.0 mm (where the sphere offset collapses to its centre) and ~10.14 mm
+/// (where the straight-section setback crosses back above 0 after the parallel-normals pole at
+/// `d = 4 sqrt(5) ≈ 8.944 mm`), no offsets hold the bored-ball chamfer, even though every size
+/// in the range is a valid conical chamfer. All sizes from 4 mm through 14 mm (including the
+/// gap, the exact parallel-normals pole, the boundary at 10.14 mm, and the whole-bore limit at
+/// 14 mm) must build one valid manifold solid matching [`trimmed_bored_ball_chamfer_volume`] to
+/// `1e-9`, with volume strictly decreasing.
+#[test]
+fn a_bored_ball_rim_chamfer_builds_across_the_unheld_offset_gap() {
+    all_fixes();
+    let pole = 4.0 * 5.0_f64.sqrt();
+    let mut previous = PI * 1960.0 / 3.0;
+    for d in [
+        4.0, 6.0, 7.99, 8.0, 8.5, pole, 9.0, 9.5, 10.0, 10.1, 10.14, 10.2, 10.5, 10.9, 12.0, 13.0,
+        13.9, 14.0,
+    ] {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("distance {d}: {e:?}"));
+        let want = trimmed_bored_ball_chamfer_volume(d, d);
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "d={d}");
+        assert!(body.is_manifold_solid().unwrap(), "d={d}");
+        assert_eq!(body.solid_count().unwrap(), 1, "d={d}");
+        assert!(rel(got, want) < 1e-9, "distance {d}: {got}, not {want}");
+        assert!(got < previous, "distance {d}: {got} >= {previous}");
+        previous = got;
+    }
+}
+
+/// #42464: the unheld-offset gap also works for two-distance chamfers (both face orders, equal,
+/// unequal, and the exact horizontal-plane chamfer where `foot_z == bore_foot_z`), distance-angle
+/// chamfers, different floor cuts (`z = -3` and `z = -7.5`), stepped counterbores, and turned or
+/// mirrored placements, while obstructions in the cone's reach and sizes past the bore's far rim
+/// are still refused with the body untouched.
+#[test]
+fn a_bored_ball_rim_chamfer_in_the_unheld_gap_works_for_sides_angles_cuts_and_steps() {
+    use solidcore_ops::affine::{apply_point, reflection, rotation};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    all_fixes();
+
+    // 1. Two-distance in the gap (equal, unequal, and exact horizontal plane where h == p)
+    let turn_9 = 2.0 * det::asin(9.0 / 20.0);
+    let h_9 = 8.0 * det::cos(turn_9) - 6.0 * det::sin(turn_9);
+    let horiz_down_bore = 8.0 - h_9;
+    let placements = [
+        reflection([0.0; 3], [0.0, 0.0, 1.0]).unwrap(),
+        rotation([0.0; 3], [0.36, 0.48, 0.8], 0.7).unwrap(),
+    ];
+    for map in placements {
+        for swap in [false, true] {
+            for (on_ball, down_bore) in [
+                (8.0, 8.0),
+                (9.0, 9.0),
+                (10.0, 10.0),
+                (9.0, 8.5),
+                (9.5, 10.0),
+                (9.0, horiz_down_bore),
+            ] {
+                let body = trimmed_bored_ball_for_chamfer(false);
+                body.transform(&map).unwrap();
+                let rim = edge_at(&body, apply_point(&map, [0.0, 6.0, 8.0]));
+                let (first, second, sense) = if swap {
+                    (down_bore, on_ball, -1.0)
+                } else {
+                    (on_ball, down_bore, 1.0)
+                };
+                chamfer_sides_facing(
+                    &body,
+                    &[rim],
+                    first,
+                    ChamferSecond::Distance(second),
+                    apply_point(&map, [0.0, 0.0, sense]),
+                )
+                .unwrap_or_else(|e| {
+                    panic!("on_ball={on_ball}, down_bore={down_bore}, swap={swap}: {e:?}")
+                });
+                let want = trimmed_bored_ball_chamfer_volume(on_ball, down_bore);
+                let got = volume(&body);
+                assert!(body.check(CheckLevel::All).unwrap().is_valid());
+                assert!(body.is_manifold_solid().unwrap());
+                assert!(
+                    rel(got, want) < 1e-9,
+                    "on_ball={on_ball}, down_bore={down_bore}, swap={swap}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    // 2. Distance + Angle in the unheld gap:
+    // (a) 9 mm down the bore (`P = (6, -1)`), 45 deg outward-up hits sphere at `(6 + s, -1 + s)`
+    //     where `2 s^2 + 10 s - 63 = 0`, `s = (-5 + sqrt(151)) / 2`.
+    {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        chamfer_sides_facing(
+            &body,
+            &[rim],
+            9.0,
+            ChamferSecond::Angle(std::f64::consts::FRAC_PI_4),
+            [0.0, 0.0, -1.0],
+        )
+        .expect("9 mm down bore at 45 deg should build");
+        let s = (-5.0 + 151.0_f64.sqrt()) / 2.0;
+        let want = trimmed_bored_ball_volume_at_feet(-6.0, -1.0, 6.0 + s, -1.0 + s);
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert!(rel(got, want) < 1e-9, "bore 9@45: {got} vs {want}");
+    }
+    // (b) 9 mm on the ball (`Q = (q_9, h_9)`), 90 deg goes radially through the sphere's centre
+    //     and hits the bore at `P = (6, (6 / q_9) * h_9)` (bore offset = 0, unheld by offsets).
+    {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        chamfer_sides_facing(
+            &body,
+            &[rim],
+            9.0,
+            ChamferSecond::Angle(std::f64::consts::FRAC_PI_2),
+            [0.0, 0.0, 1.0],
+        )
+        .expect("9 mm on ball at 90 deg should build");
+        let q_9 = 6.0 * det::cos(turn_9) + 8.0 * det::sin(turn_9);
+        let want = trimmed_bored_ball_volume_at_feet(-6.0, (6.0 / q_9) * h_9, q_9, h_9);
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert!(rel(got, want) < 1e-9, "ball 9@90: {got} vs {want}");
+    }
+
+    // 3. Different floor cuts mentioned in #42464 (`z = -3` and `z = -7.5`)
+    for z_floor in [-3.0, -7.5] {
+        for d in [8.0, 9.0, 10.0] {
+            let ball = make_sphere([0.0; 3], 10.0).unwrap();
+            let floor = make_box([-20.0; 3], [40.0, 40.0, z_floor + 20.0]).unwrap();
+            let cut = boolean(ball, floor, BooleanOp::Subtract).unwrap().unwrap();
+            let bore = make_cylinder([0.0, 0.0, -20.0], 6.0, 40.0).unwrap();
+            let body = boolean(cut, bore, BooleanOp::Subtract).unwrap().unwrap();
+            let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+            blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("floor={z_floor}, d={d}: {e:?}"));
+            let turn = 2.0 * det::asin(d / 20.0);
+            let (sin, cos) = det::sin_cos(turn);
+            let (q, h) = (6.0 * cos + 8.0 * sin, 8.0 * cos - 6.0 * sin);
+            let want = trimmed_bored_ball_volume_at_feet(z_floor, 8.0 - d, q, h);
+            let got = volume(&body);
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert!(body.is_manifold_solid().unwrap());
+            assert!(
+                rel(got, want) < 1e-9,
+                "floor={z_floor}, d={d}: {got} vs {want}"
+            );
+        }
+    }
+
+    // 4. Stepped counterbore (`trimmed_bored_ball_for_chamfer(true)`) across the gap
+    for d in [8.0, 9.0, 10.0] {
+        let body = trimmed_bored_ball_for_chamfer(true);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        blend(&body, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("stepped d={d}: {e:?}"));
+        let want = trimmed_bored_ball_chamfer_volume(d, d) - 13.0 * PI;
+        let got = volume(&body);
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert!(body.is_manifold_solid().unwrap());
+        assert!(rel(got, want) < 1e-9, "stepped d={d}: {got} vs {want}");
+    }
+
+    // 5. Refusal guards: floating obstruction in the cone's reach and size past the bore's far rim
+    {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let bead = make_sphere([0.0, 0.0, 10.5], 0.3).unwrap();
+        let body = boolean(body, bead, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&body);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        assert!(
+            blend(&body, Blend::Chamfer, &[rim], &[9.0], &[], Corners::Filled).is_err(),
+            "bead in cone's reach must be refused"
+        );
+        assert_eq!(volume(&body), before, "refused yet changed");
+    }
+    {
+        let body = trimmed_bored_ball_for_chamfer(false);
+        let before = volume(&body);
+        let rim = edge_at(&body, [0.0, 6.0, 8.0]);
+        assert!(
+            blend(&body, Blend::Chamfer, &[rim], &[14.5], &[], Corners::Filled).is_err(),
+            "size past bore's far rim must be refused"
+        );
+        assert_eq!(volume(&body), before, "refused yet changed");
+    }
+}
+
 /// The volume and area of a ball of radius 5 about the origin with a bore of radius 2 along z,
 /// its upper rim E = (2, sqrt 21) chamfered `on_ball` on the ball and `down_bore` down the
 /// bore, each the straight line from the edge to its foot in the plane through the axis. In
