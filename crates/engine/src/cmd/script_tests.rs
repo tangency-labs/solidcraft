@@ -2135,6 +2135,31 @@ fn a_length_that_cannot_keep_its_size_is_named_in_the_reply() {
     assert_eq!((&r["error"], &r["warning"]), (&Value::Null, &Value::Null), "{r}");
 }
 
+/// #43131: a length with a power that a count gives, or a count that makes no difference, needs no unit, and nothing is
+/// said of it: `w ^ n / w` and `w + 0 * n` with `w` 10 mm and `n` 2. One that a count can change does, also where the
+/// count makes it 0 now: `w + (one - 1)`.
+#[test]
+fn a_length_is_named_in_the_reply_only_where_a_count_can_change_it() {
+    let design = |units: &str| {
+        let mut s = design_in(units);
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "one", "expression": "1", "unit": ""}));
+        s
+    };
+    for (length, named) in [("w ^ n / w", false), ("w + 0 * n", false), ("w + (one - 1)", true)] {
+        let mut source = design("in");
+        run(&mut source, "solid.box", json!({"length": length, "width": "1/4", "height": "1 in", "name": "Box", "body_name": "B"}));
+        let feature = run(&mut source, "timeline.inspect", json!({"feature": "Box"}));
+        let mut target = design("mm");
+        let r = run(&mut target, "timeline.add", json!({"feature": feature}));
+        assert_eq!(r["error"], Value::Null, "{length}: {r}");
+        assert!(near(size(&target), [10.0, 6.35, 25.4]), "{length}: {:?}", size(&target));
+        let said = r["warning"].as_str().unwrap_or_default();
+        assert_eq!(said.contains(&format!("`{length}` was typed in a design whose unit is in")), named, "{length}: {r}");
+        assert!(named || said.is_empty(), "{length}: {r}");
+    }
+}
+
 /// #43131: a length nested as deeply as an expression may be keeps its size, with no parentheses written around it.
 #[test]
 fn a_length_nested_to_the_limit_keeps_its_size() {

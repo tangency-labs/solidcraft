@@ -998,10 +998,12 @@ pub fn is_literal(s: &str) -> bool {
     }
 }
 
-/// `e`'s value when it means the same whatever unit the design is in ([`units_given`]), `None`
-/// where it doesn't, or has no value now.
+/// `e`'s value when it means the same whatever unit the design is in, `None` where it doesn't, or
+/// has no value now. As [`units_given`], but a power that a parameter gives is the one it is now: with
+/// `w` a length and `n` 2, `w ^ n / w` is a length, and no number in it needs a unit.
 pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
-    units_given(e, lookup)?;
+    let given = |name: &str| lookup(name).map(|value| Given { any: Value { v: f64::NAN, ..value }, now: Some(value) });
+    parse::<Given>(e, &given, None, NO_DESIGN_UNIT).ok()?;
     eval_with_defaults(e, lookup, NO_DESIGN_UNIT).ok()
 }
 
@@ -1017,10 +1019,10 @@ const NO_DESIGN_UNIT: Defaults = Defaults { len: f64::NAN, ang: std::f64::consts
 /// It is told by how `e` is written and by what kind of value each parameter is, never by the
 /// values: each parameter stands for every number (its value here is NaN, and so is that of all
 /// that is worked out with it), so `1 mm + (w - 1)` needs a unit also while the count `w` is 1.
-/// A number that no parameter changes is what it is: 0 is 0 in every unit.
+/// A number that no parameter changes is what it is: 0 is 0 in every unit, and so is `0 * w`.
 pub fn units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
-    let any = |name: &str| lookup(name).map(|value| Value { v: f64::NAN, ..value });
-    parse(e, &any, None, NO_DESIGN_UNIT).ok()
+    let any = |name: &str| lookup(name).map(|value| Given { any: Value { v: f64::NAN, ..value }, now: None });
+    parse::<Given>(e, &any, None, NO_DESIGN_UNIT).ok().map(|given| given.any)
 }
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
@@ -1304,8 +1306,74 @@ impl Number for Value {
         pow(self, e)
     }
     fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError> {
-        let any = d.len.is_nan() && args.iter().any(|arg| arg.v.is_nan());
-        if any { call_with_any(f, args, d) } else { call(f, args, d) }
+        call(f, args, d)
+    }
+}
+
+/// What [`units_given`] works with: a value that stands for every number a parameter can make it.
+#[derive(Clone, Copy)]
+struct Given {
+    /// The value, its number NaN where a parameter changes it.
+    any: Value,
+    /// The value now, for a power a parameter gives; `None` where that isn't asked for.
+    now: Option<Value>,
+}
+
+impl Given {
+    /// `f` of the values of `a` and `b` now, where both are asked for.
+    fn both(a: Self, b: Self, f: impl Fn(Value, Value) -> Result<Value, DocError>) -> Result<Option<Value>, DocError> {
+        a.now.zip(b.now).map(|(a, b)| f(a, b)).transpose()
+    }
+}
+
+impl From<Value> for Given {
+    fn from(value: Value) -> Self {
+        Given { any: value, now: Some(value) }
+    }
+}
+
+impl Number for Given {
+    fn dims(&self) -> Dims {
+        self.any.dims()
+    }
+    fn neg(self) -> Self {
+        Given { any: self.any.neg(), now: self.now.map(Number::neg) }
+    }
+    fn plus_inches(self, inches: Self) -> Self {
+        let now = self.now.zip(inches.now).map(|(feet, inches)| feet.plus_inches(inches));
+        Given { any: self.any.plus_inches(inches.any), now }
+    }
+    fn add(self, b: Self, sub: bool, d: Defaults) -> Result<Self, DocError> {
+        Ok(Given { any: add(self.any, b.any, sub, d)?, now: Self::both(self, b, |a, b| add(a, b, sub, d))? })
+    }
+    fn mul(self, b: Self, div: bool) -> Result<Self, DocError> {
+        let mut any = mul(self.any, b.any, div)?;
+        // 0 times every number is 0
+        if self.any.v == 0.0 || (b.any.v == 0.0 && !div) {
+            any.v = 0.0;
+        }
+        Ok(Given { any, now: Self::both(self, b, |a, b| mul(a, b, div))? })
+    }
+    fn modulo(self, b: Self, d: Defaults) -> Result<Self, DocError> {
+        Ok(Given { any: modulo(self.any, b.any, d)?, now: Self::both(self, b, |a, b| modulo(a, b, d))? })
+    }
+    fn pow(self, e: Self) -> Result<Self, DocError> {
+        let now = Self::both(self, e, pow)?;
+        let any = match e.now {
+            // the powers of the result are those it has now, its number any
+            Some(power) if e.any.v.is_nan() => Value { v: f64::NAN, ..pow(self.any, power)? },
+            _ => pow(self.any, e.any)?,
+        };
+        Ok(Given { any, now })
+    }
+    fn call(f: &str, args: &[Self], d: Defaults) -> Result<Self, DocError> {
+        if let ("pow", [base, power]) = (f, args) {
+            return base.pow(*power);
+        }
+        let values: Vec<Value> = args.iter().map(|arg| arg.any).collect();
+        let any = if values.iter().any(|value| value.v.is_nan()) { call_with_any(f, &values, d)? } else { call(f, &values, d)? };
+        let now = args.iter().map(|arg| arg.now).collect::<Option<Vec<Value>>>();
+        Ok(Given { any, now: now.map(|now| call(f, &now, d)).transpose()? })
     }
 }
 
@@ -2300,9 +2368,6 @@ mod tests {
             "w + gt(one, 2)",
             "w + if(one, 0, 1)",
             "w + min(one, 0)",
-            "w + (one - 1) * 0",
-            "w * w ^ (one - 1) + 0 mm",
-            "w ^ one",
             "mod(w, one)",
             "w + other",
         ] {
@@ -2319,9 +2384,20 @@ mod tests {
             "w ^ (4 / 2) / w",
             "if(gt(one, 2), w, 0)",
             "sqrt(w * w + w ^ 2)",
+            "w + (one - 1) * 0",
+            "w + 0 * one",
         ] {
             assert_eq!(units_given(e, &look).and_then(|v| v.kind()), Some(Kind::Length), "{e}");
         }
+        // A power a parameter gives: a length or not as the parameter is, and a length now.
+        for e in ["w ^ one", "w * w ^ (one - 1) + 0 mm", "w ^ (one + 1) / w", "pow(w, one)", "sqrt(w ^ (2 * one))"] {
+            assert_eq!(units_given(e, &look), None, "{e}");
+            assert_eq!(eval_with_units_given(e, &look), Some(Value::length(1.0)), "{e}");
+        }
+        for e in ["w ^ (one + 1) / w + 1", "w + w ^ (one - 1)", "w + 0 ^ one"] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+        assert_eq!(eval_with_units_given("w + 0 * one", &look), Some(Value::length(1.0)));
         assert_eq!(eval_with_units_given("w / (one - 1)", &look), None, "no value now");
         assert_eq!(units_given("one - 1", &look).and_then(|v| v.kind()), Some(Kind::Unitless));
     }
