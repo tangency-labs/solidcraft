@@ -3231,6 +3231,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // linked (a projected edge, an included curve).
     let mut whole_loops: Vec<(Vec2, f64, bool)> = Vec::new();
     let mut edges: Vec<Edge> = Vec::new();
+    // The hairs: what a cut leaves at an end of a line or arc, no longer than the ends joined into
+    // one corner can lie apart.
+    let mut hairs: HashSet<usize> = HashSet::new();
     for (k, (ci, sh)) in shapes.iter().enumerate() {
         let mut ts = cuts.get(k).cloned().unwrap_or_default();
         ts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3306,6 +3309,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                         let last = piece + 2 == ps.len();
                         let u = node(p, first.then(|| endpoints.map(|(a, _)| a)).flatten());
                         let v = node(q, last.then(|| endpoints.map(|(_, b)| b)).flatten());
+                        if analytic && !ts.is_empty() && (first || last) && p.dist(q) <= 2.0 * ENDPOINT_JOIN_TOL {
+                            hairs.insert(edges.len());
+                        }
                         edges.push(Edge {
                             seg: Seg2::Line { a: p, b: q },
                             u,
@@ -3358,10 +3364,46 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
                     let last = !full && piece + 2 == bounds.len();
                     let u = node(seg.start(), first.then(|| endpoints.map(|(a, _)| a)).flatten());
                     let v = node(seg.end(), last.then(|| endpoints.map(|(_, b)| b)).flatten());
+                    if !ts.is_empty() && (first || last) && (t1 - t0) * r <= 2.0 * ENDPOINT_JOIN_TOL {
+                        hairs.insert(edges.len());
+                    }
                     edges.push(Edge { seg, u, v, id: id.clone(), tag: None, coverage: coverage(piece), analytic, cut: !ts.is_empty(), curve: *ci });
                 }
             }
         }
+    }
+    let edge_count = edges.len();
+    let mut short: Vec<usize> = (0..nodes.len()).collect();
+    // Beside a side drawn twice, a hair is a point: its ends become one node. It would leave its
+    // corner on one side of a line there and come back on the other, and the walk that takes it runs
+    // the areas on both sides into one. A second hair undid that where the two happened to be on one
+    // walk, so all of an island's go, at whichever corner. With no side drawn twice a hair is a gap
+    // the sketch keeps open, so it stays.
+    let drawn_twice = || {
+        let side = |i: usize| match shapes.get(i).filter(|(ci, _)| analytic(*ci)).map(|s| s.1)? {
+            Shape::Line { a, b } => Some(Seg2::Line { a, b }),
+            Shape::Round { sweep, .. } if sweep >= TAU - 1e-12 => None,
+            Shape::Round { c, r, start, sweep } => Some(Seg2::Arc { center: c, radius: r, start, sweep }),
+        };
+        let one_path = |x: &Seg2, y: &Seg2| match (*x, *y) {
+            (Seg2::Line { .. }, Seg2::Line { .. }) => true,
+            (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => same_circle(center, radius, c2, r2, tol),
+            _ => false,
+        };
+        partners.iter().enumerate().any(|(i, near)| {
+            near.iter().any(|&j| overlap(i, j) && side(i).zip(side(j)).is_some_and(|(x, y)| one_path(&x, &y) && share_a_stretch(&x, &y, tol)))
+        })
+    };
+    if !hairs.is_empty() && drawn_twice() {
+        let mut k = 0;
+        edges.retain(|e| {
+            k += 1;
+            if !hairs.contains(&(k - 1)) {
+                return true;
+            }
+            union(&mut short, e.u, e.v);
+            false
+        });
     }
     // A piece no longer than the end join tolerance that runs beside another piece between the
     // same two nodes is a point: its ends become one node. A split next to where a line touches
@@ -3371,8 +3413,6 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     for e in &edges {
         *between.entry((e.u.min(e.v), e.u.max(e.v))).or_default() += 1;
     }
-    let mut short: Vec<usize> = (0..nodes.len()).collect();
-    let edge_count = edges.len();
     edges.retain(|e| {
         let length = match e.seg {
             Seg2::Line { a, b } => a.dist(b),
@@ -3409,37 +3449,9 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize, turns: Turns) -
     // self-loop (such as a micro-step between MERGE_TOL and tol): left in the graph, its two
     // half-edges break the face walk around the enclosing loop. Longer self-loops (a full
     // circle cut at one point, or a lone piece > tol bridged only by ENDPOINT_JOIN_TOL) stay.
-    // But not what a cut leaves of a line or arc between the corner its end was joined into and
-    // that end, a hair past it, where a side drawn twice leaves that corner: the piece leaves the
-    // corner on one side of the two and comes back on the other, and the walk that takes it runs
-    // the areas on both sides into one.
-    let left_over = |e: &Edge| {
-        e.u == e.v
-            && e.cut
-            && e.analytic
-            && match e.seg {
-                Seg2::Line { a, b } => a.dist(b) <= 2.0 * ENDPOINT_JOIN_TOL,
-                Seg2::Arc { radius, sweep, .. } => radius * sweep.abs() <= 2.0 * ENDPOINT_JOIN_TOL,
-                _ => false,
-            }
-    };
-    let mut leaving: std::collections::HashMap<usize, Vec<Seg2>> = edges.iter().filter(|e| left_over(e)).map(|e| (e.u, Vec::new())).collect();
-    if !leaving.is_empty() {
-        for e in edges.iter().filter(|e| e.u != e.v) {
-            for end in [e.u, e.v] {
-                if let Some(there) = leaving.get_mut(&end) {
-                    there.push(e.seg);
-                }
-            }
-        }
-        leaving.retain(|_, there| there.iter().enumerate().any(|(i, x)| there.iter().skip(i + 1).any(|y| share_a_stretch(x, y, tol))));
-    }
     edges.retain(|e| {
         if e.u != e.v {
             return true;
-        }
-        if left_over(e) && leaving.contains_key(&e.u) {
-            return false;
         }
         match e.seg {
             Seg2::Line { a, b } => a.dist(b) > tol,
@@ -6109,16 +6121,18 @@ mod tests {
         assert!(lost.is_empty(), "{} lost an area:\n{}", lost.len(), lost.join("\n"));
     }
 
-    /// The side between two rectangles ends at the corner of a side drawn twice, a hair past it: both
-    /// areas are found, whichever line comes first. Lines that end at one place share its point, as
-    /// drawn in the app, so the middle line's own end joins no corner and only its cut there meets it.
-    /// The two rectangles are 30 x 20 and 40 x 20.
+    /// Lines that end a hair apart beside a side drawn twice, there and at other corners: every area is
+    /// found, whichever line comes first. Lines that end at one place share its point, as drawn in the
+    /// app. Rectangles of 30 x 20 and 40 x 20, the side between them ending at the corner of the side
+    /// drawn twice, a hair past it; the same two with a second hair at the far corner; and rectangles
+    /// of 30 x 20 and 25 x 20 with three ends at a corner, two of them too far apart to join.
     #[test]
-    fn a_line_past_the_corner_of_a_side_drawn_twice_keeps_both_areas_in_any_order() {
+    fn hairs_beside_a_side_drawn_twice_keep_every_area_in_any_order() {
+        type Line = ((f64, f64), (f64, f64));
         let (w, l, h) = (30.0, 70.0, 20.0);
-        let mut lost = Vec::new();
+        let mut cases: Vec<(String, Vec<Line>, [f64; 2])> = Vec::new();
         for (longer, past) in [(1.2e-5, 1.2e-5), (1.2e-5, 9.5e-5), (3e-5, 5e-5), (5e-5, 5e-5), (5e-5, 9.5e-5), (9.5e-5, 9.5e-5)] {
-            let lines = [
+            let lines = vec![
                 ((0.0, h), (w + longer, h)),
                 ((0.0, 0.0), (w, 0.0)),
                 ((w, 0.0), (l, 0.0)),
@@ -6128,17 +6142,57 @@ mod tests {
                 ((w, h), (l, h)),
                 ((w, 0.0), (w, h + past)),
             ];
-            for (first, backwards, turn) in (0..lines.len()).flat_map(|k| [(k, false, 0.0), (k, true, 0.0), (k, false, 0.3), (k, true, 2.1)]) {
-                let mut order = lines;
-                order.rotate_left(first);
-                if backwards {
-                    order.reverse();
-                }
+            cases.push((format!("{longer:e}, {past:e}"), lines, [600.0, 800.0]));
+        }
+        for (near, far) in [(9.5e-5, 2e-5), (1.2e-5, 1.2e-5), (5e-5, 9.5e-5)] {
+            let lines = vec![
+                ((0.0, 0.0), (w, 0.0)),
+                ((l, 0.0), (w, 0.0)),
+                ((0.0, h), (w, h)),
+                ((w, h), (l, h)),
+                ((w, h), (0.0, h)),
+                ((0.0, h), (0.0, 0.0)),
+                ((w, 0.0), (w, h + near)),
+                ((l, h + far), (l, 0.0)),
+            ];
+            cases.push((format!("the middle {near:e}, the far corner {far:e}"), lines, [600.0, 800.0]));
+        }
+        for (near, far) in [(5e-5, 5e-5), (1.2e-5, 9.5e-5), (9.5e-5, 1.2e-5)] {
+            let lines = vec![
+                ((l, 0.0), (w, 0.0)),
+                ((0.0, h), (w + near, h)),
+                ((w, 0.0), (w, h)),
+                ((w, h), (l, h)),
+                ((0.0, h), (0.0, 0.0)),
+                ((w, 0.0), (l, 0.0)),
+                ((0.0, h), (w, h)),
+                ((l, h + far), (l, 0.0)),
+                ((w, 0.0), (0.0, 0.0)),
+            ];
+            cases.push((format!("the double {near:e}, the far corner {far:e}"), lines, [600.0, 800.0]));
+        }
+        let three = vec![
+            ((55.0, h + 6.6e-5), (55.0, 0.0)),
+            ((0.0, 0.0), (w, 0.0)),
+            ((w, h), (w, 0.0)),
+            ((w, h), (55.0, h)),
+            ((55.0, 0.0), (w, 0.0)),
+            ((w, h), (55.0 + 8.7e-5, h)),
+            ((0.0, 0.0), (0.0, h)),
+            ((w, h), (0.0, h)),
+        ];
+        cases.push(("three ends".into(), three, [500.0, 600.0]));
+        let mut lost = Vec::new();
+        for (name, lines, areas) in &cases {
+            let n = lines.len();
+            // Every line first, and the others after it one by one, forwards and backwards, or
+            // some at a time.
+            for (first, step, turn) in (0..n).flat_map(|k| [(k, 1, 0.0), (k, n - 1, 0.0), (k, 1, 0.3), (k, n - 1, 2.1), (k, 5, 0.0), (k, 7, 0.3)]) {
                 let d = Vec2::from_angle(turn);
                 let mut sk = Sketch::new();
                 let mut placed: Vec<((f64, f64), usize)> = Vec::new();
-                for (from, to) in order {
-                    let [a, b] = [from, to].map(|at: (f64, f64)| {
+                for (from, to) in (0..n).filter_map(|i| lines.get((first + i * step) % n)) {
+                    let [a, b] = [*from, *to].map(|at: (f64, f64)| {
                         let there = placed.iter().find(|(q, _)| (q.0 - at.0).abs() + (q.1 - at.1).abs() < 1e-9).map(|(_, i)| *i);
                         there.unwrap_or_else(|| {
                             let i = sk.add_point(Vec2::new(at.0 * d.x - at.1 * d.y, at.0 * d.y + at.1 * d.x), None).unwrap();
@@ -6150,8 +6204,8 @@ mod tests {
                 }
                 let mut found: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
                 found.sort_by(f64::total_cmp);
-                if found.len() != 2 || (found[0] - 600.0).abs() > 0.02 || (found[1] - 800.0).abs() > 0.02 {
-                    lost.push(format!("{longer:e}, {past:e}, from line {first}, backwards {backwards}, turned {turn}: {found:?}"));
+                if found.len() != 2 || found.iter().zip(areas).any(|(f, a)| (f - a).abs() > 0.02) {
+                    lost.push(format!("{name}, from line {first} by {step}, turned {turn}: {found:?}"));
                 }
             }
         }
