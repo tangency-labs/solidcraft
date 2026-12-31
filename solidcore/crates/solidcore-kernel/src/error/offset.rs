@@ -1809,6 +1809,8 @@ impl core::fmt::Display for Unsoundness {
 }
 
 impl core::fmt::Display for OffsetFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
             Self::Folds {
@@ -2420,6 +2422,8 @@ impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for an offset routine that fails with `failure`.
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub fn offset(operation: &'static str, failure: OffsetFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
@@ -2432,6 +2436,8 @@ impl crate::SolidError {
     #[cfg(test)]
     #[must_use]
     #[track_caller]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn offset_stage_failed(operation: &'static str, status: i32) -> Self {
         Failure::new(operation, OffsetFailure::StageFailed)
             .with_status(status)
