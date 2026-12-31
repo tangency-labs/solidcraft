@@ -2611,8 +2611,9 @@ fn unqualified_piece(b: &ModelBody, names: &Names, faces: &[usize], name: &str, 
 /// saves a point of the display triangles, a hair off a round face: where `p` is one it stays, so
 /// that an edit that changes nothing saves the point it found. An imported mesh body's face is its
 /// triangles, and a face the kernel gives no nearest point of is read from them too, so that its
-/// name still finds it. `None` when the work is being stopped.
-fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(f64, Vec3)> {
+/// name still finds it. The kernel is not asked where its answer is `known` ([`NearestAhead`]).
+/// `None` when the work is being stopped.
+fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3, known: Option<(f64, Vec3)>) -> Option<(f64, Vec3)> {
     use solidcraft_kernel::{Members, point_closest};
     /// A saved point this near the triangles (mm) was picked on them.
     const PICKED: f64 = 1e-6;
@@ -2636,14 +2637,49 @@ fn nearest_on_face(b: &ModelBody, face: usize, p: Vec3) -> Option<(f64, Vec3)> {
     if b.body.is_mesh() {
         return on_triangles();
     }
-    match point_closest(p, &b.body, Members::Faces(&[face])) {
-        Ok(Some(exact)) if exact.distance.is_finite() => {
-            let beside = exact.distance > PICKED && exact.distance <= 2.0 * b.display_tol() && !lookup_stopped();
+    let ask = || {
+        #[cfg(test)]
+        crate::eval::cost_tests::count(|c| c.picks_alone += 1);
+        point_closest(p, &b.body, Members::Faces(&[face])).ok().flatten().map(|exact| (exact.distance, exact.to))
+    };
+    match known.or_else(ask) {
+        Some((distance, to)) if distance.is_finite() => {
+            let beside = distance > PICKED && distance <= 2.0 * b.display_tol() && !lookup_stopped();
             let picked = if beside { on_triangles().filter(|(d, _)| *d <= PICKED) } else { None };
-            Some(picked.unwrap_or((exact.distance, exact.to)))
+            Some(picked.unwrap_or((distance, to)))
         }
         _ if lookup_stopped() => None,
         _ => on_triangles(),
+    }
+}
+
+/// The points nearest several picks on the faces they name, by body, face and pick: asked for in
+/// one kernel call, where [`nearest_on_face`] copies the body for each. A pick that is not here
+/// is asked for on its own.
+#[derive(Default)]
+pub(crate) struct NearestAhead(HashMap<(usize, usize, [u64; 3]), (f64, Vec3)>);
+
+impl NearestAhead {
+    /// For the picks `asked`, each with the name of its face, on the body of `st` called `body`.
+    pub(crate) fn of<'a>(st: &ModelState, body: Option<&str>, asked: impl Iterator<Item = (&'a str, Vec3)>) -> Self {
+        // A body another kernel holds is asked face by face, and copied for none.
+        let own = |b: &ModelBody| !b.body.is_mesh() && b.body.held_body().is_none();
+        let Some((i, b)) = st.bodies.iter().enumerate().find(|(_, b)| body == Some(b.name.as_str())).filter(|(_, b)| own(b)) else {
+            return Self::default();
+        };
+        let names = naming::names(b);
+        let faces: HashMap<&str, usize> = names.faces.iter().enumerate().map(|(face, own)| (own.as_str(), face)).collect();
+        let pairs: Vec<(usize, [f64; 3])> = asked.filter_map(|(name, p)| Some((*faces.get(name)?, p.into()))).collect();
+        if pairs.len() < 2 {
+            return Self::default();
+        }
+        let Ok(found) = b.body.closest_on_faces(&pairs) else { return Self::default() };
+        let known = pairs.into_iter().zip(found);
+        Self(known.filter_map(|((face, p), c)| c.map(|c| ((i, face, p.map(f64::to_bits)), (c.distance, c.to.into())))).collect())
+    }
+
+    fn get(&self, body: usize, face: usize, p: Vec3) -> Option<(f64, Vec3)> {
+        self.0.get(&(body, face, <[f64; 3]>::from(p).map(f64::to_bits))).copied()
     }
 }
 
@@ -2799,11 +2835,43 @@ impl FaceHit {
     /// [`point`](Self::point) when the exact query finds none, or the body is gone.
     pub fn pick_point(&self, st: &ModelState, p: Vec3) -> Vec3 {
         let Some(b) = st.bodies.get(self.body) else { return self.point };
-        let reach = 4.0 * (b.body.size() * 1e-3).max(1e-3);
-        match b.body.face_point_clear_of_edges(self.face, p, reach) {
+        #[cfg(test)]
+        crate::eval::cost_tests::count(|c| c.picks_alone += 1);
+        match b.body.face_point_clear_of_edges(self.face, p, clear_reach(b)) {
             Ok(Some(point)) => point,
             _ => self.point,
         }
+    }
+
+    /// [`pick_point`](Self::pick_point) for each face and pick of `asked`, in their order, with
+    /// each body asked once for all its faces (one call for each copies the body each time).
+    pub fn pick_points(st: &ModelState, asked: &[(FaceHit, Vec3)]) -> Vec<Vec3> {
+        let mut faces: std::collections::BTreeMap<usize, Vec<(usize, Vec3)>> = std::collections::BTreeMap::new();
+        for (hit, p) in asked {
+            faces.entry(hit.body).or_default().push((hit.face, *p));
+        }
+        // Each body's answers, in the order its faces are asked for here.
+        let mut found: std::collections::BTreeMap<usize, _> = faces
+            .into_iter()
+            .filter_map(|(body, faces)| {
+                let b = st.bodies.get(body)?;
+                let points = match b.body.face_points_clear_of_edges(&faces, clear_reach(b)) {
+                    Ok(points) => points,
+                    // The job is stopped: nothing more is asked for it.
+                    Err(solidcraft_kernel::KernelError::Stopped(_)) => vec![None; faces.len()],
+                    Err(_) => return None,
+                };
+                Some((body, points.into_iter()))
+            })
+            .collect();
+        asked
+            .iter()
+            .map(|(hit, p)| match found.get_mut(&hit.body) {
+                Some(points) => points.next().flatten().unwrap_or(hit.point),
+                // The call for all of the body's faces failed: each face for itself.
+                None => hit.pick_point(st, *p),
+            })
+            .collect()
     }
 
     /// Where a pick `p` that stands for a place on the face found again lies now, on the exact
@@ -3859,7 +3927,12 @@ pub(crate) fn exact_level_face_body<'a>(st: &'a ModelState, name: &str, p: Vec3)
 /// body (a combine took the face). The same face on another body (a copy of this one) does not
 /// make this body's face ambiguous.
 pub fn locate_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_face_on_body_with(st, body, name, p, false)
+    locate_face_on_body_ahead(st, body, name, p, &NearestAhead::default())
+}
+
+/// [`locate_face_on_body`], with the nearest points on faces of `st` known `ahead`.
+pub(crate) fn locate_face_on_body_ahead(st: &ModelState, body: Option<&str>, name: &str, p: Vec3, ahead: &NearestAhead) -> Option<FaceHit> {
+    locate_face_on_body_with(st, body, name, p, false, ahead)
 }
 
 /// Offset may recover the whole wall of an unchanged standalone cylinder.
@@ -3906,7 +3979,7 @@ pub(crate) fn locate_owned_face(st: &ModelState, body: &str, name: &str, p: Vec3
 /// face whatever piece it was saved on. Offset has a separate, constructor-proven recovery;
 /// features such as Shell must not take in material the old piece never covered.
 pub fn locate_thread_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
-    locate_face_on_body_with(st, body, name, p, true)
+    locate_face_on_body_with(st, body, name, p, true, &NearestAhead::default())
 }
 
 /// A groove can split a shaft's wall into many crests and leave the other end intact.
@@ -4515,14 +4588,14 @@ pub(crate) fn nearest_split_face_piece(st: &ModelState, name: &str, p: Vec3) -> 
     nearest_piece(st.bodies.get(bi)?, &pieces, p).map(|f| (bi, f))
 }
 
-fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: Vec3, round: bool) -> Option<FaceHit> {
+fn locate_face_on_body_with(st: &ModelState, body: Option<&str>, name: &str, p: Vec3, round: bool, ahead: &NearestAhead) -> Option<FaceHit> {
     if crate::sheet::split_sheet_face_name(name).is_some() || legacy_name(name).is_some() {
         return locate_face_with(st, name, p, round);
     }
     if let Some(i) = body.and_then(|n| st.bodies.iter().position(|b| b.name == n))
         && let Some(b) = st.bodies.get(i).filter(|b| !b.body.is_mesh())
     {
-        match locate_in(std::iter::once((i, b)), name, Some(p)) {
+        match locate_in_ahead(std::iter::once((i, b)), name, Some(p), ahead) {
             Ok(hit) => return settled_midsurface_face(st, name, p, hit),
             Err(Miss::Several) => return None,
             Err(Miss::Gone) => {}
@@ -4717,6 +4790,16 @@ fn on_another_old_rim(b: &ModelBody, name: &str, wanted: Option<&crate::persiste
 
 /// [`locate_face`] among `bodies` (with their indices): the one face the name finds there.
 fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, name: &str, pick: Option<Vec3>) -> Result<FaceHit, Miss> {
+    locate_in_ahead(bodies, name, pick, &NearestAhead::default())
+}
+
+/// [`locate_in`], with the nearest points known `ahead`.
+fn locate_in_ahead<'a>(
+    bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone,
+    name: &str,
+    pick: Option<Vec3>,
+    ahead: &NearestAhead,
+) -> Result<FaceHit, Miss> {
     let today = face_named_as_both_caps(bodies.clone().map(|(_, b)| b), name, pick);
     let name = today.as_deref().unwrap_or(name);
     let today = name.contains(":mesh:").then(|| bodies.clone().find_map(|(_, b)| naming::names(b).with_same_meshes(name))).flatten();
@@ -4743,7 +4826,7 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         }
     }
     let found = |(body, b, face): (usize, &ModelBody, usize)| {
-        let (distance, point) = nearest_on_face(b, face, p)?;
+        let (distance, point) = nearest_on_face(b, face, p, ahead.get(body, face, p))?;
         // A number says only which place the face has in the kernel's order, however it is named.
         // Nor does a name say it that several sides took over, one of them this one.
         let names = naming::names(b);
@@ -4797,7 +4880,7 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         // one was picked (a respaced pattern puts another wall at the old place).
         let ranked: Vec<usize> = pieces.iter().copied().filter(|&face| crate::history_names::rank_kept(&names, face, name)).collect();
         if let [face] = ranked.as_slice() {
-            let (distance, point) = nearest_on_face(b, *face, p).ok_or(Miss::Gone)?;
+            let (distance, point) = nearest_on_face(b, *face, p, None).ok_or(Miss::Gone)?;
             return Ok(FaceHit {
                 body: *only,
                 face: *face,
@@ -5586,6 +5669,11 @@ fn reconverted_faces(names: &Names, wanted: &FaceName) -> Vec<usize> {
     let same = |own: &String| FaceName::parse(own).is_ok_and(|own| same_conversion(wanted, &own));
     let known = |face: usize| names.info.get(face).is_some_and(|info| info.synonyms.iter().any(same));
     names.faces.iter().enumerate().filter(|(face, own)| same(own) || known(*face)).map(|(face, _)| face).collect()
+}
+
+/// How far from the edges of its face [`FaceHit::pick_point`] keeps: a few pick tolerances.
+fn clear_reach(b: &ModelBody) -> f64 {
+    4.0 * loose_point_tolerance(b)
 }
 
 /// How far a pick a display mesh put just off its face can lie from it.

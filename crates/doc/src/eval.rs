@@ -35497,6 +35497,12 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
     // before that (`piece_face_names`), or the plain way, keeps meaning the one piece it found.
     let follows_whole_faces = matches!(f.kind, FeatureKind::OffsetFace { .. }) && !f.plain_face_names && !f.piece_face_names;
     let mut whole: Vec<(usize, Vec<(usize, usize, Vec3)>)> = Vec::new();
+    // The picks to move clear of their face's edges, by slot: asked for together after the loop.
+    let mut to_clear: Vec<(usize, (crate::name_lookup::FaceHit, Vec3))> = Vec::new();
+    // Where the picks of a list of faces lie on the faces they name, asked for together as well.
+    let ahead = std::cell::OnceCell::new();
+    let nearest_ahead =
+        |body: Option<&str>| crate::name_lookup::NearestAhead::of(&fst, body, f.face_names.iter().map(String::as_str).zip(f.kind.face_points()));
     for (k, (p, n)) in g.kind.face_points_mut().into_iter().zip(&f.face_names).enumerate() {
         if n.is_empty() {
             continue;
@@ -35553,6 +35559,8 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
             // face, …) stay valid when an unrelated split elsewhere on the same face appears
             // (#22281) or disappears.
             crate::name_lookup::locate_level_face_on_body(input, body, n, from)
+        } else if scoped.is_none() {
+            crate::name_lookup::locate_face_on_body_ahead(input, body, n, from, ahead.get_or_init(|| nearest_ahead(body)))
         } else {
             crate::name_lookup::locate_face_on_body(input, body, n, from)
         };
@@ -35654,6 +35662,7 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                             from.x, from.y, from.z
                         )),
                     },
+                    _ if scoped.is_none() => to_clear.push((k, (hit, *p))),
                     _ => *p = hit.pick_point(input, *p),
                 }
             }
@@ -35671,6 +35680,15 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
             }
             None => return Err(DocError::reselect(n.as_str())),
+        }
+    }
+    if !to_clear.is_empty() {
+        let (slots, asked): (Vec<usize>, Vec<_>) = to_clear.into_iter().unzip();
+        let mut points = g.kind.face_points_mut();
+        for (k, q) in slots.into_iter().zip(crate::name_lookup::FaceHit::pick_points(&fst, &asked)) {
+            if let Some(p) = points.get_mut(k) {
+                **p = q;
+            }
         }
     }
     if !whole.is_empty()

@@ -1238,6 +1238,14 @@ impl Body {
         refused("a face's point clear of its edges")
     }
 
+    /// [`Body::face_point_clear_of_edges`] for each face and point of `asked`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_points_clear_of_edges(&self, _asked: &[(usize, Vec3)], _reach: f64) -> Result<Vec<Option<Vec3>>> {
+        refused("the faces' points clear of their edges")
+    }
+
     /// How square face `face_index` stands to `direction` through `origin`.
     ///
     /// # Errors

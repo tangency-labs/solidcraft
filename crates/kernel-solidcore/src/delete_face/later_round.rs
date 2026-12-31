@@ -119,14 +119,15 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     // Where the later round goes back on: where each of its faces that ran along an edge that
     // stays (none of the selected faces under it) lies.
     let borders_selection = |f: usize| across(rec, f).iter().any(|(_, g)| del.contains(g));
-    let Some(marks) =
-        later.iter().filter(|&&f| !borders_selection(f)).map(|&f| mark(body, rec, &later, f).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
+    let clear: Vec<usize> = later.iter().copied().filter(|&f| !borders_selection(f)).collect();
+    if clear.is_empty() {
+        return Ok(None);
+    }
+    let inside = crate::surface_untrim::face_points_of(body, &clear).unwrap_or_else(|_| vec![None; clear.len()]);
+    let Some(marks) = clear.iter().zip(inside).map(|(&f, p)| mark(body, rec, &later, f, p).map(|p| (f, p))).collect::<Option<Vec<(usize, Vec3)>>>()
     else {
         return Ok(None);
     };
-    if marks.is_empty() {
-        return Ok(None);
-    }
     let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
 
     // 1. The later round off (as Delete Face takes off a chain of rounds).
@@ -673,14 +674,14 @@ fn earlier_for(body: &Body, later: &BTreeSet<usize>) -> Option<Body> {
     })
 }
 
-/// A point of face `f` of the later round `later`, to find again where the round lies: a point
-/// inside the face, or where none can be found (a free-form face whose trims the untrimmed
+/// A point of face `f` of the later round `later`, to find again where the round lies: the point
+/// `inside` the face, or where none can be found (a free-form face whose trims the untrimmed
 /// sampling cannot place), the middle of one of its rails, the edges it runs along a face
 /// that is not the round's. Either lies within the round's radius or so of the sharp edge
 /// under it. `None` where neither is found.
-fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize) -> Option<Vec3> {
-    if let Ok(p) = crate::surface_untrim::face_point(body, f) {
-        return Some(p);
+pub(super) fn mark(body: &Body, rec: &Brep, later: &BTreeSet<usize>, f: usize, inside: Option<Vec3>) -> Option<Vec3> {
+    if inside.is_some() {
+        return inside;
     }
     across(rec, f).into_iter().filter(|(_, g)| !later.contains(g)).find_map(|(e, _)| crate::curvature_comb::edge_middle(body, e).ok().flatten())
 }

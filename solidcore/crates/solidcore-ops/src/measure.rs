@@ -3693,6 +3693,42 @@ impl Body {
         Ok(found.flatten().map(array))
     }
 
+    /// [`Body::face_point_clear_of_edges`] for each record face and point of `asked`, in their
+    /// order, under one lock and one rollback snapshot of the body. A face with no such point, or
+    /// one the kernel fails on, is `None`, and the others are still answered.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a coordinate that is not finite or a
+    /// `reach` that is not finite and positive; a cancel, or the work budget spent (the body is
+    /// rolled back).
+    pub fn face_points_clear_of_edges(
+        &self,
+        order: &Order,
+        asked: &[(usize, [f64; 3])],
+        reach: f64,
+    ) -> Result<Vec<Option<[f64; 3]>>> {
+        let asked = asked
+            .iter()
+            .map(|&(face, near)| Ok((order::face(order, face)?, point(near)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if !(reach.is_finite() && reach > 0.0) {
+            return Err(Error::Argument);
+        }
+        with_body("face_points_clear_of_edges", self, |k, b| {
+            let brep = BrepId::from_index(0);
+            let mut out = Vec::new();
+            for &(f, near) in &asked {
+                k.check_cancelled("face_points_clear_of_edges")?;
+                match q::face_point_clear_of_edges(k, b, brep, f, near, reach).map_err(status) {
+                    Ok(p) => out.push(p.map(array)),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Ok(Err(e)),
+                    Err(_) => out.push(None),
+                }
+            }
+            Ok(Ok(out))
+        })?
+    }
+
     /// The area of record face `face` and the centroid of that area
     /// (`SmApiFaceComputeCentroid`, one integration of the area and its first moments) at
     /// `relative_accuracy`, as the kernel's contract takes it (ops passes it on as given).

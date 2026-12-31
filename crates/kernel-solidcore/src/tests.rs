@@ -5924,6 +5924,27 @@ fn points_measured_in_one_call_stop_with_the_job() {
     assert!(!spent && found.unwrap().iter().all(Option::is_some));
 }
 
+/// #45630: the points clear of the edges of a box's faces, asked for in one call from the box's
+/// corner, are bit for bit those of each face alone. A face the box does not have and a point that
+/// is not finite have none, as alone, and the others keep theirs. A stopped call is an error.
+#[test]
+fn points_clear_of_edges_in_one_call_are_those_of_each_face_or_stop_with_the_job() {
+    let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let n = body.face_count();
+    let mut asked: Vec<(usize, Vec3)> = (0..n).rev().map(|face| (face, Vec3::new(10.0, 10.0, 10.0))).collect();
+    asked.insert(1, (n, Vec3::ZERO));
+    asked.insert(3, (0, Vec3::new(f64::NAN, 0.0, 0.0)));
+    let bits = |p: Option<Vec3>| p.map(|p| [p.x, p.y, p.z].map(f64::to_bits));
+    let alone: Vec<_> = asked.iter().map(|&(face, p)| bits(body.face_point_clear_of_edges(face, p, 1.0).unwrap())).collect();
+    let ask = || body.face_points_clear_of_edges(&asked, 1.0);
+    let together: Vec<_> = ask().unwrap().into_iter().map(bits).collect();
+    assert_eq!(together, alone);
+    assert_eq!(together.iter().map(Option::is_none).collect::<Vec<_>>(), [false, true, false, true, false, false, false, false]);
+    let stop = crate::Stop::new();
+    stop.stop();
+    assert!(stop.within(ask).is_err());
+}
+
 /// A boss R 5 standing 10 out of a 40 x 40 x 10 block (sunk 5 into it), its axis turned 0 to 3
 /// degrees off square to the block's top, its root rounded 1. Turned, the supports are a plane
 /// and a cylinder not square to it: a canal round, its spine an ellipse, whose net the

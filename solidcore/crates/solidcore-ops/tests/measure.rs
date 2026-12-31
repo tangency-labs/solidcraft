@@ -3566,6 +3566,85 @@ fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
 }
 
+/// `Body::face_points_clear_of_edges` gives, bit for bit and in the order asked, what
+/// `Body::face_point_clear_of_edges` gives for each face and point alone: on the slab above and
+/// on a cylinder, from points on, beside and far off each face, each asked for twice. Both leave
+/// the body as it was, and refuse the same bad input.
+#[test]
+fn points_clear_of_edges_asked_for_together_are_those_asked_for_alone() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    all_fixes();
+    let slab = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 0.5]).unwrap();
+    let rod = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let reach = 1.0;
+    for body in [&slab, &rod] {
+        let order = body.own_order();
+        let before = (body.counts().unwrap(), body.to_record().unwrap());
+        let faces = before.0[0];
+        let asked: Vec<(usize, [f64; 3])> = (0..2 * faces)
+            .flat_map(|f| {
+                [
+                    [0.0; 3],
+                    [45.0, 29.5, 0.5],
+                    [-3.0, 4.0, 5.0],
+                    [1e3, -1e3, 7.0],
+                ]
+                .map(|near| (f % faces, near))
+            })
+            .collect();
+        let alone: Vec<Option<[f64; 3]>> = asked
+            .iter()
+            .map(|&(f, near)| {
+                body.face_point_clear_of_edges(&order, f, near, reach)
+                    .unwrap()
+            })
+            .collect();
+        assert!(alone.iter().all(Option::is_some));
+        let bits = |found: &[Option<[f64; 3]>]| -> Vec<Option<[u64; 3]>> {
+            found
+                .iter()
+                .map(|p| p.map(|p| p.map(f64::to_bits)))
+                .collect()
+        };
+        let together = body
+            .face_points_clear_of_edges(&order, &asked, reach)
+            .unwrap();
+        assert_eq!(bits(&together), bits(&alone));
+        assert_eq!((body.counts().unwrap(), body.to_record().unwrap()), before);
+        let ask =
+            |pair, reach| body.face_points_clear_of_edges(&order, &[(0, [0.0; 3]), pair], reach);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(ask((0, [0.0; 3]), bad), Err(Error::Argument));
+        }
+        assert_eq!(ask((faces, [0.0; 3]), reach), Err(Error::Argument));
+        assert_eq!(ask((0, [f64::NAN, 0.0, 0.0]), reach), Err(Error::Argument));
+        assert_eq!(
+            body.face_points_clear_of_edges(&order, &[], reach),
+            Ok(Vec::new())
+        );
+        // The kernel finds no closest point to one this far off: no answer alone and none here,
+        // where the others keep theirs.
+        let far = (0, [1e200, 0.0, 0.0]);
+        assert_eq!(
+            body.face_point_clear_of_edges(&order, far.0, far.1, reach),
+            Ok(None)
+        );
+        assert_eq!(
+            body.face_points_clear_of_edges(&order, &[asked[0], far, asked[1]], reach),
+            Ok(vec![alone[0], None, alone[1]])
+        );
+        // Stopped before it starts or at any check on its way, it gives no part of its answers.
+        let probe = CancelToken::after_polls(u64::MAX);
+        let two = || body.face_points_clear_of_edges(&order, &asked[..2], reach);
+        assert_eq!(cancel::within(&probe, two), Ok(alone[..2].to_vec()));
+        for checks in 0..probe.polls().unwrap() {
+            let limited = CancelToken::after_polls(checks);
+            assert_eq!(cancel::within(&limited, two), Err(Error::Cancelled));
+        }
+        assert_eq!((body.counts().unwrap(), body.to_record().unwrap()), before);
+    }
+}
+
 /// `Body::face_point_clear_of_edges` on the wall of a cylinder (radius 5, height 10, its seam
 /// at +x): the seam runs between two sides of the wall itself, so a pick on it is clear and
 /// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the

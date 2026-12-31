@@ -137,6 +137,9 @@ pub(crate) struct Counts {
     pub level_shell_cuts: usize,
     /// Faces measured from a point in a kernel call of their own ([`crate::hole_reference::exact_face_distances`]).
     pub faces_alone: usize,
+    /// Picks looked up on their faces in a kernel call of their own (the face's nearest point,
+    /// or its point clear of its edges, in [`crate::name_lookup`]).
+    pub picks_alone: usize,
 }
 
 thread_local! {
@@ -203,6 +206,7 @@ thread_local! {
             pick_edge_measures: 0,
             level_shell_cuts: 0,
             faces_alone: 0,
+            picks_alone: 0,
         })
     };
 }
@@ -441,6 +445,7 @@ pub(crate) fn add(delta: Counts) {
         pick_edge_measures,
         level_shell_cuts,
         faces_alone,
+        picks_alone,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -504,6 +509,7 @@ pub(crate) fn add(delta: Counts) {
         c.pick_edge_measures += pick_edge_measures;
         c.level_shell_cuts += level_shell_cuts;
         c.faces_alone += faces_alone;
+        c.picks_alone += picks_alone;
     });
 }
 
@@ -20716,6 +20722,81 @@ fn an_older_patterns_copies_keep_their_names_by_place_for_a_later_pick() {
     assert!(!near(&centres, copy2), "`{name}` took copy 2's round away");
     for k in [1.0, 3.0, 4.0] {
         assert!(near(&centres, Vec3::new(10.0 + 12.0 * k, 10.0, 3.9)), "copy {k}'s round is still there");
+    }
+}
+
+/// #45630: Delete Face looks its picks up on the faces they name in one kernel call for them all,
+/// and moves them clear of the faces' edges in another, however many there are: each call copies
+/// the body. A pick beside a rim is moved, one in the middle of a wall stays, both as on their own.
+#[test]
+fn delete_face_asks_for_all_its_picked_faces_at_once() {
+    use crate::name_lookup::{FaceHit, NearestAhead, locate_face_on_body, locate_face_on_body_ahead};
+    for holes in [2_u32, 6] {
+        let mut doc = Document::new("holes to close");
+        block(&mut doc, "Plate", Vec3::ZERO, [20.0 * f64::from(holes), 20.0, 5.0]);
+        let picks: Vec<Vec3> = (0..holes).map(|k| Vec3::new(10.0 + 20.0 * f64::from(k), 14.0, if k % 2 == 0 { 2.5 } else { 4.999 })).collect();
+        for (k, p) in picks.iter().enumerate() {
+            let hole = twin_cyl(Vec3::new(p.x, 10.0, -1.0), 4.0, 7.0, Operation::Cut);
+            twin_add(&mut doc, 0, hole, &format!("Hole{k}"), None, Some("Plate"));
+        }
+        let kind = FeatureKind::DeleteFace {
+            faces: picks.iter().map(|p| crate::FacePick(*p)).collect(),
+            body: Some("Plate".into()),
+            heal: true,
+            grow: false,
+        };
+        let mut drilled = Model::new();
+        drilled.evaluate(&doc);
+        let st = drilled.state();
+        let names = face_point_names(&doc, &st, &kind, 0).unwrap();
+        assert!(names.iter().all(|n| !n.is_empty()), "{names:?}");
+
+        let named = || names.iter().map(String::as_str).zip(picks.iter().copied());
+        let ahead = NearestAhead::of(&st, Some("Plate"), named());
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        let mut hits = Vec::new();
+        for (name, p) in named() {
+            let alone = locate_face_on_body(&st, Some("Plate"), name, p).unwrap();
+            let mut known = None;
+            let work = counted(|| known = locate_face_on_body_ahead(&st, Some("Plate"), name, p, &ahead));
+            let known = known.unwrap();
+            assert_eq!(work.picks_alone, 0, "{name} is known ahead");
+            assert_eq!((known.body, known.face, bits(known.point)), (alone.body, alone.face, bits(alone.point)), "{name}");
+            hits.push((alone, p));
+        }
+        // One pick, or a step that names no body, is asked for as before, with the same answer.
+        for ahead in [NearestAhead::of(&st, Some("Plate"), named().take(1)), NearestAhead::of(&st, None, named())] {
+            let mut hit = None;
+            let work = counted(|| hit = locate_face_on_body_ahead(&st, Some("Plate"), &names[0], picks[0], &ahead));
+            assert_eq!((work.picks_alone, hit.map(|h| bits(h.point))), (1, Some(bits(hits[0].0.point))));
+        }
+        let together: Vec<_> = FaceHit::pick_points(&st, &hits).into_iter().map(bits).collect();
+        let alone: Vec<_> = hits.iter().map(|(hit, p)| bits(hit.pick_point(&st, *p))).collect();
+        assert_eq!(together, alone);
+        // A stopped job gives each pick the point its face was found at, and asks for none alone.
+        let stop = kernel::Stop::new();
+        stop.stop();
+        let mut stopped = Vec::new();
+        let work = counted(|| stopped = stop.within(|| FaceHit::pick_points(&st, &hits)));
+        assert_eq!((work.picks_alone, stopped), (0, hits.iter().map(|(hit, _)| hit.point).collect::<Vec<_>>()));
+        for (k, (now, was)) in together.iter().zip(&picks).enumerate() {
+            let moved = (f64::from_bits(now[2]) - was.z).abs() > 1e-3;
+            assert_eq!(moved, k % 2 == 1, "pick {k}: {} from {}", f64::from_bits(now[2]), was.z);
+        }
+
+        let id = doc.add_feature(kind, Some("Close")).unwrap();
+        doc.feature_mut(id).unwrap().face_names = names;
+        // The step gets those points, each in the place of its pick.
+        let (step, _) = crate::eval::named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).unwrap().expect("its picks move");
+        assert_eq!(step.kind.face_points().into_iter().map(bits).collect::<Vec<_>>(), alone);
+        let mut m = Model::new();
+        let work = counted(|| {
+            m.evaluate(&doc);
+        });
+        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let v = kernel::measure(&m.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((v - 2000.0 * f64::from(holes)).abs() < 1e-6, "{v}");
+        assert_eq!(work.picks_alone, 0, "{holes} holes: picks looked up in a call of their own");
     }
 }
 

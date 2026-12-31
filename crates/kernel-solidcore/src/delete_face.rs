@@ -1205,8 +1205,8 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
     }
     let with: Vec<usize> = del.iter().chain(&stranded).copied().collect();
     heal_selection(body, &with).ok()?;
-    let points =
-        stranded.iter().map(|&f| crate::surface_untrim::face_point(body, f).map(crate::text::point_text)).collect::<Result<Vec<_>>>().ok()?;
+    let points = crate::surface_untrim::face_points_of(body, &stranded).ok()?;
+    let points = points.into_iter().map(|p| p.map(crate::text::point_text)).collect::<Option<Vec<_>>>()?;
     let (which, them) = if points.len() == 1 { ("the face at", "it") } else { ("the faces at", "them") };
     Some(fail(format!(
         "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
@@ -2336,6 +2336,9 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let none = || if stopped() { Err(crate::watch::cancelled_error("Delete Face")) } else { Ok(None) };
     // Points of each deleted face (its corners and a point inside it), and the body's box.
     let arr = |p: Vec3| [p.x, p.y, p.z];
+    let asked: Vec<usize> = del.iter().chain(&beside).copied().collect();
+    let Ok(inside) = crate::surface_untrim::face_points_of(body, &asked) else { return none() };
+    let inside: BTreeMap<usize, Vec3> = asked.into_iter().zip(inside).filter_map(|(f, p)| Some((f, p?))).collect();
     let points_of = |f: usize| -> Option<Vec<[f64; 3]>> {
         let mut at: Vec<[f64; 3]> = crate::offset::face_edges(&rec, f)
             .into_iter()
@@ -2343,7 +2346,7 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             .flat_map(|e| e.vertices)
             .filter_map(|v| rec.vertices.get(v as usize).map(|v| v.point))
             .collect();
-        at.push(arr(crate::surface_untrim::face_point(body, f).ok()?));
+        at.push(arr(*inside.get(&f)?));
         Some(at)
     };
     let (Some(points), Some(beside_points)) =
@@ -5514,6 +5517,53 @@ mod tests {
         sound(b);
     }
 
+    /// #45630: a heal asks for a point inside each of its faces in one call for them all, as each
+    /// call copies the body: for the faces of a pin's dome of 4 and of 8 cone bands, which is
+    /// capped flat, for the side of a wall the selection leaves standing, and for the faces of a
+    /// later round that goes back on.
+    #[test]
+    fn a_heal_asks_for_the_points_of_its_faces_in_one_call() {
+        let asked_alone = |f: &dyn Fn()| {
+            let count = || crate::surface_untrim::ASKED_ALONE.with(std::cell::Cell::get);
+            let before = count();
+            f();
+            count() - before
+        };
+        for bands in [4_u32, 8] {
+            // On the circle of radius 10 about (0, 10), by the tangent of the half angle.
+            let dome = (0..=bands).map(|i| {
+                let t = f64::from(i) / f64::from(bands);
+                (10.0 * (1.0 - t * t) / (1.0 + t * t), 10.0 + 20.0 * t / (1.0 + t * t))
+            });
+            let pin = turned(&[(0.0, 0.0), (10.0, 0.0)].into_iter().chain(dome).collect::<Vec<_>>());
+            let tip = cone_faces(&pin, false);
+            assert_eq!(tip.len(), bands as usize);
+            let alone = asked_alone(&|| {
+                let flat = super::heal_by_flat_cap(&pin, &tip).unwrap().expect("capped flat");
+                let v = flat.volume_at(1e-6).unwrap();
+                assert!((v - 1000.0 * std::f64::consts::PI).abs() < 1e-6 * v, "{v}");
+                assert_eq!(flat.face_count(), 3);
+            });
+            assert_eq!(alone, 0, "{bands} bands");
+        }
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(400.0, 200.0, 40.0)).unwrap();
+        let wall = box_solid(Vec3::new(180.0, 40.0, 40.0), Vec3::new(220.0, 160.0, 120.0)).unwrap();
+        let standing = boolean(&plate, &wall, BoolOp::Union).unwrap().unwrap();
+        let all_but_one_side =
+            [Vec3::new(200.0, 100.0, 120.0), Vec3::new(220.0, 100.0, 80.0), Vec3::new(200.0, 40.0, 80.0), Vec3::new(200.0, 160.0, 80.0)];
+        let picked = picked_faces(&standing, &all_but_one_side);
+        assert_eq!(asked_alone(&|| assert!(super::open_gap_with_faces_to_add(&standing, &picked).is_some())), 0);
+
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 30.0)).unwrap();
+        let bottom = fillet(&block, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let upright = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let chain = crate::tangent_chain(&upright, &[Vec3::new(0.0, 4.0, 0.101)]).unwrap();
+        let input = fillet(&upright, &chain, 1.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 15.0)).unwrap().1;
+        assert_eq!(asked_alone(&|| assert!(delete_faces(&input, &[round]).is_ok())), 0);
+    }
+
     /// A stop at any check of the flat cap (its cut, its checks) is the cap's answer, never "not
     /// that shape", which would leave the plain refusal.
     #[test]
@@ -7166,6 +7216,20 @@ mod tests {
         assert!(sharp.face_count() < capped.face_count());
         assert!(sharp.volume_at(1e-8).unwrap() > capped.volume_at(1e-8).unwrap());
         assert!(sharp.contains(torus_air));
+    }
+
+    /// A face of a later round that has no point inside it to be found again by is found by the
+    /// middle of an edge it shares with another face. It lies within the radius of the sharp edge.
+    #[test]
+    fn a_later_rounds_face_with_no_point_inside_is_marked_on_its_edge() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 30.0)).unwrap();
+        let rounded = fillet(&block, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let inside = Vec3::new(20.0, 1.464, 1.464);
+        let round = rounded.nearest_face(inside).unwrap().1;
+        let mark = |inside| super::later_round::mark(&rounded, rounded.record(), &std::collections::BTreeSet::from([round]), round, inside);
+        assert_eq!(mark(Some(inside)), Some(inside));
+        let p = mark(None).unwrap();
+        assert!(p.y * p.y + p.z * p.z <= 25.0 + 1e-9, "{p:?}");
     }
 
     /// An upright round whose foot a later round runs round (from the side across the bottom

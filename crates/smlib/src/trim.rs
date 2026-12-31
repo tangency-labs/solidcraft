@@ -237,6 +237,13 @@ impl Brep {
         core::trim::face_point(self.core(), face)
     }
 
+    /// [`Self::face_point`] for each of `faces`, in their order, with the body's state saved once
+    /// for all of them. `None` for a face no point is found in; an error for a face the body does
+    /// not have.
+    pub fn face_points_of(&self, faces: &[usize]) -> Result<Vec<Option<[f64; 3]>>> {
+        core::trim::face_points_of(self.core(), faces)
+    }
+
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its
     /// faces (each point of a curve to its foot on the face's surface, within `tolerance`), keeping
     /// the regions the faces nearest `points` lie in: solidcore's `trim::trim_by_dropped_curves`. A

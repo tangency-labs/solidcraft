@@ -337,6 +337,14 @@ pub(crate) fn face_point(body: &Body, face: usize) -> Result<Option<[f64; 3]>> {
     crate::stop::unstoppable(|| ops_on("smlib_brep_face_point", &[("brep", body)], || body.face_internal_point(&order, face))).map(Some)
 }
 
+/// [`face_point`] for each of `faces`, in their order, on one rollback snapshot of the body
+/// ([`Body::internal_points_of_faces`]): `None` for a face without one.
+pub(crate) fn face_points_of(body: &Body, faces: &[usize]) -> Result<Vec<Option<[f64; 3]>>> {
+    finished(body)?;
+    let order = body.own_order();
+    crate::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.internal_points_of_faces(&order, faces)))
+}
+
 fn finished(body: &Body) -> Result<()> {
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned()));

@@ -5786,6 +5786,27 @@ impl Body {
         }
     }
 
+    /// [`Body::face_point_clear_of_edges`] for each face and point of `asked`, in their order,
+    /// with the body's state saved once for all of them
+    /// ([`solidcore_ops::Body::face_points_clear_of_edges`]). `None` also for a face the kernel
+    /// fails on; `Err` for a stop, or a failure of the whole call.
+    pub fn face_points_clear_of_edges(&self, asked: &[(usize, Vec3)], reach: f64) -> Result<Vec<Option<Vec3>>> {
+        let Some(form) = self.ops_body() else { return Ok(vec![None; asked.len()]) };
+        let (body, order) = &*form;
+        let faces = self.face_count();
+        let usable = |face: usize, near: Vec3| face < faces && [near.x, near.y, near.z].iter().all(|x| x.is_finite());
+        let ask: Vec<(usize, [f64; 3])> = asked.iter().filter(|(f, p)| usable(*f, *p)).map(|&(f, p)| (f, [p.x, p.y, p.z])).collect();
+        match crate::watch::under_stop(|| body.face_points_clear_of_edges(order, &ask, reach)) {
+            Ok(found) => {
+                let mut found = found.into_iter();
+                Ok(asked.iter().map(|&(f, p)| if usable(f, p) { found.next().flatten().map(Vec3::from) } else { None }).collect())
+            }
+            Err(solidcore_ops::Error::Argument) => Ok(vec![None; asked.len()]),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("face points clear of edges", e)),
+            Err(e) => Err(KernelError::Failed(format!("face points clear of edges: {e}"))),
+        }
+    }
+
     /// The points of face `face`'s exact surface nearest each of `points`, in order: on the
     /// surface as it runs over the face's parameter box, not held to its trims, each searched from
     /// the middle of that box ([`solidcore_ops::face_surface::FaceSurface::closest_point`]); `None`
