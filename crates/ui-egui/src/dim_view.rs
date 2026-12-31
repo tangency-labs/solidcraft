@@ -1049,7 +1049,21 @@ fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option
         let expr = without_formula_marker(expr).trim();
         return Some(if doc.param(expr).is_some() { format!("{expr} = {ratio}") } else { ratio });
     }
-    Some(expr.clone())
+    Some(saved_reading(doc, param, expr))
+}
+
+/// A length saved with no unit is in millimetres, but Enter reads the box in the design's unit:
+/// where that would change the value, the box says mm.
+fn saved_reading(doc: &solidcraft_engine::doc::Document, param: &str, expr: &str) -> String {
+    use solidcraft_engine::doc::expr::{Kind, is_literal, unit_info};
+    let length = doc.param(param).and_then(|p| unit_info(&p.unit)).is_some_and(|(k, _)| k == Kind::Length);
+    if !length || crate::length_input::expression(doc, expr, Kind::Length) == expr.trim() {
+        expr.to_string()
+    } else if is_literal(expr) {
+        crate::length_input::stored(doc, expr)
+    } else {
+        format!("({}) * 1 mm", expr.trim())
+    }
 }
 
 fn taper_hint(ui: &mut egui::Ui, app: &SolveApp, e: &Edit) {
