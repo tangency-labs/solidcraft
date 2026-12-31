@@ -79,6 +79,21 @@ pub struct Grants {
     pub input_folder: bool,
 }
 
+/// A bounded callback owned by the open-panel host, never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelTimer {
+    pub plugin: String,
+    pub entry: String,
+    pub approval: String,
+    pub due_ms: u64,
+    pub interval_ms: Option<u64>,
+    /// A one-time timer whose callback is running. It leaves the list once its result is in, so
+    /// a result that is thrown away leaves it due again.
+    pub running: bool,
+    /// How often its callback's answer was lost.
+    pub lost: u8,
+}
+
 /// The consent and per-user settings half of [`AppState`], behind a box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UserState {
@@ -98,6 +113,21 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    // Worker runs carry host-authenticated intent; only live acceptance moves history.
+    pub(crate) defer_own_undo: bool,
+    pub(crate) pending_own_undo: Option<String>,
+    pub(crate) step_owner: Option<String>,
+    pub(crate) undo_caller: Option<String>,
+    pub(crate) undo_requested: bool,
+    pub(crate) own_undo_applied: bool,
+    /// Host-owned panel timers, outside designs and undo history.
+    pub timers: Vec<PanelTimer>,
+    /// Monotonic panel-host time used when registering a timer.
+    pub timer_now_ms: u64,
+    /// When `timer_now_ms` was read. A run can start well after the frame that set it.
+    pub timer_clock: Option<web_time::Instant>,
+    /// Window-owned plugins with a requested-open panel, excluding workspace-only activity.
+    pub timer_open_plugins: Option<BTreeSet<String>>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -113,6 +143,8 @@ pub struct AppState {
     pub(crate) link_reads: std::sync::Arc<BTreeSet<u64>>,
     /// Observations at the start of this evaluation, before any source reads or disk checks.
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
+    /// Restrict a panel opening hook to its own panel data.
+    pub(crate) on_show_panel: Option<String>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
     /// Window-owned set of plugins with an open panel or workspace.
@@ -568,7 +600,9 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
+    live.plugin_state.pending_own_undo.clone_from(&computed.plugin_state.pending_own_undo);
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    live.plugin_state.timers.clone_from(&computed.plugin_state.timers);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
@@ -637,7 +671,7 @@ fn resolve_grant_paths(params: &Value, grants: &[(&str, &Path)]) -> std::io::Res
 pub fn command_group(id: &str) -> Option<&'static str> {
     // Whether the run is a preview, and the plugin's own last failure: they read nothing past
     // the plugin itself.
-    if id == "plugin.preview" || id == "plugin.last_failure" {
+    if id == "plugin.preview" || id == "plugin.last_failure" || id == "plugin.undo_own" {
         return None;
     }
     // Closing a design blanks the host session and drops its path, like `doc.new`.
@@ -1173,6 +1207,14 @@ fn run_package(
         let mut scratch = session.scratch();
         panels::register_package(&mut scratch, &package)?;
         scratch.plugin_state.workspace_hook = read_only;
+        scratch.plugin_state.undo_caller =
+            package.manifest.granted_capabilities().iter().any(|c| c.starts_with("undo-own@")).then(|| package.manifest.id.clone());
+        scratch.plugin_state.undo_requested = false;
+        // Settings a run saves beside its own undo wait until the undo is sure.
+        let publish_here = scratch.plugin_state.undo_caller.is_some() && !session.plugin_state.user.defer_user_settings;
+        if publish_here {
+            scratch.plugin_state.defer_user_settings();
+        }
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
         scratch.plugin_state.user.user_storage_caller =
@@ -1201,7 +1243,7 @@ fn run_package(
         let file_folders = approved_file_folders(&approved, &rt.permissions.files, true);
         let host = SolidCraftHost { file_folders, file_read_folders, ..host };
         let event = panels::event_for(&package.manifest, entry, ui_event)?;
-        let (host, result) = match event {
+        let (mut host, result) = match event {
             Some(event) => craft_plugin_wasm::run_ui_event(host, &package.manifest, &package.component, entry, params, &event),
             None => craft_plugin_wasm::run(host, &package.manifest, &package.component, entry, params),
         };
@@ -1210,8 +1252,36 @@ fn run_package(
             Ok(value) => value,
             Err(error) => return Err(messages::with_log(error, host.messages)),
         };
+        let undoes = host.session.plugin_state.undo_requested;
+        if undoes {
+            if changed_by(session, &host.session) {
+                return Err(undo_refused("Undo own step must run without other edits."));
+            }
+            if session.plugin_state.defer_own_undo {
+                if session.plugin_state.pending_own_undo.is_some() {
+                    return Err(undo_refused("Only one own undo may be requested per run."));
+                }
+            } else {
+                check_own_undo(session, &package.manifest.id)?;
+            }
+        }
+        if publish_here {
+            host.session.plugin_state.publish_user_settings()?;
+        }
         session.plugin_state.user.pending_user_settings = host.session.plugin_state.user.pending_user_settings.clone();
-        accept_plugin_session(session, host.session)?;
+        if undoes {
+            if session.plugin_state.defer_own_undo {
+                session.plugin_state.pending_own_undo = Some(package.manifest.id.clone());
+            } else {
+                undo_own(session, &package.manifest.id)?;
+                session.plugin_state.own_undo_applied = true;
+            }
+            session.plugin_state.panels.clone_from(&host.session.plugin_state.panels);
+        } else {
+            accept_plugin_session(session, host.session)?;
+            session.plugin_state.step_owner = Some(package.manifest.id.clone());
+        }
+        // The enclosing invocation owns its caller and request; nested runs must leave them intact.
         Ok(crate::schema::plugin::RunResult {
             result: value,
             forms: host.forms,
@@ -1233,7 +1303,11 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub(crate) use events::merge_panel_timers;
+pub use events::{
+    LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, panel_shown, prune_panel_timers, settle_panel_timers,
+    timer_notifications,
+};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1370,6 +1444,22 @@ fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostE
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
+    fn schedule_timer(&mut self, ms: u64, entry: &str, repeating: bool) -> craft_plugin::Result<()> {
+        let entries = self.form_source.as_ref().map(|(_, entries)| entries.as_slice()).unwrap_or_default();
+        if !entries.iter().any(|e| e.name == entry && e.effect == Effect::Read) {
+            return Err(HostError::InvalidInput { field: "timer.entry".into(), reason: "timers need a declared read entry".into() });
+        }
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::register_timer(session, ms, entry, repeating)
+    }
+
+    fn cancel_timer(&mut self, entry: &str) -> craft_plugin::Result<()> {
+        let session =
+            self.transaction.as_mut().ok_or_else(|| HostError::PermissionDenied { permission: "timer outside a panel invocation".into() })?;
+        events::cancel_timer(session, entry)
+    }
+
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
     }
@@ -1628,6 +1718,7 @@ impl PluginHost for SolidCraftHost {
         }
         self.session.plugin_state.user.pending_user_settings = merged.clone();
         computed.plugin_state.user.pending_user_settings = merged;
+        self.session.plugin_state.undo_requested = computed.plugin_state.undo_requested;
         computed.undo.clear();
         computed.redo.clear();
         // Session::execute(plugin.run) owns the one outer undo step.
@@ -1811,4 +1902,30 @@ pub fn resolve_call(s: &Session, id: &str, params: &Value) -> Result<Option<Valu
 /// schema `tools/list` gives it. Read with the app's authority, whatever the caller's folders.
 pub fn describe_entry(s: &Session, id: &str) -> Result<Option<Value>> {
     tools::describe(s, id)
+}
+
+/// Why a plugin's own undo is refused, in words the window shows: any other error there reads as a
+/// design that changed while the plugin ran.
+pub(crate) fn undo_refused(reason: impl Into<String>) -> EngineError {
+    HostError::CommandFailed { command: "plugin.undo_own".into(), reason: reason.into() }.into()
+}
+
+/// Whether [`undo_own`] may undo now. Asked before anything else of the run is kept.
+pub(crate) fn check_own_undo(session: &Session, plugin: &str) -> Result<()> {
+    if session.active_sketch.is_some()
+        || session.active_sheet_sketch.is_some()
+        || session.undo.last().is_some_and(|step| step.part != session.history_part())
+    {
+        return Err(undo_refused("Close the current editor before undoing a plugin step."));
+    }
+    if session.undo.last().and_then(|step| step.plugin_owner.as_deref()) != Some(plugin) {
+        return Err(undo_refused("Cannot undo: the latest step does not belong to this plugin."));
+    }
+    Ok(())
+}
+
+/// Undo only the newest, authenticated entry's step, without searching older history.
+pub(crate) fn undo_own(session: &mut Session, plugin: &str) -> Result<Value> {
+    check_own_undo(session, plugin)?;
+    session.execute("edit.undo", &json!({}))
 }
