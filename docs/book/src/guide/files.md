@@ -570,7 +570,8 @@ assembly's joints, so the parts move in the simulator as they do in SolidCraft. 
 written as STL files next to the `.urdf`. See [`docs/urdf.md`](https://github.com/tangency-labs/solidcraft/blob/main/docs/urdf.md).
 
 Saves are atomic: a crash at any moment leaves either the old file or the new one, and the
-replaced version is kept as `<file>.bak`. A save keeps the file's permissions, and a design
+replaced version is kept as `<file>.bak`. If the file on disk is empty, or is a `.sc` cut short, for example after
+a power cut, a save over it leaves a good `<file>.bak` as it is. A save keeps the file's permissions, and a design
 opened through a symbolic link (a synced folder linked into a project) is saved into the file the
 link points to, so the link stays. Unsaved changes in every open tab are autosaved to separate
 entries in a recovery folder, and the next launch offers to recover each design. Saving or
@@ -1082,7 +1083,9 @@ its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is loc
 and choose **Unlock**.
 
 **To see an image that is behind a body**, make the body see-through instead: right-click the body,
-open **Modify › Opacity** and choose a percentage.
+open **Modify › Opacity** and choose a percentage. To do it with one key, give the command **Toggle
+See-Through** a key in Preferences → Keyboard Shortcuts: it draws the selected bodies and components
+at 40%, and the next press makes them opaque again.
 
 To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
 enter the real distance between them and click **Calibrate**.

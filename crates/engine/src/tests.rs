@@ -3390,6 +3390,49 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// An edited join that only touches its target says why two bodies remain, as a new one does
+/// (#39880): the ring starts where the plate ends and shares only a circle with it. The notice's
+/// own command makes them one body, and nothing is said then.
+#[test]
+fn an_edited_join_touching_along_an_edge_says_why_two_bodies_remain() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    for radius in [30, 20, 18] {
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": 1, "profiles": [{"point": [25, 0]}], "exact_regions": true, "distance": "2", "direction": "negative", "operation": "new", "body_name": "Cover"}),
+    );
+    let ring = |distance: &str| json!({"sketch": 1, "profiles": [{"point": [19, 0]}], "exact_regions": true, "distance": distance, "operation": "join", "targets": ["Cover"]});
+    let made = run(&mut s, "solid.extrude", ring("5"));
+    let id = made["feature"].as_u64().unwrap();
+    assert_eq!(made["notice"]["contact"], "along_edge", "{made}");
+
+    let redefined = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": ring("4")}));
+    assert_eq!(redefined["notice"], made["notice"], "{redefined}");
+    let edited = run(&mut s, "timeline.edit", json!({"feature": id, "set": {"extent": {"distance": "3"}}}));
+    assert_eq!(edited["notice"], made["notice"], "{edited}");
+    assert_eq!(s.model.state().bodies.len(), 2);
+    // It can still be read later.
+    let read = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    assert_eq!(read["notice"], made["notice"], "{read}");
+
+    // Behind the history marker the edit isn't built, so there is no result to speak of.
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    let unbuilt = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.extrude", "params": ring("4")}));
+    assert!(unbuilt["rolled_back"] == true && unbuilt.get("notice").is_none(), "{unbuilt}");
+    run(&mut s, "timeline.rollback", json!({"position": 3}));
+
+    let action = &made["notice"]["action"];
+    let joined = run(&mut s, action["command"].as_str().unwrap(), action["params"].clone());
+    assert!(joined.get("notice").is_none(), "{joined}");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(run(&mut s, "timeline.inspect", json!({"feature": id})).get("notice").is_none());
+}
+
 /// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
 /// shorter span meet along a line, not at a point; both the join result and `document.inspect`
 /// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact
@@ -3693,6 +3736,7 @@ mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
+mod chamfer_past_a_short_round_saved;
 mod chamfer_post_seam_saved;
 mod chamfer_round_rim_saved;
 mod chamfer_seam_slid_saved;
@@ -7934,6 +7978,31 @@ fn a_picked_cut_face_goes_with_its_section() {
     assert!(e.contains("not saved with the design"), "{e}");
     run(&mut s, "body.rename", json!({"body": "Block", "name": "Plate"}));
     assert!(matches!(&s.selection[..], [Sel::CutFace { body, .. }] if body == "Plate"), "{:?}", s.selection);
+}
+
+/// Moving a slice by its thickness puts the opposite wall at the picked point (#41997).
+#[test]
+fn editing_the_plane_of_a_slice_drops_the_old_cut_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Datum", "base": "XY", "offset": 10}));
+    run(&mut s, "construct.plane.offset", json!({"name": "Other", "base": "YZ", "offset": 10}));
+    run(&mut s, "inspect.section", json!({"plane": "Datum", "follow": true, "slice": 10, "save": "Slice"}));
+    run(&mut s, "select.set", json!({"items": [{"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 15]}]}));
+    let picked = s.selection[0].clone();
+    assert!(s.cut_face(&picked).unwrap().plane.normal().z > 0.0);
+
+    let edit = |s: &mut Session, feature: &str| {
+        let commands = [("timeline.edit".to_string(), json!({"feature": feature, "set": {"plane": {"distance": "20"}}}))];
+        let prepared = s.scratch().compute_commands(&commands, None).unwrap();
+        s.accept_commands(prepared).unwrap();
+    };
+    edit(&mut s, "Other");
+    assert_eq!(s.selection.as_slice(), std::slice::from_ref(&picked), "the section stayed put");
+    edit(&mut s, "Datum");
+    assert_eq!(s.section[0].origin.z, 20.0);
+    assert!(s.cut_face(&picked).unwrap().plane.normal().z < 0.0, "the lower wall now passes through the same point");
+    assert!(s.selection.is_empty(), "the lower wall must not inherit the selection");
 }
 
 /// A cut face described for the chat stands for the cut of that plane alone (#6620): it is gone
@@ -19531,6 +19600,125 @@ fn a_run_of_deferred_edits_evaluates_the_design_once() {
     s.set_defer_edit_refreshes(false);
     run(&mut s, "select.clear", json!({}));
     assert!((s.model.state().body("A").unwrap().mesh().bounds().max.z - 15.0).abs() < 1e-9);
+}
+
+/// Sketches `First` and `Second` on XY, each a free 40 × 30 outline from (0, 0) and from (100, 0),
+/// extruded 10: 24000 mm³.
+fn two_free_plates() -> Session {
+    let mut s = Session::default();
+    for (name, x) in [("First", 0), ("Second", 100)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[x, 0], [x + 40, 0], [x + 40, 30], [x, 30]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 10, "operation": "new"}));
+    }
+    s
+}
+
+/// #39688: a run of moves of sketch points left to the last of them evaluates the design once, two
+/// moves in one sketch included. Each move stays an undo step of its own, and any other command
+/// evaluates what a move left first.
+#[test]
+fn a_run_of_deferred_sketch_moves_evaluates_the_design_once() {
+    let mut s = two_free_plates();
+    assert!(rel(volume(&mut s), 24000.0) < 1e-9);
+    // A corner moved by d along a side widens the outline by a triangle on the 30 (or 40) mm side.
+    let moves = [("First", [40, 30], [50, 30], 1500.0), ("First", [50, 30], [60, 30], 1500.0), ("Second", [140, 30], [140, 40], 2000.0)];
+    let (evaluations, undo) = (s.evaluation_count(), s.undo.len());
+    for (i, (sketch, near, to, _)) in moves.iter().enumerate() {
+        let last = i + 1 == moves.len();
+        s.set_defer_edit_refreshes(!last);
+        let r = run(&mut s, "sketch.move_points", json!({"sketch": sketch, "moves": [{"near": near, "to": to}]}));
+        s.set_defer_edit_refreshes(false);
+        assert_eq!(r["moved"][0]["reached"], true, "{r}");
+        assert_eq!(s.evaluation_count() - evaluations, usize::from(last), "after move {i}");
+    }
+    assert_eq!(s.undo.len(), undo + moves.len());
+    let mut want = 24000.0 + moves.iter().map(|m| m.3).sum::<f64>();
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+    for m in moves.iter().rev() {
+        run(&mut s, "edit.undo", json!({}));
+        want -= m.3;
+        assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+    }
+    // Left for later, then read by another command.
+    s.set_defer_edit_refreshes(true);
+    run(&mut s, "sketch.move_points", json!({"sketch": "First", "moves": [{"near": [40, 30], "to": [50, 30]}]}));
+    s.set_defer_edit_refreshes(false);
+    assert!(rel(volume(&mut s), 25500.0) < 1e-9, "{}", volume(&mut s));
+}
+
+/// #39688: moves evaluated ahead on a copy are evaluated one by one, for a session that runs them so,
+/// unless they are asked for together: then only the design after the last is there.
+#[test]
+fn sketch_moves_evaluated_ahead_are_those_the_session_runs() {
+    let step = |near: [i32; 2], to: [i32; 2]| ("sketch.move_points".to_string(), json!({"sketch": "First", "moves": [{"near": near, "to": to}]}));
+    let commands = vec![step([40, 30], [50, 30]), step([50, 30], [60, 30])];
+    for together in [false, true] {
+        let mut s = two_free_plates();
+        let ahead = s.ahead().with_moves_together(together);
+        let kept = ahead.kept();
+        ahead.evaluate(&commands).unwrap();
+        s.model.keep(Some(kept));
+        run(&mut s, "sketch.move_points", commands[0].1.clone());
+        s.model.keep(None);
+        assert_eq!(s.model.last_recomputed == 0, !together, "together {together}: {} built again", s.model.last_recomputed);
+        assert!(rel(volume(&mut s), 25500.0) < 1e-9, "{}", volume(&mut s));
+    }
+}
+
+/// #39688: a move in a sketch that reads what an earlier move of its run changed, through a link or
+/// a driven dimension's value, starts from the design with that move, as one by one.
+#[test]
+fn a_deferred_sketch_move_reads_the_design_after_the_moves_before_it() {
+    let line = |s: &Session, sketch: u64, id: &str| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        let at = |end: &str| sk.point(sk.resolve_point(&format!("{id}.{end}")).unwrap()).unwrap();
+        (at("start"), at("end"))
+    };
+    let mut replies = Vec::new();
+    for deferred in [false, true] {
+        // `Reader` projects the guide line of `Guide`, which moves from x = 10 to x = 20.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Guide"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -30], [10, 30]], "ids": ["guide"], "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        let reader = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Reader"}))["sketch"].as_u64().unwrap();
+        let projected = run(&mut s, "sketch.project", json!({"refs": [{"sketch": "Guide", "curve": "guide"}]}))["links"][0]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.line", json!({"points": [[50, 0], [60, 0]], "ids": ["free"], "connect": false}));
+        run(&mut s, "sketch.finish", json!({}));
+        s.set_defer_edit_refreshes(deferred);
+        let guide = json!([{"point": "guide.start", "to": [20, -30]}, {"point": "guide.end", "to": [20, 30]}]);
+        run(&mut s, "sketch.move_points", json!({"sketch": "Guide", "moves": guide}));
+        s.set_defer_edit_refreshes(false);
+        // `near` finds the projected end only where the guide's move put it.
+        let near = json!([{"near": [20, 30], "to": [20, 30]}, {"point": "free.end", "to": [60, 5]}]);
+        run(&mut s, "sketch.move_points", json!({"sketch": "Reader", "moves": near}));
+        let (a, b) = line(&s, reader, &projected);
+        assert!((a.x - 20.0).abs() < 1e-9 && (b.x - 20.0).abs() < 1e-9, "deferred {deferred}: {a:?} {b:?}");
+
+        // `Follower`'s line is as long as the driven dimension `gauge`, which goes from 10 to 30.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Gauge"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]], "ids": ["measured"], "connect": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["measured"], "driven": true, "name": "gauge"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let follower = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Follower"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 80], [10, 80]], "ids": ["follows"], "connect": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["follows"], "value": "gauge"}));
+        run(&mut s, "sketch.finish", json!({}));
+        s.set_defer_edit_refreshes(deferred);
+        run(&mut s, "sketch.move_points", json!({"sketch": "Gauge", "moves": [{"point": "measured.end", "to": [30, 50]}]}));
+        s.set_defer_edit_refreshes(false);
+        replies.push(run(&mut s, "sketch.move_points", json!({"sketch": "Follower", "moves": [{"point": "follows.start", "to": [0, 81]}]})));
+        let (a, b) = line(&s, follower, "follows");
+        assert!((a.dist(b) - 30.0).abs() < 1e-6, "deferred {deferred}: {a:?} {b:?}");
+    }
+    // Solved for the gauge's new value, not its old one: the point ends where it does one by one.
+    assert_eq!(replies[0], replies[1]);
 }
 
 /// A hole's `direction: null` in a run of deferred edits (#26506) looks for the face at its

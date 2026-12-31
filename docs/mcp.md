@@ -904,7 +904,7 @@ comparison by hand. The server reads the design before and after the command (`i
 An added body has `name`, `closed`, `volume_mm3`, `area_mm2`, `faces`, `edges` and `bbox`; a changed
 body has its `name` and only the figures that moved, each with its new value and its change
 (`volume_mm3` and `volume_change_mm3`, `area_mm2` and `area_change_mm2`, `faces` and `faces_change`,
-`edges` and `edges_change`, the new `bbox`, `closed`). A body that could not be measured has its
+`edges` and `edges_change`, the new `center_of_mass` and `bbox`, `closed`). A body that could not be measured has its
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
@@ -1053,6 +1053,14 @@ a suppressed feature in the copy, `true` leaves one out.
 
 Apply the selected values separately with `parameters.change {changes}`, and features with
 `timeline.suppress`, if you intend to edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
+
+To export a choice, add `"export": {"variant": "Wider", "paths": ["/output/wide.stl", "/output/wide.3mf"]}`
+to the command parameters. Supply either path by itself for just that format. Both exports
+use the same evaluated copy. If you already compared the candidates, send just the selected
+variant in `variants` for the export call. Use absolute paths in the MCP server's allowed folders, as with
+`file.export`. The selected result's `export.files` reports each file's size or error.
+One failed write does not undo another file that was written. A failed rebuild is never
+exported.
 
 ### Body labels in screenshots
 

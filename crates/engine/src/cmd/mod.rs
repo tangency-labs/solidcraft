@@ -130,6 +130,7 @@ mod drawing_table;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
+mod edge_profile;
 mod edit;
 pub use edit::convert_blend_refusal;
 pub use mesh::SECTION_STACK_END;
@@ -308,6 +309,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
+pub(crate) use open_on_kernel::opened_from_text;
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use section::BOX_SPACE_MM;
@@ -332,6 +334,7 @@ pub use sketch_construction::ConstructionLine;
 pub use sketch_construction::construction_line_choice;
 pub use sketch_construction::construction_line_mode;
 pub use sketch_construction::construction_line_solutions;
+pub use sketch_construction::construction_line_takes_bounds;
 pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::arc_start_toward;
@@ -422,6 +425,7 @@ mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
+mod open_on_kernel;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
@@ -445,6 +449,7 @@ pub mod scale_size;
 pub(crate) mod scan_align;
 mod script;
 mod section;
+mod section_curves;
 mod selection;
 pub mod settings;
 mod shaft_spline;
@@ -1137,6 +1142,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
+    v.extend(section_curves::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
     v.extend(joints::COMMANDS.iter());
     v.extend(joints::constraint::COMMANDS.iter());

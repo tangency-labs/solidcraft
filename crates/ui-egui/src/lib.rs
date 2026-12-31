@@ -85,6 +85,7 @@ pub mod dialogs_appearance;
 pub mod dialogs_assembly;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
+pub mod dialogs_clash;
 pub mod dialogs_combine;
 pub mod dialogs_constrain;
 pub mod dialogs_coupling;
@@ -494,6 +495,7 @@ mod sketch_drag_ui_tests;
 #[cfg(test)]
 mod sketch_edit_tests;
 mod sketch_families;
+mod sketch_freedom;
 mod sketch_group_canvas;
 mod sketch_group_tree;
 #[cfg(test)]
@@ -3230,7 +3232,7 @@ impl SolveApp {
                             self.set_status(error, true);
                         } else {
                             // Kept for the next new sketch, as the Sketch Palette's own box is.
-                            self.preferences.sketch_grid_hidden = !on;
+                            prefs::remember_send_choice(self, |p| p.sketch_grid_hidden = !on);
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
@@ -3962,6 +3964,10 @@ impl SolveApp {
         }
         if id == "browser.opacity" {
             opacity_menu::ask_for_selection(self);
+            return;
+        }
+        if id == "browser.see_through" {
+            opacity_menu::toggle_see_through(self);
             return;
         }
         // Swap Shown and Hidden judges the Origin by what the view shows, which the Origin
@@ -4705,11 +4711,15 @@ impl SolveApp {
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+            let open = self.session.doc.sketch(sketch).ok();
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    // A point kept from a sketch finished before names that sketch, not this one.
+                    // A point kept from a sketch finished before names that sketch, not this one,
+                    // unless this one has a point of that whole id.
                     let id = id.as_str();
-                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    let own = open.is_some_and(|open| open.resolve_point(id).is_some());
+                    let named = solidcraft_engine::Sel::point_sketch(id).filter(|_| !own);
+                    let (sketch, id) = named.unwrap_or((sketch, id));
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
@@ -7450,12 +7460,14 @@ impl SolveApp {
         plugin_panels::prepare(self, ui.ctx());
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
-        value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
+        let set = &self.preferences;
+        value_step::configure(ui.ctx(), set.step_values, set.wheel_steps_values(), set.wheel_focused_only);
         value_step::set_fine_key(ui.ctx(), self.preferences.fine_step_key);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
-            self.preferences.value_box_dock = canvas::BarDock::pref(dock).to_owned();
+            let dock = canvas::BarDock::pref(dock);
+            prefs::remember_send_choice(self, |p| dock.clone_into(&mut p.value_box_dock));
         }
         canvas::set_box_dock(ui.ctx(), canvas::BarDock::from_pref(&self.preferences.value_box_dock));
         // #9841: dialog buttons answer their first letter only when the preference says so;

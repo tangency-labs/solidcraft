@@ -701,6 +701,59 @@ fn command_dialog_remembers_option_fields() {
 }
 
 #[test]
+fn fillet_and_chamfer_dialogs_remember_their_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    let knots = json!([0.0, 0.0, 0.0, 0.0, 0.3, 1.0, 1.0, 1.0, 1.0]);
+    let mut fillet = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    for (key, value) in [("type", json!("spline")), ("radii", json!(["2 mm", "3 mm", "4 mm", "5 mm"])), ("knots", knots.clone())] {
+        fillet.extra.insert(key.into(), value);
+    }
+    fillet.extra.insert("turn".into(), json!("swept"));
+    fillet.extra.insert("overflow".into(), json!("roll_past"));
+    remember(&mut h.app, &fillet);
+    let mut recalled = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    assert_eq!(spline_radii(&mut recalled.extra, "1 mm"), ["2 mm", "3 mm", "4 mm", "5 mm"], "the spline's own radii");
+    assert_eq!(recalled.extra.get("knots"), Some(&knots));
+    assert_eq!(recalled.extra.get("turn"), Some(&json!("swept")));
+    assert_eq!(recalled.extra.get("overflow"), Some(&json!("roll_past")));
+
+    let mut chamfer = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    chamfer.extra.insert("corner".into(), json!("chamfer"));
+    remember(&mut h.app, &chamfer);
+    let recalled = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    assert_eq!(recalled.extra.get("corner"), Some(&json!("chamfer")));
+}
+
+/// Editing a saved fillet or chamfer shows that feature's own options, not the ones last applied.
+#[test]
+fn editing_a_fillet_or_chamfer_does_not_take_remembered_options() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = true;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.run("solid.chamfer", json!({"edges": [[20, 0, 20]], "distance": 2})).unwrap();
+    let mitre = h.app.session.doc.features.last().unwrap().id;
+    h.app.run("solid.fillet", json!({"edges": [[20, 30, 20]], "radius": 2})).unwrap();
+    let plain = h.app.session.doc.features.last().unwrap().id;
+
+    let mut chamfer = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+    chamfer.extra.insert("corner".into(), json!("chamfer"));
+    remember(&mut h.app, &chamfer);
+    let edit = for_feature(&h.app, mitre, None).unwrap();
+    assert_eq!(edit.extra.get("corner"), None, "the saved chamfer is a mitre");
+
+    let mut fillet = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+    for (key, value) in [("type", json!("variable")), ("radius2", json!("5 mm")), ("fit", json!("reduce")), ("turn", json!("swept"))] {
+        fillet.extra.insert(key.into(), value);
+    }
+    remember(&mut h.app, &fillet);
+    let edit = for_feature(&h.app, plain, None).unwrap();
+    for key in ["type", "radius2", "fit", "turn"] {
+        assert_eq!(edit.extra.get(key), None, "{key}: the saved fillet is a plain one");
+    }
+}
+
+#[test]
 fn thread_recall_drops_a_remembered_suggestion_but_keeps_an_authored_size() {
     let mut h = Harness::new();
     h.app.preferences.remember_dialog_values = true;
@@ -1520,6 +1573,68 @@ fn mirror_cut_keeps_the_draft_plane_and_picked_body() {
         assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 2.0)).unwrap(), solidcraft_engine::kernel::PointClass::Inside);
         assert_eq!(solid.classify_point(Vec3::new(x, -3.0, 8.0)).unwrap(), solidcraft_engine::kernel::PointClass::Outside);
     }
+}
+
+/// Moving the plate puts its preview through the assembly scene. Only a current Join
+/// through the plate offers the slot, and the result stays in the moved occurrence.
+#[test]
+fn mirror_cut_follows_the_plane_on_a_moved_plate() {
+    use solidcraft_engine::kernel::PointClass;
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Carrier","grounded":false})).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":10,"height":5,"corner":[-40,20,0],"body_name":"Spare"})).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":20,"height":5,"corner":[-40,-10,0],"body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":8,"width":6,"height":7,"corner":[-28,-3,-1],"operation":"cut","name":"Slot"})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":part["occurrence"],"translate":[5,30,0]})).unwrap();
+    h.app.run("component.activate", json!({"component":part["component"],"occurrence":part["occurrence"]})).unwrap();
+    let middle = Sel::Plane { name: "YZ".into(), feature: None };
+    let plate = Sel::Body { name: "Plate".into() };
+    h.app.session.selection = vec![plate.clone(), middle.clone()];
+    h.app.start("solid.mirror");
+    h.frames_after_preview(8);
+    let button = json!({"handle":"dialog:action:mirror_cut"});
+    assert!(h.at(&button).is_ok());
+    let commands = |h: &Harness| preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let join = commands(&h);
+    let revision = h.app.session.revision;
+    assert!(h.app.preview.evaluated_for(&join, revision + 1).is_none());
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Spare".into() }];
+    assert!(h.app.preview.evaluated_for(&commands(&h), revision).is_none());
+    h.frames_after_preview(8);
+    assert!(h.at(&button).is_err(), "the slot belongs to Plate");
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![plate];
+    h.frames_after_preview(8);
+    assert!(h.at(&button).is_ok());
+    let side = face_sel(&h.app.session, Vec3::new(45.0, 30.0, 2.5)).unwrap();
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![side];
+    assert!(h.app.preview.evaluated_for(&commands(&h), revision).is_none(), "the previous plane no longer matches");
+    h.frames_after_preview(8);
+    assert_eq!(commands(&h)[0].1["combine"], true, "touching sets Join");
+    assert!(h.at(&button).is_err(), "touching cannot fill the slot");
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![middle];
+    h.frames_after_preview(8);
+    h.step(&json!({"click":{"handle":"dialog:Operation:New Body"}})).unwrap();
+    h.frames_after_preview(5);
+    assert!(h.at(&button).is_err());
+    h.step(&json!({"click":{"handle":"dialog:Operation:Join"}})).unwrap();
+    h.frames_after_preview(5);
+    h.step(&json!({"click":button})).unwrap();
+    h.frames_after_preview(5);
+    let params = &commands(&h)[0].1;
+    assert_eq!(params["plane"], join[0].1["plane"]);
+    assert_eq!(params["features"], json!(["Slot"]));
+    assert_eq!(params["participants"], json!(["Plate"]));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.step(&json!({"until":{"dialog":null}})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let plate = &world.body("Plate").unwrap().body;
+    let at = |x| plate.classify_point(Vec3::new(x, 30.0, 2.5)).unwrap();
+    assert_eq!(at(0.0), PointClass::Inside);
+    // The slot moved from x = -24 to -19. Its copy is at +19 about world YZ.
+    assert_eq!(at(-19.0), PointClass::Outside);
+    assert_eq!(at(19.0), PointClass::Outside);
+    assert_eq!(at(29.0), PointClass::Inside, "the component's own YZ would put the slot here");
 }
 
 /// A construction plane picked for Mirror goes to the command by its feature id, and the mirror
@@ -5906,6 +6021,60 @@ fn a_round_face_picked_as_an_axis_where_two_faces_touch_is_the_clicked_face() {
     let centre = (bounds.min + bounds.max) * 0.5;
     assert!((centre.x - 10.0).abs() < 1e-6 && centre.y.abs() < 1e-6, "turned about the second cylinder's axis: {centre:?}");
     assert_eq!(axis["name"], json!(name), "the axis names the clicked face: {axis}");
+}
+
+/// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, and
+/// a Rib and a Coil along that side's bottom edge, picked at x = 40. Once the right corner moves up by 3, each is
+/// where it is in a plate drawn so from the start: along the sloped piece, not along the straight one.
+#[test]
+fn a_rib_and_a_coil_along_an_edge_of_a_merged_side_stay_on_the_piece_picked() {
+    let made = |corner: f64, command: &str| {
+        let mut h = Harness::new();
+        let joint = -44.000000038;
+        let outline = json!([[45, corner], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+        h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+        h.app.run("sketch.line", json!({"points":outline,"closed":true})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,joint],[10,24]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch":"S","profiles":"all","distance":6,"operation":"new","body_name":"Plate"})).unwrap();
+        let across = json!({"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]});
+        let sketch = h.app.run("sketch.create", json!({"plane":across,"name":"R"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[50,0],[60,0]],"ids":["r1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let point = Vec3::new(40.0, -44.0 + (corner + 44.0) * 30.0 / 35.0, 0.0);
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let (index, _) = state.body("Plate").unwrap().body.nearest_edge(point, 1e-3).unwrap().unwrap();
+        let mut d = Dialog::for_command(&h.app, command).unwrap();
+        if let Kind::Rib { direction, depth, new_body, .. } = &mut d.kind {
+            (*direction, *depth, *new_body) = (2, "5 mm".into(), true);
+            d.inputs[0].items = vec![Sel::SketchCurve { id: "r1".into(), sketch: Some(sketch) }];
+            // The form adds this row once the direction is an axis or edge.
+            d.inputs.push(SelInput::new("Direction", AXES | EDGES, false));
+        }
+        d.inputs[1].items = vec![Sel::Edge { body: "Plate".into(), index, point }];
+        let (command, mut params) = apply_commands(&h.app, &d).unwrap().remove(0);
+        if command == "solid.coil" {
+            for (key, value) in [("diameter", 40), ("section_size", 2), ("pitch", 8), ("revolutions", 2)] {
+                params[key] = json!(value);
+            }
+        }
+        params["body_name"] = json!("New");
+        h.app.run(&command, params).unwrap();
+        h
+    };
+    let bounds = |h: &Harness| {
+        let bounds = h.app.session.model.state().body("New").unwrap().body.exact_bounds().unwrap();
+        (bounds.min, bounds.max)
+    };
+    let apart = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0 - b.0).len().max((a.1 - b.1).len());
+    for command in ["solid.rib", "solid.coil"] {
+        let mut h = made(-44.0, command);
+        let before = bounds(&h);
+        h.app.run("sketch.move_point", json!({"sketch":"S","point":"l1.start","to":[45,-41]})).unwrap();
+        let (now, want) = (bounds(&h), bounds(&made(-41.0, command)));
+        assert!(apart(now, want) < 1e-3, "{command}: {now:?} against {want:?}");
+        assert!(apart(now, before) > 0.1, "{command}: it follows the piece that turned");
+    }
 }
 
 #[test]
