@@ -79,6 +79,7 @@ fn match_surface(s: &mut Session, p: &Value) -> Result<Value> {
             order,
             turned_side: true,
             keep_other_faces: keep_other_faces(p, cmd)?,
+            steady_crowns: true,
         },
     )
 }
@@ -533,6 +534,8 @@ mod tests {
         params.as_object_mut().unwrap().remove("type");
         // No parameter: an edit keeps the side the match has (#42459).
         params.as_object_mut().unwrap().remove("turned_side");
+        // Nor is this one: an edit keeps the shape the match has (#45142).
+        params.as_object_mut().unwrap().remove("steady_crowns");
         params
     }
 
@@ -1030,6 +1033,89 @@ mod tests {
             json!({"feature": "Matched", "command": "surface.match", "params": {"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g2"}}),
         );
         assert!(!side(&s));
+    }
+
+    /// #45142: a match on a flat face gets the same shape in every place, so its component's features
+    /// can go to one that stands elsewhere, wherever theirs was moved, and the surface stays where it was.
+    /// A leaning sheet from (14, 14) up to (0, 20) is matched to a level one there.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_on_a_flat_face_goes_to_a_component_elsewhere() {
+        for by in [[0, 0, 7], [50, 0, 7], [50, 0, 0], [0, 10, 0]] {
+            for order in ["g1", "g2", "g3"] {
+                let mut s = leaning_match(order);
+                run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": by, "space": "world"}));
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let shown = |s: &mut Session| {
+                    let r = run(s, "inspect.measure", json!({"bodies": ["Cap"]}));
+                    (r["bodies"][0]["area_mm2"].as_f64().unwrap(), r["bodies"][0]["bbox"].clone())
+                };
+                let before = shown(&mut s);
+                let features = ["Section", "SurfaceExtrude1", "Two", "SurfaceExtrude2", "Match1"];
+                run(&mut s, "component.move_features", json!({"features": features, "component": "root"}));
+                let after = shown(&mut s);
+                assert!((before.0 - after.0).abs() < 1e-9 * before.0, "{by:?}, {order}: {before:?}, now {after:?}");
+                for end in ["min", "max"] {
+                    for k in 0..3 {
+                        let [was, is] = [&before.1, &after.1].map(|b| b[end][k].as_f64().unwrap());
+                        assert!((was - is).abs() < 1e-6, "{by:?}, {order}: {before:?}, now {after:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// #45142: a match saved before `steady_crowns` has no mark, and keeps the shape rounding chose
+    /// for it: opened, pasted and edited it gets none, as a new match does.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_match_saved_without_steady_crowns_gets_none_when_edited() {
+        let marks = |s: &Session| -> Vec<bool> {
+            let of = |f: &solidcraft_doc::Feature| match f.kind {
+                FeatureKind::SurfaceMatch { steady_crowns, .. } => Some(steady_crowns),
+                _ => None,
+            };
+            s.doc.features.iter().filter_map(of).collect()
+        };
+        let mut s = leaning_match("g1");
+        assert_eq!(marks(&s), [true], "a new match");
+        press_ok(&mut s, "Match1", "g2");
+        assert_eq!(marks(&s), [true], "a new match, edited");
+
+        let mut old = (*s.doc).clone();
+        for f in &mut old.features {
+            if let FeatureKind::SurfaceMatch { steady_crowns, .. } = &mut f.kind {
+                *steady_crowns = false;
+            }
+        }
+        let json = old.to_json();
+        assert!(!json.contains("steady_crowns"), "off, the mark is not in the file");
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+        assert_eq!(marks(&s), [false], "opened");
+        press_ok(&mut s, "Match1", "g1");
+        assert_eq!(marks(&s), [false], "OK pressed");
+        run(&mut s, "timeline.edit", json!({"feature": "Match1", "set": {"order": "g3"}}));
+        assert_eq!(marks(&s), [false], "edited");
+        let all: Vec<String> = s.doc.features.iter().map(|f| f.name.to_string()).collect();
+        run(&mut s, "timeline.copy", json!({"features": all}));
+        run(&mut s, "timeline.paste", json!({"translate": [0, 200, 0]}));
+        assert_eq!(marks(&s), [false, false], "pasted");
+    }
+
+    /// The component `Part` with two open sheets extruded by 30 mm along Y, `Cap` from (14, 14) in XZ
+    /// up to (0, 20) and `Next` from there level to (-15, 20), and `Cap` matched to `Next` at `order`.
+    #[cfg(feature = "solidcore")]
+    fn leaning_match(order: &str) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "activate": true, "grounded": false}));
+        for (sketch, ends, body) in [("Section", [[14, 14], [20, 0]], "Cap"), ("Two", [[20, 0], [20, -15]], "Next")] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": sketch}));
+            run(&mut s, "sketch.line", json!({"points": ends}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": sketch, "curves": ["l1"], "distance": 30, "body_name": body}));
+        }
+        run(&mut s, "surface.match", json!({"body": "Cap", "target": "Next", "edges": [[0, 15, 20]], "order": order}));
+        s
     }
 
     /// The message's way on for a sheet of one trimmed face.

@@ -1120,6 +1120,7 @@ pub fn profile_curve_point(_pieces: &[Seg2], _fraction: f64) -> Result<Vec2> {
 /// `[body, target]`: the face is the body's face, modified; its edges are new. With it comes a
 /// warning naming a trim at the kept side it could not keep. The body's other faces stay with
 /// `keep_others`; without, the rebuilt face is alone.
+/// `steady_crowns` takes the plainest of the shapes equally near the original.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1131,6 +1132,7 @@ pub fn match_surface(
     _order: Continuity,
     _turned_side: bool,
     _keep_others: bool,
+    _steady_crowns: bool,
 ) -> Result<(Body, Option<String>)> {
     refused("match surface")
 }

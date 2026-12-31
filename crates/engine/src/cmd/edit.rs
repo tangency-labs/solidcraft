@@ -6213,10 +6213,16 @@ fn keep_rebuild_directions(before: &FeatureKind, after: &mut FeatureKind) {
 }
 
 /// A Match Surface saved before it took the side of a turned target (`turned_side`, #42459) goes
-/// on facing as it did, whatever a redefine changes: the steps after it were made on that side.
+/// on facing as it did, whatever a redefine changes: the steps after it were made on that side. So
+/// does one saved before it took the plainest of equally near shapes (`steady_crowns`, #45142).
 fn keep_match_side(before: &FeatureKind, after: &mut FeatureKind) {
-    if let (FeatureKind::SurfaceMatch { turned_side: was, .. }, FeatureKind::SurfaceMatch { turned_side, .. }) = (before, after) {
-        *turned_side = *was;
+    if let (
+        FeatureKind::SurfaceMatch { turned_side: side, steady_crowns: steady, .. },
+        FeatureKind::SurfaceMatch { turned_side, steady_crowns, .. },
+    ) = (before, after)
+    {
+        *turned_side = *side;
+        *steady_crowns = *steady;
     }
 }
 

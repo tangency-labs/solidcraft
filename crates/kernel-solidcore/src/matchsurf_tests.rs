@@ -34,7 +34,7 @@ fn circ(a: f64) -> Vec3 {
 /// carries is kept, or the match is refused. The cases that warn call
 /// [`match_surface_with_warning`] itself.
 fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
-    match_surface_with_warning(body, faces, target, target_pick, order, true, true).map(|(made, warning)| {
+    match_surface_with_warning(body, faces, target, target_pick, order, true, true, true).map(|(made, warning)| {
         assert!(warning.is_none(), "no trim is lost: {warning:?}");
         made
     })
@@ -158,7 +158,7 @@ fn a_match_takes_the_sense_of_a_turned_target() {
         assert!(dot > 0.99, "the rebuilt face turns with its target: {dot}");
     }
     // A match saved before keeps the side of the target's surface, turned over or not.
-    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false, true).unwrap();
+    let (made, _) = match_surface_with_warning(&sheet, &pick, &turned, &picks, Continuity::G1, false, true, true).unwrap();
     let dot = facing(&made).dot(facing(&wall));
     assert!(dot > 0.99, "a saved match rebuilds as it was: {dot}");
 }
@@ -252,26 +252,27 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
 }
 
+/// The flat sheet between the lines `p00`-`p01` and `p10`-`p11`.
+fn planar_sheet(p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3) -> Body {
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for i in 0..5 {
+        let t = i as f64 / 4.0;
+        let pa = p00 + (p01 - p00) * t;
+        let pb = p10 + (p11 - p10) * t;
+        let dir = (pb - pa).normalized().unwrap();
+        a.push(Frame { p: pa, leave: dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+        b.push(Frame { p: pb, leave: dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+    }
+    bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
+}
+
 /// Regression test for #34799: a target edge parallel to Y crossing over a 20x20 XY plate must
 /// move the aligned X side (`x = 20` when `x = 12`, `x = 0` when `x = 6`) rather than a
 /// perpendicular Y side that happens to cross under the target, and must refuse when the target
 /// sits midway between the two opposite sides (`x = 10`).
 #[test]
 fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint() {
-    let planar_sheet = |p00: Vec3, p10: Vec3, p01: Vec3, p11: Vec3| -> Body {
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        for i in 0..5 {
-            let t = i as f64 / 4.0;
-            let pa = p00 + (p01 - p00) * t;
-            let pb = p10 + (p11 - p10) * t;
-            let dir = (pb - pa).normalized().unwrap();
-            a.push(Frame { p: pa, leave: dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
-            b.push(Frame { p: pb, leave: dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
-        }
-        bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
-    };
-
     let plate = planar_sheet(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0), Vec3::new(20.0, 20.0, 0.0));
     let target_at = |x: f64| planar_sheet(Vec3::new(x, -5.0, 3.0), Vec3::new(x, -5.0, 13.0), Vec3::new(x, 25.0, 3.0), Vec3::new(x, 25.0, 13.0));
 
@@ -1220,7 +1221,8 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true, true).unwrap();
+    let (made, warning) =
+        match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a moving side: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1234,7 +1236,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
-    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a turned slope: {warning}");
     assert!(
@@ -1314,7 +1316,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true, true).unwrap();
+    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1, true, true, true).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("bite and taper: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1484,7 +1486,7 @@ fn a_closed_wall_is_matched_straight_wherever_the_two_rims_start() {
                 for order in [Continuity::G1, Continuity::G2] {
                     let case = format!("{name}, target from {degrees} back {back}, {order:?}");
                     let (made, warning) =
-                        match_surface_with_warning(body, &[on], &target, &[rim], order, true, true).unwrap_or_else(|e| panic!("{case}: {e}"));
+                        match_surface_with_warning(body, &[on], &target, &[rim], order, true, true, true).unwrap_or_else(|e| panic!("{case}: {e}"));
                     assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
                     let (area, lean) = (the_area(&made), worst_lean(&made, rebuilt_face(&made, body, on)));
                     assert!((area - expected).abs() < 0.1, "{case}: {area} mm², not {expected}");
@@ -1512,7 +1514,7 @@ fn a_closed_wall_built_closer_to_its_floor_is_straight_and_still_sewn() {
         let (stitched, cup) = &cups[i];
         let case = format!("{stitched}, target from {degrees} back {back}");
         let target = elliptical_wall(degrees.to_radians(), back, 25.0, 40.0);
-        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, true, keep_others).unwrap();
+        let matched = |keep_others: bool| match_surface_with_warning(cup, &[on], &target, &[rim], Continuity::G1, true, keep_others, true).unwrap();
         let (made, warning) = matched(true);
         assert!(only_turned(warning.as_deref()), "{case}: {warning:?}");
         assert_eq!(made.face_count(), 2, "{case}");
@@ -1554,6 +1556,56 @@ fn a_round_wall_is_matched_to_a_solids_rim_wherever_it_starts() {
             let (area, lean) = (the_area(&made), worst_lean(&made, 0));
             assert!((area - expected).abs() < 0.01, "the solid turned {degrees}, {order:?}: {area} mm², not {expected}");
             assert!(lean < 0.01, "the solid turned {degrees}, {order:?}: a section leans {lean} mm");
+        }
+    }
+}
+
+/// A flat sheet is matched the same wherever it stands (#45142). It rises 6 over 14 from its kept side at
+/// (14, 14) to (0, 20), where the target goes on level. On a flat sheet every crown of the kept side
+/// is equally near it, and the rounding of the distances, another in each place, used to choose one.
+///
+/// A G1 section is a cubic over the chord c = (14, -6), |c| = √232. A side with the crown k has its
+/// inner control point |c| (1 + k) / 9 along the way it leaves. At the kept side the plainest crown
+/// is 0: c / 9 back from (14, 14). At the seam only the inner point, level with the target, is off the
+/// sheet, so the least crown keeps it nearest, -0.5: |c| / 18 along x. The middle of the section is
+/// (P0 + 3 P1 + 3 P2 + P3) / 8.
+#[test]
+fn a_flat_sheet_matched_elsewhere_gets_the_same_shape() {
+    let made_at = |by: Vec3, order: Continuity| {
+        let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z) + by;
+        let sheet = planar_sheet(v(14.0, 0.0, 14.0), v(0.0, 0.0, 20.0), v(14.0, 30.0, 14.0), v(0.0, 30.0, 20.0));
+        let target = planar_sheet(v(0.0, 0.0, 20.0), v(-15.0, 0.0, 20.0), v(0.0, 30.0, 20.0), v(-15.0, 30.0, 20.0));
+        match_surface(&sheet, &[v(7.0, 15.0, 17.0)], &target, &[v(0.0, 15.0, 20.0)], order).unwrap()
+    };
+    let points = |body: &Body, by: Vec3| -> Vec<Vec3> {
+        let patch = Patch::of(body.record(), 0).unwrap();
+        let [(u0, u1), (v0, v1)] = patch.ranges;
+        let at = |i: usize, j: usize| patch.surface.point([u0 + (u1 - u0) * i as f64 / 4.0, v0 + (v1 - v0) * j as f64 / 8.0]).unwrap() - by;
+        (0..=4).flat_map(|i| (0..=8).map(move |j| (i, j))).map(|(i, j)| at(i, j)).collect()
+    };
+    let places = [
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, 7.0),
+        Vec3::new(0.0, 0.0, -3.0),
+        Vec3::new(50.0, 0.0, 0.0),
+        Vec3::new(50.0, 0.0, 7.0),
+        Vec3::new(13.0, 0.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec3::new(-310.7, 42.3, 95.1),
+    ];
+    for order in [Continuity::G1, Continuity::G2, Continuity::G3] {
+        let here = points(&made_at(Vec3::ZERO, order), Vec3::ZERO);
+        if order == Continuity::G1 {
+            let handle = 232f64.sqrt() / 18.0;
+            let mid = (3.0 * handle + 3.0 * (14.0 - 14.0 / 9.0) + 14.0) / 8.0;
+            let up = (20.0 + 3.0 * 20.0 + 3.0 * (14.0 + 6.0 / 9.0) + 14.0) / 8.0;
+            let p = here[4];
+            assert!((p.x - mid).abs() < 1e-9 && (p.z - up).abs() < 1e-9, "the middle of the section is {p:?}, not ({mid}, {up})");
+        }
+        for by in places {
+            let there = points(&made_at(by, order), by);
+            let off = here.iter().zip(&there).map(|(p, q)| p.dist(*q)).fold(0.0f64, f64::max);
+            assert!(off < 1e-9, "{order:?}, moved by {by:?}: {off} mm off");
         }
     }
 }

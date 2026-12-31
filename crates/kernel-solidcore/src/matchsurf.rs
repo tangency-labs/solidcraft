@@ -61,6 +61,12 @@ const GRID: usize = 7;
 /// the middle without touching either end's conditions.
 const CROWNS: [f64; 5] = [-0.5, 0.0, 0.5, 1.0, 2.0];
 
+/// How much nearer the original surface one pair of crowns must be than another to be the nearer
+/// one, as a fraction of the body's size: far over the rounding of the distances and far under
+/// what tells two shapes apart. Along a flat surface a crown moves its side's control points in
+/// that plane, so whole rows of [`CROWNS`] are equally near it (#45142).
+const AS_NEAR: f64 = 1e-9;
+
 /// Points a caller may pick one face with.
 const MAX_PICKS: usize = 64;
 
@@ -101,6 +107,11 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// Without `keep_others` the result is what 0.74.0 made of a sheet, for the matches saved by it and
 /// before: the rebuilt face alone, its kept side through [`STATIONS`] stations whatever shared it, and of
 /// several faces on one surface the first, not the picked one.
+///
+/// With `steady_crowns`, of the crowns that keep the surface equally near the original the plainest
+/// are taken ([`plainest`]), so the same sheet matched elsewhere comes out the same. Without, as in the
+/// matches saved before #45142, the rounding of the distances says which.
+#[allow(clippy::too_many_arguments)]
 pub fn match_surface_with_warning(
     body: &Body,
     faces: &[Vec3],
@@ -109,6 +120,7 @@ pub fn match_surface_with_warning(
     order: Continuity,
     turned_side: bool,
     keep_others: bool,
+    steady_crowns: bool,
 ) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
@@ -201,6 +213,7 @@ pub fn match_surface_with_warning(
         leave,
         order,
         original: &original,
+        as_near: steady_crowns.then(|| body.size() * AS_NEAR),
         mid: mid_near,
         opposes: &opposes,
     };
@@ -373,6 +386,9 @@ struct Seam<'a> {
     leave: Vec3,
     order: Continuity,
     original: &'a Patch,
+    /// How much nearer the original one surface must be than another to be taken for it, the
+    /// plainest of the others ([`plainest`]); `None` where the least distance is, to the last digit.
+    as_near: Option<f64>,
     mid: Vec3,
     opposes: &'a dyn Fn(Vec3) -> bool,
 }
@@ -412,19 +428,28 @@ impl Seam<'_> {
         let far = (far_body, far_face, far_edges);
         let (round, [near_frames, far_frames]) = self.stations(far, STATIONS)?;
         // The crown is the free knob: keep the one whose surface stays closest to the original.
+        let made_with = |crowns: [f64; 2]| bridge::bridge(&near_frames, &far_frames, [self.order, Continuity::G1], crowns);
         let mut best: Option<(f64, Body, [f64; 2])> = None;
+        let mut strays = Vec::with_capacity(CROWNS.len() * CROWNS.len());
         for crown_near in CROWNS {
             for crown_far in CROWNS {
-                let made = bridge::bridge(&near_frames, &far_frames, [self.order, Continuity::G1], [crown_near, crown_far])?;
+                let crowns = [crown_near, crown_far];
+                let made = made_with(crowns)?;
                 let stray = deviation(&Patch::of(made.record(), 0)?, self.original)?;
+                strays.push((stray, crowns));
                 if best.as_ref().is_none_or(|(b, ..)| stray < *b) {
-                    best = Some((stray, made, [crown_near, crown_far]));
+                    best = Some((stray, made, crowns));
                 }
             }
         }
-        let Some((_, made, crowns)) = best else {
+        let Some((least, mut made, mut crowns)) = best else {
             return Err(KernelError::Failed("match: no crown built a surface".into()));
         };
+        if let Some(plain) = self.as_near.and_then(|as_near| plainest(&strays, least + as_near))
+            && plain != crowns
+        {
+            (made, crowns) = (made_with(plain)?, plain);
+        }
         // More stations of the same pairing: two rims that pair round through these and not
         // through more would be joined from their own starts, twisted.
         let closer = |count: usize| match self.stations(far, count)? {
@@ -1377,6 +1402,13 @@ fn shape(d1: Vec3, d2: Vec3, d3: Vec3) -> Result<(Vec3, Vec3, Vec3)> {
         return Err(KernelError::Failed("match: the seam's shape is not finite".into()));
     }
     Ok((t, nn * (1.0 / (sigma * sigma)), change))
+}
+
+/// The plainest of the crowns whose surfaces stray no farther than `most` from the original: those
+/// nearest none at all (0 at both ends), of two as near the first tried.
+fn plainest(strays: &[(f64, [f64; 2])], most: f64) -> Option<[f64; 2]> {
+    let crowned = |crowns: &[f64; 2]| crowns.iter().map(|c| c.abs()).sum::<f64>();
+    strays.iter().filter(|(stray, _)| *stray <= most).map(|(_, crowns)| *crowns).min_by(|a, b| crowned(a).total_cmp(&crowned(b)))
 }
 
 /// How far the rebuilt surface strays from the original one: the root mean square of the
