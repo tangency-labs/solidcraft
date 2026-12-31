@@ -5,12 +5,20 @@ use serde::de::{Error as _, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
 use solidcraft_doc::ids::ObjectId;
 
+use super::component::About;
+use super::component_link::ComponentRef;
 use super::types::{Point3, present};
 
 /// What a kept measurement measures of its items, as `inspect.measure` gives it. Two items:
 /// `distance` (the closest), `center_distance` (between centres or axes), `max_distance` (the
 /// farthest) and `angle`. One item: `diameter` and `radius` (a circle, an arc, a round face),
 /// `length` (an edge), `area` (a face), `volume` (a closed body) and `angle` (an arc's sweep).
+///
+/// One or more bodies, or one component with everything in it, as `component.properties` gives
+/// them: `mass`, `volume`, `surface_area`, `center_of_mass`, `center_of_volume` (the centre if all
+/// bodies had one density), `inertia` (about the centre of mass, or what `about` names),
+/// `principal_moments` and `radii_of_gyration` (both about the centre of mass). One flat face, and
+/// with a straight edge along it the X axis: `second_moments_of_area` about its centroid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MeasurementValue {
@@ -23,6 +31,14 @@ pub enum MeasurementValue {
     Length,
     Area,
     Volume,
+    Mass,
+    SurfaceArea,
+    CenterOfMass,
+    CenterOfVolume,
+    Inertia,
+    PrincipalMoments,
+    RadiiOfGyration,
+    SecondMomentsOfArea,
 }
 
 /// The kind of thing a kept measurement measures.
@@ -32,6 +48,8 @@ pub enum MeasurementItemKind {
     Face,
     Edge,
     Body,
+    /// A placed component with everything in it, or the whole design.
+    Component,
 }
 
 /// An item's `type`. A section's cut face, and its edges and corners, are refused with the reason:
@@ -44,14 +62,23 @@ fn kept_kind<'de, D: Deserializer<'de>>(given: D) -> Result<MeasurementItemKind,
     MeasurementItemKind::deserialize(IntoDeserializer::<D::Error>::into_deserializer(word.as_str()))
 }
 
-/// A face, an edge or a whole body to measure.
+/// A face, an edge, a whole body or a component to measure.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeasurementPick {
     #[serde(rename = "type", deserialize_with = "kept_kind")]
     pub kind: MeasurementItemKind,
-    /// The body, as the design shows it (`model.info`): one placement of a component's body.
-    pub body: String,
+    /// The body, as the design shows it (`model.info`): one placement of a component's body. Every
+    /// type but `component` needs it.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// `component`: which one, by id or name; 0, or neither this nor `occurrence`, is the whole
+    /// design. Its first placement is measured.
+    #[serde(default)]
+    pub component: Option<ComponentRef>,
+    /// `component`: the placement to measure in place of the first, as occurrence ids from the top.
+    #[serde(default)]
+    pub occurrence: Option<Vec<u64>>,
     /// A point on the face or edge (mm), where the design shows it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point3")]
@@ -71,9 +98,15 @@ pub struct MeasurementAddParams {
     #[serde(default)]
     pub name: Option<String>,
     pub value: MeasurementValue,
-    /// The one or two things to measure.
-    #[schemars(length(min = 1, max = 2))]
+    /// The things to measure: one or two, or for what `component.properties` gives any number of
+    /// bodies.
+    #[schemars(length(min = 1, max = 1000))]
     pub items: Vec<MeasurementPick>,
+    /// `inertia`: what it is about, as `component.properties` takes it. Default: the centre of
+    /// mass. A picked edge or face must be on the component measured. A vertex, a sketch line and
+    /// a component's origin have no lasting name yet and are refused.
+    #[serde(default)]
+    pub about: Option<About>,
 }
 
 /// Measure every kept measurement in the design as it is shown now (takes nothing).
@@ -92,8 +125,12 @@ pub struct MeasurementEditParams {
     pub name: Option<String>,
     /// The things to measure from now on, as in `measurement.add`: for one that is lost.
     #[serde(default)]
-    #[schemars(length(min = 1, max = 2))]
+    #[schemars(length(min = 1, max = 1000))]
     pub items: Option<Vec<MeasurementPick>>,
+    /// `inertia`: what it is about from now on, as in `measurement.add`. With `items` and without
+    /// this it is about the centre of mass.
+    #[serde(default)]
+    pub about: Option<About>,
 }
 
 /// Delete a kept measurement.
@@ -122,10 +159,11 @@ pub enum MeasurementState {
 /// One thing a kept measurement measures.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MeasurementItem {
-    /// `face`, `edge` or `body`.
+    /// `face`, `edge`, `body` or `component`.
     #[serde(rename = "type")]
     pub kind: String,
-    /// The body as the design shows it now; for one that is not there, its own name.
+    /// The body as the design shows it now; for one that is not there, its own name. A component:
+    /// its placement's name, or the design's.
     pub body: String,
     /// The face or edge by its index now (`model.faces`, `model.edges`). Absent for a body, and
     /// for one that is not there.
@@ -142,6 +180,38 @@ pub struct MeasurementItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrence: Option<Vec<u64>>,
     pub state: MeasurementState,
+}
+
+/// One number of a kept measurement that has several.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementPart {
+    /// `x`, `y`, `z` of a centre; `xx`, `yy`, `zz`, `xy`, `yz`, `xz` of the inertia (the products as
+    /// the tensor has them); `p1`, `p2`, `p3` of the principal axes, smallest moment first; `xx`,
+    /// `yy`, `xy` of the second moments of area (`xy` is the product).
+    pub part: String,
+    pub value: f64,
+    /// `mm`, `g·mm²` or `mm⁴`.
+    pub unit: String,
+}
+
+/// What a kept moment of inertia is about, where the design shows it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementAbout {
+    /// `center_of_mass`, `point`, `axis`, `item`, `construction_point` or `construction_axis`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The point, or one on the axis (mm). Absent for the centre of mass, and for what is not there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    /// Along the axis: a unit vector.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub along: Option<[f64; 3]>,
+    /// The construction point or axis, or the body of the picked edge or face, by name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `item`: `edge` or `face`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 /// A kept measurement measured now. Only one whose `state` is `ok` has a number, in the field its
@@ -166,6 +236,19 @@ pub struct MeasurementRow {
     /// A volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mm3: Option<f64>,
+    /// A mass, in grams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g: Option<f64>,
+    /// A moment of inertia about an axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub g_mm2: Option<f64>,
+    /// The numbers of a centre, an inertia, principal moments, radii of gyration or second moments
+    /// of area, in the design's coordinates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts: Option<Vec<MeasurementPart>>,
+    /// A moment of inertia: what it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<MeasurementAbout>,
     /// Whether the number was read off the exact shape (`false`: off the display mesh, so it is
     /// only about right). A mesh body's triangles are its exact shape.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,12 +281,23 @@ pub struct MeasurementParameter {
     /// That step's feature id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<u64>,
-    /// What it is there: mm, degrees, mm² or mm³, as the row's own number.
+    /// What it is there: mm, degrees, mm², mm³, g or g·mm², as the row's own number.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
+    /// Of one with several numbers: each by its name in expressions (`Balance.x`). A centre and an
+    /// inertia are in the coordinates of the component measured, where its features are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<MeasurementParameterValue>>,
     /// Why it has no value, or can't be a parameter. What uses it stops with this reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+}
+
+/// One number of a kept measurement as a read-only parameter.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementParameterValue {
+    pub name: String,
+    pub value: f64,
 }
 
 /// The result of `measurement.list`.

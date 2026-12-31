@@ -423,10 +423,12 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
 }
 
 impl Document {
-    /// Only opt into dotted words in a namespace that exists in this design.
+    /// Only opt into dotted words in a namespace that exists in this design, or that are a number
+    /// of a kept measurement (`Balance.x`).
     /// Stored parameters retain their explicit built flag across edits and reloads.
     pub fn builds_text(&self, input: &str) -> bool {
-        is_built(input) && (!input.contains('.') || references(input).iter().all(|n| !n.contains('.') || self.user_parameter_namespace(n).is_ok()))
+        let known = |n: &String| !n.contains('.') || self.user_parameter_namespace(n).is_ok() || self.measured_param(n).is_some();
+        is_built(input) && (!input.contains('.') || references(input).iter().all(known))
     }
 
     pub fn text_param(&self, name: &str) -> Option<&TextParam> {

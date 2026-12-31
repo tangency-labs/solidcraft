@@ -1273,7 +1273,7 @@ fn model_line(st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
 }
 
 /// The axis of the round face `face` of `body`.
-fn line_of_face(body: &ModelBody, face: usize) -> Result<(Vec3, Vec3)> {
+pub fn line_of_face(body: &ModelBody, face: usize) -> Result<(Vec3, Vec3)> {
     // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
     match kernel::face_surface(&body.body, face).filter(|s| !s.is_lemon()) {
         Some(s) => kernel::datum::surface_axis(s).map_err(|e| worded(Asked::FaceAxis, e)),

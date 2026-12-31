@@ -1247,7 +1247,7 @@ fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
         ("distance", json!([top, top]), "two different items"),
         ("length", json!([rim, long]), "one edge"),
         ("area", json!([rim]), "one face"),
-        ("volume", json!([top]), "one closed body"),
+        ("volume", json!([top]), "closed bodies"),
         ("distance", json!([face("Plate", [30.0, 20.0, 5.0]), side]), "at that point"),
         ("distance", json!([{"type": "face", "body": "Plate"}, side]), "`index`"),
         ("distance", json!([{"type": "face", "body": "Plate", "index": 99}, side]), "with that index"),
@@ -1937,4 +1937,398 @@ fn only_a_kept_measurement_that_is_used_is_measured_by_an_edit() {
     assert_eq!(measured(), 1, "the one in use");
     run(&mut s, "timeline.edit", json!({"feature": "First hole", "set": {"diameter": "5"}}));
     assert_eq!(measured(), 0, "a later step leaves it alone");
+}
+
+/// The two blocks of #44982, 40 × 20 × 10 mm on top of each other: 7.85 g/cm³ below, 2.70 above.
+fn two_blocks() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Lower", "name": "Lower block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "long", "width": 20, "height": 10, "corner": [0, 0, 10], "operation": "new_body", "body_name": "Upper", "name": "Upper block"}),
+    );
+    run(&mut s, "material.create", json!({"name": "Heavy", "density_g_cm3": 7.85}));
+    run(&mut s, "material.create", json!({"name": "Light", "density_g_cm3": 2.7}));
+    run(&mut s, "material.assign", json!({"bodies": ["Lower"], "material": "Heavy"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Upper"], "material": "Light"}));
+    s
+}
+
+/// Keep every value of Properties for the whole design.
+fn keep_properties(s: &mut Session) {
+    for (name, value) in [
+        ("Weight", "mass"),
+        ("Room", "volume"),
+        ("Skin", "surface_area"),
+        ("Balance", "center_of_mass"),
+        ("Middle", "center_of_volume"),
+        ("J", "inertia"),
+        ("Main", "principal_moments"),
+        ("Gyration", "radii_of_gyration"),
+    ] {
+        run(s, "measurement.add", json!({"name": name, "value": value, "items": [{"type": "component"}]}));
+    }
+}
+
+/// The numbers of the kept measurement `name`, as the list has them now.
+fn figures(s: &mut Session, name: &str) -> Vec<f64> {
+    let row = kept(s).into_iter().find(|m| m["name"] == name).unwrap_or_else(|| panic!("no {name}"));
+    assert_eq!((&row["state"], &row["exact"]), (&json!("ok"), &json!(true)), "{row}");
+    if let Some(parts) = row["parts"].as_array() {
+        return parts.iter().map(|p| p["value"].as_f64().unwrap()).collect();
+    }
+    vec![["g", "mm3", "mm2", "g_mm2"].iter().find_map(|k| row[*k].as_f64()).unwrap()]
+}
+
+#[track_caller]
+fn assert_close(got: &[f64], want: &[f64]) {
+    let near = |a: &f64, b: &f64| (a - b).abs() <= 1e-9 * b.abs().max(1.0);
+    assert!(got.len() == want.len() && got.iter().zip(want).all(|(a, b)| near(a, b)), "{got:?}, not {want:?}");
+}
+
+/// The inertia of a 40 × 20 × `h` block of `m` grams about a centre `up` mm above or below its own.
+fn block_ixx(m: f64, h: f64, up: f64) -> f64 {
+    m * (20.0 * 20.0 + h * h) / 12.0 + m * up * up
+}
+
+/// The table of #44982, kept: 84.4 g, the centre of volume at Z 10, the centre of mass at Z 7.559
+/// and Ixx 5123.87 g·mm², all of them what `component.properties` says; and the same after saving
+/// and opening. No number is in the file.
+#[test]
+fn a_kept_mass_centre_and_inertia_are_those_of_properties_and_are_saved_without_their_numbers() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let doc = solidcraft_io::read_design(&bytes).unwrap();
+    let saved = serde_json::to_string(&doc.measurements).unwrap();
+    assert!(!saved.contains("84.4") && !saved.contains("7.559") && !saved.contains("5123"), "{saved}");
+    for s in [&mut s, &mut Session::new(doc)] {
+        let z = (62.8 * 5.0 + 21.6 * 15.0) / 84.4;
+        assert_close(&figures(s, "Weight"), &[84.4]);
+        assert_close(&figures(s, "Room"), &[16000.0]);
+        assert_close(&figures(s, "Skin"), &[2.0 * 2800.0]);
+        assert_close(&figures(s, "Balance"), &[20.0, 10.0, z]);
+        assert!((z - 7.559).abs() < 5e-4);
+        assert_close(&figures(s, "Middle"), &[20.0, 10.0, 10.0]);
+        let ixx = block_ixx(62.8, 10.0, z - 5.0) + block_ixx(21.6, 10.0, 15.0 - z);
+        assert!((ixx - 5123.87).abs() < 5e-3, "{ixx}");
+        let j = figures(s, "J");
+        assert_close(&j[..1], &[ixx]);
+        // One calculation: every number is the one Properties shows.
+        let total = run(s, "component.properties", json!({}))["total"].clone();
+        let list = |v: &Value| -> Vec<f64> { v.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+        let t: Vec<Vec<f64>> = total["inertia_g_mm2"].as_array().unwrap().iter().map(list).collect();
+        assert_eq!(j, [t[0][0], t[1][1], t[2][2], t[0][1], t[1][2], t[0][2]]);
+        assert_eq!(figures(s, "Main"), list(&total["principal_moments_g_mm2"]));
+        assert_eq!(figures(s, "Gyration"), list(&total["radii_of_gyration_mm"]));
+        assert_eq!(figures(s, "Middle"), list(&total["center_of_volume"]));
+        let about = kept(s).into_iter().find(|m| m["name"] == "J").unwrap()["about"].clone();
+        assert_eq!(about, json!({"type": "center_of_mass"}));
+    }
+}
+
+/// Another material moves the centre of mass and not the centre of volume, and a higher block
+/// moves every value, with nothing picked again.
+#[test]
+fn kept_properties_follow_materials_and_sizes() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    // A feature that reads the centre, so that the parameter follows too.
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 5, "width": 5, "height": "Balance.z", "corner": [100, 0, 0], "operation": "new_body", "body_name": "Gauge", "name": "Gauge"}),
+    );
+    run(&mut s, "body.mass", json!({"bodies": ["Gauge"], "include": false}));
+    let high = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({"body": "Gauge"}));
+        r["bodies"][0]["volume_mm3"].as_f64().unwrap() / 25.0
+    };
+    assert_close(&[high(&mut s)], &[(62.8 * 5.0 + 21.6 * 15.0) / 84.4]);
+    let gauge = s.doc.features.last().unwrap().id;
+
+    run(&mut s, "material.assign", json!({"bodies": ["Upper"], "material": "Heavy"}));
+    assert_close(&[high(&mut s)], &[10.0]);
+    run(&mut s, "timeline.suppress", json!({"features": [gauge], "suppressed": true}));
+    assert_close(&figures(&mut s, "Balance"), &[20.0, 10.0, 10.0]);
+    assert_close(&figures(&mut s, "Middle"), &[20.0, 10.0, 10.0]);
+    run(&mut s, "timeline.suppress", json!({"features": [gauge], "suppressed": false}));
+
+    run(&mut s, "material.assign", json!({"bodies": ["Upper"], "material": "Light"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Upper block", "set": {"height": "20"}}));
+    let z = (62.8 * 5.0 + 43.2 * 20.0) / 106.0;
+    assert_close(&[high(&mut s)], &[z]);
+    run(&mut s, "timeline.suppress", json!({"features": [gauge], "suppressed": true}));
+    assert_close(&figures(&mut s, "Weight"), &[106.0]);
+    assert_close(&figures(&mut s, "Room"), &[24000.0]);
+    assert_close(&figures(&mut s, "Balance"), &[20.0, 10.0, z]);
+    assert_close(&figures(&mut s, "Middle"), &[20.0, 10.0, 15.0]);
+    let ixx = block_ixx(62.8, 10.0, z - 5.0) + block_ixx(43.2, 20.0, 20.0 - z);
+    assert_close(&figures(&mut s, "J")[..1], &[ixx]);
+    // A density changed in the material itself counts too.
+    run(&mut s, "material.edit", json!({"material": "Light", "density_g_cm3": 7.85}));
+    assert_close(&figures(&mut s, "Balance"), &[20.0, 10.0, 15.0]);
+}
+
+/// A hole at the kept centre of mass follows it when the blocks get longer, and the value it reads
+/// is that of the step before it: the hole doesn't move its own place.
+#[test]
+fn a_hole_at_a_kept_centre_of_mass_follows_it_and_does_not_change_it() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 20, "height": 10, "corner": [0, 0, 20], "operation": "join", "targets": ["Upper"], "name": "Boss"}),
+    );
+    let row = run(&mut s, "measurement.add", json!({"name": "Now", "value": "center_of_mass", "items": [{"type": "component"}]}));
+    assert_eq!(row["parameter"]["after"], "Boss", "{row}");
+    run(&mut s, "solid.hole", json!({"position": ["Now.x", "Now.y", 20], "diameter": 6, "depth": 5, "name": "Hole"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    let centre = |long: f64| {
+        let blocks = long * 20.0 * 10.0 * (7.85 + 2.7) / 1000.0;
+        let boss = 10.0 * 20.0 * 10.0 * 2.7 / 1000.0;
+        (blocks * long / 2.0 + boss * 5.0) / (blocks + boss)
+    };
+    let hole = |s: &mut Session| holes_at(s, "Upper", 3.0);
+    let value = |s: &mut Session| {
+        let row = kept(s).into_iter().find(|m| m["name"] == "Now").unwrap();
+        ["parameter", "row"].map(|of| {
+            let numbers = if of == "row" { &row["parts"] } else { &row["parameter"]["values"] };
+            [0, 2].map(|n| numbers[n]["value"].as_f64().unwrap())
+        })
+    };
+    assert_near(&hole(&mut s), &[centre(40.0)]);
+    // The hole takes 0.38 g off the top, at the centre's own X: the row is of the design as it is now,
+    // so its centre is lower, and the parameter is what it was before the hole.
+    let [[x, before], [_, now]] = value(&mut s);
+    assert_close(&[x], &[centre(40.0)]);
+    assert!(before - now > 0.01, "{before} before the hole, {now} with it");
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "60 mm"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&hole(&mut s), &[centre(60.0)]);
+    assert_close(&value(&mut s)[0][..1], &[centre(60.0)]);
+
+    // The step a value is measured after can't read it, and is named.
+    let e = refusal(&mut s, "timeline.edit", json!({"feature": "Boss", "set": {"length": "Now.x"}}));
+    assert!(e.contains("circular") && e.contains("`Now.x` is measured after `Boss`"), "{e}");
+    let e = refusal(&mut s, "parameters.change", json!({"name": "long", "expression": "2 * Now.x"}));
+    assert!(e.contains("circular") && e.contains("block`"), "{e}");
+}
+
+/// A sketch point placed at a kept centre follows it, beside one placed by another point's
+/// coordinate: `Balance.x` is the centre's, `p1.x` the point's.
+#[test]
+fn a_sketch_point_at_a_kept_centre_follows_it() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let place = |s: &mut Session, at: Value| run(s, "sketch.point", json!({"point": at}))["point"].as_str().unwrap().to_owned();
+    let centre = place(&mut s, json!(["Balance.x", "Balance.y"]));
+    let beside = place(&mut s, json!([format!("{centre}.x + 5"), "Balance.y"]));
+    run(&mut s, "sketch.finish", json!({}));
+    let at = |s: &Session, id: &str| {
+        let state = s.model.state();
+        let point = state.sketches[0].sketch.points.iter().find(|p| p.id == id).unwrap();
+        [point.pos.x, point.pos.y]
+    };
+    assert_near(&[at(&s, &centre), at(&s, &beside)].concat(), &[20.0, 10.0, 25.0, 10.0]);
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "60 mm"}));
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&[at(&s, &centre), at(&s, &beside)].concat(), &[30.0, 10.0, 35.0, 10.0]);
+}
+
+/// With the upper block suppressed the component weighs less, and the value of that body says why
+/// it has none, as what reads it does.
+#[test]
+fn a_kept_mass_of_a_suppressed_body_has_none_and_says_why() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    run(&mut s, "measurement.add", json!({"name": "Mass 1", "value": "mass", "items": [{"type": "body", "body": "Upper"}]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": "Mass_1 / 2 / (1 g) * 1 mm", "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new_body", "body_name": "Rod", "name": "Rod"}),
+    );
+    let r = run(&mut s, "inspect.measure", json!({"body": "Rod"}));
+    assert_close(&[r["bodies"][0]["volume_mm3"].as_f64().unwrap()], &[10.8 * 25.0]);
+    run(&mut s, "timeline.suppress", json!({"features": ["Upper block"], "suppressed": true}));
+    let e = errors(&s).join("\n");
+    assert!(e.starts_with("Rod: ") && e.contains("`Mass_1` has no value") && e.contains("`Upper block`, which is suppressed"), "{e}");
+    let row = kept(&mut s).into_iter().find(|m| m["name"] == "Mass 1").unwrap();
+    assert_eq!((&row["state"], row.get("g")), (&json!("not_now"), None), "{row}");
+    assert!(row["why"].as_str().unwrap().contains("`Upper block`, which is suppressed"), "{row}");
+    assert_close(&figures(&mut s, "Weight"), &[62.8]);
+    assert_close(&figures(&mut s, "Balance"), &[20.0, 10.0, 5.0]);
+}
+
+/// Renaming a kept centre renames each of its numbers in every expression, from the list of the
+/// parameters too; a name that is no number of it is refused with what to use.
+#[test]
+fn a_renamed_centre_takes_the_expressions_of_its_numbers_along() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "Balance.x + 2 * Balance.y"}));
+    // A text reads its numbers too.
+    run(&mut s, "parameters.add", json!({"name": "label", "expression": "'at ' + number(Balance.x, 1)", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": ["Balance.x", "Balance.y", 20], "diameter": 6, "depth": 5, "name": "Hole"}));
+    let expression = |s: &Session| s.doc.params.iter().find(|p| p.name == "reach").unwrap().expr.clone();
+    let id = kept(&mut s).into_iter().find(|m| m["name"] == "Balance").unwrap()["id"].clone();
+    run(&mut s, "measurement.edit", json!({"measurement": id, "name": "Centre of all"}));
+    assert_eq!(expression(&s), "Centre_of_all.x + 2 * Centre_of_all.y");
+    assert_eq!(errors(&s), Vec::<String>::new());
+    assert_near(&holes_at(&mut s, "Upper", 3.0), &[20.0]);
+    run(&mut s, "parameters.rename", json!({"name": "Centre_of_all.x", "new_name": "Pivot.x"}));
+    assert_eq!(expression(&s), "Pivot.x + 2 * Pivot.y");
+    let label = |s: &Session| s.doc.text_params.iter().find(|p| p.name == "label").map(|p| (p.built, p.text.clone()));
+    assert_eq!(label(&s), Some((true, "'at ' + number(Pivot.x, 1)".into())));
+    let list = run(&mut s, "parameters.list", json!({"filter": "label"}));
+    assert!(list.to_string().contains("at 20.0"), "{list}");
+    assert_eq!(errors(&s), Vec::<String>::new());
+
+    let e = refusal(&mut s, "parameters.change", json!({"name": "reach", "expression": "2 * Pivot"}));
+    assert!(e.contains("`Pivot.x`"), "{e}");
+    let e = refusal(&mut s, "measurement.delete", json!({"measurement": id}));
+    assert!(e.contains("`Pivot.x` is used by"), "{e}");
+}
+
+/// In an inch design a kept mass is the same mass, and a centre is shown in inches and used as the
+/// length it is.
+#[test]
+fn a_kept_mass_is_the_same_in_an_inch_design() {
+    let mut s = two_blocks();
+    keep_properties(&mut s);
+    run(&mut s, "document.units", json!({"units": "in"}));
+    assert_close(&figures(&mut s, "Weight"), &[84.4]);
+    let list = run(&mut s, "parameters.list", json!({"filter": "measured"}));
+    let row = |name: &str| list["parameters"].as_array().unwrap().iter().find(|r| r["name"] == name).unwrap().clone();
+    assert_close(&[row("Weight")["value"].as_f64().unwrap()], &[84.4]);
+    assert_eq!(row("Balance.x")["unit"], "in");
+    assert_close(&[row("Balance.x")["display_value"].as_f64().unwrap()], &[20.0 / 25.4]);
+    run(&mut s, "solid.hole", json!({"position": ["Balance.x", "Balance.y", "20 mm"], "diameter": "6 mm", "depth": "5 mm", "name": "Hole"}));
+    assert_near(&holes_at(&mut s, "Upper", 3.0), &[20.0]);
+}
+
+/// An inertia about the origin, a point, an axis and a straight edge: the row names what it is
+/// about, and the edge takes the axis along. A corner has no lasting name.
+#[test]
+fn a_kept_inertia_names_what_it_is_about() {
+    let mut s = two_blocks();
+    let mut add = |name: &str, about: Value| {
+        run(&mut s, "measurement.add", json!({"name": name, "value": "inertia", "items": [{"type": "component"}], "about": about}))
+    };
+    let own = add("Own", Value::Null);
+    let origin = add("Origin", json!([0, 0, 0]));
+    let x = add("Axis", json!({"axis": "X"}));
+    let edge = add("Edge", json!({"axis": {"edge": [40, 10, 0], "body": "Lower"}}));
+    let part = |row: &Value, n: usize| row["parts"][n]["value"].as_f64().unwrap();
+    let z = 638.0 / 84.4;
+    assert_close(&[part(&origin, 0)], &[part(&own, 0) + 84.4 * (10.0 * 10.0 + z * z)]);
+    assert_close(&[x["g_mm2"].as_f64().unwrap()], &[part(&origin, 0)]);
+    assert_eq!(origin["about"], json!({"type": "point", "at": [0.0, 0.0, 0.0]}));
+    assert_eq!((&x["about"]["type"], &x["about"]["along"]), (&json!("axis"), &json!([1.0, 0.0, 0.0])));
+    assert_eq!((&edge["about"]["type"], &edge["about"]["name"], &edge["about"]["item"]), (&json!("item"), &json!("Lower"), &json!("edge")));
+    assert_eq!(edge["about"]["at"][0].as_f64(), Some(40.0), "{edge}");
+    // The edge runs along Y at X 40, Z 0.
+    assert_close(&[edge["g_mm2"].as_f64().unwrap()], &[part(&own, 1) + 84.4 * (20.0 * 20.0 + z * z)]);
+    assert_eq!(own["parameter"]["values"][0]["name"], "Own.xx");
+    assert_eq!(edge["parameter"]["name"], "Edge");
+
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "60 mm"}));
+    let row = kept(&mut s).into_iter().find(|m| m["name"] == "Edge").unwrap();
+    assert_eq!(row["about"]["at"][0].as_f64(), Some(60.0), "the edge moved, and the axis with it: {row}");
+
+    let corner = json!({"value": "inertia", "items": [{"type": "component"}], "about": {"point": {"vertex": [0, 0, 0]}}});
+    assert!(refusal(&mut s, "measurement.add", corner).contains("no lasting name"));
+    let mass = json!({"value": "mass", "items": [{"type": "component"}], "about": [0, 0, 0]});
+    assert!(refusal(&mut s, "measurement.add", mass).contains("only `inertia`"));
+}
+
+/// The second moments of area of a flat face, 20 × 10 mm: b·h³/12 about the axis along its width,
+/// or along a picked edge.
+#[test]
+fn a_flat_faces_second_moments_of_area_are_kept() {
+    let mut s = two_blocks();
+    let face = json!({"type": "face", "body": "Lower", "at": [40, 10, 5]});
+    let row = run(&mut s, "measurement.add", json!({"name": "Section", "value": "second_moments_of_area", "items": [face]}));
+    let (along, across) = (20.0 * 1000.0 / 12.0, 10.0 * 8000.0 / 12.0);
+    assert_close(&figures(&mut s, "Section"), &[along, across, 0.0]);
+    assert_eq!((&row["parts"][0]["part"], &row["parts"][0]["unit"]), (&json!("xx"), &json!("mm⁴")), "{row}");
+    let edge = json!({"type": "edge", "body": "Lower", "at": [40, 0, 5]});
+    run(&mut s, "measurement.add", json!({"name": "Turned", "value": "second_moments_of_area", "items": [face, edge]}));
+    assert_close(&figures(&mut s, "Turned"), &[across, along, 0.0]);
+    run(&mut s, "parameters.change", json!({"name": "stiff", "expression": "Section.xx / (1 mm^4)"}));
+    run(&mut s, "timeline.edit", json!({"feature": "Lower block", "set": {"height": "20"}}));
+    assert_close(&figures(&mut s, "Section"), &[20.0 * 8000.0 / 12.0, 20.0 * 8000.0 / 12.0, 0.0]);
+    let round = json!({"value": "second_moments_of_area", "items": [{"type": "body", "body": "Lower"}]});
+    assert!(refusal(&mut s, "measurement.add", round).contains("one flat face"));
+}
+
+/// An open surface has an area and no mass: refused with the reason, and no number.
+#[test]
+fn a_body_without_a_closed_volume_keeps_no_mass() {
+    let mut s = two_blocks();
+    run(&mut s, "surface.offset", json!({"faces": [[20, 10, 20]], "distance": 5, "body_name": "Sheet"}));
+    let sheet = json!([{"type": "body", "body": "Sheet"}]);
+    for value in ["mass", "center_of_mass", "center_of_volume", "inertia"] {
+        let e = refusal(&mut s, "measurement.add", json!({"value": value, "items": sheet}));
+        assert!(e.contains("`Sheet` has no closed volume"), "{value}: {e}");
+    }
+    run(&mut s, "measurement.add", json!({"name": "Paint", "value": "surface_area", "items": sheet}));
+    assert_close(&figures(&mut s, "Paint"), &[800.0]);
+    let both = json!([{"type": "body", "body": "Lower"}, {"type": "body", "body": "Upper"}]);
+    run(&mut s, "measurement.add", json!({"name": "Both", "value": "mass", "items": both}));
+    assert_close(&figures(&mut s, "Both"), &[84.4]);
+}
+
+/// A placed component's values are those of the placement in the list, and of the component's own
+/// coordinates in expressions, where its features are. One with components in it has a mass as a
+/// parameter and no centre: components are placed after every step.
+#[test]
+fn a_kept_centre_of_a_placed_component_is_in_its_own_coordinates_in_expressions() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Slab", "name": "Slab"}));
+    let part = part["component"].clone();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let item = json!([{"type": "component", "component": part}]);
+    let row = run(&mut s, "measurement.add", json!({"name": "Mid", "value": "center_of_mass", "items": item}));
+    assert_eq!(row["parts"][0]["value"].as_f64().map(|v| v.round()), Some(120.0), "{row}");
+    assert_eq!(row["parameter"]["values"][0]["value"].as_f64().map(|v| v.round()), Some(20.0), "{row}");
+
+    let whole = json!([{"type": "component"}]);
+    let row = run(&mut s, "measurement.add", json!({"name": "All", "value": "mass", "items": whole}));
+    assert_eq!(row["parameter"]["name"], "All", "{row}");
+    let row = run(&mut s, "measurement.add", json!({"name": "Where", "value": "center_of_mass", "items": whole}));
+    assert!(row["parameter"]["why"].as_str().is_some_and(|w| w.contains("placed after every step")), "{row}");
+    assert_eq!(row["parts"][0]["value"].as_f64().map(|v| v.round()), Some(120.0), "{row}");
+}
+
+/// Fifty kept values of the same bodies cost an edit nothing while nothing uses them, one
+/// calculation when some are used, and one to list them all.
+#[test]
+fn fifty_kept_properties_cost_an_edit_nothing_and_are_worked_out_together() {
+    use super::super::measurements::TIMES_MEASURED;
+    let measured = || TIMES_MEASURED.with(std::cell::Cell::take);
+    let mut s = two_blocks();
+    for n in 0..50 {
+        let value = ["mass", "center_of_mass", "center_of_volume", "inertia", "principal_moments"][n % 5];
+        run(&mut s, "measurement.add", json!({"name": format!("K{n}"), "value": value, "items": [{"type": "component"}]}));
+    }
+    measured();
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
+    assert_eq!(measured(), 0, "nothing uses them");
+    assert_eq!(kept(&mut s).len(), 50);
+    // With and without the inertia, in the design as it is now and as the parameters read it.
+    let listed = measured();
+    assert!(listed <= 4, "{listed}");
+    run(&mut s, "solid.hole", json!({"position": ["K1.x", "K1.y", 20], "diameter": 6, "depth": 5, "name": "Hole"}));
+    measured();
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "60 mm"}));
+    assert_eq!(measured(), 1, "the one in use");
+    assert_near(&holes_at(&mut s, "Upper", 3.0), &[30.0]);
 }

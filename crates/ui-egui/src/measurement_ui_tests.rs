@@ -655,6 +655,10 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
+    // Kept as one measurement of three numbers (#44982).
+    press(&mut h, "measure_moment:keep:ixx_mm4");
+    assert_eq!(kept_in_design(&h), [("Second moments of area 1".to_owned(), "second_moments_of_area".to_owned())]);
+    h.app.run("edit.undo", json!({})).unwrap();
     let wall = face(&h, 12.0, 5.0, 2.5);
     let mut d = h.app.dialog.take().unwrap();
     d.inputs[0].items = vec![wall];

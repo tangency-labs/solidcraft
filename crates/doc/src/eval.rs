@@ -5776,7 +5776,7 @@ pub struct Model {
     evaluated_values: Option<Arc<BTreeMap<String, Value>>>,
     /// The kept measurements read as parameters with the model each was measured in (#14145): the
     /// number stands while the model at its step is that one.
-    gauged: BTreeMap<crate::ids::ObjectId, (crate::measurements::KeptMeasurement, std::sync::Weak<ModelState>, f64)>,
+    gauged: BTreeMap<crate::ids::ObjectId, (crate::measurements::MeasuredAs, std::sync::Weak<ModelState>, Vec<f64>)>,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
@@ -7884,7 +7884,7 @@ type DrivenTables = (BTreeMap<String, Value>, BTreeMap<String, String>);
 fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_meta: &[crate::DrivenParam]) -> DrivenTables {
     let solved = st.driven_params();
     let mut available = BTreeMap::new();
-    let mut unavailable = BTreeMap::new();
+    let mut unavailable: BTreeMap<String, String> = doc.measured_without_part().collect();
     for d in driven_meta {
         // A kept measurement (#14145) is taken after its step, so that step can't read it either.
         // Until the evaluation gets there its value is the last one's, which nothing reads.
@@ -14311,24 +14311,20 @@ impl Model {
     /// Measure the kept measurements of `metas` whose step is the one at `last`, in the model
     /// after it: `out` holds the results up to there.
     fn measure_kept(&mut self, doc: &Document, out: &[FeatureResult], last: usize, metas: &mut [crate::DrivenParam]) {
-        let mut due: Vec<(&mut crate::DrivenParam, &crate::measurements::KeptMeasurement)> = metas
-            .iter_mut()
-            .filter(|d| d.feature_index == last && d.active)
-            .filter_map(|d| {
-                let id = d.measured?;
-                Some((d, doc.measurements.iter().find(|m| m.id == id)?))
-            })
-            .collect();
+        let mut due: Vec<&mut crate::DrivenParam> =
+            metas.iter_mut().filter(|d| d.feature_index == last && d.active && d.measured.is_some()).collect();
         if due.is_empty() {
             return;
         }
-        let results = out.get(..=last).unwrap_or(out);
-        let found = self.gauge(doc, results, &due.iter().map(|(_, m)| *m).collect::<Vec<_>>());
-        for ((d, m), n) in due.iter_mut().zip(found) {
-            (d.value, d.problem) = match n {
-                Ok(v) => (Document::measured_value(m, v), None),
-                Err(why) => (None, Some(why)),
-            };
+        let kept: Vec<_> = doc.measurements.iter().filter(|m| due.iter().any(|d| d.measured == Some(m.id))).collect();
+        let found = self.gauge(doc, out.get(..=last).unwrap_or(out), &kept);
+        for (m, n) in kept.iter().zip(found) {
+            for d in due.iter_mut().filter(|d| d.measured == Some(m.id)) {
+                (d.value, d.problem) = match &n {
+                    Ok(v) => (v.get(d.part).map(|v| d.quantity.value(*v)), None),
+                    Err(why) => (None, Some(why.clone())),
+                };
+            }
         }
     }
 
@@ -14347,14 +14343,15 @@ impl Model {
         let Some(state) = steps.last().map(|(_, state)| state.clone()) else { return Vec::new() };
         let same = |m: &crate::measurements::KeptMeasurement| {
             let (was, at, n) = self.gauged.get(&m.id)?;
-            (was.measures_as(m) && std::ptr::eq(at.as_ptr(), Arc::as_ptr(&state)) && at.strong_count() > 0).then_some(*n)
+            (std::ptr::eq(at.as_ptr(), Arc::as_ptr(&state)) && at.strong_count() > 0 && was.holds(doc, m)).then(|| n.clone())
         };
-        let known: Vec<Option<f64>> = kept.iter().map(|m| same(m)).collect();
+        let known: Vec<Option<Vec<f64>>> = kept.iter().map(|m| same(m)).collect();
         let rest: Vec<_> = kept.iter().zip(&known).filter(|(_, n)| n.is_none()).map(|(m, _)| *m).collect();
         let mut found = if rest.is_empty() { Vec::new() } else { crate::measurements::gauge(doc, &rest, &steps) }.into_iter();
+        let mut weights = None;
         for (m, n) in rest.iter().zip(found.as_slice()) {
             match n {
-                Ok(n) => self.gauged.insert(m.id, ((*m).clone(), Arc::downgrade(&state), *n)),
+                Ok(n) => self.gauged.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut weights), Arc::downgrade(&state), n.clone())),
                 Err(_) => self.gauged.remove(&m.id),
             };
         }
@@ -14363,16 +14360,22 @@ impl Model {
 
     /// Let `doc` answer with what this evaluation of it measured.
     fn note_measured(&mut self, doc: &Document, metas: &[crate::DrivenParam]) {
-        let found = metas.iter().filter_map(|d| {
-            let id = d.measured?;
-            let kept = doc.measurements.iter().find(|m| m.id == id)?;
-            let n = match (&d.problem, d.value) {
+        let mut weights = None;
+        let mut found = BTreeMap::new();
+        for m in &doc.measurements {
+            // (its numbers are in the order of its parts)
+            let numbers: Vec<_> = metas.iter().filter(|d| d.measured == Some(m.id)).collect();
+            if numbers.is_empty() {
+                continue;
+            }
+            let number = |d: &&crate::DrivenParam| match (&d.problem, d.value) {
                 (None, Some(v)) => Ok(v.v),
                 (why, _) => Err(why.clone().unwrap_or_else(|| "it was not measured".into())),
             };
-            Some((id, (kept.clone(), n)))
-        });
-        doc.measured_now.set(found.collect());
+            let n: crate::measurements::Gauged = numbers.iter().map(number).collect();
+            found.insert(m.id, (crate::measurements::MeasuredAs::of(doc, m, &mut weights), n));
+        }
+        doc.measured_now.set(found);
         self.gauged.retain(|id, _| doc.measurements.iter().any(|m| m.id == *id));
     }
 
@@ -14380,8 +14383,12 @@ impl Model {
     /// measured, in the results this model has of it, so that a new expression can read them.
     pub fn measure_wanted(&mut self, doc: &Document, wanted: &dyn Fn(&str) -> bool) {
         let missing =
-            doc.measurements.iter().filter(|m| m.param.as_deref().is_some_and(wanted) && doc.measured_now.of(m).is_none()).collect::<Vec<_>>();
-        let found: Vec<_> = missing.into_iter().map(|m| (m.clone(), self.measure_at_step(doc, m))).collect();
+            doc.measurements.iter().filter(|m| m.param.as_deref().is_some_and(wanted) && doc.measured_now.of(doc, m).is_none()).collect::<Vec<_>>();
+        let mut weights = None;
+        let mut found = Vec::with_capacity(missing.len());
+        for m in missing {
+            found.push((crate::measurements::MeasuredAs::of(doc, m, &mut weights), self.measure_at_step(doc, m)));
+        }
         if !found.is_empty() {
             doc.measured_now.add(found);
         }
@@ -14391,7 +14398,7 @@ impl Model {
     /// an expression by a change that evaluated nothing.
     pub fn measure_used(&mut self, doc: &Document) {
         let used = doc.measured_in_use();
-        if used.iter().any(|m| doc.measured_now.of(m).is_none()) {
+        if used.iter().any(|m| doc.measured_now.of(doc, m).is_none()) {
             let names: std::collections::HashSet<&str> = used.iter().filter_map(|m| m.param.as_deref()).collect();
             self.measure_wanted(doc, &|n| names.contains(n));
         }

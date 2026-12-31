@@ -1515,7 +1515,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     // after one of them. The others stay with the design.
     let used: BTreeSet<_> = part.measured_in_use().into_iter().filter(|m| m.after.is_some_and(|f| sc.inside.contains(&f))).map(|m| m.id).collect();
     part.measurements.retain(|m| used.contains(&m.id));
-    for item in part.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+    for item in part.measurements.iter_mut().flat_map(|m| m.all_items_mut()) {
         let top = item.path.iter().rposition(|o| sc.own.contains(o)).map_or(0, |i| i + 1);
         item.path = item.path.split_off(top);
         item.component = to_root(item.component);

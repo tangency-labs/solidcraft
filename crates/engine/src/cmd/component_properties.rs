@@ -587,6 +587,38 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     measure_together(s, doc, selected, &[], descendants, about, cmd)
 }
 
+/// A placement whose own bodies are measured.
+pub(in crate::cmd) struct Placement {
+    pub(in crate::cmd) component: u64,
+    pub(in crate::cmd) path: Vec<u64>,
+    /// The component's own coordinates to the ones measured in.
+    pub(in crate::cmd) world: Mat,
+    /// How long the path of the placement it was asked under is.
+    pub(in crate::cmd) asked: usize,
+    /// Only these of its bodies, by their own names.
+    pub(in crate::cmd) only: Option<Vec<String>>,
+}
+
+/// `root` and, with `descendants`, every placement under it. `asked`: how long the path of the
+/// placement it was asked under is.
+pub(in crate::cmd) fn under(doc: &Document, root: (u64, Vec<u64>, Mat), descendants: bool, cmd: &str) -> Result<Vec<Placement>> {
+    let asked = root.1.len();
+    let all = subtree(doc, root, descendants, cmd)?;
+    Ok(all.into_iter().map(|(component, path, world)| Placement { component, path, world, asked, only: None }).collect())
+}
+
+/// What [`measure_bodies`] measured.
+pub(in crate::cmd) struct Measured {
+    placement_count: usize,
+    pub(in crate::cmd) bodies: Vec<BodyProperties>,
+    pub(in crate::cmd) warnings: Vec<String>,
+    unmeasured: Vec<String>,
+    pub(in crate::cmd) total: TotalProperties,
+    /// Whether every moment of inertia is an integral over the exact surfaces: one the kernel does
+    /// not integrate is read off the display mesh.
+    pub(in crate::cmd) exact_inertia: bool,
+}
+
 /// [`measure`] of the placement `selected` and the placements `with` as one: every body under
 /// any of them once, the totals over them all.
 fn measure_together(
@@ -598,10 +630,46 @@ fn measure_together(
     about: Option<About>,
     cmd: &str,
 ) -> Result<PhysicalProperties> {
-    let state = s.model.state();
+    let mut placements = Vec::new();
+    if selected.is_empty() {
+        placements = under(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?;
+    } else {
+        let moves = s.uncaptured_moves();
+        for root in std::iter::once(selected).chain(with.iter().map(Vec::as_slice)) {
+            let placement = s.occurrence_placement_with(root, &moves).map_err(|e| bad(cmd, e.to_string()))?;
+            placements.extend(under(doc, (placement.component, root.to_vec(), placement.world), descendants, cmd)?);
+        }
+    }
+    let measured = measure_bodies(doc, &s.model.state(), placements, true, about, cmd)?;
+    Ok(PhysicalProperties {
+        path: selected.to_vec(),
+        coordinate_frame: "world".to_string(),
+        descendants,
+        placement_count: measured.placement_count,
+        body_count: measured.bodies.len(),
+        bodies: measured.bodies,
+        warnings: measured.warnings,
+        unmeasured_bodies: measured.unmeasured,
+        total: measured.total,
+    })
+}
+
+/// The bodies of `placements` in the model `state` of `doc`, each and together: the one calculation
+/// behind the properties commands and the kept measurements of a mass, a centre or an inertia.
+/// Without `moments` no inertia is worked out, which takes an integration of its own.
+pub(in crate::cmd) fn measure_bodies(
+    doc: &Document,
+    state: &solidcraft_doc::ModelState,
+    placements: Vec<Placement>,
+    moments: bool,
+    about: Option<About>,
+    cmd: &str,
+) -> Result<Measured> {
     let mut bodies = Vec::new();
     let (mut volume, mut area, mut mass) = (0.0, 0.0, 0.0);
     let mut moment = Vec3::ZERO;
+    // Each closed body's volume times its centre.
+    let mut volume_moment = Vec3::ZERO;
     let mut bounds = Aabb3::EMPTY;
     let (mut faces, mut edges, mut vertices) = (0, 0, 0);
     let mut placement_count = 0;
@@ -612,19 +680,6 @@ fn measure_together(
     // Closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a failed
     // exact integration): they leave the total's null.
     let mut inertia_omitted: Vec<String> = Vec::new();
-    // Each placement with how long the path of the placement it was asked under is.
-    let mut selected_placements: Vec<(u64, Vec<u64>, Mat, usize)> = Vec::new();
-    if selected.is_empty() {
-        selected_placements
-            .extend(subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?.into_iter().map(|(c, p, m)| (c, p, m, 0)));
-    } else {
-        let moves = s.uncaptured_moves();
-        for root in std::iter::once(selected).chain(with.iter().map(Vec::as_slice)) {
-            let placement = s.occurrence_placement_with(root, &moves).map_err(|e| bad(cmd, e.to_string()))?;
-            let under = subtree(doc, (placement.component, root.to_vec(), placement.world), descendants, cmd)?;
-            selected_placements.extend(under.into_iter().map(|(c, p, m)| (c, p, m, root.len())));
-        }
-    }
     // As in the bill of materials, a placement that counts as a reference adds nothing, nor does
     // anything inside it; the one measured counts whatever its type.
     let reference: HashSet<u64> =
@@ -633,7 +688,7 @@ fn measure_together(
     // than for every body at every placement.
     let mut by_component: std::collections::HashMap<u64, Vec<(usize, &solidcraft_doc::ModelBody)>> = std::collections::HashMap::new();
     // A body left out of the mass (`body.mass`) is left out here, as a reference placement is.
-    for (index, (body, component)) in state.bodies.iter().zip(doc.model_body_components(&state)).enumerate() {
+    for (index, (body, component)) in state.bodies.iter().zip(doc.model_body_components(state)).enumerate() {
         if doc.adds_mass(&body.name) {
             by_component.entry(component).or_default().push((index, body));
         }
@@ -646,9 +701,14 @@ fn measure_together(
     // How each closed body's volume spreads about its centre of mass (#8095): measured once
     // however often it is placed, which each placement then turns; on the exact surfaces, or the
     // mesh of a body the kernel does not integrate (#27197).
-    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _, _)| *component).collect();
-    let spread_bodies: Vec<usize> =
-        components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
+    let asked_for = |p: &Placement, b: &solidcraft_doc::ModelBody| p.only.as_ref().is_none_or(|names| names.contains(&b.name));
+    let mut spread_bodies: BTreeSet<usize> = BTreeSet::new();
+    for p in placements.iter().filter(|_| moments) {
+        let own = by_component.get(&p.component).into_iter().flatten();
+        spread_bodies.extend(own.filter(|(_, b)| asked_for(p, b) && b.is_closed()).map(|(i, _)| *i));
+    }
+    let spread_bodies: Vec<usize> = spread_bodies.into_iter().collect();
+    let on_mesh = std::sync::atomic::AtomicBool::new(false);
     #[cfg(test)]
     work::count(|w| w.spreads += spread_bodies.len());
     let spreads = solidcraft_kernel::map_on_threads(&spread_bodies, 16, |&i| {
@@ -657,6 +717,9 @@ fn measure_together(
         }
         let body = state.bodies.get(i)?;
         let mut measured = solidcraft_io::inertia_properties(&body.body).ok().flatten()?;
+        if !body.body.is_mesh() && !matches!(solidcraft_kernel::measure_inertia(&body.body), Ok(Some(_))) {
+            on_mesh.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
             sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }
@@ -676,16 +739,16 @@ fn measure_together(
     }
     let mut active_paths: Vec<Vec<u64>> = Vec::new();
     let mut tasks: Vec<BodyTask<'_>> = Vec::new();
-    for (component, path, transform, asked) in selected_placements {
-        if path.iter().skip(asked).any(|id| reference.contains(id)) {
+    for p in placements {
+        if p.path.iter().skip(p.asked).any(|id| reference.contains(id)) {
             continue;
         }
         placement_count += 1;
         let path_index = active_paths.len();
-        active_paths.push(path);
-        for &(index, body) in by_component.get(&component).into_iter().flatten() {
-            let transform: Mat = doc.model_body_offset(body).map(|offset| solidcraft_doc::mat_mul(&transform, offset)).unwrap_or(transform);
-            tasks.push(BodyTask { component, path_index, body_index: index, body, transform });
+        active_paths.push(p.path.clone());
+        for &(index, body) in by_component.get(&p.component).into_iter().flatten().filter(|(_, b)| asked_for(&p, b)) {
+            let transform: Mat = doc.model_body_offset(body).map(|offset| solidcraft_doc::mat_mul(&p.world, offset)).unwrap_or(p.world);
+            tasks.push(BodyTask { component: p.component, path_index, body_index: index, body, transform });
         }
     }
     let total_bodies = tasks.len();
@@ -806,6 +869,7 @@ fn measure_together(
             volume += body_volume;
             mass += body_mass;
             moment += measured.centroid * body_mass;
+            volume_moment += measured.centroid * body_volume;
             parts.push((body_mass, measured.centroid, body_inertia));
             if body_inertia.is_none() {
                 inertia_omitted.push(body.name.to_string());
@@ -837,7 +901,7 @@ fn measure_together(
     if let Some(w) = &watch {
         w.progress("measuring", done, total_bodies);
     }
-    if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite()) {
+    if !(volume.is_finite() && area.is_finite() && mass.is_finite() && moment.is_finite() && volume_moment.is_finite()) {
         return Err(bad(cmd, "physical properties exceed supported numeric range"));
     }
     let centroid = if mass > 0.0 { Some(moment / mass) } else { None };
@@ -869,27 +933,30 @@ fn measure_together(
     let principal = at_centre.and_then(|i| inertia::principal(&i, EQUAL_MOMENTS));
     let bbox = (!bodies.is_empty()).then_some(BoundingBox { min: bounds.min, max: bounds.max });
     let inertia_about = about.map(|about| about.reply(centroid.zip(at_centre), mass));
-    Ok(PhysicalProperties {
-        path: selected.to_vec(),
-        coordinate_frame: "world".to_string(),
-        descendants,
+    let gyration = principal.and_then(|(moments, _)| {
+        let [a, b, c] = moments.map(|moment| cad_geom::mass::radius_of_gyration(moment, mass));
+        Some([a?, b?, c?])
+    });
+    Ok(Measured {
         placement_count,
-        body_count: bodies.len(),
         bodies,
         warnings,
-        unmeasured_bodies: unmeasured,
+        unmeasured,
+        exact_inertia: !on_mesh.into_inner(),
         total: TotalProperties {
             open_bodies_skipped: skipped,
             volume_mm3: volume,
             area_mm2: area,
             mass_g: mass,
             center_of_mass: centroid,
+            center_of_volume: (volume > 0.0).then(|| volume_moment / volume).filter(|c| c.is_finite()),
             first_moment_g_mm: moment,
             inertia_g_mm2: at_centre,
             partial_inertia_g_mm2: partial_inertia,
             inertia_omitted_bodies: inertia_omitted,
             principal_moments_g_mm2: principal.map(|(moments, _)| moments),
             principal_axes: principal.map(|(_, axes)| axes),
+            radii_of_gyration_mm: gyration,
             bbox,
             faces,
             edges,

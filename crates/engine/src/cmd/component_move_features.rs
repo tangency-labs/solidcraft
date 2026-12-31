@@ -354,7 +354,7 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let last = path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id));
         last.map(|o| o.name.clone()).unwrap_or_default()
     };
-    for item in doc.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+    for item in doc.measurements.iter_mut().flat_map(|m| m.all_items_mut()) {
         let Some(maker) = moved.iter().find(|f| f.id == item.maker) else { continue };
         let delta = mat_mul(&to_dest, &s.doc.component_transform(maker.component));
         if let Some(at) = item.at.as_mut().filter(|_| !is_identity(&delta)) {

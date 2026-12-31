@@ -1053,8 +1053,8 @@ SolidCraft reports the whole inertia tensor about the centre of mass in world ax
 them. The *first moments* are the mass times the centre of mass. About one axis it is a single
 number, and the *radius of gyration* is how far from that axis the whole mass would sit for it.
 
-- **In SolidCraft:** `inertia_g_mm2`, `principal_moments_g_mm2`, `principal_axes`,
-  `first_moment_g_mm` and `about` in `component.properties` and `occurrence.properties`; the
+- **In SolidCraft:** `inertia_g_mm2`, `principal_moments_g_mm2`, `radii_of_gyration_mm`,
+  `principal_axes`, `first_moment_g_mm` and `about` in `component.properties` and `occurrence.properties`; the
   Properties window's Moment of inertia section.
 - **Don't use:** rotational inertia, second moment of mass, mass moment.
 - **Elsewhere:** moment of inertia, inertia tensor, mass moment of inertia.

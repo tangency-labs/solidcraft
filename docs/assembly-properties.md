@@ -93,6 +93,9 @@ sheet's center of mass.
 Measuring a perforated sheet after scaling or shearing its metadata is not supported and
 returns an error. Rigid and mirrored placements preserve the analytic hole dimensions.
 
+`center_of_volume` of the `total` is the center of the closed bodies' volume, whatever they are
+made of. It is the center of mass when all of them have one density.
+
 ## Moment of inertia
 
 Each closed body's entry has `inertia_g_mm2`: its inertia tensor about its own center of mass,
@@ -107,6 +110,8 @@ in world axes, in g·mm². The `total` object has:
   first × the second, so the three make a right-handed frame. Moments within 0.1% of the largest
   count as equal, as a round body's two equal moments do. Their axes are then the world axes
   nearest the plane they share.
+- `radii_of_gyration_mm`: for each principal moment, √(moment / mass), the distance from its axis
+  at which the whole mass would have it.
 - `inertia_about`, only when the command has `about` (see below): the inertia about a point or an
   axis you name.
 

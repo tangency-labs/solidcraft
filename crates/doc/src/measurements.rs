@@ -34,9 +34,12 @@ pub struct KeptMeasurement {
     /// What is measured of the items: `distance`, `diameter` and so on (`measurement.add`).
     #[serde(default)]
     pub value: String,
-    /// The one or two things measured, in the order they were picked.
+    /// The things measured, in the order they were picked.
     #[serde(default)]
     pub items: Vec<MeasuredItem>,
+    /// What `inertia` is taken about. None: the centre of mass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<MeasuredAbout>,
     /// The read-only parameter it is in expressions (#14145). None: it can't be one, or an older
     /// version kept it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,11 +50,89 @@ pub struct KeptMeasurement {
     pub after: Option<u64>,
 }
 
+/// What the moments of inertia of a kept measurement are taken about, instead of the centre of
+/// mass. Any other `type` is a newer version's.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeasuredAbout {
+    /// `point` (`at`), `axis` (the line through `at` along `along`), `item` (the straight edge or
+    /// the round face `item`: its axis), `construction_point` or `construction_axis` (`feature`).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// In the coordinates of the component measured (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub along: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<MeasuredItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub feature: Option<u64>,
+}
+
+/// What one number of a kept measurement is a number of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantity {
+    Kind(Kind),
+    /// A moment of inertia, in g·mm².
+    Inertia,
+    /// A second moment of area, in mm⁴.
+    AreaMoment,
+}
+
+impl Quantity {
+    pub fn value(self, v: f64) -> Value {
+        match self {
+            Quantity::Kind(kind) => Value::of_kind(kind, v),
+            Quantity::Inertia => Value::with_dims(v, [2, 0, 1]),
+            Quantity::AreaMoment => Value::with_dims(v, [4, 0, 0]),
+        }
+    }
+
+    /// The unit it is shown in for a design in `units`.
+    pub fn unit(self, units: &str) -> String {
+        let length = || crate::expr::unit_for_design(Kind::Length, units);
+        match self {
+            Quantity::Kind(kind) => crate::expr::unit_for_design(kind, units),
+            Quantity::Inertia => format!("g·{}²", length()),
+            Quantity::AreaMoment => format!("{}⁴", length()),
+        }
+    }
+
+    /// `v` in [`Self::unit`].
+    pub fn in_unit(self, v: Value, units: &str) -> f64 {
+        let power = match self {
+            Quantity::Kind(_) => return crate::expr::value_in_unit(v, &self.unit(units)),
+            Quantity::Inertia => 2,
+            Quantity::AreaMoment => 4,
+        };
+        let one = crate::expr::value_in_unit(Value::length(1.0), &crate::expr::unit_for_design(Kind::Length, units));
+        (0..power).fold(v.v, |v, _| v * one)
+    }
+}
+
+/// One number of a kept measurement: what it is called behind the measurement's own name
+/// (`Balance.x`; empty for a measurement of a single number) and what it is.
+pub type Part = (&'static str, Quantity);
+
+const POSITION: [Part; 3] = [("x", Quantity::Kind(Kind::Length)), ("y", Quantity::Kind(Kind::Length)), ("z", Quantity::Kind(Kind::Length))];
+const INERTIA: [Part; 6] = [
+    ("xx", Quantity::Inertia),
+    ("yy", Quantity::Inertia),
+    ("zz", Quantity::Inertia),
+    ("xy", Quantity::Inertia),
+    ("yz", Quantity::Inertia),
+    ("xz", Quantity::Inertia),
+];
+const PRINCIPAL: [Part; 3] = [("p1", Quantity::Inertia), ("p2", Quantity::Inertia), ("p3", Quantity::Inertia)];
+const GYRATION: [Part; 3] = [("p1", Quantity::Kind(Kind::Length)), ("p2", Quantity::Kind(Kind::Length)), ("p3", Quantity::Kind(Kind::Length))];
+const AREA_MOMENTS: [Part; 3] = [("xx", Quantity::AreaMoment), ("yy", Quantity::AreaMoment), ("xy", Quantity::AreaMoment)];
+
 /// A face, an edge or a body a kept measurement measures.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeasuredItem {
-    /// `face`, `edge` or `body`.
+    /// `face`, `edge`, `body` or `component` (with everything in it).
     #[serde(rename = "type")]
     pub kind: String,
     /// The body in its own component, whatever its placements are called.
@@ -94,26 +175,75 @@ impl KeptMeasurement {
         !name.trim().is_empty() && name.chars().count() <= MAX_MEASUREMENT_NAME_CHARS && !name.chars().any(char::is_control)
     }
 
-    /// What the parameter is (`None`: a newer version's word).
-    pub fn kind(&self) -> Option<Kind> {
-        Some(match self.value.as_str() {
-            "distance" | "center_distance" | "max_distance" | "diameter" | "radius" | "length" => Kind::Length,
-            "angle" => Kind::Angle,
-            "area" => Kind::Area,
-            "volume" => Kind::Volume,
-            _ => return None,
-        })
+    /// The things it measures, and the edge or face its inertia is about.
+    pub fn all_items(&self) -> impl Iterator<Item = &MeasuredItem> {
+        self.items.iter().chain(self.about.iter().filter_map(|a| a.item.as_ref()))
     }
 
-    /// Whether `other` gives the same number of the same model.
+    /// [`Self::all_items`], to change them.
+    pub fn all_items_mut(&mut self) -> impl Iterator<Item = &mut MeasuredItem> {
+        self.items.iter_mut().chain(self.about.iter_mut().filter_map(|a| a.item.as_mut()))
+    }
+
+    /// The numbers it measures (none: a newer version's word).
+    pub fn parts(&self) -> &'static [Part] {
+        const LENGTH: &[Part] = &[("", Quantity::Kind(Kind::Length))];
+        const ANGLE: &[Part] = &[("", Quantity::Kind(Kind::Angle))];
+        const AREA: &[Part] = &[("", Quantity::Kind(Kind::Area))];
+        const VOLUME: &[Part] = &[("", Quantity::Kind(Kind::Volume))];
+        const MASS: &[Part] = &[("", Quantity::Kind(Kind::Mass))];
+        const ABOUT_AXIS: &[Part] = &[("", Quantity::Inertia)];
+        match self.value.as_str() {
+            "distance" | "center_distance" | "max_distance" | "diameter" | "radius" | "length" => LENGTH,
+            "angle" => ANGLE,
+            "area" | "surface_area" => AREA,
+            "volume" => VOLUME,
+            "mass" => MASS,
+            "center_of_mass" | "center_of_volume" => &POSITION,
+            "inertia" => match self.about.as_ref().map(|a| a.kind.as_str()) {
+                None | Some("point" | "construction_point") => &INERTIA,
+                Some("axis" | "item" | "construction_axis") => ABOUT_AXIS,
+                Some(_) => &[],
+            },
+            "principal_moments" => &PRINCIPAL,
+            "radii_of_gyration" => &GYRATION,
+            "second_moments_of_area" => &AREA_MOMENTS,
+            _ => &[],
+        }
+    }
+
+    /// The names its numbers have in expressions, in the order of [`Self::parts`].
+    pub fn param_names(&self) -> Vec<String> {
+        let Some(param) = self.param.as_deref() else { return Vec::new() };
+        self.parts().iter().map(|(part, _)| part_name(param, part)).collect()
+    }
+
+    /// Whether `name` is its parameter, or the name of one of its numbers.
+    fn is_named(&self, name: &str) -> bool {
+        let Some(rest) = self.param.as_deref().and_then(|p| name.strip_prefix(p)) else { return false };
+        rest.is_empty() || rest.strip_prefix('.').is_some_and(|part| self.parts().iter().any(|(p, _)| *p == part))
+    }
+
+    /// Whether what its bodies weigh, or the components placed in what it measures, changes it.
+    pub(crate) fn weighs(&self) -> bool {
+        let physical = matches!(self.value.as_str(), "mass" | "center_of_mass" | "inertia" | "principal_moments" | "radii_of_gyration");
+        physical || self.items.iter().any(|i| i.kind == "component")
+    }
+
+    /// Whether `other` gives the same numbers of the same model.
     pub(crate) fn measures_as(&self, other: &KeptMeasurement) -> bool {
-        self.value == other.value && self.after == other.after && self.items == other.items
+        self.value == other.value && self.after == other.after && self.items == other.items && self.about == other.about
     }
 }
 
-/// A kept measurement measured at its place of the timeline: the number (mm, radians, mm² or
-/// mm³), or why there is none.
-pub type Gauged = std::result::Result<f64, String>;
+/// `part` of the measurement whose parameter is `param`, in expressions.
+pub(crate) fn part_name(param: &str, part: &str) -> String {
+    if part.is_empty() { param.to_string() } else { format!("{param}.{part}") }
+}
+
+/// A kept measurement measured at its place of the timeline: its numbers in the order of its
+/// [`KeptMeasurement::parts`] (mm, radians, grams), or why there is none.
+pub type Gauged = std::result::Result<Vec<f64>, String>;
 
 /// Measures kept measurements in the model as it is after the last of the steps given: each
 /// feature's id with the model just after it, in the timeline's order. One answer for each.
@@ -132,17 +262,90 @@ pub(crate) fn gauge(doc: &Document, kept: &[&KeptMeasurement], steps: &[(u64, Ar
     let mut found = GAUGE.get().map(|gauge| gauge(doc, kept, steps)).unwrap_or_default();
     found.resize_with(kept.len(), || Err("it could not be measured".into()));
     // A number that is none is a reason.
-    found.into_iter().map(|n| n.and_then(|v| if v.is_finite() { Ok(v) } else { Err("it could not be measured".into()) })).collect()
+    let whole = |(n, m): (Gauged, &&KeptMeasurement)| match n {
+        Ok(v) if v.len() == m.parts().len() && v.iter().all(|v| v.is_finite()) => Ok(v),
+        Ok(_) => Err("it could not be measured".into()),
+        Err(why) => Err(why),
+    };
+    found.into_iter().zip(kept).map(whole).collect()
+}
+
+/// What a kept measurement was measured of, beside the model: the numbers stand while it measures
+/// the same thing and nothing weighs otherwise.
+#[derive(Clone)]
+pub(crate) struct MeasuredAs {
+    kept: KeptMeasurement,
+    weights: Option<Arc<Weights>>,
+}
+
+impl std::fmt::Debug for MeasuredAs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MeasuredAs").field("kept", &self.kept).field("weighs", &self.weights.is_some()).finish()
+    }
+}
+
+impl MeasuredAs {
+    /// `kept` in `doc`. `weights` holds those of `doc` once something asked for them.
+    pub(crate) fn of(doc: &Document, kept: &KeptMeasurement, weights: &mut Option<Arc<Weights>>) -> MeasuredAs {
+        let weights = kept.weighs().then(|| weights.get_or_insert_with(|| Arc::new(Weights::of(doc))).clone());
+        MeasuredAs { kept: kept.clone(), weights }
+    }
+
+    pub(crate) fn holds(&self, doc: &Document, kept: &KeptMeasurement) -> bool {
+        self.kept.measures_as(kept) && self.weights.as_ref().is_none_or(|w| w.hold(doc))
+    }
+}
+
+/// What a kept mass follows and the shape of the model does not show: what the bodies weigh, and
+/// which components are placed where.
+pub(crate) struct Weights {
+    materials: BTreeMap<String, String>,
+    file_materials: BTreeMap<String, String>,
+    user_materials: Vec<crate::UserMaterial>,
+    massless_bodies: std::collections::BTreeSet<String>,
+    body_masses: BTreeMap<String, f64>,
+    body_components: BTreeMap<String, u64>,
+    body_offsets: BTreeMap<String, crate::Mat>,
+    components: crate::Components,
+    occurrences: Vec<crate::Occurrence>,
+}
+
+impl Weights {
+    fn of(doc: &Document) -> Weights {
+        Weights {
+            materials: doc.materials.clone(),
+            file_materials: doc.file_materials.clone(),
+            user_materials: doc.user_materials.clone(),
+            massless_bodies: doc.massless_bodies.clone(),
+            body_masses: doc.body_masses.clone(),
+            body_components: doc.body_components.clone(),
+            body_offsets: doc.body_offsets.clone(),
+            components: doc.components.clone(),
+            occurrences: doc.occurrences.clone(),
+        }
+    }
+
+    fn hold(&self, doc: &Document) -> bool {
+        self.materials == doc.materials
+            && self.file_materials == doc.file_materials
+            && self.user_materials == doc.user_materials
+            && self.massless_bodies == doc.massless_bodies
+            && self.body_masses == doc.body_masses
+            && self.body_components == doc.body_components
+            && self.body_offsets == doc.body_offsets
+            && (self.components.shared_with(&doc.components) || self.components == doc.components)
+            && self.occurrences == doc.occurrences
+    }
 }
 
 /// What the kept measurements a design uses measured when it was evaluated last. Never saved, and
 /// no part of what the design is: a copy of the design starts with the same numbers and goes its
 /// own way. An entry stands only while its measurement still measures the same thing.
 #[derive(Default)]
-pub struct MeasuredNow(Mutex<Arc<BTreeMap<ObjectId, (KeptMeasurement, Gauged)>>>);
+pub struct MeasuredNow(Mutex<Arc<BTreeMap<ObjectId, (MeasuredAs, Gauged)>>>);
 
 impl MeasuredNow {
-    fn all(&self) -> Arc<BTreeMap<ObjectId, (KeptMeasurement, Gauged)>> {
+    fn all(&self) -> Arc<BTreeMap<ObjectId, (MeasuredAs, Gauged)>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -150,19 +353,19 @@ impl MeasuredNow {
         self.all().is_empty()
     }
 
-    pub(crate) fn set(&self, found: BTreeMap<ObjectId, (KeptMeasurement, Gauged)>) {
+    pub(crate) fn set(&self, found: BTreeMap<ObjectId, (MeasuredAs, Gauged)>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(found);
     }
 
-    pub(crate) fn add(&self, found: impl IntoIterator<Item = (KeptMeasurement, Gauged)>) {
+    pub(crate) fn add(&self, found: impl IntoIterator<Item = (MeasuredAs, Gauged)>) {
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let held = Arc::make_mut(&mut *held);
-        held.extend(found.into_iter().map(|(kept, n)| (kept.id, (kept, n))));
+        held.extend(found.into_iter().map(|(was, n)| (was.kept.id, (was, n))));
     }
 
-    /// What `kept` measured, when that was asked for.
-    pub(crate) fn of(&self, kept: &KeptMeasurement) -> Option<Gauged> {
-        self.all().get(&kept.id).filter(|(was, _)| was.measures_as(kept)).map(|(_, n)| n.clone())
+    /// What `kept` of `doc` measured, when that was asked for.
+    pub(crate) fn of(&self, doc: &Document, kept: &KeptMeasurement) -> Option<Gauged> {
+        self.all().get(&kept.id).filter(|(was, _)| was.holds(doc, kept)).map(|(_, n)| n.clone())
     }
 }
 
@@ -205,15 +408,17 @@ impl Document {
     /// or a function, say). `own`: the measurement's present parameter, which is no obstacle.
     pub fn measured_param_name(&self, name: &str, own: Option<&str>) -> String {
         let stem = param_spelling(name);
-        let free = |n: &str| Self::param_name_problem(n).is_none() && (own == Some(n) || !self.name_taken(n));
+        // (`Balance` is no free name either where a parameter is called `Balance.z`)
+        let inside: HashSet<&str> = self.taken_names().filter_map(|n| n.split_once('.')).map(|(first, _)| first).collect();
+        let free = |n: &str| Self::param_name_problem(n).is_none() && (own == Some(n) || !(self.name_taken(n) || inside.contains(n)));
         // More tries than there are names, so one of them is free.
         let tries = self.taken_names().count() + self.driven_names().count() + 2;
         (1..=tries).map(|n| if n == 1 { stem.clone() } else { format!("{stem}_{n}") }).find(|n| free(n)).unwrap_or(stem)
     }
 
-    /// The kept measurement whose parameter is `name`.
+    /// The kept measurement whose parameter is `name`, or one of whose numbers is (`Balance.x`).
     pub fn measured_param(&self, name: &str) -> Option<&KeptMeasurement> {
-        self.measurements.iter().find(|m| m.param.as_deref() == Some(name))
+        self.measurements.iter().find(|m| m.is_named(name))
     }
 
     /// The kept measurements some expression of the design reads.
@@ -222,7 +427,8 @@ impl Document {
             return Vec::new();
         }
         let used = self.names_read_anywhere();
-        self.measurements.iter().filter(|m| m.param.as_ref().is_some_and(|p| used.contains(p))).collect()
+        let read = |m: &&KeptMeasurement| m.param.as_ref().is_some_and(|p| used.contains(p)) || m.param_names().iter().any(|p| used.contains(p));
+        self.measurements.iter().filter(read).collect()
     }
 
     /// Whether the kept measurements the design uses measure the same things in `other`, under the
@@ -234,6 +440,14 @@ impl Document {
         }
     }
 
+    /// Whether what the design uses of its kept masses follows a weight that is another one in
+    /// `other`.
+    pub(crate) fn weighs_otherwise(&self, other: &Document) -> bool {
+        self.measurements.iter().any(|m| m.param.is_some() && m.weighs())
+            && self.measured_in_use().iter().any(|m| m.weighs())
+            && !Weights::of(self).hold(other)
+    }
+
     /// A deleted step takes no measurement with it: one measured after it is measured after the
     /// step before it now. `gone` are about to be deleted.
     pub(crate) fn move_measured_steps(&mut self, gone: &HashSet<u64>) {
@@ -241,11 +455,6 @@ impl Document {
             let Some(at) = m.after.filter(|id| gone.contains(id)).and_then(|id| self.features.iter().position(|f| f.id == id)) else { continue };
             m.after = self.features.iter().take(at).rev().find(|f| !gone.contains(&f.id)).map(|f| f.id);
         }
-    }
-
-    /// The number `kept` is in expressions, from what it measured.
-    pub(crate) fn measured_value(kept: &KeptMeasurement, found: f64) -> Option<Value> {
-        kept.kind().map(|k| Value::of_kind(k, found))
     }
 
     /// Kept measurements follow their body through `renames`, made at once: the feature that made
@@ -259,7 +468,7 @@ impl Document {
             return;
         }
         let mut measurements = std::mem::take(&mut self.measurements);
-        for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        for item in measurements.iter_mut().flat_map(KeptMeasurement::all_items_mut) {
             let its = |maker: &u64| item.maker == *maker || item.maker == 0;
             if let Some((.., new)) = renames.iter().find(|(maker, old, _)| *old == item.body && its(maker)) {
                 item.body.clone_from(new);

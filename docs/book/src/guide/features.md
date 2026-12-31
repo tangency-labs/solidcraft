@@ -122,6 +122,10 @@ lists what the design keeps and measures it again after every change, so you nee
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that
 can't be measured any more says why and shows no number.
 
+Properties has the same button next to the mass, the volume, the surface area, the centers and the
+moments of inertia. A kept value can be used in an expression of a later step: `Mass_1 / 2`, or
+`Balance.x` for one coordinate of a center kept as `Balance`.
+
 With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
 and combined length, including arc lengths. The curves need not be connected. Two edges also
 show their distance or angle when available. Selecting three or more faces or sketch regions

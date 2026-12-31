@@ -1425,7 +1425,7 @@ pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
 /// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
 /// were read off the display mesh: `measurement.list` measures many in one model. Without a session
 /// `st` is a step of the history, as the parameters read it, and only faces, edges and bodies are
-/// measured. `area_moments`: with a flat face's second moments of area, which no kept measurement gives.
+/// measured. `area_moments`: with a flat face's second moments of area, as `measurement.add` asks for them by name.
 pub(super) fn measure_items(
     s: Option<&Session>,
     st: &std::sync::Arc<solidcraft_doc::ModelState>,

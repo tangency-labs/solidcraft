@@ -1690,6 +1690,7 @@ fn replies_have_no_warnings_when_every_body_measures() {
             "area_mm2",
             "bbox",
             "center_of_mass",
+            "center_of_volume",
             "edges",
             "faces",
             "first_moment_g_mm",
@@ -1698,6 +1699,7 @@ fn replies_have_no_warnings_when_every_body_measures() {
             "open_bodies_skipped",
             "principal_axes",
             "principal_moments_g_mm2",
+            "radii_of_gyration_mm",
             "vertices",
             "volume_mm3"
         ]

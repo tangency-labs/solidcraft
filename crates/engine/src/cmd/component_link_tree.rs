@@ -551,7 +551,7 @@ pub(super) fn reroute_measurements(
     was: &BTreeSet<u64>,
     placed: &BTreeSet<u64>,
 ) {
-    if !d.measurements.iter().flat_map(|m| &m.items).any(|item| item.path.iter().any(|id| moved.contains(id))) {
+    if !d.measurements.iter().flat_map(|m| m.all_items()).any(|item| item.path.iter().any(|id| moved.contains(id))) {
         return;
     }
     let ways = |d: &Document, without: &BTreeSet<u64>| {
@@ -578,7 +578,7 @@ pub(super) fn reroute_measurements(
     let before = ways(d, &(placed - was));
     place(d, false);
     let (Some(before), Some(now)) = (before, now) else { return };
-    for item in d.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+    for item in d.measurements.iter_mut().flat_map(|m| m.all_items_mut()) {
         let Some(last) = item.path.iter().rposition(|id| moved.contains(id)) else { continue };
         let Some((down, below)) = item.path.split_at_checked(last + 1) else { continue };
         let Some((Some(Some(was)), Some(Some(is)))) = down.last().map(|id| (before.get(id), now.get(id))) else { continue };

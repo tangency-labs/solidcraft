@@ -1142,6 +1142,10 @@ pub struct TotalProperties {
     /// The centre of mass (mm); null when the mass is zero.
     #[schemars(with = "Option<[f64; 3]>")]
     pub center_of_mass: Option<Vec3>,
+    /// The centre of volume (mm): the centre of mass if all bodies had one density. Null when the
+    /// volume is zero.
+    #[schemars(with = "Option<[f64; 3]>")]
+    pub center_of_volume: Option<Vec3>,
     /// Mass times centre of mass (g·mm).
     #[schemars(with = "[f64; 3]")]
     pub first_moment_g_mm: Vec3,
@@ -1162,6 +1166,8 @@ pub struct TotalProperties {
     /// The principal axes: unit vectors, right-handed.
     #[schemars(with = "Option<[[f64; 3]; 3]>")]
     pub principal_axes: Option<[Vec3; 3]>,
+    /// The radius of gyration about each principal axis (mm), in the same order.
+    pub radii_of_gyration_mm: Option<[f64; 3]>,
     /// The box around all bodies; null when there are none.
     pub bbox: Option<BoundingBox>,
     pub faces: usize,

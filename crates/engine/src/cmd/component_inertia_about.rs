@@ -95,7 +95,7 @@ fn point_ref(v: &Value) -> std::result::Result<PointRef<'_>, String> {
 
 /// What `about` asks for, found in the design: in mm, in world coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum About {
+pub(in crate::cmd) enum About {
     Point(Vec3),
     /// A line through `origin` along the unit vector `direction`.
     Axis {

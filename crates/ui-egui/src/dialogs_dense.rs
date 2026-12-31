@@ -3258,9 +3258,10 @@ fn measured_item_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>,
 
 /// A flat face's second moments of area, folded away at first: the three moments with their copy
 /// buttons, then the centroid and the two axes they are about.
-fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, dual: bool) {
+/// `measurement.add`'s parameters once Keep is pressed, which keeps the three of them.
+fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, keep: &Keep<'_>, moments: &Value, dual: bool) -> Option<Value> {
     if !moments.is_object() || !host.expanded("measure_area_moments", tr!("measure.area_moments"), false) {
-        return;
+        return None;
     }
     let rows = [("Ixx", "ixx_mm4"), ("Iyy", "iyy_mm4"), ("Ixy", "ixy_mm4")]
         .into_iter()
@@ -3273,6 +3274,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
                 secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
                 copy_text: crate::prefs::show_measure(app, value, 4, dual),
                 copy: true,
+                action: keep.action(None).filter(|_| key == "ixx_mm4"),
                 ..Default::default()
             })
         })
@@ -3308,6 +3310,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
     ]
     .map(|(key, name, value)| crate::tool_form::Report::line(&format!("measure_area_{key}"), format!("{name}  {value}")));
     render(host, [Field::content("measure_area_axes", crate::tool_form::Content::Report(&lines))]);
+    acted.and_then(|_| keep.params("second_moments_of_area", None))
 }
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
@@ -3373,7 +3376,7 @@ fn measure_rows(
     // The area inside a loop is what was asked for: it comes before the length of every edge.
     let items_last = r["enclosed"].is_object();
     let mut kept = if items_last { None } else { measured_item_rows(app, host, &keep, items, *dual, false) };
-    area_moment_rows(app, host, &r["area_moments"], *dual);
+    kept = area_moment_rows(app, host, &keep, &r["area_moments"], *dual).or(kept);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
         if r.get("center_distance").is_some() {

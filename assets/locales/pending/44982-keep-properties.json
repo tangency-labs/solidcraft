@@ -1,0 +1,86 @@
+{
+  "en": {
+    "measure.about_axis": "About the axis through {at} along {along}",
+    "measure.about_center_of_mass": "About the center of mass",
+    "measure.about_edge": "About an edge of {body}",
+    "measure.about_face": "About the axis of a face of {body}",
+    "measure.about_named": "About {name}",
+    "measure.about_point": "About the point {at}",
+    "ui.properties.center_of_volume": "Center of volume",
+    "ui.properties.radii_of_gyration": "Radii of gyration ({unit})"
+  },
+  "ar": {
+    "measure.about_axis": "حول المحور المار بـ {at} باتجاه {along}",
+    "measure.about_center_of_mass": "حول مركز الكتلة",
+    "measure.about_edge": "حول حافة من {body}",
+    "measure.about_face": "حول محور وجه من {body}",
+    "measure.about_named": "حول {name}",
+    "measure.about_point": "حول النقطة {at}",
+    "ui.properties.center_of_volume": "مركز الحجم",
+    "ui.properties.radii_of_gyration": "أنصاف أقطار التدويم ({unit})"
+  },
+  "de": {
+    "measure.about_axis": "Um die Achse durch {at} entlang {along}",
+    "measure.about_center_of_mass": "Um den Massenschwerpunkt",
+    "measure.about_edge": "Um eine Kante von {body}",
+    "measure.about_face": "Um die Achse einer Fläche von {body}",
+    "measure.about_named": "Um {name}",
+    "measure.about_point": "Um den Punkt {at}",
+    "ui.properties.center_of_volume": "Volumenschwerpunkt",
+    "ui.properties.radii_of_gyration": "Trägheitsradien ({unit})"
+  },
+  "en-GB": {
+    "measure.about_center_of_mass": "About the centre of mass",
+    "ui.properties.center_of_volume": "Centre of volume"
+  },
+  "he": {
+    "measure.about_axis": "סביב הציר דרך {at} בכיוון {along}",
+    "measure.about_center_of_mass": "סביב מרכז המסה",
+    "measure.about_edge": "סביב מקצוע של {body}",
+    "measure.about_face": "סביב הציר של פאה של {body}",
+    "measure.about_named": "סביב {name}",
+    "measure.about_point": "סביב הנקודה {at}",
+    "ui.properties.center_of_volume": "מרכז הנפח",
+    "ui.properties.radii_of_gyration": "רדיוסי אינרציה ({unit})"
+  },
+  "ja": {
+    "measure.about_axis": "{at} を通る {along} 方向の軸まわり",
+    "measure.about_center_of_mass": "重心まわり",
+    "measure.about_edge": "{body} のエッジまわり",
+    "measure.about_face": "{body} の面の軸まわり",
+    "measure.about_named": "{name} まわり",
+    "measure.about_point": "点 {at} まわり",
+    "ui.properties.center_of_volume": "体積中心",
+    "ui.properties.radii_of_gyration": "回転半径 ({unit})"
+  },
+  "ko": {
+    "measure.about_axis": "{at}을(를) 지나는 {along} 방향 축 기준",
+    "measure.about_center_of_mass": "질량 중심 기준",
+    "measure.about_edge": "{body}의 모서리 기준",
+    "measure.about_face": "{body}의 면의 축 기준",
+    "measure.about_named": "{name} 기준",
+    "measure.about_point": "점 {at} 기준",
+    "ui.properties.center_of_volume": "체적 중심",
+    "ui.properties.radii_of_gyration": "회전 반경 ({unit})"
+  },
+  "vi": {
+    "measure.about_axis": "Quanh trục đi qua {at} dọc theo {along}",
+    "measure.about_center_of_mass": "Quanh trọng tâm",
+    "measure.about_edge": "Quanh một cạnh của {body}",
+    "measure.about_face": "Quanh trục của một mặt của {body}",
+    "measure.about_named": "Quanh {name}",
+    "measure.about_point": "Quanh điểm {at}",
+    "ui.properties.center_of_volume": "Tâm thể tích",
+    "ui.properties.radii_of_gyration": "Bán kính quán tính ({unit})"
+  },
+  "zh": {
+    "measure.about_axis": "绕通过 {at}、沿 {along} 的轴",
+    "measure.about_center_of_mass": "相对质心",
+    "measure.about_edge": "绕 {body} 的一条边",
+    "measure.about_face": "绕 {body} 上一个面的轴",
+    "measure.about_named": "相对 {name}",
+    "measure.about_point": "相对点 {at}",
+    "ui.properties.center_of_volume": "体积中心",
+    "ui.properties.radii_of_gyration": "回转半径 ({unit})"
+  }
+}

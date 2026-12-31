@@ -13,6 +13,7 @@ mod import_order;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::expr::{self, Expr, Kind, ParamDef, Value};
+use crate::measurements::Quantity;
 use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
@@ -216,7 +217,9 @@ pub struct DrivenParam {
     /// The kept measurement it is, instead of a sketch's dimension (#14145): the feature is then
     /// the step it is measured after.
     pub measured: Option<crate::ids::ObjectId>,
-    pub kind: Kind,
+    /// Which of that measurement's numbers it is ([`crate::measurements::KeptMeasurement::parts`]).
+    pub part: usize,
+    pub quantity: Quantity,
     /// Why a kept measurement has no value.
     pub problem: Option<String>,
 }
@@ -224,7 +227,7 @@ pub struct DrivenParam {
 impl DrivenParam {
     /// The unit it is shown in for a design in `units`.
     fn unit(&self, units: &str) -> String {
-        expr::unit_for_design(self.kind, units)
+        self.quantity.unit(units)
     }
 
     /// Why nothing reads it, a kept measurement without a value.
@@ -339,32 +342,32 @@ impl Document {
     /// measurements some expression uses, which it measures as it gets to their steps.
     pub(crate) fn evaluated_driven_params(&self) -> Vec<DrivenParam> {
         let mut out = self.driven_dimensions();
-        out.extend(self.measured_in_use().into_iter().filter_map(|m| self.measured_place(m)));
+        out.extend(self.measured_in_use().into_iter().flat_map(|m| self.measured_places(m)));
         out
     }
 
     /// Every kept measurement that is a parameter, in the order they were kept (#14145). One that
     /// nothing asked for has neither a value nor a `problem`.
     pub fn measured_params(&self) -> Vec<DrivenParam> {
-        self.measurements
-            .iter()
-            .filter_map(|m| {
-                let mut d = self.measured_place(m)?;
-                match self.measured_now.of(m) {
+        let with_value = |m| {
+            let now = self.measured_now.of(self, m);
+            self.measured_places(m).into_iter().map(move |mut d| {
+                match &now {
                     Some(_) if d.problem.is_some() => {}
-                    Some(Ok(v)) => d.value = Self::measured_value(m, v),
-                    Some(Err(why)) => d.problem = Some(why),
+                    Some(Ok(v)) => d.value = v.get(d.part).map(|v| d.quantity.value(*v)),
+                    Some(Err(why)) => d.problem = Some(why.clone()),
                     None => d = DrivenParam { active: false, problem: None, ..d },
                 }
-                Some(d)
+                d
             })
-            .collect()
+        };
+        self.measurements.iter().flat_map(with_value).collect()
     }
 
     /// Where the kept measurement `m` is measured, with the reason if that alone gives it no value.
-    /// `None`: it is no parameter.
-    pub fn measured_place(&self, m: &crate::measurements::KeptMeasurement) -> Option<DrivenParam> {
-        let (name, kind) = (m.param.clone()?, m.kind()?);
+    /// One for each of its numbers; none: it is no parameter.
+    pub fn measured_places(&self, m: &crate::measurements::KeptMeasurement) -> Vec<DrivenParam> {
+        let Some(param) = m.param.as_deref() else { return Vec::new() };
         let at = m.after.and_then(|id| self.feature_index(id));
         let feature_name = at.and_then(|i| self.features.get(i)).map(|f| f.name.clone()).unwrap_or_default();
         let active = at.is_some_and(|i| i < self.marker.unwrap_or(usize::MAX));
@@ -373,18 +376,30 @@ impl Document {
             Some(_) if !active => Some(format!("it is measured after `{feature_name}`, which is past the history marker")),
             Some(_) => None,
         };
-        Some(DrivenParam {
-            name,
+        let of = |(part, &(name, quantity)): (usize, &crate::measurements::Part)| DrivenParam {
+            name: crate::measurements::part_name(param, name),
             feature_index: at.unwrap_or(0),
             feature_id: m.after.unwrap_or(0),
-            feature_name,
+            feature_name: feature_name.clone(),
             constraint_id: String::new(),
             value: None,
-            is_angle: kind == Kind::Angle,
+            is_angle: quantity == Quantity::Kind(Kind::Angle),
             active,
             measured: Some(m.id),
-            kind,
-            problem,
+            part,
+            quantity,
+            problem: problem.clone(),
+        };
+        m.parts().iter().enumerate().map(of).collect()
+    }
+
+    /// The names of kept measurements of several numbers that stand for none of them, with what to
+    /// use instead: `Balance` is no number, `Balance.x` is.
+    pub(crate) fn measured_without_part(&self) -> impl Iterator<Item = (String, String)> {
+        self.measurements.iter().filter_map(|m| {
+            let (param, names) = (m.param.clone()?, m.param_names());
+            let (first, last) = (names.first()?, names.last()?);
+            (names.len() > 1).then(|| (param.clone(), format!("`{param}` has {} numbers: use one of `{first}` to `{last}`", names.len())))
         })
     }
 
@@ -406,7 +421,8 @@ impl Document {
                     is_angle,
                     active,
                     measured: None,
-                    kind: if is_angle { Kind::Angle } else { Kind::Length },
+                    part: 0,
+                    quantity: Quantity::Kind(if is_angle { Kind::Angle } else { Kind::Length }),
                     problem: None,
                 });
             }
@@ -498,14 +514,18 @@ impl Document {
 
     /// Timeline ordering violations for driven sketch dimensions: `(param_errors, first_error)`.
     pub(crate) fn driven_timeline_violations(&self) -> (BTreeMap<String, String>, Option<String>) {
+        let mut measured_names: Vec<(String, usize)> = Vec::new();
         let mut driven_owner: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
         let mut measured: BTreeSet<&str> = BTreeSet::new();
         for m in &self.measurements {
             // One without a step has no place to be read before.
-            if let (Some(name), Some(at)) = (m.param.as_deref(), m.after.and_then(|id| self.feature_index(id))) {
-                measured.insert(name);
-                driven_owner.entry(name).or_insert((at, name));
+            if let Some(at) = m.after.and_then(|id| self.feature_index(id)) {
+                measured_names.extend(m.param_names().into_iter().map(|name| (name, at)));
             }
+        }
+        for (name, at) in &measured_names {
+            measured.insert(name.as_str());
+            driven_owner.entry(name.as_str()).or_insert((*at, name.as_str()));
         }
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -635,11 +655,15 @@ impl Document {
     fn reads_driven_out_of_order(&self, name: &str, index: &std::collections::HashMap<&str, DefAt<'_>>) -> bool {
         // Places by halves: a measurement is taken after its whole step, later than what the step's
         // own sketch measures.
-        let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut measured_names: Vec<(String, usize)> = Vec::new();
         for m in &self.measurements {
-            if let (Some(name), Some(at)) = (m.param.as_deref(), m.after.and_then(|id| self.feature_index(id))) {
-                driven_owner.entry(name).or_insert(2 * at + 1);
+            if let Some(at) = m.after.and_then(|id| self.feature_index(id)) {
+                measured_names.extend(m.param_names().into_iter().map(|name| (name, 2 * at + 1)));
             }
+        }
+        let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
+        for (name, at) in &measured_names {
+            driven_owner.entry(name.as_str()).or_insert(*at);
         }
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -703,7 +727,7 @@ impl Document {
     }
 
     pub(crate) fn name_taken(&self, n: &str) -> bool {
-        self.user_parameter_groups.roots().any(|name| name == n) || self.has_parameter(n)
+        self.user_parameter_groups.roots().any(|name| name == n) || self.has_parameter(n) || self.measured_param(n).is_some()
     }
 
     /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
@@ -1242,7 +1266,7 @@ impl Document {
                 expression: if is_measured { "(measured)" } else { "(driven)" }.into(),
                 unit: unit.clone(),
                 value: v.map(|v| expr::round_reported(expr::reported_value(v))),
-                display_value: v.map(|v| expr::round_reported(expr::value_in_unit(v, &unit))),
+                display_value: v.map(|v| expr::round_reported(d.quantity.in_unit(v, &self.units))),
                 error,
                 comment: self.param_comments.get(&d.name).cloned().unwrap_or_default(),
                 source: if is_measured { "measured" } else { "driven" },
@@ -2349,6 +2373,11 @@ struct ParameterRename<'a> {
     numeric: &'a dyn Fn(&str) -> String,
 }
 
+/// What `name` is called after the renames `pairs`.
+fn renamed_to<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    pairs.iter().find(|(old, _)| old == name).map(|(_, new)| new.as_str())
+}
+
 pub(crate) fn check_rewritten_len(old: &str, new: &str, before: &str, after: &str, what: &str) -> Result<()> {
     if after != before && after.len() > 4096 {
         return Err(DocError::Invalid(format!("renaming `{old}` to `{new}` makes {what} longer than 4096 bytes")));
@@ -2595,7 +2624,7 @@ impl Document {
     /// and the error of each one that has none.
     fn driven_param_tables(&self, live_driven: Option<&BTreeMap<String, Value>>) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         let mut driven = BTreeMap::new();
-        let mut unavailable = BTreeMap::new();
+        let mut unavailable: BTreeMap<String, String> = self.measured_without_part().collect();
         for d in self.driven_params() {
             if d.measured.is_some() {
                 // Worked out as the design was evaluated, wherever its sketches are read from.
@@ -2650,7 +2679,7 @@ impl Document {
         let unit = match self.param(name) {
             Some(p) => p.unit.clone(),
             None => match self.driven_param(name) {
-                Some(d) => d.unit(&self.units),
+                Some(d) => return Some(d.quantity.in_unit(*v, &self.units)),
                 None => v.kind().map(|k| k.default_unit().to_string()).unwrap_or_default(),
             },
         };
@@ -2983,7 +3012,27 @@ impl Document {
         {
             return Err(DocError::Invalid(format!("update SolidCraft before renaming `{old}`: an unread input of feature `{feature}` may use it")));
         }
-        self.rename_param_with(old, new, &|e| expr::rename_reference(e, old, new.trim()))
+        let (old, new) = self.measured_stems(old, new);
+        let pairs = self.renamed_names(&old, &new);
+        self.rename_param_with(&old, &new, &|e| expr::rename_references(e, &|name| renamed_to(&pairs, name)))
+    }
+
+    /// `old` and `new` as the names of a whole kept measurement: renaming `Balance.x` to `Centre.x`
+    /// renames `Balance` to `Centre`.
+    fn measured_stems(&self, old: &str, new: &str) -> (String, String) {
+        let new = new.trim();
+        match self.measured_param(old).and_then(|m| m.param.as_deref()) {
+            Some(param) if param != old => (param.into(), old.strip_prefix(param).and_then(|part| new.strip_suffix(part)).unwrap_or(new).into()),
+            _ => (old.into(), new.into()),
+        }
+    }
+
+    /// Every name that changes with the parameter `old`, and what it is then: a kept measurement
+    /// takes the names of its numbers along.
+    fn renamed_names(&self, old: &str, new: &str) -> Vec<(String, String)> {
+        let parts = self.measured_param(old).into_iter().flat_map(|m| m.parts()).filter(|(part, _)| !part.is_empty());
+        let part = |(part, _): &crate::measurements::Part| (format!("{old}.{part}"), format!("{new}.{part}"));
+        std::iter::once((old.to_string(), new.to_string())).chain(parts.map(part)).collect()
     }
 
     /// Rename the parameters and feature inputs of an older design whose names are now units
@@ -3095,7 +3144,8 @@ impl Document {
         let previous = next.user_parameter_groups.members.remove(old);
         let target = if old.contains('.') || namespace.is_some() { namespace } else { previous };
         next.user_parameter_groups.bind(new, target);
-        let count = next.apply_parameter_rename(&ParameterRename { old, new, lookup: &|key| (key == old).then_some(new), numeric: rename })?;
+        let pairs = self.renamed_names(old, new);
+        let count = next.apply_parameter_rename(&ParameterRename { old, new, lookup: &|key| renamed_to(&pairs, key), numeric: rename })?;
         *self = next;
         Ok(count)
     }
@@ -3111,9 +3161,13 @@ impl Document {
             .map(|p| p.name.as_str())
             .chain(next.text_params.iter().map(|p| p.name.as_str()))
             .chain(next.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)))
-            .chain(next.measurements.iter().filter_map(|m| m.param.as_deref()))
             .chain([old])
-            .filter_map(|name| Some((name.to_owned(), lookup(name)?.to_owned())))
+            .map(str::to_owned)
+            .chain(next.measurements.iter().flat_map(|m| m.param.clone().into_iter().chain(m.param_names())))
+            .filter_map(|name| {
+                let to = lookup(&name)?.to_owned();
+                Some((name, to))
+            })
             .collect();
         next.note_param_renames(renamed);
         // The sketches on the drawings' sheets and views (#39397); a drawing without the name keeps

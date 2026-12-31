@@ -119,6 +119,10 @@ fn parameters(target: &mut Document, source: &Document, features: &[Feature], ma
         if work > 100_000 {
             return Err(bad(CMD, "copied parameter references exceed work limit"));
         }
+        // A point's coordinate (`p1.x`) comes with its sketch.
+        if name.contains('.') && !definitions.contains_key(&name) && source.measured_param(&name).is_none() {
+            continue;
+        }
         if used.insert(name.clone()) {
             let p = definitions.get(&name).ok_or_else(|| bad(CMD, format!("copied sketch uses missing parameter {name}")))?;
             pending.extend(solidcraft_doc::expr::references(&p.expr));
@@ -700,6 +704,26 @@ fn onto_plane(matrix: &solidcraft_doc::Mat, plane: solidcraft_sketch::OriginPlan
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    /// A point placed by another one's coordinate reads no parameter of the other design: the sketch
+    /// comes whole, and only the parameters its other expressions read come with it.
+    #[test]
+    fn a_points_coordinate_is_no_missing_parameter() {
+        let mut s = crate::Session::default();
+        let steps = [
+            ("parameters.change", serde_json::json!({"name": "gap", "expression": "5 mm"})),
+            ("sketch.create", serde_json::json!({"plane": "XY"})),
+            ("sketch.point", serde_json::json!({"point": [3, 4]})),
+            ("sketch.point", serde_json::json!({"point": ["p1.x + gap", "p1.y"]})),
+        ];
+        for (command, params) in steps {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        let mut target = Document::new("target");
+        let mut mapped = BTreeMap::new();
+        parameters(&mut target, &s.doc, &s.doc.features, &mut mapped).unwrap();
+        assert_eq!(mapped.keys().collect::<Vec<_>>(), ["gap"]);
+    }
 
     #[test]
     fn namespace_copy_maps_the_dependency_closure_without_shadowing_a_root() {

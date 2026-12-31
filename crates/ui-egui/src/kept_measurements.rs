@@ -1,5 +1,5 @@
 //! Kept measurements in the Measure window (#39287): the Keep button on its results, and the list
-//! of what the design keeps, measured in the design as it is now.
+//! of what the design keeps (from Properties too, #44982), measured in the design as it is now.
 //!
 //! The design saves what is measured, never the number, so the list measures again after every
 //! change: `measurement.list` on a copy of the session, beside the window's thread, and only while
@@ -156,6 +156,22 @@ fn not_kept(why: NotKept) -> &'static str {
     }
 }
 
+/// Keep a value of Properties, and say in the status line under which name, or why not. Whether it
+/// is kept.
+pub(crate) fn keep_value(app: &mut SolveApp, params: Value) -> bool {
+    match change(app, "measurement.add", params) {
+        Ok(row) => {
+            let name = row["name"].as_str().unwrap_or_default();
+            app.set_localized_status(tr!("measure.keep_done", name = name), false);
+            true
+        }
+        Err(e) => {
+            app.set_status(e, true);
+            false
+        }
+    }
+}
+
 /// Keep what a Keep button was pressed for, under the name the command gives it.
 pub(crate) fn keep(app: &mut SolveApp, d: &mut Dialog, params: Value) {
     let draft = &mut d.kept_measurements;
@@ -288,7 +304,9 @@ fn value_text(app: &SolveApp, row: &Value) -> String {
             .map(|v| crate::prefs::show_mm(app, v, 1))
             .or_else(|| number("mm2").map(|v| crate::prefs::show_mm(app, v, 2)))
             .or_else(|| number("mm3").map(|v| crate::prefs::show_mm(app, v, 3)))
-            .or_else(|| number("deg").map(|v| format!("{v:.3}°"))),
+            .or_else(|| number("deg").map(|v| format!("{v:.3}°")))
+            .or_else(|| number("g").map(|v| crate::prefs::show_mass(app, v)))
+            .or_else(|| number("g_mm2").map(|v| inertia_text(app, v))),
         Some("not_now") => return tr!("measure.kept_not_now").to_owned(),
         Some("lost") => return tr!("measure.kept_lost").to_owned(),
         _ => None,
@@ -298,6 +316,55 @@ fn value_text(app: &SolveApp, row: &Value) -> String {
         Some(value) => value,
         None => tr!("measure.kept_unmeasured").to_owned(),
     }
+}
+
+/// A moment of inertia in g × the design's length unit squared.
+fn inertia_text(app: &SolveApp, v: f64) -> String {
+    let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+    format!("{} g·{unit}²", crate::design_properties::number_text(app, v * k * k))
+}
+
+/// A value of several numbers under its name, each as Properties shows it: the entries of an inertia
+/// with their names (`Ixx`), any others in the order they have there. Their unit stands once, at the end.
+fn parts_text(app: &SolveApp, row: &Value) -> Option<String> {
+    let parts = row["parts"].as_array()?;
+    let numbers: Vec<f64> = parts.iter().filter_map(|part| part["value"].as_f64()).collect();
+    let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+    let (scale, unit) = match parts.first()?["unit"].as_str()? {
+        "mm" => (k, unit.to_owned()),
+        "mm⁴" => (k * k * k * k, format!("{unit}⁴")),
+        _ => (k * k, format!("g·{unit}²")),
+    };
+    let value = row["value"].as_str().unwrap_or_default();
+    if matches!(value, "inertia" | "second_moments_of_area") {
+        let largest = numbers.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let shown = |x: f64| crate::design_properties::number_text(app, crate::design_properties::tensor_entry(x, largest) * scale);
+        let names = parts.iter().map(|part| part["part"].as_str().unwrap_or_default());
+        let named: Vec<String> = names.zip(numbers).map(|(name, x)| format!("I{name} {}", shown(x))).collect();
+        return Some(format!("{} {unit}", named.join(", ")));
+    }
+    let centre = value.starts_with("center_of_");
+    let shown = |x: f64| if centre { crate::prefs::show_mm_bare(app, x) } else { crate::design_properties::number_text(app, x * scale) };
+    Some(format!("({}) {unit}", numbers.into_iter().map(shown).collect::<Vec<_>>().join(", ")))
+}
+
+/// What a kept moment of inertia is about, so that two of them can't be mixed up.
+fn about_note(app: &SolveApp, row: &Value) -> Option<String> {
+    let about = row.get("about").filter(|a| a.is_object())?;
+    let numbers = |key: &str, show: &dyn Fn(f64) -> String| {
+        let all: Vec<String> = about[key].as_array().into_iter().flatten().filter_map(Value::as_f64).map(show).collect();
+        format!("({})", all.join(", "))
+    };
+    let point = || numbers("at", &|v| crate::prefs::show_mm_bare(app, v));
+    let name = about["name"].as_str().unwrap_or_default();
+    Some(match about["type"].as_str()? {
+        "center_of_mass" => tr!("measure.about_center_of_mass").to_owned(),
+        "point" => tr!("measure.about_point", at = &point()),
+        "axis" => tr!("measure.about_axis", at = &point(), along = &numbers("along", &|v| format!("{v:.4}"))),
+        "item" if about["item"].as_str() == Some("face") => tr!("measure.about_face", body = name),
+        "item" => tr!("measure.about_edge", body = name),
+        _ => tr!("measure.about_named", name = name),
+    })
 }
 
 /// What a measured row is in expressions: always for the one picked, and for any other one only
@@ -311,8 +378,25 @@ fn parameter_note(app: &SolveApp, row: &Value, chosen: bool) -> Option<String> {
     if let Some(why) = parameter["why"].as_str() {
         return Some(tr!("measure.kept_parameter_lost", name = name, why = &crate::i18n::tr_diagnostic(why)));
     }
-    let (after, value) = (parameter["after"].as_str()?, parameter["value"].as_f64()?);
-    let shown = ["mm", "deg", "mm2", "mm3"].into_iter().find_map(|unit| Some((unit, row[unit].as_f64()?)));
+    let after = parameter["after"].as_str()?;
+    if let Some(values) = parameter["values"].as_array() {
+        let names: Vec<&str> = values.iter().filter_map(|v| v["name"].as_str()).collect();
+        let (names, parts) = (names.join(", "), row["parts"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let differs = |(part, v): (&Value, &Value)| {
+            let (now, then) = (part["value"].as_f64()?, v["value"].as_f64()?);
+            Some((now - then).abs() > 1e-9 * now.abs().max(1.0))
+        };
+        if parts.iter().zip(values).any(|pair| differs(pair) == Some(true)) {
+            let mut there = row.clone();
+            let slots = there["parts"].as_array_mut().into_iter().flatten().zip(values);
+            slots.for_each(|(part, v)| part["value"] = v["value"].clone());
+            let text = parts_text(app, &there)?;
+            return Some(tr!("measure.kept_parameter_then", name = &names, step = after, value = &text));
+        }
+        return chosen.then(|| tr!("measure.kept_parameter", name = &names, step = after));
+    }
+    let value = parameter["value"].as_f64()?;
+    let shown = ["mm", "deg", "mm2", "mm3", "g", "g_mm2"].into_iter().find_map(|unit| Some((unit, row[unit].as_f64()?)));
     let there = match shown {
         Some((unit, _)) => value_text(app, &json!({"state": "ok", unit: value})),
         // Nothing beside the name says what kind of number it is.
@@ -327,10 +411,19 @@ fn parameter_note(app: &SolveApp, row: &Value, chosen: bool) -> Option<String> {
 /// One line of the list. `row`: the measurement measured in the design as it is now, once it is.
 fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: bool) -> Readout {
     let state = row.and_then(|row| row["state"].as_str());
+    // Several numbers go under the name: beside it they would leave it no room.
+    let several = row.and_then(|row| {
+        let numbers = parts_text(app, row)?;
+        Some(if row["exact"].as_bool() == Some(false) { tr!("measure.kept_about", value = &numbers) } else { numbers })
+    });
     Readout {
         key: format!("kept_{}", kept.id),
         name: kept.name.clone(),
-        value: row.map_or_else(|| tr!("measure.kept_updating").to_owned(), |row| value_text(app, row)),
+        value: match row {
+            None => tr!("measure.kept_updating").to_owned(),
+            Some(_) if several.is_some() => String::new(),
+            Some(row) => value_text(app, row),
+        },
         selected: Some(chosen),
         flagged: state == Some("lost"),
         action: Some(ReadoutAction {
@@ -343,7 +436,9 @@ fn readout(app: &SolveApp, kept: &KeptMeasurement, row: Option<&Value>, chosen: 
         note: row.and_then(|row| {
             let why = row["why"].as_str().map(crate::i18n::tr_diagnostic);
             // One that is not there now can still have been there at its step.
-            why.or_else(|| parameter_note(app, row, chosen))
+            let notes = [several, about_note(app, row), why.or_else(|| parameter_note(app, row, chosen))];
+            let notes: Vec<String> = notes.into_iter().flatten().collect();
+            (!notes.is_empty()).then(|| notes.join("\n"))
         }),
         ..Default::default()
     }
@@ -361,6 +456,10 @@ fn measured_items(row: &Value) -> Vec<Sel> {
             "face" => place().map(|(index, point)| Sel::Face { body, index, point }),
             "edge" => place().map(|(index, point)| Sel::Edge { body, index, point }),
             "body" => Some(Sel::Body { name: body }),
+            "component" => {
+                let path: Vec<u64> = item["occurrence"].as_array()?.iter().filter_map(Value::as_u64).collect();
+                (!path.is_empty()).then_some(Sel::Occurrence { path })
+            }
             _ => None,
         }
     };
@@ -371,7 +470,7 @@ fn measured_items(row: &Value) -> Vec<Sel> {
 fn wanted(value: &str) -> std::ops::RangeInclusive<usize> {
     match value {
         "distance" | "center_distance" | "max_distance" => 2..=2,
-        "angle" => 1..=2,
+        "angle" | "second_moments_of_area" => 1..=2,
         _ => 1..=1,
     }
 }
@@ -501,7 +600,7 @@ fn chosen_rows(
         }
     } else {
         // Measure picks no whole bodies.
-        let body = kept.items.iter().any(|item| item.kind == "body");
+        let body = kept.items.iter().any(|item| matches!(item.kind.as_str(), "body" | "component"));
         let name = chosen.name.trim();
         let renames = name != kept.name && KeptMeasurement::name_is_valid(name);
         let (mut rename, mut again) = (false, false);

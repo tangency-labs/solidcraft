@@ -6,9 +6,9 @@ A distance, a diameter or another figure that the design remembers and measures 
 
 Every result in **Measure** that a design can keep has a **Keep** button: a pair's distance, centre distance, closest and farthest distance and angle, and each picked item's own diameter, radius, length, area or arc angle. A click keeps that value under a default name, such as `Distance 1`.
 
-The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, a face or edge of a mesh body, or the cut face of a section, which goes with the section. Offsets in X, Y and Z, perimeters, the area inside several edges, slot sizes, second moments of area and positions are no kept values and have no button.
+The button is off where the design has no lasting way back to what was picked, and says why: a point, sketch geometry, a plane, an axis, a construction point, a face or edge of a mesh body, or the cut face of a section, which goes with the section. Offsets in X, Y and Z, perimeters, the area inside several edges, slot sizes and positions are no kept values and have no button.
 
-Under the results, **Kept** lists every kept measurement of the design with its value in the design's units:
+Under the results, **Kept** lists every kept measurement of the design with its value in the design's units (a centre and other values of several numbers have them under the name):
 
 - **Updating** while it is measured. The list measures after the rebuild, beside the window's thread, and only while it is open. An old number never shows in the meantime.
 - **About** before a number that was read off the display mesh (`exact` is `false`).
@@ -16,7 +16,7 @@ Under the results, **Kept** lists every kept measurement of the design with its 
 
 A click on a row lights the faces, edges and bodies it measures and offers its name to change and **Pick again**. That clears the window's picks, except for what is left of a measurement that misses something. Pick what it is to measure, then press **Use these picks**. The cross at the end of a row deletes the measurement. Each of these runs the command below, so it is one undo step.
 
-A measurement of a whole body comes from the command: Measure picks no bodies, so it can't be picked again there.
+A measurement of bodies or of a component comes from **Keep** in Properties or from the command: Measure picks no bodies, so it can't be picked again there.
 
 ## As a parameter
 
@@ -26,18 +26,21 @@ A kept measurement can be used by name in the expressions of later steps, like a
 - **Where it is measured**: just after one step of the History, the earliest one that gives the value it has when it is kept. Only steps after that one can use it. A step that would have to wait for itself is refused, and the message names the steps: "`End_span` is measured after `Bar`, so `Bar` cannot use it". What a later step does to the face or edge changes the number in Measure, not the parameter; Measure shows both then. Picked again, it stays at its step when what is picked is there, else it moves to the earliest step that has it.
 - **Read only**: Parameters lists it with its value, the step and what uses it. The value can't be typed.
 - **Without a value** (a face that is gone, a step that is suppressed, failed or behind the history marker) it has no number at all: the steps that use it fail and say why, and come back with it.
+- **Several numbers**: a centre, an inertia and the like have one name for each number: `Balance.x`, `Balance.y`, `Balance.z`, `J.xx`. The name alone (`Balance`) is no number and is refused. Renaming the measurement renames them all.
 - A measurement that is used can't be deleted. The message names what uses it.
 - Deleting the step it is measured after moves it to the step before.
 
-Not every kept measurement is a parameter; its row says why. Components are placed after every step, so a measurement between two placed components has no step of its own. A number read off the display mesh (`exact` is `false`) is only about right and drives nothing. A measurement kept by an older version gets a name in expressions when it is renamed or picked again.
+A mass, a centre and an inertia follow the materials as well as the shape. As parameters their centres and moments are in the coordinates of the component measured, where its features are; the row gives them where the design shows the component.
+
+Not every kept measurement is a parameter; its row says why. The mass, the volume and the surface area of a component with components placed in it are parameters; its centres and its inertia are not, and neither is anything of bodies in several placements. Components are placed after every step, so a measurement between two placed components has no step of its own. A number read off the display mesh (`exact` is `false`) is only about right and drives nothing. A measurement kept by an older version gets a name in expressions when it is renamed or picked again.
 
 ## Commands
 
 | Command | Does |
 |---|---|
-| `measurement.add` | keeps a measurement: `value`, one or two `items`, and a `name` (default: what it measures and a number, such as `Distance 1`) |
+| `measurement.add` | keeps a measurement: `value`, the `items`, for an `inertia` what it is `about`, and a `name` (default: what it measures and a number, such as `Distance 1`) |
 | `measurement.list` | measures every kept measurement in the design as it is shown now; it changes nothing and adds no undo step |
-| `measurement.edit` | renames a measurement, or picks what it measures again (`items`), under the same id |
+| `measurement.edit` | renames a measurement, or picks what it measures again (`items`, `about`), under the same id |
 | `measurement.delete` | takes one out of the design |
 
 Adding, editing and deleting are one undo step each. All four need no window and open no dialog, so they run the same from a script, MCP and the control channel:
@@ -52,7 +55,7 @@ Adding, editing and deleting are one undo step each. All four need no window and
 ]}
 ```
 
-An item is a `face`, an `edge` or a whole `body`. A face or an edge is picked by a point on it (`at`, where the design shows it) or by its `index`; which one a point lies on is decided with exact geometry. Points of a sketch, vertices, construction geometry and the faces and edges of a mesh body have no lasting name yet and are refused. So is the cut face of a section, which goes with the section.
+An item is a `face`, an `edge`, a whole `body` or a `component` with everything in it (`component`, its id or name, or the placement's ids as `occurrence`; neither is the whole design). A face or an edge is picked by a point on it (`at`, where the design shows it) or by its `index`; which one a point lies on is decided with exact geometry. Points of a sketch, vertices, construction geometry and the faces and edges of a mesh body have no lasting name yet and are refused. So is the cut face of a section, which goes with the section.
 
 ## What is measured
 
@@ -67,11 +70,20 @@ The numbers are those of `inspect.measure`.
 | `diameter`, `radius` | one circle, arc or round face | `mm` |
 | `length` | one edge | `mm` |
 | `area` | one face | `mm2` |
-| `volume` | one closed body | `mm3` |
+| `volume` | one or more closed bodies, or one component | `mm3` |
+| `mass` | one or more closed bodies, or one component | `g` |
+| `surface_area` | one or more bodies, or one component | `mm2` |
+| `center_of_mass`, `center_of_volume` | as `mass` | `parts`: `x`, `y`, `z` in mm |
+| `inertia` | as `mass`, about the centre of mass or a point | `parts`: `xx`, `yy`, `zz`, `xy`, `yz`, `xz` in g·mm² |
+| `inertia` | as `mass`, about an axis | `g_mm2` |
+| `principal_moments`, `radii_of_gyration` | as `mass`, about the centre of mass | `parts`: `p1`, `p2`, `p3` in g·mm² and mm |
+| `second_moments_of_area` | one flat face, with a straight edge along it the X axis | `parts`: `xx`, `yy`, `xy` in mm⁴ |
+
+The mass and what follows it are those of `component.properties`, by the same calculation (Properties in the app, where each has a **Keep** button). The products of inertia are the entries of its tensor. The centre of volume ignores the materials. `about` takes what `component.properties` takes: a point, a construction point or axis, X, Y, Z, a line, or a straight edge or round face of the component measured, whose axis is found again after every change. A corner, a sketch line and a component's origin have no lasting name yet and are refused. The row's `about` says what it is about, in the design's coordinates. A body without a closed volume has a surface area and no mass: it is refused with that reason. In a component such bodies are left out, as in Properties. A second moment of area is about the face's centroid.
 
 `exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces: such a number is only about right, and is no parameter. A mesh body's triangles are its exact shape, but the farthest distance between two of them is exact only up to about 660 triangles each: of finer ones only some corners are compared. The distances also give their two ends, `from` and `to`.
 
-Each row also has `parameter`: its `name` in expressions, the step it is measured `after` (its name, and its id as `feature`) and the `value` there, in the row's unit, or `why` it has none.
+Each row also has `parameter`: its `name` in expressions, the step it is measured `after` (its name, and its id as `feature`) and the `value` there, in the row's unit (or `values`, each number with its own name), or `why` it has none.
 
 ## Where it stands now
 
@@ -90,10 +102,10 @@ They are looked up in the body's own component, then measured in the placement t
 
 ## What is saved
 
-`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. One that is a parameter also has its name in expressions (`param`) and the id of the step it is measured after (`after`). At most 1,000 a design.
+`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (where the feature that made the body put it, in the body's own coordinates), the active configuration and the placement. One that is a parameter also has its name in expressions (`param`) and the id of the step it is measured after (`after`). A component is saved as its placement, without a body, and an `inertia` about something else than the centre of mass saves that as `about`. At most 1,000 a design.
 
-While the design is edited, only the measurements that an expression uses are measured, and only when the model at their step has changed. All others are measured when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume and a number read off the display mesh are measured each time.
+While the design is edited, only the measurements that an expression uses are measured, and only when the model at their step has changed. All others are measured when `measurement.list` is called (the open list in Measure calls it), and then only what has changed or moved since the last call. A volume, a mass and what else depends on the materials, and a number read off the display mesh are measured each time, but everything kept of the same bodies is worked out once.
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup, and `crates/ui-egui/src/measurement_ui_tests.rs` for the Measure window and Keep in Properties. Links are tested in `crates/engine/src/cmd/component_extract.rs` and `component_link_tree_tests.rs`, measuring beside the window in `crates/ui-egui/src/control_job.rs`.

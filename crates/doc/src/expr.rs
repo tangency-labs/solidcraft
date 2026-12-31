@@ -361,7 +361,7 @@ impl Value {
         self.dims() == other.dims()
     }
     /// A number with these powers.
-    fn with_dims(v: f64, [len, ang, mass]: Dims) -> Value {
+    pub(crate) fn with_dims(v: f64, [len, ang, mass]: Dims) -> Value {
         Value { v, len, ang, mass }
     }
     pub fn unitless(&self) -> bool {
@@ -795,12 +795,30 @@ fn is_reference(toks: &[Tok], i: usize, id: &str) -> bool {
 }
 
 /// Is the identifier token at `i` part of a name with dots (a point's coordinate, `p1.x`)?
-/// Such a name is never a parameter's.
+/// Such a name is never a parameter's of its own: it is one number of a kept measurement at most
+/// (`Balance.x`, [`member_name`]).
 fn is_member_part(toks: &[Tok], i: usize) -> bool {
     matches!(toks.get(i + 1), Some(Tok::Op('.'))) || matches!(i.checked_sub(1).and_then(|k| toks.get(k)), Some(Tok::Op('.')))
 }
 
-/// Identifiers an expression refers to (excluding units, constants and functions).
+/// The name with dots that starts at the identifier token `i` (`p1.x`, `Balance.y`), and the place
+/// after it.
+fn member_name(toks: &[Tok], i: usize) -> Option<(String, usize)> {
+    if matches!(i.checked_sub(1).and_then(|k| toks.get(k)), Some(Tok::Op('.'))) {
+        return None;
+    }
+    let Some(Tok::Id(first)) = toks.get(i) else { return None };
+    let (mut name, mut end) = (first.clone(), i + 1);
+    while let (Some(Tok::Op('.')), Some(Tok::Id(next))) = (toks.get(end), toks.get(end + 1)) {
+        name.push('.');
+        name.push_str(next);
+        end += 2;
+    }
+    (end > i + 1).then_some((name, end))
+}
+
+/// Identifiers an expression refers to (excluding units, constants and functions). A name with
+/// dots is one of them, whole: a point's coordinate, or a number of a kept measurement.
 pub fn references(s: &str) -> Vec<String> {
     // Every evaluation fingerprints every feature by the parameters its expressions name, so the
     // same short expressions are asked about on every command: the answers are kept (per thread,
@@ -832,13 +850,18 @@ fn scan_references(s: &str) -> Vec<String> {
             && !out.contains(id)
         {
             out.push(id.clone());
+        } else if let Some((name, _)) = member_name(&toks, i)
+            && !out.contains(&name)
+        {
+            out.push(name);
         }
     }
     out
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
-/// (`x` or `y`), each once. A coordinate is never a parameter reference.
+/// (`x` or `y`), each once. Where there is no such point, the whole name may be a number of a kept
+/// measurement.
 pub fn point_members(s: &str) -> Vec<(String, String)> {
     // The points are looked up on every solve, over the same expressions: the answers are kept
     // (per thread, bounded) as [`references`] keeps its.
@@ -940,7 +963,13 @@ fn rename_where<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>, rename: i
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (i, (t, a, b)) in spans.iter().enumerate() {
-        if let Tok::Id(id) = t
+        // A name with dots is renamed whole, or not at all.
+        let member = member_name(&toks, i).and_then(|(name, end)| Some((lookup(&name)?, spans.get(end - 1)?.2)));
+        if let Some((new, end)) = member {
+            out.push_str(s.get(last..*a).unwrap_or_default());
+            out.push_str(new);
+            last = end;
+        } else if let Tok::Id(id) = t
             && let Some(new) = lookup(id)
             && rename(toks.as_slice(), i, id.as_str())
         {
@@ -1138,8 +1167,8 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The spelling of a parameter path. The two coordinate suffixes always
-/// belong to sketch points, independent of the contents of a design.
+/// The spelling of a parameter path. No parameter takes the two coordinate suffixes, independent
+/// of the contents of a design: they belong to sketch points, and to the centres kept with it.
 pub(crate) fn parameter_path(s: &str) -> bool {
     !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
 }
@@ -1496,11 +1525,10 @@ impl<N: Number> Parser<'_, N> {
         }
     }
     /// The coordinate of a point: a name with dots (`p1.x`, `l1.start.x`). The name before the
-    /// last dot is the point; the one after it is the coordinate (`x` or `y`).
+    /// last dot is the point; the one after it is the coordinate (`x` or `y`). Where there is no
+    /// such point it is a number of a kept measurement (`Balance.x`), which is looked up by its
+    /// whole name.
     fn coordinate(&mut self, first: String) -> Result<N, DocError> {
-        let Some(members) = self.members else {
-            return Err(DocError::Expr("a point's coordinate is only available in a sketch point's expression".into()));
-        };
         let mut segments = vec![first];
         while matches!(self.peek(), Some(Tok::Op('.'))) {
             self.pos += 1;
@@ -1512,7 +1540,16 @@ impl<N: Number> Parser<'_, N> {
         let last = segments.len().saturating_sub(1);
         let member = segments.get(last).cloned().unwrap_or_default();
         let point = segments[..last].join(".");
-        members(&point, &member)
+        let no_point = match self.members {
+            Some(members) => match members(&point, &member) {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            },
+            None => DocError::Expr("a point's coordinate is only available in a sketch point's expression".into()),
+        };
+        let name = format!("{point}.{member}");
+        let unknown = format!("unknown parameter `{name}`");
+        (self.lookup)(&name).map_err(|e| if matches!(&e, DocError::Expr(why) if *why == unknown) { no_point } else { e })
     }
 }
 
@@ -3077,13 +3114,15 @@ mod tests {
     }
 
     #[test]
-    fn qualified_parameters_are_single_references_but_point_coordinates_are_not() {
+    fn qualified_parameters_are_single_references_and_point_coordinates_are_read_whole() {
         let e = "servo.width + 2 * servo.mounting.hole + .5 mm + servo.width";
         assert_eq!(references(e), ["servo.width", "servo.mounting.hole"]);
         assert!(point_members(e).is_empty());
         assert_eq!(rename_reference(e, "width", "other"), e);
         let mixed = "servo.width + servo.x + line.start.y";
-        assert_eq!(references(mixed), ["servo.width"]);
+        // What ends in `.x` may be a number of a kept centre (`Balance.x`, #44982): the text alone
+        // does not say which, so the whole name is given, never its parts.
+        assert_eq!(references(mixed), ["servo.width", "servo.x", "line.start.y"]);
         assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
         assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
         let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];

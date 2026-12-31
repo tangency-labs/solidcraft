@@ -396,6 +396,7 @@ mod measure_moments;
 pub(crate) mod measure_sel;
 mod measure_shape;
 mod measured_body;
+mod measured_mass;
 pub(crate) mod measurements;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
