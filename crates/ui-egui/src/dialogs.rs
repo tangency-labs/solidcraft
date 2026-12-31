@@ -244,6 +244,8 @@ pub fn extrude_taper_shown(direction: usize, thin: bool, symmetric_offset: bool)
 
 /// Thin Extrude wall locations, as `solid.extrude` names them, and their labels.
 const WALL_SIDES: [&str; 4] = ["center", "inside", "outside", "two_sides"];
+pub(crate) const RIB_THICKNESS_SIDES: [&str; 3] = ["center", "side1", "side2"];
+pub(crate) const RIB_THICKNESS_SIDE_LABELS: [&str; 3] = ["ui.center", "sheet.flange.side_1", "sheet.flange.side_2"];
 const WALL_LABELS: [&str; 4] = ["Center", "Inside", "Outside", "Two Sides"];
 /// Which ends of a thin wall are closed, as `solid.extrude` names them, and their labels' ids.
 const WALL_ENDS: [&str; 4] = ["none", "start", "end", "both"];
@@ -596,6 +598,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 end_offset: String,
                 /// Grow to both sides of the curves (or of the sketch plane).
                 symmetric: bool,
+                /// Which side of the curve / sketch plane the thickness sits on: index into [`RIB_THICKNESS_SIDES`].
+                thickness_side: usize,
             },
             /// Delete picked faces, optionally healing the gap left behind.
             DeleteFaces { heal: bool },
@@ -1984,6 +1988,7 @@ impl Dialog {
                     end_mode: 0,
                     end_offset: String::new(),
                     symmetric: false,
+                    thickness_side: 0,
                 },
                 vec![SelInput::new("Curves", CURVES, true)],
             ),
@@ -14302,6 +14307,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
         } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
@@ -14339,6 +14345,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             if *direction < 2 && *symmetric {
                 p["symmetric"] = json!(true);
+            }
+            if *direction < 2 && *thickness_side != 0 {
+                p["thickness_side"] = json!(RIB_THICKNESS_SIDES.get(*thickness_side).copied().unwrap_or("center"));
             }
             for (key, mode, distance, value) in
                 [("start_mode", start_mode, "start_offset", start_offset), ("end_mode", end_mode, "end_offset", end_offset)]
@@ -19309,6 +19318,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
             ..
         } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
@@ -19349,6 +19359,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 end_mode: RIB_END_MODES.iter().position(|m| m == end_mode).unwrap_or_default(),
                 end_offset: end_offset.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 symmetric: *symmetric,
+                thickness_side: match thickness_side {
+                    solidcraft_engine::doc::RibThicknessSide::Center => 0,
+                    solidcraft_engine::doc::RibThicknessSide::Side1 => 1,
+                    solidcraft_engine::doc::RibThicknessSide::Side2 => 2,
+                },
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
