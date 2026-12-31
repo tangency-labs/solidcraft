@@ -186,8 +186,8 @@ pub(in crate::cmd) fn hits_for(
             // largest it is near zero well off the support, and the crossing sits in a sliver of
             // the parameter (#34064). Its halves, balanced, spread that out.
             if let Some((first, second)) = cad_geom::rational_piece::uneven_halves(seg) {
-                let mut out = hits_for(cmd, support, &first, budget)?;
-                for p in hits_for(cmd, support, &second, budget)? {
+                let mut out = hits_for(cmd, support, &first, budget, meet)?;
+                for p in hits_for(cmd, support, &second, budget, meet)? {
                     if !out.iter().any(|q| q.dist(p) < 1e-7) {
                         out.push(p);
                     }
