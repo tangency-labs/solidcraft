@@ -2099,7 +2099,7 @@ fn an_api_models_server_keeps_its_folders() {
         std::fs::create_dir_all(d).unwrap();
     }
     let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-    let allowed = vec![text(&listed)];
+    let allowed = [text(&listed)];
     for kind in [agents::Kind::Api, agents::Kind::Anthropic] {
         assert_eq!(server_folders(kind), vec![working_dir()], "{kind:?}");
     }
