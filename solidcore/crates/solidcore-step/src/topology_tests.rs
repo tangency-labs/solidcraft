@@ -8653,6 +8653,70 @@ fn surfaces_of_extrusion_read_as_splines_or_cylinders() {
     }
 }
 
+/// A tube of radius 100 and length 1000 whose side is its bottom circle swept a hair beside its
+/// axis, in a file that states 1e-7 mm and has its seam's ends farther off the swept wall. In the
+/// first the seam starts 2.1e-12 rad beside a quarter line (#8721: the wall's NURBS form began
+/// with a knot span that short, and the kernel's trims of the wall failed); the second has its
+/// coordinates rounded to six decimals (the seam's trim ended farther off it than its tolerance).
+/// Both walls were left out and the tube came in open.
+#[test]
+fn a_swept_wall_takes_a_seam_that_lies_a_hair_off_it() {
+    struct Refuses;
+    impl Trims for Refuses {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    let (r, length) = (100.0, 1000.0);
+    for (what, tilt, [low, high], out) in [("beside a quarter line", 2e-12, [-2.1e-10, 2.6e-7], 0.0), ("six decimals", 1e-9, [0.0, 1.4e-6], 5e-7)] {
+        let mut w = W::default();
+        let centres = [[0.0; 3], [out, tilt * length, length]];
+        let ends = [[r, low, 0.0], [r + out, high, length]];
+        let v = ends.map(|p| w.vertex(p));
+        let [bottom, top] = [0, 1].map(|i| {
+            let k = w.circle(centres[i], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r);
+            (k, w.add(format!("EDGE_CURVE('',#{0},#{0},#{k},.T.)", v[i])))
+        });
+        let seam = w.line_edge((v[0], ends[0]), (v[1], ends[1]), true, 1.0);
+        let d = w.dir([0.0, tilt, 1.0]);
+        let along = w.add(format!("VECTOR('',#{d},1.)"));
+        let surface = w.add(format!("SURFACE_OF_LINEAR_EXTRUSION('',#{},#{along})", bottom.0));
+        let wall = side(&mut w, &Cyl { circles: [bottom.1, top.1], seam, surface }, true);
+        let cap = |w: &mut W, edge: u64, at: V, up: bool| {
+            let use_ = w.oe(edge, up);
+            let bound = w.bound(&[use_], true, true);
+            let plane = w.plane(at, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+            w.face(&[bound], plane, up)
+        };
+        let caps = [cap(&mut w, bottom.1, centres[0], false), cap(&mut w, top.1, centres[1], true)];
+        let shell = closed_shell(&mut w, &[caps[0], wall, caps[1]]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        // Every trim of the wall has a closed form: the kernel, which refuses here, is not asked.
+        let s = one_solid_with(&w.file(&[solid]), &Refuses);
+        assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2], "{what}");
+        let knots = s.brep.faces.iter().find_map(|f| match &f.surface {
+            BSurface::RationalSpline { u_knots, .. } => Some(u_knots),
+            _ => None,
+        });
+        let knots = knots.unwrap_or_else(|| panic!("{what}: the wall is no spline"));
+        assert!(knots.windows(2).all(|k| k[1] == k[0] || k[1] - k[0] > 0.9), "{what}: {knots:?}");
+        // The seam's tolerance covers its distance from the wall with the margin of any edge off its
+        // surface, and grows no further.
+        let gap = det::hypot(out, high - tilt * length);
+        let held = s.brep.edges.iter().filter(|e| matches!(e.curve, BCurve::Line { .. })).map(|e| e.tolerance).fold(0.0, f64::max);
+        assert!((gap..11.0 * gap).contains(&held), "{what}: {held} for {gap}");
+
+        let mut k = solidcore::Kernel::default();
+        let mut body = solidcore_convert::brep::to_kernel_body(&mut k, &s.brep, true).unwrap();
+        let exact = PI * r * r * length;
+        let volume = solidcore::mass::integrator::properties::brep_mass_properties_default(&k, &mut body, 1e-6, 1.0, solidcore::math::Point3::ZERO)
+            .unwrap()
+            .properties
+            .volume;
+        assert!((volume - exact).abs() < 1e-8 * exact, "{what}: {volume} against {exact}");
+    }
+}
+
 /// The block 40 × 30 × 20 with its four vertical edges rounded by quarter ellipses (0.2 along x,
 /// 0.12 along y), its corner walls `SURFACE_OF_LINEAR_EXTRUSION`s of the ellipses, written with
 /// its least corner at `o`, uncertainty 1e-6 mm; read as one solid.
@@ -11190,6 +11254,15 @@ const TURNED: [[f64; 3]; 3] =
 /// pcurve of each side made by `pcurve` from the side's knots and its points turned back; the
 /// second value counts the pcurves made.
 fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync) -> (Result<crate::assembly::Solid, String>, usize) {
+    trims_patch_as(rotation, pcurve, |a| a)
+}
+
+/// [`trims_patch`], its assembly set up by `set`.
+fn trims_patch_as(
+    rotation: [[f64; 3]; 3],
+    pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2 + Sync,
+    set: impl for<'t> Fn(crate::assembly::Assembly<'t>) -> crate::assembly::Assembly<'t>,
+) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let turn = move |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[i][j] * p[j]).sum()) };
@@ -11217,7 +11290,7 @@ fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> 
         }
     }
     let trims = Made(AtomicUsize::new(0), pcurve, back);
-    let mut a = Assembly::new(1e-5, Some(&trims));
+    let mut a = set(Assembly::new(1e-5, Some(&trims)));
     let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
     let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(turn(p)).unwrap()).collect();
     let mut edges = Vec::new();
@@ -11333,6 +11406,38 @@ fn pcurve_gap_between_samples_is_covered(rotation: [[f64; 3]; 3]) {
     let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
     let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
+}
+
+/// #40448: [`Assembly::edge_gaps_at_samples`](crate::assembly::Assembly::edge_gaps_at_samples)
+/// measures the gap and proves nothing. The patch of [`shifted_trims_patch`] with its pcurves 1e-4
+/// along u: dS/du = (10, 0, v), so a side's largest gap is 1e-3 sqrt(1 + v^2 / 100) at its highest
+/// v, one of its ends and so a sample. An edge gets three times that
+/// ([`SURFACE_GAP_MARGIN`](crate::pcurve::SURFACE_GAP_MARGIN)), where the proof gives it twice, and
+/// the record check passes. A gap within what the edge holds raises nothing.
+#[test]
+fn an_assembly_that_asks_for_no_proof_covers_its_edges_gaps_at_the_samples() {
+    let patch = |shift: f64, sampled: bool| {
+        let pcurve = move |knots: &[f64], points: &[[f64; 3]]| Curve2::Spline {
+            knots: knots.to_vec(),
+            points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect(),
+        };
+        let (s, made) = trims_patch_as(TURNED, pcurve, |a| if sampled { a.edge_gaps_at_samples() } else { a });
+        assert_eq!(made, 5, "the kernel makes every pcurve");
+        s.unwrap()
+    };
+    let (proved, sampled) = (patch(1e-4, false), patch(1e-4, true));
+    // Each side's highest v, in the order the edges are added.
+    for (k, v) in [0.0, 0.0, 1.0, 1.0, 1.0f64].into_iter().enumerate() {
+        let gap = 1e-3 * (1.0 + v * v / 100.0).sqrt();
+        let [p, s] = [&proved, &sampled].map(|solid| solid.brep.edges[k].tolerance);
+        assert!((p - 2.0 * gap).abs() < 0.02 * gap, "edge {k}: twice the proved gap {gap}: {p}");
+        assert!((s - 3.0 * gap).abs() < 1e-6 * gap, "edge {k}: three times the measured gap {gap}: {s}");
+    }
+    let (body, _) = solidcore_ops::body::Body::from_record(&sampled.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    let within = patch(1e-7, true);
+    assert!(within.brep.edges.iter().all(|e| e.tolerance == 1e-5), "a gap of 1e-6 mm is within the file's 1e-5 mm");
 }
 
 /// A cubic rational spline with 101 control points 10 mm apart along a 1000 mm line, weights
@@ -16846,6 +16951,88 @@ fn a_cross_hole_s_spline_rims_are_read_without_healing_its_faces() {
     // 1.98e-5 mm and 150,003 checks as it was; 2.0e-7 mm and 50,891 now.
     assert!(widest < 1e-6, "{widest}");
     assert!(polls < 100_000, "{polls}");
+}
+
+/// #37028: a cone between a circle of radius 1200 and one of radius 50, 300 mm up and 400 mm aside,
+/// its side one spline face of degree 12 by 1 on the knots 0, π and 2π as they are written to 12
+/// digits, with no pcurves of its own. Each rim's pcurve is a fitted cubic with a knot a rounding
+/// off the face's knot at π. The proof of its gap moved the piece there into its patch by a share
+/// of the span, which alone cost 2.9e-8 mm of the 5e-8 mm a rim may lie off in the issue's file, so
+/// both its rims were bisected, into 50,000 pieces. This cone is that file's, but for the half
+/// circle, which is the polynomial through `cos πs` and `sin πs` at nine interior places, with
+/// their values and slopes at the ends: 4.1e-8 mm off at radius 1200.
+/// The pcurve is fitted to 5e-8 mm, and its largest gap, 4.9995e-8 mm, is nearer to that than the
+/// roundings of a proof at 1200 mm, some 1e-11 mm. So the large rim's tolerance is twice a bound
+/// within a hundredth of the file's 1e-7 mm of it, and the 1e-9 mm of room every proved gap has
+/// (#42762): at most 2 (5e-8 + 1e-9 + 1e-9) = 1.04e-7 mm. The other edges keep the file's.
+/// The work is the kernel's own count of its checks for a stop, the same on every machine. The
+/// section at each height is a circle whose radius runs evenly from one to the other, so the
+/// volume is `π h (R² + R r + r²) / 3`.
+#[test]
+fn an_oblique_cone_s_rims_are_proved_on_its_spline_face_without_bisecting_them() {
+    // (the first seven of the half circle's thirteen points; the others mirror them in x)
+    const HALF: [V; 7] = [
+        [1.0, 0.0, 0.0],
+        [1.0, 0.261_799_387_799_149_46, 0.0],
+        [0.925_230_268_187_360_8, 0.523_598_775_716_136_7, 0.0],
+        [0.775_690_819_606_073_1, 0.761_908_558_818_454_9, 0.0],
+        [0.559_580_995_497_183_1, 0.953_239_142_089_194_2, 0.0],
+        [0.293_299_900_192_381_1, 1.077_320_789_688_992, 0.0],
+        [0.0, 1.120_323_732_556_823_2, 0.0],
+    ];
+    let half = |i: usize| if i <= 6 { HALF[i] } else { [-HALF[12 - i][0], HALF[12 - i][1], 0.0] };
+    // (each half without its point at π: the knot there is written 11 times, so the two halves
+    // join with one slope and that point lies in the middle of its neighbours)
+    let round: Vec<V> = (0..12).map(half).chain((1..=12).map(|i| neg(half(i)))).collect();
+    let (big, small, height, aside) = (1200.0, 50.0, 300.0, 400.0);
+    let bottom_at = |p: V| [big * p[0], big * p[1], 0.0];
+    let top_at = |p: V| [aside + small * p[0], small * p[1], height];
+    let mut w = W::default();
+    let rows: Vec<String> = round
+        .iter()
+        .map(|&p| {
+            let (a, b) = (w.pt(bottom_at(p)), w.pt(top_at(p)));
+            format!("(#{a},#{b})")
+        })
+        .collect();
+    let surface = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',12,1,({}),.UNSPECIFIED.,.T.,.F.,.F.,(13,11,13),(2,2),(0.,3.14159265359,6.28318530718),(0.,1.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    let (up, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let (p0, p1) = (bottom_at(HALF[0]), top_at(HALF[0]));
+    let (v0, v1) = (w.vertex(p0), w.vertex(p1));
+    let (c0, c1) = (w.circle([0.0; 3], up, x, big), w.circle([aside, 0.0, height], up, x, small));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v0},#{v0},#{c0},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{v1},#{v1},#{c1},.T.)"));
+    let seam = w.line_edge((v0, p0), (v1, p1), true, len3(sub3(p1, p0)));
+    let uses = [w.oe(bottom, true), w.oe(seam, true), w.oe(top, false), w.oe(seam, false)];
+    let bx = w.bound(&uses, true, true);
+    let side = w.face(&[bx], surface, true);
+    let mut cap = |edge: u64, z: f64, upwards: bool| {
+        let plane = w.plane([0.0, 0.0, z], up, x);
+        let u = w.oe(edge, upwards);
+        let bx = w.bound(&[u], true, true);
+        w.face(&[bx], plane, upwards)
+    };
+    let caps = [cap(bottom, 0.0, false), cap(top, height, true)];
+    let shell = closed_shell(&mut w, &[side, caps[0], caps[1]]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('oblique cone',#{shell})"));
+    let ex = w.file(&[solid]);
+    let work = solidcore_ops::cancel::CancelToken::after_polls(u64::MAX);
+    let s = solidcore_ops::cancel::within(&work, || one_solid_with(&ex, &solidcore_ops::pcurve::KernelTrims));
+    let polls = work.polls().unwrap();
+    assert_eq!(counts(&s.brep), [2, 1, 3, 3, 2]);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    let mut tolerances: Vec<f64> = s.brep.edges.iter().map(|e| e.tolerance).collect();
+    tolerances.sort_by(f64::total_cmp);
+    assert_eq!(tolerances[..2], [1e-7; 2], "the file's");
+    assert!((1e-7..=1.04e-7).contains(&tolerances[2]), "{tolerances:?}");
+    let (volume, report) = volume_and_check(&s);
+    let whole = PI * height * (big * big + big * small + small * small) / 3.0;
+    assert!((volume - whole).abs() < 1e-9 * whole, "{volume} vs {whole}");
+    assert!(report.is_valid(), "{report}");
+    assert!(polls < 20_000, "{polls}");
 }
 
 /// #35994: a torus with a hole through it at an angle, from a file with no pcurves. On the hole's
