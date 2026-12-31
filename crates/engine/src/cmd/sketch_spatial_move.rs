@@ -113,6 +113,7 @@ pub(super) fn run(s: &mut Session, p: &Value, args: SpatialMoveParams) -> Result
             added: Vec::new(),
             sketch: info,
             created: None,
+            warning: None,
             param_warnings: Vec::new(),
         },
     )

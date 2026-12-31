@@ -799,6 +799,69 @@ fn fillet_max_each_reduces_only_where_the_radius_does_not_fit() {
     assert_eq!(fillet_max_each(&post, &mids, 3.5, FilletTurn::Mitre, None).unwrap().map(|x| x.0), Some(vec![3.0; 4]));
 }
 
+/// [`fillet_max_each_by`] with solidcore's own rounds, counted, and refusals that name no size. The
+/// two upright edges of an end 15 wide, asked 10, take 7.5, the full round, as in solidcore's search,
+/// within the rounds allowed. With two rounds allowed one builds a candidate, half of 10. A cancel
+/// after two rounds is the search's error, and no third is built. A post's four edges 6 apart, asked 3.5, take 3
+/// while a corner of the block it stands on keeps 3.5, in the body solidcore's search gives; the
+/// same edges take 3 all where the kernel rounds no edges at radii of their own.
+#[test]
+fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct After(usize, Arc<AtomicUsize>);
+    impl crate::watch::Watch for After {
+        fn cancelled(&self) -> bool {
+            self.1.load(Ordering::Relaxed) >= self.0
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let built = Arc::new(AtomicUsize::new(0));
+    let unnamed = |e: KernelError| if matches!(e, KernelError::TooLarge(_)) { KernelError::TooLarge("too wide".into()) } else { e };
+    let search = |body: &Body, edges: &[Vec3], radius: f64, most: usize, each_too: bool| {
+        built.store(0, Ordering::Relaxed);
+        let at = |picks: &[Vec3], r: f64| {
+            built.fetch_add(1, Ordering::Relaxed);
+            fillet_removing(body, picks, r, FilletTurn::Mitre).map_err(unnamed)
+        };
+        let each = |radii: &[f64]| {
+            built.fetch_add(1, Ordering::Relaxed);
+            if !each_too {
+                return Err(KernelError::Refused { op: "fillet".into(), kernel: "another".into(), why: "does not take it".into() });
+            }
+            fillet_each(body, edges, radii, FilletTurn::Mitre).map(|b| (b, None))
+        };
+        let found = fillet_max_each_by(body, edges, radius, None, most, &at, &each);
+        (found, built.load(Ordering::Relaxed))
+    };
+    let radii = |found: Result<Option<(Vec<f64>, Body, Vec<Vec3>)>>| found.unwrap().map(|(radii, ..)| radii);
+
+    let end = box_solid(Vec3::ZERO, Vec3::new(80.0, 15.0, 20.0)).unwrap();
+    let uprights = [Vec3::new(80.0, 0.0, 10.0), Vec3::new(80.0, 15.0, 10.0)];
+    let (found, rounds) = search(&end, &uprights, 10.0, 44, true);
+    assert_eq!(radii(found), Some(vec![7.5; 2]));
+    assert!((2..=44).contains(&rounds), "{rounds}");
+    let (found, rounds) = search(&end, &uprights, 10.0, 2, true);
+    assert_eq!((radii(found), rounds), (Some(vec![5.0; 2]), 1));
+    let (found, rounds) = crate::watch::watching(Arc::new(After(2, built.clone())), || search(&end, &uprights, 10.0, 44, true));
+    assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a cancelled search ends in its stop");
+    assert_eq!(rounds, 2);
+
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+    let post = box_solid(Vec3::new(2.0, 2.0, 20.0), Vec3::new(16.0, 8.0, 30.0)).unwrap();
+    let body = boolean(&block, &post, BoolOp::Union).unwrap().unwrap();
+    let edges = [[2.0, 2.0, 25.0], [16.0, 2.0, 25.0], [2.0, 8.0, 25.0], [16.0, 8.0, 25.0], [40.0, 0.0, 10.0]].map(Vec3::from);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, true);
+    let (used, made, gone) = found.unwrap().unwrap();
+    assert_eq!((used, gone), (vec![3.0, 3.0, 3.0, 3.0, 3.5], vec![]));
+    assert!(rounds <= 44, "{rounds}");
+    let own = fillet_max_each(&body, &edges, 3.5, FilletTurn::Mitre, None).unwrap().unwrap().1;
+    assert!(rel(measure(&made).unwrap().volume, measure(&own).unwrap().volume) < 1e-9);
+    let (found, rounds) = search(&body, &edges, 3.5, 44, false);
+    assert_eq!(radii(found), Some(vec![3.0; 5]));
+    assert!(rounds <= 44, "{rounds}");
+}
+
 /// A stepped ring, 22 high with a top 4 wide, turned 200 degrees. A round wider than 4 on the top's
 /// inner edge takes the ring's whole top off, and the edge at its end with it: a reduced fillet gives
 /// that pick back, where one edge alone is reduced (the slanted edge at the far end, asked 6) and
@@ -3971,6 +4034,62 @@ fn a_coil_a_hair_through_a_rods_wall_joins_to_it_and_one_outside_is_never_lost()
     if let Ok(joined) = boolean(&rod, &outside, BoolOp::Union) {
         let got = measure(&joined.unwrap()).unwrap().volume;
         assert!((got - whole).abs() <= 1.1e-5 * 2.0 * PI * radius * height, "{got}, not {whole}");
+    }
+}
+
+/// Issue #21194: a cylinder cut 0.000013 to 0.000019 mm deep into the top of a block, which is
+/// then hollowed, open below or open at the top. The cut and the shell build, and hold what they
+/// hold by hand: the block, and the block less its inset by the wall of 0.8 on every closed side.
+/// The groove's own volume, two thirds of its depth times its width of 0.03 times the 65 it is
+/// long, is under 0.00003. With the groove kept in the cut, the first shell was refused, the
+/// second came apart in two bodies and the third left half of the top closed.
+#[test]
+fn a_block_cut_a_hair_deep_by_a_cylinder_is_hollowed_as_a_whole_block() {
+    // the block; the cylinder's base, radius and length; where the shell is open
+    for (block, base, radius, length, open) in [
+        ([65.7, 40.0, 25.2], [4.0, 10.7, 30.179985869886554], 4.98, 56.7, [32.85, 20.37, 0.0]),
+        ([61.7, 34.67, 10.4], [4.0, 20.1, 15.399980931116223], 5.0, 52.7, [0.6, 0.6, 10.4]),
+        ([65.25, 38.0, 27.0], [-4.0, 20.1, 29.699986714070604], 2.7, 73.25, [0.6, 0.6, 27.0]),
+    ] {
+        let at = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        let holds = |body: &Body, want: f64, what: &str| {
+            crate::validation::check_kept(body).unwrap_or_else(|e| panic!("{block:?}, {what}: {e}"));
+            let m = measure(body).unwrap();
+            assert_eq!(m.shells, 1, "{block:?}, {what}");
+            assert!((m.volume - want).abs() < 1e-3, "{block:?}, {what}: {} not {want}", m.volume);
+        };
+        let [x, y, z] = block;
+        let cutter = cylinder(at(base), Vec3::X, radius, length).unwrap();
+        let cut = boolean(&box_solid(Vec3::ZERO, at(block)).unwrap(), &cutter, BoolOp::Cut).unwrap().unwrap();
+        holds(&cut, x * y * z, "the cut");
+        let hollow = shell(&cut, &[at(open)], 0.8).unwrap_or_else(|e| panic!("{block:?}: {e}"));
+        holds(&hollow, x * y * z - (x - 1.6) * (y - 1.6) * (z - 0.8), "the shell");
+    }
+}
+
+/// Issue #21194: a cylinder of radius 5 along the top of a block, sunk into it by a hair less
+/// than twice the tolerance of 0.00001, joins it. The join was refused ("the merge put a face in
+/// the wrong sector"): at the bodies' own tolerance the strip under the cylinder is neither told
+/// from the top nor taken for it all along. By hand, the two hold their volumes less the groove, the
+/// circular segment `d` deep over the block's 40. The top is parted in two (7 faces) and loses
+/// the middle of its two short edges to the groove's arcs (12 + 2 + 2 edges and the two lines, 8 + 4
+/// vertices); the cylinder adds its wall and two caps, their rims and its seam, and the seam's ends.
+#[test]
+fn a_cylinder_sunk_just_under_twice_the_tolerance_into_a_block_joins_it() {
+    let radius: f64 = 5.0;
+    for d in [1.99e-5, 1.999e-5] {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let bar = cylinder(Vec3::new(-5.0, 15.0, 10.0 + radius - d), Vec3::X, radius, 50.0).unwrap();
+        let segment = 2.0 / 3.0 * d * 2.0 * (d * (2.0 * radius - d)).sqrt();
+        let want = 12_000.0 + PI * radius * radius * 50.0 - 40.0 * segment;
+        for joined in [boolean(&block, &bar, BoolOp::Union).map(Option::unwrap), union_all(&[&block, &bar])] {
+            let joined = joined.unwrap_or_else(|e| panic!("{d}: {e}"));
+            crate::validation::check_kept(&joined).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let m = measure(&joined).unwrap();
+            assert!((m.volume - want).abs() < 1e-6, "{d}: {} not {want}", m.volume);
+            assert_eq!((m.shells, m.faces, m.edges, m.vertices), (1, 10, 21, 14), "{d}");
+            assert_eq!(joined.tolerance(), block.tolerance(), "{d}: the finer tolerance is the join's alone");
+        }
     }
 }
 
