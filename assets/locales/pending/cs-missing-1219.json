@@ -111,7 +111,7 @@
         "forms.pull.faces_picked": "{count} ploch vybráno",
         "forms.pull.form_normal": "Normála tvaru",
         "forms.pull.help": "Každý bod se přesune na nejbližší bod cílového tělesa, nebo podél zvoleného směru (v obou směrech) tam, kde poprvé překročí těleso. Kladné odsazení udržuje tvar tak daleko vně materiálu tělesa, záporné uvnitř, na hranách a v rozích; bod bez místa na odsazení (příliš úzká mezera) zůstane. Body dále než dosah zůstávají na místě.",
-        "forms.pull.invalid_offset": "Odsazení musí být délka od -1000 do 1000 mm.",
+        "forms.pull.invalid_offset": "Odsazení musí být délka od −1000 do 1000 mm.",
         "forms.pull.invalid_reach": "Dosah musí být kladná délka, nebo prázdný pro žádné omezení.",
         "forms.pull.nearest": "Nejbližší bod",
         "forms.pull.not_measured_form": "Tvar mezi body nebyl změřen: měří se jen tvar bez zjemnění, Shody nebo povrchu tvaru.",
