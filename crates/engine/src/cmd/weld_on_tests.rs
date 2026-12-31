@@ -386,6 +386,7 @@ fn weld_on_a_thread_is_cut_only_when_asked_for() {
 fn weld_on_a_change_names_only_what_was_added() {
     for (part, change) in [
         (json!({"kind": "nut_square", "size": "M8", "thread": "modeled", "at": [[0, 0, 0]]}), json!({"thread": "cosmetic"})),
+        (json!({"kind": "stud_pt", "size": "M8", "thread": "modeled", "at": [[0, 0, 0]]}), json!({"thread": "cosmetic"})),
         (json!({"kind": "stud_pt", "size": "M8", "typed": {"d": 10.0, "pitch": 1.5}, "at": [[0, 0, 0]]}), json!({"length": 30})),
     ] {
         let mut s = plate();

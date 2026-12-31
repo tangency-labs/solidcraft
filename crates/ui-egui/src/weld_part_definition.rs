@@ -158,22 +158,22 @@ fn chosen(name: &str, layout: Layout) -> Result<(Mode, Vec<String>), String> {
         rows.push(Field::expr("weld_part_count", "ui.weld_part.count", &mut count, ""));
     }
     if matches!(layout, Layout::Row | Layout::Grid) {
-        rows.push(Field::expr("weld_part_pitch", "ui.weld_part.pitch", &mut pitch, ""));
+        rows.push(Field::expr("weld_part_spacing", "ui.weld_part.pitch", &mut pitch, ""));
         rows.push(Field::toggle("weld_part_longest", "ui.weld_part.along_longest", &mut longest));
         inputs.push(panel(None, "weld_part_longest")?);
     }
     if layout == Layout::Row {
-        inputs.extend([counted(Some("layout.row.count"), "weld_part_count")?, typed("layout.row.pitch", "weld_part_pitch", PITCH)?]);
+        inputs.extend([counted(Some("layout.row.count"), "weld_part_count")?, typed("layout.row.pitch", "weld_part_spacing", PITCH)?]);
         inputs.push(directed(&ROW_ALONG)?);
     } else {
         inputs.extend(["layout.row.count", "layout.row.pitch"].into_iter().chain(ROW_ALONG).map(|key| system(key, "only in a row")));
     }
     if layout == Layout::Grid {
         rows.push(Field::expr("weld_part_count2", "ui.weld_part.count2", &mut count2, ""));
-        rows.push(Field::expr("weld_part_pitch2", "ui.weld_part.pitch2", &mut pitch2, ""));
+        rows.push(Field::expr("weld_part_spacing2", "ui.weld_part.pitch2", &mut pitch2, ""));
         inputs.extend([counted(Some("layout.grid.count[]"), "weld_part_count")?, counted(None, "weld_part_count2")?]);
-        inputs.push(typed("layout.grid.pitch[]", "weld_part_pitch", PITCH)?);
-        inputs.push(Input { parameter: None, route: Route::PanelOnly { field: at("weld_part_pitch2")?, reason: PITCH, reviewer: REVIEWER } });
+        inputs.push(typed("layout.grid.pitch[]", "weld_part_spacing", PITCH)?);
+        inputs.push(Input { parameter: None, route: Route::PanelOnly { field: at("weld_part_spacing2")?, reason: PITCH, reviewer: REVIEWER } });
         inputs.push(directed(&GRID_ALONG)?);
     } else {
         inputs.extend(["layout.grid.count[]", "layout.grid.pitch[]"].into_iter().chain(GRID_ALONG).map(|key| system(key, "only in a grid")));

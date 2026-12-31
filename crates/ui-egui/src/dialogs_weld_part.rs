@@ -956,11 +956,12 @@ fn arrange_rows(host: &mut impl ToolBody, k: &mut WeldPart, inputs: &[SelInput])
         fields.push(Field::expr("weld_part_count", "ui.weld_part.count", count, ""));
     }
     if directed {
-        fields.push(Field::expr("weld_part_pitch", "ui.weld_part.pitch", pitch, "").reveals(&[DIRECTION]));
+        // (a typed thread has a row of its own named by its pitch)
+        fields.push(Field::expr("weld_part_spacing", "ui.weld_part.pitch", pitch, "").reveals(&[DIRECTION]));
     }
     if k.arrange == GRID {
         fields.push(Field::expr("weld_part_count2", "ui.weld_part.count2", count2, ""));
-        fields.push(Field::expr("weld_part_pitch2", "ui.weld_part.pitch2", pitch2, ""));
+        fields.push(Field::expr("weld_part_spacing2", "ui.weld_part.pitch2", pitch2, ""));
     }
     if k.arrange == CIRCLE {
         fields.push(Field::expr("weld_part_diameter", "Diameter", &mut k.diameter, ""));

@@ -63,7 +63,9 @@ impl Contract {
                 let mut alternatives = BTreeSet::new();
                 for branch in branches.as_array().filter(|v| !v.is_empty()).ok_or_else(|| format!("invalid {kind} at {path}"))? {
                     // "One of these must be given" names inputs, it declares none.
-                    if schema.get("properties").is_some() && branch.as_object().is_some_and(|b| b.len() == 1 && b.contains_key("required")) {
+                    let known = |name: &Value| name.as_str().is_some_and(|name| schema["properties"].get(name).is_some());
+                    let only_required = branch.as_object().filter(|b| b.len() == 1).and_then(|b| b.get("required")?.as_array());
+                    if only_required.is_some_and(|names| names.iter().all(known)) {
                         continue;
                     }
                     let branch_modes = self.visit(root, branch, path, depth + 1, remaining)?;
@@ -145,5 +147,7 @@ mod tests {
         assert!(Contract::from_schema(&schema).is_err());
         schema["anyOf"][1] = json!({"required": ["b"], "type": "object"});
         assert!(Contract::from_schema(&schema).is_err());
+        schema["anyOf"][1] = json!({"required": ["c"]});
+        assert!(Contract::from_schema(&schema).is_err(), "an input no property declares");
     }
 }
