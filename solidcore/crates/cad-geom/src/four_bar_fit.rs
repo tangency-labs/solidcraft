@@ -6,15 +6,18 @@
 //! and a linkage counts as a fit only when every point is within the tolerance and the motion
 //! through all of them holds.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
-use crate::four_bar::{FourBar, Motion, Trouble, distance};
+use crate::four_bar::{FourBar, MAX_TURNS, Motion, Trouble, distance};
+use crate::steps::{now, rest};
 
 /// A point the marker is to pass, in order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Target {
     /// In the plane of motion.
     pub point: [f64; 2],
+    /// How high over the plane, as [`FourBar::marker_height`] is; any height will do without.
+    pub height: Option<f64>,
     /// The input it is to be there at; free between the ones before and after it without.
     pub input: Option<f64>,
 }
@@ -40,6 +43,21 @@ pub struct Task<'a> {
     pub starts: usize,
     /// How many different linkages to answer.
     pub answers: usize,
+}
+
+impl Task<'_> {
+    /// Whether the inputs given, in order and with the end where the last target is free, are near
+    /// enough to each other for the motion between them to be checked.
+    #[must_use]
+    pub fn is_in_reach(&self) -> bool {
+        let free = self.targets.last().is_some_and(|t| t.input.is_none());
+        let given = self.targets.iter().filter_map(|t| t.input);
+        let mut from = self.start;
+        given
+            .chain(free.then_some(self.end))
+            .map(|q| (q - std::mem::replace(&mut from, q)).abs())
+            .all(|leg| leg <= MAX_TURNS * TAU)
+    }
 }
 
 /// Where the marker is for one target.
@@ -81,7 +99,8 @@ pub struct Candidate {
     pub hits: Vec<Hit>,
     /// The largest error.
     pub worst: f64,
-    /// The motion from the start through every target.
+    /// The motion from the start through every target, one to each; none where one of them could
+    /// not be checked.
     pub legs: Vec<Motion>,
     /// What it amounts to.
     pub verdict: Verdict,
@@ -112,20 +131,31 @@ const GRID: usize = 180;
 const STEPS: usize = 40;
 
 /// The error at a target, and how far the loop is from closing there.
-fn miss(bar: &FourBar, input: f64, point: [f64; 2]) -> f64 {
+fn miss(bar: &FourBar, input: f64, target: &Target) -> f64 {
     let p = bar.pose(input);
-    distance(p.marker, point) + p.open_by
+    let (flat, up) = (distance(p.marker, target.point), above(bar, target));
+    let off = if up == 0.0 {
+        flat
+    } else {
+        (flat * flat + up * up).sqrt()
+    };
+    off + p.open_by
+}
+
+/// How much higher over the plane the marker is than the target.
+fn above(bar: &FourBar, target: &Target) -> f64 {
+    target.height.map_or(0.0, |h| bar.marker_height - h)
 }
 
 /// The input for each target: the ones given, and between them the ones in order that bring the
 /// marker nearest. `either` measures to the nearer of the two ways of assembling it.
 fn inputs(bar: &FourBar, task: &Task, either: bool) -> Vec<f64> {
     let other = bar.other_side();
-    let off = |q: f64, p: [f64; 2]| {
+    let off = |q: f64, t: &Target| {
         if either {
-            miss(bar, q, p).min(miss(&other, q, p))
+            miss(bar, q, t).min(miss(&other, q, t))
         } else {
-            miss(bar, q, p)
+            miss(bar, q, t)
         }
     };
     let mut out: Vec<f64> = Vec::with_capacity(task.targets.len());
@@ -153,7 +183,7 @@ fn inputs(bar: &FourBar, task: &Task, either: bool) -> Vec<f64> {
                     best = (*sum, k);
                 }
                 row.push(best.1);
-                let e = off(at(k), t.point);
+                let e = off(at(k), t);
                 *sum = best.0 + e * e;
             }
             picked.push(row);
@@ -174,7 +204,7 @@ fn inputs(bar: &FourBar, task: &Task, either: bool) -> Vec<f64> {
         let way = if to < from { -1.0 } else { 1.0 };
         for (t, k) in run.iter().zip(ks) {
             let q = nearest(
-                &|q| off(q, t.point),
+                &|q| off(q, t),
                 at(k.saturating_sub(1)),
                 at((k + 1).min(GRID)),
             );
@@ -225,9 +255,9 @@ fn legs(task: &Task, inputs: &[f64]) -> Vec<[f64; 2]> {
 fn residuals(bar: &FourBar, task: &Task, weights: &[f64], whole: bool) -> Vec<f64> {
     let other = bar.other_side();
     let qs = inputs(bar, task, !whole);
-    let mut out = Vec::with_capacity(task.targets.len() * 6);
+    let mut out = Vec::with_capacity(task.targets.len() * 7);
     for ((t, q), w) in task.targets.iter().zip(&qs).zip(weights) {
-        let side = if !whole && miss(&other, *q, t.point) < miss(bar, *q, t.point) {
+        let side = if !whole && miss(&other, *q, t) < miss(bar, *q, t) {
             &other
         } else {
             bar
@@ -237,6 +267,7 @@ fn residuals(bar: &FourBar, task: &Task, weights: &[f64], whole: bool) -> Vec<f6
             (p.marker[0] - t.point[0]) * w,
             (p.marker[1] - t.point[1]) * w,
             p.open_by * w,
+            above(bar, t) * w,
         ]);
     }
     if whole {
@@ -330,7 +361,8 @@ impl Search<'_, '_> {
             .collect()
     }
 
-    fn bar(&mut self, x: &[f64]) -> Option<FourBar> {
+    async fn bar(&mut self, x: &[f64]) -> Option<FourBar> {
+        rest().await;
         self.tried += 1;
         self.stopped |= !(self.go_on)(self.tried);
         if self.stopped {
@@ -342,21 +374,26 @@ impl Search<'_, '_> {
         bar
     }
 
-    fn off(&mut self, x: &[f64], weights: &[f64], whole: bool) -> Option<(FourBar, Vec<f64>)> {
-        let bar = self.bar(x)?;
+    async fn off(
+        &mut self,
+        x: &[f64],
+        weights: &[f64],
+        whole: bool,
+    ) -> Option<(FourBar, Vec<f64>)> {
+        let bar = self.bar(x).await?;
         let r = residuals(&bar, self.task, weights, whole);
         r.iter().all(|v| v.is_finite()).then_some((bar, r))
     }
 
     /// Damped least squares from `x`, each dimension from 0 to 1 over its range: where it ends,
     /// or has got to when the search is stopped.
-    fn descend(
+    async fn descend(
         &mut self,
         mut x: Vec<f64>,
         weights: &[f64],
         whole: bool,
     ) -> Option<(Vec<f64>, FourBar)> {
-        let (mut bar, mut r) = self.off(&x, weights, whole)?;
+        let (mut bar, mut r) = self.off(&x, weights, whole).await?;
         let mut cost = sum_of_squares(&r);
         let mut damping = 1e-3;
         for _ in 0..STEPS {
@@ -369,7 +406,7 @@ impl Search<'_, '_> {
                 let now = to.get(i).copied()?;
                 let h = if now > 0.5 { -1e-6 } else { 1e-6 };
                 *to.get_mut(i)? = now + h;
-                let moved = self.off(&to, weights, whole);
+                let moved = self.off(&to, weights, whole).await;
                 if self.stopped {
                     return Some((x, bar));
                 }
@@ -421,7 +458,7 @@ impl Search<'_, '_> {
                     .zip(&step)
                     .map(|(x, s)| (x + s).clamp(0.0, 1.0))
                     .collect();
-                let there = self.off(&to, weights, whole);
+                let there = self.off(&to, weights, whole).await;
                 if self.stopped {
                     return Some((x, bar));
                 }
@@ -443,9 +480,9 @@ impl Search<'_, '_> {
 
     /// The largest error at a target brought down, from the least squares: what is farthest off
     /// counts for more each time round.
-    fn level(&mut self, x: Vec<f64>, whole: bool) -> Option<(Vec<f64>, FourBar)> {
+    async fn level(&mut self, x: Vec<f64>, whole: bool) -> Option<(Vec<f64>, FourBar)> {
         let mut weights = vec![1.0; self.task.targets.len()];
-        let (mut at, mut bar) = (x.clone(), self.bar(&x)?);
+        let (mut at, mut bar) = (x.clone(), self.bar(&x).await?);
         let mut best = (f64::INFINITY, x, bar.clone());
         for _ in 0..12 {
             let errors: Vec<f64> = hits(&bar, self.task, !whole)
@@ -474,7 +511,7 @@ impl Search<'_, '_> {
                 .iter_mut()
                 .zip(&errors)
                 .for_each(|(w, e)| *w = (*w * *w * e * n / total).max(1e-6).sqrt());
-            let Some(to) = self.descend(at.clone(), &weights, whole) else {
+            let Some(to) = self.descend(at.clone(), &weights, whole).await else {
                 break;
             };
             (at, bar) = to;
@@ -488,8 +525,8 @@ fn hits(bar: &FourBar, task: &Task, either: bool) -> Vec<Hit> {
     let hit = |(t, q): (&Target, f64)| Hit {
         input: q,
         at: bar.pose(q).marker,
-        error: miss(bar, q, t.point),
-        other_side: miss(&other, q, t.point),
+        error: miss(bar, q, t),
+        other_side: miss(&other, q, t),
     };
     task.targets
         .iter()
@@ -529,7 +566,10 @@ pub fn judged(values: Vec<f64>, bar: FourBar, task: &Task) -> Candidate {
         linkage: bar,
         hits: found,
         worst,
-        legs: motion.into_iter().flatten().collect(),
+        legs: motion
+            .into_iter()
+            .collect::<Option<_>>()
+            .unwrap_or_default(),
         verdict,
     }
 }
@@ -549,9 +589,19 @@ fn spread(k: usize, n: usize) -> Vec<f64> {
 /// Look for the dimensions within the ranges of `task` that take the marker through its targets.
 /// `shape` gives the linkage that dimensions make, and `go_on`, asked before each one with how many
 /// were worked out, stops the search by answering false. `None` for a task that has no ranges, no
-/// targets or too many of either, or a number that is none.
+/// targets or too many of either, a number that is none, or inputs further apart than a motion is
+/// checked over ([`MAX_TURNS`]).
 pub fn fit(
     task: &Task,
+    shape: &mut dyn FnMut(&[f64]) -> Option<FourBar>,
+    go_on: &mut dyn FnMut(usize) -> bool,
+) -> Option<Found> {
+    now(fit_in_steps(task, shape, go_on))
+}
+
+/// [`fit`] with a [`rest`] before each linkage.
+pub async fn fit_in_steps(
+    task: &Task<'_>,
     shape: &mut dyn FnMut(&[f64]) -> Option<FourBar>,
     go_on: &mut dyn FnMut(usize) -> bool,
 ) -> Option<Found> {
@@ -560,7 +610,7 @@ pub fn fit(
     let given = task
         .targets
         .iter()
-        .flat_map(|t| t.point.into_iter().chain(t.input));
+        .flat_map(|t| t.point.into_iter().chain(t.height).chain(t.input));
     let sound = numbers
         .chain(given)
         .chain(task.ranges.iter().flatten().copied())
@@ -572,6 +622,7 @@ pub fn fit(
         || !(1..=MAX_TARGETS).contains(&task.targets.len())
         || task.ranges.iter().any(|[lo, hi]| lo > hi)
         || task.transmission > PI
+        || !task.is_in_reach()
     {
         return None;
     }
@@ -608,7 +659,7 @@ pub fn fit(
                     .collect(),
                 _ => spread(k, n),
             };
-            if let Some((x, bar)) = search.descend(x, &ones, whole) {
+            if let Some((x, bar)) = search.descend(x, &ones, whole).await {
                 keep(&mut candidates, judged(search.values(&x), bar, task), task);
             }
             if search.stopped {
@@ -632,7 +683,7 @@ pub fn fit(
             .map(|(v, [lo, hi])| if hi > lo { (v - lo) / (hi - lo) } else { 0.0 })
             .collect();
         let whole = matches!(c.verdict, Verdict::Misses | Verdict::Fails);
-        if let Some((x, bar)) = search.level(x, whole) {
+        if let Some((x, bar)) = search.level(x, whole).await {
             keep(&mut candidates, judged(search.values(&x), bar, task), task);
         }
     }

@@ -4478,7 +4478,7 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
         // The check runs from its Compute button; OK only closes.
         Asm::Interference { .. } | Asm::SocketReach { .. } => Vec::new(),
         Asm::Trace(f) => cmd("motion.trace.keep", trace::params(s, f, inputs)?),
-        Asm::FitLinkage(f) => cmd("motion.set_linkage", f.command(s)?),
+        Asm::FitLinkage(f) => cmd("motion.set_linkage", f.command(s, inputs)?),
     })
 }
 

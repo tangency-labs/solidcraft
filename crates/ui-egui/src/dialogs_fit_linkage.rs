@@ -3,9 +3,12 @@
 //! search beside the window finds, drawn over the view at any pose. OK sets the values of the one
 //! chosen (`motion.set_linkage`); until then the design stays as it is.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use cad_geom::steps::Steps;
 use cad_values::Vec3;
 use egui::{FontId, Stroke};
 use serde_json::{Value, json};
@@ -23,6 +26,7 @@ use super::{Asm, Hover, SNAPS, num, sel_items, snap_of, trace};
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
 use crate::dialogs::{Dialog, Kind};
+use crate::file_load::STAGED_FRAME_MS;
 use crate::frame_section_picker::paint_dim_pill;
 use crate::selection::SelInput;
 use crate::tool_form::{Control, Field};
@@ -35,10 +39,12 @@ const MOST_TARGETS: usize = 32;
 type Answer = Result<Arc<(LinkageFit, DrawnFit)>, String>;
 
 /// A search beside the window, stopped when nobody waits for it any more.
+/// Without a thread for it, as in the browser, it goes on in the frames, a few steps in each.
 struct Job {
     asked: Value,
     design: Weak<Document>,
     reply: Arc<Mutex<Option<Answer>>>,
+    steps: RefCell<Option<Steps<solidcraft_engine::Result<(LinkageFit, DrawnFit)>>>>,
     stop: Stop,
     started: f64,
 }
@@ -53,6 +59,35 @@ impl Drop for Job {
     fn drop(&mut self) {
         self.stop.stop();
     }
+}
+
+impl Job {
+    /// The next steps of a search without a thread, for as long as a frame may take.
+    fn go_on(&self) {
+        let mut steps = self.steps.borrow_mut();
+        let Some(work) = steps.as_mut() else { return };
+        let began = web_time::Instant::now();
+        let in_budget = || began.elapsed().as_secs_f64() * 1000.0 < STAGED_FRAME_MS;
+        let went = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.go_on(&in_budget)));
+        let Some(answer) = went.map_or_else(|_| Some(failed()), |done| done.map(answered)) else { return };
+        *steps = None;
+        if let Ok(mut slot) = self.reply.lock() {
+            *slot = Some(answer);
+        }
+    }
+
+    /// When to look again: the next frame where the frames do the work.
+    fn poll(&self) -> Duration {
+        if self.steps.borrow().is_some() { Duration::ZERO } else { POLL }
+    }
+}
+
+fn answered(found: solidcraft_engine::Result<(LinkageFit, DrawnFit)>) -> Answer {
+    found.map(Arc::new).map_err(|e| e.to_string())
+}
+
+fn failed() -> Answer {
+    Err("the search failed".into())
 }
 
 /// What a search found, and what it was asked.
@@ -100,7 +135,7 @@ pub struct FitForm {
     pub(super) hover: Hover,
     /// The linkage as it is, and what it was read for.
     now: Option<(String, Answer)>,
-    job: Option<Arc<Job>>,
+    job: Option<Rc<Job>>,
     found: Option<Found>,
     chosen: usize,
     /// The pose shown, in degrees of the joint.
@@ -286,12 +321,26 @@ impl FitForm {
 
     /// Whether OK has a result to set: one whose motion holds, though it may miss a target.
     pub(crate) fn ready(&self, app: &SolveApp) -> bool {
-        self.job.is_none() && self.candidate(&app.session).is_some_and(|c| matches!(c.verdict, LinkageVerdict::Fits | LinkageVerdict::Misses))
+        self.job.is_none() && self.candidate(&app.session).is_some_and(LinkageCandidate::can_be_set)
     }
 
-    /// What OK runs.
-    pub(super) fn command(&self, s: &Session) -> Result<Value, String> {
-        let c = self.candidate(s).ok_or_else(|| tr!("fit_linkage.choose_first").to_owned())?;
+    /// Whether what was found is for what the dialog asks now.
+    fn is_current(&self, s: &Session, inputs: &[SelInput]) -> bool {
+        self.found.as_ref().is_some_and(|x| same(&x.design, s) && self.asked(s, inputs).is_ok_and(|a| a == x.asked))
+    }
+
+    /// No linkage to ask about: a search for the one before stops, and its results go.
+    fn forget(&mut self) {
+        (self.job, self.found) = (None, None);
+    }
+
+    /// What OK runs. Enter gets here too, also with OK held back.
+    pub(super) fn command(&self, s: &Session, inputs: &[SelInput]) -> Result<Value, String> {
+        let current = self.job.is_none() && self.is_current(s, inputs);
+        let c = self.candidate(s).filter(|_| current).ok_or_else(|| tr!("fit_linkage.choose_first").to_owned())?;
+        if !c.can_be_set() {
+            return Err(tr!("fit_linkage.unconfirmed").into());
+        }
         let mut p = json!({"joint": self.joint, "set": c.set});
         if let Some(frame) = self.found.as_ref().and_then(|f| f.asked.get("frame")) {
             p["frame"] = frame.clone();
@@ -371,8 +420,10 @@ impl FitForm {
 
     /// A search that has ended becomes the result shown.
     fn take_answer(&mut self) {
-        let Some(answer) = self.job.as_ref().and_then(|j| j.reply.lock().map_or_else(|_| Some(Err("the search failed".into())), |mut r| r.take()))
-        else {
+        if let Some(job) = &self.job {
+            job.go_on();
+        }
+        let Some(answer) = self.job.as_ref().and_then(|j| j.reply.lock().map_or_else(|_| Some(failed()), |mut r| r.take())) else {
             return;
         };
         let Some(job) = self.job.take() else { return };
@@ -390,21 +441,29 @@ impl FitForm {
     }
 }
 
-/// Start the search `asked`: beside the window where the app runs work there, else now.
+/// Start the search `asked`: beside the window where the app runs work there, else in steps, the
+/// first with the next frame.
 fn search(app: &SolveApp, asked: Value) -> Job {
-    let (stop, reply) = (Stop::new(), Arc::new(Mutex::new(None)));
-    let job =
-        Job { asked: asked.clone(), design: Arc::downgrade(&app.session.doc), reply: reply.clone(), stop: stop.clone(), started: crate::now_ms() };
-    let copy = app.session.scratch_until(stop);
-    let work = move || {
-        let found = || linkage_fit::fit(&copy, &asked).map(Arc::new).map_err(|e| e.to_string());
-        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(found)).unwrap_or_else(|_| Err("the search failed".into()));
-        if let Ok(mut slot) = reply.lock() {
-            *slot = Some(answer);
-        }
+    let stop = Stop::new();
+    let copy = app.session.scratch_until(stop.clone());
+    let job = Job {
+        asked: asked.clone(),
+        design: Arc::downgrade(&app.session.doc),
+        reply: Arc::default(),
+        steps: RefCell::default(),
+        stop,
+        started: crate::now_ms(),
     };
     #[cfg(not(target_arch = "wasm32"))]
     if app.apply_off_thread.is_some() {
+        let reply = job.reply.clone();
+        let work = move || {
+            let found = || answered(linkage_fit::fit(&copy, &asked));
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(found)).unwrap_or_else(|_| failed());
+            if let Ok(mut slot) = reply.lock() {
+                *slot = Some(answer);
+            }
+        };
         if solidcraft_engine::kernel::kernel_thread("fit linkage").spawn(work).is_err()
             && let Ok(mut slot) = job.reply.lock()
         {
@@ -412,7 +471,7 @@ fn search(app: &SolveApp, asked: Value) -> Job {
         }
         return job;
     }
-    work();
+    *job.steps.borrow_mut() = Some(linkage_fit::fit_steps(copy, asked));
     job
 }
 
@@ -421,6 +480,7 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
     let s = &app.session;
     let list = drivers(s);
     if list.is_empty() {
+        f.forget();
         host.show([Field::hint("fit_no_joint", tr!("fit_linkage.no_joint"))]);
         return false;
     }
@@ -431,6 +491,9 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
     f.update_now(s, inputs);
     f.take_picks(s, inputs);
     f.take_answer();
+    if !matches!(&f.now, Some((_, Ok(_)))) {
+        f.forget();
+    }
     let (flat, frames, fixed) = match &f.now {
         Some((_, Ok(now))) => {
             let frames: Vec<String> = now.0.linkage.frames.iter().map(|x| x.name.clone()).collect();
@@ -463,9 +526,9 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
         ]);
     }
     let asked = f.asked(s, inputs);
-    let known = f.found.as_ref().is_some_and(|x| same(&x.design, s) && asked.as_ref().is_ok_and(|a| *a == x.asked));
+    let known = f.is_current(s, inputs);
     if let Some(job) = &f.job {
-        if !same(&job.design, s) || asked.as_ref().is_ok_and(|a| *a != job.asked) {
+        if !same(&job.design, s) || !asked.as_ref().is_ok_and(|a| *a == job.asked) {
             f.job = None;
         } else {
             let seconds = format!("{:.0}", ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0));
@@ -474,10 +537,10 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
                 Field::hint("fit_searching", &tr!("fit_linkage.searching", seconds = &seconds)),
                 Field::action("fit_stop", tr!("fit_linkage.stop"), true, &mut stop),
             ]);
+            host.request_frame_after(job.poll());
             if stop {
                 f.job = None;
             }
-            host.request_frame_after(POLL);
             return false;
         }
     }
@@ -490,7 +553,7 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
         && let Ok(asked) = asked
     {
         f.found = None;
-        f.job = Some(Arc::new(search(app, asked)));
+        f.job = Some(Rc::new(search(app, asked)));
         host.request_repaint();
         return false;
     }
@@ -499,7 +562,7 @@ pub(super) fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut FitForm
     } else if f.found.is_some() {
         f.found = None;
     }
-    enter && known
+    enter && known && f.ready(app)
 }
 
 fn targets(host: &mut impl ToolBody, f: &mut FitForm, flat: bool) -> bool {
@@ -641,6 +704,9 @@ fn results(app: &SolveApp, host: &mut impl ToolBody, f: &mut FitForm) {
     let worst = tr!("fit_linkage.worst", error = &length(c.worst_error), n = &c.worst_target.to_string());
     let text = format!("{}. {worst}", verdict(c.verdict));
     host.show([if c.verdict == LinkageVerdict::Fits { Field::status("fit_verdict", &text) } else { Field::warning("fit_verdict", &text) }]);
+    if c.verdict == LinkageVerdict::Misses && !c.can_be_set() {
+        host.show([Field::warning("fit_unconfirmed", tr!("fit_linkage.unconfirmed"))]);
+    }
     for (k, v) in c.set.iter().enumerate() {
         let (name, value) = set_text(s, v);
         host.show([Field::value(&format!("fit_set_{k}"), &name, &value)]);

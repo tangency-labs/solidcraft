@@ -14,6 +14,7 @@ fn arms(arm: f64) -> FourBar {
         coupler: 60.0,
         rocker: arm,
         marker: [30.0, 0.0],
+        marker_height: 0.0,
         crank_at_zero: FRAC_PI_2,
         turn: 1.0,
         side: Side::Left,
@@ -29,6 +30,7 @@ fn points(given: bool) -> Vec<Target> {
         (60.0, [12.679492, 10.0]),
     ]
     .map(|(t, point)| Target {
+        height: None,
         point,
         input: given.then_some(deg(t)),
     })
@@ -107,6 +109,7 @@ fn several_dimensions_are_found_together() {
             rocker: v[2],
             rocker_pivot: [v[3], 0.0],
             marker: [30.0, 12.0],
+            marker_height: 0.0,
             crank_at_zero: 0.0,
             ..arms(20.0)
         })
@@ -114,6 +117,7 @@ fn several_dimensions_are_found_together() {
     let made = shape(&want).unwrap();
     let points: Vec<Target> = [20.0, 70.0, 120.0, 200.0, 260.0, 330.0]
         .map(|t| Target {
+            height: None,
             point: made.pose(deg(t)).marker,
             input: Some(deg(t)),
         })
@@ -153,10 +157,12 @@ fn points_on_both_ways_of_assembling_it_are_no_fit() {
     let bar = arms(20.0);
     let points = [
         Target {
+            height: None,
             point: bar.pose(0.0).marker,
             input: Some(0.0),
         },
         Target {
+            height: None,
             point: bar.other_side().pose(deg(60.0)).marker,
             input: Some(deg(60.0)),
         },
@@ -194,6 +200,7 @@ fn points_met_on_either_side_of_a_gap_are_no_fit() {
     };
     let made = bar(&[64.9]).unwrap();
     let points = [150.0, 210.0].map(|t| Target {
+        height: None,
         point: made.pose(deg(t)).marker,
         input: Some(deg(t)),
     });
@@ -251,4 +258,80 @@ fn nonsense_is_refused() {
     assert!(go(&task(&points, &[], &[])).is_none());
     assert!(go(&task(&points, &[[15.0, f64::NAN]], &[16.0])).is_none());
     assert!(go(&task(&points, &[[15.0, 25.0]], &[16.0, 17.0])).is_none());
+}
+
+/// A marker whose height is a dimension of its own, over points 3 high: 3 brings it there, and 2,
+/// the most of the second range, leaves it 1 above or below each of them.
+#[test]
+fn a_height_is_met_or_missed_like_a_place() {
+    let points: Vec<Target> = points(true)
+        .into_iter()
+        .map(|t| Target {
+            height: Some(3.0),
+            ..t
+        })
+        .collect();
+    let shape = |v: &[f64]| {
+        Some(FourBar {
+            marker_height: v[0],
+            ..arms(20.0)
+        })
+    };
+    let f = found(&task(&points, &[[0.0, 5.0]], &[0.5]), shape);
+    let c = &f.candidates[0];
+    assert!(
+        c.verdict == Verdict::Fits && (c.values[0] - 3.0).abs() < 1e-3,
+        "{c:?}"
+    );
+    let f = found(&task(&points, &[[0.0, 2.0]], &[0.5]), shape);
+    let c = &f.candidates[0];
+    assert!(
+        c.verdict == Verdict::Misses && (c.worst - 1.0).abs() < 1e-6,
+        "{c:?}"
+    );
+}
+
+/// Twenty turns to the first target are more than a motion is checked over: such a task is
+/// refused, not answered without the first way.
+#[test]
+fn inputs_too_far_apart_are_refused() {
+    let at = |d: f64| Target {
+        point: [30.0, 20.0],
+        height: None,
+        input: Some(deg(d)),
+    };
+    let targets = [at(3600.0), at(3240.0)];
+    let far = |start: f64| Task {
+        start: deg(start),
+        ..task(&targets, &[[15.0, 25.0]], &[16.0])
+    };
+    let answer = |t: &Task| fit(t, &mut |v| Some(arms(v[0])), &mut |_| true);
+    assert!(answer(&far(-3600.0)).is_none());
+    let near = answer(&far(0.0)).unwrap();
+    assert!(
+        near.candidates
+            .iter()
+            .all(|c| c.legs.len() == 2 && c.legs.len() == c.hits.len())
+    );
+}
+
+/// A piece at a time it finds the same, and each piece is one linkage.
+#[test]
+fn a_search_in_steps_finds_the_same() {
+    let whole = found(&task(&points(true), &[[15.0, 25.0]], &[16.0]), |v| {
+        Some(arms(v[0]))
+    });
+    let mut work = crate::steps::Steps::new(async {
+        let points = points(true);
+        let task = task(&points, &[[15.0, 25.0]], &[16.0]);
+        fit_in_steps(&task, &mut |v| Some(arms(v[0])), &mut |_| true).await
+    });
+    let mut pieces = 0;
+    let f = loop {
+        if let Some(f) = work.go_on(&|| false) {
+            break f.unwrap();
+        }
+        pieces += 1;
+    };
+    assert_eq!((&f, pieces), (&whole, whole.tried));
 }

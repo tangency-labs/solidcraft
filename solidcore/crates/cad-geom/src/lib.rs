@@ -163,6 +163,7 @@ pub mod space_section;
 pub mod split_curve;
 pub mod spread;
 pub mod stepped_lines;
+pub mod steps;
 pub mod stock_surf;
 pub mod strip;
 pub mod surf;

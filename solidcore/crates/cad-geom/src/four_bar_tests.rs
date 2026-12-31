@@ -14,6 +14,7 @@ fn parallelogram(arm: f64) -> FourBar {
         coupler: 60.0,
         rocker: arm,
         marker: [30.0, 0.0],
+        marker_height: 0.0,
         crank_at_zero: FRAC_PI_2,
         turn: 1.0,
         side: Side::Left,
@@ -29,6 +30,7 @@ fn crank_rocker() -> FourBar {
         coupler: 50.0,
         rocker: 40.0,
         marker: [25.0, 10.0],
+        marker_height: 0.0,
         crank_at_zero: 0.0,
         ..parallelogram(20.0)
     }
@@ -66,6 +68,7 @@ fn the_same_turn_the_other_way_round_is_a_mirror_image() {
     };
     let mirrored = FourBar {
         marker: [30.0, 0.0],
+        marker_height: 0.0,
         ..mirrored
     };
     for t in [0.0, 30.0, 60.0, 80.0] {

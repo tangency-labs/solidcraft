@@ -34,11 +34,13 @@ fn arms(r: f64) -> Session {
     linkage(60.0, Vec3::new(0.0, r, 0.0), Vec3::new(60.0, r, 0.0))
 }
 
-/// The same with the arms' length a parameter that places the holes the joints sit in.
+/// The same with the arms' length a parameter that places the holes the joints sit in, and one for
+/// how thick the coupler is, on the crank's top at 2.
 fn arms_by_parameter(r: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "arm", "expression": format!("{r} mm")}));
     run(&mut s, "parameters.add", json!({"name": "half", "expression": "arm / 2"}));
+    run(&mut s, "parameters.add", json!({"name": "thick", "expression": "2 mm"}));
     for (name, pins) in [
         ("Ground", [json!([0, 0, -2]), json!([60, 0, -2])]),
         ("Crank", [json!([0, 0, 0]), json!([0, "arm", 0])]),
@@ -48,7 +50,7 @@ fn arms_by_parameter(r: f64) -> Session {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name, "grounded": name == "Ground"}));
         for base in pins {
-            run(&mut s, "solid.cylinder", json!({"base": base, "radius": 3, "height": 2}));
+            run(&mut s, "solid.cylinder", json!({"base": base, "radius": 3, "height": if name == "Coupler" { "thick" } else { "2 mm" }}));
         }
     }
     for (name, a, b, x, y, za, zb) in [
@@ -128,6 +130,7 @@ fn the_arms_of_the_reference_linkage_come_out_at_20() {
             c["least_transmission"]
         );
         assert!(r["search"]["complete"] == true && r["search"]["starts_done"] == r["search"]["starts"], "{}", r["search"]);
+        assert!(c["path"].as_array().is_some_and(|p| p.len() > 10), "{}", c["path"]);
         for p in c["path"].as_array().into_iter().flatten() {
             let (x, y) = (num(&p[0]) - 30.0, num(&p[1]));
             assert!((x.det_hypot(y) - 20.0).abs() < 2e-3, "{p}");
@@ -309,6 +312,7 @@ fn free_targets_keep_their_order_and_pivots_can_vary() {
     let r = run(&mut s, "motion.fit_linkage", ask(forward, json!([{"dimensions": ["rocker_pivot_x"], "min": 55, "max": 66}])));
     let c = &r["candidates"][0];
     assert!(c["verdict"] == "fits" && (num(&c["set"][0]["value"]) - 60.0).abs() < 0.02, "{r}");
+    assert_eq!(c["hits"].as_array().map(Vec::len), Some(3), "{c}");
     for (hit, want) in c["hits"].as_array().into_iter().flatten().zip([0.0, 30.0, 60.0]) {
         assert!((num(&hit["angle"]) - want).abs() < 0.1, "{hit}");
     }
@@ -335,6 +339,8 @@ fn what_can_not_be_asked_is_refused() {
     refused(&mut s, fit, ask(json!({"targets": [{"point": [30, 20, 5], "angle": 0}]})), "5.0000 mm off the plane");
     refused(&mut s, fit, ask(json!({"targets": []})), "1 to 32 target points");
     refused(&mut s, fit, ask(json!({"vary": []})), "1 to 8");
+    let far = json!([{"point": [30, 20], "angle": 3600}, {"point": [20, 17.320508], "angle": -3240}]);
+    refused(&mut s, fit, ask(json!({"targets": far})), "at most 10 turns apart");
     refused(&mut s, fit, ask(json!({"vary": tied(25.0, 15.0)})), "no larger than");
     refused(&mut s, fit, ask(json!({"vary": tied(0.0, 15.0)})), "above 0");
     refused(&mut s, fit, ask(json!({"vary": [{"dimensions": ["crank_pivot_z"], "min": 0, "max": 5}]})), "not in the plane");
@@ -394,4 +400,70 @@ fn targets_can_be_given_in_a_fixed_parts_coordinates() {
     assert!(near(drawn.target(Vec3::new(-30.0, 70.0, 0.0)), Vec3::new(30.0, 20.0, 0.0)));
     // A point above the plane of motion is brought into it.
     assert!(drawn.in_frame(Vec3::new(20.0, 10.0, 7.0)).is_some_and(|q| near(q, Vec3::new(-40.0, 80.0, 0.0))));
+}
+
+/// The marker is on the coupler's top, `2 + thick`: the points at 5 need 3 of it, and 2.5 leaves
+/// each of them 0.5 above the marker, however well the arms fit.
+#[test]
+fn a_parameter_that_lifts_the_marker_counts_for_the_error() {
+    let mut s = arms_by_parameter(17.0);
+    let points = json!([{"point": [0, 20, 5], "angle": 0}, {"point": [-10, 17.320508, 5], "angle": 30}, {"point": [-17.320508, 10, 5], "angle": 60}]);
+    let mut ask = |most: f64| {
+        let vary = json!([{"parameter": "arm", "min": 15, "max": 25}, {"parameter": "thick", "min": 1, "max": most}]);
+        let marker = json!({"occurrence": "Coupler", "face": [0, 17, 4]});
+        let p = json!({"joint": "Crank", "occurrence": "Coupler", "point": [0, 17, 4], "point_ref": marker, "targets": points, "vary": vary});
+        run(&mut s, "motion.fit_linkage", p)["candidates"][0].clone()
+    };
+    let c = ask(4.0);
+    assert!(c["verdict"] == "fits" && (num(&c["set"][1]["value"]) - 3.0).abs() < 2e-3 && num(&c["hits"][2]["at"][2]) > 4.99, "{c}");
+    let c = ask(2.5);
+    assert!(c["verdict"] == "misses" && (num(&c["worst_error"]) - 0.5).abs() < 1e-3, "{c}");
+}
+
+#[test]
+fn without_targets_it_is_the_linkage_as_it_is() {
+    let mut s = arms(17.0);
+    let p = json!({"joint": "Crank", "occurrence": "Coupler", "point": [30, 17, 0], "vary": tied(15.0, 25.0)});
+    let r = run(&mut s, "motion.fit_linkage", p);
+    assert!((num(&r["linkage"]["lengths"]["crank"]) - 17.0).abs() < 1e-6 && r["candidates"] == json!([]) && r["search"].is_null(), "{r}");
+}
+
+/// In steps, as where there is no thread: the same, after more than one.
+#[test]
+fn a_search_in_steps_is_the_same() {
+    let s = arms(17.0);
+    let p = json!({"joint": "Crank", "occurrence": "Coupler", "point": [30, 17, 0], "targets": targets(), "vary": tied(15.0, 25.0), "starts": 2});
+    let (whole, _) = fit::fit(&s, &p).expect("fits");
+    let mut work = fit::fit_steps(s.scratch(), p);
+    let mut steps = 1;
+    let found = loop {
+        match work.go_on(&|| false) {
+            Some(found) => break found.expect("fits").0,
+            None => steps += 1,
+        }
+    };
+    assert_eq!(serde_json::to_value(&found).ok(), serde_json::to_value(&whole).ok());
+    let tried = whole.search.as_ref().map_or(0, |x| x.tried);
+    assert!(steps > tried && tried > 0, "{steps} steps for {tried} linkages and the poses driven");
+}
+
+/// Only what was driven through may be set, whether it fits or is the nearest there is.
+#[test]
+fn a_result_nothing_confirmed_can_not_be_set() {
+    let s = arms(17.0);
+    for (most, verdict) in [(25.0, LinkageVerdict::Fits), (18.0, LinkageVerdict::Misses)] {
+        let p = json!({"joint": "Crank", "occurrence": "Coupler", "point": [30, 17, 0], "targets": targets(), "vary": tied(15.0, most)});
+        let (r, _) = fit::fit(&s, &p).expect("answers");
+        let mut c = r.candidates[0].clone();
+        assert!(c.verdict == verdict && c.can_be_set(), "{c:?}");
+        c.replay = None;
+        assert!(!c.can_be_set());
+    }
+}
+
+#[test]
+fn the_search_and_the_driving_share_the_time() {
+    let budget = std::time::Duration::from_secs(20);
+    let [search, all] = fit::shares(budget);
+    assert!(search < all && all == budget);
 }

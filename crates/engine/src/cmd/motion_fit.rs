@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use cad_geom::four_bar::{FourBar, PINS, Pin, Side, Trouble};
+use cad_geom::four_bar::{FourBar, MAX_TURNS, PINS, Pin, Side, Trouble};
 use cad_geom::four_bar_fit::{self as search, Candidate, MAX_DIMENSIONS, MAX_TARGETS, Target, Task, Verdict};
 use cad_geom::four_bar_read::{self as reading, Axes, Dimension, Hinge, NoFourBar, Seat, Seen, Straight};
+use cad_geom::steps::{Steps, now, rest};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::expr::{self, Kind};
@@ -638,10 +639,12 @@ impl DrawnFit {
         self.now.holds(self.axes.x) && self.now.holds(self.axes.y)
     }
 
-    /// The point of the marker's plane nearest to the one at `p` in the frame, in the world.
+    /// Where a target at `p` in the frame is in the world: where two numbers give it, in the
+    /// marker's plane.
     #[must_use]
     pub fn target(&self, p: Vec3) -> Vec3 {
-        self.beside(apply_point(&self.frame, p))
+        let p = apply_point(&self.frame, p);
+        if self.is_flat() { self.beside(p) } else { p }
     }
 
     /// Where world point `p`, moved into the marker's plane, is in the frame.
@@ -651,7 +654,7 @@ impl DrawnFit {
     }
 
     fn beside(&self, p: Vec3) -> Vec3 {
-        self.now.world(self.now.in_plane(p).0, self.now.marker_height)
+        self.now.world(self.now.in_plane(p).0, self.now.linkage.marker_height)
     }
 
     /// Result `k` with the driving joint at `angle` degrees; without `k`, the linkage as it is.
@@ -670,6 +673,17 @@ impl DrawnFit {
 
 /// `motion.fit_linkage` with `p`, and what draws it.
 pub fn fit(s: &Session, p: &Value) -> Result<(LinkageFit, DrawnFit)> {
+    now(fit_in_steps(s, p))
+}
+
+/// [`fit`] on `s`, a few steps at a time where there is no thread to search on. A step is one
+/// linkage of the search, with the parts rebuilt where a parameter needs that, or one pose driven.
+#[must_use]
+pub fn fit_steps(s: Session, p: Value) -> Steps<Result<(LinkageFit, DrawnFit)>> {
+    Steps::new(async move { fit_in_steps(&s, &p).await })
+}
+
+async fn fit_in_steps(s: &Session, p: &Value) -> Result<(LinkageFit, DrawnFit)> {
     let given: FitLinkageParams = crate::schema::check::read(FIT, p)?;
     let marker = {
         let (path, local) = traced_point(s, p, FIT)?;
@@ -692,7 +706,8 @@ pub fn fit(s: &Session, p: &Value) -> Result<(LinkageFit, DrawnFit)> {
     let linkage = describe(s, &ask, &seen);
     let mut out = LinkageFit { linkage, targets: Vec::new(), candidates: Vec::new(), search: None, notes: Vec::new() };
     let mut drawn = DrawnFit { axes: axes(s, ask.frame), frame: placed(s, ask.frame), now: seen.clone(), found: Vec::new() };
-    if given.targets.is_empty() && given.vary.is_empty() {
+    // Asked without targets, whatever else is given: the linkage as it is.
+    if p.get("targets").is_none() || (given.targets.is_empty() && given.vary.is_empty()) {
         return Ok((out, drawn));
     }
     let mut knobs = Vec::new();
@@ -702,12 +717,18 @@ pub fn fit(s: &Session, p: &Value) -> Result<(LinkageFit, DrawnFit)> {
     apart(&knobs, FIT)?;
     let plan = Plan::new(s, &ask, &seen, &given, &knobs)?;
     out.targets = plan.world.iter().map(|p| [p.x, p.y, p.z]).collect();
-    let deadline = plan.deadline();
-    let found = plan.search(s, &ask, &seen, &knobs, deadline)?;
-    let replayed_by = plan.deadline();
+    let began = Instant::now();
+    let [searched_by, replayed_by] = shares(plan.budget).map(|share| began.checked_add(share));
+    let mut found = plan.search(s, &ask, &seen, &knobs, searched_by).await?;
     for c in found.candidates {
         unless_stopped(s, FIT)?;
-        if let Some((told, bar)) = plan.result(s, &ask, &seen, &knobs, c, replayed_by)? {
+        // Out of time, one result is better than none; it says that nothing drove it.
+        if !out.candidates.is_empty() && late(replayed_by) {
+            found.search.complete = false;
+            break;
+        }
+        rest().await;
+        if let Some((told, bar)) = plan.result(s, &ask, &seen, &knobs, c, replayed_by).await? {
             out.candidates.push(told);
             drawn.found.push(bar);
         }
@@ -809,7 +830,7 @@ impl Plan {
             check_range(v, k)?;
             ranges.push([v.min, v.max]);
         }
-        let (targets, world) = places(s, ask, seen, &p.targets, &given)?;
+        let (targets, world) = places(s, ask, seen, knobs, &p.targets, &given)?;
         // The start is a pose of the linkage as it is.
         let trouble = seen.linkage.check(seen.input, start, 0.0).ok_or_else(|| bad(FIT, "`from` is too far from where the joint is"))?;
         if let Some(t) = trouble.stretches.iter().find(|t| matches!(t.trouble, Trouble::Open | Trouble::DeadPoint)) {
@@ -817,7 +838,7 @@ impl Plan {
         }
         let now = values_now(s, knobs, seen, &axes(s, ask.frame)).into_iter().zip(&ranges).map(|(v, [lo, hi])| v.max(*lo).min(*hi)).collect();
         let budget = within(p.budget_s.unwrap_or(20.0), 0.01, 3600.0, "budget_s")?;
-        Ok(Plan {
+        let plan = Plan {
             targets,
             world,
             ranges,
@@ -829,11 +850,11 @@ impl Plan {
             starts: p.starts.unwrap_or(24).clamp(1, 500) as usize,
             answers: p.candidates.unwrap_or(5).clamp(1, 10) as usize,
             budget: Duration::try_from_secs_f64(budget).unwrap_or(Duration::from_secs(20)),
-        })
-    }
-
-    fn deadline(&self) -> Option<Instant> {
-        Instant::now().checked_add(self.budget)
+        };
+        if !plan.task().is_in_reach() {
+            return Err(bad(FIT, format!("`from` and the angles of the targets must be at most {MAX_TURNS} turns apart, each from the next")));
+        }
+        Ok(plan)
     }
 
     fn task(&self) -> Task<'_> {
@@ -850,8 +871,7 @@ impl Plan {
         }
     }
 
-    fn search(&self, s: &Session, ask: &Ask, seen: &Seen, knobs: &[Knob], deadline: Option<Instant>) -> Result<Searched> {
-        let late = || deadline.is_some_and(|d| Instant::now() >= d);
+    async fn search(&self, s: &Session, ask: &Ask, seen: &Seen, knobs: &[Knob], deadline: Option<Instant>) -> Result<Searched> {
         let axes = axes(s, ask.frame);
         let side = seen.linkage.side;
         // The parameters among the knobs: the others are set on the linkage they make.
@@ -860,7 +880,7 @@ impl Plan {
         let ranges: Vec<[f64; 2]> = self.ranges.iter().zip(&is_parameter).filter(|(_, p)| **p).map(|(r, _)| *r).collect();
         let mut rebuilt = 0;
         let mut build = |values: &[f64]| -> Option<FourBar> {
-            if stopped(s) || late() {
+            if stopped(s) || late(deadline) {
                 return None;
             }
             rebuilt += 1;
@@ -870,7 +890,7 @@ impl Plan {
             with_parameters(&mut t, knobs, &all, FIT).ok()?;
             ask.seen(&t, Some(side), FIT).ok().map(|seen| seen.linkage)
         };
-        let straight = if ranges.is_empty() { None } else { Straight::new(&ranges, &mut build) };
+        let straight = if ranges.is_empty() { None } else { Straight::in_steps(&ranges, &mut build).await };
         unless_stopped(s, FIT)?;
         let mut shape = |values: &[f64]| -> Option<FourBar> {
             let own = only(values);
@@ -888,8 +908,9 @@ impl Plan {
             }
             bar.is_sound().then_some(bar)
         };
-        let found =
-            search::fit(&self.task(), &mut shape, &mut |_| !stopped(s) && !late()).ok_or_else(|| bad(FIT, "the ranges or targets are not usable"))?;
+        let found = search::fit_in_steps(&self.task(), &mut shape, &mut |_| !stopped(s) && !late(deadline))
+            .await
+            .ok_or_else(|| bad(FIT, "the ranges or targets are not usable"))?;
         unless_stopped(s, FIT)?;
         let search = LinkageSearch {
             complete: found.complete,
@@ -904,7 +925,7 @@ impl Plan {
 
     /// Candidate `c` with its values rounded where that changes nothing, built on a copy of the
     /// design and driven through its motion. `None` when the design can't be built with it.
-    fn result(
+    async fn result(
         &self,
         s: &Session,
         ask: &Ask,
@@ -935,7 +956,7 @@ impl Plan {
         }
         let Some((mut t, bar, c)) = chosen else { return Ok(None) };
         let mut told = self.told(s, ask, &bar, knobs, &c);
-        let (replay, wrong) = self.replay(&mut t, ask, &bar, &c, by)?;
+        let (replay, wrong) = self.replay(&mut t, ask, &bar, &c, by).await?;
         let clean = wrong.is_none() && replay.is_some();
         told.replay = replay;
         if let Some(wrong) = wrong {
@@ -952,7 +973,7 @@ impl Plan {
         let deg = |v: f64| expr::round_reported(v.to_degrees());
         let named = |pin: Pin| PINS.into_iter().zip(ask.bar.joints).find(|(p, _)| *p == pin).map(|(_, id)| name_of(s, id));
         let at = |p: [f64; 2]| {
-            let w = bar.world(p, bar.marker_height);
+            let w = bar.world(p, bar.linkage.marker_height);
             [w.x, w.y, w.z]
         };
         let mut problems = Vec::new();
@@ -1028,7 +1049,7 @@ impl Plan {
 
     /// Drives `t`, the design with a candidate's values, from the start through its targets, as far
     /// as nothing is wrong, and compares the marker with where the lengths put it.
-    fn replay(
+    async fn replay(
         &self,
         t: &mut Session,
         ask: &Ask,
@@ -1069,7 +1090,8 @@ impl Plan {
             let n = ((to - from).abs() / STEP).ceil() as usize;
             for i in 1..=n {
                 unless_stopped(t, FIT)?;
-                if by.is_some_and(|d| Instant::now() >= d) {
+                rest().await;
+                if late(by) {
                     return Ok((None, None));
                 }
                 // Up to what is wrong, not into it.
@@ -1095,6 +1117,16 @@ impl Plan {
     }
 }
 
+/// Of `budget`, how long the search may take, and with it the driving of what it found: that is
+/// left a quarter of the time.
+pub(crate) fn shares(budget: Duration) -> [Duration; 2] {
+    [budget.mul_f64(0.75), budget]
+}
+
+fn late(by: Option<Instant>) -> bool {
+    by.is_some_and(|d| Instant::now() >= d)
+}
+
 /// `v` to `places` decimals.
 fn round(v: f64, places: i32) -> f64 {
     let k = cad_geom::det::powi(10.0, places);
@@ -1115,34 +1147,44 @@ fn check_range(v: &LinkageVary, k: &Knob) -> Result<()> {
 }
 
 /// The targets in the plane of motion and in the world.
-fn places(s: &Session, ask: &Ask, seen: &Seen, targets: &[LinkageTarget], angles: &[Option<f64>]) -> Result<(Vec<Target>, Vec<Vec3>)> {
+fn places(
+    s: &Session,
+    ask: &Ask,
+    seen: &Seen,
+    knobs: &[Knob],
+    targets: &[LinkageTarget],
+    angles: &[Option<f64>],
+) -> Result<(Vec<Target>, Vec<Vec3>)> {
+    // Only what the parts are built with can move the marker along the axes.
+    let stays = knobs.iter().all(|k| matches!(k, Knob::Dimensions(_)));
     let (axes, frame) = (axes(s, ask.frame), placed(s, ask.frame));
     let (mut out, mut world) = (Vec::new(), Vec::new());
     for (k, (t, input)) in targets.iter().zip(angles).enumerate() {
         if t.point.iter().any(|v| !v.is_finite() || v.abs() >= 1e7) {
             return Err(bad(FIT, format!("target {} must be numbers within ±1e7", k + 1)));
         }
-        let flat = match t.point.as_slice() {
+        let own = seen.linkage.marker_height;
+        let (flat, height) = match t.point.as_slice() {
             [x, y] => {
                 if seen.holds(axes.z) || !seen.holds(axes.x) || !seen.holds(axes.y) {
                     return Err(bad(FIT, "the linkage does not move in the frame's XY plane: give each target as [x, y, z]"));
                 }
-                seen.in_plane(apply_point(&frame, Vec3::new(*x, *y, 0.0))).0
+                (seen.in_plane(apply_point(&frame, Vec3::new(*x, *y, 0.0))).0, None)
             }
             [x, y, z] => {
                 let (flat, off) = seen.in_plane(apply_point(&frame, Vec3::new(*x, *y, *z)));
-                if off.abs() > 1e-4 {
+                if stays && off.abs() > 1e-4 {
                     return Err(bad(
                         FIT,
                         format!("target {} is {:.4} mm off the plane the point moves in: no dimension brings the point there", k + 1, off.abs()),
                     ));
                 }
-                flat
+                (flat, Some(own + off))
             }
             _ => return Err(bad(FIT, format!("target {} must be [x, y] or [x, y, z]", k + 1))),
         };
-        out.push(Target { point: flat, input: *input });
-        world.push(seen.world(flat, seen.marker_height));
+        out.push(Target { point: flat, height, input: *input });
+        world.push(seen.world(flat, height.unwrap_or(own)));
     }
     Ok((out, world))
 }

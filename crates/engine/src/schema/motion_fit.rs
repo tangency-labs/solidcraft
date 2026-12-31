@@ -125,7 +125,8 @@ pub struct FitLinkageParams {
     #[serde(default)]
     #[schemars(range(min = 1, max = 10))]
     pub candidates: Option<u32>,
-    /// Seconds the search may take; stopped there, it answers what it has. Default: 20.
+    /// Seconds the search may take, with the driving of what it found; stopped there, it answers
+    /// what it has. Default: 20.
     #[serde(default)]
     #[schemars(range(min = 0.01, max = 3600.0))]
     pub budget_s: Option<f64>,
@@ -301,11 +302,22 @@ pub struct LinkageCandidate {
     pub least_transmission: Option<[f64; 2]>,
     /// What is wrong on the way, in the order it is met.
     pub problems: Vec<LinkageProblem>,
+    /// What driving the design's joints through the motion showed. Without it nothing confirmed the
+    /// motion: it is wrong from the start, or the time was up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<LinkageReplay>,
     /// The marker's path from the start to the last target or as far as it gets, in world
     /// coordinates.
     pub path: Vec<[f64; 3]>,
+}
+
+impl LinkageCandidate {
+    /// Whether its dimensions may be set as a result: the motion holds and the joints were driven
+    /// through it, though a target may be missed.
+    #[must_use]
+    pub fn can_be_set(&self) -> bool {
+        matches!(self.verdict, LinkageVerdict::Fits | LinkageVerdict::Misses) && self.replay.is_some() && self.problems.is_empty()
+    }
 }
 
 /// How the search went.

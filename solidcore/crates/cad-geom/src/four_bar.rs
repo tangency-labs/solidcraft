@@ -111,6 +111,8 @@ pub struct FourBar {
     pub rocker: f64,
     /// The marker from the crank pin: along the coupler towards the rocker pin, and to its left.
     pub marker: [f64; 2],
+    /// How high the marker is over the plane, along its normal. It stays there.
+    pub marker_height: f64,
     /// The crank's direction at input 0.
     pub crank_at_zero: f64,
     /// 1 where a rising input turns the crank counterclockwise, -1 where it turns it clockwise.
@@ -220,7 +222,7 @@ impl FourBar {
     /// Whether every length is one a link can have.
     #[must_use]
     pub fn is_sound(&self) -> bool {
-        let numbers = [self.crank_at_zero, self.turn]
+        let numbers = [self.crank_at_zero, self.turn, self.marker_height]
             .into_iter()
             .chain(self.crank_pivot)
             .chain(self.rocker_pivot)
@@ -289,6 +291,15 @@ impl FourBar {
             along + (-self.crank * s).det_atan2(ground - self.crank * c)
         } else {
             crank + PI + (ground * s).det_atan2(self.crank - ground * c)
+        }
+    }
+
+    /// Whole turns put on what each joint's value is measured from, to bring the value at `input`
+    /// nearest to that in `values`.
+    pub(crate) fn keep_values(&mut self, input: f64, values: [f64; 4]) {
+        let now = self.values(input);
+        for ((joint, now), value) in self.joints.iter_mut().zip(now).zip(values) {
+            joint.offset += ((value - now) / TAU).round() * TAU;
         }
     }
 

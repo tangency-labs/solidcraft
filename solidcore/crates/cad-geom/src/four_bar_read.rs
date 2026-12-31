@@ -11,6 +11,7 @@ use cad_values::{Vec2, Vec3};
 
 use crate::det::DetMath;
 use crate::four_bar::{FourBar, JointRange, PINS, Pin, Side, distance};
+use crate::steps::{now, rest};
 use crate::vec_geom::Vec3Geom;
 
 /// How far, radians, the axes of the four joints may be from parallel.
@@ -97,8 +98,6 @@ pub struct Seen {
     pub v: Vec3,
     /// How far along the axis each joint is, as [`PINS`] orders them.
     pub heights: [f64; 4],
-    /// How far along the axis the marker is.
-    pub marker_height: f64,
 }
 
 fn turned(from: Vec3, to: Vec3, about: Vec3) -> f64 {
@@ -159,6 +158,7 @@ pub fn read(
         return Err(NoFourBar::NoLength);
     }
     let along = |[p, q]: [[f64; 2]; 2]| heading(p, q);
+    let height = |p: Vec3| (p - axes.origin).dot(normal);
     let (crank_at, coupler_at, rocker_at) = (along(crank), along(coupler), along(rocker));
     let from = at(marker);
     let from = Vec2::new(from[0] - coupler[0][0], from[1] - coupler[0][1]);
@@ -193,6 +193,7 @@ pub fn read(
         coupler: length(coupler),
         rocker: length(rocker),
         marker: [from.x * c + from.y * s, from.y * c - from.x * s],
+        marker_height: height(marker),
         crank_at_zero: 0.0,
         turn: joints[0].turn,
         side: Side::Left,
@@ -213,11 +214,7 @@ pub fn read(
     // The whole turns: each joint's value as stored where the linkage stands.
     first.offset += ((input - (first.turn * crank_at + first.offset)) / TAU).round() * TAU;
     linkage.crank_at_zero = -first.offset * first.turn;
-    let angles = linkage.pose(input).angles;
-    for ((joint, angle), value) in linkage.joints.iter_mut().zip(angles).zip(values) {
-        joint.offset += ((value - (joint.turn * angle + joint.offset)) / TAU).round() * TAU;
-    }
-    let height = |p: Vec3| (p - axes.origin).dot(normal);
+    linkage.keep_values(input, values);
     let heights = [
         crank_pivot.base,
         crank_pin.moving,
@@ -232,7 +229,6 @@ pub fn read(
         u,
         v,
         heights,
-        marker_height: height(marker),
     };
     if seen.linkage.is_sound() && input.is_finite() && seen.linkage.crank_at_zero.is_finite() {
         Ok(seen)
@@ -257,7 +253,7 @@ impl Seen {
     pub fn in_plane(&self, p: Vec3) -> ([f64; 2], f64) {
         (
             flat(p, self.origin, self.u, self.v),
-            (p - self.origin).dot(self.normal()) - self.marker_height,
+            (p - self.origin).dot(self.normal()) - self.linkage.marker_height,
         )
     }
 
@@ -279,7 +275,7 @@ impl Seen {
             self.world(pose.rocker_pin, c),
             self.world(linkage.rocker_pivot, d),
         ];
-        (pins, self.world(pose.marker, self.marker_height))
+        (pins, self.world(pose.marker, linkage.marker_height))
     }
 
     /// What `dimension` measures.
@@ -320,6 +316,9 @@ impl Seen {
             Dimension::CrankPivot(d) => out.crank_pivot = moved(out.crank_pivot, d),
             Dimension::RockerPivot(d) => out.rocker_pivot = moved(out.rocker_pivot, d),
         }
+        // A joint's angle can pass the half turn it is measured from; its value goes on from where
+        // it was, as it does when the parts are read again.
+        out.keep_values(self.input, self.linkage.values(self.input));
         out
     }
 }
@@ -380,7 +379,13 @@ pub struct Straight {
 }
 
 fn numbers(l: &FourBar) -> Vec<f64> {
-    let mut out = vec![l.crank, l.coupler, l.rocker, l.crank_at_zero];
+    let mut out = vec![
+        l.crank,
+        l.coupler,
+        l.rocker,
+        l.crank_at_zero,
+        l.marker_height,
+    ];
     out.extend(l.crank_pivot.iter().chain(&l.rocker_pivot).chain(&l.marker));
     out.extend(l.joints.iter().flat_map(|j| [j.offset, j.min, j.max]));
     out
@@ -394,13 +399,23 @@ impl Straight {
         ranges: &[[f64; 2]],
         shape: &mut dyn FnMut(&[f64]) -> Option<FourBar>,
     ) -> Option<Straight> {
+        now(Straight::in_steps(ranges, shape))
+    }
+
+    /// [`Straight::new`] with a [`rest`] before each linkage.
+    pub async fn in_steps(
+        ranges: &[[f64; 2]],
+        shape: &mut dyn FnMut(&[f64]) -> Option<FourBar>,
+    ) -> Option<Straight> {
         let low: Vec<f64> = ranges.iter().map(|[lo, _]| *lo).collect();
+        rest().await;
         let first = shape(&low)?;
         let base = numbers(&first);
         let mut slopes = Vec::with_capacity(ranges.len());
         for (i, [lo, hi]) in ranges.iter().enumerate() {
             let mut at = low.clone();
             *at.get_mut(i)? = *hi;
+            rest().await;
             let there = shape(&at)?;
             if (there.turn, there.side) != (first.turn, first.side) {
                 return None;
@@ -422,6 +437,7 @@ impl Straight {
                 .zip(part.iter().cycle())
                 .map(|([lo, hi], t)| lo + (hi - lo) * t)
                 .collect();
+            rest().await;
             let (made, told) = (shape(&at)?, straight.at(&at)?);
             let near = |(a, b): (&f64, &f64)| a == b || (a - b).abs() <= 1e-7 * (1.0 + b.abs());
             if !numbers(&made).iter().zip(&numbers(&told)).all(near) {
@@ -443,8 +459,8 @@ impl Straight {
         let mut n = n.into_iter();
         let mut next = || n.next();
         let mut out = self.first.clone();
-        (out.crank, out.coupler, out.rocker, out.crank_at_zero) =
-            (next()?, next()?, next()?, next()?);
+        (out.crank, out.coupler, out.rocker) = (next()?, next()?, next()?);
+        (out.crank_at_zero, out.marker_height) = (next()?, next()?);
         (out.crank_pivot, out.rocker_pivot, out.marker) =
             ([next()?, next()?], [next()?, next()?], [next()?, next()?]);
         for j in &mut out.joints {

@@ -213,3 +213,41 @@ fn only_straight_dimensions_are_told_from_a_few() {
         "one can't be built"
     );
 }
+
+/// Ground 45, crank 20 upright, coupler 50, rocker 40, every joint at 0 there. A crank of 46 is
+/// longer than the ground. The angles by the law of cosines: the coupler then stands at -0.12584
+/// in place of 0.41133 and the rocker at 1.45538 in place of 1.55007, not a turn further.
+#[test]
+fn a_dimension_set_adds_no_whole_turn_to_a_joint() {
+    let a = axes();
+    let p = |x: f64, y: f64| a.origin + a.x * x + a.y * y;
+    let rocker = 1.550_07f64;
+    // By the same law the rocker's pin, to 1e-4, then on the circle about the crank's.
+    let (q, pin) = (
+        Vec2::new(
+            45.0 + 40.0 * rocker.det_cos(),
+            40.0 * rocker.det_sin() - 20.0,
+        ),
+        20.0,
+    );
+    let long = 50.0 / (q.x * q.x + q.y * q.y).sqrt();
+    let joint = |at: Vec3| Hinge {
+        base: Seat { origin: at, x: a.x },
+        moving: Seat { origin: at, x: a.x },
+        axis: a.z,
+        forward: true,
+        range: NONE,
+    };
+    let h = [
+        joint(p(0.0, 0.0)),
+        joint(p(0.0, pin)),
+        joint(p(q.x * long, pin + q.y * long)),
+        joint(p(45.0, 0.0)),
+    ];
+    let seen = read(&h, p(10.0, pin), &a, [0.0; 4], None).unwrap();
+    let longer = seen.with(&seen.linkage, Dimension::Crank, 46.0);
+    let [crank, crank_pin, _, rocker_pivot] = longer.values(seen.input);
+    assert!(crank.abs() < 1e-9);
+    assert!((crank_pin + 0.537_17).abs() < 1e-3, "{crank_pin}");
+    assert!((rocker_pivot + 0.094_69).abs() < 1e-3, "{rocker_pivot}");
+}
