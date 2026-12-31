@@ -4935,18 +4935,21 @@ fn animate_joint_plays_a_joint_of_a_flexible_linked_subassembly() {
     }
     assert!(steps.len() > 10, "it plays: {} steps", steps.len());
 
-    // Half a round into the motion the joint is at its maximum, and the Block has moved there.
-    joint_form(&mut h).phase = 0.5;
-    let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(cmds.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["joint.drive"], "{cmds:?}");
-    let mut played = h.app.session.scratch();
-    played.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    // A round starts at the joint's minimum and is at its maximum halfway: the Block goes there.
     let at = |s: &Session| {
         let world = s.world_state().unwrap();
         world.bodies.iter().map(|b| b.mesh_bounds().min.x).collect::<Vec<_>>()
     };
-    let (rest, moved) = (at(&h.app.session), at(&played));
-    assert!((moved[0] - rest[0]).abs() < 1e-6 && (moved[1] - rest[1] - 40.0).abs() < 1e-6, "{rest:?} {moved:?}");
+    let rest = at(&h.app.session);
+    for (phase, along) in [(0.0, 0.0), (0.5, 40.0)] {
+        joint_form(&mut h).phase = phase;
+        let cmds = preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>(), ["joint.drive"], "{cmds:?}");
+        let mut played = h.app.session.scratch();
+        played.execute(&cmds[0].0, &cmds[0].1).unwrap();
+        let moved = at(&played);
+        assert!((moved[0] - rest[0]).abs() < 1e-6 && (moved[1] - rest[1] - along).abs() < 1e-6, "{phase}: {rest:?} {moved:?}");
+    }
 
     joint_form(&mut h).animate = false;
     h.frames_after_preview(3);
