@@ -7772,9 +7772,11 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     if let Some(next) = staged {
         *stored = next;
     }
+    let labels = solidcraft_sketch::angle_labels(stored);
     for (p, q) in stored.points.iter_mut().zip(&solved.points) {
         p.pos = q.pos;
     }
+    solidcraft_sketch::keep_angle_labels(stored, &labels);
     for (c, d) in stored.curves.iter_mut().zip(&solved.curves) {
         match (&mut c.kind, &d.kind) {
             (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
