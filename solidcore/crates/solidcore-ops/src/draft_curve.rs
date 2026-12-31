@@ -47,7 +47,8 @@ impl Answer for DraftCurves {}
 /// The curves on record faces `faces` of `body` (indices into `order`) along which the face makes
 /// the angle `angle` (radians) with the pull `pull`: 0 where a wall runs along the pull, positive
 /// where the face looks along it, negative where it hangs over. Lines and circles are exact, any
-/// other curve is a cubic spline within `tolerance` of the face's own curve.
+/// other curve is a cubic spline fitted to `tolerance` of the face's own curve,
+/// measured at five places between each two of its knots.
 ///
 /// # Errors
 /// - [`Error::Argument`]: no face, or an index past the faces;

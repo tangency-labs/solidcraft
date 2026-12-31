@@ -12,7 +12,7 @@ use crate::{KernelError, Result, guard};
 /// The curves along which the faces `faces` of `body` have the draft angle `angle` (radians) to
 /// `pull`: the angle whose sine is the outward normal's part along the pull, 0 on a wall along the
 /// pull and less than 0 where the face hangs over. Lines and circles are exact, any other curve is
-/// a cubic spline within `tolerance` mm.
+/// a cubic spline fitted to `tolerance` mm, measured at five places between each two of its knots.
 ///
 /// # Errors
 /// A mesh body, an index past the faces, a face with no outer side, a pull without a direction, an
