@@ -111,6 +111,67 @@ fn a_laws_corners_are_its_knots_where_the_slope_jumps() {
     assert!(corners(&mapped, 0.0, 3.0, false).is_empty());
 }
 
+#[test]
+fn a_corner_is_near_only_within_the_tolerance_of_a_knot_where_the_slope_turns() {
+    // 4 -> 2 -> 3 -> 4 over 0 0 0.25 0.75 1 1: slopes -8, +2, +4, corners at 0.25 and 0.75.
+    // On [0, 8] those are 2 and 6, and 6 and 2 reversed.
+    // 4 -> 3.5 -> 2.5 -> 2 has the slope -2 throughout: the same knots, and no corner.
+    let knots = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+    let turning = spline_law(1, &knots, &[4.0, 2.0, 3.0, 4.0], false);
+    let straight = spline_law(1, &knots, &[4.0, 3.5, 2.5, 2.0], false);
+    let edge = Extent1d::from_min_max(0.0, 8.0);
+    for reverse in [false, true] {
+        let near =
+            |law: &FilletLaw, t: f64| law.has_corner_within(&edge, reverse, t, 1e-3).unwrap();
+        for t in [2.0, 2.0009, 1.9991, 6.0] {
+            assert!(near(&turning, t), "{t}, reverse {reverse}");
+            assert!(!near(&straight, t), "{t}, reverse {reverse}");
+        }
+        // off the knots, at the edge's ends and at no parameter at all
+        for t in [0.0, 1.998, 2.002, 4.0, 8.0, f64::NAN] {
+            assert!(!near(&turning, t), "{t}, reverse {reverse}");
+        }
+    }
+    // an interval of [0, 8] with the knot 0.25 alone near one end tells the directions apart
+    let one = spline_law(1, &[0.0, 0.0, 0.25, 1.0, 1.0], &[4.0, 2.0, 4.0], false);
+    let near = |reverse: bool, t: f64| one.has_corner_within(&edge, reverse, t, 1e-9).unwrap();
+    assert!(near(false, 2.0) && !near(false, 6.0));
+    assert!(near(true, 6.0) && !near(true, 2.0));
+    // refused as `corner_parameters` refuses it
+    let none = Extent1d::from_raw(5.0, 5.0);
+    assert!(matches!(
+        one.has_corner_within(&none, false, 5.0, 1e-9),
+        Err(SolidError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn a_straight_law_in_many_short_pieces_has_no_corner_and_a_small_real_one_is_found() {
+    // the radius 5 + 1.3 t in 1536 quintic pieces, the size of the pieces a smooth law along a
+    // free-form edge is fitted in: each piece's control radii lie on that line, so its slope is
+    // 1.3 on both sides of every joint but for the rounding of the radii, which the division
+    // by a piece's length of 1/1536 makes some 1e-11
+    const PIECES: usize = 1536;
+    let at = |i: usize| i as f64 / PIECES as f64;
+    let knots: Vec<f64> = (0..=PIECES)
+        .flat_map(|i| vec![at(i); if i == 0 || i == PIECES { 6 } else { 5 }])
+        .collect();
+    let law = |radius: &dyn Fn(f64) -> f64| {
+        let mut radii = vec![radius(0.0)];
+        for i in 0..PIECES {
+            let (from, to) = (radius(at(i)), radius(at(i + 1)));
+            radii.extend((1..=5).map(|j| from + (to - from) * f64::from(j) / 5.0));
+        }
+        spline_law(5, &knots, &radii, false)
+    };
+    let edge = Extent1d::from_min_max(0.0, 1.0);
+    let straight = law(&|t| 5.0 + 1.3 * t);
+    assert!(straight.corner_parameters(&edge, false).unwrap().is_empty());
+    // the slope 1.3 up to the middle and 1.3 + 1e-6 after it: one corner, at 0.5
+    let bent = law(&|t| 5.0 + 1.3 * t + 1e-6 * (t - 0.5).max(0.0));
+    assert_eq!(bent.corner_parameters(&edge, false).unwrap(), vec![0.5]);
+}
+
 /// A degree-1 law through `(radius, y)` control points at the knots `0 0 0.5 1 1`.
 fn law_through(points: [(f64, f64); 3]) -> FilletLaw {
     let control: Vec<Vec3> = points.iter().map(|&(r, y)| Vec3::new(r, y, 0.0)).collect();

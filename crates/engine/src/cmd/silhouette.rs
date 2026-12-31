@@ -34,7 +34,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SilhouetteResult {
         width: out.width,
         height: out.height,
-        mm_per_px: round4(out.mm_per_px),
+        mm_per_px: round9(out.mm_per_px),
         box_mm: [[round4(out.lo[0]), round4(out.lo[1])], [round4(out.hi[0]), round4(out.hi[1])]],
         right: [clean(out.right.x), clean(out.right.y), clean(out.right.z)],
         up: [clean(out.up.x), clean(out.up.y), clean(out.up.z)],
@@ -66,6 +66,9 @@ pub(crate) struct Silhouette {
 }
 
 pub(crate) fn outline(s: &Session, camera: &Camera, wanted: Option<&[String]>, rows: usize) -> Result<Silhouette> {
+    if cancelled() {
+        return Err(crate::EngineError::Cancelled(CMD.into()));
+    }
     let state = s.world_state()?;
     if let Some(names) = wanted {
         for name in names {
@@ -112,7 +115,10 @@ pub(crate) fn outline(s: &Session, camera: &Camera, wanted: Option<&[String]>, r
         let mesh = body.mesh();
         triangle_count = triangle_count.checked_add(mesh.triangles.len()).ok_or_else(|| bad(CMD, "too many triangles"))?;
         let mut projected = Vec::with_capacity(mesh.positions.len());
-        for &point in &mesh.positions {
+        for (vi, &point) in mesh.positions.iter().enumerate() {
+            if vi & 1023 == 0 && cancelled() {
+                return Err(crate::EngineError::Cancelled(CMD.into()));
+            }
             let uv = project(point)?;
             for axis in 0..2 {
                 lo[axis] = lo[axis].min(uv[axis]);
@@ -140,7 +146,10 @@ pub(crate) fn outline(s: &Session, camera: &Camera, wanted: Option<&[String]>, r
 
     let mut covered = vec![false; pixels];
     for (mesh, projected) in &meshes {
-        for indices in &mesh.triangles {
+        for (ti, indices) in mesh.triangles.iter().enumerate() {
+            if ti & 1023 == 0 && cancelled() {
+                return Err(crate::EngineError::Cancelled(CMD.into()));
+            }
             // Meshes can come from imported data; never trust triangle indices.
             let (Some(a), Some(b), Some(c)) =
                 (projected.get(indices[0] as usize), projected.get(indices[1] as usize), projected.get(indices[2] as usize))
@@ -208,7 +217,7 @@ pub(crate) fn camera(p: &Value) -> Result<Camera> {
         Camera { target: Vec3::ZERO, yaw, pitch, distance: 200.0, fov: 0.0, ..Default::default() }
     };
     if !camera.is_valid() || !camera.fov.is_finite() || camera.fov < 0.0 {
-        return Err(bad(CMD, "the camera must be finite with a positive distance"));
+        return Err(bad(CMD, super::browser::camera_problem(&camera)));
     }
     Ok(camera)
 }
@@ -271,6 +280,16 @@ fn round4(value: f64) -> f64 {
     if value.abs() < 1e12 { (value * 10_000.0).round() / 10_000.0 } else { value }
 }
 
+/// Nine decimals, for the size of a pixel: fine enough that `width * mm_per_px` still gives the size of a part of a few
+/// microns, and still hides float noise such as 29.999999999999993.
+fn round9(value: f64) -> f64 {
+    if value.abs() < 1e6 { (value * 1e9).round() / 1e9 } else { value }
+}
+
 fn clean(value: f64) -> f64 {
     if value.abs() < 1e-12 { 0.0 } else { value }
+}
+
+fn cancelled() -> bool {
+    solidcraft_kernel::stop_token().is_some_and(|t| t.is_cancelled()) || solidcraft_kernel::watch::cancelled()
 }

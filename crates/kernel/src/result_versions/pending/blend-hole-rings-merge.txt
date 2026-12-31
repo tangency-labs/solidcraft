@@ -1,1 +1,0 @@
-blend: Offset Face of several whole cylinder walls whose rings meet (local_operation.rs, coupled to the fillet run-out fill) moves them by their rings together after the general move is refused; no fillet takes the new path

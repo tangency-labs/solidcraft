@@ -63,6 +63,7 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
         fixed: BTreeMap::from([(TARGET, *target)]),
         parent: BTreeMap::from([(TOOL, (TARGET, first.joint.id, first.joint.a.occurrence == TARGET))]),
         order: vec![TOOL],
+        stored: BTreeMap::new(),
     };
     let closing: Vec<u64> = rules.iter().skip(1).map(|r| r.joint.id).collect();
     let asm = Assembly { joints: rules.iter().map(|r| r.joint.clone()).collect(), ..Assembly::default() };

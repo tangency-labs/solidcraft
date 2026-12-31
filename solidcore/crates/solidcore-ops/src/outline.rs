@@ -136,6 +136,13 @@ pub fn meet_at_shared_ends(geom: Vec<Piece>, gap: f64) -> Vec<Piece> {
     all_from_kernel(pieces)
 }
 
+/// The pieces with each conic that is an arc of a circle as that arc, and arcs of one circle that
+/// follow each other joined, a whole turn into the circle ([`k::round_conics`]).
+#[must_use]
+pub fn round_conics(geom: Vec<Piece>) -> Vec<Piece> {
+    all_from_kernel(k::round_conics(all_to_kernel(geom)))
+}
+
 /// The pieces with those that coincide within `tol` drawn once ([`k::drop_coincident`]).
 #[must_use]
 pub fn drop_coincident(geom: Vec<Piece>, tol: f64) -> Vec<Piece> {

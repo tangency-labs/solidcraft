@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("panel-on-show", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),
@@ -438,6 +439,9 @@ pub trait PluginHost {
         Err(HostError::PermissionDenied { permission: "design@0.1 is not available in this host".into() })
     }
     fn command_catalog(&self) -> Vec<CommandSchema>;
+    /// Run a command for the guest. [`HostError::CommandFailed`] is the command's own error, with
+    /// the design left as it was: the guest gets it back and its run goes on. Any other error (a
+    /// refused permission, a limit, a cancel) ends the run.
     fn run_command(&mut self, name: &str, args: &Value) -> Result<Value>;
     fn begin_transaction(&mut self) -> Result<()>;
     fn commit_transaction(&mut self) -> Result<()>;
@@ -457,6 +461,13 @@ pub trait PluginHost {
     /// Ask the trusted interactive host for this import's neighboring files. Headless hosts refuse.
     fn request_import_folder(&mut self) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether `relative`, a path inside `folder` (the folder of the file being imported), passes
+    /// through a name the host keeps out of a plugin's reach. Names starting with a dot by default. Asked
+    /// only once no part of `relative` is a link, so a host may resolve the path.
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        let _ = folder;
+        relative.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         Vec::new()
@@ -761,6 +772,14 @@ pub enum ExportOutput {
 #[serde(from = "EntryDeclaration")]
 pub struct Entry {
     pub name: String,
+    /// Plain text shown in the install review; absent uses the entry id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 80))]
+    pub title: Option<String>,
+    /// Plain text summary shown in the install review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 240))]
+    pub description: Option<String>,
     pub kind: EntryKind,
     /// The file extensions an import or export slot claims: lowercase, without the dot. Empty for
     /// a command.
@@ -834,12 +853,18 @@ impl Entry {
 #[serde(untagged)]
 enum EntryDeclaration {
     Legacy(String),
-    Declared(DeclaredEntry),
+    Declared(Box<DeclaredEntry>),
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DeclaredEntry {
     name: String,
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 80))]
+    title: Option<String>,
+    #[serde(default)]
+    #[schemars(length(max = 240))]
+    description: Option<String>,
     #[serde(default)]
     kind: EntryKind,
     #[serde(default)]
@@ -879,6 +904,8 @@ impl From<EntryDeclaration> for Entry {
         match value {
             EntryDeclaration::Legacy(name) => Self {
                 name,
+                title: None,
+                description: None,
                 kind: EntryKind::Command,
                 extensions: Vec::new(),
                 label: String::new(),
@@ -896,6 +923,8 @@ impl From<EntryDeclaration> for Entry {
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
+                title: value.title.map(|text| text.trim().to_string()),
+                description: value.description.map(|text| text.trim().to_string()),
                 kind: value.kind,
                 extensions: value.extensions,
                 label: value.label.trim().to_string(),
@@ -1135,6 +1164,12 @@ impl RuntimeManifest {
             }
             if !names.insert(&entry.name) {
                 return Err(invalid("runtime.entries", format!("entry {shown} is declared more than once")));
+            }
+            if entry.title.as_ref().is_some_and(|text| !plain(text, 80) || !text.chars().any(visible)) {
+                return Err(invalid(format!("runtime.entries.{}.title", entry.name), "requires 1..80 printable characters"));
+            }
+            if entry.description.as_ref().is_some_and(|text| text.chars().count() > 240 || text.chars().any(char::is_control)) {
+                return Err(invalid(format!("runtime.entries.{}.description", entry.name), "requires at most 240 printable characters"));
             }
             validate_kind(self, entry)?;
             let field = format!("runtime.entries.{}.input_schema", entry.name);
@@ -1538,6 +1573,18 @@ fn valid_command_name(id: &str) -> bool {
 fn plain(value: &str, max: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
 }
+/// A character that draws something: not white space and not an invisible format character (zero
+/// widths, joiners, direction marks, the soft hyphen, the byte-order mark), so a title made only of
+/// those still counts as empty and the review falls back to the entry's id.
+fn visible(c: char) -> bool {
+    !c.is_whitespace()
+        && !matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}' | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFF8}'
+        )
+}
 
 /// A plugin that keeps data in designs asks for `storage@0.1` and says its data's format number;
 /// only a command plugin does: an importer makes a new design and an exporter only reads it.
@@ -1585,6 +1632,12 @@ pub fn parse_manifest_for_version(text: &[u8], folder: &str, app: &str, host_ver
     parse_manifest_with_layouts(text, folder, app, host_version, |file| Err(invalid(format!("layout {file}"), "a package file reader is required")))
 }
 
+/// A package's JSON file without the UTF-8 byte order mark an editor may have put in front.
+/// Parse the result; approval hashes are still taken over the file as it is.
+pub fn without_byte_order_mark(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Parse a package manifest, resolving panel layout files before validation. The reader must
 /// refuse links and paths outside the package and bound its read to `ui::MAX_LAYOUT_FILE_BYTES`.
 pub fn parse_manifest_with_layouts(
@@ -1597,6 +1650,7 @@ pub fn parse_manifest_with_layouts(
     if text.len() > MAX_MANIFEST_BYTES {
         return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
     }
+    let text = without_byte_order_mark(text);
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on
     // a sorted JSON value, and a schema's order would be alphabetical by then.
@@ -1708,6 +1762,13 @@ pub fn parse_manifest_with_layouts(
         && !granted.iter().any(|capability| capability.starts_with("design@"))
     {
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
+    }
+    if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(|ui| ui.panels.iter().any(|panel| panel.on_show.is_some()))
+        && !granted
+            .iter()
+            .any(|capability| parse_capability(capability, "capabilities").is_ok_and(|(name, version)| name == "panel-on-show" && version == (0, 1)))
+    {
+        return Err(invalid("runtime.ui.panels.on_show", "on_show requires capability panel-on-show@0.1"));
     }
     check_storage(&manifest)?;
     check_screens(&manifest)?;

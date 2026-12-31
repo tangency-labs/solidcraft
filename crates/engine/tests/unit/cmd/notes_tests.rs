@@ -130,3 +130,49 @@ fn a_note_on_an_annotation_plane_is_its_components_and_goes_with_the_plane() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 2, "one step, which Undo brings back");
 }
+
+/// Deleting a component takes its annotation planes and the notes on the part or on those planes,
+/// as it takes its images and decals; notes of the root and of other components stay.
+#[test]
+fn deleting_a_component_takes_its_notes_and_annotation_planes() {
+    let mut s = crate::session();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    let other = run(&mut s, "component.create", json!({"name": "Other", "parent": 0}))["component"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let kept_plane = run(&mut s, "annotation.plane.add", json!({"component": other, "on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "On the plane", "plane": plane}));
+    run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "On the plate", "component": plate}));
+    let root = run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Root"}))["note"].as_u64().unwrap();
+    let elsewhere = run(&mut s, "note.add", json!({"anchor": [1.0, 2.0, 3.0], "text": "Elsewhere", "plane": kept_plane}))["note"].as_u64().unwrap();
+    run(&mut s, "component.delete", json!({"component": plate}));
+    let ids: Vec<u64> = run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, [root, elsewhere], "the plate's notes went with it");
+    let planes: Vec<u64> =
+        run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().iter().map(|p| p["plane"].as_u64().unwrap()).collect();
+    assert_eq!(planes, [kept_plane], "its annotation plane went with it, not left as a lost one");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
+    assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
+}
+
+/// #40210: a note's color is set, changed and taken away, each one undo step, and saved.
+#[test]
+fn a_note_keeps_its_color() {
+    let mut s = crate::session();
+    let id = run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Deburr", "color": "red"}))["note"].clone();
+    run(&mut s, "note.add", json!({"anchor": [1, 0, 0], "text": "Plain"}));
+    let color = |s: &mut crate::Session, i: usize| run(s, "note.list", json!({}))["notes"][i].get("color").cloned();
+    assert_eq!((color(&mut s, 0), color(&mut s, 1)), (Some(json!("red")), None));
+    run(&mut s, "note.update", json!({"note": id, "color": "green"}));
+    run(&mut s, "note.update", json!({"note": id, "text": "Deburr all edges"}));
+    assert_eq!(color(&mut s, 0), Some(json!("green")), "a new text keeps the color");
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let mut reopened = crate::session_new(serde_json::from_str(&saved).unwrap());
+    assert_eq!(color(&mut reopened, 0), Some(json!("green")));
+    run(&mut s, "note.update", json!({"note": id, "color": "default"}));
+    assert_eq!(color(&mut s, 0), None);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(color(&mut s, 0), Some(json!("green")));
+    assert!(s.execute("note.update", &json!({"note": id, "color": "teal"})).is_err());
+    assert_eq!(color(&mut s, 0), Some(json!("green")));
+}

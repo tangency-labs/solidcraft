@@ -6,7 +6,7 @@
 #   pixi task list          # everything below, with descriptions
 #
 # Rust itself is rustup's, not conda's. The repository pins one compiler in rust-toolchain.toml
-# (1.99.1) and CI installs the same version (dtolnay/rust-toolchain@1.99.1); a conda `rust` here
+# (1.100.1) and CI installs the same version (dtolnay/rust-toolchain@1.100.1); a conda `rust` here
 # would be a second compiler with its own cache, and conda's wasm32 std is only built for
 # linux-64 and win-64. Install rustup from https://rustup.rs, then let `pixi run setup` install
 # what rust-toolchain.toml asks for. Keep this file's tool list in step with that file: if the
@@ -195,6 +195,10 @@ cmd = "cargo xtask ui-text-ids"
 [tasks.mesh-decisions]
 description = "Model decisions use exact geometry, not meshes"
 cmd = "cargo xtask mesh-decisions"
+
+[tasks.step-records]
+description = "The list of STEP record types matches the reader"
+cmd = "cargo xtask step-records"
 
 [tasks.app-geometry]
 description = "The apps compute no geometry (shrink-only allowlist)"

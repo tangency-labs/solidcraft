@@ -1,0 +1,12 @@
+[
+  {"note": "T-spline Surface (#446): the cage editor closes when its feature is deleted while it is open, and nothing of it stays in the view."},
+  {"call": "engine.execute", "params": {"command": "surface.tspline", "params": {"size": [120, 120], "spans": [4, 4], "centred": false, "name": "Sheet"}}},
+  {"call": "ui.view", "params": {"view": "iso"}},
+  {"frames": 10},
+  {"call": "ui.editFeature", "params": {"feature": "Sheet"}},
+  {"frames": 5},
+  {"expect": {"dialog": "TsplineEdit", "shown_handles": ["tspline:point:24"]}},
+  {"call": "engine.execute", "params": {"command": "timeline.delete", "params": {"feature": "Sheet"}}},
+  {"frames": 5},
+  {"expect": {"dialog": null, "errors": 0, "bodies": 0, "hidden_handles": ["tspline:point:24"]}}
+]

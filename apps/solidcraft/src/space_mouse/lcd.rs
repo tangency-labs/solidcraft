@@ -147,16 +147,24 @@ fn command_id(job: &ButtonJob) -> String {
     }
 }
 
-/// The icon a job shows: a command's own, the 3D mouse settings', or for Fit and Home the
-/// toolbar's. Other views and keys show their label only.
+/// The icon a job shows: a command's own, the 3D mouse settings', for Fit and Home the toolbar's,
+/// and for a standard view its view command's (`front` is `view.front`, `iso` is
+/// `view.isometric`). Keys show their label only.
 fn job_icon(job: &ButtonJob) -> Option<&'static str> {
     match job {
-        ButtonJob::Command(id) => solidcraft_engine::find_command(id).map(|command| command.icon).filter(|icon| !icon.is_empty()),
+        ButtonJob::Command(id) => command_icon(id),
         ButtonJob::Settings => Some("prefs_mouse3d"),
         ButtonJob::View(view) if view == "fit" => Some("fit"),
         ButtonJob::View(view) if view == "home" => Some("home"),
-        ButtonJob::View(_) | ButtonJob::Key(_) => None,
+        ButtonJob::View(view) if view == "iso" => command_icon("view.isometric"),
+        ButtonJob::View(view) => command_icon(&format!("view.{view}")),
+        ButtonJob::Key(_) => None,
     }
+}
+
+/// Command `id`'s icon, none for an unknown command or one without an icon.
+fn command_icon(id: &str) -> Option<&'static str> {
+    solidcraft_engine::find_command(id).map(|command| command.icon).filter(|icon| !icon.is_empty())
 }
 
 /// The SVG master of icon `name`, the small variant when there is one (the display draws icons at
@@ -200,6 +208,7 @@ mod tests {
 
     #[test]
     fn a_page_has_the_keys_1_to_12_with_a_job_in_order() {
+        solidcraft_engine_app::install();
         let page = page_of_short(
             &jobs(&[
                 ("menu", ButtonJob::View("top".into())),
@@ -221,7 +230,36 @@ mod tests {
         assert_eq!(page.tiles[1].icon, None, "keys show their label only");
         assert_eq!(page.tiles[0].icon, Some("prefs_mouse3d"));
         let icons: Vec<Option<&str>> = page.tiles.iter().map(|tile| tile.icon).collect();
-        assert_eq!(icons, [Some("prefs_mouse3d"), None, None, Some("home"), Some("fit")], "views other than Fit and Home have none");
+        assert_eq!(
+            icons,
+            [Some("prefs_mouse3d"), None, Some("view_front"), Some("home"), Some("fit")],
+            "a standard view shows its view command's icon"
+        );
+    }
+
+    /// Every standard view a key can show has an icon of its own on its tile: the one its view
+    /// command shows in menus and Search commands (the isometric view's has its three faces blue).
+    #[test]
+    fn each_standard_view_shows_its_view_commands_icon() {
+        solidcraft_engine_app::install();
+        let views = [
+            ("front", "view_front"),
+            ("back", "view_back"),
+            ("left", "view_left"),
+            ("right", "view_right"),
+            ("top", "view_top"),
+            ("bottom", "view_bottom"),
+            ("iso", "view_iso"),
+            ("home", "home"),
+            ("fit", "fit"),
+        ];
+        for (view, icon) in views {
+            assert_eq!(job_icon(&ButtonJob::View(view.into())), Some(icon), "{view}");
+        }
+        assert_eq!(job_icon(&ButtonJob::View("sideways".into())), None, "an unknown view has none");
+        for view in solidcraft_ui_egui::space_mouse::BRIDGE_VIEWS {
+            assert!(job_icon(&ButtonJob::View(view.into())).is_some(), "{view} has no icon");
+        }
     }
 
     #[test]
@@ -234,6 +272,7 @@ mod tests {
 
     #[test]
     fn the_messages_send_each_icon_and_command_once_before_the_environment() {
+        solidcraft_engine_app::install();
         let page = page_of_short(
             &jobs(&[("1", ButtonJob::Settings), ("2", ButtonJob::Settings), ("3", ButtonJob::View("front".into()))]),
             label,
@@ -241,18 +280,19 @@ mod tests {
         );
         let lines: Vec<String> = messages(&page).iter().map(smed_client::to_line).collect();
         let types: Vec<&str> = lines.iter().map(|line| line.split('"').nth(3).unwrap_or_default()).collect();
-        assert_eq!(types, ["set_icon", "set_icon", "set_commands", "set_environments", "set_environment"]);
+        assert_eq!(types, ["set_icon", "set_icon", "set_icon", "set_commands", "set_environments", "set_environment"]);
         assert!(lines[0].contains(r#""id":"solidcraft""#) && lines[0].contains("<svg"), "{}", lines[0]);
         assert!(lines[1].contains(r#""id":"prefs_mouse3d""#) && lines[1].contains("<svg"), "{}", lines[1]);
-        assert_eq!(
-            lines[2].trim_end(),
-            r#"{"type":"set_commands","app":{"name":"SolidCraft","icon":"solidcraft"},"commands":[{"id":"settings","label":"Settings","icon":"prefs_mouse3d"},{"id":"view.front","label":"View(\"front\")"}]}"#
-        );
+        assert!(lines[2].contains(r#""id":"view_front""#) && lines[2].contains("<svg"), "{}", lines[2]);
         assert_eq!(
             lines[3].trim_end(),
+            r#"{"type":"set_commands","app":{"name":"SolidCraft","icon":"solidcraft"},"commands":[{"id":"settings","label":"Settings","icon":"prefs_mouse3d"},{"id":"view.front","label":"View(\"front\")","icon":"view_front"}]}"#
+        );
+        assert_eq!(
+            lines[4].trim_end(),
             r#"{"type":"set_environments","environments":[{"id":"buttons","name":"Buttons","keys":{"1":"settings","2":"settings","3":"view.front"}}]}"#
         );
-        assert_eq!(lines[4].trim_end(), r#"{"type":"set_environment","id":"buttons"}"#);
+        assert_eq!(lines[5].trim_end(), r#"{"type":"set_environment","id":"buttons"}"#);
     }
 
     #[test]
@@ -275,7 +315,10 @@ mod tests {
         assert_eq!(page.long[1].icon, Some(line.icon).filter(|icon| !icon.is_empty()));
         let lines: Vec<String> = messages(&page).iter().map(smed_client::to_line).collect();
         let commands = lines.iter().find(|line| line.contains(r#""type":"set_commands""#)).expect("the catalogue");
-        assert!(commands.contains(r#"{"id":"view.top","label":"View(\"top\")"}"#) && commands.contains(r#""id":"sketch.line""#), "{commands}");
+        assert!(
+            commands.contains(r#"{"id":"view.top","label":"View(\"top\")","icon":"view_top"}"#) && commands.contains(r#""id":"sketch.line""#),
+            "{commands}"
+        );
         assert!(!commands.contains("view.bottom"), "the T key has no tile: {commands}");
         assert_eq!(
             smed_client::to_line(&environments(&page)).trim_end(),
@@ -321,7 +364,7 @@ mod tests {
 
     #[test]
     fn every_icon_a_tile_names_has_an_svg_without_text_or_pictures() {
-        for name in ["prefs_mouse3d", "fit", "home"] {
+        for name in ["prefs_mouse3d", "fit", "home", "view_front", "view_back", "view_left", "view_right", "view_top", "view_bottom", "view_iso"] {
             let svg = icon_svg(name).unwrap_or_else(|| panic!("no SVG for {name}"));
             assert!(svg.contains("<svg") && !svg.contains("<text") && !svg.contains("<image"), "{name}");
         }

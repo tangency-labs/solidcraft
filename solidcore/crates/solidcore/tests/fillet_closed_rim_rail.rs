@@ -21,8 +21,12 @@ use solidcore::Kernel;
 /// The top rim of a cylinder of radius 10 and height 20 chamfered (`xsect` 0) by 10,
 /// continuity 1, thumb weight 1: the chamfer surface collapses onto the axis and its
 /// rail, a single cubic, ends away from its start until the ends are matched. SMLib
-/// then still fails the fillet (`SM_ERR`), but with no error recorded in the executive
-/// (`ec=0`); the unfixed port failed earlier, in the corner edges, with code 3.
+/// then still fails the fillet (`SM_ERR`); the unfixed port failed earlier, in the corner
+/// edges, with code 3. It now fails in the surface computation and notes it
+/// (`SM_FILERR_EDGE_PROBLEM`, 4): the trace steps along the collapsed boundary at the rate of its
+/// one live partial (T-7758), where before the dropped vector of the vanishing one (|Su| 1.2e-11
+/// against |Sv| 1) gave a step of 8.3e10 per unit that left the domain at once and the session
+/// failed with nothing recorded (`ec=0`).
 #[test]
 fn top_rim_chamfer_passes_the_corner_edge_closure_check() {
     let mut k = Kernel::default();
@@ -42,5 +46,5 @@ fn top_rim_chamfer_passes_the_corner_edge_closure_check() {
         .prepare_constant_radius_edges(&mut k, &[rim], 10.0, 0, 1, 1.0)
         .unwrap();
     assert!(session.do_fillet(&mut k).is_err());
-    assert_eq!(session.error_info().code, 0);
+    assert_eq!(session.error_info().code, 4);
 }

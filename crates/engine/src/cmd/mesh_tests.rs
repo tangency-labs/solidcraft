@@ -97,6 +97,27 @@ fn slab_volume(s: &mut Session, r: &Value) -> f64 {
     bodies.iter().map(|b| body_volume(s, b)).sum()
 }
 
+/// The solid Convert Mesh adds beside a mesh, and the copy Reduce Mesh makes, are made of what
+/// the mesh is and look like it.
+#[test]
+fn a_solid_or_reduced_copy_beside_a_mesh_keeps_its_material_and_appearance() {
+    for (command, params) in
+        [("mesh.convert", json!({"body": "Mesh", "replace_source": false})), ("mesh.reduce", json!({"body": "Mesh", "percentage": 50}))]
+    {
+        let mut s = mesh_session(&[solidcraft_kernel::sphere(Vec3::ZERO, 10.0).unwrap()]);
+        run(&mut s, "material.assign", json!({"bodies": ["Mesh"], "material": "Steel"}));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Mesh"], "color": "#d01c1c"}));
+        let look = s.doc.appearances.bodies.get("Mesh").cloned();
+        assert!(look.is_some());
+        let made = run(&mut s, command, params)["created_bodies"].clone();
+        let copy = made[0].as_str().unwrap().to_string();
+        assert_eq!(s.doc.materials.get(&copy).map(String::as_str), Some("Steel"), "{command}");
+        assert_eq!(s.doc.appearances.bodies.get(&copy).cloned(), look, "{command}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.materials.keys().collect::<Vec<_>>(), ["Mesh"], "{command}");
+    }
+}
+
 #[test]
 fn stack_offsets_space_the_planes_from_the_lower_end_and_always_cut_the_upper_one() {
     let wide = [-100.0, 100.0];
@@ -424,7 +445,7 @@ fn bad_calls_are_refused_and_change_nothing() {
         p
     };
     for (p, says) in [
-        (xy(json!({"body": "Solid"})), "select a mesh body"),
+        (xy(json!({"body": "Solid"})), "`Solid` is a solid body, not a mesh body"),
         (xy(json!({"body": "Nope"})), "no body `Nope`"),
         (json!({"plane": "XY", "spacing": 5}), "select a mesh body"),
         (json!({"body": "Mesh", "spacing": 5}), "`plane` is required"),
@@ -688,6 +709,36 @@ fn a_range_outside_the_body_is_refused() {
     assert!(why.contains("0 mm to 30 mm"), "{why}");
     let why = refusal(&mut s, json!({"body": "Mesh", "plane": "XY", "from": 40, "to": 50, "spacing": 5}));
     assert!(why.contains("0 mm to 30 mm"), "{why}");
+}
+
+/// What a refused stack says about lengths is in the design's own unit: the body reaches 25.4 mm along Z, which an inch
+/// design calls 1 in, and a millimetre design still says 25.4 mm.
+#[test]
+fn a_refused_stack_names_its_lengths_in_the_designs_unit() {
+    let reach = |units: &str| {
+        let mut s = mesh_session(&[boxed([0., 0., 0.], [10., 20., 25.4])]);
+        s.doc_mut().units = units.into();
+        s
+    };
+    let outside = json!({"body": "Mesh", "plane": "XY", "from": "40 mm", "to": "50 mm", "spacing": "5 mm"});
+    let many = json!({"body": "Mesh", "plane": "XY", "spacing": "0.1 mm", "max_sections": 10});
+    let mut s = reach("mm");
+    let why = refusal(&mut s, outside.clone());
+    assert!(why.contains("(40 mm to 50 mm)") && why.contains("reaches from 0 mm to 25.4 mm"), "{why}");
+    let why = refusal(&mut s, many.clone());
+    assert!(why.contains("every 0.1 mm are more than") && why.contains("a spacing of at least 2.822 mm fits"), "{why}");
+    let mut s = reach("in");
+    let why = refusal(&mut s, outside);
+    assert!(why.contains("reaches from 0 in to 1 in") && why.contains("(1.57480315 in to 1.96850394 in)") && !why.contains("mm"), "{why}");
+    let why = refusal(&mut s, many);
+    assert!(
+        why.contains("every 0.00393701 in are more than") && why.contains("a spacing of at least 0.11110236 in fits") && !why.contains("mm"),
+        "{why}"
+    );
+    let mut thin = mesh_session(&[boxed([0., 0., 0.], [10., 20., 0.0015])]);
+    thin.doc_mut().units = "in".into();
+    let why = refusal(&mut thin, json!({"body": "Mesh", "plane": "XY", "spacing": "1 mm"}));
+    assert!(why.contains("only 0.00005906 in thick") && !why.contains("mm"), "{why}");
 }
 
 /// A thin last slab runs on through the end plane only where the mesh goes on there. Two boxes

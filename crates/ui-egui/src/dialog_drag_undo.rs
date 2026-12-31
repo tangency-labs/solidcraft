@@ -6,7 +6,10 @@
 //!
 //! Only drags and picks made one after another go back: typing, or a click that drags no handle,
 //! picks nothing and counts no component whole (As-Built, Rigid Group), forgets them, so Undo never
-//! throws away a value typed or chosen after them.
+//! throws away a value typed or chosen after them. While Align keeps matches (Cumulative snap,
+//! #37728), or a step goes back or on to one, nothing forgets: each of its buttons is a step of its
+//! own, and the dialog shows no other value a step back could throw away, so Undo reaches the design
+//! only after the last match.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -19,7 +22,7 @@ const KEPT: usize = 64;
 /// A dialog's values that a handle drag or a pick can change: its kind's fields, the parameters it
 /// keeps beside them (a spline fillet's radii and knots), and its picks.
 #[derive(Clone, Debug)]
-struct Values {
+pub(crate) struct Values {
     kind: Kind,
     extra: serde_json::Map<String, serde_json::Value>,
     inputs: Vec<SelInput>,
@@ -34,10 +37,14 @@ struct Values {
     profiles_picked_in: std::collections::BTreeSet<u64>,
     /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
     auto: Option<crate::dialogs::Auto>,
+    /// Align's Cumulative snap: the matches kept so far, and the pending pair's flip and axis.
+    align_matches: Option<Box<crate::dialogs_align::cumulative::Draft>>,
+    /// The parameter a pattern's handle pulled (#41262).
+    pulled_parameter: Option<String>,
 }
 
 impl Values {
-    fn of(d: &Dialog) -> Self {
+    pub(crate) fn of(d: &Dialog) -> Self {
         Values {
             kind: d.kind.clone(),
             extra: d.extra.clone(),
@@ -48,6 +55,8 @@ impl Values {
             profile_selection_changed: d.profile_selection_changed,
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
+            align_matches: d.align_matches.clone(),
+            pulled_parameter: d.pulled_parameter.clone(),
         }
     }
 
@@ -63,18 +72,37 @@ impl Values {
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
+            align_matches: std::mem::replace(&mut d.align_matches, self.align_matches),
+            pulled_parameter: std::mem::replace(&mut d.pulled_parameter, self.pulled_parameter),
         }
     }
+}
+
+/// The pull of a base shape's size arrow (#41195) or a pattern's handle (#41262) under the press
+/// that lasts: Esc takes it back and the window stays open, where Esc during another handle's drag
+/// closes the window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Pull {
+    #[default]
+    None,
+    Held,
+    /// Esc took it back: the arrow rests until the button comes up.
+    TakenBack,
 }
 
 /// A dialog's handle drags and picks: its values on the far side of each. UI state only, never
 /// saved or sent with a command.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DragUndo {
+    /// One draft snapshot across all Live previews of an agent edit.
+    live: Option<Values>,
+    live_committed: bool,
     /// The values when the primary button went down, while that press lasts.
     pressed: Option<Values>,
     /// A handle was dragged since that press.
     dragged: bool,
+    /// A size arrow pulled since that press.
+    pull: Pull,
     /// The values before a press that ended without a handle drag, until it is known whether the
     /// click picked something (the pick lands later in the frame the button comes up in).
     clicked: Option<Values>,
@@ -85,14 +113,59 @@ pub(crate) struct DragUndo {
 }
 
 impl DragUndo {
+    pub(crate) fn intent(&mut self, before: Values, phase: Option<crate::ui_intent::Phase>, previewing: bool) {
+        use crate::ui_intent::Phase;
+        match phase {
+            Some(Phase::Live) => {
+                self.live.get_or_insert(before);
+                return;
+            }
+            Some(Phase::Commit) => {
+                self.live.get_or_insert(before);
+                self.live_committed = true;
+            }
+            Some(Phase::Cancel) => {}
+            None => return,
+        }
+        // Overlapping previews share a draft. Record its undo step once every
+        // preview has committed or restored its own field.
+        if !previewing {
+            let committed = std::mem::take(&mut self.live_committed);
+            if let Some(original) = self.live.take()
+                && committed
+            {
+                self.keep(original);
+            }
+        }
+    }
     /// Forget every drag and pick, the one under a press that still lasts too.
     fn forget(&mut self) {
+        self.live = None;
+        self.live_committed = false;
         self.undo.clear();
         self.redo.clear();
         self.pressed = None;
         self.dragged = false;
+        self.pull = Pull::None;
         self.clicked = None;
         self.picked = false;
+    }
+
+    /// A size arrow is being pulled: Esc takes the pull back ([`cancel_pull`]).
+    pub(crate) fn pulls(&mut self) {
+        if self.pressed.is_some() {
+            self.pull = Pull::Held;
+        }
+    }
+
+    /// A size arrow is held after a pull, or rests after Esc took that back.
+    pub(crate) fn pulled(&self) -> bool {
+        self.pull != Pull::None
+    }
+
+    /// Esc took back the pull under the press that still lasts: no arrow moves until it ends.
+    pub(crate) fn rests(&self) -> bool {
+        self.pull == Pull::TakenBack
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
@@ -111,10 +184,19 @@ impl DragUndo {
     }
 }
 
+/// Align keeps matches, or did before Clear matches, Undo last match or an Undo: what else is
+/// clicked or pressed does not forget the steps to them.
+fn keeps_matches(d: &Dialog) -> bool {
+    let Some(now) = d.align_matches.as_deref() else { return false };
+    let steps = d.drag_undo.undo.iter().chain(&d.drag_undo.redo);
+    !now.is_empty() || steps.filter_map(|step| step.align_matches.as_deref()).any(|matches| !matches.is_empty())
+}
+
 /// Decide what the last click without a handle drag was: one that picked something, or changed
 /// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
 /// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
 fn settle(d: &mut Dialog) {
+    let held = keeps_matches(d);
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
@@ -127,8 +209,14 @@ fn settle(d: &mut Dialog) {
                 track.keep(before);
             }
         }
+        // A pick taken out in the dialog goes back too; a click on empty space changed nothing.
+        Some(before) if held => {
+            if before.inputs != d.inputs {
+                track.keep(before);
+            }
+        }
         Some(_) => track.forget(),
-        None if track.picked && track.pressed.is_none() => track.forget(),
+        None if track.picked && track.pressed.is_none() && !held => track.forget(),
         None => {}
     }
 }
@@ -144,8 +232,15 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
                 || matches!(e, egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })
         })
     });
-    if typed {
-        d.drag_undo.forget();
+    if typed && !keeps_matches(d) {
+        let track = &mut d.drag_undo;
+        let (pressed, pull) = (track.pressed.take(), track.pull);
+        track.forget();
+        // A size arrow still held goes back to where it was pressed, whatever is typed meanwhile
+        // (#41195).
+        if pull != Pull::None {
+            (track.pressed, track.pull) = (pressed, pull);
+        }
     }
     settle(d);
     if pressed {
@@ -153,11 +248,15 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         let track = &mut d.drag_undo;
         track.pressed = Some(before);
         track.dragged = false;
+        track.pull = Pull::None;
         track.picked = false;
         return;
     }
     let track = &mut d.drag_undo;
     track.dragged |= dragging;
+    if !down {
+        track.pull = Pull::None;
+    }
     if down || dragging {
         return;
     }
@@ -176,12 +275,41 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
 pub(crate) fn record(d: &mut Dialog, before: serde_json::Map<String, serde_json::Value>) {
     let mut values = Values::of(d);
     values.extra = before;
+    keep_now(d, values);
+}
+
+/// One of the dialog's own buttons is about to change it at once (Align's Keep match, Flip match,
+/// Undo last match, Clear matches, #37728): that goes back with Undo as a pick does.
+pub(crate) fn before_change(d: &mut Dialog) {
+    let values = Values::of(d);
+    keep_now(d, values);
+}
+
+fn keep_now(d: &mut Dialog, before: Values) {
     let track = &mut d.drag_undo;
     track.pressed = None;
     track.dragged = false;
     track.clicked = None;
     track.picked = false;
-    track.keep(values);
+    track.keep(before);
+}
+
+/// Esc while a size arrow is pulled: the dialog's values from before the press come back, with no
+/// step for Undo, and the arrow rests until the button comes up. False when none is pulled. While
+/// it rests Esc does nothing more: egui may lay out the frame of the press twice, and the second
+/// time must not close the window.
+pub(crate) fn cancel_pull(d: &mut Dialog) -> bool {
+    let track = &mut d.drag_undo;
+    match track.pull {
+        Pull::None => return false,
+        Pull::TakenBack => return true,
+        Pull::Held => {}
+    }
+    let Some(before) = track.pressed.take() else { return false };
+    track.pull = Pull::TakenBack;
+    track.dragged = false;
+    before.swap(d);
+    true
 }
 
 /// The last drag went back by itself (a loft handle dropped where the loft is refused, #16528):
