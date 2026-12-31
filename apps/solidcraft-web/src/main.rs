@@ -140,21 +140,20 @@ fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
     Some(format!("Could not open design link: {message}"))
 }
 
-/// Choose the display name and loader extension from the URL path, never its query.
+/// Choose the display name and loader extension from the URL path, never its query. The extension
+/// is the one Open goes by, so `part.step.gz` keeps both its endings.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
     let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
-    let (stem, extension) = match decoded.rsplit_once('.') {
-        Some((stem, ext))
-            if !stem.is_empty()
-                && (solidcraft_engine::io::is_design_ext(ext)
-                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
-        {
-            (stem, ext.to_ascii_lowercase())
-        }
-        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
-    };
+    let known = solidcraft_engine::io::cad_extension(&decoded)
+        .filter(|ext| solidcraft_engine::io::is_design_ext(ext) || solidcraft_engine::io::formats::open_extensions(true).contains(&ext.as_str()));
+    // A name that goes on after its extension (`part.prt.3`) is not split.
+    let split = known.and_then(|ext| {
+        let (stem, ending) = decoded.split_at_checked(decoded.len().checked_sub(ext.len() + 1)?)?;
+        (!stem.is_empty() && ending.strip_prefix('.')?.eq_ignore_ascii_case(&ext)).then_some((stem, ext))
+    });
+    let (stem, extension) = split.unwrap_or_else(|| (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()));
     (stem.chars().take(255).collect(), extension)
 }
 
@@ -239,9 +238,42 @@ fn suppress_recovery_after_leave(prefs: &solidcraft_ui_egui::prefs::Prefs) -> bo
 /// at once: a page closed soon after Save must not offer to recover it. Only a removal that failed
 /// waits, from when it was tried.
 #[cfg(any(target_arch = "wasm32", test))]
-fn autosave_wait(every: f64, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
-    let last = if remove { removal_failed_at } else { Some(written_at) };
+fn autosave_wait(took: Option<f64>, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
+    let (last, every) = if remove { (removal_failed_at, AUTOSAVE_S) } else { (Some(written_at), autosave_every(took)) };
     last.map_or(0.0, |at| every - (now - at))
+}
+
+/// Seconds until work that waits is written, `spacing` ([`autosave_wait`]) being left since the
+/// last write that took `took`. While the page is being hidden (`hidden`) there may be no later
+/// moment, so only a store that just refused a write is left alone until its next try.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_writes_in(took: Option<f64>, spacing: f64, settles_in: f64, hidden: bool) -> f64 {
+    match (hidden, took) {
+        (false, _) => spacing.max(settles_in),
+        (true, None) => spacing,
+        (true, Some(_)) => 0.0,
+    }
+}
+
+/// The most seconds between autosaves of work that keeps changing.
+#[cfg(any(target_arch = "wasm32", test))]
+const AUTOSAVE_S: f64 = 30.0;
+
+/// Seconds to leave between autosaves when making the last one held the page up for `took`
+/// seconds. A small design follows each change closely, so little is lost when the tab closes
+/// (#9621); a large one is written at most a fiftieth of the time, and at least every
+/// [`AUTOSAVE_S`]. `None`: the last one failed, so a full or denied store isn't tried on every change.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_every(took: Option<f64>) -> f64 {
+    took.filter(|t| t.is_finite()).map_or(AUTOSAVE_S, |t| (t * 50.0).clamp(keep::QUIET_MS / 1000.0, AUTOSAVE_S))
+}
+
+/// Seconds until work last changed at `last_change` has been still long enough to autosave, or
+/// has waited long enough since `first_change`, the first change the autosave lacks. Writing at
+/// the first change itself kept a design as it was before anything was drawn in it (#9621).
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_settles_in(now: f64, first_change: f64, last_change: f64) -> f64 {
+    (last_change + keep::QUIET_MS / 1000.0).min(first_change + keep::MAX_WAIT_MS / 1000.0) - now
 }
 
 /// Whether the autosave this `meta` describes was written by a page other than `page`: tabs share
@@ -312,18 +344,28 @@ struct PrefsWriter {
     /// changed them (recent colours are shared at the start of the next frame), and that frame
     /// may have only pointer motion.
     trailing: bool,
+    /// A previous write failed: retry even if `written` already equals the desired JSON, without
+    /// discarding the confirmed merge baseline in `written` (#33554).
+    force_retry: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
 impl PrefsWriter {
+    /// Whether `prefs` differs from the last confirmed stored settings or a retry is owed.
+    fn should_write(&self, prefs: &str) -> bool {
+        self.force_retry || self.written.as_deref() != Some(prefs)
+    }
+
     /// `prefs` if they are not the settings written or loaded last (they count as written from
     /// now on).
+    #[cfg(test)]
     fn take(&mut self, prefs: String) -> Option<String> {
-        if self.written.as_deref() == Some(prefs.as_str()) {
+        if !self.should_write(&prefs) {
             return None;
         }
         self.written = Some(prefs.clone());
         self.trailing = true;
+        self.force_retry = false;
         Some(prefs)
     }
 
@@ -345,14 +387,27 @@ impl PrefsWriter {
         self.trailing = true;
     }
 
-    /// The browser's storage refused the settings: write them again at the next chance.
+    /// The browser's storage refused the settings: write them again at the next chance while
+    /// preserving the last confirmed merge baseline in `written` (#33554).
     fn refused(&mut self) {
-        *self = Self { written: None, trailing: true };
+        self.trailing = true;
+        self.force_retry = true;
     }
 
-    /// The settings the tab holds after loading another tab's: the tab doesn't write them back.
+    /// The settings confirmed in storage after a write or load from another tab.
     fn loaded(&mut self, prefs: String) {
         self.written = Some(prefs);
+        self.trailing = true;
+        self.force_retry = false;
+    }
+
+    /// Update the baseline after a merge save. When the merged settings were not reloaded (for
+    /// example because Preferences is open), keep `ours` as the baseline so the next frame does
+    /// not treat entries from another tab as deleted here (#33554).
+    fn record_after_merge(&mut self, ours: String, merged: String, wrote: bool, reloaded: bool) {
+        self.written = Some(if reloaded { merged } else { ours });
+        self.trailing = wrote;
+        self.force_retry = false;
     }
 }
 
@@ -444,9 +499,6 @@ mod web {
         }
     }
 
-    /// Seconds between autosaves of unsaved work.
-    const AUTOSAVE_S: f64 = 30.0;
-
     thread_local! {
         /// An open design has unsaved changes: leaving the page asks first.
         static UNSAVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -499,10 +551,10 @@ mod web {
         on_hide.forget();
     }
 
-    /// With "keep unsaved work in this browser" on, the page brings every unsaved design's copy up
-    /// to date when it is hidden or goes (`pagehide`, `visibilitychange`): the browser may not
-    /// wait for that write, so the copies are written shortly after each change as well
-    /// (`Shell::keep_tick`, #10220). With "Reopen a design's views next time it opens" on, the
+    /// The page brings the autosave, or with "keep unsaved work in this browser" on every unsaved
+    /// design's copy, up to date when it is hidden or goes (`pagehide`, `visibilitychange`): the
+    /// browser may not wait for that write, so they are written shortly after each change as well
+    /// (`Shell::autosave_tick`, #9621; `Shell::keep_tick`, #10220). With "Reopen a design's views next time it opens" on, the
     /// open designs' views are remembered then too: a page closed or reloaded never quits the app,
     /// which is where the desktop app remembers them (#23271).
     fn keep_when_hidden(window: &web_sys::Window, runner: &eframe::WebRunner) {
@@ -510,12 +562,16 @@ mod web {
             let runner = runner.clone();
             move || {
                 if let Some(mut shell) = runner.app_mut::<Shell>() {
-                    shell.keep_tick(None, true);
+                    shell.all_kept = shell.keep_tick(None, true);
+                    shell.autosave_tick(None);
                     solidcraft_ui_egui::documents::remember_all_views(&mut shell.app);
                     shell.store_view_memory();
                 }
             }
         };
+        if let Some(shell) = runner.app_mut::<Shell>() {
+            *shell.files.autosave_again.borrow_mut() = Some(Rc::new(keep_now.clone()));
+        }
         let on_hide = {
             let keep_now = keep_now.clone();
             wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::Event)>::new(move |_: web_sys::Event| keep_now())
@@ -547,10 +603,22 @@ mod web {
         first_unwritten: Option<f64>,
     }
 
+    /// Seconds since the page started, by a clock that never goes back.
+    fn page_seconds() -> f64 {
+        web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now() / 1000.0)
+    }
+
     type AutosaveRevision = (u64, files::KeptRevision, Option<String>);
 
     fn autosave_revision(session: &Session) -> AutosaveRevision {
         (session.uid, (session.revision, solidcraft_engine::recovery::form_revision(session)), session.path.clone())
+    }
+
+    /// Unsaved work the autosave doesn't hold yet (times in seconds).
+    struct Unwritten {
+        revision: AutosaveRevision,
+        first_change: f64,
+        last_change: f64,
     }
 
     struct PendingAutosave {
@@ -597,8 +665,9 @@ mod web {
     const CHINESE_SC_FONT_PATH: &str = "./fonts/CraftUI-SC.otf";
     const CHINESE_TC_FONT_PATH: &str = "./fonts/CraftUI-TC.otf";
     const KOREAN_FONT_PATH: &str = "./fonts/CraftUI-KR.otf";
+    const PERSIAN_FONT_PATH: &str = "./fonts/noto-sans-arabic/NotoSansArabic-Regular.ttf";
 
-    type FontLoadResult = Rc<std::cell::RefCell<Option<Result<(String, Vec<u8>), String>>>>;
+    type FontLoadResult = Rc<std::cell::RefCell<Vec<(&'static str, Result<(String, Vec<u8>), String>)>>>;
     /// The fetches of drawing fonts that have finished, for the next frame to hand on.
     type DrawingFontsDone = Rc<std::cell::RefCell<Vec<(solidcraft_engine::sketch::fallback::WebFont, Result<Vec<u8>, String>)>>>;
 
@@ -622,6 +691,10 @@ mod web {
         files: Rc<Files>,
         /// When the autosave was last written, or tried (seconds).
         autosaved_at: f64,
+        /// How long making the last autosave held the page up (seconds; `None`: it failed).
+        autosave_took: Option<f64>,
+        /// The change the autosave waits to write.
+        autosave_unwritten: Option<Unwritten>,
         /// When taking the autosave away was tried, if the last try failed (seconds).
         autosave_removal_failed_at: Option<f64>,
         autosaved: Option<AutosaveRevision>,
@@ -640,7 +713,7 @@ mod web {
         recents_synced: bool,
         /// The recent designs last checked for one file on the computer listed twice.
         recents_checked: Vec<String>,
-        /// On-demand script fonts: fetched only when a CJK language is selected.
+        /// On-demand interface fonts, including the Arabic-script face for Persian.
         font: solidcraft_ui_egui::ui_kit::type_face::CjkFontLoader,
         font_result: FontLoadResult,
         /// The fetched Japanese font's bytes: kept so a language change can re-order the fallbacks.
@@ -651,8 +724,8 @@ mod web {
         chinese_kind: Option<&'static str>,
         /// The fetched Korean font's bytes: kept so a language change can re-order the fallbacks.
         korean_bytes: Option<Vec<u8>>,
-        /// Kind requested by the in-flight fetch (`"ja"`, `"zh"`, `"zh-TW"` or `"ko"`).
-        font_fetch_kind: Option<&'static str>,
+        /// The existing Arabic-script face, fetched when Persian is selected.
+        persian_bytes: Option<Vec<u8>>,
         /// The language the fonts were last set up for (a CJK UI leads with the CJK face).
         font_language: String,
         /// The fonts a drawing's text asked for, other than Japanese, each fetched once a session.
@@ -682,6 +755,9 @@ mod web {
         form_restoring: Option<FormRestoring>,
         /// The tone last kept for the loading screen ([`Shell::store_loading_tone`]).
         loading_tone: Option<bool>,
+        /// The browser is still making the pipelines the app asked for as it started: no frame is
+        /// drawn yet ([`pipelines_made`]).
+        pipelines_pending: Rc<std::cell::Cell<bool>>,
     }
 
     impl Shell {
@@ -714,6 +790,32 @@ mod web {
             storage.get_item(&crate::prefs_key()).map_err(|_| "browser settings could not be read".to_owned())
         }
 
+        /// Load `prefs` into `self.app`, preserving an active session-only language fallback and
+        /// leaving an open Preferences dialog's unapplied draft untouched (#33554). Returns
+        /// `false` when the reload was skipped because Preferences is open.
+        fn reload_merged_prefs(&mut self, prefs: &str) -> bool {
+            if solidcraft_ui_egui::prefs::dialog_open(&self.app) {
+                return false;
+            }
+            let live = self.font.has_language_fallback().then(|| self.app.preferences.language.clone());
+            self.app.load_prefs(prefs);
+            if let Some(live) = live {
+                self.app.preferences.language = live;
+            }
+            true
+        }
+
+        fn warn_dropped_libraries(&mut self, dropped: usize) {
+            if dropped > 0 {
+                let max = solidcraft_ui_egui::prefs::MAX_MERGED_LIBRARY_ENTRIES;
+                log::warn!("settings: merged personal libraries reached the {max}-entry limit; {dropped} entries were not kept");
+                self.app.set_status(
+                    solidcraft_ui_egui::tr!(self.app, "prefs.library_merge_dropped", max = &max.to_string(), count = &dropped.to_string()),
+                    true,
+                );
+            }
+        }
+
         /// A settings change goes to the browser's storage in the frame it is made, and from
         /// there to the other open tabs (#8644). Input is what changes settings, so a frame with
         /// none, or with only pointer motion, is skipped unless it follows one with input or a
@@ -731,12 +833,25 @@ mod web {
                 return;
             }
             let Some(prefs) = self.persisted_prefs(Self::stored_prefs) else { return };
-            let Some(prefs) = self.prefs_writer.take(prefs) else { return };
-            let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &prefs));
-            if !matches!(stored, Some(Ok(()))) {
-                log::warn!("settings: the browser's storage did not take them; they are saved again later");
-                self.prefs_writer.refused();
+            let stored_now = Self::stored_prefs().ok().flatten();
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let changed_by_other = merged != prefs;
+            if !self.prefs_writer.should_write(&merged) {
+                return;
             }
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = !changed_by_other || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
         }
 
         /// Settings another tab wrote replace this tab's, so this tab's own saves keep them
@@ -889,7 +1004,7 @@ mod web {
                 files::let_go_of_passing(&self.files);
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
-            self.autosave_tick(ctx);
+            self.autosave_tick(Some(ctx));
             self.rename_tick();
         }
 
@@ -934,15 +1049,21 @@ mod web {
             }
         }
 
-        fn autosave_tick(&mut self, ctx: &egui::Context) {
-            if !self.files.ready.get() {
+        /// Keep the autosave current: written once the design has been still a moment
+        /// ([`crate::autosave_settles_in`]), or at once without `ctx` (the page is being hidden).
+        fn autosave_tick(&mut self, ctx: Option<&egui::Context>) {
+            if !self.launch.persists() || !self.files.ready.get() {
                 return;
             }
-            let now = ctx.input(|i| i.time);
+            let now = page_seconds();
             if let Some(pending) = &mut self.autosave_pending {
                 let result = match pending.done.try_recv() {
                     Ok(result) => result,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        // A hidden page runs no frames that would write what changed meanwhile.
+                        self.files.autosave_stale.set(ctx.is_none());
+                        return;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
                 };
                 if pending.revision.is_none() {
@@ -954,28 +1075,47 @@ mod web {
                     self.autosave_discard = false;
                 } else {
                     self.autosaved = None;
+                    if let Some(revision) = pending.revision.take() {
+                        self.autosave_took = None;
+                        // It still waits, also when the user has gone to another design meanwhile.
+                        let at = pending.started;
+                        self.autosave_unwritten = Some(Unwritten { revision, first_change: at, last_change: at });
+                    }
                 }
                 self.autosave_pending = None;
             }
             if self.files.recovery.borrow().is_some() {
                 return;
             }
-            // A clean active tab leaves the previous owner's dirty design recoverable.
-            let owner =
-                self.autosaved.as_ref().filter(|_| !self.app.session.is_dirty()).and_then(|(uid, _, _)| {
-                    solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty())
-                });
+            // A clean active tab leaves the design worked on before it recoverable: the one whose
+            // change still waits to be written, else the one the autosave holds.
+            let owner = [self.autosave_unwritten.as_ref().map(|u| &u.revision), self.autosaved.as_ref()]
+                .into_iter()
+                .flatten()
+                .filter(|_| !self.app.session.is_dirty())
+                .find_map(|(uid, _, _)| solidcraft_ui_egui::documents::open_sessions(&self.app).into_iter().find(|s| s.uid == *uid && s.is_dirty()));
             let session = owner.unwrap_or(&self.app.session);
             let per_design = self.app.preferences.keep_unsaved_in_browser;
             let desired = (!per_design && !self.autosave_discard && session.is_dirty()).then(|| autosave_revision(session));
             // Wait until the per-design copy is current before giving up the single archive.
             let remove = self.autosave_discard || (self.autosave_exists && desired.is_none() && (!per_design || self.all_kept));
-            if !remove && (desired.is_none() || self.autosaved == desired) {
+            let unwritten = desired.clone().filter(|_| self.autosaved != desired);
+            if !remove && unwritten.is_none() {
+                self.autosave_unwritten = None;
                 return;
             }
-            let wait = crate::autosave_wait(AUTOSAVE_S, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
+            let mut wait = crate::autosave_wait(self.autosave_took, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
+            if let Some(revision) = unwritten.filter(|_| !remove) {
+                let first_change = self.autosave_unwritten.as_ref().map_or(now, |u| u.first_change);
+                let last_change = self.autosave_unwritten.as_ref().filter(|u| u.revision == revision).map_or(now, |u| u.last_change);
+                self.autosave_unwritten = Some(Unwritten { revision, first_change, last_change });
+                let settles_in = crate::autosave_settles_in(now, first_change, last_change);
+                wait = crate::autosave_writes_in(self.autosave_took, wait, settles_in, ctx.is_none());
+            }
             if wait > 0.0 {
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+                }
             } else {
                 let (finished, done) = std::sync::mpsc::channel();
                 files::autosave(&self.files, desired.as_ref().map(|_| session), finished);
@@ -983,9 +1123,13 @@ mod web {
                 if desired.is_some() {
                     self.autosave_exists = true;
                     self.autosaved_at = now;
+                    self.autosave_took = Some(page_seconds() - now);
+                    self.autosave_unwritten = None;
                 }
                 self.autosave_pending = Some(PendingAutosave { revision: desired, started: now, done });
-                ctx.request_repaint();
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
             }
         }
 
@@ -1033,7 +1177,7 @@ mod web {
                         continue;
                     }
                     if now || keep::due(time, first, t.last_change) {
-                        match solidcraft_engine::recovery::capture_bytes(s) {
+                        match files::recovery_copy(files, s) {
                             Ok(bytes) => {
                                 let entry = keep::Entry {
                                     id,
@@ -1544,60 +1688,69 @@ mod web {
                 Some("zh-TW") => self.chinese_bytes.is_some() && self.chinese_kind == Some("zh-TW"),
                 Some("ja") => self.cjk_bytes.is_some(),
                 Some("ko") => self.korean_bytes.is_some(),
+                Some("fa") => self.persian_bytes.is_some(),
                 _ => true,
             }
         }
 
-        /// Fetch and install a script font when a CJK language is selected. If that fails, this
+        /// Fetch and install a script font when a language needs one. If that fails, this
         /// session falls back to English (no tofu); the saved language preference is kept.
         fn tick_font(&mut self, ctx: &egui::Context) {
-            let done = self.font_result.borrow_mut().take();
-            if let Some(res) = done {
-                let kind = self.font_fetch_kind.take();
+            let done = std::mem::take(&mut *self.font_result.borrow_mut());
+            for (kind, res) in done {
                 let installed = match res {
                     Ok((path, bytes)) => {
-                        match kind {
-                            Some("zh") => {
+                        let installed = match kind {
+                            "zh" | "zh-TW" => {
                                 self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh");
+                                self.chinese_kind = Some(kind);
+                                true
                             }
-                            Some("zh-TW") => {
-                                self.chinese_bytes = Some(bytes);
-                                self.chinese_kind = Some("zh-TW");
-                            }
-                            Some("ko") => {
+                            "ko" => {
                                 self.korean_bytes = Some(bytes);
+                                true
                             }
-                            _ => {
+                            "fa" => {
+                                let language = solidcraft_ui_text::effective_language(&self.app.preferences.language);
+                                if solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes.clone(), language) {
+                                    self.persian_bytes = Some(bytes);
+                                    true
+                                } else {
+                                    log::warn!("Persian interface font does not cover Persian letters: {path}");
+                                    false
+                                }
+                            }
+                            "ja" => {
                                 solidcraft_engine::sketch::fallback::provide_web_font(
                                     solidcraft_engine::sketch::fallback::WebFont::Japanese,
                                     bytes.clone(),
                                 );
                                 self.cjk_bytes = Some(bytes);
+                                true
                             }
+                            _ => {
+                                log::warn!("unrecognized script font kind: {kind}");
+                                false
+                            }
+                        };
+                        if installed {
+                            log::info!("loaded web script font from {path}");
                         }
-                        log::info!("loaded web script font from {path}");
-                        true
+                        installed
                     }
                     Err(err) => {
-                        let path = match kind {
-                            Some("zh") => CHINESE_SC_FONT_PATH,
-                            Some("zh-TW") => CHINESE_TC_FONT_PATH,
-                            Some("ko") => KOREAN_FONT_PATH,
-                            _ => JAPANESE_FONT_PATH,
-                        };
-                        log::warn!("failed to fetch script font from {path}: {err}");
-                        if !matches!(kind, Some("zh" | "zh-TW")) {
+                        log::warn!("failed to fetch script font {kind}: {err}");
+                        if kind == "ja" {
                             solidcraft_engine::sketch::fallback::web_font_failed(solidcraft_engine::sketch::fallback::WebFont::Japanese);
                         }
                         false
                     }
                 };
                 let effective = solidcraft_ui_text::effective_language(&self.app.preferences.language);
-                if !installed && solidcraft_ui_egui::ui_kit::type_face::needs_cjk_font(effective) {
+                if !installed && effective == kind {
                     log::warn!("script font unavailable; showing English for this session");
                 }
-                self.font.finished(installed, &mut self.app.preferences.language);
+                self.font.finished_for(kind, installed, &mut self.app.preferences.language);
                 self.apply_fonts(ctx);
                 ctx.request_repaint();
             }
@@ -1629,6 +1782,9 @@ mod web {
                     effective,
                 );
             }
+            if let Some(bytes) = self.persian_bytes.clone() {
+                solidcraft_ui_egui::fonts::install_web_arabic_font(ctx, bytes, effective);
+            }
             self.font_language = effective.to_owned();
         }
 
@@ -1647,15 +1803,15 @@ mod web {
                 "zh" => CHINESE_SC_FONT_PATH,
                 "zh-TW" => CHINESE_TC_FONT_PATH,
                 "ko" => KOREAN_FONT_PATH,
+                "fa" => PERSIAN_FONT_PATH,
                 _ => JAPANESE_FONT_PATH,
             };
-            self.font_fetch_kind = Some(kind);
             let slot = self.font_result.clone();
             let ctx = ctx.clone();
             let path = path.to_owned();
             wasm_bindgen_futures::spawn_local(async move {
                 let res = fetch_font_bytes(&path).await.map(|bytes| (path, bytes));
-                *slot.borrow_mut() = Some(res);
+                slot.borrow_mut().push((kind, res));
                 ctx.request_repaint();
             });
         }
@@ -1690,6 +1846,9 @@ mod web {
 
     impl eframe::App for Shell {
         fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+            if self.pipelines_pending.get() {
+                return;
+            }
             // First: what the browser did with the last right-click (#20011, #21229). A browser may
             // take a right-click for itself and open its own menu; the app then closes or skips
             // its own menu once.
@@ -1711,6 +1870,12 @@ mod web {
             DESIGN_SHOWN.with(|d| d.set(solidcraft_ui_egui::toolbar::design_shown(&self.app)));
         }
         fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+            // Draw nothing until the pipelines are made (`pipelines_made`): egui treats the page as
+            // a hidden tab, which paints nothing and keeps the input for the first frame.
+            if self.pipelines_pending.get() {
+                raw.viewports.entry(egui::ViewportId::ROOT).or_default().occluded = Some(true);
+                return;
+            }
             // First, so everything after sees the buttons the browser holds.
             crate::mouse_buttons::reconcile(&self.mouse_buttons, ctx, raw);
             // Match named and unnamed pen mirrors before duplicate-press recovery runs.
@@ -1773,8 +1938,22 @@ mod web {
             if !self.launch.persists() {
                 return;
             }
-            let Some(prefs) = self.persisted_prefs(|| Ok(storage.get_string(&crate::prefs_key()))) else { return };
-            storage.set_string(&crate::prefs_key(), prefs);
+            let stored_now = storage.get_string(&crate::prefs_key());
+            let Some(prefs) = self.persisted_prefs(|| Ok(stored_now.clone())) else { return };
+            let (merged, dropped) =
+                solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(self.prefs_writer.written.as_deref(), &prefs, stored_now.as_deref());
+            let need_write = stored_now.as_deref() != Some(merged.as_str());
+            if need_write {
+                let stored = web_sys::window().and_then(|w| w.local_storage().ok().flatten()).map(|s| s.set_item(&crate::prefs_key(), &merged));
+                if !matches!(stored, Some(Ok(()))) {
+                    log::warn!("settings: the browser's storage did not take them; they are saved again later");
+                    self.prefs_writer.refused();
+                    return;
+                }
+                self.warn_dropped_libraries(dropped);
+            }
+            let reloaded = merged == prefs || self.reload_merged_prefs(&merged);
+            self.prefs_writer.record_after_merge(prefs, merged, need_write, reloaded);
             #[cfg(feature = "usage-stats")]
             storage.set_string(&crate::channel::key(solidcraft_ui_egui::usage_stats::STORAGE_KEY), self.app.usage_stats_for_storage());
         }
@@ -1829,6 +2008,18 @@ mod web {
         log::info!("SolidCraft graphics: {backend:?}, MSAA {drawn}x (saved {}x)", app.preferences.msaa);
     }
 
+    /// Ready when the browser has made the pipelines asked for so far; it never blocks the page.
+    ///
+    /// Safari compiles them in order in its GPU process, and a call that waits for that process,
+    /// as setting up the canvas for the first frame does, gives up after 15 s with nothing.
+    /// Popping an error scope takes its turn in the same order. On WebGL it is ready at once.
+    fn pipelines_made(device: &eframe::wgpu::Device) -> impl std::future::Future<Output = ()> + use<> {
+        let made = device.push_error_scope(eframe::wgpu::ErrorFilter::Validation).pop();
+        async move {
+            made.await;
+        }
+    }
+
     /// Fetch font bytes asynchronously through the browser.
     async fn fetch_font_bytes(url: &str) -> Result<Vec<u8>, String> {
         let window = web_sys::window().ok_or("no window")?;
@@ -1878,6 +2069,11 @@ mod web {
                 });
             }
             let mouse_canvas = canvas.clone();
+            // The app's pipelines are asked for as it is created, below; the first frame waits for them.
+            let pipelines_pending = Rc::new(std::cell::Cell::new(false));
+            let pending = pipelines_pending.clone();
+            let made = Rc::new(std::cell::RefCell::new(None));
+            let making = made.clone();
             let runner = eframe::WebRunner::new();
             let result = runner
                 .start(
@@ -2002,6 +2198,8 @@ mod web {
                         }
                         if let Some(rs) = &cc.wgpu_render_state {
                             install_viewport(&mut app, rs);
+                            pending.set(true);
+                            *making.borrow_mut() = Some((pipelines_made(&rs.device), cc.egui_ctx.clone()));
                         }
                         if launch.open.is_none() && crate::query_flag(&query(), "sample") {
                             if let Err(e) = app.session.run_script(&solidcraft_engine::sample::script()) {
@@ -2039,6 +2237,8 @@ mod web {
                             ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
+                            autosave_took: Some(0.0),
+                            autosave_unwritten: None,
                             autosave_removal_failed_at: None,
                             autosaved: None,
                             autosave_pending: None,
@@ -2050,12 +2250,12 @@ mod web {
                             recents_synced: false,
                             recents_checked: Vec::new(),
                             font: Default::default(),
-                            font_result: Rc::new(std::cell::RefCell::new(None)),
+                            font_result: Default::default(),
                             cjk_bytes: None,
                             chinese_bytes: None,
                             chinese_kind: None,
                             korean_bytes: None,
-                            font_fetch_kind: None,
+                            persian_bytes: None,
                             font_language,
                             drawing_fonts_asked: Default::default(),
                             drawing_fonts_done: Default::default(),
@@ -2073,6 +2273,7 @@ mod web {
                             restoring: None,
                             form_restoring: None,
                             loading_tone: None,
+                            pipelines_pending: pending,
                         }))
                     }),
                 )
@@ -2082,6 +2283,14 @@ mod web {
                 && let Some(window) = web_sys::window()
             {
                 keep_when_hidden(&window, &runner);
+            }
+            let making = made.borrow_mut().take();
+            if result.is_ok()
+                && let Some((made, ctx)) = making
+            {
+                made.await;
+                pipelines_pending.set(false);
+                ctx.request_repaint();
             }
             if let Some(el) = document.get_element_by_id(LOADING_ID) {
                 match result {
@@ -2099,8 +2308,10 @@ mod web {
 fn main() {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
-    // The commit and build date, stamped by this crate's build script, not the library crates'.
+    // The commit, build date and evaluation source, stamped by this crate's build script, not the
+    // library crates'.
     solidcraft_engine::io::set_source_commit(env!("SOLIDCRAFT_COMMIT"));
+    solidcraft_engine::io::set_evaluation_source(env!("SOLIDCRAFT_EVALUATION_SOURCE"));
     solidcraft_ui_egui::help::set_build(env!("SOLIDCRAFT_SHORT_COMMIT"), env!("SOLIDCRAFT_BUILD_DATE"));
     // The kernel's fix set, named to solidcore-ops before any call runs on it.
     solidcraft_engine::kernel::start();
@@ -2137,6 +2348,12 @@ mod tests {
             ("https://x/part.igs#frag", "part", "igs"),
             ("https://x/part", "part", "sc"),
             ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+            ("https://x/part.stpZ", "part", "stpz"),
+            ("https://x/part.step.gz", "part", "step.gz"),
+            ("https://x/y/Part.v2.STP.GZ?raw=1", "Part.v2", "stp.gz"),
+            ("https://x/archiv.gz", "archiv.gz", "sc"),
+            ("https://x/.step.gz", ".step.gz", "sc"),
+            ("https://x/part.prt.3", "part.prt.3", "sc"),
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }
@@ -2408,13 +2625,66 @@ mod tests {
     #[test]
     fn a_saved_designs_autosave_is_removed_without_waiting() {
         let (written, failed) = (100.0, Some(110.0));
-        assert_eq!(autosave_wait(30.0, 104.0, written, None, true), 0.0, "soon after a write");
-        assert_eq!(autosave_wait(30.0, 114.0, written, failed, true), 26.0, "a removal that failed");
-        assert!(autosave_wait(30.0, 141.0, written, failed, true) <= 0.0);
+        // A failed removal is tried again after 30 s however quick the writes are.
+        for took in [None, Some(0.0), Some(1.0)] {
+            assert_eq!(autosave_wait(took, 104.0, written, None, true), 0.0, "soon after a write");
+            assert_eq!(autosave_wait(took, 114.0, written, failed, true), 26.0, "a removal that failed");
+            assert!(autosave_wait(took, 141.0, written, failed, true) <= 0.0);
+        }
         // The next write is due by the last one, also when the archive went meanwhile.
-        assert_eq!(autosave_wait(30.0, 129.5, written, None, false), 0.5);
-        assert_eq!(autosave_wait(30.0, 129.5, written, failed, false), 0.5);
-        assert!(autosave_wait(30.0, 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+        assert_eq!(autosave_wait(Some(1.0), 129.5, written, None, false), 0.5);
+        assert_eq!(autosave_wait(Some(1.0), 129.5, written, failed, false), 0.5);
+        assert!(autosave_wait(Some(0.0), 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+    }
+
+    /// Hiding the page writes at once what waits only for the design to be still or for the last
+    /// write's cost; a store that refused the last write keeps its 30 s.
+    #[test]
+    fn a_hidden_page_writes_at_once_except_after_a_refused_write() {
+        let wait = |took, hidden| autosave_writes_in(took, autosave_wait(took, 101.0, 100.0, None, false), 0.7, hidden);
+        assert_eq!((wait(Some(0.0), false), wait(Some(1.0), false)), (0.7, 29.0));
+        assert_eq!((wait(Some(0.0), true), wait(Some(1.0), true)), (0.0, 0.0));
+        assert_eq!((wait(None, false), wait(None, true)), (29.0, 29.0));
+    }
+
+    /// A quick sketch came back empty (#9621): the autosave was written at the design's first
+    /// change and not again for 30 s. Follow edits second by second and see what a tab closed
+    /// at the end would leave.
+    #[test]
+    fn quick_work_is_in_the_autosave_soon_after_it_is_done() {
+        // The last change the autosave holds at `end`, with changes at `changes`; writing takes `took`.
+        let held = |changes: &[f64], end: f64, took: f64| {
+            let (mut held, mut written_at, mut first, mut writes) = (None, f64::NEG_INFINITY, None, 0);
+            for tick in 0..=(end * 100.0) as u32 {
+                let now = f64::from(tick) / 100.0;
+                let Some(last) = changes.iter().copied().rfind(|c| *c <= now).filter(|c| held != Some(*c)) else { continue };
+                let first_change = *first.get_or_insert(now);
+                let spacing = autosave_wait(Some(took), now, written_at, None, false);
+                if autosave_writes_in(Some(took), spacing, autosave_settles_in(now, first_change, last), false) <= 0.0 {
+                    (held, written_at, first, writes) = (Some(last), now, None, writes + 1);
+                }
+            }
+            (held, writes)
+        };
+        // New sketch, a rectangle, a dimension, an extrude; the tab closes two seconds later.
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 16.0, 0.005), (Some(14.0), 4));
+        // Changing all the time: still written every few seconds.
+        let busy: Vec<f64> = (0..200).map(|i| f64::from(i) * 0.1).collect();
+        let (last, writes) = held(&busy, 20.0, 0.005);
+        assert!(last.is_some_and(|l| l > 15.0) && writes <= 6, "{last:?}, {writes} writes");
+        // A design that takes a second to write is written no more often than before.
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 16.0, 1.0), (Some(1.0), 1));
+        assert_eq!(held(&[1.0, 4.0, 9.0, 14.0], 33.0, 1.0), (Some(14.0), 2));
+    }
+
+    #[test]
+    fn autosaves_are_spaced_by_what_one_costs_and_after_a_failure() {
+        assert_eq!(autosave_every(Some(0.0)), keep::QUIET_MS / 1000.0);
+        assert_eq!(autosave_every(Some(0.2)), 10.0);
+        assert_eq!(autosave_every(Some(5.0)), AUTOSAVE_S);
+        for failed in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(autosave_every(failed), AUTOSAVE_S, "{failed:?}");
+        }
     }
 
     #[test]
@@ -2518,6 +2788,35 @@ mod tests {
         assert_eq!(settings_written(key, Some(key), None), None, "removed settings leave this tab's");
         assert_eq!(settings_written(key, None, None), None, "clearing all storage leaves this tab's settings");
         assert_eq!(settings_written(key, Some("rc:solidcraft.prefs"), Some("{}".into())), None, "another channel's settings are not loaded");
+    }
+
+    /// With Preferences open in tab B, another tab's new preset `A` must stay in storage on
+    /// subsequent frames instead of looking like a deletion from tab B (#33554).
+    #[test]
+    fn open_preferences_does_not_delete_another_tabs_preset_across_frames() {
+        let without_a = serde_json::json!({"preferences": {"hole_presets": []}}).to_string();
+        let with_a = serde_json::json!({"preferences": {"hole_presets": [{"name": "A"}]}}).to_string();
+        let mut writer = PrefsWriter::default();
+        writer.loaded(without_a.clone());
+        let mut stored = with_a.clone();
+        // Two frames while Preferences is open (`reloaded = false`).
+        for _ in 0..2 {
+            let (merged, dropped) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+            assert_eq!(dropped, 0);
+            let need_write = stored != merged;
+            if need_write {
+                stored = merged.clone();
+            }
+            let reloaded = merged == without_a;
+            writer.record_after_merge(without_a.clone(), merged, need_write, reloaded);
+            assert_eq!(stored, with_a, "preset A stays in storage while Preferences is open");
+            assert_eq!(writer.written.as_deref(), Some(without_a.as_str()));
+        }
+        // Once Preferences closes, the merge reloads `A` and advances the baseline to match.
+        let (merged, _) = solidcraft_ui_egui::prefs::merge_concurrent_prefs_counted(writer.written.as_deref(), &without_a, Some(&stored));
+        assert_eq!(merged, with_a);
+        writer.record_after_merge(without_a, merged.clone(), stored != merged, true);
+        assert_eq!(writer.written.as_deref(), Some(with_a.as_str()));
     }
 
     /// Each font a drawing's text can ask for on the web is one index.html copies, from an asset

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/notched-cone-raised-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a cone with a notch in its rim, its top raised and a hole in the top, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

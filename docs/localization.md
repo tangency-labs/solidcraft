@@ -79,7 +79,9 @@ mass" row in Design properties. So the same words can appear in both cases, as a
 link or row beside it (New Design in the File menu, New design on the home screen). Two buttons
 on one page never differ only by case; give them different words.
 
-## English (UK)
+## English (US) and English (UK)
+
+The language lists show `en` as English (US), so nobody takes it for the UK one. Its id stays `en`.
 
 `en-GB.json` holds only the English messages whose spelling differs in UK English (Centre,
 Customise, Organisation, Licence, colours, …); every other message falls back to English. When an
@@ -111,6 +113,8 @@ each conditional label branches on (origin shown, bodies locked, bodies hidden) 
 are seen, and fails on any label the catalog has never seen. Unit symbols are left out of the
 sweep: `mm` is `mm` in every language, so they are not prose to translate. The sweep also asserts
 it keeps reaching a broad set of labels, so it cannot pass by finding nothing.
+`every_menu_label_in_the_code_is_in_the_english_catalog` reads the labels in the code too, for the rows
+of states the sweep does not open, such as a lost projection or a sketch pattern.
 
 `cargo xtask i18n` prints the same picture across every locale — which messages each one is
 missing and which command labels English cannot translate. `--check` turns it into a non-zero exit
@@ -226,6 +230,14 @@ kept, so the next visit tries again. The Korean subset covers the whole Hangul s
 Hangul jamo, so Korean text typed into a design renders as well. It carries no Hanja (CJK ideographs):
 a Korean interface fetches the Korean face alone, so Hanja in a design name is not drawn unless the
 Japanese face is fetched too, and the desktop falls back to the system Hangul font, which covers Hanja.
+
+Persian (`fa`, فارسی) uses طرح اولیه (Sketch), بدنه (Body), مؤلفه (Component),
+عملیات (timeline Feature), قید (Constraint), اندازه (Dimension), اکسترود (Extrude),
+گردکردن (Fillet) and پخ (Chamfer). The Browser panel is درخت مدل (model tree), not a web
+browser. Write logical Unicode Persian with Persian ی and ک; join the plural suffix ها
+with ZWNJ, and keep counted nouns singular after a number. Command IDs, file formats,
+units, shortcuts, placeholders and user-provided names stay unchanged. The interface uses
+the existing Arabic-script font and bidirectional-text path. Native-speaker review remains pending.
 
 ## Right-to-left text
 
