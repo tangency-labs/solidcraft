@@ -1303,6 +1303,34 @@ fn differing_and_unsaved<'a, 'b>(
 /// built), and the new pieces beside saved bodies that did not.
 type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
+/// The bodies of the design `doc`, built as `model`, that have another shape than `saved` has them
+/// with ([`shapes_other_than`]). `None` where the saved model can't be compared.
+pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Option<Vec<solidcraft_doc::kernel_stamp::Finding>> {
+    let reads = !saved.is_unchecked()
+        && saved.supports_wall_directions(doc)
+        && saved.supports_rib_draft(doc)
+        && saved.supports_rib_new_body(doc)
+        && saved.reads_own_distances(doc);
+    let state = reads.then(|| saved.final_state().ok()).flatten()?;
+    Some(shapes_other_than((&state, &saved.built_features()), model, doc))
+}
+
+/// The bodies of the design `doc`, built as `model`, that have another shape than in the state `was`,
+/// in which the features `built` built, that it no longer makes or that it makes besides: each with the
+/// feature that makes it and how it differs.
+pub(super) fn shapes_other_than(
+    (was, built): (&ModelState, &BTreeSet<u64>),
+    model: &solidcraft_doc::Model,
+    doc: &Document,
+) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+    let now = model.state();
+    let spent = all_used_up(doc, refused_ids(&model.results, built), was, &now);
+    let (changes, unsaved) = differing_and_unsaved(was, (model, &now), doc, built, &spent);
+    let finding = |body: &ModelBody, why: String| solidcraft_doc::kernel_stamp::Finding { feature: body.feature, name: body.name.clone(), why };
+    let changed = changes.into_iter().map(|(body, why, _)| finding(body, why.unwrap_or_default()));
+    changed.chain(unsaved.into_iter().map(|body| finding(body, "solidcore does not make it".to_owned()))).collect()
+}
+
 /// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step
 /// that now builds one piece more leaves the saved bodies as they were (#37589). They are listed
 /// for the step's first saved body only, without those `spent`.
@@ -1434,6 +1462,33 @@ pub(super) fn stored_sketches_differing(s: &Session) -> Vec<String> {
         }
     };
     s.doc.features.iter().filter_map(differs).collect()
+}
+
+/// What to say of the steps of a design just opened whose picked areas may be others than they were
+/// ([`Document::unsure_picks`]). Where the rebuild is compared with `saved`, the file's model, that says
+/// what came out differently, and only the steps that aren't built are named: they are in neither, and
+/// the design saved again says nothing more of them. A model too old to be read is compared with
+/// nothing. One message for the design, with every such step.
+pub(super) fn picks_to_check(s: &Session, saved: Option<&SavedModel>) -> Option<String> {
+    if s.doc.unsure_picks.is_empty() {
+        return None;
+    }
+    let compared = saved.is_some_and(|saved| is_compared(&s.doc, saved));
+    let built = |at: usize, f: &solidcraft_doc::Feature| !f.suppressed && s.doc.marker.is_none_or(|marker| at < marker);
+    let steps = s.doc.features.iter().enumerate().filter(|(at, f)| s.doc.unsure_picks.contains(&f.id) && !(compared && built(*at, f)));
+    let steps: Vec<&str> = steps.map(|(_, f)| f.name.as_str()).collect();
+    (!steps.is_empty()).then(|| solidcraft_doc::old_profile_places::PicksToCheck { steps, more: 0 }.message())
+}
+
+/// Whether [`keep_saved_model`] and [`Session::rebuilt_differently`] compare the bodies of `doc`'s rebuild
+/// with those of `saved`.
+fn is_compared(doc: &Document, saved: &SavedModel) -> bool {
+    !saved.is_unchecked()
+        && saved.supports_wall_directions(doc)
+        && saved.supports_rib_draft(doc)
+        && saved.supports_rib_new_body(doc)
+        && saved.reads_own_distances(doc)
+        && saved.final_state().is_ok()
 }
 
 /// The line for the sketch `name` the rebuild has otherwise than it was saved: `what`.
@@ -4112,6 +4167,12 @@ impl Session {
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.note_copied_bodies();
+        let clean = !self.document_differs();
+        super::old_sections::keep_faces(&mut self.doc, &mut self.model);
+        if clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]

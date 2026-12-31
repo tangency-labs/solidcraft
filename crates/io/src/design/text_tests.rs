@@ -58,6 +58,16 @@ fn a_json_design_prints_as_saved() {
     assert_eq!(design_text(older.as_bytes()), text, "the layout of builds before #626");
 }
 
+/// A `.json` design saved with a UTF-8 byte order mark prints the same text as without it.
+#[test]
+fn a_json_design_with_a_byte_order_mark_prints_as_json() {
+    let doc = design();
+    let saved = write_design(&doc).unwrap();
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&saved);
+    assert_eq!(design_text(&with_bom), design_text(&saved));
+}
+
 /// A container prints its `container.json` on one line and its design laid out, then one line per
 /// other part with the part's size and SHA-256, read back from the file here.
 #[test]
