@@ -263,6 +263,7 @@ fn reads_only(id: &str) -> bool {
                 | "plugin.tools"
                 | "doc.info"
                 | "inspect.section.curves"
+                | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
                 | "motion.load_case"
@@ -1482,6 +1483,8 @@ mod tests {
             "view.render_stage",
             "view.review",
             "view.right",
+            "view.roll_left",
+            "view.roll_right",
             "view.set_compass",
             "view.shots_strip",
             "view.spin",

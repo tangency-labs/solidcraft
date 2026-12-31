@@ -539,6 +539,10 @@ pub(crate) fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
+    // Point measurements default to the active analysis settings, even off the window thread.
+    if id == "inspect.value_at" {
+        copy.analysis = session.analysis;
+    }
     // It measures cut faces of the section on show.
     if id == "inspect.measure" {
         copy.cut_as(session);
@@ -1122,6 +1126,7 @@ fn evaluate_ahead_for(
     let reading = answers.clone().map(|answers| {
         let mut copy = session.scratch();
         copy.cut_as(session);
+        copy.analysis = session.analysis;
         copy.checkpoints_as(session, &reads);
         if let Ok(Some(level)) = crate::control::request_param_check(method, request) {
             copy.param_check = level;
@@ -2320,6 +2325,7 @@ impl SolveApp {
         let Ok(level) = crate::control::request_param_check(&req.method, &req.params) else { return Some(req) };
         let mut copy = self.session.scratch();
         copy.cut_as(&self.session);
+        copy.analysis = self.session.analysis;
         if let Some(level) = level {
             copy.param_check = level;
         }
@@ -4136,6 +4142,48 @@ mod tests {
         let next = rows[0]["next"].as_array().unwrap();
         assert_eq!(next.len(), 2, "the import and the hole: {next:?}");
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
+    }
+
+    #[test]
+    fn point_reads_keep_the_build_direction_on_a_worker() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"})).unwrap();
+        s.execute("inspect.overhang", &json!({"direction":[0,0,-1]})).unwrap();
+        let params = json!({"body":"Plate","at":[5,5,2],"values":["overhang"]});
+        let mut copy = copy_session_for_read(&s, "inspect.value_at", &params);
+        let r = copy.execute("inspect.value_at", &params).unwrap();
+        assert_eq!(r["overhang_deg"], 90.0);
+        assert_eq!(r["on_build_plate"], true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn point_reads_keep_the_build_direction_in_both_batch_workers() -> Result<(), Box<dyn std::error::Error>> {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.session.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Plate"}))?;
+        h.app.session.execute("inspect.overhang", &json!({"direction":[0,0,-1]}))?;
+        h.app.session.settle_feature_checks(true);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let read = json!({"command":"inspect.value_at","params":{"body":"Plate","at":[5,5,2],"values":["overhang"]}});
+        for discard in [false, true] {
+            let request = json!({"commands":[read],"rollback":true,"discard":discard});
+            let (left, reply) = offload(&mut h, &request);
+            assert!(left.is_none());
+            if discard {
+                assert_eq!(h.app.control_answering.len(), 1);
+                h.app.finish_control_answers_for_test()?;
+            } else {
+                worker_done(&mut h.app);
+                h.app.poll_control_jobs(&h.ctx);
+            }
+            let got = reply.try_recv()?;
+            let point = &got["result"]["results"][0];
+            assert_eq!(point["overhang_deg"], 90.0, "discard {discard}: {got}");
+            assert_eq!(point["on_build_plate"], true, "discard {discard}: {got}");
+        }
+        Ok(())
     }
 
     /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.

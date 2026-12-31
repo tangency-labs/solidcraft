@@ -107,6 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "split_folder?: folder path with `split_to_files` (default: the file's directory); ",
             "overwrite?: bool with `split_to_files` (default false: refuse when a target `.sc` already exists); ",
             "structure?: bool with `split_to_files` (default true: each linked assembly keeps its components, as component.insert_design with structure; false: each linked assembly is one component holding all its bodies); refused without `split_to_files`); ",
+            "unlocked?: bool for an imported assembly (default false: a rigid group holds its parts where the file has them; true: nothing holds them, as after component.unlock, so each can be moved at once; ignored for other files and with `split_to_files`); ",
             "reuse_import?: bool (STEP/IGES: reuse an unchanged import from the local saved-model cache, default true; false recomputes without reading or writing the cache; → import_reused: bool, content_sha256: exact source digest. A design whose file keeps no model this build takes: false rebuilds it without reading or writing the model this build kept for it); ",
             "history?: features|solids for a FreeCAD file (see file.insert_step); ",
             "reader?: solidcraft|cadmpeg for a STEP, IGES, FreeCAD or Rhino file (see file.insert_step); ",
@@ -2836,6 +2837,11 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if !solidcraft_io::is_mesh_path(path) && p.get("origin").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`origin` applies to 3MF, STL, OBJ and glTF files only"));
     }
+    let unlocked = match p.get("unlocked") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(unlocked)) => *unlocked,
+        _ => return Err(bad("doc.open", "`unlocked` must be a boolean")),
+    };
     let geometry = usd_geometry(p, path, "doc.open")?;
     if solidcraft_io::is_drawing_path(path) {
         return open_drawing_file(s, p, path);
@@ -2952,6 +2958,12 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // The design is the file: its component is the one being worked in.
         if let Some(c) = r["component"].as_u64() {
+            if unlocked {
+                import::release_contents(&mut fresh, c);
+                if let Some(reply) = r.as_object_mut() {
+                    reply.remove("rigid_members");
+                }
+            }
             fresh.active_component = c;
             fresh.active_occurrence_path = Some(fresh.doc.first_path(c));
         }
@@ -3084,12 +3096,18 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
+    // Which steps the file's model says enough of is asked of that model also where it is compared
+    // beside the window, or was before this build kept its own.
+    if !opened.doc.unsure_picks.is_empty() {
+        read_stale(&mut file.stale, &mut unread);
+    }
     let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
     // Without one, the sketches are compared with those the file stores; not before the rebuild, which
     // compares them itself.
     if saved.is_none() && !rebuild {
         linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
     }
+    linked.extend(super::open_saved_model::picks_to_check(&opened, file.stale.as_ref()));
     let (mut reply, as_saved) = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     if let Some(warning) = super::component_link::settle_old_links(s) {
         match reply.get_mut("warnings").and_then(Value::as_array_mut) {
@@ -3994,6 +4012,10 @@ fn write_design(
     if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
         return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
     }
+    // Nor is a drawing file kept beside the design, which the save writes too.
+    if !host_saving(s) {
+        super::drawing_file::check_writable(s, path)?;
+    }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
     let mut link_warning = None;
@@ -4664,8 +4686,12 @@ impl Session {
         // With a model of the older build in the file, the caller compares the two
         // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
         let moved = super::open_saved_model::stored_sketches_differing(&opened);
-        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
-            warnings.extend(moved);
+        if !moved.is_empty() || !opened.doc.unsure_picks.is_empty() {
+            let stale = solidcraft_io::read_stale_model(bytes);
+            warnings.extend(super::open_saved_model::picks_to_check(&opened, stale.as_ref()));
+            if stale.is_none_or(|model| model.is_unchecked()) {
+                warnings.extend(moved);
+            }
         }
         Ok((opened, warnings))
     }

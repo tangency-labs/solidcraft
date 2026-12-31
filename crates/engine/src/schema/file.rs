@@ -1917,6 +1917,11 @@ pub struct OpenParams {
     /// bodies. Refused without `split_to_files`.
     #[serde(default)]
     pub structure: Option<bool>,
+    /// For an imported assembly (a STEP, IGES, glTF file and the like): true leaves its parts free,
+    /// as `component.unlock` does, so each can be moved at once. Ignored for other files and with
+    /// `split_to_files`. Default: false: a rigid group holds them where the file has them.
+    #[serde(default)]
+    pub unlocked: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
     /// it without reading or writing the model this build kept for it. Default: true.
