@@ -7,7 +7,7 @@ use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{MeshGeom, Vec3Geom};
 
 use crate::Session;
 
@@ -307,6 +307,80 @@ fn a_piece_keeps_its_identity_when_the_cut_that_made_it_moves_or_shrinks() {
     // fails, asking for its face again, never guessed.
     run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
     assert_eq!(reselect(&s, "Raise").as_ref(), raise.face_names.first());
+}
+
+/// `Document::faces_used` says what the build did: the faces of the pieces it raised, by the middle of each
+/// face before the step, though the saved point lies on another piece now or on none.
+#[test]
+fn the_faces_a_step_used_are_those_its_names_find() {
+    let used = |s: &Session, name: &str| -> Vec<(usize, Vec3)> {
+        let (step, before) = (s.doc.find_feature(name).unwrap(), s.model.state_before(id(s, name)));
+        let used = s.doc.faces_used(&before, step).unwrap();
+        used.into_iter().map(|pick| (pick.pick, before.body(&pick.body).unwrap().body.face_centroid(pick.index).unwrap().unwrap().1)).collect()
+    };
+    let near = |got: Vec<(usize, Vec3)>, want: &[(usize, [f64; 3])]| {
+        let same = got.len() == want.len() && got.iter().zip(want).all(|((a, p), (b, [x, y, z]))| a == b && p.dist(Vec3::new(*x, *y, *z)) < 1e-6);
+        assert!(same, "{got:?}, not {want:?}");
+    };
+    let mut s = crate::session();
+    block(&mut s);
+    slot(&mut s, 5.0);
+    run(&mut s, "solid.offset_face", json!({"faces": [[27, 15, 10]], "distance": 2, "name": "Raise"}));
+    near(used(&s, "Raise"), &[(0, [32.5, 15.0, 10.0])]);
+    // The slot is from 28 to 38 now: the point is on the left piece, and the right one is raised.
+    change(&mut s, "slot_x", "28 mm");
+    assert!(solid_at(&s, [39.0, 15.0, 11.0]) && !solid_at(&s, [27.0, 15.0, 11.0]));
+    near(used(&s, "Raise"), &[(0, [39.0, 15.0, 10.0])]);
+    // With no slot no face is that piece: the step fails, and there is no face to tell.
+    run(&mut s, "timeline.suppress", json!({"feature": "Slot", "suppressed": true}));
+    assert!(s.doc.faces_used(&s.model.state_before(id(&s, "Raise")), s.doc.find_feature("Raise").unwrap()).is_err());
+
+    // Both pieces picked stand for the whole top: each pick has every piece.
+    let mut s = crate::session();
+    block(&mut s);
+    slot(&mut s, 5.0);
+    run(&mut s, "solid.offset_face", json!({"faces": [[5, 15, 10], [27, 15, 10]], "distance": 2, "name": "Raise"}));
+    assert!(solid_at(&s, [5.0, 15.0, 11.0]) && solid_at(&s, [27.0, 15.0, 11.0]));
+    let mut got = used(&s, "Raise");
+    got.sort_by(|a, b| (a.0, a.1.x).partial_cmp(&(b.0, b.1.x)).unwrap());
+    let (left, right) = ([7.5, 15.0, 10.0], [32.5, 15.0, 10.0]);
+    near(got, &[(0, left), (0, right), (1, left), (1, right)]);
+}
+
+/// `Document::edges_used` says which edges a Fillet rounded, though a saved point lies on another edge now;
+/// a pick whose edge is gone has none.
+#[test]
+fn the_edges_a_round_used_are_those_its_names_find() {
+    let mut s = crate::session();
+    block(&mut s);
+    slot(&mut s, 5.0);
+    let round = json!({"edges": [[27, 0, 10], [0, 15, 10]], "radius": 1, "name": "Round", "tangent_chain": false});
+    run(&mut s, "solid.fillet", round);
+    let used = |s: &Session| -> Vec<(usize, [f64; 2])> {
+        let (step, before) = (s.doc.find_feature("Round").unwrap(), s.model.state_before(id(s, "Round")));
+        let ends = |pick: solidcraft_doc::StepPick| {
+            let body = &before.body(&pick.body).unwrap().body;
+            let ends = body.topology().edge_vertices(pick.index).unwrap().map(|v| body.vertex_point(v as usize).unwrap());
+            assert!(ends.iter().all(|end| (end.z - 10.0).abs() < 1e-6), "{ends:?}");
+            let along = |p: &Vec3| if pick.pick == 0 { p.x } else { p.y };
+            (pick.pick, [along(&ends[0]).min(along(&ends[1])), along(&ends[0]).max(along(&ends[1]))])
+        };
+        s.doc.edges_used(&before, step).unwrap().into_iter().map(ends).collect()
+    };
+    let near = |got: Vec<(usize, [f64; 2])>, want: &[(usize, [f64; 2])]| {
+        let same =
+            got.len() == want.len() && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1[0] - w.1[0]).abs() + (g.1[1] - w.1[1]).abs() < 1e-6);
+        assert!(same, "{got:?}, not {want:?}");
+    };
+    near(used(&s), &[(0, [25.0, 40.0]), (1, [0.0, 30.0])]);
+    // The slot is from 28 to 38 now: the point is on the left piece's edge, and the right piece's is rounded.
+    change(&mut s, "slot_x", "28 mm");
+    assert_eq!(error(&s, "Round"), None);
+    assert!(!solid_at(&s, [39.0, 0.1, 9.9]) && solid_at(&s, [27.0, 0.1, 9.9]) && !solid_at(&s, [0.1, 15.0, 9.9]));
+    near(used(&s), &[(0, [38.0, 40.0]), (1, [0.0, 30.0])]);
+    // The slot takes the block's left end away: the edge there is gone, and the other pick still has its own.
+    change(&mut s, "slot_x", "-2 mm");
+    near(used(&s).into_iter().filter(|(pick, _)| *pick == 0).collect(), &[(0, [8.0, 40.0])]);
 }
 
 /// A face merged into another is not the face that was picked: the feature on it fails, asking

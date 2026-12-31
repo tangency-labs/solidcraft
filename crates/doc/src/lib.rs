@@ -410,6 +410,7 @@ pub use eval::sketch_line_plane;
 pub use eval::spline_start_at;
 pub use eval::state_in_frame;
 pub use eval::state_in_frame_at;
+pub use eval::step_picks::StepPick;
 pub use eval::suggested_thread;
 pub use eval::suggested_thread_in;
 pub use eval::swept_cable_body;

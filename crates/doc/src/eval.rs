@@ -35496,15 +35496,29 @@ fn thread_target_bodies<'a>(doc: &Document, st: &'a ModelState, kind: &FeatureKi
 /// it to be picked again), or when the frame the faces are looked up in cannot be made. A hole
 /// placed by length expressions is looked up where they evaluate in `vals`, not where it was made.
 fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+    Ok(named_faces(doc, vals, state, f)?.map(|found| (found.feature, found.notes)))
+}
+
+/// What the face names of a feature find.
+struct NamedFaces {
+    /// The feature with each point on its face.
+    feature: Feature,
+    notes: Vec<String>,
+    /// The faces found, by face point.
+    faces: Vec<step_picks::StepPick>,
+}
+
+/// [`with_named_face_points`], with the faces the names found.
+fn named_faces(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<NamedFaces>> {
     let mut copies = Vec::new();
     let mut found = crate::merged_side_names::retried(doc, state, f, &mut copies, |f| named_face_points(doc, vals, state, f))?;
-    if let Some((_, notes)) = &mut found {
-        notes.append(&mut copies);
+    if let Some(found) = &mut found {
+        found.notes.append(&mut copies);
     }
     Ok(found)
 }
 
-fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<(Feature, Vec<String>)>> {
+fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &ModelState, f: &Feature) -> Result<Option<NamedFaces>> {
     // The feature's stored face names resolve with its own plain marker: the incremental
     // evaluator and the replay both come through here outside `eval_feature`.
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
@@ -35520,6 +35534,7 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
     }
     let mut g = f.clone();
     let mut notes = Vec::new();
+    let mut faces: Vec<step_picks::StepPick> = Vec::new();
     // A hole's position is a place on its face, not a pick of the face: it follows
     // the face along the hole's axis and never slides sideways to the face's nearest
     // point when the face no longer reaches it.
@@ -35547,12 +35562,15 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
         let from = if k == 0 { placed.unwrap_or(*p) } else { *p };
         let scoped = slot_body_state(doc, &fst, &f.kind, f.component, k)?;
         let input: &ModelState = scoped.as_ref().unwrap_or(&fst);
+        let mut uses = |body: usize, face: usize| faces.extend(input.bodies.get(body).map(|b| step_picks::StepPick::new(k, b, face)));
         // Several picks name one face: its pieces are looked up once, for the first.
-        if follows_whole_faces && whole.iter().any(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
+        if follows_whole_faces && let Some((_, pieces)) = whole.iter().find(|(slot, _)| f.face_names.get(*slot) == Some(n)) {
+            pieces.iter().for_each(|&(body, face, _)| uses(body, face));
             whole.push((k, Vec::new()));
             continue;
         }
         if follows_whole_faces && let Some(pieces) = crate::name_lookup::whole_split_face_points(input, f.kind.face_body(), &f.face_names, n, from) {
+            pieces.iter().for_each(|&(body, face, _)| uses(body, face));
             whole.push((k, pieces));
             continue;
         }
@@ -35662,12 +35680,14 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
                     && !extent.pick_clamped
                     && let Some(q) = hit.exact_pick(input, *p) =>
             {
+                uses(hit.body, hit.face);
                 if let Some(note) = hit.note(n) {
                     notes.push(note);
                 }
                 *p = q;
             }
             Some(hit) => {
+                uses(hit.body, hit.face);
                 if let Some(note) = hit.note(n) {
                     notes.push(note);
                 }
@@ -35708,9 +35728,8 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
             // A deleted face is picked by its point as well. Where that finds no face either, nothing
             // is deleted: the feature asks for the face to be picked again (#14206).
             None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
-                if deleted_face_at_point(state, &f.kind, *p).is_none() {
-                    return Err(DocError::reselect(n.as_str()));
-                }
+                let Some((body, face)) = deleted_face_at_point(state, &f.kind, *p) else { return Err(DocError::reselect(n.as_str())) };
+                faces.extend(state.bodies.get(body).map(|b| step_picks::StepPick::new(k, b, face)));
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
             }
             None => return Err(DocError::reselect(n.as_str())),
@@ -35743,7 +35762,7 @@ fn named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state: &Mod
         *faces = picks;
         g.face_names = names;
     }
-    Ok(Some((g, notes)))
+    Ok(Some(NamedFaces { feature: g, notes, faces }))
 }
 
 #[derive(Clone)]
@@ -40873,6 +40892,8 @@ mod release;
 mod shaft_spline;
 #[path = "eval_solid_sweep.rs"]
 pub(crate) mod solid_sweep;
+#[path = "step_picks.rs"]
+pub mod step_picks;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
