@@ -297,6 +297,10 @@ impl Hanging {
                     Err(e) => return Err(e),
                 };
             let Some(missing) = missing else {
+                // (a boolean can lose a sliver whole: the end itself tells)
+                if !self.stands_on(on, size)? {
+                    return Ok(Tried::StillOpen);
+                }
                 continue;
             };
             if !is_missing(missing.volume(1e-6)?, size) {
@@ -327,18 +331,27 @@ impl Hanging {
         Ok(Tried::Joined(Box::new(joined)))
     }
 
-    /// Whether `made` has its material right under this end: all but a gap too small to count of the
-    /// boss's part under it, of volume `part`.
+    /// Whether `made` has the material right under this end that was there before: all but a gap too
+    /// small to count of the boss's part under it, of volume `part`.
     fn stands_on(&self, made: &Body, part: f64) -> Result<bool> {
         let ends = flats(made, &[self.on], Looks::Behind)?;
         let Some(end) = ends.iter().find(|end| end.is_at(self.on.at)) else {
             return Ok(false);
         };
-        end.stands_on(part, |points| {
-            made.classify_points(points)?
+        let inside = |body: &Body, points: &[[f64; 3]]| -> Result<Vec<bool>> {
+            body.classify_points(points)?
                 .into_iter()
                 .map(|class| Ok(class? == PointClass::Inside))
                 .collect()
+        };
+        end.stands_on(part, |points| {
+            let (now, then) = (inside(made, points)?, inside(&self.before, points)?);
+            // where the part had nothing before, nothing is missing
+            Ok(now
+                .into_iter()
+                .zip(then)
+                .map(|(now, then)| now || !then)
+                .collect())
         })
     }
 
