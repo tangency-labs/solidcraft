@@ -17964,6 +17964,43 @@ fn a_recess_inside_an_unfolded_bend_is_refused_whatever_the_bends_angle() {
     }
 }
 
+/// A recess inside a bend that folds back nearly whole is kept, and the cut says what Refold will
+/// lose of it. 0.5 x 6 and 1 deep, from 0.1 to 0.6 past the start of a bend of R 4, it takes 3 mm³ of
+/// the bend's outer face, which lies 6 - √(36 - x²) off the wall's, x² / 12 to within 1 %: folded it
+/// loses 6 (0.6³ - 0.1³) / 36 = 0.036. The same beside the bend's other edge. From the inner face the
+/// bend rises past the wall's, 4 - √(16 - x²) or 0.011 at x 0.3, and would close over a recess from
+/// 0.3 to 0.8 and leave a hollow: refused. So is one in the middle of a 15° bend of R 10, 2.88 wide,
+/// where neither wall runs on so far: 10 tan 7.5° = 1.317.
+#[test]
+fn a_recess_inside_an_unfolded_bend_that_folds_back_nearly_whole_is_kept() {
+    let below =
+        |x: f64, length: f64, deep: f64| json!({"corner": [x, 21, -20], "length": length, "width": 6, "height": 20.0 + deep, "operation": "cut"});
+    for degrees in [90.0, 120.0, 150.0_f64] {
+        let far = 100.0 + 5.0 * degrees.to_radians();
+        for x in [100.1, far - 0.6] {
+            let case = format!("{degrees}°, x {x}");
+            let (mut s, folded) = unfolded_beside_a_bend(2.0, 4.0, degrees);
+            let flat = exact_volume(&s);
+            let out = run(&mut s, "solid.box", below(x, 0.5, 1.0));
+            let said = "the recess Box1 made reaches into a bend: Refold will lose about 0.036 of its 3 mm³, where the bend turns away";
+            assert_eq!(out["warning"].as_str(), Some(said), "{case}");
+            assert!((flat - exact_volume(&s) - 3.0).abs() < 0.001, "{case}: the flat lost {}", flat - exact_volume(&s));
+            run(&mut s, "sheet.refold", json!({}));
+            let taken = folded - exact_volume(&s);
+            assert!((taken - (3.0 - 0.036)).abs() < 0.001, "{case}: folded it took {taken}");
+        }
+    }
+
+    let above = json!({"corner": [100.3, 21, 1], "length": 0.5, "width": 6, "height": 20, "operation": "cut"});
+    for (radius, degrees, cut) in [(4.0, 90.0, above.clone()), (4.0, 150.0, above), (10.0, 15.0, below(101.36, 0.15, 1.9))] {
+        let (mut s, _) = unfolded_beside_a_bend(2.0, radius, degrees);
+        let flat = exact_volume(&s);
+        let error = s.execute("solid.box", &cut).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("it reaches a bend or a seam"), "R {radius}, {degrees}°, {cut}: {error:?}");
+        assert!((exact_volume(&s) - flat).abs() < 0.001, "R {radius}, {degrees}°, {cut}: the sheet changed");
+    }
+}
+
 /// `sheet-recess-lost-in-a-bend-0.69.0.sc` is the 100 x 60 x 2 flange (R 10, K = 0.5) with a 60
 /// high edge flange folded 120°, unfolded, a Ø10 recess 1 deep cut in the middle of the bend,
 /// folded again and saved with its model by the 0.69.0 release (#37942). Without the recess the
