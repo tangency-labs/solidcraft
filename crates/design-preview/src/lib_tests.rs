@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, SeekFrom, Write};
 use std::path::PathBuf;
 
 use zip::write::SimpleFileOptions;
@@ -191,12 +191,12 @@ fn a_list_of_too_many_entries_is_refused_before_it_is_read() {
 /// A design with as many entries as the app writes at most is read; one more is refused.
 #[test]
 fn a_list_of_the_most_entries_is_read() {
-    let most = with_entries(usize::from(MAX_ENTRIES));
+    let most = with_entries(MAX_ENTRIES);
     assert!(read_from(&most).0);
     let mut archive = container(Cursor::new(most.as_slice())).unwrap();
-    assert_eq!(archive.len(), usize::from(MAX_ENTRIES));
+    assert_eq!(archive.len(), MAX_ENTRIES);
     assert_eq!(part(&mut archive, "cache/thumbnail.png", MAX_PICTURE), Some(png(240, 150)));
-    let one_more = with_entries(usize::from(MAX_ENTRIES) + 1);
+    let one_more = with_entries(MAX_ENTRIES + 1);
     let (taken, read) = read_from(&one_more);
     assert!(!taken && read < 100_000, "{read} bytes read");
 }

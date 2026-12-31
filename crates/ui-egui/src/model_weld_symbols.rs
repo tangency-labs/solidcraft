@@ -123,23 +123,33 @@ struct Tied {
     tie: Option<Tie>,
 }
 
-/// Where `record`'s joint is now between `parts`. Found again only when its settings or the parts
-/// it reads changed: each look copies a whole part in the kernel. A failure of the kernel is not
-/// kept: the next pass asks again.
-fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
+/// The tie kept for `record`, where its settings and the parts it reads are as they were found.
+fn kept_tie(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Option<Tie>> {
     let same = |t: &Tied| {
         t.settings == record.settings
             && t.parts.len() == parts.len()
             && t.parts.iter().zip(parts).all(|((name, body), (n, b))| name == n && body.solid_id() == b.solid_id())
     };
-    if let Some(tie) = TIES.with(|c| c.borrow().get(&record.id).filter(|t| same(t)).map(|t| t.tie)) {
+    TIES.with(|c| c.borrow().get(&record.id).filter(|t| same(t)).map(|t| t.tie))
+}
+
+/// Keep `tie`, found for `record` between `parts`.
+fn keep_tie(record: &WeldRecord, parts: &[(&str, &Body)], tie: Option<Tie>) {
+    let parts = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
+    TIES.with(|c| c.borrow_mut().insert(record.id, Tied { settings: record.settings.clone(), parts, tie }));
+}
+
+/// Where `record`'s joint is now between `parts`. Found again only when its settings or the parts
+/// it reads changed: each look copies a whole part in the kernel. A failure of the kernel is not
+/// kept: the next pass asks again.
+fn tie_of(record: &WeldRecord, parts: &[(&str, &Body)]) -> Option<Tie> {
+    if let Some(tie) = kept_tie(record, parts) {
         return tie;
     }
     #[cfg(test)]
     TIE_CALLS.with(|c| c.set(c.get() + 1));
     let Ok(tie) = weld_tie(&record.settings, parts) else { return None };
-    let parts = parts.iter().map(|(n, b)| ((*n).to_owned(), (*b).clone())).collect();
-    TIES.with(|c| c.borrow_mut().insert(record.id, Tied { settings: record.settings.clone(), parts, tie }));
+    keep_tie(record, parts, tie);
     tie
 }
 

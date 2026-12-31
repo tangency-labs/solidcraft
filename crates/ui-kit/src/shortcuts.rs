@@ -210,6 +210,7 @@ pub fn chord_label_for_platform(key: &str, mac: bool) -> String {
         .map(|part| match (mac, part) {
             (true, "Ctrl") if !control => "Cmd",
             (true, "Alt") => "Option",
+            (_, "Backslash") => "\\",
             (_, "OpenBracket") => "[",
             (_, "CloseBracket") => "]",
             _ => part,
@@ -246,6 +247,7 @@ mod tests {
     fn a_bracket_key_reads_as_its_character() {
         for mac in [false, true] {
             assert_eq!([chord_label_for_platform("OpenBracket", mac), chord_label_for_platform("CloseBracket", mac)], ["[", "]"]);
+            assert_eq!(chord_label_for_platform("Backslash", mac), "\\");
         }
         assert_eq!(chord_label_for_platform("Shift+CloseBracket", false), "Shift+]");
     }

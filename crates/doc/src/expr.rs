@@ -13,8 +13,12 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+pub mod scad;
 mod spread;
 pub use spread::Spread;
+
+/// What reading an expression gives.
+type Result2<T> = Result<T, DocError>;
 
 const MAX_LEN: usize = 4096;
 const MAX_DEPTH: usize = 64;
@@ -526,8 +530,8 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
     // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
-    // the bytes from the name to its `=` are left out.
-    let named = halved_definition(s).and_then(|_| {
+    // the bytes from the name to its `=` are left out. And one kept as a factor ([`sized_definition`]).
+    let named = halved_definition(s).or_else(|| sized_definition(s).map(|(name, rhs, _)| (name, rhs))).and_then(|_| {
         let open = s.len() - s.trim_start().len();
         let eq = s.get(open + 1..)?.find('=')? + open + 1;
         Some(open + 1..=eq)
@@ -900,7 +904,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() || halved_definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1098,6 +1102,35 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
     DESIGN_UNIT_SCALES.iter().all(|len| read(&out, *len).is_some_and(same)).then_some(out)
 }
 
+/// Length `s` with `unit` (`scale` mm) written after as few of its bare numbers as it takes for it to mean the
+/// same in every unit a design can be in, whatever its parameters are ([`eval_with_units_given`]): `max(w, 1)`
+/// as `max(w, 1 in)`, `w + 2 * 3` as `w + 2 in * 3`. `None` when no choice of them does (`w % n`), and for
+/// more than six bare numbers, as every choice is tried.
+pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let has_unit = |i: usize| matches!(spans.get(i + 1), Some((Tok::Id(id), ..)) if unit_info(id).is_some());
+    let bare: Vec<usize> = spans.iter().enumerate().filter(|(i, (t, ..))| matches!(t, Tok::Num(_)) && !has_unit(*i)).map(|(_, x)| x.2).collect();
+    if bare.len() > 6 {
+        return None;
+    }
+    let read = Defaults { len: scale, area: scale * scale, vol: scale * scale * scale, ..Defaults::default() };
+    let was = eval_with_defaults(s, lookup, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok()?;
+    let mut choices: Vec<u32> = (1..1 << bare.len()).collect();
+    choices.sort_by_key(|choice| choice.count_ones());
+    choices.into_iter().find_map(|choice| {
+        let (mut out, mut last) = (String::with_capacity(s.len() + 24), 0);
+        for (_, end) in bare.iter().enumerate().filter(|(i, _)| (choice >> i) & 1 == 1) {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+        }
+        out.push_str(s.get(last..)?);
+        let now = eval_with_units_given(&out, lookup).filter(|v| v.kind() == Some(Kind::Length))?.v;
+        ((now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+    })
+}
+
 /// Is `s` shaped like a parameter name: a letter or `_`, then letters, digits and `_`? The shape
 /// only; whether the name is free or reserved is `Document::param_name_problem`'s business.
 pub(crate) fn is_name_shaped(s: &str) -> bool {
@@ -1166,7 +1199,23 @@ pub fn diametral_taper_ratio(expression: &str) -> Option<String> {
 /// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
 /// is then kept as `(name) / 2`. `None` for anything else.
 pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
-    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    definition_inside(s.trim().strip_prefix('(')?.strip_suffix(") / 2")?)
+}
+
+/// A size typed as a definition and kept as the factor that reaches it from a size in mm,
+/// `(name = expression) / (40 mm)`, as a Scale to a size keeps it: the definition's name and
+/// expression, and the size in mm as written. The expression has its units written out. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / (40 mm)`,
+/// and is then kept as `(name) / (40 mm)`. `None` for anything else.
+pub fn sized_definition(s: &str) -> Option<(&str, &str, &str)> {
+    let (inner, over) = s.trim().strip_prefix('(')?.strip_suffix(" mm)")?.rsplit_once(") / (")?;
+    over.parse::<f64>().ok()?;
+    let (name, rhs) = definition_inside(inner)?;
+    Some((name, rhs, over))
+}
+
+/// The definition `inner` is, as [`definition`] gives it, where every parenthesis in it closes.
+fn definition_inside(inner: &str) -> Option<(&str, &str)> {
     // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
     // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
     // reads as ASCII ones (`ascii_form`), so they count here too.
@@ -2211,6 +2260,34 @@ mod tests {
         }
     }
 
+    /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
+    /// no place makes it mean the same in every unit.
+    #[test]
+    fn a_unit_is_written_on_the_bare_numbers_that_are_lengths() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "n" => Ok(Value::num(3.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for (e, want) in [
+            ("max(w, 1)", Some("max(w, 1 in)")),
+            ("w + 2*3", Some("w + 2 in*3")),
+            ("w*2+1/2", Some("w*2+1 in/2")),
+            ("w + 1/4/2", Some("w + 1 in/4/2")),
+            ("if(gt(w, 1), w, 2)", Some("if(gt(w, 1 in), w, 2 in)")),
+            ("if(gt(n, 2), 4, w)", Some("if(gt(n, 2), 4 in, w)")),
+            ("max(w, 3 mm) + 1", Some("max(w, 3 mm) + 1 in")),
+            ("w + n", None),
+            ("round(w)", None),
+            ("sqrt(w * w + 1)", None),
+            ("w * w + 1", None),
+            ("(1/4)", Some("(1 in/4)")),
+            ("w + 1*1*1*1*1*1*1", None),
+        ] {
+            assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &look).as_deref(), want, "{e}");
+        }
+    }
+
     /// `Kind::ALL` lists every kind once: a new kind fails to build in this match, which counts
     /// them, so it can't be left out of `ALL` (where `of_dims` would never find it).
     #[test]
@@ -3180,6 +3257,14 @@ mod tests {
         assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
         assert_eq!(references("(D = a * 2) / 2"), ["a"]);
         assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        // A size kept as a factor, with its units written out: 100 mm over 40 mm is 2.5.
+        let factor = |s: &str| eval_with(s, &look).and_then(|v| v.to_kind(Kind::Unitless));
+        assert_eq!(factor("(D = 100 mm) / (40 mm)").ok(), Some(2.5));
+        assert_eq!(sized_definition("(D = (a + 4) * 1 mm) / (40 mm)"), Some(("D", "(a + 4) * 1 mm", "40")));
+        assert_eq!(references("(D = a * 2) / (40 mm)"), ["a"]);
+        for bad in ["(D = 100 mm) / (a mm)", "(D = 100 mm) / (40 in)", "(D = 1) + (2 mm) / (40 mm)", "(2 = 8 mm) / (40 mm)"] {
+            assert!(sized_definition(bad).is_none() && factor(bad).is_err(), "{bad}");
+        }
         for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
             assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }
