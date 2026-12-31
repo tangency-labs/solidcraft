@@ -587,7 +587,7 @@ pub(crate) fn step_params(cmd: &str, v: Option<&Value>) -> Result<Vec<Param>> {
 fn export_script(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.export_script";
     let state = s.model.state();
-    let (commands, omitted) = script_steps(&s.doc, &|body| state.body(body).is_some(), s.path.as_deref())?;
+    let (commands, omitted) = script_steps(&s.doc, &s.visibility.placement_orders, &|body| state.body(body).is_some(), s.path.as_deref())?;
     let steps = commands.len();
     let script = Script {
         about: ScriptAbout {
@@ -647,7 +647,13 @@ fn not_supported(what: &str) -> EngineError {
 /// The steps that rebuild `doc` on an empty design, and what they leave out. `has_body` says
 /// whether the design has a body of that name now, for the columns of the configuration table,
 /// and `own` is the design's own file, for the paths of linked designs.
-pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own: Option<&str>) -> Result<(Vec<Value>, Vec<String>)> {
+/// An open design keeps its Browser sort choices in the session until save.
+pub(crate) fn script_steps(
+    doc: &Document,
+    live_orders: &solidcraft_doc::placement_order::Orders,
+    has_body: &dyn Fn(&str) -> bool,
+    own: Option<&str>,
+) -> Result<(Vec<Value>, Vec<String>)> {
     if doc.components.iter().any(|c| c.parent != 0) {
         return Err(not_supported("nested components"));
     }
@@ -669,7 +675,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
             gid = parent;
         }
     }
-    timeline_steps(doc, has_body, own, &required_ns, true)
+    timeline_steps(doc, live_orders, has_body, own, &required_ns, true)
 }
 
 // A new field must be reviewed here (#39404). "handled" includes fields used by
@@ -696,7 +702,7 @@ script_fields! {
     ],
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
-        browser_groups, browser_order, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
+        browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
@@ -704,7 +710,7 @@ script_fields! {
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, kept_faces, joins_saved_as_one, body_name_log,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, threads_as_symbols, kept_faces, joins_saved_as_one, body_name_log,
         param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
@@ -735,13 +741,14 @@ script_fields! {
 }
 script_fields! {
     solidcraft_doc::joints::Joint,
-    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint],
+    handled: [id, name, kind, a, b, values, limits, flip, offset, offset_xy, angle, suppressed, exprs, constraint, reverse],
     reported: [captured, dynamics],
     other: [base_values, base_exprs, starts_at, center_faces],
 }
 
 fn timeline_steps(
     doc: &Document,
+    live_orders: &solidcraft_doc::placement_order::Orders,
     has_body: &dyn Fn(&str) -> bool,
     own: Option<&str>,
     required_ns: &BTreeSet<u64>,
@@ -762,7 +769,10 @@ fn timeline_steps(
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.cable_routes.is_empty(), "cable routes (route.create)"),
-        (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
+        (
+            doc.browser_groups.is_empty() && doc.browser_order.is_empty() && doc.placement_orders.is_empty() && live_orders.is_empty(),
+            "Browser folders and order",
+        ),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
         (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
@@ -1036,7 +1046,7 @@ fn timeline_steps(
                 staged.rename_param(name, &alias)?;
                 restore.push(step("parameters.rename", json!({"name":alias,"new_name":name})));
             }
-            let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
+            let (mut steps, omissions) = timeline_steps(&staged, live_orders, has_body, own, required_ns, false)?;
             steps.extend(restore);
             return Ok((steps, omissions));
         }
@@ -1388,6 +1398,9 @@ fn timeline_steps(
         }
         if j.flip {
             o.insert("flip".into(), json!(true));
+        }
+        if j.turns_back() {
+            o.insert("reverse".into(), json!(true));
         }
         // The offset and the rest angle travel as they are stored, zero
         // included: a value left out would be re-inferred at creation from
