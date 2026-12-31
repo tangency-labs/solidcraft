@@ -14894,7 +14894,7 @@ mod tests {
             (5.0, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 28.0 / 2.0 * 40.0 - 44.0),
             (6.5, 10.3, Some([18.0, 42.0, -1.0, 1.0]), 22.0 / 2.0 * 40.0 - 44.0),
         ] {
-            let mut s = sheet_before_a_ribbed_wall(start, middle, rib.as_ref().map_or(&[][..], std::slice::from_ref));
+            let mut s = sheet_before_a_ribbed_wall(start, middle, rib.as_slice());
             run(&mut s, "surface.extend", natural(middle));
             let got = area(&s, "P");
             assert!((got - want).abs() < 1e-3, "from {start}, end through {middle}, rib {rib:?}: {got} vs {want}");
