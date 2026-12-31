@@ -93,6 +93,19 @@ fn a_face_shows_its_area_and_perimeter() {
     assert_eq!(readout(&mut h), vec![row("Area", crate::prefs::show_mm(&h.app, 200.0, 2)), row("Perimeter", crate::prefs::show_mm(&h.app, 60.0, 1))]);
 }
 
+/// A pin's flat end says its size before its area and perimeter (#37720).
+#[test]
+fn a_flat_round_end_shows_its_diameter_and_radius() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10})).unwrap();
+    h.frames(2);
+    h.app.session.selection = vec![face_at_height(&h, 10.0)];
+    let mm = |v: f64, power| crate::prefs::show_mm(&h.app, v, power);
+    let tau = std::f64::consts::TAU;
+    let want = vec![row("⌀", mm(10.0, 1)), row("R", mm(5.0, 1)), row("Area", mm(12.5 * tau, 2)), row("Perimeter", mm(5.0 * tau, 1))];
+    assert_eq!(readout(&mut h), want);
+}
+
 #[test]
 fn a_sketch_line_shows_its_length() {
     let mut h = harness();
@@ -176,6 +189,18 @@ fn several_edges_show_their_count_and_total_length() {
     let mut h = block();
     h.app.session.selection = [[5.0, 0.0, 0.0], [5.0, 20.0, 0.0], [5.0, 0.0, 30.0]].map(|[x, y, z]| edge(&h, Vec3::new(x, y, z))).to_vec();
     assert_eq!(readout(&mut h), vec![row("3 edges", crate::prefs::show_mm(&h.app, 30.0, 1))]);
+}
+
+#[test]
+fn a_missing_curve_never_gives_a_partial_length_total() {
+    let mut h = harness();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[30,0],[30,40]]})).unwrap();
+    let curves = ["l1", "l2", "missing"].map(|id| Sel::SketchCurve { id: id.into(), sketch: None });
+    let total = crate::quick_measure::length_total(&h.app.session, &curves[..2]).unwrap();
+    assert_eq!(total["count"], 2);
+    assert_eq!(total["total_length_mm"], 70.0);
+    assert!(crate::quick_measure::length_total(&h.app.session, &curves).is_none());
 }
 
 /// Edges that close a flat loop show the area inside as well, in any order (#37717).

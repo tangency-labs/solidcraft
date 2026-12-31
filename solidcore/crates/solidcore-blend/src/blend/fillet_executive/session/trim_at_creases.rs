@@ -13,9 +13,9 @@
 //! | `open_setback_springs` (private)    | `TrimAtCreases`' open setback corners' spring curves and hole edges (ef57570) |
 //!
 //! Deviations:
-//! - **Bounded planar openings.** The planar walls around a convex polygonal opening
-//!   continue together: their outward half-spaces intersect in its void. Every wall
-//!   splits the sheet, also where only the floor and roof cross a contact rail.
+//! - **Openings with leaning walls.** The planar walls around a convex polygonal opening
+//!   continue together where one of them leans: their outward half-spaces intersect in its
+//!   void. Every wall splits the sheet, also one that no contact rail crosses.
 //! - **Bounded sheets before sewing.** Open ends are cut and capped before the first
 //!   stitch, so independent sheets never sew their coincident continuations together.
 //! - **The sheet leaves the session.** As in the removed `subtract_removal_region`, the
@@ -73,7 +73,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
-use super::end_under_a_ceiling::ceiling_over_an_end;
 use super::law_corners::RoundBody;
 use super::{invalid, FilletBody, FilletExecutive, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_cliff_overflow::{
@@ -91,7 +90,7 @@ use crate::blend::fillet_overflow::{
     make_extension_face, plane_of, shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension,
     Rail,
 };
-use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
+use crate::blend::fillet_solver::p1::{test_manifold_tangent_rollover, FilletSurfaceGeneratorType};
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::line::Line;
@@ -102,6 +101,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+use crate::intersect::api_intersectors::intersect_faces_read_only;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, BIG_DOUBLE};
@@ -154,12 +154,17 @@ impl CliffOpening {
 /// half-space, with at least one strictly inside it: this proves the polygon is convex
 /// and the normals point into its hole, rather than out of a boss. Endpoints certify the
 /// whole straight boundary. Other boundaries retain their individual cliff construction.
+///
+/// So do walls that all stand square on the support: a round's ends over such an opening stand
+/// upright either way. Only where a wall leans, by more than `tol` over `reach` (the sheet's
+/// size), does the round have to follow walls its contact rail never crosses.
 fn cliff_opening(
     k: &Kernel,
     target: &Brep,
     rim: EdgeId,
     wall: FaceId,
     tol: f64,
+    reach: f64,
 ) -> Result<Option<CliffOpening>> {
     let faces = edge::faces(target, rim, None)?;
     let support = match faces.as_slice() {
@@ -170,9 +175,9 @@ fn cliff_opening(
     let Some(surface) = face::p2::surface(target, support)? else {
         return Ok(None);
     };
-    if plane_of(k, surface)?.is_none() {
+    let Some((_, normal)) = plane_of(k, surface)? else {
         return Ok(None);
-    }
+    };
     let loops = crate::query::api_queries::face_get_boundary_loops(target, support)?;
     let mut edges = loops.edges.into_iter();
     for count in loops.edge_counts {
@@ -218,62 +223,16 @@ fn cliff_opening(
                 return Ok(None);
             }
         }
+        let leans = |wall: &ContinuedWall| {
+            matches!(wall, ContinuedWall::Plane { outward, .. }
+                if outward.dot(normal).abs() * reach > tol)
+        };
+        if !walls.iter().any(|(_, _, wall)| leans(wall)) {
+            return Ok(None);
+        }
         return Ok(Some(CliffOpening { walls }));
     }
     Ok(None)
-}
-
-/// The bounded planar openings of `target`, using the same convex-loop proof as the trim.
-/// Zero tolerance here admits no vertex on the material side of an opening wall.
-/// The planes face into the void; all of them, including both ends, bound one opening.
-pub(in crate::blend) fn planar_openings(
-    k: &Kernel,
-    target: &Brep,
-) -> Result<Vec<crate::blend::fill_to_mitre::Opening>> {
-    let mut found = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &rim in target.edge_list() {
-        k.check_cancelled(OP)?;
-        if seen.contains(&rim) {
-            continue;
-        }
-        for wall in edge::faces(target, rim, None)? {
-            let Some(opening) = cliff_opening(k, target, rim, wall, 0.0)? else {
-                continue;
-            };
-            // The trim also accepts surfaces recognized planar within its tolerance. A
-            // containment certificate requires actual planes and actual straight rims.
-            let Some(support) = crate::blend::fill_past_flat::across(target, rim, wall)? else {
-                continue;
-            };
-            let mut exact = matches!(
-                face::p2::surface(target, support)?.map(Surface::kind),
-                Some(SurfaceKind::Plane(_))
-            );
-            for &(e, f, _) in &opening.walls {
-                exact &= matches!(
-                    edge::curve(target, e)?.map(Curve::kind),
-                    Some(CurveKind::Line(_))
-                ) && matches!(
-                    face::p2::surface(target, f)?.map(Surface::kind),
-                    Some(SurfaceKind::Plane(_))
-                );
-            }
-            if !exact {
-                continue;
-            }
-            let mut planes = Vec::new();
-            for (_, _, geom) in &opening.walls {
-                if let ContinuedWall::Plane { origin, outward } = geom {
-                    planes.push([*origin, *outward]);
-                }
-            }
-            seen.extend(opening.walls.iter().map(|&(edge, _, _)| edge));
-            found.push(crate::blend::fill_to_mitre::Opening { walls: planes });
-            break;
-        }
-    }
-    Ok(found)
 }
 
 /// Whether a face of `gone` (faces of `target` the trim takes off) reaches past the box round
@@ -787,6 +746,50 @@ fn meets_across_at_rail(
     }
     let [a, b] = normals;
     Ok(a.cross(b).length() > tangency_tol)
+}
+
+/// Whether the round `s` of `sheet` (its boundary edges `edges`) rolls along the cylinder or cone
+/// that target face `f` lies on, with a rail that may run past the face's end: a boundary edge of
+/// `s` lies on that wall continued, within `tol`, and the two touch there, their normals at the
+/// edge's middle within `tangency_tol` (radians), at every such edge. For a round rolled by one ball
+/// ([`FilletSession::rolled_by_one_ball`], which the caller asks) each section is then an arc of
+/// that ball, which touches the wall at one point, on the rail, so the round has no crossing with
+/// the wall. `false` for a wall of another kind.
+fn rolls_along_wall_past_its_end(
+    k: &Kernel,
+    sheet: &Brep,
+    s: FaceId,
+    edges: &[EdgeId],
+    target: &Brep,
+    f: FaceId,
+    tangency_tol: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some(wall @ ContinuedWall::Cone { .. }) = ContinuedWall::of(k, target, f)? else {
+        return Ok(false);
+    };
+    let surface =
+        face::p2::surface(sheet, s)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    let domain = face::p2::uv_domain(sheet, s)?;
+    let mut touches = false;
+    for &e in edges {
+        if !edge::is_lamina(sheet, e)? || !edge_on_continued_wall(k, sheet, e, &wall, tol)? {
+            continue;
+        }
+        let curve = edge_curve(k, sheet, e)?;
+        let p = curve.evaluate_point(k, edge::interval(sheet, e)?.evaluate(0.5))?;
+        let dropped =
+            surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        let Some(normal) = wall.outward_normal(p).filter(|_| dropped.success) else {
+            return Ok(false);
+        };
+        let round = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
+        if round.cross(normal).length() > tangency_tol {
+            return Ok(false);
+        }
+        touches = true;
+    }
+    Ok(touches)
 }
 
 /// Whether the crease piece `crease` never enters sheet face `s`: the face's classification of it
@@ -2121,7 +2124,7 @@ impl SolutionObject for CapSectionOperand {
 }
 
 /// Unit tangent of `e` leaving vertex `v`, or `None` if the curve is missing or degenerate.
-pub(super) fn edge_unit_dir_leaving(
+fn edge_unit_dir_leaving(
     k: &Kernel,
     b: &Brep,
     e: EdgeId,
@@ -2154,7 +2157,7 @@ pub(super) fn edge_unit_dir_leaving(
 /// Crossing of `curve` with the plane `(plane_origin, plane_unit_normal)` nearest `anchor`,
 /// or `None` if they do not meet.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn curve_plane_crossing(
+fn curve_plane_crossing(
     k: &Kernel,
     curve: &Curve,
     plane: &Surface,
@@ -2925,7 +2928,7 @@ impl SessionObjects<'_> {
             let mut section_ends: Vec<(SectionEnd, bool)> = Vec::new();
             // each section end's solver, whose round it ends (#2314)
             let mut section_solvers: Vec<FilletObject> = Vec::new();
-            for (index, end) in open_ends.iter().enumerate() {
+            for end in &open_ends {
                 let FilletObject::Solver(id) = end.solver else {
                     return Err(invalid("open end solver is not a solver"));
                 };
@@ -2973,26 +2976,6 @@ impl SessionObjects<'_> {
                     let several = executive.took_concave_overflow_trim && !executive.roll_over_pass;
                     let fit_tol = smos_min(solver_tol, self.target.tolerance()) * SECTION_FIT;
                     let on_tol = 10.0 * approx.iter().fold(0.0, |tol, &a| smos_max(tol, a));
-                    // not the fork's (#42145): a face that looks back at the end stops the blend
-                    // before the end face continued does. A search that fails is one that finds none: such
-                    // an end is cut by its end face, as before, and a blend that builds that way still
-                    // does
-                    let ceiling = match ceiling_over_an_end(
-                        k,
-                        &mut *self.target,
-                        fil_edge,
-                        v,
-                        end_face,
-                        &sheet,
-                        &sheet_faces,
-                        solver_tol,
-                    ) {
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        found => found.ok().flatten(),
-                    };
-                    if let Some(noted) = executive.open_ends.get_mut(index) {
-                        noted.ceiling = ceiling.map(|c| c.face);
-                    }
                     // an end this cannot tell, or cannot cap, is cut by its end face as before
                     let narrow_cap = match narrow_end_cap_section(
                         k,
@@ -3007,7 +2990,6 @@ impl SessionObjects<'_> {
                         tangency_tol,
                     ) {
                         Err(e) if e.is_cancelled() => return Err(e),
-                        _ if ceiling.is_some() => None,
                         Ok(Some(cap))
                             if cap_section_closes(
                                 k,
@@ -3025,10 +3007,7 @@ impl SessionObjects<'_> {
                         }
                         _ => None,
                     };
-                    if let Some(ceiling) = ceiling {
-                        cut_vertex_point = ceiling.at;
-                        Surface::from(Plane::from_normal(ceiling.at, ceiling.away))
-                    } else if let Some(cap) = narrow_cap {
+                    if let Some(cap) = narrow_cap {
                         section_ends.push((cap, false));
                         section_solvers.push(end.solver);
                         cut_vertex_point = cap.at;
@@ -3044,17 +3023,49 @@ impl SessionObjects<'_> {
                         } else {
                             // not the fork's: an end face that is not planar but continues as
                             // itself (a cylinder, cone, sphere or torus) cuts the fillet by its
-                            // surface continued past the fillet's corners, a cone as deep as
-                            // they lie
-                            let mut corners = Vec::new();
+                            // surface continued past the fillet's corners at this end, a cone as
+                            // deep as they lie (not the opposite end of the edge, whose corners
+                            // can pull a partial surface of revolution backwards across its
+                            // tangent edge into the fillet's middle, #34106)
+                            let mut all_corners = Vec::new();
                             for &f in &sheet_faces {
-                                for v in face::p4::vertices(&sheet, f, None, false, None)? {
-                                    corners.push(vertex::point(&sheet, v)?);
+                                for fv in face::p4::vertices(&sheet, f, None, false, None)? {
+                                    all_corners.push(vertex::point(&sheet, fv)?);
                                 }
                             }
-                            corners.extend(cone_at_heights_of(k, target, end_face, &corners)?);
-                            let surface =
-                                continued_surface(k, target, end_face, &corners, solver_tol)?;
+                            let other_vertex_point = edge::other_vertex(target, fil_edge, Some(v))?
+                                .filter(|&w| w != v)
+                                .map(|w| vertex::point(target, w))
+                                .transpose()?;
+                            let corners = end_continuation_corners(
+                                &all_corners,
+                                vertex::point(target, v)?,
+                                other_vertex_point,
+                            );
+                            let continue_to = |corners: &[Point3]| {
+                                let mut deep = corners.to_vec();
+                                deep.extend(cone_at_heights_of(k, target, end_face, corners)?);
+                                continued_surface(k, target, end_face, &deep, solver_tol)
+                            };
+                            let base_dom = surface.natural_uv_domain_with_nurb(k)?;
+                            let partial_rot = partial_revolution_rot_dir(surface);
+                            let surface = continue_to(&corners)?;
+                            let rot_grew = match partial_rot {
+                                Some(rot) => {
+                                    let cont_dom =
+                                        surface.surface.natural_uv_domain_with_nurb(k)?;
+                                    domain_grew_along(base_dom, cont_dom, rot)
+                                }
+                                None => false,
+                            };
+                            // If even the near-end corners extend a partial surface of revolution
+                            // past its angular span, fall back to main's all-corners continuation
+                            // rather than introducing a new refusal.
+                            let surface = if rot_grew && corners.len() != all_corners.len() {
+                                continue_to(&all_corners)?
+                            } else {
+                                surface
+                            };
                             continued = surface.exact;
                             surface.surface
                         }
@@ -3707,6 +3718,23 @@ impl FilletSession<'_> {
         trimmed
     }
 
+    /// Whether the round of `solver` is rolled by one ball: circular sections of one radius on both
+    /// faces, the same all along. A round of changing or two radii, a curvature-continuous or conic
+    /// one and a chamfer are not.
+    fn rolled_by_one_ball(&self, solver: Option<&FilletObject>) -> Result<bool> {
+        let Some(&FilletObject::Solver(id)) = solver else {
+            return Ok(false);
+        };
+        let solver = self.objects.solver(id)?;
+        let circular = solver.base().fillet_surface_generator().is_some_and(|g| {
+            g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+        });
+        Ok(circular
+            && solver
+                .constant_offsets()?
+                .is_some_and(|[a, b]| a.abs() == b.abs()))
+    }
+
     /// The two creases that touch at the seam of a closed strip end on different
     /// parameter sides. Cut it at an interior section first so the following
     /// face splits retain both arcs of the closed contact rail at the seam.
@@ -3926,6 +3954,7 @@ impl FilletSession<'_> {
             let mut sheet_box =
                 crate::query::face::p1::calculate_bounding_box(k, &sheet, s, false)?;
             sheet_box.expand_absolute(on_tol);
+            let reach = (sheet_box.max - sheet_box.min).length();
             let sheet_edges = face::p4::edges(&sheet, s, None, false, None)?;
             let mut cliffs: BTreeMap<FaceId, Option<ContinuedWall>> = BTreeMap::new();
             let mut openings: Vec<CliffOpening> = Vec::new();
@@ -3945,7 +3974,7 @@ impl FilletSession<'_> {
                     continue;
                 };
                 for &(rim, wall) in crossings {
-                    // Opposite rims of one opening bound one void. Split at *every* wall,
+                    // Opposite rims of a leaning opening bound one void. Split at *every* wall,
                     // including sides the contact rail never crosses, before classifying
                     // pieces against that void. Treating the roof as an independent cliff
                     // deletes the valid round below the floor (and conversely above it).
@@ -3962,7 +3991,9 @@ impl FilletSession<'_> {
                         }
                         continue;
                     }
-                    if let Some(opening) = cliff_opening(k, self.objects.target, rim, wall, tol)? {
+                    if let Some(opening) =
+                        cliff_opening(k, self.objects.target, rim, wall, tol, reach)?
+                    {
                         for &(edge, face, geom) in &opening.walls {
                             continued_walls.entry(face).or_default().insert(edge);
                             continued_wall_geoms.insert(face, geom);
@@ -4097,6 +4128,30 @@ impl FilletSession<'_> {
                     && !is_obstacle
                     && (bx.are_disjoint(&sheet_box, on_tol)
                         || (held.contains(&f) && !held_across.contains(&f)))
+                {
+                    continue;
+                }
+                // Not the fork's (#42128): a round whose rail runs past the end of the round wall
+                // it rolls on still only touches that wall, so it has no crease there. The rail
+                // is not on the face's own surface, which ends with the wall, so the face is not
+                // among the `held` ones; the search for creases then follows the touch line again
+                // from each of its start points, hundreds of times, to drop it each time.
+                if !continues
+                    && !is_obstacle
+                    && round_of.contains_key(&s)
+                    && rolled_on.contains(&f)
+                    && !supports.contains(&f)
+                    && self.rolled_by_one_ball(round_of.get(&s).and_then(|&i| solvers.get(i)))?
+                    && rolls_along_wall_past_its_end(
+                        k,
+                        &sheet,
+                        s,
+                        &sheet_edges,
+                        self.objects.target,
+                        f,
+                        face_tangency,
+                        tol,
+                    )?
                 {
                     continue;
                 }
@@ -4455,6 +4510,18 @@ impl FilletSession<'_> {
             }
         }
 
+        // Not the fork's (solidcore#3497): a blend that runs on past an End on more than one end
+        // face can reach another beyond it, where no corner joins the two
+        if !self.executive.merged_ends_overflow.is_empty()
+            && blends_reach_each_other(k, &sheet, &piece_round, on_tol)?
+        {
+            return refuse_no_room(
+                note,
+                NoRoomReason::OverflowWithGlobalMerge,
+                "Fillet Error: two blends that run on past their ends reach each other (not supported together)",
+            );
+        }
+
         // the support faces continued to the kept rails that run past them into the
         // material
         let sheet_edges = crate::topology::brep::p1::edges(&sheet, None)?;
@@ -4533,18 +4600,11 @@ impl FilletSession<'_> {
                 }
             }
             let mut own: Vec<FaceId> = Vec::new();
-            let mut ceilings: Vec<FaceId> = Vec::new();
             for s in edge::faces(&sheet, e, None)? {
                 let round = piece_round.get(&s).or_else(|| round_of.get(&s));
                 if let Some(&be) = round.and_then(|&i| blended_edges.get(i)) {
                     own.extend(edge::faces(self.objects.target, be, None)?);
                 }
-                let solver = round.and_then(|&i| solvers.get(i));
-                let ends = self.executive.open_ends.iter();
-                ceilings.extend(
-                    ends.filter(|end| Some(&end.solver) == solver)
-                        .filter_map(|end| end.ceiling),
-                );
             }
             let mut off = Vec::new();
             for &f in &on {
@@ -4565,11 +4625,6 @@ impl FilletSession<'_> {
             on.retain(|&f| !only_near.contains(&(e, f)));
             if on.iter().any(|f| own.contains(f)) {
                 on.retain(|f| own.contains(f));
-            }
-            // (tangency-labs/solidcraft#42145) a blend stopped by a face that looks back at its
-            // end lays that face open, not another in its plane
-            if on.iter().any(|f| ceilings.contains(f)) {
-                on.retain(|f| ceilings.contains(f));
             }
             // (a blend that ends there crosses the wall from one of its faces to the other: one
             // wider than the notch comes back to the face it left, and does not end on it)
@@ -5288,6 +5343,45 @@ impl FilletSession<'_> {
     }
 }
 
+/// Whether two faces of the trimmed `sheet` meet, within `tol`, that share no vertex. Each blend
+/// takes off what lies between its sheet and its edge, so where two sheets cross, what lies under
+/// both would be taken off twice, in a body that still passes the checks of its topology. Faces
+/// that share a vertex are joined there, by a corner or along the blend; pieces of one blend
+/// (`round_of`), cut apart by what stands between them, lie on one sheet and do not cross.
+///
+/// # Errors
+/// Those of the face boxes and the face intersection.
+fn blends_reach_each_other(
+    k: &Kernel,
+    sheet: &Brep,
+    round_of: &BTreeMap<FaceId, usize>,
+    tol: f64,
+) -> Result<bool> {
+    let mut faces = Vec::new();
+    for f in crate::topology::brep::p1::faces(sheet, None)? {
+        let bounds = crate::query::face::p1::calculate_bounding_box(k, sheet, f, false)?;
+        let vertices = face::p4::vertices(sheet, f, None, false, None)?;
+        faces.push((f, bounds, vertices));
+    }
+    for (i, (f, bounds, vertices)) in faces.iter().enumerate() {
+        for (g, other, others) in faces.iter().skip(i + 1) {
+            let one_blend = round_of.get(f).is_some() && round_of.get(f) == round_of.get(g);
+            if one_blend
+                || bounds.are_disjoint(other, tol)
+                || vertices.iter().any(|v| others.contains(v))
+            {
+                continue;
+            }
+            k.check_cancelled(OP)?;
+            let met = intersect_faces_read_only(k, sheet, *f, sheet, *g, true)?;
+            if !met.curves.is_empty() || met.points.is_some_and(|p| !p.is_empty()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Curved faces of `target` that bound a convex planar chamfer sheet face `s` as solid
 /// obstacles: where a lamina edge of `s` lies on a rolled support face `f_sup`, runs off `f_sup`
 /// into the material across a concave edge `rim` into a curved face `wall`, and enters `wall`'s
@@ -5624,6 +5718,73 @@ pub(super) fn with_body_env_of<R>(
     })?
 }
 
+/// The rotation parameter direction (`0 = u`, `1 = v`) of a partial surface of revolution
+/// (`Cone`/cylinder, `Sphere`, `Torus` spanning less than a full turn), or `None` for a full
+/// turn or any other surface kind.
+fn partial_revolution_rot_dir(surface: &Surface) -> Option<usize> {
+    let rev = match surface.kind() {
+        SurfaceKind::Cone(c) => Some(c.rev()),
+        SurfaceKind::Sphere(s) => Some(s.base()),
+        SurfaceKind::Torus(t) => Some(t.base()),
+        _ => None,
+    }?;
+    let full = rev.end_angle_deg() - rev.start_angle_deg() >= 360.0 - crate::math::EFF_ZERO_SQRT;
+    (!full).then(|| usize::from(rev.swap_uv()))
+}
+
+/// Whether `continued` extends strictly past `base` along parameter direction `dir` (`0 = u`,
+/// `1 = v`). For a partial surface of revolution end face, growing the rotational direction means
+/// even the near-end fillet runs past the end face's angular boundary, so the open-end
+/// continuation falls back to using all corners as on `main`.
+fn domain_grew_along(
+    base: crate::geom::extent2d::Extent2d,
+    continued: crate::geom::extent2d::Extent2d,
+    dir: usize,
+) -> bool {
+    let (b_lo, b_hi, c_lo, c_hi) = if dir == 0 {
+        (
+            base.min().x,
+            base.max().x,
+            continued.min().x,
+            continued.max().x,
+        )
+    } else {
+        (
+            base.min().y,
+            base.max().y,
+            continued.min().y,
+            continued.max().y,
+        )
+    };
+    let eps = 1.0e-9 * smos_max(b_hi - b_lo, 1.0);
+    c_lo < b_lo - eps || c_hi > b_hi + eps
+}
+
+/// Fillet-face corners used to size a non-planar end face's continuation at `end_vertex` (#34106):
+/// when the filleted edge has a distinct opposite vertex `other_vertex`, keep only corners at
+/// least as close to `end_vertex` as to `other_vertex` so opposite-end corners do not pull a
+/// partial surface of revolution backwards past its tangent boundary. Falls back to all corners if
+/// none lie on `end_vertex`'s side or `other_vertex` is absent.
+fn end_continuation_corners(
+    all_corners: &[Point3],
+    end_vertex: Point3,
+    other_vertex: Option<Point3>,
+) -> Vec<Point3> {
+    let Some(other) = other_vertex else {
+        return all_corners.to_vec();
+    };
+    let near: Vec<Point3> = all_corners
+        .iter()
+        .copied()
+        .filter(|&pt| pt.distance(end_vertex) <= pt.distance(other))
+        .collect();
+    if near.is_empty() {
+        all_corners.to_vec()
+    } else {
+        near
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
@@ -5632,14 +5793,10 @@ mod tests {
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::{CPoint, NOW};
 
-    /// The slot's void is `1.5 < y < 4.5`, `4 < z < 6`, continued along x.
-    /// Below its floor the roof's outward distance is positive, and above its roof the
-    /// floor's is positive. The old independent-wall OR therefore deletes both good
-    /// pieces. Inside the slot all four distances are positive. Beside it the side wall
-    /// rules it out, even between the floor and roof. Swapping the crossing rim keeps
-    /// the same four walls; the outer rectangular boundary is never an opening.
+    /// A slot whose four walls stand square on the face keeps its individual cliffs: a round's
+    /// ends over it stand upright either way, and a tube beside it keeps its hole.
     #[test]
-    fn a_slot_s_opposite_cliffs_bound_one_void_and_keep_the_round_beside_it() {
+    fn a_slot_with_upright_walls_is_cut_wall_by_wall() {
         use crate::boolean::api_brep::boolean_difference;
         use crate::primitive::api_primitives::create_box;
 
@@ -5647,40 +5804,12 @@ mod tests {
         let block = create_box(&mut k, Point3::new(-10.0, -10.0, 0.0), 10.0, 40.0, 12.0).unwrap();
         let tool = create_box(&mut k, Point3::new(-11.0, 1.5, 4.0), 12.0, 3.0, 2.0).unwrap();
         let b = boolean_difference(&mut k, block, tool).unwrap();
-        let support = b
-            .face_list()
-            .iter()
-            .copied()
-            .find(|&f| {
-                matches!(
-                    ContinuedWall::of(&k, &b, f).unwrap(),
-                    Some(ContinuedWall::Plane { origin, outward })
-                    if origin.x.abs() < 1e-9 && outward.dot(Vec3::X) > 1.0 - 1e-9
-                )
-            })
-            .unwrap();
-        let mut found = 0;
-        for rim in face::p4::edges(&b, support, None, false, None).unwrap() {
-            let wall = edge::faces(&b, rim, None)
-                .unwrap()
-                .into_iter()
-                .find(|&f| f != support)
-                .unwrap();
-            if let Some(opening) = cliff_opening(&k, &b, rim, wall, 1e-9).unwrap() {
-                found += 1;
-                assert_eq!(opening.walls.len(), 4);
-                assert!(opening.contains(Point3::new(0.1, 2.0, 5.0), 1e-9));
-                for p in [
-                    Point3::new(0.1, 2.0, 3.5),
-                    Point3::new(0.1, 2.0, 6.5),
-                    Point3::new(0.1, 1.0, 5.0),
-                    Point3::new(0.1, 5.0, 5.0),
-                ] {
-                    assert!(!opening.contains(p, 1e-9), "{p:?}");
-                }
+        for &rim in b.edge_list() {
+            for wall in edge::faces(&b, rim, None).unwrap() {
+                let found = cliff_opening(&k, &b, rim, wall, 1e-9, 10.0).unwrap();
+                assert!(found.is_none());
             }
         }
-        assert_eq!(found, 4, "only the four inner rims bound an opening");
     }
 
     /// The trim tolerance the end-construction tests pass.
@@ -6465,6 +6594,46 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    /// #34106: `end_continuation_corners` keeps only the fillet-face corners belonging to the
+    /// end being cut (nearer `end_vertex` than `other_vertex`), and keeps all corners when the
+    /// edge has no distinct opposite vertex or no corner lies on `end_vertex`'s side.
+    #[test]
+    fn end_continuation_corners_excludes_far_end_and_keeps_closed_edge_corners() {
+        let end_v = Point3::new(22.0, -20.0, 1.1);
+        let other_v = Point3::new(-22.0, -20.0, 1.1);
+        let near_a = Point3::new(28.0, -20.0, -0.1);
+        let near_b = Point3::new(28.0, -18.8, 1.1);
+        let far_a = Point3::new(-28.0, -20.0, -0.1);
+        let far_b = Point3::new(-28.0, -18.8, 1.1);
+        let all = [near_a, near_b, far_a, far_b];
+
+        assert_eq!(
+            end_continuation_corners(&all, end_v, Some(other_v)),
+            vec![near_a, near_b]
+        );
+        assert_eq!(
+            end_continuation_corners(&all, end_v, None),
+            all.to_vec(),
+            "closed/single-vertex edge must keep every corner"
+        );
+        assert_eq!(
+            end_continuation_corners(&[far_a, far_b], end_v, Some(other_v)),
+            vec![far_a, far_b],
+            "empty near set must fall back to all corners"
+        );
+
+        // Axial-only growth keeps a partial cylinder's angular span intact (false); angular
+        // growth past either boundary is flagged (true) so narrow rounds/coves refuse cleanly.
+        let base = crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.25, 1.0, 0.75);
+        let axial_only = crate::geom::extent2d::Extent2d::from_bounds(0.0, -0.25, 1.0, 1.25);
+        let angular_hi = crate::geom::extent2d::Extent2d::from_bounds(0.0, 0.25, 2.0, 0.75);
+        let angular_lo = crate::geom::extent2d::Extent2d::from_bounds(-1.0, 0.25, 1.0, 0.75);
+        assert!(!domain_grew_along(base, axial_only, 0));
+        assert!(domain_grew_along(base, axial_only, 1));
+        assert!(domain_grew_along(base, angular_hi, 0));
+        assert!(domain_grew_along(base, angular_lo, 0));
     }
 
     #[test]
