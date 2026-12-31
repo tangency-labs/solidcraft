@@ -43174,21 +43174,21 @@ fn both_sides_of_a_tube_sawn_square_are_listed_as_long_as_their_beads_w644() {
     }
 }
 
-/// The post and tube of W644, `r` its radius and `bore` its bore's, with a plate from x 200 on and a web 6 thick on it, from
+/// The post and tube of W644, their radii and the bore's `post`, `r` and `bore`, with a plate from x 200 on and a web 6 thick on it, from
 /// y 27 to 33: the four parts, and the tube's edge picked with the web's side at y 27 and the plate, as [`beads_round`] counts.
-fn tube_and_web([r, bore]: [f64; 2]) -> ([Body; 4], Vec<WeldPick>) {
+fn tube_and_web([post, r, bore]: [f64; 3]) -> ([Body; 4], Vec<WeldPick>) {
     let round = |from: [f64; 3], way: [f64; 3], r: f64, long: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, long).unwrap();
     let along = [1.0, 0.0, 0.0];
-    let hole = round([19.0, 0.0, 50.0], along, bore, 62.0);
-    let tube = solidcraft_kernel::boolean(&round([20.0, 0.0, 50.0], along, r, 60.0), &hole, BoolOp::Cut).unwrap().unwrap();
+    let hole = round([post - 1.0, 0.0, 50.0], along, bore, 62.0);
+    let tube = solidcraft_kernel::boolean(&round([post, 0.0, 50.0], along, r, 60.0), &hole, BoolOp::Cut).unwrap().unwrap();
     let (plate, web) = (block([200.0, 0.0, 0.0], [260.0, 60.0, 10.0]), block([200.0, 27.0, 10.0], [260.0, 33.0, 50.0]));
-    let rim = [20.0, 0.0, 50.0 + r];
+    let rim = [post, 0.0, 50.0 + r];
     let line = vec![
         edge_pick("tube", tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0, rim),
         face_pick_at(&web, "web", [230.0, 27.0, 30.0]),
         face_pick_at(&plate, "plate", [230.0, 10.0, 10.0]),
     ];
-    ([round([0.0; 3], UP, 20.0, 100.0), tube, plate, web], line)
+    ([round([0.0; 3], UP, post, 100.0), tube, plate, web], line)
 }
 
 /// The fillet a2 on `line`, on the arrow side, the other one or both, built on the parts of [`tube_and_web`]; the number of
@@ -43214,11 +43214,11 @@ fn beads_round(parts: &[Body; 4], line: &[WeldPick], side: &str, around: bool) -
 
 /// A web on a plate picked in one weld with a tube sawn square, its near side clicked: its bead lies before it on the arrow
 /// side, behind it on the other side and on both with both sides, each a throat of 2 and legs of 2 sqrt(2) along 60 mm, 4 x 60
-/// = 240 mm3. It was laid before the web each time, twice with both sides. Round a thinner tube, whose gap of
-/// 20 - sqrt(400 - 49) = 1.265 the legs grow by, the web's two are as large as each other.
+/// = 240 mm3. It was laid before the web each time, twice with both sides. On a thicker post a thinner tube's bead goes all
+/// the way round, its legs grown by the gap of 40 - sqrt(1600 - 121) = 1.542: the web's two are as large as each other.
 #[test]
 fn a_web_picked_with_a_tube_sawn_square_is_welded_on_the_side_asked_for() {
-    for (tube, ring) in [([15.0, 11.0], 2), ([7.0, 5.0], 1)] {
+    for (tube, ring) in [([20.0, 15.0, 11.0], 2), ([40.0, 11.0, 7.0], 1)] {
         let (parts, line) = tube_and_web(tube);
         for (side, sides, want) in [("arrow", 1, [1, 0]), ("other", 1, [0, 1]), ("both", 2, [1, 1])] {
             let (round, web, told) = beads_round(&parts, &line, side, false);
@@ -43231,12 +43231,12 @@ fn a_web_picked_with_a_tube_sawn_square_is_welded_on_the_side_asked_for() {
 }
 
 /// What does not build beside a tube sawn square costs the tube no bead on its other side, and is told: a plate picked alone,
-/// which names no joint, and all around a web, which has no inside.
+/// its underside, which names no joint, and all around a web, which has no inside.
 #[test]
 fn a_tube_sawn_square_keeps_its_inner_beads_beside_picks_that_build_none() {
-    let (parts, line) = tube_and_web([15.0, 11.0]);
+    let (parts, line) = tube_and_web([20.0, 15.0, 11.0]);
     let post = face_pick_at(&parts[0], "post", [0.0, -20.0, 50.0]);
-    let alone = [line[0].clone(), post, line[2].clone()];
+    let alone = [line[0].clone(), post, face_pick_at(&parts[2], "plate", [230.0, 10.0, 0.0])];
     for (side, beads) in [("other", 2), ("both", 4)] {
         let (round, web, told) = beads_round(&parts, &alone, side, false);
         assert_eq!((round, web), (beads, [Vec::new(), Vec::new()]), "{side}: {told:?}");
