@@ -82,6 +82,88 @@ fn the_standard_follows_the_first_sheet_until_one_is_chosen() {
     assert_eq!(d.gdt_standard_in_use(), Standard::Iso1101_2017Iso5459_2024);
 }
 
+/// #40776: a new drawing starts in its design's standard: the one chosen on the root component, else
+/// ASME in inches or feet. It saves one only where its paper says another, a metric design with nothing
+/// chosen leaves it to the paper, and a template's own standard or profile stays.
+#[test]
+fn a_new_drawing_starts_in_its_designs_standard() {
+    let (iso, asme) = (Standard::Iso1101_2017Iso5459_2024, Standard::AsmeY14_5_2018);
+    let started = |paper: PaperSize, units: &str, chosen: Option<Standard>, own: fn(&mut Drawing)| {
+        let mut doc = crate::Document::new("Plate");
+        doc.units = units.into();
+        doc.annotations.standards.extend(chosen.map(|standard| (0, standard)));
+        // Another component's choice is not the design's.
+        doc.annotations.standards.insert(7, if chosen == Some(asme) { iso } else { asme });
+        let mut d = drawing(paper).0;
+        own(&mut d);
+        let before = d.clone();
+        let source = d.follow_model_standard(&doc);
+        assert_eq!(Drawing { gdt_standard: before.gdt_standard, ..d.clone() }, before, "nothing else changes");
+        (d.gdt_standard, d.gdt_standard_in_use(), source)
+    };
+    let plain: fn(&mut Drawing) = |_| {};
+    for (paper, units, chosen, expected) in [
+        (PaperSize::A3, "in", None, (Some(asme), asme, StandardSource::Units)),
+        (PaperSize::A3, "ft", None, (Some(asme), asme, StandardSource::Units)),
+        (PaperSize::AnsiB, "in", None, (None, asme, StandardSource::Units)),
+        (PaperSize::A3, "mm", None, (None, iso, StandardSource::Units)),
+        (PaperSize::A3, "m", None, (None, iso, StandardSource::Units)),
+        (PaperSize::AnsiB, "mm", None, (None, asme, StandardSource::Paper)),
+        (PaperSize::A3, "mm", Some(asme), (Some(asme), asme, StandardSource::Model)),
+        (PaperSize::A3, "in", Some(iso), (None, iso, StandardSource::Model)),
+        (PaperSize::AnsiB, "mm", Some(iso), (Some(iso), iso, StandardSource::Model)),
+    ] {
+        assert_eq!(started(paper, units, chosen, plain), expected, "{paper:?} {units} {chosen:?}");
+    }
+    let iso_set = started(PaperSize::A3, "in", Some(asme), |d| d.gdt_standard = Some(Standard::Iso1101_2017Iso5459_2024));
+    assert_eq!(iso_set, (Some(iso), iso, StandardSource::Template), "the template's standard");
+    let profile = started(PaperSize::A3, "in", None, |d| d.drafting_profile = Some(crate::drafting_profile::DraftingProfile::default()));
+    assert_eq!(profile, (None, iso, StandardSource::Template), "the template's profile");
+}
+
+/// #40776: callouts write `4X` under ASME's profile, which no drawing had them do before. One saved by
+/// 0.69.0 in ASME, by its standard, its paper or its own profile, is marked as it opens to keep `4×`,
+/// one in ISO needs no mark, and the mark is saved. A template keeps it for a drawing made from it,
+/// until that starts in its design's standard.
+#[test]
+fn an_older_drawing_keeps_the_sign_after_its_counts() {
+    use crate::drafting_profile::DraftingProfile;
+    use crate::tolerance::Repeat;
+    let saved = crate::drawing::tests::saved_by_0_69_0();
+    assert_eq!(saved["gdt_standard"], "asme_y14_5_2018");
+    let [iso, _, asme]: [DraftingProfile; 3] = DraftingProfile::library().try_into().unwrap();
+    for (standard, profile, marked) in [
+        (Some("asme_y14_5_2018"), None, true),
+        (None, None, true),
+        (Some("iso1101_2017_iso5459_2024"), Some(&asme), true),
+        (Some("iso1101_2017_iso5459_2024"), None, false),
+        (Some("asme_y14_5_2018"), Some(&iso), false),
+    ] {
+        let mut record = saved.clone();
+        record["gdt_standard"] = serde_json::json!(standard);
+        record["drafting_profile"] = serde_json::json!(profile);
+        let d = Drawing::from_json(&record.to_string()).unwrap();
+        let what = format!("{standard:?} {:?}", profile.map(|p| &p.id));
+        assert_eq!((d.repeats_as_saved, d.repeat()), (marked, Repeat::Times), "{what}");
+        let again = d.to_json().unwrap();
+        assert_eq!(again.contains("repeats_as_saved"), marked, "{what}");
+        assert_eq!(Drawing::from_json(&again).unwrap(), d, "{what}");
+    }
+
+    let mut new = drawing(PaperSize::A3).0;
+    new.gdt_standard = Some(Standard::AsmeY14_5_2018);
+    let json = new.to_json().unwrap();
+    assert!(!json.contains("repeats_as_saved") && Drawing::from_json(&json).unwrap().repeat() == Repeat::X, "a new drawing");
+
+    let mut older = crate::drawing::template::built_in("iso-a3-part").unwrap().unwrap();
+    older.repeats_as_saved = true;
+    let mut made = crate::drawing::template::instantiate(&older, "New", &BTreeSet::new(), &mut IdSource::seeded(3)).unwrap();
+    assert!(made.repeats_as_saved);
+    let mut doc = crate::Document::new("Plate");
+    doc.units = "in".into();
+    assert_eq!((made.follow_model_standard(&doc), made.repeat()), (StandardSource::Units, Repeat::X));
+}
+
 /// A frame or a datum alone keeps the standard too, a drawing with only a view on it doesn't, and a
 /// standard already chosen is never replaced.
 #[test]

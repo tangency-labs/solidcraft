@@ -105,7 +105,7 @@ pub fn text(h: &Hardware, name: &str, style: &TextStyle) -> Result<Vec<String>> 
     style.validate()?;
     let (count, after) = match (h.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
-        (true, CountPlace::Before) => (format!("{}× ", h.count), String::new()),
+        (true, CountPlace::Before) => (format!("{}{} ", h.count, style.repeat.sign()), String::new()),
         (true, CountPlace::After) => (String::new(), format!(" (x{})", h.count)),
     };
     let length = match h.length.filter(|_| h.kind.has_length()) {
@@ -141,6 +141,7 @@ pub fn saved_name(kind: HardwareKind, language: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::display_units::DecimalMarker;
+    use crate::tolerance::Repeat;
 
     fn style() -> TextStyle {
         TextStyle {
@@ -149,6 +150,7 @@ mod tests {
             language: "en".into(),
             count: Default::default(),
             marker: DecimalMarker::Point,
+            repeat: Repeat::Times,
             through: "THRU".into(),
         }
     }

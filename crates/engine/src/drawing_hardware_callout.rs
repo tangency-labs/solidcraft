@@ -9,6 +9,7 @@ use solidcraft_doc::drawing::hole_callout::{CountPlace, DEFAULT_DECIMALS, TextSt
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::{Drawing, Units};
 use solidcraft_doc::hardware_catalog::HardwareKind;
+use solidcraft_doc::tolerance::Repeat;
 use solidcraft_doc::{Document, ModelState, expr};
 use solidcraft_kernel::api::record::Vec2;
 use std::sync::{Arc, Weak};
@@ -22,15 +23,23 @@ pub(crate) fn style(s: &Session, d: &Drawing) -> TextStyle {
         Units::Fixed { unit } => unit.clone(),
         _ => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
-    text_style(units, DEFAULT_DECIMALS, d.language.clone(), Default::default(), d.decimal_marker(), d.prints_as_saved)
+    text_style(units, DEFAULT_DECIMALS, d.language.clone(), Default::default(), (d.decimal_marker(), d.repeat()), d.prints_as_saved)
 }
 
-/// A callout's style: its numbers with `marker` (the drawing's, as its dimensions'), and a through
-/// hole's word the drawing message [`THROUGH`] in `language` (#22084), or, `as_saved`, the word an older
-/// drawing's callouts had.
-pub(crate) fn text_style(units: String, decimals: u8, language: String, count: CountPlace, marker: DecimalMarker, as_saved: bool) -> TextStyle {
+/// A callout's style: its numbers with the decimal mark of `signs` and its count with the sign after it
+/// (the drawing's), and a through hole's word the drawing message [`THROUGH`] in `language` (#22084), or,
+/// `as_saved`, the word an older drawing's callouts had.
+pub(crate) fn text_style(
+    units: String,
+    decimals: u8,
+    language: String,
+    count: CountPlace,
+    signs: (DecimalMarker, Repeat),
+    as_saved: bool,
+) -> TextStyle {
+    let (marker, repeat) = signs;
     let through = if as_saved { saved_through(&language) } else { through(&language) }.to_string();
-    TextStyle { units, decimals, language, count, marker, through }
+    TextStyle { units, decimals, language, count, marker, repeat, through }
 }
 
 /// What drawing `d` calls hardware of `kind` in a callout, in capitals: the message of its kind in the
@@ -160,7 +169,8 @@ mod tests {
     #[test]
     fn a_through_holes_word_follows_the_language() {
         crate::paper_words::install_test_catalogs();
-        let word = |language: &str| text_style("mm".into(), 2, language.into(), CountPlace::default(), DecimalMarker::Point, false).through;
+        let word =
+            |language: &str| text_style("mm".into(), 2, language.into(), CountPlace::default(), (DecimalMarker::Point, Repeat::Times), false).through;
         for (language, expected) in
             [("fr", "DÉBOUCHANT"), ("fr-CA", "DÉBOUCHANT"), ("zh", "通孔"), ("de-AT", "DURCH"), ("en-GB", "THRU"), ("sw", "THRU")]
         {
