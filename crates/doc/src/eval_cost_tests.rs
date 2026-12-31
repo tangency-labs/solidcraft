@@ -11388,6 +11388,18 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
 }
 
 #[test]
+fn merged_side_candidates_keep_only_synonymous_sides_in_face_order() {
+    use crate::history_names::{FaceInfo, Names};
+    let alias = FaceInfo { synonyms: vec!["other".into()], ..Default::default() };
+    let names = Names::new(
+        ["F1:top", "F1:side:a", "F1:side:b", "F1:side:c"].into_iter().map(String::from).collect(),
+        vec![alias.clone(), alias.clone(), FaceInfo::default(), alias],
+    );
+    assert_eq!(names.merged_sides(), &[1, 3]);
+    assert!(std::ptr::eq(names.merged_sides(), names.merged_sides()));
+}
+
+#[test]
 fn frame_joint_stock_is_charged_once_and_keeps_its_naming_source_alive() {
     let post = |height| ModelBody::new("Post".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(50.0, 50.0, height)).unwrap(), 1);
     let source = post(500.0);
