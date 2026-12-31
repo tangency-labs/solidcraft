@@ -4744,6 +4744,28 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
     Ok(())
 }
 
+/// Refuse a `new` or `switch` of [`control`] that would do nothing, which its reply (the list of
+/// tabs, as after any call) does not tell apart from one that worked.
+pub(crate) fn check_new_or_switch(app: &SolveApp, action: &str, index: Option<&Value>) -> Result<(), String> {
+    if !matches!(action, "new" | "switch") {
+        return Ok(());
+    }
+    if app.file_picker_busy() {
+        return Err("a file dialog is open: try again".into());
+    }
+    if action == "new" {
+        // A blank design shown is kept as the new one, so it needs no room for another tab.
+        return if active_is_blank(app) { Ok(()) } else { tab_room(app) };
+    }
+    let index = index.and_then(Value::as_u64).ok_or("`switch` needs `index`, a nonnegative tab index")?;
+    let count = app.docs.count();
+    if usize::try_from(index).is_ok_and(|i| i < count) {
+        Ok(())
+    } else {
+        Err(format!("no design tab at index {index}: {count} open (indices start at 0)"))
+    }
+}
+
 /// Refuse a noninteractive quit before changing the active tab or creating a save prompt.
 pub(crate) fn check_quit_without_prompt(app: &SolveApp, force: bool) -> Result<(), String> {
     check_noninteractive_idle(app)?;
