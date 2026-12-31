@@ -1463,6 +1463,19 @@ mod tests {
         }
     }
 
+    /// An upright cylinder that reaches 1e-7 past a ring's outer rim is still cut out of it
+    /// (#45485). The volume is the ring less the part of the cylinder inside it.
+    #[test]
+    fn a_ring_is_cut_by_a_cylinder_that_reaches_a_hair_past_its_rim() {
+        let v = Vec3::new;
+        let ring = torus(v(0.0, 0.0, 0.0), 10.0, 2.2).unwrap();
+        let base = v(8.805116305236963, 6.635131053437465, -4.4);
+        let drill = cylinder(base, v(0.0, 0.0, 1.0), 1.1748, 8.8).unwrap();
+        let cut = boolean(&ring, &drill, BoolOp::Cut).unwrap().unwrap();
+        let volume = crate::measure::measure_mass(&cut).unwrap().volume;
+        assert!((volume - 939.742).abs() < 1e-2, "{volume}");
+    }
+
     /// With no kernel registered, every routed primitive is solidcore's own.
     #[test]
     fn routed_primitives_are_solidcores() {

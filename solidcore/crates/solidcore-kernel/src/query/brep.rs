@@ -2468,7 +2468,8 @@ impl<'a> BrepQuery<'a> {
     /// sectors need not contain the original ray. Ambiguous rays are passed over; the first
     /// one's region answers only where none of the fourteen rays settles it. The point's
     /// tolerance is used for the boundary test at the origin; remote ray solves use the
-    /// body's zone tolerance. The ray
+    /// body's zone tolerance, and a ray that meets an edge or a vertex within that of the
+    /// start is solved again with the point's. The ray
     /// fires may make missing UV trim curves on `b` (upstream's `const` method makes them
     /// too); a caller holding the B-rep shared classifies on a copy.
     ///
@@ -2613,78 +2614,93 @@ impl<'a> BrepQuery<'a> {
             self.edge_boxes.get_or_init(|| edges)
         };
         // the region a ray finds, and how far its hit settles it; `None` where the ray fails
-        let fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, RayGrade)>> {
-            // a hit's parameter is a length along the unit direction: the edges the ray passes
-            // are measured along the same one
-            let direction = direction.unitize()?;
-            let b = target.mutable()?;
-            let faces = RayFaces::default();
-            let fired = self.cache(k, b).and_then(|cache| {
-                let bbox = self.bounding_box(k, b)?;
-                bp2::ray_fire_with_bbox_and_solver(
-                    k,
-                    b,
-                    bbox,
-                    point,
-                    direction,
-                    ray_tol,
-                    None,
-                    |b, point, options| {
-                        ray::solve_with_ray_faces(
-                            k,
-                            b,
-                            &identity,
-                            cache,
-                            &self.face_caches,
-                            point,
-                            options,
-                            Some(&faces),
-                        )
-                    },
-                )
-            });
-            let Some(fired) = native_failure(fired)? else {
-                return Ok(None);
-            };
-            let hit = &fired.intersection;
-            // the distance to what the ray meets, without end where it meets nothing
-            let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
-            let met = match hit.object() {
-                Some(EntityRef::Edge(e)) => Some(e),
-                _ => None,
-            };
-            // A ray that passes an edge before its hit is not certain (solidcraft#29727): it can
-            // slip between the edge's faces, and miss the body's boundary there.
-            // Nor is one whose hit lies in two face interiors of one solid (solidcraft#42329).
-            let settles = self.ray_hit_is_certain(k, target.mutable()?, hit, direction, ray_tol)?
-                && match (hit.point_class(), hit.object()) {
-                    (PointClassType::Face, Some(EntityRef::Face(face))) => {
-                        !faces.same_region_contact(target.shared(), point, face, hit.deviation())?
-                    }
-                    _ => true,
+        let mut fire_at =
+            |direction: Vec3, tol: f64| -> Result<Option<(Option<RegionId>, RayGrade, f64)>> {
+                // a hit's parameter is a length along the unit direction: the edges the ray passes
+                // are measured along the same one
+                let direction = direction.unitize()?;
+                let b = target.mutable()?;
+                let faces = RayFaces::default();
+                let fired = self.cache(k, b).and_then(|cache| {
+                    let bbox = self.bounding_box(k, b)?;
+                    bp2::ray_fire_with_bbox_and_solver(
+                        k,
+                        b,
+                        bbox,
+                        point,
+                        direction,
+                        tol,
+                        None,
+                        |b, point, options| {
+                            ray::solve_with_ray_faces(
+                                k,
+                                b,
+                                &identity,
+                                cache,
+                                &self.face_caches,
+                                point,
+                                options,
+                                Some(&faces),
+                            )
+                        },
+                    )
+                });
+                let Some(fired) = native_failure(fired)? else {
+                    return Ok(None);
                 };
-            let grade = if settles {
-                if hit.object().is_none() {
-                    RayGrade::Missed
+                let hit = &fired.intersection;
+                // the distance to what the ray meets, without end where it meets nothing
+                let reach = hit.object().map_or(f64::INFINITY, |_| hit.pre_snap_param());
+                let met = match hit.object() {
+                    Some(EntityRef::Edge(e)) => Some(e),
+                    _ => None,
+                };
+                // A ray that passes an edge before its hit is not certain (solidcraft#29727): it can
+                // slip between the edge's faces, and miss the body's boundary there.
+                // Nor is one whose hit lies in two face interiors of one solid (solidcraft#42329).
+                let settles = self.ray_hit_is_certain(k, target.mutable()?, hit, direction, tol)?
+                    && match (hit.point_class(), hit.object()) {
+                        (PointClassType::Face, Some(EntityRef::Face(face))) => !faces
+                            .same_region_contact(target.shared(), point, face, hit.deviation())?,
+                        _ => true,
+                    };
+                let grade = if settles {
+                    if hit.object().is_none() {
+                        RayGrade::Missed
+                    } else {
+                        RayGrade::Settled
+                    }
+                } else if matches!(
+                    hit.object(),
+                    Some(EntityRef::Edge(_) | EntityRef::Vertex(_))
+                ) {
+                    RayGrade::Boundary
                 } else {
-                    RayGrade::Settled
-                }
-            } else if matches!(
-                hit.object(),
-                Some(EntityRef::Edge(_) | EntityRef::Vertex(_))
-            ) {
-                RayGrade::Boundary
-            } else {
-                RayGrade::Uncertain
+                    RayGrade::Uncertain
+                };
+                let grade = if grade != RayGrade::Uncertain
+                    && passes_an_edge(k, target.shared(), edges, point, direction, reach, met)?
+                {
+                    RayGrade::Uncertain
+                } else {
+                    grade
+                };
+                // where a hit on an edge or a vertex is, if it is one
+                let at = match hit.object() {
+                    Some(EntityRef::Edge(_) | EntityRef::Vertex(_)) => reach,
+                    _ => f64::INFINITY,
+                };
+                Ok(Some((fired.region, grade, at)))
             };
-            let grade = if grade != RayGrade::Uncertain
-                && passes_an_edge(k, target.shared(), edges, point, direction, reach, met)?
-            {
-                RayGrade::Uncertain
-            } else {
-                grade
-            };
-            Ok(Some((fired.region, grade)))
+        // An edge or a vertex met within the ray's tolerance of the start is not a remote hit:
+        // the body's zone reaches back to the start, and every ray meets it. The point's own
+        // tolerance says what the start is on, so the ray is solved with that (#45485).
+        let fire = |direction: Vec3| -> Result<Option<(Option<RegionId>, RayGrade)>> {
+            let mut found = fire_at(direction, ray_tol)?;
+            if found.is_some_and(|(_, _, at)| at <= ray_tol) && point_zone_tol_3d < ray_tol {
+                found = fire_at(direction, point_zone_tol_3d)?;
+            }
+            Ok(found.map(|(region, grade, _)| (region, grade)))
         };
         let region = region_from_rays(rays, fire)?;
 
