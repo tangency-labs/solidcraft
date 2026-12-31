@@ -69,6 +69,10 @@ impl SurfaceAxes for Solidcore {
         Ok(AxisSpread { near, far, gap, lean })
     }
 
+    fn farthest_turn_about(&self, body: &Body, on: Vec3, axis: Vec3, towards: Vec3) -> Result<f64> {
+        sk::farthest_turn_about(body, on, axis, towards)
+    }
+
     fn points_round_axis(&self, on: Vec3, dir: Vec3, level: f64, radius: f64, count: usize) -> Option<Vec<Vec3>> {
         sk::points_round_axis(on, dir, level, radius, count)
     }

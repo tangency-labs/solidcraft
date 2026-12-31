@@ -115,6 +115,93 @@ pub enum PathSpan {
     Bezier(SpaceBezier),
 }
 
+/// Whether `rail` runs beside `path` at one distance all along it, within `tol`, from either of its
+/// ends: segment for segment a parallel line, or an arc about the same axis turning by the same
+/// angle, each starting and ending square across from the path's. A section carried along the path
+/// square to it then keeps its place against the rail. The rail's first and last lines may run on
+/// past the path's ends. `false` for free-form segments.
+#[must_use]
+pub fn runs_beside(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
+    let turned: Vec<PathSpan> = rail.iter().rev().map(PathSpan::reversed).collect();
+    runs_beside_from(path, rail, tol) || runs_beside_from(path, &turned, tol)
+}
+
+fn runs_beside_from(path: &[PathSpan], rail: &[PathSpan], tol: f64) -> bool {
+    let last = path.len().saturating_sub(1);
+    // The rail's place beside the path where the path starts, carried along it: every end is held to
+    // this one, so what is within `tol` on each of many spans can't add up along them.
+    let mut place: Option<Vec3> = None;
+    let joined = |r: &[PathSpan]| match r {
+        [one, next] => len3(next.start() - one.end()) <= tol,
+        _ => false,
+    };
+    // (written so that a NaN is no match)
+    let mut beside = |i: usize, p: &PathSpan, q: &PathSpan| -> Option<bool> {
+        let plain = |s: &PathSpan| match *s {
+            PathSpan::Curve { plane, seg } => PathSpan::of_sketch(&plane, &seg),
+            other => other,
+        };
+        let (p, q) = (plain(p), plain(q));
+        let (t0, t1) = p.tangents()?;
+        let (from, to) = (q.start() - p.start(), q.end() - p.end());
+        let (behind, past) = (
+            crate::vector::dot(from.into(), t0.into()),
+            crate::vector::dot(to.into(), t1.into()),
+        );
+        let (from, to) = (from - t0 * behind, to - t1 * past);
+        let before = *place.get_or_insert(from);
+        let after = match p {
+            PathSpan::Arc { axis, angle, .. } => {
+                rotate_about(before, Vec3::default(), unit3(axis)?, angle)
+            }
+            _ => before,
+        };
+        place = Some(after);
+        let held = len3(from - before) <= tol && len3(to - after) <= tol;
+        let runs = match (p, q) {
+            (PathSpan::Line { .. }, PathSpan::Line { .. }) => {
+                let starts = behind.abs() <= tol || (i == 0 && behind < 0.0);
+                let ends = past.abs() <= tol || (i == last && past > 0.0);
+                starts && ends
+            }
+            (
+                PathSpan::Arc {
+                    center,
+                    axis,
+                    angle,
+                    ..
+                },
+                PathSpan::Arc {
+                    center: other,
+                    axis: about,
+                    angle: turn,
+                    a,
+                },
+            ) => {
+                let (k, about) = (unit3(axis)?, unit3(about)?);
+                let same_way = crate::vector::dot(k.into(), about.into());
+                let turn = if same_way < 0.0 { -turn } else { turn };
+                let radius = len3(cross3(k, a - center));
+                len3(cross3(k, about)) * radius <= tol
+                    && len3(cross3(k, other - center)) <= tol
+                    && (turn - angle).abs() * radius <= tol
+                    && behind.abs() <= tol
+                    && past.abs() <= tol
+            }
+            _ => false,
+        };
+        Some(held && runs)
+    };
+    !path.is_empty()
+        && path.len() == rail.len()
+        && rail.windows(2).all(joined)
+        && path
+            .iter()
+            .zip(rail)
+            .enumerate()
+            .all(|(i, (p, q))| beside(i, p, q) == Some(true))
+}
+
 /// `p` turned by `angle` about the unit axis `k` through `center` (right hand).
 #[must_use]
 pub fn rotate_about(p: Vec3, center: Vec3, k: Vec3, angle: f64) -> Vec3 {
@@ -751,6 +838,20 @@ impl PathSpan {
             .collect()
     }
 
+    /// Whether the segment lies in `plane`: each of `samples + 1` points evenly spaced along it
+    /// within `tol` of the plane.
+    #[must_use]
+    pub fn lies_in(&self, plane: &Plane, samples: usize, tol: f64) -> bool {
+        let Some(n) = unit3(plane_normal(plane)) else {
+            return false;
+        };
+        let samples = samples.max(1);
+        (0..=samples).all(|i| {
+            self.along(i as f64 / samples as f64)
+                .is_some_and(|(p, _)| dot3(p - plane.origin, n).abs() <= tol)
+        })
+    }
+
     /// Point at native parameter `t` in `[0, 1]`.
     #[must_use]
     pub fn point_on(&self, t: f64) -> Option<Vec3> {
@@ -1322,6 +1423,61 @@ pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<F
     worst.map(|(_, b)| b)
 }
 
+/// Whether a section swept along `path`, turning with it, reaches past the axis of an arc of the
+/// path, by more than a millionth of the arc's radius: the part past the axis runs backwards round
+/// the arc, through what the straights beside it sweep. The section is the outlines `segs` drawn on
+/// `plane`, where the path starts, and is measured as in [`folding_bend`], which looks at the
+/// free-form bends. `false` for a path without arcs or one that leaves its plane.
+#[must_use]
+pub fn reaches_past_an_arc(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> bool {
+    // the arcs as vectors along their axes, as long as the curvature, turning by the right hand
+    let turns: Vec<Vec3> = path
+        .iter()
+        .filter_map(|s| match *s {
+            PathSpan::Arc {
+                a,
+                center,
+                axis,
+                angle,
+            } => {
+                let axis = unit3(axis)?;
+                let arm = a - center;
+                let radius = len3(arm - axis * dot3(arm, axis));
+                (radius > 0.0).then(|| axis * (angle.signum() / radius))
+            }
+            PathSpan::Curve {
+                plane,
+                seg: Seg2::Arc { radius, sweep, .. },
+            } if radius > 0.0 => Some(unit3(plane_normal(&plane))? * (sweep.signum() / radius)),
+            PathSpan::Curve { .. } | PathSpan::Line { .. } | PathSpan::Bezier(_) => None,
+        })
+        .collect();
+    let Some(up) = turns.first().and_then(|k| unit3(*k)) else {
+        return false;
+    };
+    if !runs_square_to(path, up, 64, 1e-6) {
+        return false;
+    }
+    let (Some(first), Some(n)) = (path.first(), unit3(plane_normal(plane))) else {
+        return false;
+    };
+    let Some((t, _)) = first.tangents() else {
+        return false;
+    };
+    let through = dot3(n, t);
+    if through.abs() < 1e-6 {
+        return false;
+    }
+    let across = cross3(up, t);
+    let d = across - t * (dot3(n, across) / through);
+    let left = section_reach(plane, segs, first.start(), d);
+    let right = section_reach(plane, segs, first.start(), d * -1.0);
+    turns.iter().any(|turn| {
+        let k = dot3(*turn, up);
+        k * left > 1.0 + 1e-6 || -k * right > 1.0 + 1e-6
+    })
+}
+
 /// The farthest the outlines `segs` on `plane` reach from `start` along `d`, never more than
 /// they really do: exactly for lines and arcs, by 65 points on a free-form piece.
 fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
@@ -1356,11 +1512,363 @@ fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
     })
 }
 
+/// Whether `path` sets off square to `normal`, within `tol` (the sine of the angle): along a
+/// plane with that normal. `false` for an empty path, a zero normal, or a first span without a
+/// direction.
+#[must_use]
+pub fn starts_square_to(path: &[PathSpan], normal: Vec3, tol: f64) -> bool {
+    let start = path.first().and_then(PathSpan::tangents);
+    start
+        .zip(unit3(normal))
+        .is_some_and(|((t, _), n)| crate::vector::dot(n.into(), t.into()).abs() <= tol)
+}
+
+/// The closed `path`, some of whose spans lie in `plane`, begun instead at a joint where it
+/// leaves the plane: a profile on the plane, carried along a span lying in it, sweeps no volume,
+/// so its sweep starts where the path crosses the plane. Each run of spans in the plane has two
+/// such joints, one at each end, whichever span the path is given from. The path starts at the
+/// one all of `points` (the profile's) are nearest to, by the farthest of them, and runs away
+/// from the plane there, the other way round than given when that joint is where it comes back.
+/// Lines that carry straight on are joined.
+///
+/// `None` for a path that is open, has no span in the plane (all of `samples + 1` stations within
+/// `tol` of it) or none off it, or leaves it there along the plane.
+#[must_use]
+pub fn closed_path_leaving_plane(
+    path: &[PathSpan],
+    plane: &Plane,
+    points: &[Vec3],
+    samples: usize,
+    tol: f64,
+) -> Option<Vec<PathSpan>> {
+    let n = unit3(plane_normal(plane))?;
+    let (first, last) = (path.first()?, path.last()?);
+    if len3(last.end() - first.start()) > tol {
+        return None;
+    }
+    let samples = samples.max(1);
+    let inside: Vec<bool> = path
+        .iter()
+        .map(|s| s.lies_in(plane, samples, tol))
+        .collect();
+    let before = || inside.iter().cycle().skip(inside.len() - 1);
+    // the joints where the path goes into or out of the plane, as the span after each
+    let joints = |into: bool| {
+        before()
+            .zip(&inside)
+            .enumerate()
+            .filter(move |(_, (p, s))| **p != into && **s == into)
+            .map(|(i, _)| i)
+    };
+    // the path from its span `k` on, all the way round
+    let from = |k: usize| path.iter().cycle().skip(k).take(path.len()).copied();
+    let on = joints(false).map(|k| from(k).collect::<Vec<_>>());
+    let back = joints(true).map(|k| {
+        let mut back: Vec<PathSpan> = from(k).map(|s| s.reversed()).collect();
+        back.reverse();
+        back
+    });
+    let farthest = |path: &[PathSpan]| {
+        let at = path.first().map(PathSpan::start)?;
+        Some(points.iter().map(|p| len3(*p - at)).fold(0.0, f64::max))
+    };
+    // (of joints equally near, one the path leaves the given way round)
+    let chosen = on
+        .chain(back)
+        .filter_map(|c| Some((farthest(&c)?, c)))
+        .min_by(|a, b| a.0.total_cmp(&b.0))?
+        .1;
+    let (t, _) = chosen.first()?.tangents()?;
+    if dot3(t, n).abs() < 1e-6 {
+        return None;
+    }
+    let mut out: Vec<PathSpan> = Vec::new();
+    for s in chosen {
+        match (out.last_mut(), s) {
+            (Some(PathSpan::Line { a, b }), PathSpan::Line { a: c, b: d })
+                if carries_straight_on(*b - *a, d - c) =>
+            {
+                *b = d;
+            }
+            _ => out.push(s),
+        }
+    }
+    Some(out)
+}
+
+/// The dot product of two vectors in space.
+fn dot3(a: Vec3, b: Vec3) -> f64 {
+    crate::vector::dot(a.into(), b.into())
+}
+
+/// Whether the directions of `a` and `b` are the same, to rounding.
+fn carries_straight_on(a: Vec3, b: Vec3) -> bool {
+    match (unit3(a), unit3(b)) {
+        (Some(a), Some(b)) => dot3(a, b) > 0.0 && len3(cross3(a, b)) <= 1e-12,
+        _ => false,
+    }
+}
+
+/// A straight side of a path between two corners, too short for a profile swept along it
+/// ([`side_short_of_its_mitres`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShortSide {
+    /// The corner the side starts at.
+    pub from: Vec3,
+    /// The corner it ends at.
+    pub to: Vec3,
+    /// Its length.
+    pub length: f64,
+    /// The least length at which the two corners' mitres stay clear of each other within the
+    /// profile.
+    pub needed: f64,
+}
+
+/// The straight side of `path` on which a profile's sweep, turning with the path and mitred at
+/// its corners, crosses itself: `points`, the profile's where the path starts, reach so far to
+/// the inside that the mitre at the side's end comes before the mitre at its start. The side
+/// shortest of what it needs, the last of those equally short; `None` where every side is long
+/// enough to `tol`.
+///
+/// A point at `v` from the path, carried along the direction `t`, meets the plane halving the
+/// corner between `t` and another direction `u`, square to `m = t + u`, at `v·m / t·m` before the
+/// corner. So between the mitres `m0` and `m1` it needs a side of `v·m1 / t·m1 - v·m0 / t·m0`.
+///
+/// Only sides between two corners are looked at (a turn of more than a thousandth of a radian),
+/// and none past a free-form span, where the profile's place is not known here. A closed path's
+/// last side meets its first at a corner like any other.
+#[must_use]
+pub fn side_short_of_its_mitres(path: &[PathSpan], points: &[Vec3], tol: f64) -> Option<ShortSide> {
+    let zero = Vec3::new(0.0, 0.0, 0.0);
+    let ends: Vec<(Vec3, Vec3)> = path.iter().map(PathSpan::tangents).collect::<Option<_>>()?;
+    let start = path.first()?.start();
+    let closed = len3(path.last()?.end() - start) <= tol;
+    let corner = |t: Vec3, u: Vec3| crate::det::atan2(len3(cross3(t, u)), dot3(t, u)) > 1e-3;
+    // each point from the path, where the span at hand starts
+    let mut at: Vec<Vec3> = points.iter().map(|p| *p - start).collect();
+    let mut worst: Option<ShortSide> = None;
+    let mut before = if closed {
+        ends.last().map(|e| e.1)
+    } else {
+        None
+    };
+    for (i, (s, (t, end))) in path.iter().zip(&ends).enumerate() {
+        let after = match ends.get(i + 1) {
+            Some(e) => Some(e.0),
+            None if closed => ends.first().map(|e| e.0),
+            None => None,
+        };
+        match (*s, before, after) {
+            (PathSpan::Line { a, b }, Some(p), Some(q)) if corner(p, *t) && corner(*t, q) => {
+                let (m0, m1) = (p + *t, *t + q);
+                let (c0, c1) = (dot3(*t, m0), dot3(*t, m1));
+                // (a path turning straight back has no mitre)
+                if c0 > 1e-9 && c1 > 1e-9 {
+                    let needed = at
+                        .iter()
+                        .map(|v| dot3(*v, m1) / c1 - dot3(*v, m0) / c0)
+                        .fold(0.0, f64::max);
+                    let length = len3(b - a);
+                    let short = needed - length;
+                    if short > tol && worst.is_none_or(|w| short >= w.needed - w.length - tol) {
+                        worst = Some(ShortSide {
+                            from: a,
+                            to: b,
+                            length,
+                            needed,
+                        });
+                    }
+                }
+            }
+            (PathSpan::Arc { axis, angle, .. }, _, _) => {
+                let k = unit3(axis)?;
+                for v in &mut at {
+                    *v = rotate_about(*v, zero, k, angle);
+                }
+            }
+            (PathSpan::Curve { .. } | PathSpan::Bezier(_), _, _) => break,
+            _ => {}
+        }
+        if let Some(q) = after {
+            let axis = cross3(*end, q);
+            if let Some(k) = unit3(axis) {
+                let turn = crate::det::atan2(len3(axis), dot3(*end, q));
+                for v in &mut at {
+                    *v = rotate_about(*v, zero, k, turn);
+                }
+            }
+        }
+        before = Some(*end);
+    }
+    worst
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use cad_values::Vec2;
+
+    /// A path along x, a quarter turn of radius 5 to the left, and on along y. A section square to
+    /// its start may reach 5 to the left, where the turn's axis is, and any distance to the right;
+    /// round the mirrored path it is the other way about. An arc given by a negative angle about
+    /// the opposite axis is the same arc. Without the turn nothing is past an axis.
+    #[test]
+    fn a_section_reaches_past_an_arc_only_on_the_side_of_its_axis() {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let path = |side: f64, flipped: bool| {
+            let way = if flipped { -1.0 } else { 1.0 };
+            [
+                PathSpan::Line {
+                    a: Vec3::new(0.0, 0.0, 0.0),
+                    b: Vec3::new(10.0, 0.0, 0.0),
+                },
+                PathSpan::Arc {
+                    a: Vec3::new(10.0, 0.0, 0.0),
+                    center: Vec3::new(10.0, 5.0 * side, 0.0),
+                    axis: Vec3::new(0.0, 0.0, side * way),
+                    angle: std::f64::consts::FRAC_PI_2 * way,
+                },
+                PathSpan::Line {
+                    a: Vec3::new(15.0, 5.0 * side, 0.0),
+                    b: Vec3::new(15.0, 20.0 * side, 0.0),
+                },
+            ]
+        };
+        let section = |from: f64, to: f64| {
+            [Seg2::Line {
+                a: Vec2::new(from, 1.0),
+                b: Vec2::new(to, 1.0),
+            }]
+        };
+        for flipped in [false, true] {
+            for (from, to, left, right) in [
+                (-4.0, 4.0, false, false),
+                (-1.0, 6.0, true, false),
+                (-6.0, 1.0, false, true),
+                (0.0, 5.0, false, false),
+            ] {
+                let past =
+                    |side| reaches_past_an_arc(&path(side, flipped), &plane, &section(from, to));
+                assert_eq!((past(1.0), past(-1.0)), (left, right), "{from} to {to}");
+            }
+        }
+        let [straight, ..] = path(1.0, false);
+        assert!(!reaches_past_an_arc(
+            &[straight],
+            &plane,
+            &section(-9.0, 9.0)
+        ));
+    }
+
+    /// Along x to (40, 0), a quarter turn of radius 20 about (40, 20) and on along y to (60, 40): the
+    /// outline 8 inside it, a radius of 12, runs beside it from either end, and so does one 3 above.
+    /// Its first line may start before the path. A turn of radius 13 about the same centre doesn't
+    /// meet the lines, a last line that stops 1 short ends too early, and a rail that leaves the path
+    /// by 0.1 over a line, or comes in more pieces, is not beside it.
+    #[test]
+    fn an_outline_inside_a_path_runs_beside_it() {
+        let outline = |inside: f64, up: f64, before: f64, end: f64, out: f64| {
+            let p = |x: f64, y: f64| Vec3::new(x, y, up);
+            let bend = p(40.0, inside);
+            vec![
+                PathSpan::Line {
+                    a: p(-before, inside + out),
+                    b: bend,
+                },
+                PathSpan::Arc {
+                    a: bend,
+                    center: p(40.0, 20.0),
+                    axis: Vec3::new(0.0, 0.0, 1.0),
+                    angle: std::f64::consts::FRAC_PI_2,
+                },
+                PathSpan::Line {
+                    a: p(60.0 - inside, 20.0),
+                    b: p(60.0 - inside, end),
+                },
+            ]
+        };
+        let path = outline(0.0, 0.0, 0.0, 40.0, 0.0);
+        let back = |rail: &[PathSpan]| -> Vec<PathSpan> {
+            rail.iter().rev().map(PathSpan::reversed).collect()
+        };
+        for rail in [
+            outline(8.0, 0.0, 0.0, 40.0, 0.0),
+            outline(8.0, 3.0, 5.0, 40.0, 0.0),
+            outline(-8.0, 0.0, 0.0, 41.0, 0.0),
+        ] {
+            assert!(runs_beside(&path, &rail, 1e-6), "{rail:?}");
+            assert!(runs_beside(&path, &back(&rail), 1e-6), "{rail:?}");
+            assert!(runs_beside(&back(&path), &rail, 1e-6), "{rail:?}");
+        }
+        let mut tight = outline(8.0, 0.0, 0.0, 40.0, 0.0);
+        if let Some(PathSpan::Arc { a, .. }) = tight.get_mut(1) {
+            a.y -= 1.0;
+        }
+        let whole = outline(8.0, 0.0, 0.0, 40.0, 0.0);
+        for rail in [
+            tight,
+            outline(8.0, 0.0, 0.0, 39.0, 0.0),
+            outline(8.0, 0.0, 0.0, 40.0, 0.1),
+            outline(f64::NAN, 0.0, 0.0, 40.0, 0.0),
+            whole.get(..2).unwrap().to_vec(),
+            Vec::new(),
+        ] {
+            assert!(!runs_beside(&path, &rail, 1e-6), "{rail:?}");
+        }
+        assert!(!runs_beside(&[], &[], 1e-6));
+    }
+
+    /// A rail that leaves the path by less than the tolerance on each of 1,000 lines is 0.005 off at
+    /// the end: not beside it. One a constant distance away is, over as many lines.
+    #[test]
+    fn small_drifts_along_a_rail_add_up() {
+        let chain = |away: f64, drift: f64| -> Vec<PathSpan> {
+            let p = |i: u32| Vec3::new(f64::from(i), away + drift * f64::from(i), 0.0);
+            (0..1000)
+                .map(|i| PathSpan::Line {
+                    a: p(i),
+                    b: p(i + 1),
+                })
+                .collect()
+        };
+        let path = chain(0.0, 0.0);
+        assert!(runs_beside(&path, &chain(1.0, 0.0), 1e-5));
+        assert!(!runs_beside(&path, &chain(1.0, 5e-6), 1e-5));
+        assert!(!runs_beside(&path, &chain(1.0, -5e-6), 1e-5));
+    }
+
+    /// The same round twenty quarter turns: a rail whose turns are each 5e-6 wider than the one
+    /// before ends 1e-4 off.
+    #[test]
+    fn small_drifts_along_a_coil_add_up() {
+        let coil = |radius: f64, drift: f64| -> Vec<PathSpan> {
+            let mut at = Vec3::new(radius, 0.0, 0.0);
+            let mut center = Vec3::default();
+            let axis = Vec3::new(0.0, 0.0, 1.0);
+            (0..20)
+                .map(|_| {
+                    let turn = PathSpan::Arc {
+                        a: at,
+                        center,
+                        axis,
+                        angle: std::f64::consts::FRAC_PI_2,
+                    };
+                    at = turn.end();
+                    // the next turn's centre moves back from its start, which makes it wider
+                    center = center + (center - at) * (drift / len3(center - at));
+                    turn
+                })
+                .collect()
+        };
+        let path = coil(20.0, 0.0);
+        assert!(runs_beside(&path, &coil(12.0, 0.0), 1e-5));
+        assert!(!runs_beside(&path, &coil(12.0, 5e-6), 1e-5));
+    }
 
     /// A path leaving a right-angle corner along x, the mitre plane halving the corner (normal
     /// (1, 1, 0)/√2): a point `s` along it is `s/√2` beyond the plane, so it is first 1 beyond
@@ -1598,6 +2106,10 @@ mod tests {
             1e-6
         ));
         assert!(!runs_square_to(&[], z, 16, 1e-6));
+        // At its start alone: the rising span sets off out of the plane, the circle in it.
+        assert!(starts_square_to(&[circle, rising], z, 1e-6));
+        assert!(!starts_square_to(&[rising, circle], z, 1e-6));
+        assert!(!starts_square_to(&[], z, 1e-6));
     }
 
     /// `seg` drawn on a plane that the X axis runs in and that rises by `tilt` along Y.
@@ -2122,6 +2634,144 @@ mod tests {
                 b: v(1.0, 0.0, 0.0)
             }
             .flat(),
+            None
+        );
+    }
+
+    /// The four sides of a `2 x` by `2 y` rectangle about the origin, anticlockwise from the
+    /// middle of its left side, which is in two pieces.
+    fn rectangle_from_its_left_side(x: f64, y: f64) -> Vec<PathSpan> {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let c = [
+            v(-x, 0.0),
+            v(-x, -y),
+            v(x, -y),
+            v(x, y),
+            v(-x, y),
+            v(-x, 0.0),
+        ];
+        c.windows(2)
+            .map(|w| PathSpan::Line { a: w[0], b: w[1] })
+            .collect()
+    }
+
+    /// A profile in the plane x = -30 on the left side of a 60 x 40 rectangle: the path is begun
+    /// at the left side's end nearest it, along the side that leaves the plane, the left side
+    /// whole and last, whichever span the path is given from. A path that stays in the plane, or
+    /// is open, is left.
+    #[test]
+    fn a_closed_path_starts_where_it_leaves_the_profiles_plane() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let path = rectangle_from_its_left_side(30.0, 20.0);
+        let plane = plane_new(
+            v(-30.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let begun = |path: &[PathSpan], y: [f64; 2]| {
+            closed_path_leaving_plane(path, &plane, &y.map(|y| v(-30.0, y)), 8, 1e-6)
+        };
+        let corners = |path: Vec<PathSpan>| path.iter().map(PathSpan::start).collect::<Vec<_>>();
+        let low = corners(begun(&path, [-18.0, -8.0]).unwrap());
+        let want = [
+            v(-30.0, -20.0),
+            v(30.0, -20.0),
+            v(30.0, 20.0),
+            v(-30.0, 20.0),
+        ];
+        assert_eq!(low, want);
+        let high = begun(&path, [18.0, 8.0]).unwrap();
+        assert_eq!(high.last().map(PathSpan::end), Some(v(-30.0, 20.0)));
+        let want = [
+            v(-30.0, 20.0),
+            v(30.0, 20.0),
+            v(30.0, -20.0),
+            v(-30.0, -20.0),
+        ];
+        assert_eq!(corners(high), want);
+        assert_eq!(begun(&path[..4], [-18.0, -8.0]), None);
+        for k in 1..path.len() {
+            let mut turned = path.clone();
+            turned.rotate_left(k);
+            let got = corners(begun(&turned, [-18.0, -8.0]).unwrap());
+            assert_eq!(got, low, "from span {k}");
+        }
+        let flat = plane_new(
+            v(0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        assert_eq!(
+            closed_path_leaving_plane(&path, &flat, &[v(0.0, 0.0)], 8, 1e-6),
+            None
+        );
+    }
+
+    /// A rectangle notched in from its left side has two runs of spans in the plane x = -30: the
+    /// path is begun at the outer end of the run the profile stands at, and not of the other.
+    #[test]
+    fn of_two_runs_in_the_plane_the_profiles_own_is_left() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let c = [
+            v(-30.0, -20.0),
+            v(30.0, -20.0),
+            v(30.0, 20.0),
+            v(-30.0, 20.0),
+            v(-30.0, 5.0),
+            v(-20.0, 5.0),
+            v(-20.0, -5.0),
+            v(-30.0, -5.0),
+        ];
+        let path: Vec<PathSpan> = (0..8)
+            .map(|i| PathSpan::Line {
+                a: c[i],
+                b: c[(i + 1) % 8],
+            })
+            .collect();
+        let plane = plane_new(
+            v(-30.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        )
+        .unwrap();
+        for (y, at) in [([18.0, 8.0], c[3]), ([-18.0, -8.0], c[0])] {
+            let points = y.map(|y| v(-30.0, y));
+            let got = closed_path_leaving_plane(&path, &plane, &points, 8, 1e-6).unwrap();
+            assert_eq!(got.first().map(PathSpan::start), Some(at), "{y:?}");
+        }
+    }
+
+    /// Round the inside of a 60 x 40 rectangle each corner's mitre takes a profile `w` wide `w`
+    /// along both sides, so a side needs `2 w`: 20 fits the 40 mm sides, 25 needs 50 there, and
+    /// 35 needs 70, which the 60 mm sides are short of too (by less). To the outside any width
+    /// fits, and so does any height square to the path's plane.
+    #[test]
+    fn a_side_needs_twice_the_profiles_reach_inside_right_angles() {
+        let v = Vec3::new;
+        let line = |a: Vec3, b: Vec3| PathSpan::Line { a, b };
+        let c = [
+            v(-30.0, -20.0, 0.0),
+            v(30.0, -20.0, 0.0),
+            v(30.0, 20.0, 0.0),
+            v(-30.0, 20.0, 0.0),
+        ];
+        let path: Vec<PathSpan> = (0..4).map(|i| line(c[i], c[(i + 1) % 4])).collect();
+        let short = |w: f64| {
+            let points = [c[0], v(-30.0, -20.0 + w, 90.0)];
+            side_short_of_its_mitres(&path, &points, 1e-6)
+        };
+        assert_eq!(short(20.0), None);
+        assert_eq!(short(-200.0), None);
+        for w in [25.0, 35.0] {
+            let s = short(w).unwrap();
+            assert_eq!((s.from, s.to, s.length), (c[3], c[0], 40.0));
+            assert!((s.needed - 2.0 * w).abs() < 1e-9, "{s:?}");
+        }
+        // Open, the first and the last side have one corner each.
+        assert_eq!(
+            side_short_of_its_mitres(&path[..2], &[v(-30.0, 5.0, 0.0)], 1e-6),
             None
         );
     }

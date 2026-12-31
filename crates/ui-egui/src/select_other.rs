@@ -517,10 +517,8 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         _ => true,
     });
     let mut found = crate::viewport::candidates(app, &hits);
-    let section = app
-        .dialog
-        .as_ref()
-        .is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }) && crate::dialogs::section::takes_picks(&app.session, d));
+    let section =
+        app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind) && crate::dialogs::section::takes_picks(&app.session, d));
     if section {
         // A partly cut rim's centre can lie in the half the section removes.
         let cut = crate::viewport::section_planes(app);
@@ -1121,7 +1119,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         {
             d.prepare_add_pick(&app.session, &row.sel);
         }
-        crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
+        crate::viewport::dialog_pick_with_add(app, &row.hit, row.sel.clone(), add);
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
         crate::brush_3d::remember_pick(app, &row.hit);
@@ -1472,7 +1470,7 @@ pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind));
     app.viewport.hover =
         popup.hovered.and_then(|i| popup.rows.get(i)).filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|row| {
             match (&row.hit, &row.sel) {
