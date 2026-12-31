@@ -161,6 +161,7 @@ mod past_voids;
 mod recess_rim;
 mod resize;
 mod rim_cone;
+mod rim_past_flat;
 mod rim_round;
 mod room;
 mod round_into_wall;
@@ -4918,7 +4919,10 @@ const NO_COMMENT: &str = "<no comment>";
 /// thread's groove crosses, which the kernel refuses, is the cut by the chamfer's cone
 /// ([`solidcore::blend::rim_cone`]): it takes the whole rim, whichever of its edges are
 /// picked, and its distance runs from the crest's circle (the bore or the shaft as the thread
-/// left it) along the flat face and down the crest's wall.
+/// left it) along the flat face and down the crest's wall. A chamfer of a
+/// whole circular rim that runs past its flat face over a smooth edge onto a round stays the cone
+/// it is on the flat and ends where it meets the round ([`solidcore::blend::rim_cone::past_flat`]);
+/// where it would run past the round too, or into anything else, it is refused.
 ///
 /// # Errors
 /// [`Error::Argument`] for no edges, an index past its list or repeated, sizes neither one nor
@@ -7694,6 +7698,50 @@ fn blend_routes(
                 .unwrap_or(0.0)
         })
         .collect();
+    // (#45171) a circular rim whose chamfer runs past its flat onto a round at the flat's edge:
+    // the cut by its cone, an event of the geometry read before anything is built
+    // ([`rim_past_flat::chamfer_past_the_flat`]). The executives build that chamfer too large
+    // with no message, so once it is planned its answer stands. The other edges asked go first,
+    // as a blend of their own
+    if kind == Blend::Chamfer && corners == Corners::Filled {
+        if let Some(made) = crate::attempts::run_opt("ops.blend.chamfer_past_flat", || {
+            rim_past_flat::chamfer_past_the_flat(
+                body,
+                order,
+                edges,
+                rim_past_flat::Sizes::Each(&each),
+                options.contract,
+                options.judge,
+                |on, others| {
+                    let sizes: Vec<f64> = others
+                        .asked
+                        .iter()
+                        .filter_map(|&i| each.get(i).copied())
+                        .collect();
+                    let turns: Vec<EdgeTurn> = others
+                        .asked
+                        .iter()
+                        .filter_map(|&i| edge_turns.get(i).copied())
+                        .collect();
+                    blend_impl_in(
+                        on,
+                        None,
+                        kind,
+                        others.edges,
+                        &sizes,
+                        &turns,
+                        &[],
+                        corners,
+                        options,
+                        in_turn,
+                        split,
+                    )
+                },
+            )
+        })? {
+            return Ok(made);
+        }
+    }
     // where picks by place end, for the last try below to know them again
     let picked_ends = if order.is_none() && in_turn == InTurn::No && edges.len() >= 2 {
         taken_whole::picked_ends(body, edges).ok().flatten()
@@ -18542,6 +18590,40 @@ fn chamfer_sides_once(
 ) -> Result<()> {
     if !sides_ok(edges, along, distance, second) {
         return Err(Error::Argument);
+    }
+    // (#45171) a circular rim whose chamfer runs past its flat onto a round at the flat's edge:
+    // the cut by its cone, as a chamfer asked by one distance ([`blend_routes`]), its slope the
+    // two sizes' where the flat and the wall meet square
+    if crate::attempts::run_opt("ops.chamfer_sides.past_flat", || {
+        rim_past_flat::chamfer_past_the_flat(
+            body,
+            order,
+            edges,
+            rim_past_flat::Sizes::Sides {
+                along,
+                distance,
+                second,
+            },
+            contract,
+            None,
+            |on, others| {
+                chamfer_sides_impl(
+                    on,
+                    None,
+                    others.edges,
+                    Along::Faces(others.along),
+                    distance,
+                    second,
+                    contract,
+                    in_turn,
+                )
+                .map(|()| Blended::default())
+            },
+        )
+    })?
+    .is_some()
+    {
+        return Ok(());
     }
     // (#24691) convex and concave edges that meet tangentially, folding back: in two turns, as
     // the chamfers of one distance

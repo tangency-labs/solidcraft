@@ -1209,6 +1209,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   the concave chamfer's rails and nothing else of the part comes near (`blend/fill_past_flat.rs`,
   #38112). An earlier flat too wide for that keeps both Ends as they are. Equal distances and the
   Mitre only.
+- **A circular rim's chamfer past its flat, onto a round.** Between a flat and a cylinder square
+  to it a chamfer is the cone through its feet, `d` along the flat and `h` down the wall. Rolled
+  onto a round at the flat's edge by its offsets, as a ball rolls, it takes off too much, and a
+  hole of radius R whose axis is c from the round's side has no such chamfer past d = (c - R) / 2.
+  So where the whole rim is picked and an edge of the flat nearer than the foot has a smooth face
+  past it that falls away, the chamfer is the cone itself, cut as its section turned about the
+  axis and ending where it meets the round, as when the round is made after it. It is planned from
+  the edges' curves before anything is built (`blend/rim_cone/past_flat.rs`), and refused where
+  the material it takes is bounded by anything but the cone, the rim's wall, the flat and those
+  faces (`RailLeavesFace`). A face that rises from the flat (a cove), an open arc and a straight
+  edge roll as before. Tests: `solidcore-ops/tests/blend.rs`, module `rim_past_its_flat`.
 - **A concave blend whose end face stops at a rising one.** The End of a round or chamfer lies on
   the end face E carried on as far as the rails need. Where E stops at an inside edge short of a
   rail and a flat face Q rises from there (an arm's top, level beside the corner and then sloping

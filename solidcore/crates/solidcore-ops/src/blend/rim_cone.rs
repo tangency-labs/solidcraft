@@ -260,7 +260,7 @@ fn cut_by_cone(
 
 /// The edges of `b` at the indices `edges` of `edge_order`; `None` where an index is past it or
 /// names an edge `b` does not hold.
-fn picked(b: &Brep, edge_order: &[EdgeId], edges: &[usize]) -> Option<Vec<EdgeId>> {
+pub(super) fn picked(b: &Brep, edge_order: &[EdgeId], edges: &[usize]) -> Option<Vec<EdgeId>> {
     let mut picked = Vec::with_capacity(edges.len());
     for &i in edges {
         match edge_order.get(i) {
@@ -276,7 +276,7 @@ fn picked(b: &Brep, edge_order: &[EdgeId], edges: &[usize]) -> Option<Vec<EdgeId
 ///
 /// # Errors
 /// The kernel's errors from the revolve.
-fn tool(cone: &RimCone) -> Result<Body> {
+pub(super) fn tool(cone: &RimCone) -> Result<Body> {
     let [a, b, c] = cone.section.map(|p| {
         let q = cone.at(p);
         [q.x, q.y, q.z]

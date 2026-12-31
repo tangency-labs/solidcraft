@@ -45540,6 +45540,383 @@ fn a_knife_edges_chamfer_distances_are_along_its_faces() {
     }
 }
 
+/// (solidcraft#45171) A chamfer of a circular rim that runs past the rim's flat face onto a round
+/// at the flat's edge: the cone it is on the flat, all the way, ending where it meets the round.
+///
+/// The part: a block 0 <= x <= 40, |y| <= 20, -12 <= z <= 0 with a hole of radius `R` about the
+/// vertical line through (`CX`, 0), its top edge at x = 0 rounded at `F`. The top is flat from
+/// x = `F` on, so past the rim it is `CX - R - F` = 1.75 wide.
+mod rim_past_its_flat {
+    use super::*;
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::RoomReason;
+
+    const CX: f64 = 9.0;
+    const R: f64 = 2.75;
+    const F: f64 = 4.5;
+    const HIGH: f64 = 12.0;
+
+    fn block_to(x: f64) -> Body {
+        make_box([0.0, -20.0, -HIGH], [x, 40.0, HIGH]).unwrap()
+    }
+
+    fn drilled(part: Body, x: f64, r: f64) -> Body {
+        let drill = make_cylinder([x, 0.0, -HIGH - 1.0], r, HIGH + 2.0).unwrap();
+        boolean(part, drill, BooleanOp::Subtract).unwrap().unwrap()
+    }
+
+    fn rounded(part: &Body, x: f64, r: f64) {
+        let edge = nearest_edge(part, [x, 0.0, 0.0]);
+        blend(part, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+    }
+
+    fn part() -> Body {
+        let part = drilled(block_to(40.0), CX, R);
+        rounded(&part, 0.0, F);
+        part
+    }
+
+    /// The circle of radius `r` about the vertical line through (`x`, 0) at `z`, picked where no
+    /// seam of its wall ends on it.
+    fn circle(part: &Body, x: f64, r: f64, z: f64) -> usize {
+        nearest_edge(part, [x + 0.6 * r, 0.8 * r, z])
+    }
+
+    fn rim(part: &Body, z: f64) -> usize {
+        circle(part, CX, R, z)
+    }
+
+    fn chamfered(part: &Body, edges: &[usize], d: f64) -> Result<(), Error> {
+        blend(part, Blend::Chamfer, edges, &[d], &[], Corners::Filled).map(|_| ())
+    }
+
+    /// Simpson's rule on x = a + (b - a)(3 s^2 - 2 s^3), 0 <= s <= 1, whose slope is 0 at both
+    /// ends: the integrands below end in a root of x there, which this takes out.
+    fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+        let n = 4000;
+        let at = |i: i32| {
+            let s = f64::from(i) / f64::from(n);
+            f(a + (b - a) * s * s * (3.0 - 2.0 * s)) * (b - a) * 6.0 * s * (1.0 - s)
+        };
+        let sum: f64 = (0..=n)
+            .map(|i| match i {
+                0 => at(i),
+                i if i == n => at(i),
+                i if i % 2 == 1 => 4.0 * at(i),
+                i => 2.0 * at(i),
+            })
+            .sum();
+        sum / f64::from(3 * n)
+    }
+
+    /// The ring a chamfer `along` the flat and `down` the wall takes off an endless flat: the
+    /// triangle of the rim's circle and the two feet turned about the axis (Pappus).
+    fn ring(along: f64, down: f64) -> f64 {
+        PI * along * down * (R + along / 3.0)
+    }
+
+    /// What of that ring is air over the round, so not taken off.
+    ///
+    /// With S = R + along and k = down / along, the cone lies k (S - rho) under the flat's plane
+    /// at rho from the axis, and the round a(x) = F - sqrt(F^2 - (F - x)^2) at x < F. A column
+    /// of the ring is k (S - rho) high and holds the lesser of that and a(x) of air. At one x,
+    /// with u = CX - x, the ring runs over |y| <= Y = sqrt(S^2 - u^2), and the round is over the
+    /// cone where rho < S - a / k, so |y| <= y1 = sqrt((S - a / k)^2 - u^2) (0 where there is
+    /// none). The air in the strip at x is then
+    ///   2 [ a y1 + k (S (Y - y1) - G(Y) + G(y1)) ],
+    /// G(y) = (y sqrt(u^2 + y^2) + u^2 ln(y + sqrt(u^2 + y^2))) / 2 the integral of
+    /// sqrt(u^2 + y^2). It is added up over CX - S <= x <= F, in two parts at the x where y1
+    /// ends (the cone meets the round on y = 0).
+    fn air(along: f64, down: f64) -> f64 {
+        let (s, k) = (R + along, down / along);
+        let a = |x: f64| F - (F * F - (F - x) * (F - x)).max(0.0).sqrt();
+        let g = |u: f64, y: f64| {
+            let r = u.hypot(y);
+            0.5 * (y * r + u * u * (y + r).ln())
+        };
+        let strip = |x: f64| {
+            let u = CX - x;
+            let wide = (s * s - u * u).max(0.0).sqrt();
+            let over = (s - a(x) / k).max(0.0);
+            let y1 = (over * over - u * u).max(0.0).sqrt();
+            2.0 * (a(x) * y1 + k * (s * (wide - y1) - g(u, wide) + g(u, y1)))
+        };
+        let (mut low, mut high) = (CX - s, F);
+        for _ in 0..200 {
+            let middle = 0.5 * (low + high);
+            if s - a(middle) / k > CX - middle {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        integral(strip, CX - s, low) + integral(strip, low, F)
+    }
+
+    /// `part` is one valid solid and `taken` is gone from `before`, to a ten-thousandth of it.
+    fn assert_taken(part: &Body, before: f64, taken: f64, case: &str) {
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {report}");
+        assert_eq!(part.solid_count().unwrap(), 1, "{case}");
+        let gone = before - part.volume(1e-10).unwrap();
+        assert!(
+            (gone - taken).abs() <= 1e-4 * taken,
+            "{case}: {gone} is gone, not {taken}"
+        );
+    }
+
+    /// `asked` is refused for want of flat, `part` left as it was.
+    fn assert_refused(part: &Body, asked: impl Fn(&Body) -> Result<(), Error>, case: &str) {
+        let was = part.to_record().unwrap().0;
+        let refused = asked(part).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                Error::TooLarge {
+                    why: Some(RoomReason::RailLeavesFace),
+                    ..
+                }
+            ),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(part.to_record().unwrap().0, was, "{case}");
+    }
+
+    /// Past a flat 1.75 wide: 1.9 just past it, 2.9 well past it, and 3.6, which was refused (no
+    /// point lies 3.6 inside both the hole's wall and the round: none does past
+    /// (CX - R) / 2 = 3.125). 1.5 stays on the flat and is the whole ring. By [`ring`] less
+    /// [`air`]: 38.3708, 98.0398 and 160.0112; the first two came out at 38.523 and 118.642.
+    #[test]
+    fn the_chamfer_is_the_cone_and_ends_on_the_round() {
+        all_fixes();
+        for (d, about) in [(1.9, 38.370_757), (2.9, 98.039_822), (3.6, 160.011_240)] {
+            let taken = ring(d, d) - air(d, d);
+            assert!((taken - about).abs() < 1e-5, "{d}: {taken}");
+            let part = part();
+            let before = part.volume(1e-10).unwrap();
+            chamfered(&part, &[rim(&part, 0.0)], d).unwrap();
+            assert_taken(&part, before, taken, &format!("{d}"));
+        }
+        let part = part();
+        let before = part.volume(1e-10).unwrap();
+        chamfered(&part, &[rim(&part, 0.0)], 1.5).unwrap();
+        assert_taken(&part, before, ring(1.5, 1.5), "on the flat");
+    }
+
+    /// The block 2 `CX` wide, both its top edges rounded: the chamfer runs past the flat on both
+    /// sides of the hole, twice the air.
+    #[test]
+    fn a_round_on_both_sides_of_the_hole() {
+        all_fixes();
+        let part = drilled(block_to(2.0 * CX), CX, R);
+        rounded(&part, 0.0, F);
+        rounded(&part, 2.0 * CX, F);
+        let before = part.volume(1e-10).unwrap();
+        chamfered(&part, &[rim(&part, 0.0)], 2.9).unwrap();
+        assert_taken(&part, before, ring(2.9, 2.9) - 2.0 * air(2.9, 2.9), "both");
+    }
+
+    /// The part turned out of the axes: the same volume goes.
+    #[test]
+    fn a_part_turned_out_of_the_axes() {
+        all_fixes();
+        let part = part();
+        let edge = rim(&part, 0.0);
+        let turn = solidcore_ops::affine::rotation([3.0, -2.0, 5.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+        part.transform(&turn).unwrap();
+        let before = part.volume(1e-10).unwrap();
+        chamfered(&part, &[edge], 2.9).unwrap();
+        assert_taken(&part, before, ring(2.9, 2.9) - air(2.9, 2.9), "turned");
+    }
+
+    /// Two cuts of one part commute: the hole chamfered on the whole flat and the block's edge
+    /// rounded after is the same part as the round first.
+    #[test]
+    fn the_chamfer_before_the_round_is_the_same_part() {
+        all_fixes();
+        let round_first = part();
+        chamfered(&round_first, &[rim(&round_first, 0.0)], 2.9).unwrap();
+        let chamfer_first = drilled(block_to(40.0), CX, R);
+        chamfered(&chamfer_first, &[rim(&chamfer_first, 0.0)], 2.9).unwrap();
+        rounded(&chamfer_first, 0.0, F);
+        let (one, other) = (
+            round_first.volume(1e-10).unwrap(),
+            chamfer_first.volume(1e-10).unwrap(),
+        );
+        assert!(
+            (one - other).abs() <= 1e-4 * ring(2.9, 2.9),
+            "{one} {other}"
+        );
+    }
+
+    /// Both rims of the hole at once, the bottom's flat all round, by [`blend`] and by
+    /// [`chamfer_sides`] of twice one distance: the top's cone and the bottom's whole ring.
+    #[test]
+    fn a_rim_past_its_flat_with_one_on_its_flat() {
+        all_fixes();
+        let d = 2.9;
+        let taken = 2.0 * ring(d, d) - air(d, d);
+        let part = part();
+        let before = part.volume(1e-10).unwrap();
+        let sides = part.copy().unwrap();
+        let rims = [rim(&part, 0.0), rim(&part, -HIGH)];
+        chamfered(&part, &rims, d).unwrap();
+        assert_taken(&part, before, taken, "blend");
+        let along = rims.map(|e| edge_faces_along(&sides, e, [0.0, 0.0, 1.0]).unwrap()[0].0);
+        chamfer_sides(&sides, &rims, &along, d, ChamferSecond::Distance(d)).unwrap();
+        assert_taken(&sides, before, taken, "sides");
+    }
+
+    /// Two distances, and a distance and an angle, are cones of another slope and end on the round
+    /// alike: 2.9 along the top and 1.6 down the wall, asked from the top's side, from the wall's
+    /// and as 2.9 at the angle whose tangent is 1.6 / 2.9; and 3.6 with 2. By [`ring`] less
+    /// [`air`]: 54.0357 and 88.6424.
+    #[test]
+    fn unequal_sizes_are_a_cone_past_the_flat_too() {
+        all_fixes();
+        let up = [0.0, 0.0, 1.0];
+        for (along, down, about) in [(2.9, 1.6, 54.035_733), (3.6, 2.0, 88.642_410)] {
+            let taken = ring(along, down) - air(along, down);
+            assert!((taken - about).abs() < 1e-5, "{along} {down}: {taken}");
+            let angle = det::atan2(down, along);
+            for (case, from_top, first, second) in [
+                ("from the top", true, along, ChamferSecond::Distance(down)),
+                ("from the wall", false, down, ChamferSecond::Distance(along)),
+                ("by an angle", true, along, ChamferSecond::Angle(angle)),
+            ] {
+                let part = part();
+                let edge = rim(&part, 0.0);
+                let [one, other] = edge_faces_along(&part, edge, up).unwrap();
+                let (top, wall) = if one.1 > other.1 {
+                    (one.0, other.0)
+                } else {
+                    (other.0, one.0)
+                };
+                let before = part.volume(1e-10).unwrap();
+                let face = if from_top { top } else { wall };
+                chamfer_sides(&part, &[edge], &[face], first, second).unwrap();
+                assert_taken(&part, before, taken, &format!("{along} {down} {case}"));
+            }
+        }
+    }
+
+    /// A post of radius 10 with a bore of radius 3 down it whose rim is rounded at 3: the top is
+    /// flat from 6 to 10 off the axis, and the outer rim's chamfer of 5 runs past it to the
+    /// round. At rho off the axis the cone lies h = rho - 5 under the top and the round
+    /// a = 3 - sqrt(9 - (6 - rho)^2) (rho < 6), so the ring pi 5^2 (10 - 5/3) goes less the
+    /// integral of 2 pi rho min(h, a) over 5 <= rho <= 6. They are alike at w = 6 - rho where
+    /// 1 - w = 3 - sqrt(9 - w^2), 2 w^2 + 4 w - 5 = 0: w = sqrt(3.5) - 1.
+    #[test]
+    fn a_boss_s_rim_past_its_flat() {
+        all_fixes();
+        let post = make_cylinder([0.0, 0.0, -HIGH], 10.0, HIGH).unwrap();
+        let part = drilled(post, 0.0, 3.0);
+        let bore = circle(&part, 0.0, 3.0, 0.0);
+        blend(&part, Blend::Round, &[bore], &[3.0], &[], Corners::Filled).unwrap();
+        let before = part.volume(1e-10).unwrap();
+        let alike = 7.0 - 3.5_f64.sqrt();
+        let a = |rho: f64| 3.0 - (9.0 - (6.0 - rho) * (6.0 - rho)).sqrt();
+        let air = integral(|rho| 2.0 * PI * rho * (rho - 5.0), 5.0, alike)
+            + integral(|rho| 2.0 * PI * rho * a(rho), alike, 6.0);
+        let taken = PI * 25.0 * (10.0 - 5.0 / 3.0) - air;
+        chamfered(&part, &[circle(&part, 0.0, 10.0, 0.0)], 5.0).unwrap();
+        assert_taken(&part, before, taken, "boss");
+    }
+
+    /// What a cone takes off between `from` and `to` off its axis: `cone(rho)` deep there, less
+    /// what the round already took at (rho, t), `gone(rho, t)`, t the angle from the direction
+    /// both are the same to either side of. By midpoints over half the turn, twice.
+    fn left_of_the_cone(
+        [from, to]: [f64; 2],
+        cone: impl Fn(f64) -> f64,
+        gone: impl Fn(f64, f64) -> f64,
+    ) -> f64 {
+        let n = 600;
+        let (dr, dt) = ((to - from) / f64::from(n), PI / f64::from(n));
+        let mut sum = 0.0;
+        for i in 0..n {
+            let rho = from + (f64::from(i) + 0.5) * dr;
+            for j in 0..n {
+                let t = (f64::from(j) + 0.5) * dt;
+                sum += rho * (cone(rho) - gone(rho, t)).max(0.0);
+            }
+        }
+        2.0 * sum * dr * dt
+    }
+
+    /// How deep a round of radius `r` lies under the flat, `past` beyond the flat's end.
+    fn round_under(r: f64, past: f64) -> f64 {
+        r - (r * r - past.max(0.0) * past.max(0.0)).sqrt()
+    }
+
+    /// A post of radius 10 with a bore of radius 3 down it 1.5 off its axis, the bore's rim
+    /// rounded at 2: the flat ends on a circle of radius 5 about the bore, 6.5 from the post's
+    /// axis at the most, so the outer rim's chamfer of 4.5 (foot at 5.5) passes it on one side
+    /// alone. A point at (rho, t) is q = sqrt(rho^2 + 1.5^2 - 3 rho cos t) from the bore's axis
+    /// and 5 - q past the flat. By [`left_of_the_cone`] 540.393 goes, of the whole ring's
+    /// 540.747.
+    #[test]
+    fn a_boss_s_rim_past_its_flat_on_one_side() {
+        all_fixes();
+        let post = make_cylinder([0.0, 0.0, -HIGH], 10.0, HIGH).unwrap();
+        let part = drilled(post, 1.5, 3.0);
+        let bore = circle(&part, 1.5, 3.0, 0.0);
+        blend(&part, Blend::Round, &[bore], &[2.0], &[], Corners::Filled).unwrap();
+        let before = part.volume(1e-10).unwrap();
+        let taken = left_of_the_cone(
+            [5.5, 10.0],
+            |rho| rho - 5.5,
+            |rho, t| {
+                let q = (rho * rho + 2.25 - 3.0 * rho * det::cos(t)).sqrt();
+                round_under(2.0, 5.0 - q)
+            },
+        );
+        assert!((taken - 540.3933).abs() < 1e-3, "{taken}");
+        let rim = circle(&part, 0.0, 10.0, 0.0);
+        chamfered(&part, &[rim], 4.5).unwrap();
+        // to a hundredth of what the round leaves of the ring
+        let gone = before - part.volume(1e-10).unwrap();
+        assert!((gone - taken).abs() < 4e-3, "{gone} is gone, not {taken}");
+        assert_taken(&part, before, taken, "one side");
+    }
+
+    /// A chamfer 40 times as wide as its hole: radius 0.1, 5 from the side rounded at 2, so the
+    /// flat is 2.9 wide and the chamfer of 4 ends on the round. A point at (rho, t) is
+    /// 2 - (5 - rho cos t) past the flat. By [`left_of_the_cone`] 71.821 goes.
+    #[test]
+    fn a_chamfer_far_wider_than_its_hole_is_the_cone_too() {
+        all_fixes();
+        let part = drilled(block_to(40.0), 5.0, 0.1);
+        rounded(&part, 0.0, 2.0);
+        let before = part.volume(1e-10).unwrap();
+        let taken = left_of_the_cone(
+            [0.1, 4.1],
+            |rho| 4.1 - rho,
+            |rho, t| round_under(2.0, 2.0 - (5.0 - rho * det::cos(t))),
+        );
+        assert!((taken - 71.8212).abs() < 1e-3, "{taken}");
+        chamfered(&part, &[circle(&part, 5.0, 0.1, 0.0)], 4.0).unwrap();
+        assert_taken(&part, before, taken, "wide");
+    }
+
+    /// A cone that would leave the round too is refused, the body as it was. A hole of radius 2,
+    /// 5 from the side, the edge rounded at 1.5: at x = 0 on y = 0 a chamfer of 4.8 lies
+    /// 2 + 4.8 - 5 = 1.8 under the top, below the round's far edge at 1.5, so it would cut the
+    /// side face. So is one that meets a second hole: radius 1 at x = 15, its near side 5 from
+    /// the first one's axis and the chamfer's foot 2.75 + 2.9 = 5.65.
+    #[test]
+    fn a_cone_that_runs_into_anything_else_is_refused() {
+        all_fixes();
+        let near = drilled(block_to(40.0), 5.0, 2.0);
+        rounded(&near, 0.0, 1.5);
+        let edge = circle(&near, 5.0, 2.0, 0.0);
+        assert_refused(&near, |b| chamfered(b, &[edge], 4.8), "past the round");
+        let two = drilled(part(), CX + 6.0, 1.0);
+        let edge = rim(&two, 0.0);
+        assert_refused(&two, |b| chamfered(b, &[edge], 2.9), "a second hole");
+    }
+}
+
 /// A convex rim that touches the foot of a post on its face and runs on past it, both rounded:
 /// a bar 20 wide and 10 high whose post reaches one of its long sides or both, away from the
 /// bar's ends. Four picked edges meet where they touch. Built together they were joined by one

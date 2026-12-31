@@ -46,6 +46,8 @@
 //! plate below a short boss, a blind hole's floor); a face of the part of any other kind is
 //! where the chamfer runs off the flat face (past a side of the part, into a slot or a notch).
 
+pub mod past_flat;
+
 use crate::blend::chamfer_side::outward;
 use crate::blend::fillet_executive::session::fit_size::{circle_of, support_of, Support};
 use crate::blend::fillet_solver::p5::is_concave_edge;
