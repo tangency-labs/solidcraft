@@ -754,7 +754,7 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
     let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
     let at = |e: usize, v: u32| ends(e).is_some_and(|x| x.contains(&v));
     let mut found: Vec<UsedUp> = Vec::new();
-    for &(c, _) in picks {
+    for &(c, own) in picks {
         let Some([a, b]) = ends(c).filter(|[a, b]| a != b) else { continue };
         let others = |v: u32| -> Vec<(usize, f64)> { picks.iter().copied().filter(|&(e, _)| e != c && at(e, v)).collect() };
         let (corner, far, beside) = match (others(a), others(b)) {
@@ -777,12 +777,38 @@ fn edges_used_up(rec: &Faces, picks: &[(usize, f64)], within: f64) -> Vec<UsedUp
             _ => continue,
         };
         let (Some(from), Some(to)) = (rec.point(corner), rec.point(far)) else { continue };
+        // A hair of an edge beside it left by its own round is no ground for the next step: that one
+        // builds on the strip and gives a wrong part without a word (#45862).
+        if beside.iter().any(|&(e, _)| round_leaves_a_hair(rec, (c, own), (e, corner), within)) {
+            continue;
+        }
         if beside.iter().all(|&(e, radius)| round_takes_up(rec, &faces, [from, to], (e, radius), within) == Some(true)) {
             found.push(UsedUp { edge: c, beside, top });
         }
     }
     let shared = |u: &UsedUp| found.iter().any(|w| w.edge != u.edge && ends(w.edge).is_some_and(|x| x.iter().any(|&v| at(u.edge, v))));
     if found.iter().any(shared) { Vec::new() } else { found }
+}
+
+/// How far a round may leave its tangent plane over the strip it leaves of an edge beside it, for the
+/// strip to count as a hair ([`fillet_reach::leaves_a_hair`]), in mm. Second steps on such a strip came
+/// out wrong up to 1e-5 on blocks from 2 to 400 mm and right from there on; this is twice that.
+const HAIR_SAG: f64 = 2e-5;
+
+/// Whether the round of the pick `c` at its `radius` ends near the far end of the edge `e` beside it
+/// at the vertex `corner`, but not on it to `within`, so that only a hair of `e` is left or missing.
+fn round_leaves_a_hair(rec: &Faces, (c, radius): (usize, f64), (e, corner): (usize, u32), within: f64) -> bool {
+    let xyz = |p: Vec3| [p.x, p.y, p.z];
+    let far = rec.rec.edges.get(e).and_then(|x| x.vertices.into_iter().find(|&v| v != corner));
+    let (Some(from), Some(to), Some((start, end))) = (rec.point(corner), far.and_then(|v| rec.point(v)), rec.ends(c)) else { return false };
+    let normals: Vec<[f64; 3]> = rec.faces_of(c).iter().filter_map(|&f| rec.plane_normal(f as usize)).map(xyz).collect();
+    let Ok(normals) = normals.try_into() else { return false };
+    let (rounded, beside) = (end - start, to - from);
+    let Some(reach) = fillet_reach::reach_along(normals, xyz(rounded), xyz(beside), radius) else { return false };
+    let (Some(along), Some(across)) = (rounded.normalized(), beside.normalized()) else { return false };
+    let slant = along.cross(across).length();
+    let ends = [from, to].map(xyz);
+    !fillet_reach::takes_up(ends, reach, within) && fillet_reach::leaves_a_hair(ends, reach, slant, radius, HAIR_SAG)
 }
 
 /// Whether the round of the straight edge `e` at `radius` ends at the far end of the edge between
@@ -10314,6 +10340,53 @@ mod tests {
         };
         assert_eq!(found(3.0), [(upright, 1, false)]);
         assert!(found(2.999).is_empty() && found(3.001).is_empty());
+    }
+
+    /// Two meeting edges of a block, one radius the other edge's length and the second a hair off the
+    /// first edge's (#45862): the right part or a refusal, never another volume. Both rounds roll on the
+    /// face the two edges bound, so at the depth `t` under it a round of radius `r` has taken
+    /// `r - √(r² - (r - t)²)` off its side, and the volume is the integral of what is left of both sides.
+    #[test]
+    fn a_corner_edge_whose_own_round_leaves_a_hair_is_right_or_refused() {
+        let taken = |r: f64, t: f64| if t < r { r - (r * r - (r - t) * (r - t)).max(0.0).sqrt() } else { 0.0 };
+        // over the angle of the longer round, where the integrand is smooth, in pieces that end with a round
+        let kept = |[a, b, h]: [f64; 3], [along_a, along_b]: [f64; 2]| -> f64 {
+            let mut cuts = [0.0, along_a.min(h), along_b.min(h), h];
+            cuts.sort_by(f64::total_cmp);
+            let steps = 20_000;
+            cuts.windows(2)
+                .map(|cut| {
+                    let half = (cut[1] - cut[0]) / 2.0;
+                    let at = |i: i32| {
+                        let turn = PI * (f64::from(i) + 0.5) / f64::from(steps);
+                        let t = cut[0] + half * (1.0 - turn.cos());
+                        (a - taken(along_b, t)).max(0.0) * (b - taken(along_a, t)).max(0.0) * half * turn.sin()
+                    };
+                    (0..steps).map(at).sum::<f64>() * PI / f64::from(steps)
+                })
+                .sum()
+        };
+        let mut wrong = Vec::new();
+        let mut built = 0;
+        for [a, b, h] in [[2.0, 2.5, 4.0], [7.0, 8.0, 10.0], [40.0, 25.0, 60.0], [400.0, 300.0, 500.0]] {
+            let body = crate::box_solid(Vec3::ZERO, Vec3::new(a, b, h)).unwrap();
+            let picks = [Vec3::new(a / 2.0, 0.0, 0.0), Vec3::new(0.0, b / 2.0, 0.0)];
+            for off in [1e-4, 1e-3, 3e-3, 0.01, 0.02, 0.03, 0.07, -1e-4, -1e-3, -0.01] {
+                for radii in [[b - off, a], [b, a - off]] {
+                    for rigor in [crate::rigor::Rigor::Fast, crate::rigor::Rigor::Certified] {
+                        let made = crate::rigor::with_rigor(rigor, || fillet_each_removing(&body, &picks, &radii, FilletTurn::Mitre));
+                        let Ok((made, _)) = made else { continue };
+                        built += 1;
+                        let (volume, want) = (crate::measure(&made).unwrap().volume, kept([a, b, h], radii));
+                        if (volume - want).abs() > 1e-4 * a * b * h {
+                            wrong.push(format!("{a} x {b} x {h} at {radii:?}, {rigor:?}: {volume}, not {want}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert!(built > 0, "past the hair they build");
     }
 
     /// A round too large for the chain at a corner of a box rounded before, with no wall standing

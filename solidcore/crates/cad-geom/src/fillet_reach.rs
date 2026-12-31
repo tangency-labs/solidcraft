@@ -39,9 +39,21 @@ pub fn takes_up(ends: [[f64; 3]; 2], reach: f64, tol: f64) -> bool {
     (length([bx - ax, by - ay, bz - az]) - reach).abs() <= tol
 }
 
+/// Whether a round of `radius` that reaches `reach` along the straight edge between `ends`
+/// ([`reach_along`]) stops short of the edge's other end or runs past it by so little that the
+/// strip between them is as good as part of the round: over the strip's width `w` a round leaves
+/// its tangent plane by `w² / (2 · radius)`, and that is at most `flat`. `slant` is the sine of
+/// the angle between the edge and the rounded one, so the width is measured square to the round.
+#[must_use]
+pub fn leaves_a_hair(ends: [[f64; 3]; 2], reach: f64, slant: f64, radius: f64, flat: f64) -> bool {
+    let [[ax, ay, az], [bx, by, bz]] = ends;
+    let width = (length([bx - ax, by - ay, bz - az]) - reach) * slant;
+    width * width <= 2.0 * radius * flat
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{reach_along, takes_up};
+    use super::{leaves_a_hair, reach_along, takes_up};
 
     const UP: [f64; 3] = [0.0, 0.0, 1.0];
     const X: [f64; 3] = [1.0, 0.0, 0.0];
@@ -77,6 +89,20 @@ mod tests {
                 "{slanted}"
             );
         }
+    }
+
+    /// A strip of width w beside a round of radius 8: w² / 16 against 1e-5 puts the limit at
+    /// 0.01265 for a square edge, twice as far along an edge at 30 degrees to the round.
+    #[test]
+    fn a_hair_is_a_strip_the_round_hardly_leaves() {
+        let foot = [[0.0; 3], [0.0, 0.0, 8.0]];
+        for side in [1.0, -1.0] {
+            assert!(leaves_a_hair(foot, 8.0 - side * 0.0126, 1.0, 8.0, 1e-5));
+            assert!(!leaves_a_hair(foot, 8.0 - side * 0.0127, 1.0, 8.0, 1e-5));
+            assert!(leaves_a_hair(foot, 8.0 - side * 0.0252, 0.5, 8.0, 1e-5));
+            assert!(!leaves_a_hair(foot, 8.0 - side * 0.0254, 0.5, 8.0, 1e-5));
+        }
+        assert!(!leaves_a_hair(foot, f64::NAN, 1.0, 8.0, 1e-5));
     }
 
     #[test]
