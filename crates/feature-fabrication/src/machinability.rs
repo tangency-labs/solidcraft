@@ -26,7 +26,8 @@
 //! - [`Undercut`]: a face no setup reaches.
 //! - [`ThinWall`]: two planar faces facing away from each other, with material between them, at
 //!   a distance under the limit, over a stretch where both lie on their faces. Only opposite
-//!   parallel planes are judged.
+//!   parallel planes are judged; the wall behind a drill point is the kernel's
+//!   ([`solidcraft_kernel::Body::tip_walls`]).
 //! - [`Gap`]: two planar walls facing toward each other along a reachable setup, with clear air
 //!   between them, at a distance up to the gap limit, over a stretch where both lie on their
 //!   faces. Only opposite parallel planes are judged.
@@ -148,6 +149,8 @@ pub struct ThinWall {
     pub thickness: f64,
     /// A point in the middle of the wall, where both faces lie over each other.
     pub at: Vec3,
+    /// The point of each face there, in the order of `faces`.
+    pub ends: [Vec3; 2],
 }
 
 /// Two opposite parallel planar walls facing each other along a reachable setup, with clear air
@@ -874,7 +877,10 @@ fn wall_between(
     }
     let grid = Grid { axes: [u, v], lo, hi, thickness };
     let found = overlap(query, a, b, &grid, checks, max_checks)?;
-    Ok(found.map(|at| ThinWall { faces: [a.face, b.face], thickness, at }))
+    Ok(found.map(|at| {
+        let half = a.normal * (thickness * 0.5);
+        ThinWall { faces: [a.face, b.face], thickness, at, ends: [at + half, at - half] }
+    }))
 }
 
 /// Slabs bucketed by their normal's cell, each bucket sorted by offset along the normal: a

@@ -5,10 +5,12 @@
 //!
 //! - [`analyse`]: a body's rounds, sharp corners, undercuts and thin walls against the setups
 //!   (directions the cutter comes from).
+//! - [`drill_point_walls`]: the wall behind the point of each pointed hole of a body.
 
 pub use crate::ops::machinability::{Corner, Gap, MAX_SETUPS, Report, Round, ThinWall, Undercut, Unjudged};
 
 use solidcraft_kernel::Body;
+use solidcraft_kernel::api::TipWall;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups` (directions
@@ -31,4 +33,19 @@ pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) ->
             crate::ops::machinability::analyse(body, setups, min_wall, max_gap).map_err(|e| KernelError::Invalid(format!("machinability: {e}")))
         })
     })
+}
+
+/// The tip of each pointed hole of `body`, with the wall behind it along the hole's axis
+/// ([`Body::tip_walls`]), in face order; `None` where the kernel refuses the body. Which hole made
+/// a cone, or whether a hole feature did, is not asked: the finished faces alone are read.
+///
+/// # Errors
+/// [`KernelError::Stopped`] for a job that was stopped; [`KernelError::Internal`] for a panic in
+/// the kernel.
+pub fn drill_point_walls(body: &Body) -> Result<Option<Vec<TipWall>>> {
+    match guard("drill point walls", || body.tip_walls()) {
+        Ok(tips) => Ok(Some(tips)),
+        Err(e @ (KernelError::Stopped(_) | KernelError::Internal(_))) => Err(e),
+        Err(_) => Ok(None),
+    }
 }

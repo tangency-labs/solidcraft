@@ -179,6 +179,7 @@ pub mod terminals;
 #[cfg(test)]
 mod terminals_tests;
 pub mod threads;
+pub mod tip_wall;
 pub mod trim;
 pub mod tspline_attach;
 pub mod tspline_fill;

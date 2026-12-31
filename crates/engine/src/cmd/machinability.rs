@@ -19,7 +19,10 @@
 //!   faces away from the cutter and, for planes and cylinders, nothing shades it along the
 //!   setup. A plane square to a setup at the body's lowest level along it, the stock's
 //!   underside, is not one;
-//! - two opposite parallel planar faces closer than `min_wall_mm` make a `thin_wall` (warning);
+//! - two opposite parallel planar faces closer than `min_wall_mm` make a `thin_wall` (warning),
+//!   and so does the tip of a pointed hole nearer than that, along the hole's axis, to the next
+//!   boundary of the body (#44835). The reply tells the two apart; a drill point whose wall the
+//!   kernel could not establish is listed in `unchecked_walls`, not passed over;
 //! - two opposite parallel planar walls facing each other along a reachable setup with clear air
 //!   between them narrower than the smallest shop cutter (`tool_diameters_mm`, error) — or twice
 //!   `min_internal_radius_mm` when no cutters were given (warning) — make a `narrow_gap`, and
@@ -36,12 +39,13 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_feature_fabrication::machinability_body as kernel;
+use solidcraft_kernel::api::TipWall;
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::machinability::{
     FaceRef, Issue, IssueKind, Machinability, MachinabilityParams, Machine, OrphanRadius, RadiusGroup, Severity, Summary, ToolRationalization,
-    UnjudgedFace,
+    UncheckedWall, UnjudgedFace, WallCheck,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -80,13 +84,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.machinability"
          setups?: [[dx,dy,dz]] directions the cutter comes from, 1…64 (default [[0,0,1]] for 3axis; the six cardinal directions ±X ±Y ±Z for 3plus2 and 5axis, \
          which stage 1 uses to approximate a five-axis machine's reach); min_internal_radius_mm?: smallest inside radius, default 1.5 (only corners whose axis runs \
          along a setup count; a sharp inside corner is radius 0); max_ld_ratio?: largest depth / (2 × radius), default 5; min_wall_mm?: thinnest wall, default 1.5 \
-         (only opposite parallel planar faces are judged); tool_diameters_mm?: [mm] the shop's cutters, each inside radius R takes the largest of at most 2 R \
+         (judged between opposite parallel planar faces, and behind the point of a pointed hole along the hole's axis: not the least wall in every direction); tool_diameters_mm?: [mm] the shop's cutters, each inside radius R takes the largest of at most 2 R \
          → machine, setups_used, bodies_checked, issues: [{kind: sharp_internal_corner | small_internal_radius | high_ld_ratio | undercut | thin_wall | narrow_gap | no_matching_tool, \
-         severity: error | warning, body, face?, faces?, edge?, location: [x,y,z], measured_mm?, ratio?, limit?, setup_index?, message}], \
+         severity: error | warning, body, face?, faces?, edge?, location: [x,y,z], locations?: [[x,y,z], [x,y,z]], wall_check?, measured_mm?, ratio?, limit?, setup_index?, message}] \
+         (a thin_wall has both its faces, a point of each in locations, and wall_check: parallel_faces | axial, axial from the tip of a pointed hole along its axis to the next boundary), \
          internal_radii: [{radius_mm, count, max_depth_mm, max_ld_ratio, min_tool_diameter_mm (2 × radius), matched_tool_mm?, faces: [{body, face}]}], \
          tool_rationalization: {required_tools_mm, orphan_radii: [{radius_mm, count, forced_tool_mm, next_larger_tool_mm, suggested_radius_mm, faces}]} (the smallest \
          cutter, asked for by at most two rounds and fewer than each other cutter), summary: {total_issues, errors, warnings, sharp_internal_corners, small_radii, \
-         high_ld, undercuts, thin_walls, narrow_gaps, no_matching_tools, machinable_in_setups (no undercut among the judged faces), unjudged_faces}, shadows_checked, thin_walls_checked, narrow_gaps_checked. An inside corner or radius is reported only when no other \
+         high_ld, undercuts, thin_walls, narrow_gaps, no_matching_tools, machinable_in_setups (no undercut among the judged faces), unjudged_faces}, shadows_checked, thin_walls_checked, drill_point_walls_checked, \
+         unchecked_walls: [{body, face?, location?}] (drill points whose wall could not be established, not findings), narrow_gaps_checked. An inside corner or radius is reported only when no other \
          setup is proven to reach it: clearing by an extra setup needs the shadow test (shadows_checked true; it is false when a face is a blend round, torus or spline, \
          or the body has very many faces, and then every inside corner along a setup is reported). Only planes and cylinders are judged for undercuts: a face is an undercut when no setup reaches it (facing the \
          cutter, and not shaded). Faces on any other surface (cone, sphere, torus, spline, revolution, blend, sweep) are never judged: they are listed \
@@ -124,6 +130,31 @@ fn unjudged_warning(faces: &[UnjudgedFace]) -> Option<String> {
         if faces.len() == 1 { "face was" } else { "faces were" },
         list.join(", ")
     ))
+}
+
+/// The drill points of `body` whose wall the kernel did not establish: one row for the whole body
+/// where it read none (`None`).
+fn unestablished(body: &str, points: Option<&[TipWall]>) -> Vec<UncheckedWall> {
+    let row = |face, location| UncheckedWall { body: body.to_owned(), face, location };
+    match points {
+        None => vec![row(None, None)],
+        Some(points) => points.iter().filter(|p| p.behind.is_none()).map(|p| row(Some(p.face), Some(p.tip))).collect(),
+    }
+}
+
+/// The caution for the drill points whose wall was not established; none when every one was.
+fn unchecked_walls_warning(walls: &[UncheckedWall]) -> Option<String> {
+    let points = walls.iter().filter(|w| w.face.is_some()).count();
+    let bodies: Vec<String> = walls.iter().filter(|w| w.face.is_none()).map(|w| format!("`{}`", w.body)).collect();
+    let mut left = Vec::new();
+    if points > 0 {
+        left.push(format!("{points} drill point{}", if points == 1 { "" } else { "s" }));
+    }
+    if !bodies.is_empty() {
+        left.push(format!("the drill points of {}", bodies.join(", ")));
+    }
+    (!left.is_empty())
+        .then(|| format!("the wall behind {} could not be established and may be under the limit: see `unchecked_walls`", left.join(" and ")))
 }
 
 /// The caution for shown bodies the call did not check, not being solids; none when there are none.
@@ -209,6 +240,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
 
     let mut issues: Vec<Issue> = Vec::new();
     let mut unjudged_faces: Vec<UnjudgedFace> = Vec::new();
+    let mut unchecked_walls: Vec<UncheckedWall> = Vec::new();
     let mut groups: BTreeMap<i64, Group> = BTreeMap::new();
     let mut gap_tools: Vec<f64> = Vec::new();
     let mut used: Vec<[f64; 3]> = Vec::new();
@@ -220,6 +252,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     let max_gap = if smallest_tool.is_some() { 2.0 * MAX_LIMIT } else { 2.0 * min_radius };
     for b in picked {
         let found = kernel::analyse(&b.body, &setups, min_wall, max_gap).map_err(|e| bad(cmd, e.to_string()))?;
+        let drill_points = kernel::drill_point_walls(&b.body).map_err(|e| bad(cmd, e.to_string()))?;
         if used.is_empty() {
             used = found.setups.clone();
         }
@@ -235,6 +268,8 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
             faces: None,
             edge: None,
             location: at,
+            locations: None,
+            wall_check: None,
             measured_mm: None,
             ratio: None,
             limit: None,
@@ -346,6 +381,9 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         for w in &found.thin_walls {
             issues.push(Issue {
                 face: w.faces.first().copied(),
+                faces: Some(w.faces),
+                locations: Some(w.ends),
+                wall_check: Some(WallCheck::ParallelFaces),
                 measured_mm: Some(w.thickness),
                 limit: Some(min_wall),
                 ..issue(
@@ -361,6 +399,32 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
                     ),
                 )
             });
+        }
+        unchecked_walls.extend(unestablished(&b.name, drill_points.as_deref()));
+        for point in drill_points.iter().flatten() {
+            let Some(wall) = point.behind else { continue };
+            if wall.thickness + FIT < min_wall {
+                issues.push(Issue {
+                    face: Some(point.face),
+                    faces: Some([point.face, wall.face]),
+                    locations: Some([point.tip, wall.point]),
+                    wall_check: Some(WallCheck::Axial),
+                    measured_mm: Some(wall.thickness),
+                    limit: Some(min_wall),
+                    ..issue(
+                        IssueKind::ThinWall,
+                        Severity::Warning,
+                        wall.middle,
+                        format!(
+                            "the wall between the drill point on face {} and face {} is {} mm thick along the hole's axis, under the {} mm limit; other directions are not measured",
+                            point.face,
+                            wall.face,
+                            mm(wall.thickness),
+                            mm(min_wall)
+                        ),
+                    )
+                });
+            }
         }
         for g in &found.gaps {
             if let Some(smallest) = smallest_tool {
@@ -478,13 +542,16 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         machinable_in_setups: count(IssueKind::Undercut) == 0,
         unjudged_faces: unjudged_faces.len(),
     };
-    let warnings = unchecked_warning(&left_out).into_iter().chain(unjudged_warning(&unjudged_faces)).collect();
+    let warnings =
+        unchecked_warning(&left_out).into_iter().chain(unjudged_warning(&unjudged_faces)).chain(unchecked_walls_warning(&unchecked_walls)).collect();
     serde_json::to_value(Machinability {
         machine,
         setups_used: used,
         bodies_checked: checked,
         shadows_checked,
         thin_walls_checked,
+        drill_point_walls_checked: unchecked_walls.is_empty(),
+        unchecked_walls,
         narrow_gaps_checked,
         issues,
         unjudged_faces,
@@ -494,4 +561,26 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         summary,
     })
     .map_err(|e| bad(cmd, e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A drill point whose wall the kernel could not establish is a row of its own and a caution, not a
+    /// part that passed.
+    #[test]
+    fn an_unestablished_wall_is_listed_and_never_passed_over() {
+        let read = TipWall { face: 3, tip: [1.0, 2.0, 3.0], behind: None };
+        let rows = unestablished("Plate", Some(&[read]));
+        assert_eq!(serde_json::to_value(&rows).unwrap(), json!([{"body": "Plate", "face": 3, "location": [1.0, 2.0, 3.0]}]));
+        let warning = unchecked_walls_warning(&rows).unwrap();
+        assert!(warning.contains("1 drill point could not"), "{warning}");
+        let rows = unestablished("Plate", None);
+        assert_eq!(serde_json::to_value(&rows).unwrap(), json!([{"body": "Plate"}]));
+        let warning = unchecked_walls_warning(&rows).unwrap();
+        assert!(warning.contains("the drill points of `Plate`"), "{warning}");
+        assert_eq!((unestablished("Plate", Some(&[])).len(), unchecked_walls_warning(&[])), (0, None));
+    }
 }

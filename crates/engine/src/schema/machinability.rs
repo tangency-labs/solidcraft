@@ -59,8 +59,9 @@ pub struct MachinabilityParams {
     #[serde(default)]
     #[schemars(schema_with = "above_zero_to_a_million")]
     pub max_ld_ratio: Option<f64>,
-    /// The thinnest wall, in mm from 0 to 1e6 (default 1.5). Thin-wall detection is limited
-    /// to two opposite parallel planar faces with material between them.
+    /// The thinnest wall, in mm from 0 to 1e6 (default 1.5). Judged between two opposite parallel
+    /// planar faces with material between them, and behind the point of a pointed hole along the
+    /// hole's axis: not the least wall in every direction.
     #[serde(default)]
     #[schemars(range(min = 0.0, max = 1000000.0))]
     pub min_wall_mm: Option<f64>,
@@ -89,6 +90,17 @@ pub enum IssueKind {
     NarrowGap,
     /// An inside radius smaller than half the smallest shop cutter.
     NoMatchingTool,
+}
+
+/// How a thin wall was measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WallCheck {
+    /// Between two opposite parallel planar faces, square to them.
+    ParallelFaces,
+    /// From the tip of a pointed hole along the hole's axis to the next boundary of the body. The
+    /// wall may be thinner in another direction.
+    Axial,
 }
 
 /// How much a finding matters.
@@ -126,6 +138,21 @@ pub struct UnjudgedFace {
     pub location: Option<[f64; 3]>,
 }
 
+/// A drill point whose wall along the hole's axis could not be established: neither thick enough
+/// nor a finding.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct UncheckedWall {
+    /// The body's name.
+    pub body: String,
+    /// The hole's conical face, by its index in the body. Left out when no drill point of the body
+    /// could be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face: Option<usize>,
+    /// The tip, left out with `face`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<[f64; 3]>,
+}
+
 /// One finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Issue {
@@ -138,14 +165,22 @@ pub struct Issue {
     /// The face, for a finding about a face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub face: Option<usize>,
-    /// Both faces, for a finding between two faces (such as a narrow gap).
+    /// Both faces, for a finding between two faces (a thin wall or a narrow gap). For a wall behind
+    /// a drill point, the hole's conical face and the face its axis meets.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub faces: Option<[usize; 2]>,
     /// The edge, for a sharp corner.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge: Option<usize>,
-    /// A point on the face or edge.
+    /// A point on the face or edge, or in the middle of a thin wall or gap.
     pub location: [f64; 3],
+    /// For a thin wall, where it was measured: a point on each of `faces`, in their order (a drill
+    /// point's tip first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub locations: Option<[[f64; 3]; 2]>,
+    /// For a thin wall, how it was measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wall_check: Option<WallCheck>,
     /// The measured size in mm: the radius, the depth for a high ratio, the wall's thickness,
     /// the gap's width, 0 for a sharp corner, the largest cutter the radius allows for a missing
     /// tool.
@@ -258,12 +293,17 @@ pub struct Machinability {
     /// spline): faces are then judged by orientation alone, and an extra setup clears no
     /// inside corner or radius.
     pub shadows_checked: bool,
-    /// Whether the thin-wall pass ran to the end (false: too many planar faces, none reported).
+    /// Whether the thin-wall pass between parallel planar faces ran to the end (false: too many
+    /// planar faces, none of its walls reported).
     pub thin_walls_checked: bool,
+    /// Whether the wall behind every drill point was established (false: see `unchecked_walls`).
+    pub drill_point_walls_checked: bool,
+    /// The drill points whose wall was not established, bodies in order.
+    pub unchecked_walls: Vec<UncheckedWall>,
     /// Whether the narrow-gap pass ran to the end (false: too many planar faces, none reported).
     pub narrow_gaps_checked: bool,
     /// The findings, bodies in order, each body's sharp corners, then its rounds, undercuts,
-    /// thin walls and narrow gaps.
+    /// thin walls (between parallel faces, then behind drill points) and narrow gaps.
     pub issues: Vec<Issue>,
     /// The inside radii by size, smallest first.
     pub internal_radii: Vec<RadiusGroup>,

@@ -60,6 +60,9 @@ fn machinability_replies_match_its_output_schema() {
         s.execute("solid.box", &json!({"length": 10, "width": 40, "height": 4, "corner": [35, -5, 8], "operation": "cut"}))
             .unwrap_or_else(|e| panic!("{e}"));
         s.execute("solid.fillet", &json!({"edges": [[10, 8, 12]], "radius": 2})).unwrap_or_else(|e| panic!("{e}"));
+        // A drill point 3.899 mm over the plate's underside, by the pocket.
+        s.execute("solid.hole", &json!({"position": [4, 4, 20], "diameter": 2, "depth": 15.5, "type": "drilled", "tip_angle": "118 deg"}))
+            .unwrap_or_else(|e| panic!("{e}"));
         let r = s.execute("inspect.machinability", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");

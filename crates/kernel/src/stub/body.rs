@@ -1303,6 +1303,14 @@ impl Body {
         refused("walls between faces")
     }
 
+    /// The walls behind the tips of the body's pointed holes.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no surface.
+    pub fn tip_walls(&self) -> Result<Vec<solidcraft_kernel_api::TipWall>> {
+        refused("the walls behind drill points")
+    }
+
     /// How far a sheet made as a face's offset lies from that offset.
     ///
     /// # Errors

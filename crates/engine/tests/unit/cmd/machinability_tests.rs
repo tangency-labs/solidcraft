@@ -3,6 +3,7 @@
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
+use solidcraft_geom::prelude::*;
 
 use crate::Session;
 
@@ -470,4 +471,116 @@ fn an_undercut_is_found_at_every_angle_the_part_is_turned() {
             assert_eq!((turned, &r["shadows_checked"]), (upright, &json!(true)), "{height} high, turned {degrees}, side only: {side_only}: {r}");
         }
     }
+}
+
+/// #44835's part: a 40 x 40 x 20 plate with a 20 x 20 pocket 4 mm up from below, its corner at
+/// (`x`, 10), and a 10 mm hole 12 mm deep from above at (20, 20), with a 118 degree point or flat.
+fn drilled_over_a_pocket(x: f64, pointed: bool) -> Session {
+    let mut s = crate::session();
+    plate(&mut s, 40.0, 40.0, 20.0);
+    run(&mut s, "solid.box", json!({"corner": [x, 10, 0], "length": 20, "width": 20, "height": 4, "operation": "cut"}));
+    let mut hole = json!({"position": [20, 20, 20], "diameter": 10, "depth": 12});
+    if pointed {
+        hole["type"] = json!("drilled");
+        hole["tip_angle"] = json!("118 deg");
+    }
+    run(&mut s, "solid.hole", hole);
+    s
+}
+
+/// The height of the pointed hole's tip: 12 mm down from 20, then a cone 5 mm in radius with sides
+/// 59 degrees off its axis. 4.995697 to a millionth.
+fn tip() -> f64 {
+    8.0 - 5.0 / 59f64.to_radians().det_tan()
+}
+
+/// The thin walls found for the limit `min_wall` from above and below, with the shop's cutters or
+/// without. No wall depends on the cutters.
+fn walls_under(s: &mut Session, min_wall: f64) -> Vec<Value> {
+    let ask = |tools: Value| json!({"setups": [[0, 0, 1], [0, 0, -1]], "tool_diameters_mm": tools, "min_wall_mm": min_wall});
+    let [r, bare] = [json!([6, 10]), json!([])].map(|tools| run(s, "inspect.machinability", ask(tools)));
+    assert_eq!((&r["thin_walls_checked"], &r["drill_point_walls_checked"], &r["unchecked_walls"]), (&json!(true), &json!(true), &json!([])), "{r}");
+    let walls = |r: &Value| -> Vec<Value> { r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "thin_wall").cloned().collect() };
+    assert_eq!(walls(&r), walls(&bare));
+    assert_eq!(r["summary"]["thin_walls"], json!(walls(&r).len()), "{r}");
+    walls(&r)
+}
+
+/// Whether `wall` runs `check`-wise from (20, 20, `from`) to (20, 20, `to`) under `limit`, between
+/// two faces that hold those points. Between parallel faces the points are anywhere across them.
+fn is_wall(s: &mut Session, wall: &Value, check: &str, from: f64, to: f64, limit: f64) {
+    assert!(wall["wall_check"] == check && wall["severity"] == "warning" && close(&wall["limit"], limit), "{wall}");
+    assert!(close(&wall["measured_mm"], (from - to).abs()), "{wall}");
+    let at = |p: &Value| crate::params::vec3(p).unwrap();
+    let mut ends = [at(&wall["locations"][0]), at(&wall["locations"][1])];
+    let middle = (ends[0] + ends[1]) * 0.5;
+    assert!(at(&wall["location"]).dist(middle) < 1e-9, "{wall}");
+    assert_eq!(wall["face"], wall["faces"][0], "{wall}");
+    let body = s.world_state().unwrap().body("Plate").unwrap().body.clone();
+    for (face, p) in wall["faces"].as_array().unwrap().iter().zip(&ends) {
+        assert!(body.point_lies_on_face(face.as_u64().unwrap() as usize, *p, 1e-6).unwrap().is_some(), "{wall}");
+    }
+    if check == "parallel_faces" {
+        ends.sort_by(|a, b| b.z.total_cmp(&a.z));
+        assert!((ends[0].x, ends[0].y) == (ends[1].x, ends[1].y), "{wall}");
+    } else {
+        assert!(ends.iter().all(|p| (p.x - 20.0).abs() < 1e-9 && (p.y - 20.0).abs() < 1e-9), "{wall}");
+    }
+    assert!((ends[0].z - from).abs() < 1e-9 && (ends[1].z - to).abs() < 1e-9, "{wall}");
+}
+
+/// #44835: the wall under a drill point is the one on the hole's axis, 4.995697 - 4 = 0.995697 mm,
+/// not the one a flat bottom would leave (8 - 4 = 4 mm).
+#[test]
+fn the_wall_under_a_drill_point_is_checked_along_the_axis() {
+    let mut pointed = drilled_over_a_pocket(10.0, true);
+    let mut flat = drilled_over_a_pocket(10.0, false);
+    assert!((tip() - 4.995_697).abs() < 1e-6);
+    for limit in [1.5, 4.1] {
+        let walls = walls_under(&mut pointed, limit);
+        assert_eq!(walls.len(), 1, "{walls:?}");
+        is_wall(&mut pointed, &walls[0], "axial", tip(), 4.0, limit);
+        assert!(walls[0]["message"].as_str().is_some_and(|m| m.contains("along the hole's axis")), "{walls:?}");
+    }
+    assert_eq!(walls_under(&mut pointed, 0.9), Vec::<Value>::new());
+    assert_eq!(walls_under(&mut flat, 1.5), Vec::<Value>::new());
+    let walls = walls_under(&mut flat, 4.1);
+    assert_eq!(walls.len(), 1, "{walls:?}");
+    is_wall(&mut flat, &walls[0], "parallel_faces", 8.0, 4.0, 4.1);
+}
+
+/// The pocket's floor starts at x = 26, beside the hole's axis: the wall is the 4.995697 mm down to
+/// the plate's underside, not the 0.995697 mm to the floor's plane.
+#[test]
+fn the_wall_under_a_drill_point_ends_on_no_face_the_axis_misses() {
+    let mut s = drilled_over_a_pocket(26.0, true);
+    assert_eq!(walls_under(&mut s, 4.1), Vec::<Value>::new());
+    let walls = walls_under(&mut s, 5.0);
+    let axial: Vec<_> = walls.iter().filter(|w| w["wall_check"] == "axial").collect();
+    assert_eq!(axial.len(), 1, "{walls:?}");
+    is_wall(&mut s, axial[0], "axial", tip(), 0.0, 5.0);
+}
+
+/// The finished faces are read, not the hole feature: a part read back from a STEP file answers the
+/// same, and a pocket cut deeper later changes the answer, as does undoing it.
+#[test]
+fn the_wall_under_a_drill_point_follows_the_finished_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-drill-point-wall-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("plate.step");
+    run(&mut drilled_over_a_pocket(10.0, true), "file.export_step", json!({"path": path.to_str().unwrap()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_str().unwrap()}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(s.world_state().unwrap().bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Plate"]);
+    let check = |s: &mut Session, floor: f64| {
+        let walls = walls_under(s, 1.5);
+        assert_eq!(walls.len(), 1, "{walls:?}");
+        is_wall(s, &walls[0], "axial", tip(), floor, 1.5);
+    };
+    check(&mut s, 4.0);
+    run(&mut s, "solid.box", json!({"corner": [10, 10, 0], "length": 20, "width": 20, "height": 4.5, "operation": "cut", "targets": ["Plate"]}));
+    check(&mut s, 4.5);
+    run(&mut s, "edit.undo", json!({}));
+    check(&mut s, 4.0);
 }

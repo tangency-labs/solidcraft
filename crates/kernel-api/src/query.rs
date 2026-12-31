@@ -280,6 +280,32 @@ pub struct OffsetWall {
     pub refused: Option<String>,
 }
 
+/// The tip of a pointed hole of a body, and the wall behind it along the hole's axis (the router's
+/// `Body::tip_walls`). The material may be thinner in another direction.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TipWall {
+    /// The record face of the hole's cone; of a cone held in several faces, the first of them.
+    pub face: usize,
+    /// The tip.
+    pub tip: [f64; 3],
+    /// The first boundary of the body behind the tip. `None` where the kernel could not establish
+    /// it.
+    pub behind: Option<BehindTip>,
+}
+
+/// The boundary behind a hole's tip ([`TipWall::behind`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BehindTip {
+    /// The record face met.
+    pub face: usize,
+    /// Where the hole's axis meets it.
+    pub point: [f64; 3],
+    /// The middle of the wall.
+    pub middle: [f64; 3],
+    /// The material between the tip and `point` (mm).
+    pub thickness: f64,
+}
+
 /// The closest points of a curve or point and a body's chosen faces and edges, by the kernel's
 /// minimum-distance solve on the exact geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]

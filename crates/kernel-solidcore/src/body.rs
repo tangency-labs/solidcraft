@@ -6525,6 +6525,42 @@ impl Body {
             .collect())
     }
 
+    /// The tip of each pointed hole (a cone face with the material outside it that runs to its
+    /// apex, whatever made it) with the wall behind it along the hole's axis, in face order
+    /// ([`solidcore_ops::tip_wall::tip_walls`]). A cone held as a B-spline is not seen.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body and the kernel's failure; [`KernelError::Stopped`]
+    /// for a job that was stopped.
+    pub fn tip_walls(&self) -> Result<Vec<solidcraft_kernel_api::TipWall>> {
+        use crate::offset::{Surf, surf_from};
+        use solidcore_ops::tip_wall as tw;
+        let what = "the walls behind drill points";
+        if self.is_mesh() {
+            return Err(KernelError::Failed(format!("{what}: a mesh body has no exact faces")));
+        }
+        let hollow = |face: usize| {
+            let Surf::Cone { v, a, .. } = surf_from(&self.face_exact(face)?.surface, true)? else {
+                return None;
+            };
+            let ahead = -a;
+            (self.face_sense(face) == Some(false)).then_some(tw::HollowCone { face, apex: [v.x, v.y, v.z], ahead: [ahead.x, ahead.y, ahead.z] })
+        };
+        let cones: Vec<tw::HollowCone> = (0..self.face_count()).filter_map(hollow).collect();
+        if cones.is_empty() {
+            return Ok(Vec::new());
+        }
+        let form = self.exact_form(what)?;
+        let (body, order) = &*form;
+        let walls = crate::watch::under_stop(|| body.probe(order, what, |p| tw::tip_walls(p, &cones))).map_err(|e| ops_failure(what, e))?;
+        // a stop ends the probe's questions unanswered, which would read as walls not established
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped(format!("{what} cancelled")));
+        }
+        let behind = |b: tw::Behind| solidcraft_kernel_api::BehindTip { face: b.face, point: b.point, middle: b.middle, thickness: b.thickness };
+        Ok(walls.into_iter().map(|w| solidcraft_kernel_api::TipWall { face: w.face, tip: w.tip, behind: w.behind.map(behind) }).collect())
+    }
+
     /// How far record face `sheet_face` of `sheet`, made as record face `face` of this body offset
     /// by `depth` into its material, lies from that exact offset, proved within `budget` (mm):
     /// `None` where it is not proved ([`solidcore_ops::offset_wall::offset_sheet_bound`]).

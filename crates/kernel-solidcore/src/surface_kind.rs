@@ -1197,6 +1197,42 @@ mod tests {
         assert_eq!(face_surface_kind(&cyl, cyl.face_count()), FaceSurfaceKind::Other);
     }
 
+    /// #44835: a hole's cone has a tip with a wall behind it; the same cone as a spike standing on
+    /// the plate has none, its material being inside. The hole is 10 mm across and 12 deep in a 20
+    /// thick plate, its 118 degree point 5 / tan(59 degrees) long: 4.995697 to the underside. A
+    /// stop is a stop, not a wall that could not be established.
+    #[test]
+    fn only_a_hollow_cone_has_a_wall_behind_its_tip() {
+        let point = 5.0 / 59f64.to_radians().det_tan();
+        let top = Vec3::new(20.0, 20.0, 20.0);
+        // a profile's heights run against the direction
+        let turned = |dir, profile: &[[f64; 2]]| crate::revolve_about_axis(top, dir, profile).remove(0);
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 20.0)).unwrap();
+        let drill = turned(Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [5.0, 12.0], [0.0, 12.0 + point]]);
+        let drilled = crate::boolean(&plate, &drill, crate::BoolOp::Cut).unwrap().unwrap();
+        let walls = drilled.tip_walls().unwrap();
+        let [wall] = walls.as_slice() else { panic!("one tip: {walls:?}") };
+        let behind = wall.behind.unwrap();
+        assert!(Vec3::from(wall.tip).dist(Vec3::new(20.0, 20.0, 8.0 - point)) < 1e-9, "{wall:?}");
+        assert!(Vec3::from(behind.point).dist(Vec3::new(20.0, 20.0, 0.0)) < 1e-9, "{wall:?}");
+        assert!((behind.thickness - 4.995_697).abs() < 1e-6, "{wall:?}");
+        assert!(matches!(face_surface(&drilled, wall.face), Some(FaceSurface::Cone { .. })), "{wall:?}");
+        let spike = turned(-Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [0.0, point]]);
+        let spiked = crate::boolean(&plate, &spike, crate::BoolOp::Union).unwrap().unwrap();
+        assert!((0..spiked.face_count()).any(|f| matches!(face_surface(&spiked, f), Some(FaceSurface::Cone { .. }))));
+        assert_eq!(spiked.tip_walls().unwrap(), []);
+        assert_eq!(plate.tip_walls().unwrap(), []);
+        // stopped at any of its checks, up to the first count it comes through with
+        for polls in 1.. {
+            let (answer, stopped) = solidcraft_smlib::stop::within_polls(polls, || drilled.tip_walls());
+            if !stopped {
+                assert!(polls > 1 && answer.is_ok_and(|a| a == walls), "{polls}");
+                break;
+            }
+            assert!(matches!(answer, Err(crate::KernelError::Stopped(_))), "{polls}: {answer:?}");
+        }
+    }
+
     /// #24340: with no analytic surface found, a face the record holds as a B-spline or NURBS
     /// surface is `Spline`; a placed revolution (here a line parallel to the axis, which is a
     /// cylinder's shape) and an analytic label the kernel could not read are `Other`.
