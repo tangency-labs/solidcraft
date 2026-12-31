@@ -115,6 +115,8 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Latest window camera snapshot, never saved in the design.
+    pub view_camera: Option<solidcraft_viewport::Camera>,
     // Worker runs carry host-authenticated intent; only live acceptance moves history.
     pub(crate) defer_own_undo: bool,
     pub(crate) pending_own_undo: Option<String>,
@@ -1338,7 +1340,7 @@ mod export;
 pub(crate) use events::merge_panel_timers;
 pub use events::{
     LinkChange, TimerRun, advance_panel_timers, design_changed, design_notifications, panel_shown, prune_panel_timers, settle_panel_timers,
-    timer_notifications,
+    timer_notifications, view_notifications,
 };
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
