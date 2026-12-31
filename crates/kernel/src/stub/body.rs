@@ -51,6 +51,9 @@ use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
 use solidcraft_kernel_api::continuity::{ContinuityReport, ContinuityTolerances, EdgePick};
 
+/// Each edge's faces and polyline.
+type EdgeSamples = Vec<(Vec<u32>, Vec<Vec3>)>;
+
 /// The stub's refusal of `what`: the operation's failure, in the stub's words.
 pub(crate) fn refused<T>(what: &str) -> Result<T> {
     Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
@@ -522,6 +525,12 @@ impl Body {
         unanswered("Body::edge_faces_and_points", Vec::new())
     }
 
+    /// As [`Body::edge_faces_and_points`], within a limit of points; none (counted) in the stub build.
+    #[must_use]
+    pub fn bounded_edge_faces_and_points(&self, _left: usize, _cancelled: impl Fn() -> bool) -> Option<Arc<EdgeSamples>> {
+        unanswered("Body::bounded_edge_faces_and_points", None)
+    }
+
     /// The edge nearest `p` and how far it is.
     ///
     /// # Errors
@@ -605,6 +614,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn faces_within(&self, _p: Vec3, _reach: f64) -> Result<Vec<(usize, f64)>> {
         refused("the faces within reach of a point")
+    }
+
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
     }
 
     /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
@@ -1648,6 +1665,10 @@ impl Body {
     /// # Errors
     /// Always, in the stub build: it intersects no bodies.
     pub fn meets(&self, _other: &Body) -> Result<bool> {
+        refused("whether two bodies meet")
+    }
+
+    pub fn apart_by(&self, _other: &Body, _reach: f64) -> Result<bool> {
         refused("whether two bodies meet")
     }
 

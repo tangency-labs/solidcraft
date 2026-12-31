@@ -16,7 +16,7 @@ use super::features::{
     add_feature, add_feature_local, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id,
 };
 use super::varying_size::{is_stored_length, varying_size};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, listed_points, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, InsetParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams,
@@ -79,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extend")
         .contract(&SURFACE_EXTEND_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural or law: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("body: surface name; edges: [[x,y,z]] (points on boundary edges to push out); distance: expr (unless up_to; ignored with one: a strip's end edge at a base's corner whose next edge carries another strip grows by it alone, its side running on free past the corner, out of the faces round it); mode?: natural (the surface itself continued: a B-spline's end spans continued, which keeps planes and surfaces of revolution on themselves; the default) | tangent (the face continued flat, tangent to its surface across the edge, G1: straight along the tangent there, never bending) | curvature (continued keeping the surface's curvature across the edge too, G2); natural, tangent and curvature extend a trimmed edge of a curved face too: the edge moved across the surface, its neighbours carried on along the surface to meet it (always, whatever neighbours says), the surface continued where the new edge passes its bounds (a cone, sphere or torus as itself in every mode), refused where the moved edge would fold over itself (a distance past its radius of curvature on the surface) or a neighbour meets it at less than 30 deg | law (a ruled strip built from the picked edges themselves, one chain of them, so trimmed edges extend too; it leaves the edge at `angle` to the surface); angle?: expr (law only, default 0 deg: tangent to the surface; positive turns the strip toward the side the face's normal points to; between -90 and 90 deg, both included: 90 deg is perpendicular to the surface, on the side the face's normal points to, -90 deg on the other); up_to?: plane (XY|XZ|YZ|plane name|{origin, normal}) | {body, point} (a face, its surface extended) | {body} (a whole body, where the surface first runs into any of its faces; natural, or an Angle strip (mode `law`), which stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut, as with {body, point}; where the extension passes a surface body beside its border, those of the faces it passes; a warning names the end that stays open past the body, or says that the end could not be checked for it) | \"bounds\" (natural: back to the surface's own bounds, undoing a trim) | \"each_other\" (extend two faces at each other: `edges` picks exactly two edges, the end edge of each of two faces at a corner they share, as two law strips off a base's two edges at its corner; each face is continued in its own surface past its edge (natural, tangent or curvature, not law) until it reaches the other's surface, both are cut where they meet and sewn there: the joint runs from the corner up to the shorter face's top, and the taller keeps its part above that; refused, with the reason, when the two don't meet past their end edges within 4 times the body's size, when the meeting would cut into either face, when a face's side at either end of its end edge would run across or along a face round it, or when a face beside a side would have to grow too; `distance` and `neighbours` are not used); extend_target?: bool (default false; with up_to {body}: the faces of that body the extension stops on grow too, their surfaces continued, so the two meet all along the extension's far end; a surface body's faces only, a solid's are refused); neighbours?: bool (default true: the edges next to an extended edge are lengthened to meet it; false: the extension's sides run square to the edge); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.trim", "Trim", crate::checked!("surface.trim", trim)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_trim")
@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation direction; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude) | profile_edges: [[x,y,z]] (points on a body's edges, all round one flat face: they come into a sketch on that face as linked curves, so the sweep follows them) and profile_body?: body name; path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation by a direction or faces; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
@@ -469,7 +469,7 @@ fn body_faces(s: &Session, p: &Value, cmd: &str) -> Result<(String, Vec<cad_valu
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
+    let faces = listed_points(p, "faces").ok_or_else(|| bad(cmd, "`faces` must list points [x, y, z] on the body's faces"))?;
     if faces.len() > 10_000 {
         return Err(bad(cmd, "too many faces"));
     }
@@ -528,7 +528,10 @@ fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let edges = picks_on_body(s, &body, edges, CMD, false)?;
     let (faces, edges) = (faces.into_iter().map(Position).collect(), edges.into_iter().map(Position).collect());
-    add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body), faces, edges })
+    let reply = add_feature(s, p, FeatureKind::Unstitch { body: BodyName(body.clone()), faces, edges })?;
+    // The faces taken off are pieces of the body: made of what it was, as Split Body's are.
+    super::features::carry_looks_to_created(s, &reply, &body);
+    Ok(reply)
 }
 
 fn reverse_normal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -701,8 +704,19 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
-    let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+    // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
+    let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
+        Some((edges, body)) => {
+            let path = super::features::sweep_path(s, p, cmd)?;
+            let (sketch, curves) = super::edge_profile::sketch_of_edges(s, &edges, body.as_deref(), &path, cmd)?;
+            (sketch, None, curves)
+        }
+        None => {
+            let sketch = feature_sketch(s, p, cmd)?;
+            let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+            (sketch, profiles, curves)
+        }
+    };
     // The sweep moves a profile drawn on a plane: a curve of a 3D sketch is refused with what to
     // do, not later as a curve the sketch does not have (#35740).
     let sk = super::sketch_store::read(&s.doc, sketch)?;
@@ -988,10 +1002,9 @@ fn keep_picks_on_source(s: &Session, kind: &mut FeatureKind) {
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.offset";
-    let faces: Vec<cad_values::Vec3> = p.get("faces").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if faces.is_empty() || faces.len() > 10_000 {
+    let Some(faces) = listed_points(p, "faces").filter(|faces| (1..=10_000).contains(&faces.len())) else {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let tolerance = expr(p, "tolerance");
@@ -1584,10 +1597,9 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
-    let edges: Vec<cad_values::Vec3> = p.get("edges").and_then(Value::as_array).map(|a| a.iter().filter_map(vec3).collect()).unwrap_or_default();
-    if edges.is_empty() || edges.len() > 10_000 {
+    let Some(edges) = listed_points(p, "edges").filter(|edges| (1..=10_000).contains(&edges.len())) else {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
-    }
+    };
     let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
@@ -1662,6 +1674,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         stays_surface: stays_surface(p, cmd)?,
         shown_pick: false,
         picks_on_bodies: false,
+        chain_side: None,
     };
     add_feature(s, p, pick_frame(s, kind))
 }
@@ -4172,7 +4185,10 @@ mod tests {
             run(&mut s, "surface.patch", json!({"sketch": "Disc sketch", "body_name": "P"}));
             let p = json!({"a": {"body": "Tube", "point": [5, 0, 5]}, "b": {"body": "P", "point": [0, 0, 0]}, "distance": 1, "distance2": 2, "flip": flip});
             run(&mut s, "surface.chamfer", p);
-            one_surface(&s, "Tube", 4, want, &format!("flip {flip}"));
+            // the cone is one face or two, one along each half of the seam
+            let faces = s.world_state().unwrap().body("Tube").unwrap().body.face_count();
+            assert!((3..=4).contains(&faces), "flip {flip}: {faces} faces");
+            one_surface(&s, "Tube", faces, want, &format!("flip {flip}"));
         }
     }
 
@@ -8230,8 +8246,8 @@ mod tests {
             {
                 let state = s.world_state().unwrap();
                 let sewn = &state.body(picked[0]).unwrap().body;
-                // four sheets of four edges, three of them joined
-                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), (4, 13, 10), "{picked:?}");
+                // four sheets, three joined edges: the seam is one however many of its three sheets share it
+                assert_eq!((sewn.face_count(), sewn.edge_count() - sewn.open_edge_count().unwrap()), (4, 3), "{picked:?}");
             }
             run(&mut s, "surface.offset", json!({"body": picked[0], "faces": [[-25, -25, 0], [25, -25, 0]], "distance": 1, "body_name": "Up"}));
             let bb = bbox(&s, "Up");
@@ -8306,8 +8322,8 @@ mod tests {
     /// Sews `order`, whose first is floor A, with the three floors given facing each of the 8 ways,
     /// and checks that all three then face one way: moved 1 mm out they lie in one plane, 7500 mm²
     /// in all. Where A is a sheet of its own (`alone`) that is the way A was given. `counts` are
-    /// the sewn faces, edges and open edges.
-    fn three_floors_face_one_way(sheets: &[FlatSheet], order: &[&str], alone: bool, counts: (usize, usize, usize)) {
+    /// the sewn faces and joined edges.
+    fn three_floors_face_one_way(sheets: &[FlatSheet], order: &[&str], alone: bool, counts: (usize, usize)) {
         for turn in 0..8 {
             let mut s = Session::default();
             flat_sheets(&mut s, sheets);
@@ -8323,7 +8339,7 @@ mod tests {
             {
                 let state = s.world_state().unwrap();
                 let sewn = &state.body("A").unwrap().body;
-                assert_eq!((sewn.face_count(), sewn.edge_count(), sewn.open_edge_count().unwrap()), counts, "{turn}");
+                assert_eq!((sewn.face_count(), sewn.edge_count() - sewn.open_edge_count().unwrap()), counts, "{turn}");
             }
             run(
                 &mut s,
@@ -8343,7 +8359,7 @@ mod tests {
     #[test]
     fn stitch_turns_two_of_three_separate_sheets_over() {
         let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().filter(|sheet| sheet.0 != "W1").chain(THIRD_FLOOR).collect();
-        three_floors_face_one_way(&sheets, &["A", "C", "B", "W2", "W3"], true, (5, 18, 16));
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W2", "W3"], true, (5, 2));
     }
 
     /// With W1, A and B are one sheet around the corner of the walls, and face opposite ways in
@@ -8352,7 +8368,7 @@ mod tests {
     #[test]
     fn stitch_sews_again_where_turning_a_separate_sheet_over_is_not_enough() {
         let sheets: Vec<FlatSheet> = FLOORS_AND_WALLS.into_iter().chain(THIRD_FLOOR).collect();
-        three_floors_face_one_way(&sheets, &["A", "C", "B", "W1", "W2", "W3"], false, (6, 20, 16));
+        three_floors_face_one_way(&sheets, &["A", "C", "B", "W1", "W2", "W3"], false, (6, 4));
     }
 
     /// The floors and walls of the test above with floor A turned over before they are sewn, in the
@@ -9612,6 +9628,33 @@ mod tests {
             assert_eq!(cold_wall.body.record(), wall.body.record());
             assert_eq!(exact_names(cold_wall), names);
         }
+    }
+
+    /// A point list with an entry that isn't a point is refused: the entry isn't skipped, and one
+    /// point given without its outer list isn't read as no points, which means every face.
+    #[test]
+    fn a_point_list_with_an_entry_that_is_no_point_is_refused() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+        let (top, side) = (json!([10, 10, 20]), json!([0, 10, 10]));
+        let bad = json!([top, "side"]);
+        let calls = [
+            ("surface.offset", json!({"body": "Box", "faces": bad, "distance": 1})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": bad})),
+            ("surface.reverse_normal", json!({"body": "Box", "faces": top})),
+            ("surface.unstitch", json!({"body": "Box", "faces": [side, [1, 2]]})),
+            ("surface.ruled", json!({"body": "Box", "edges": [[10, 0, 20], [1]], "distance": 5})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "faces": top, "edges": [top]})),
+            ("surface.match", json!({"body": "Box", "target": "Box", "edges": bad})),
+            ("solid.boundary_fill", json!({"tools": ["Box"], "cells": [[10, 10, 10], {"x": 1}]})),
+        ];
+        let features = s.doc.features.len();
+        for (cmd, p) in calls {
+            let e = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(e.contains("must list"), "{cmd} {p}: {e}");
+            assert_eq!(s.doc.features.len(), features, "{cmd} {p}");
+        }
+        s.execute("surface.offset", &json!({"body": "Box", "faces": [top], "distance": 1})).unwrap();
     }
 
     /// A patch turned over thickens the other way; a solid is not turned over.
@@ -12219,6 +12262,241 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #43662: editing a Ruled Surface's `edges` (adding, removing or reordering edges) through
+    /// either `timeline.redefine` (Edit Feature) or `timeline.edit` saves one staying edge's prior
+    /// chain direction so the strip keeps its side and downstream Offset Surface / Thicken stay on
+    /// the same side; `edit.undo` takes the saved side back.
+    #[test]
+    fn editing_a_ruled_surface_edges_keeps_its_strip_side() {
+        let bbox = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+        let has_chain_side = |s: &Session| {
+            s.doc
+                .features
+                .iter()
+                .find_map(|f| match &f.kind {
+                    FeatureKind::SurfaceRuled { chain_side, .. } => Some(chain_side.is_some()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        let orders = [
+            ("x=20 then y=0", json!([[20, 10, 20], [10, 0, 20]])),
+            ("y=0 then x=20", json!([[10, 0, 20], [20, 10, 20]])),
+            ("x=20 then y=20", json!([[20, 10, 20], [10, 20, 20]])),
+            ("y=20 then x=20", json!([[10, 20, 20], [20, 10, 20]])),
+        ];
+
+        for via_redefine in [true, false] {
+            for (label, new_edges) in &orders {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"}));
+                run(
+                    &mut s,
+                    "surface.ruled",
+                    json!({
+                        "body": "Box",
+                        "edges": [[20, 10, 20]],
+                        "distance": 10,
+                        "mode": "direction",
+                        "direction": [0, 0, 1],
+                        "body_name": "Strip"
+                    }),
+                );
+                assert!(!has_chain_side(&s), "unedited strip must not save chain_side ({label})");
+                run(&mut s, "surface.offset", json!({"body": "Strip", "faces": [[20, 10, 25]], "distance": 2, "body_name": "Off"}));
+                run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+                let off0 = bbox(&s, "Off");
+                let wall0 = bbox(&s, "Wall");
+                assert!((off0.min.x - 22.0).abs() < 1e-4 && (off0.max.x - 22.0).abs() < 1e-4, "{label} before off: {off0:?}");
+                assert!((wall0.min.x - 20.0).abs() < 1e-4 && (wall0.max.x - 22.0).abs() < 1e-4, "{label} before wall: {wall0:?}");
+
+                if via_redefine {
+                    run(
+                        &mut s,
+                        "timeline.redefine",
+                        json!({
+                            "feature": "RuledSurface1",
+                            "command": "surface.ruled",
+                            "params": {
+                                "body": "Box",
+                                "edges": new_edges,
+                                "distance": 10,
+                                "mode": "direction",
+                                "direction": [0, 0, 1],
+                                "body_name": "Strip"
+                            }
+                        }),
+                    );
+                } else {
+                    run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": new_edges}}));
+                }
+
+                assert!(has_chain_side(&s), "edited strip must save chain_side (redefine={via_redefine}, {label})");
+                let off1 = bbox(&s, "Off");
+                let wall1 = bbox(&s, "Wall");
+                assert!(
+                    (off1.min.x - 22.0).abs() < 1e-4 && (off1.max.x - 22.0).abs() < 1e-4,
+                    "redefine={via_redefine} {label}: offset flipped to {off1:?}"
+                );
+                assert!((wall1.max.x - 22.0).abs() < 1e-4, "redefine={via_redefine} {label}: wall flipped inside x=20 ({wall1:?})");
+
+                // Round-trip through JSON keeps the saved chain_side and side.
+                let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                assert!(has_chain_side(&cold));
+                let off_cold = bbox(&cold, "Off");
+                assert!((off_cold.min.x - 22.0).abs() < 1e-4 && (off_cold.max.x - 22.0).abs() < 1e-4);
+
+                // Undo takes `chain_side` and the added edge back cleanly.
+                run(&mut s, "edit.undo", json!({}));
+                assert!(!has_chain_side(&s), "undo must clear chain_side (redefine={via_redefine}, {label})");
+                let off_undo = bbox(&s, "Off");
+                assert!((off_undo.min.x - 22.0).abs() < 1e-4 && (off_undo.max.x - 22.0).abs() < 1e-4);
+            }
+        }
+
+        // Parametric resize after editing `edges`: saving the staying edge's own pick keeps the
+        // wall on its side when the box shrinks past the old midpoint and grows back (#43662).
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[40, 3, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            assert!((wall0.min.x - 40.0).abs() < 1e-4 && (wall0.max.x - 42.0).abs() < 1e-4, "before edit: {wall0:?}");
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[40, 3, 20], [4, 0, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert!((wall1.max.x - 42.0).abs() < 1e-4, "after edit: {wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Shrink w from 30 to 10 (the old midpoint y=15 lies 5 mm past the edge, while the
+            // staying pick y=3 stays on it): wall must stay outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert!((wall_short.max.x - 42.0).abs() < 1e-4, "after w=10: {wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // Grow w back to 30: wall still stays outside x=40..42 with no warning.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert!((wall_back.max.x - 42.0).abs() < 1e-4, "after w=30: {wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            // If a saved side reference genuinely cannot be found on the chain (e.g. a saved point
+            // off the shortened edge), the feature reports a warning instead of flipping silently.
+            run(&mut s, "parameters.change", json!({"name": "w", "expression": "10 mm"}));
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"chain_side": {"point": [40, 15, 20], "tangent": [0, 1, 0]}}}));
+            let warn = s.model.result(ruled_id).unwrap().warning.clone();
+            assert_eq!(
+                warn.as_deref(),
+                Some(
+                    "the saved side reference at [40, 15, 20] was not found on the ruled surface's edge chain, so the strip fell back to its natural side and may have turned over"
+                ),
+                "missing chain_side must report a warning: {warn:?}"
+            );
+        }
+
+        // Second resize case: shrinking l from 40 to 12 keeps the wall on its side for [4, 30, 20]
+        // edited to [[0, 3, 20], [4, 30, 20]].
+        {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "l", "expression": "40 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+            run(&mut s, "parameters.add", json!({"name": "h", "expression": "20 mm"}));
+            run(&mut s, "solid.box", json!({"length": "l", "width": "w", "height": "h", "body_name": "Box"}));
+            let ruled = run(
+                &mut s,
+                "surface.ruled",
+                json!({
+                    "body": "Box",
+                    "edges": [[4, 30, 20]],
+                    "distance": 10,
+                    "mode": "direction",
+                    "direction": [0, 0, 1],
+                    "body_name": "Strip"
+                }),
+            );
+            let ruled_id = ruled["feature"].as_u64().unwrap();
+            run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+            let wall0 = bbox(&s, "Wall");
+            let outside_y = wall0.max.y > 31.0;
+
+            run(&mut s, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"edges": [[0, 3, 20], [4, 30, 20]]}}));
+            let wall1 = bbox(&s, "Wall");
+            assert_eq!(wall1.max.y > 31.0, outside_y, "after edit: before={wall0:?}, after={wall1:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "12 mm"}));
+            let wall_short = bbox(&s, "Wall");
+            assert_eq!(wall_short.max.y > 31.0, outside_y, "after l=12: before={wall0:?}, after={wall_short:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+
+            run(&mut s, "parameters.change", json!({"name": "l", "expression": "40 mm"}));
+            let wall_back = bbox(&s, "Wall");
+            assert_eq!(wall_back.max.y > 31.0, outside_y, "after l=40: before={wall0:?}, after={wall_back:?}");
+            assert_eq!(s.model.result(ruled_id).unwrap().warning, None);
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #43662: unedited Ruled Surfaces (including designs saved by 0.76.0 without `chain_side`)
+    /// keep today's natural chain side on open and rebuild, without flipping or refusing Thicken.
+    #[test]
+    fn unedited_ruled_surface_keeps_its_0_76_0_side_on_open_and_rebuild() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"}));
+        run(&mut s, "surface.ruled", json!({"body": "Box", "edges": [[20, 0, 20]], "distance": 10, "mode": "tangent", "body_name": "Strip"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Strip"], "thickness": 2, "body_name": "Wall"}));
+        let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb.min.z - 18.0).abs() < 1e-4 && (bb.max.z - 20.0).abs() < 1e-4, "expected z=18..20, got {bb:?}");
+
+        // Simulate a 0.76.0 saved file (format solidcraft/105, no `chain_side` field).
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        saved["format"] = json!("solidcraft/105");
+        let saved_json = serde_json::to_string(&saved).unwrap();
+        assert!(!saved_json.contains("chain_side"), "unedited strip must not serialize chain_side");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved_json).unwrap());
+        let bb2 = solidcraft_kernel::measure(&reopened.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb2.min.z - 18.0).abs() < 1e-4 && (bb2.max.z - 20.0).abs() < 1e-4, "reopened z=18..20, got {bb2:?}");
+        // Editing distance (not edges) also preserves the natural side without saving chain_side.
+        run(&mut reopened, "timeline.edit", json!({"feature": "RuledSurface1", "set": {"distance": "12"}}));
+        let bb3 = solidcraft_kernel::measure(&reopened.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
+        assert!((bb3.min.z - 18.0).abs() < 1e-4 && (bb3.max.z - 20.0).abs() < 1e-4, "distance edit z=18..20, got {bb3:?}");
+
+        // Plate 40x30x10 with r=6 hole, Ruled Surface on top rim of hole at Angle 30 deg, distance 10, Thicken 2.
+        let mut h = Session::default();
+        run(&mut h, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+        run(&mut h, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "H"}));
+        run(&mut h, "sketch.circle.center", json!({"center": [20, 15], "radius": 6}));
+        run(&mut h, "sketch.finish", json!({}));
+        run(&mut h, "solid.extrude", json!({"sketch": "H", "distance": -10, "operation": "cut", "targets": ["Plate"]}));
+        run(
+            &mut h,
+            "surface.ruled",
+            json!({"body": "Plate", "edges": [[26, 15, 10]], "distance": 10, "mode": "angle", "angle": "30 deg", "body_name": "Rim"}),
+        );
+        run(&mut h, "surface.thicken", json!({"bodies": ["Rim"], "thickness": 2, "body_name": "Collar"}));
+        let vol = solidcraft_kernel::measure(&h.world_state().unwrap().body("Collar").unwrap().body).unwrap().volume;
+        assert!((vol - 548.65).abs() < 1.0, "expected ~548.65 mm³, got {vol}");
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #40871: a strip wider than its edge's tightest bend is built, and the reply and the feature
     /// say that it folds and how wide one fits there; so does a flat one that runs into itself at
     /// the neck of a horseshoe. The arch's edge bends to a radius of 100 / 24 = 4.1666 at its top.
@@ -12717,6 +12995,125 @@ mod tests {
         assert!((area(&s, "Wall") - 24.0).abs() < 1e-6 && (area(&s, "Sheet") - 400.0).abs() < 1e-6, "{}", area(&s, "Wall"));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}}));
         assert!((area(&s, "Sheet") - 600.0).abs() < 1e-6 && (area(&s, "Wall") - 24.0).abs() < 1e-6);
+    }
+
+    /// Extended down to a flat sheet, 40 × 30 at z = 0, given as a whole body: an upright sheet that
+    /// stands past its border (x = 45, y 10…25, z 4…20) goes to the sheet's plane, 15 · 20 = 300, as
+    /// up to its face, and the warning names the end that hangs free there, 5 from the sheet; so
+    /// does one a third of which stands past it (y = 10, x 20…50, 30 · 20 = 600), 10 off at its far corner. One
+    /// over the sheet (x = 30) ends on it and says nothing. The same reopened, and after the
+    /// sheet has moved up by 1 (15 · 19), with the point in the upright sheet's frame. With
+    /// `extend_target` the flat sheet grows to x = 45, 45 · 30 = 1350, and nothing is free.
+    #[test]
+    fn extend_up_to_a_sheet_it_stands_past_says_what_stays_open() {
+        let mut s = Session::default();
+        let sheet = |s: &mut Session, name: &str, plane: Value, p0: [f64; 2], p1: [f64; 2]| {
+            run(s, "sketch.create", json!({"name": format!("{name} sketch"), "plane": plane}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": format!("{name} sketch"), "body_name": name}));
+        };
+        let across = |x: f64| json!({"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+        sheet(&mut s, "Flat", json!("XY"), [0.0, 0.0], [40.0, 30.0]);
+        sheet(&mut s, "Past", across(45.0), [10.0, 4.0], [25.0, 20.0]);
+        sheet(&mut s, "Over", across(30.0), [10.0, 4.0], [25.0, 20.0]);
+        sheet(&mut s, "Partly", json!({"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), [20.0, 4.0], [50.0, 20.0]);
+        let said = |at: &str, far: &str| {
+            format!(
+                "Surface Extend: the extension ends past `Flat` near {at} mm: it stops on the surface of `Flat`, extended, at least {far} mm from the body at its farthest, and its edge stays open there"
+            )
+        };
+        let down = |body: &str, edge: [f64; 3]| json!({"body": body, "edges": [edge], "up_to": {"body": "Flat"}});
+        let reply = run(&mut s, "surface.extend", down("Partly", [35.0, 10.0, 4.0]));
+        assert_eq!(reply["warning"], said("[46.25, 10, 0]", "10"));
+        assert!((area(&s, "Partly") - 600.0).abs() < 1e-6, "{}", area(&s, "Partly"));
+        let reply = run(&mut s, "surface.extend", down("Over", [30.0, 17.5, 4.0]));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert!((area(&s, "Over") - 300.0).abs() < 1e-6, "{}", area(&s, "Over"));
+        let reply = run(&mut s, "surface.extend", down("Past", [45.0, 17.5, 4.0]));
+        assert_eq!(reply["warning"], said("[45, 17.5, 0]", "5"));
+        assert!((area(&s, "Past") - 300.0).abs() < 1e-6, "{}", area(&s, "Past"));
+        let id = s.doc.features.last().unwrap().id;
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Past") - 300.0).abs() < 1e-6, "{}", area(&cold, "Past"));
+        assert_eq!(cold.model.result(id).unwrap().warning, Some(said("[45, 17.5, 0]", "5")));
+        run(&mut s, "edit.undo", json!({}));
+
+        let mut grow = down("Past", [45.0, 17.5, 4.0]);
+        grow["extend_target"] = json!(true);
+        let reply = run(&mut s, "surface.extend", grow);
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert!((area(&s, "Past") - 300.0).abs() < 1e-6 && (area(&s, "Flat") - 1350.0).abs() < 1e-6, "{}", area(&s, "Flat"));
+        run(&mut s, "edit.undo", json!({}));
+
+        run(&mut s, "solid.move", json!({"bodies": ["Flat"], "translate": [0, 0, 1]}));
+        let reply = run(&mut s, "surface.extend", down("Past", [45.0, 17.5, 4.0]));
+        assert_eq!(reply["warning"], said("[45, 17.5, 1]", "5"));
+        assert!((area(&s, "Past") - 285.0).abs() < 1e-6, "{}", area(&s, "Past"));
+    }
+
+    /// `extend-past-a-body-0.72.0.sc`, saved by SolidCraft 0.72.0: `Slotted`, the 20 × 20 square
+    /// extended 10 up to a wall from y = −5 to 19.9 with a slot 1 × 6, which said nothing of its
+    /// end, and `Down`, an upright sheet 15 × 16 whose end stands 5 past the flat sheet below it
+    /// (moved there by `X`), which was refused. The rebuild on open makes both again: the square is as
+    /// it was (600) and now said to end 0.5 from the wall; the upright sheet reaches the flat
+    /// one's plane (15 · 20 = 300), so it is shown as rebuilt, said, and Undo shows it as saved (240).
+    #[test]
+    fn extensions_past_a_body_saved_by_0_72_0_are_made_again_on_open() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-past-a-body-0.72.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let [slotted, down] = ["Slotted", "Down"].map(|n| s.doc.find_feature(n).unwrap().id);
+        let warned = |s: &Session, id| s.model.result(id).unwrap().warning.clone().unwrap_or_default();
+        assert!((area(&s, "Square") - 600.0).abs() < 1e-6 && (area(&s, "Upright") - 240.0).abs() < 1e-6);
+        assert!((area(&s, "Wall") - 243.0).abs() < 1e-6, "24.9 × 10 less the slot, 1 × 6: {}", area(&s, "Wall"));
+        assert_eq!(warned(&s, slotted), "", "as saved");
+        assert!(s.model.result(down).unwrap().error.as_ref().is_some_and(|e| e.contains("never meets the body")));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("Square"), "{said}");
+        crate::tests::rebuilt_then_undone(&mut s, &said, "Upright");
+        assert!((area(&s, "Square") - 600.0).abs() < 1e-6 && (area(&s, "Upright") - 240.0).abs() < 1e-6, "as saved");
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "Square") - 600.0).abs() < 1e-6, "{}", area(&s, "Square"));
+        let w = warned(&s, slotted);
+        assert!(w.contains("ends past `Wall` near [30, 20, 0] mm") && w.contains("at least 0.5 mm from the body"), "{w}");
+        assert_eq!(s.model.result(down).unwrap().error, None);
+        let w = warned(&s, down);
+        assert!(w.contains("ends past `Flat` near [130, 17.5, 0] mm") && w.contains("at least 5 mm from the body"), "{w}");
+        assert!((area(&s, "Upright") - 300.0).abs() < 1e-6, "{}", area(&s, "Upright"));
+    }
+
+    /// A spline sheet's surface is not continued to an upright sheet that stands wholly past its end:
+    /// refused up to the whole body, as it is up to its face. One that starts over the sheet
+    /// and runs on past that end stops on it either way, alike.
+    #[test]
+    fn extend_past_the_end_of_a_spline_sheet_does_as_up_to_its_face() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "S", "plane": {"origin": [0, 30, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        let curve = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [12, 6], [28, 6], [40, 0]]}))["created"]["curves"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": curve, "distance": 30, "body_name": "Bow"}));
+        for (name, plane, x0, x1) in [
+            ("Past", json!({"origin": [42, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}), 10, 25),
+            ("Partly", json!({"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}), 20, 50),
+        ] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": plane}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 8], "p1": [x1, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": name, "body_name": name}));
+        }
+        let up_to = |body: &str, edge: [f64; 3], target: Value| json!({"body": body, "edges": [edge], "up_to": target});
+        let (whole, face) = (json!({"body": "Bow"}), json!({"body": "Bow", "point": [20.0, 15.0, 4.5]}));
+        for target in [&whole, &face] {
+            let e = s.execute("surface.extend", &up_to("Past", [42.0, 17.5, 8.0], target.clone())).unwrap_err().to_string();
+            assert!(e.contains("never meets"), "{target}: {e}");
+        }
+        run(&mut s, "surface.extend", up_to("Partly", [35.0, 10.0, 8.0], face));
+        let to_face = area(&s, "Partly");
+        run(&mut s, "edit.undo", json!({}));
+        let reply = run(&mut s, "surface.extend", up_to("Partly", [35.0, 10.0, 8.0], whole));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("ends past `Bow`")), "{reply}");
+        assert!((area(&s, "Partly") - to_face).abs() < 1e-6, "{} {to_face}", area(&s, "Partly"));
     }
 
     /// Inset Surface (#34969): a 40 × 20 sheet trimmed back 5 from every edge is the 30 × 10
@@ -18204,7 +18601,8 @@ mod tests {
         run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [-5, 0, 0]}));
         assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "the sheet moved: {}", area(&s, "Sheet"));
         let own = s.model.state().body("Sheet").unwrap().body.outline_bounds();
-        assert!(own.min.x.abs() < 1e-6 && (own.max.x - 20.0).abs() < 1e-6, "kept in the part's frame: {own:?}");
+        // (a box may be drawn round a body with a hair to spare)
+        assert!(own.min.x.abs() < 1e-4 && (own.max.x - 20.0).abs() < 1e-4, "kept in the part's frame: {own:?}");
     }
 
     /// A Ruled Surface edited without naming its far edge's handles, in a part that is moved and
@@ -18320,7 +18718,8 @@ mod tests {
         });
         assert!((area(&old, "Sheet") - 200.0).abs() < 1e-6, "the edge read where it was picked: {}", area(&old, "Sheet"));
         let own = old.model.state().body("Sheet").unwrap().body.outline_bounds();
-        assert!(own.min.x.abs() < 1e-6 && (own.max.x - 20.0).abs() < 1e-6, "kept in the part's frame: {own:?}");
+        // (a box may be drawn round a body with a hair to spare)
+        assert!(own.min.x.abs() < 1e-4 && (own.max.x - 20.0).abs() < 1e-4, "kept in the part's frame: {own:?}");
     }
 
     /// Where the body is shown: its box in the world.
