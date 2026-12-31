@@ -431,6 +431,135 @@ fn a_sweep_along_a_moved_copy_is_saved_moved_and_mirrored() {
     assert!(volumes.len() == 2 && volumes.iter().all(|v| (v - volume).abs() < 2e-3 * volume), "{volumes:?} vs {volume}");
 }
 
+/// The two rails of [`sweep_between_rails`]: arcs of the path's radius beside it, the outer one
+/// starting at x = -10 and bending `outer` degrees, the inner one from x = `beside`, `inner` degrees.
+#[derive(Clone, Copy, Debug)]
+struct Rails {
+    outer: f64,
+    beside: f64,
+    inner: f64,
+}
+
+/// Sweeps the circle `C` up an arc of radius `r` bending `deg` degrees toward +x between two rails,
+/// as a solid and, for its wall alone, as a surface, with either rail first: `[outer first, inner
+/// first]`, each the solid's measure and the wall's area.
+fn sweep_between_rails(r: f64, deg: f64, rails: Rails, fit: &str) -> [(solidcraft_kernel::BodyMeasure, f64); 2] {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
+    for (id, dx, deg) in [("bend", 0.0, deg), ("outer", -10.0, rails.outer), ("inner", rails.beside, rails.inner)] {
+        let at = |d: f64| {
+            let (sin, cos) = d.to_radians().det_sin_cos();
+            json!([dx + r * (1.0 - cos), -r * sin])
+        };
+        run(&mut s, "sketch.arc.three_point", json!({"start": [dx, 0], "through": at(0.5 * deg), "end": at(deg), "id": id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    [["outer", "inner"], ["inner", "outer"]].map(|order| {
+        let (solid, wall) = (format!("Solid {}", order[0]), format!("Wall {}", order[0]));
+        let rails: Vec<Value> = order.iter().map(|id| json!({"sketch": "Bend", "curves": [id]})).collect();
+        let p = json!({"path_sketch": "Bend", "path": ["bend"], "rails": rails, "rail_fit": fit});
+        sweep(&mut s, &solid, p.clone()).unwrap_or_else(|e| panic!("{solid}: {e}"));
+        let mut surface = json!({"sketch": "C", "curves": ["c"], "body_name": wall});
+        surface.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        run(&mut s, "surface.sweep", surface);
+        (measure(&s, &solid), measure(&s, &wall).area)
+    })
+}
+
+/// The volume of [`sweep_between_rails`] worked out by Pappus. On the plane square to the path at
+/// the angle f round its bend, a rail that starts at x stands `-x cos f + sqrt(r^2 - x^2 sin^2 f)`
+/// from the bend's axis, so the section there is the circle's image between two known points: `k`
+/// times as wide as at the start and, scaled, as deep. V is the integral of its area times its
+/// middle's distance from the axis, by Simpson's rule. Past the outer rail's end its arc is taken
+/// as running on, which the sweep's own last piece leaves by less than 3e-4 of the volume here.
+fn volume_between_rails(r: f64, deg: f64, rails: Rails, fit: &str) -> f64 {
+    let n = 400;
+    let section = |i: i32| {
+        let (sin, cos) = (deg.to_radians() * f64::from(i) / f64::from(n)).det_sin_cos();
+        let from_axis = |x: f64| (r * r - x * x * sin * sin).sqrt() - x * cos;
+        let (outer, inner) = (from_axis(-10.0), from_axis(rails.beside));
+        let k = (outer - inner) / (rails.beside + 10.0);
+        let depth = if fit == "scale" { k } else { 1.0 };
+        PI * 100.0 * k * depth * (outer - 10.0 * k)
+    };
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * section(i)
+        })
+        .sum();
+    sum * deg.to_radians() / f64::from(3 * n)
+}
+
+/// Two guide rails give one body whichever is picked first (#40480). The outer rail of a bend ends
+/// short of the plane square to the path's end; picked first, it carried the profile, and the body
+/// ended as far short (2.42 mm and 9.6 % of the volume at radius 100 and 14 deg) or was refused.
+/// Bends of several radii and angles, then rails of unequal lengths (the inner one running on, the
+/// outer one ending 0.3 deg early or running on past the path's end), unequally far from the path,
+/// and stretching: the volume is [`volume_between_rails`]', the top is the outer rail's place on the last
+/// plane, and the wall alone comes out alike too.
+#[test]
+fn two_guide_rails_give_one_body_whichever_is_first() {
+    let copies = |deg: f64| Rails { outer: deg, beside: 10.0, inner: deg };
+    let bend = copies(14.0);
+    for (r, deg, rails, fit) in [
+        (100.0, 5.0, copies(5.0), "scale"),
+        (100.0, 14.0, bend, "scale"),
+        (100.0, 20.0, copies(20.0), "scale"),
+        (400.0, 20.0, copies(20.0), "scale"),
+        (100.0, 14.0, Rails { inner: 17.0, ..bend }, "scale"),
+        (100.0, 14.0, Rails { outer: 13.7, ..bend }, "scale"),
+        (100.0, 14.0, Rails { outer: 13.7, inner: 17.0, ..bend }, "scale"),
+        (100.0, 14.0, Rails { outer: 17.0, ..bend }, "scale"),
+        (100.0, 14.0, Rails { beside: 5.0, ..bend }, "scale"),
+        (100.0, 14.0, bend, "stretch"),
+    ] {
+        let what = format!("radius {r}, {deg} deg, {rails:?}, {fit}");
+        let want = volume_between_rails(r, deg, rails, fit);
+        let (sin, cos) = deg.to_radians().det_sin_cos();
+        let top = (10.0 * cos + (r * r - 100.0 * sin * sin).sqrt()) * sin;
+        let [(outer, outer_wall), (inner, inner_wall)] = sweep_between_rails(r, deg, rails, fit);
+        for (first, m) in [("outer", &outer), ("inner", &inner)] {
+            assert!((m.volume - want).abs() < 1e-3 * want, "{what}, {first} first: volume {} vs {want}", m.volume);
+            assert!((m.bbox.max.z - top).abs() < 0.03, "{what}, {first} first: top {} vs {top}", m.bbox.max.z);
+        }
+        assert!((outer.volume - inner.volume).abs() < 1e-6 * want, "{what}: {} vs {}", outer.volume, inner.volume);
+        assert!((outer_wall - inner_wall).abs() < 1e-6 * inner_wall, "{what}: walls {outer_wall} vs {inner_wall}");
+    }
+}
+
+/// Designs saved by 0.72.0 with a sweep whose outer rail comes first (#40480: radius 100, 14 deg,
+/// 6803.76 mm^3), alone and with a 1 mm fillet round its end (6792.15 mm^3). Opening says that the
+/// body came out differently and keeps it as it was saved; Use Rebuilt Body gives the whole sweep.
+#[test]
+fn a_sweep_saved_ending_short_of_its_path_is_kept_until_the_rebuilt_one_is_asked_for() {
+    let whole = volume_between_rails(100.0, 14.0, Rails { outer: 14.0, beside: 10.0, inner: 14.0 }, "scale");
+    for (file, saved, fillet) in
+        [("sweep-two-rails-0.72.0.sc", 6803.757770887992, 0.0), ("sweep-two-rails-fillet-0.72.0.sc", 6792.152851763885, 11.6)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = crate::session();
+        let opened = run(&mut s, "doc.open", json!({ "path": path }));
+        println!("{file}: {opened}");
+        let total =
+            |s: &Session| -> f64 { s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum() };
+        let kept = total(&s);
+        println!("{file}: opened {kept}, features {:?}", s.doc.features.iter().map(|f| f.name.clone()).collect::<Vec<_>>());
+        assert!((kept - saved).abs() < 1e-3, "{file}: {kept} vs {saved}");
+        assert!(opened.to_string().contains("came out differently"), "{file}: {opened}");
+        let used = run(&mut s, "timeline.use_rebuilt", json!({}));
+        let rebuilt = total(&s);
+        println!("{file}: rebuilt {rebuilt}, {used}");
+        // The fillet takes about what it took from the shorter body, whose end is the same circle.
+        assert!((rebuilt - (whole - fillet)).abs() < 2e-3 * whole, "{file}: {rebuilt} vs {whole} less {fillet}");
+    }
+}
+
 /// A rail that ends just short of the path's end (#33928): a square on YZ swept 100 along X
 /// with a cubic rail from its edge at y = 5 ending at x = `end`. The refusal names how far short
 /// the rail stops, along the path, and never rounds its share of the path up to 100%.
