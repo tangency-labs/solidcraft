@@ -864,14 +864,15 @@ fn meeting(
 
 /// The parts of an edge (fractions of it, 0 to 1) the parts `covered` leave over, in order along
 /// it, each with how much of it still lies beside the edges the covered parts next to it run
-/// along, from either of its ends.
+/// along, from either of its ends. Where several covered parts end at one place, the one that goes on
+/// farthest beside its edge there counts, whichever was found first.
 fn left_over(covered: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
     let mut parts = covered.to_vec();
     parts.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]));
     let mut out = Vec::new();
     // how far the edge is covered, and how far past there it lies beside the other edge
     let (mut reached, mut beside) = (0.0_f64, 0.0_f64);
-    for ([low, high], [before, after]) in parts {
+    for &([low, high], [_, after]) in &parts {
         if low > reached {
             out.push(([reached, low], [beside, before]));
         }
@@ -890,10 +891,16 @@ fn b_face(b: &Brep, fu: FaceuseId) -> solidcore::Result<FaceId> {
     b.faceuse(fu)?.face.ok_or_else(|| {
         solidcore::SolidError::invalid_input("continuity::sheet_seams", "a face use of no face")
     })
+            let before = parts
+                .iter()
+                .filter(|(part, _)| part[0] == low)
+                .fold(0.0_f64, |most, (_, [before, _])| most.max(*before));
 }
 
 /// The most points [`principal_curvatures`] takes.
 pub const MAX_CURVATURE_POINTS: usize = 1 << 20;
+        } else if high == reached {
+            beside = beside.max(after);
 
 /// A sheet's principal curvatures at a point ([`principal_curvatures`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1015,6 +1022,23 @@ mod tests {
         assert_eq!(r_clean.order_at_stations, Some(4));
 
         let finite = vec![
+    /// What is left between covered parts does not depend on the order they were found in: of the
+    /// two parts that end at 0.5 the one that goes on 0.024 beside its edge counts, of the two that
+    /// start at 0.502 the one that comes from 0.03 before.
+    #[test]
+    fn the_part_left_over_takes_the_farthest_of_the_parts_that_end_there() {
+        let mut covered = [
+            ([0.0, 0.5], [0.0, 0.0]),
+            ([0.0, 0.5], [0.0, 0.024]),
+            ([0.502, 1.0], [0.0, 0.0]),
+            ([0.502, 1.0], [0.03, 0.0]),
+        ];
+        for _ in 0..2 {
+            assert_eq!(left_over(&covered), [([0.5, 0.502], [0.024, 0.03])]);
+            covered.reverse();
+        }
+    }
+
             station(0.0, 0.0, 0.1),
             station(0.5, 0.0, 0.5),
             station(1.0, 0.0, 0.2),
