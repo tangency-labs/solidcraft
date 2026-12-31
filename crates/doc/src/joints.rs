@@ -5106,10 +5106,16 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             placed::kept_dof(doc, solve_as_given(doc, asm, st, held, analysis, Start::default()), None)
         }
     };
+    say_flip_that_fits(doc, st, held, analysis, &mut sol);
+    sol
+}
+
+/// What [`flip_that_fits`] finds for `sol`, a solve of `doc`, added to the why of its conflict.
+fn say_flip_that_fits(doc: &Document, st: &ModelState, held: &Held, analysis: Analysis, sol: &mut Solution) {
     // A placement alone is asked for in every drag, and shows no why.
     if analysis != Analysis::Placement
         && held.is_empty()
-        && let Some(hint) = flip_that_fits(doc, st, &sol)
+        && let Some(hint) = flip_that_fits(doc, st, sol)
     {
         for (_, _, why) in &mut sol.conflicts {
             why.push_str(&hint);
@@ -5118,7 +5124,6 @@ pub fn solve_holding_with_analysis(doc: &Document, st: &ModelState, held: &Held,
             detail.message.push_str(&hint);
         }
     }
-    sol
 }
 
 /// [`solve_holding_with_analysis`] for the joints and motion links of `asm`, as it has them:
@@ -5140,7 +5145,7 @@ pub fn solve_holding_on(doc: &Document, st: &ModelState, held: &Held, analysis: 
     }
     let _kept = KeptStillScope::new(None);
     let _scope = KEEP_FAILURES.get().then(|| FailureScope(FAILURE_SCOPE.replace(Some(lookup_digest(doc)))));
-    match placed::expand(doc, st) {
+    let mut sol = match placed::expand(doc, st) {
         Some(expanded) => {
             // As in [`solve_holding_with_analysis`]: which of the design's own stay is not told for it.
             let _kept = KeptStillScope::new(Some(BTreeSet::new()));
@@ -5154,7 +5159,9 @@ pub fn solve_holding_on(doc: &Document, st: &ModelState, held: &Held, analysis: 
             };
             placed::kept_dof(doc, sol, None)
         }
-    }
+    };
+    say_flip_that_fits(doc, st, held, analysis, &mut sol);
+    sol
 }
 
 /// [`solve_as_given`], laid out by `layout` where it is given and the design is one it serves.
@@ -5775,12 +5782,14 @@ fn same_but_values(now: &Joint, was: &Joint) -> bool {
         constraint,
         center_faces,
         dynamics,
+        reverse,
     } = was;
     let same = |x: f64, y: f64| x.to_bits() == y.to_bits();
     now.id == *id
         && now.kind == *kind
         && now.suppressed == *suppressed
         && now.flip == *flip
+        && now.reverse == *reverse
         && same(now.offset, *offset)
         && same(now.angle, *angle)
         && same(now.offset_xy[0], offset_xy[0])
