@@ -592,3 +592,27 @@ fn a_misread_shared_part_is_not_taken_for_an_overlap() {
         }
     }
 }
+
+/// Points in, on and around a plate full of holes are answered together exactly as one by one: the
+/// same distance, the same point and the same face.
+#[test]
+fn points_closest_answers_each_point_as_it_does_alone() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let holes = (0..16).map(|i| Loop2::circle(Vec2::new(5. + 10. * (i % 4) as f64, 5. + 10. * (i / 4) as f64), 3.0).reversed()).collect();
+    let outer = Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(40., 0.), Vec2::new(40., 40.), Vec2::new(0., 40.)]);
+    let plate = crate::extrude(&Plane::XY, &[Region2 { outer, holes }], 0., 4.).unwrap().pop().unwrap();
+    let faces: Vec<usize> = (0..plate.face_count()).collect();
+    let points: Vec<Vec3> = (0..40).map(|i| v(1.7 * i as f64 - 9., (3.1 * i as f64) % 47. - 3., 0.21 * i as f64 - 2.)).collect();
+    let together = points_closest(&points, &plate, &faces).unwrap().unwrap();
+    assert_eq!(together.len(), points.len());
+    let on = plate.faces_at_points(&together.iter().map(|c| c.to).collect::<Vec<_>>()).unwrap();
+    for ((p, c), on) in points.iter().zip(&together).zip(on) {
+        let alone = point_closest(*p, &plate, Members::Faces(&faces)).unwrap().unwrap();
+        assert_eq!((c.distance, c.from, c.to, c.exact), (alone.distance, alone.from, alone.to, alone.exact), "{p:?}");
+        assert!(on.is_some() && on == plate.face_at_point(alone.to).unwrap(), "{p:?}: {on:?}");
+    }
+    // The hole's wall is 3 mm from its axis: the plate's top and bottom are 2 mm off, but not there.
+    let axis = points_closest(&[v(5., 5., 2.)], &plate, &faces).unwrap().unwrap();
+    assert!((axis[0].distance - 3.0).abs() < 1e-9, "{:?}", axis[0]);
+    assert!(points_closest(&[], &plate, &faces).unwrap().unwrap().is_empty());
+}

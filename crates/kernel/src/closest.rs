@@ -19,6 +19,17 @@ pub fn point_closest(p: Vec3, b: &Body, to: Members) -> Result<Option<BodyDistan
     }
 }
 
+/// [`point_closest`] of each of `points` against the faces `faces` of `b`, in order, in one kernel
+/// call where the kernel has one. `None` for a mesh body.
+///
+/// # Errors
+/// As [`point_closest`]'s, for any of the points.
+pub fn points_closest(points: &[Vec3], b: &Body, faces: &[usize]) -> Result<Option<Vec<BodyDistance>>> {
+    match which(OpKind::Query) {
+        Which::Solidcore => solidcraft_kernel_solidcore::points_closest(points, b, faces),
+    }
+}
+
 /// The point of `b` farthest from `p`, on its exact vertices, edges and trimmed faces; `from` is
 /// `p`. `None` for a mesh body, and for a body with an edge or a face the kernel can't bound.
 ///
