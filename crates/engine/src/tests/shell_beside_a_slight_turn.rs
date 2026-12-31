@@ -231,7 +231,8 @@ fn a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there() {
         let (leg, bulge, wall) = (0.7503, 0.4803, 1.601_f64);
         let out = |x: f64| {
             let u = (x * 23.0 / 40.0).abs();
-            bulge * if u < 1.0 { 2.0 / 3.0 - u * u + u * u * u / 2.0 } else { (2.0 - u).max(0.0).powi(3) / 6.0 }
+            let rest = (2.0 - u).max(0.0);
+            bulge * if u < 1.0 { 2.0 / 3.0 - u * u + u * u * u / 2.0 } else { rest * rest * rest / 6.0 }
         };
         let mut want = 0.0;
         for i in 0..400 {
@@ -240,7 +241,8 @@ fn a_chamfer_wider_at_a_bulge_stays_in_the_hollow_there() {
                 .map(|j| f64::from(j) / 400.0)
                 .map(|part| wall * (1.0 - part * part).sqrt() - out(x + wall * part))
                 .fold(f64::NEG_INFINITY, f64::max);
-            want += (leg + (2f64.sqrt() - 1.0) * wall - inset).max(0.0).powi(2) / 2.0 / 200.0 * 2.0;
+            let rest = (leg + (2f64.sqrt() - 1.0) * wall - inset).max(0.0);
+            want += rest * rest / 2.0 / 200.0 * 2.0;
         }
         assert!((want - 0.00768).abs() < 1e-6, "{want}");
         let left = left_in_the_hollow(18, bulge, leg, wall);
