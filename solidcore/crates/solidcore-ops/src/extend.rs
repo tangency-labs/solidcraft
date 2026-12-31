@@ -603,11 +603,11 @@ fn one_face(
                         rect: Some(grown.rect),
                         mapped: BoxSide::ALL,
                     };
-                    match grown_sheet(k, b, f, &surf, &rect, grow, picked, to, keep_side_splits) {
-                        Ok(Ok(made)) => return Ok(Ok(plain(made))),
-                        Err(e) if e.is_cancelled() => return Err(e),
-                        // not built so: its trim is grown as every other trimmed face's is
-                        Ok(Err(_)) | Err(_) => {}
+                    let made =
+                        grown_sheet(k, b, f, &surf, &rect, grow, picked, to, keep_side_splits);
+                    // not built so: its trim is grown as every other trimmed face's is
+                    if settled(&made) {
+                        return Ok(made?.map(plain));
                     }
                 }
                 return Ok(curved_trim_grown(k, b, f, picked, how, distance, true)?.map(plain));
@@ -675,7 +675,7 @@ fn one_face(
     Ok(trim_grown(k, b, f, picked, distance)?.map(plain))
 }
 
-/// Whether [`surface_grown`]'s answer for a rectangle within its surface stands: the sheet, a
+/// Whether [`grown_sheet`]'s answer for a rectangle within its surface stands: the sheet, a
 /// growth that crosses the face's own outline (the grown trim is the same curves, and crosses
 /// it too), or a stop asked for.
 fn settled(made: &solidcore::Result<Result<Brep>>) -> bool {
@@ -1868,9 +1868,9 @@ mod tests {
         }
     }
 
-    /// The curve through the Bezier points `row` (x, y) over u from 0 to `to`, extruded from z = 0
+    /// The curve of the Bezier points `row` (x, y) over u from `from` to `to`, extruded from z = 0
     /// at v = 0 to `high` at v = 1.
-    fn extruded_bezier(row: &[[f64; 2]], to: f64, high: f64) -> Surface {
+    fn extruded_bezier(row: &[[f64; 2]], [from, to]: [f64; 2], high: f64) -> Surface {
         use solidcore::nurbs::b_spline_surface::BSplineSurface;
         use solidcore::nurbs::math::{CPoint, NOW};
         use solidcore::nurbs::srf_basic::Surface as Net;
@@ -1879,7 +1879,7 @@ mod tests {
             .iter()
             .map(|&[x, y]| vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, high, NOW)])
             .collect();
-        let mut knots = vec![0.0; row.len()];
+        let mut knots = vec![from; row.len()];
         knots.extend(vec![to; row.len()]);
         let net = Net::new(rows, row.len() - 1, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         Surface::from(BSplineSurface::from_gw_nurb(&net))
@@ -1894,44 +1894,65 @@ mod tests {
     }
 
     /// A side of a rectangle that would cross itself is refused as too far, typed, so a search for a
-    /// length tries a shorter one. The wall (u^2, u^3 - u, v), u 0 to 1.2, is cut to v 0.2 to 0.8
+    /// length tries a shorter one. The wall (u^2, u^3 - u, v) is cut to u 0 to 1.2 and v 0.2 to 0.8
     /// and grown past u = 0: at u = -1 it is back at (1, 0), where it was at u = 1. The curve is
     /// 1.36 long from u = 0 to -1 (Simpson's rule on the speed (4 u^2 + (3 u^2 - 1)^2)^(1/2)), so
-    /// grown by 1.2 it stops short of itself, 0.6 by 1.2 more area, and by 2 it has crossed.
+    /// grown by 1.2 it stops short of itself, 0.6 by 1.2 more area, and by 2 it has crossed. The
+    /// same where the surface ends at u = 0, and where a cut left it on to u = -0.5. No geodesic is
+    /// shot for either answer.
     #[test]
     fn a_rectangle_whose_side_would_cross_itself_is_too_far() {
-        // the blossoms of u^2 and u^3 - u at 0 and 1.2
-        let row = [[0.0, 0.0], [0.0, -0.4], [0.48, -0.8], [1.44, 0.528]];
-        let mut k = Kernel::default();
-        let surface = extruded_bezier(&row, 1.2, 1.0);
+        use solidcore::topology::edge;
+
+        // the blossoms of u^2 and u^3 - u at the two ends of the surface: (a^2, a^3 - a),
+        // ((a^2 + 2 a b) / 3, a^2 b - (2 a + b) / 3), the same with a and b exchanged, (b^2, b^3 - b)
+        let bezier = |a: f64, b: f64| {
+            let inner = |a: f64, b: f64| {
+                let mean = (2.0 * a + b) / 3.0;
+                [a * (a + 2.0 * b) / 3.0, a * a * b - mean]
+            };
+            [
+                [a * a, a * a * a - a],
+                inner(a, b),
+                inner(b, a),
+                [b * b, b * b * b - b],
+            ]
+        };
         let dom = Extent2d::from_bounds(0.0, 0.2, 1.2, 0.8);
-        let (b, f) = sheet_on_box(&mut k, surface, &dom, 1e-6).unwrap();
-        let picked = kernel_edge_at(&k, &b, Vec3::new(0.0, 0.0, 0.5));
         let natural = Continuity::Natural;
-        for measure in [Measure::ToTarget, Measure::AllAlong] {
-            let far = one_face(&mut k, &b, f, picked, natural, 2.0, measure, false).unwrap();
-            assert!(
-                matches!(
-                    far,
-                    Err(Error::TooFar {
-                        largest: None,
-                        why: ExtendRefusal::CrossesOutline
-                    })
-                ),
-                "{measure:?}: {:?}",
-                far.map(|_| ())
-            );
-            let short = one_face(&mut k, &b, f, picked, natural, 1.2, measure, false).unwrap();
-            let (short, note) = short.unwrap();
-            assert!(note.is_none(), "{measure:?}: {note:?}");
-            let (as_it_was, _) =
-                sheet_on_box(&mut k, extruded_bezier(&row, 1.2, 1.0), &dom, 1e-6).unwrap();
-            let old = Body::new(as_it_was).area(1e-8).unwrap();
-            let new = Body::new(short).area(1e-8).unwrap();
-            assert!(
-                (new - old - 0.72).abs() < 1e-6,
-                "{measure:?}: {old} -> {new}"
-            );
+        for start in [0.0, -0.5] {
+            for measure in [Measure::ToTarget, Measure::AllAlong] {
+                let row = format!("from {start}, {measure:?}");
+                let mut k = Kernel::default();
+                let surface = extruded_bezier(&bezier(start, 1.2), [start, 1.2], 1.0);
+                let (mut b, f) = sheet_on_box(&mut k, surface, &dom, 1e-6).unwrap();
+                // (the rectangle a cut left is read from the trims, which a new sheet may lack)
+                for e in face_p4::edges(&b, f, None, false, None).unwrap() {
+                    edge::uv_trim_curve_of_surface(&k, &mut b, e, Some(f)).unwrap();
+                }
+                let picked = kernel_edge_at(&k, &b, Vec3::new(0.0, 0.0, 0.5));
+                let far = one_face(&mut k, &b, f, picked, natural, 2.0, measure, false).unwrap();
+                assert!(
+                    matches!(
+                        far,
+                        Err(Error::TooFar {
+                            largest: None,
+                            why: ExtendRefusal::CrossesOutline
+                        })
+                    ),
+                    "{row}: {:?}",
+                    far.map(|_| ())
+                );
+                let short = one_face(&mut k, &b, f, picked, natural, 1.2, measure, false).unwrap();
+                let (short, note) = short.unwrap();
+                assert!(note.is_none(), "{row}: {note:?}");
+                let shot =
+                    k.work_counters.geodesics_integrated() + k.work_counters.geodesics_unrolled();
+                assert_eq!(shot, 0, "{row}");
+                let old = Body::new(b).area(1e-8).unwrap();
+                let new = Body::new(short).area(1e-8).unwrap();
+                assert!((new - old - 0.72).abs() < 1e-6, "{row}: {old} -> {new}");
+            }
         }
     }
 
@@ -1950,7 +1971,8 @@ mod tests {
         let tol = 1e-4;
         for lean in [0.0, 5e-5] {
             let mut k = Kernel::default();
-            let surface = extruded_bezier(&[[0.0, 0.0], [5.0, 0.0], [10.0, 10.0]], 1.0, 10.0);
+            let row = [[0.0, 0.0], [5.0, 0.0], [10.0, 10.0]];
+            let surface = extruded_bezier(&row, [0.0, 1.0], 10.0);
             let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.8 + lean);
             let (mut b, f) = sheet_on_box(&mut k, surface.clone(), &dom, tol).unwrap();
             let high = 8.0 + 10.0 * lean;
@@ -1975,6 +1997,8 @@ mod tests {
                     p.x.abs() < 1e-6 && p.z > 7.0
                 });
                 b.vertex_mut(corner.unwrap()).unwrap().point = Vec3::new(0.0, 0.0, 8.0);
+                // no longer the rectangle it was made as
+                b.face_mut(f).unwrap().rectangular_trim = 0;
                 // the trims are those of the edges as they are now
                 let uses: Vec<_> = b.edgeuses().ids().collect();
                 for eu in uses {
