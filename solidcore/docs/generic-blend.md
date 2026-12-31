@@ -929,6 +929,11 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   through both ends of that edge, the edge is the line on one round between them, taken only where
   it is proved to lie on the other within the tolerance (`line_on_both_fillets`). Test:
   `blend_crossing.rs` `rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round`.
+  The same line ends a blend on a side face it all but touches: a chamfer round a rim that meets an
+  older chamfer of its own size, or of one a rounding error away. There a rail's end placed to the
+  tolerance `t` can lie `sqrt(2 r t)` along the rim (`r` its radius) from the curve the intersector
+  finds (`side_face_intersection`). Test: `blend_chamfer_corner.rs`
+  `a_rim_chamfer_ends_on_an_older_chamfer_of_all_but_its_own_size`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1352,6 +1357,14 @@ A variable round whose radius law has corners (§3.2) is built from its exact si
 crossing at a peak and the ball's zone at a dip, before it is trimmed: a crease may cross a corner.
 Test: `blend.rs` `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`.
 
+An overflowing blend can end on more than one face, where two chamfers meet in a mitre: there the End
+has no end rib. The blend then runs on past that End, its rails not trimmed there, and the same crease
+trim cuts it on each end face it meets. Two blends that reach each other past such Ends, where no
+corner joins them, are refused: what lies under both would be taken off twice. So is such an overflow
+beside a blend cut square where its edge bends within the tangency tolerance: it leaves a
+sliver past the bend, which equal chamfers cut as their half-spaces take off. Tests:
+`round_over_a_cliff_beside_a_mitred_end.rs`.
+
 Where the round reaches over a boss that stands on the end face across the wall's edge, the boss's
 opening splits that edge in two and the rail ends in the gap: the strip of the boss's top laid bare
 is closed along the edge's line to the piece whose loop lies in the material (#36045). A round past
@@ -1584,6 +1597,15 @@ the crease's turn. Where the flat meets the plane of the face beyond before the 
 near a straight angle), it is built as before. Test: `blend_room.rs`
 `an_added_chamfer_wider_than_a_short_side_keeps_its_flat_past_a_slight_crease`.
 
+A chamfer longer than a short round face beside its edge keeps its flat by the same rule, on an
+outside and an inside edge, where that face runs smoothly into a cylinder or a plane. Each foot is
+where it was asked for, on its own face carried on, and the flat runs on to the face beyond
+(`fillet_tangent_rollover::flat_past_round_sides`). From a certain size on, the foot on the other
+face lies past the centre of the short face, and no offsets from the two faces hold the chamfer; the
+offsets of a straight section, which it is sized by there, are never rolled onto the face beyond. Where
+the flat isn't proved to end on that face, such a chamfer is refused as too large. Tests:
+`tangent_rollover.rs` `round_consumes_small_arc`.
+
 A round on the two parallel concave edges of a flat strip between flat faces (the floor of a V
 groove), so large that the ball touching both sides clears the strip, uses the strip up: it is
 the round of the part with the strip taken out and the sides extended to meet behind it, where
@@ -1772,10 +1794,7 @@ given.
 - **A boss or cut standing inside a round's band is kept** (its walls carried down to the round),
   as the "keep features" option of common practice; letting the round take it is a future option.
 - **A partly selected tangent chain** rounds exactly the selected edges and ends at the smooth vertex
-  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Not where
-  three straight edges meet there at a flat end face, and the bend and the blended edge's angle with
-  that face are both more than the 2 degrees a tangent chain runs on over: the blend ends on that face,
-  as at a sharper bend, wherever that End fits on the edges (`blend_corner::end::bend`). At a smooth vertex, where
+  with a real End. A vertex where the edge bends, within the tangency tolerance, is smooth. Where
   the edge it runs on into turns towards the blend, the blend runs on past the vertex and out of the
   part instead, ending on the end face. Not where the bend first takes that edge to the far side of
   the blended edge continued, deeper than the face's zone tolerance: the part there stands across
