@@ -42,7 +42,7 @@ use solidcore_record::{
 pub use solidcore::error::fill::{FillFailure, FillSide};
 pub use solidcore::prism::fill::{Contour, FillNote, FillOptions};
 pub use solidcore::prism::measure::Interval;
-pub use solidcore::prism::placement::LoopPlacement;
+pub use solidcore::prism::placement::{LoopPlacement, Nesting};
 pub use solidcore::prism::profile::ProfileRefusal;
 
 use crate::body::Contract;
@@ -1401,6 +1401,16 @@ pub fn loop_placement(lp: &Loop2, other: &Loop2, tol: f64) -> Option<LoopPlaceme
     convert::loop2(lp).placement(&convert::loop2(other), tol)
 }
 
+/// Whether each of the closed `loops` (in one plane's coordinates, of any curves) lies inside the
+/// next, or each holds the next, farther than `tol` apart
+/// ([`solidcore::prism::placement::nesting`]); else the first place where that ends. `None`
+/// where a pair is not decided.
+#[must_use]
+pub fn loop_nesting(loops: &[Loop2], tol: f64) -> Option<Nesting> {
+    let loops: Vec<_> = loops.iter().map(convert::loop2).collect();
+    solidcore::prism::placement::nesting(&loops, tol)
+}
+
 /// Whether the closed loop `lp` (in one plane's coordinates) crosses or touches itself anywhere
 /// but where its neighbouring pieces join, pieces within `tol` of each other counting as meeting
 /// ([`kp::loop_crosses`]): what a loop moved past a neck does
@@ -1870,8 +1880,10 @@ pub fn plane_section_regions_within(
 /// One region of a body's section, measured ([`section_measure`]): each value with the bound the
 /// kernel proves on its measuring of the region as [`plane_section_regions`] reads it. A section
 /// curve within the tolerance of a line is read as that line, and what that moves is in no bound.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SectionRegion {
+    /// The region itself, in the plane's coordinates.
+    pub region: Region2,
     /// Its area, its holes taken away.
     pub area: f64,
     /// The bound on [`SectionRegion::area`].
@@ -1912,6 +1924,7 @@ pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
                 centroid: convert::record_vec3(r.centroid),
                 centroid_bound: r.measure.centroid_bound,
                 holes: r.holes,
+                region: convert::record_region2(&r.region),
             })
             .collect::<Vec<_>>())
     })
