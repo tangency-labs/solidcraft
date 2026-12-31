@@ -1100,6 +1100,20 @@ fn carried_on_round_of(
             return Ok(Some(carried_over_body(c, body, e)));
         }
     }
+    // Without its bosses, no face is carried on that the round leaves a ledge at the end of, as where
+    // another boss stands out over that end and the plain round can't be built: refused (solidcraft#42637).
+    let found = if bosses == Bosses::Stay {
+        let steps = CarryOn { body, faces: Some((&rec, e)), beside: None };
+        let mut level = Vec::new();
+        for c in found {
+            if !solidcore_ops::CarryOnOps::raised(&steps, &c)?.ledge {
+                level.push(c);
+            }
+        }
+        level
+    } else {
+        found
+    };
     // A ball that needs the ends of both faces: the face to carry on is the one that leaves no ledge,
     // and with none the round is refused before anything is built (solidcraft#43591).
     let found = if rolls {
@@ -4729,6 +4743,39 @@ mod tests {
             assert!((m.volume - before - want).abs() < 1e-5 * want, "a floor of {f}: added {} for {want}", m.volume - before);
             assert_eq!(m.shells, 1, "a floor of {f}");
             assert!(crate::validity(&made).ok(), "a floor of {f}");
+        }
+    }
+
+    /// A pin inside the narrow floor, and with it a pin or a block that stands out over the floor's front
+    /// edge: the round is the one without them with both joined after it, or it is refused. It was built
+    /// with a ledge along the whole edge, 51 mm3 too large.
+    #[test]
+    fn a_round_past_the_end_of_a_narrow_floor_leaves_no_ledge_beside_a_boss_over_its_edge() {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let solid = |plane: Plane, outer: Loop2, to: f64| crate::extrude(&plane, &[Region2 { outer, holes: vec![] }], 0.0, to).unwrap().remove(0);
+        let on = |x: f64, y: f64, z: f64| Plane { origin: Vec3::new(x, y, z), x: Vec3::X, y: Vec3::new(0.0, 1.0, 0.0) };
+        let join = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Union).unwrap().unwrap();
+        let rounded = |b: &Body| fillet_removing(b, &[Vec3::new(0.0, 17.0, 0.0)], 5.0, FilletTurn::Mitre);
+        let section = [[-15.0, -5.0], [1.0, -5.0], [1.0, 0.0], [0.0, 0.0], [-1.5, 6.0], [-15.0, 6.0]].map(|[u, v]| Vec2::new(u, v));
+        let side = Plane { origin: Vec3::new(0.0, 40.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let plate = solid(side, Loop2::polygon(&section), 40.0);
+        let inside = solid(on(0.6, 10.0, -1.0), Loop2::circle(Vec2::new(0.0, 0.0), 0.2), 4.0);
+        let pin = solid(on(0.9, 25.0, 0.0), Loop2::circle(Vec2::new(0.0, 0.0), 0.3), 0.6);
+        let corners = [[-0.3, -0.3], [0.3, -0.3], [0.3, 0.3], [-0.3, 0.3]].map(|[x, y]| Vec2::new(x, y));
+        let block = solid(on(0.9, 25.0, 0.0), Loop2::polygon(&corners), 0.6);
+        let bare = rounded(&plate).unwrap().0;
+        for (what, over) in [("alone", None), ("a pin", Some(&pin)), ("a block", Some(&block))] {
+            let with = |b: &Body| over.iter().fold(join(b, &inside), |b, o| join(&b, o));
+            let want = crate::measure(&with(&bare)).unwrap().volume;
+            let made = rounded(&with(&plate));
+            match made {
+                Ok((made, _)) => {
+                    let volume = crate::measure(&made).unwrap().volume;
+                    assert!((volume - want).abs() < 1e-7 * want, "{what}: {volume} for {want}");
+                    assert!(crate::validity(&made).ok(), "{what}");
+                }
+                Err(e) => assert!(over.is_some(), "{what}: {e}"),
+            }
         }
     }
 
