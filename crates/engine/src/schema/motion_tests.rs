@@ -21,7 +21,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ContactNoParams>(), &[]);
     assert_keys(input_schema_for::<ContactCreateParams>(), &["name", "occurrences"]);
     assert_keys(input_schema_for::<ContactEditParams>(), &["delete", "name", "occurrences", "set", "suppressed"]);
-    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "keys", "name", "params", "steps", "study"]);
+    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "keys", "name", "params", "remove_joint_track", "steps", "study"]);
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
     assert_keys(input_schema_for::<MotionStudyDeleteParams>(), &["study"]);
     assert_keys(input_schema_for::<ExplodeCreateParams>(), &["moves", "name", "scale"]);
@@ -222,6 +222,23 @@ fn strict_keeps_the_motion_studys_errors() {
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    }
+}
+
+#[test]
+fn remove_joint_track_requires_both_numeric_identifiers() {
+    let study = input_schema_for::<MotionStudyParams>();
+    for (track, valid) in [
+        (json!({"joint": 7, "index": 0}), true),
+        (json!(null), false),
+        (json!({"joint": 7}), false),
+        (json!({"index": 0}), false),
+        (json!({"joint": "Cyl", "index": 0}), false),
+        (json!({"joint": 7, "index": 0, "extra": true}), false),
+    ] {
+        let input = json!({"study": 1, "remove_joint_track": track});
+        assert_eq!(conforms(study.as_value(), study.as_value(), &input), valid, "{input}");
+        assert_eq!(serde_json::from_value::<MotionStudyParams>(input.clone()).is_ok(), valid, "{input}");
     }
 }
 

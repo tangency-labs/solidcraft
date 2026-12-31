@@ -2049,12 +2049,9 @@ pub(crate) fn find_cli() -> Option<std::path::PathBuf> {
         .or_else(|| discover::find_in("solidcraft-cli", &discover::search_dirs()))
 }
 
-/// The agent's working folder: an empty folder of SolidCraft's own, so an agent's own file tools
-/// (where it has them) see nothing of the user's.
+/// The agent's working folder ([`solidcraft_engine::recovery::assistant_dir`]), made when it isn't there.
 fn working_dir() -> std::path::PathBuf {
-    let d = solidcraft_engine::recovery::data_dir()
-        .map(|d| d.join("agent-chat").join("work"))
-        .unwrap_or_else(|| std::env::temp_dir().join("solidcraft-agent-chat"));
+    let d = solidcraft_engine::recovery::assistant_dir();
     #[cfg(not(target_arch = "wasm32"))]
     let _ = std::fs::create_dir_all(&d);
     d
@@ -2140,7 +2137,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = server_folders(entry.kind, &preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -3701,6 +3698,14 @@ fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
     let work = working_dir();
     let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
     std::iter::once(work).chain(configured).collect()
+}
+
+/// The folders the MCP server of an agent of this `kind` is started with. A model behind an API keeps
+/// its server for as long as it is connected, so that one gets the chat's working folder alone: the
+/// configured folders come with each request ([`add_chat_folders`]), and one taken out of Preferences
+/// is out of reach at once.
+fn server_folders(kind: agents::Kind, allowed: &[String]) -> Vec<std::path::PathBuf> {
+    bridge_allow_paths(if kind.is_api() { &[] } else { allowed })
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).

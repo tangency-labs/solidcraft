@@ -22,11 +22,10 @@
 //! Not upstream (tangency-labs/solidcraft#41951): a section between the ends that is flat by
 //! the wire test but off the plane the face builder gives it is skinned as a wire too
 //! (`has_section_off_its_face_plane`); upstream refuses the skin there.
-//! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
-//! (between two sections' segments on that line) are deleted before the stitch, which glues the
-//! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
-//! the sheet loft's check of a strip with no area. A skin without caps never makes such a wall
-//! (tangency-labs/solidcraft#32998).
+//! Not upstream (tangency-labs/solidcore#3676): walls that lie on one line (between two
+//! sections' segments on that line) are never made. A capped skin's caps are still bounded by
+//! their end curves, and the stitch glues the caps' edges there. [`points_on_a_line`], the test,
+//! is public for the sheet loft's check of a strip with no area.
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -38,9 +37,7 @@ use crate::math::{max2, min2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::math::{NOW, NOZ};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::primitive::primitive_creation::p3::skin_sources::{
-    LoopSpans, Segment, SkinSources, SkinTrace,
-};
+use crate::primitive::primitive_creation::p3::skin_sources::{LoopSpans, Segment, SkinTrace};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
@@ -574,6 +571,15 @@ fn skin_with_scratch(
         }
     }
 
+    // Not upstream (tangency-labs/solidcore#3676, tangency-labs/solidcraft#25582): a wall between
+    // two sections' segments on one line encloses nothing and is not made. Without caps the walls
+    // need not close, and one within the tolerance of a line goes
+    let on_a_line = if cap_ends {
+        line_reach(a.brep(brep)?.tolerance())
+    } else {
+        a.brep(brep)?.tolerance()
+    };
+    let mut left_out = Vec::new();
     // loft the loops on a sequence of faces or a sequence of loft curves
     primitive.create_skin_from_faces_traced(
         a,
@@ -584,10 +590,9 @@ fn skin_with_scratch(
         degree,
         ends,
         starts,
-        // (the caps are built on the end curves of every wall, one on a line included)
-        !cap_ends,
+        Some((on_a_line, &mut left_out)),
         side_faces,
-        trace.as_deref_mut(),
+        trace,
     )?;
 
     // A planar loft (all profiles coplanar) has no depth to cap. A nonplanar
@@ -636,9 +641,20 @@ fn skin_with_scratch(
         let mut skin_u_min = BIG_DOUBLE;
         let mut skin_u_max = -BIG_DOUBLE;
         let mut sides = Vec::new();
-        for &face in side_faces.iter() {
-            let surface = crate::topology::face::p2::surface(a.brep(brep)?, face)?
-                .ok_or_else(|| broken_link(SIDE_FACE_NO_SURFACE))?;
+        // the walls, those left out for lying on a line in their places
+        let mut walls = Vec::new();
+        let mut lines = left_out.iter().peekable();
+        for (i, &face) in side_faces.iter().enumerate() {
+            while let Some((_, wall)) = lines.next_if(|(at, _)| *at <= i) {
+                walls.push(wall);
+            }
+            walls.push(
+                crate::topology::face::p2::surface(a.brep(brep)?, face)?
+                    .ok_or_else(|| broken_link(SIDE_FACE_NO_SURFACE))?,
+            );
+        }
+        walls.extend(lines.map(|(_, wall)| wall));
+        for surface in walls {
             let domain = surface.natural_uv_domain_with_nurb(k)?;
             skin_u_min = min2(skin_u_min, domain.min().x);
             skin_u_max = max2(skin_u_max, domain.max().x);
@@ -684,12 +700,6 @@ fn skin_with_scratch(
         a.planar_faces((brep, region), &mut end_curves, approx_tol, end_faces)?;
     }
 
-    // Not upstream (tangency-labs/solidcore#3676): a wall between two sections' segments on one
-    // line encloses nothing, so the faces' edges on that line meet without it
-    if cap_ends {
-        drop_walls_on_a_line(a, brep, side_faces, trace)?;
-    }
-
     // stitch all the faces into a solid (not upstream: the walls and caps share their
     // curves, so two edges on one curve keep either without measuring)
     a.stitch_faces_on_shared_curves(brep, approx_tol)
@@ -708,50 +718,27 @@ const ON_A_LINE_SHARE: f64 = 0.01;
 /// a wall on a line is no longer proved on it and stays (the skin as before).
 const ROUNDING: f64 = 16.0 * f64::EPSILON;
 
-/// Not upstream (tangency-labs/solidcore#3676): deletes each of a capped skin's walls that lies on
-/// one line, from `side_faces` and the trace too, before the stitch.
+/// Not upstream (tangency-labs/solidcore#3676): how near one line a capped skin's wall must lie to be
+/// left out, in a B-rep of tolerance `tol`.
 ///
 /// Two sections whose segments lie on one line (a loft from a face to a section that shares one
-/// of its edges) are joined there by a wall with no width: on the line its normal is nowhere
-/// defined, so the solid fails its check and every boolean on it. The wall's ends lie on the
-/// line, and so do the edges of the faces it met there (the caps', or a neighbouring wall's
-/// rulings), so without the wall those edges lie on each other, and the stitch glues them,
-/// splitting each edge where another one ends on it. A B-spline with positive weights lies in the
-/// hull of its control net, and the hull lies within `d` of a line when every control point
-/// does, so a net within a hundredth of the tolerance of one line proves the wall within that of
-/// it: thinner than the tolerance, a sliver the stitch's own sliver test misses (its quick check
-/// steps into the wall's UV rectangle). A skin whose walls all lie on lines is left as it was.
-fn drop_walls_on_a_line(
-    a: &mut impl PrimitiveCreationAccess,
-    brep: BrepId,
-    side_faces: &mut Vec<FaceId>,
-    trace: Option<&mut SkinTrace>,
-) -> Result<()> {
-    let share = a.brep(brep)?.tolerance() * ON_A_LINE_SHARE;
-    let d = if share.is_finite() && share > 0.0 {
+/// of its edges) would be joined there by a wall with no width: on the line its normal is nowhere
+/// defined, so a solid with it fails its check and every boolean on it, and between two segments
+/// of one length no face can be made at all. The wall's ends lie on the line, and so do the edges
+/// of the faces it would meet there (the caps', or a neighbouring wall's rulings), so without the
+/// wall those edges lie on each other, and the stitch glues them, splitting each edge where
+/// another one ends on it. A B-spline with positive weights lies in the hull of its control net,
+/// and the hull lies within `d` of a line when every control point does, so a net within a
+/// hundredth of the tolerance of one line proves the wall within that of it: thinner than the
+/// tolerance, a sliver the stitch's own sliver test misses (its quick check steps into the
+/// wall's UV rectangle).
+fn line_reach(tol: f64) -> f64 {
+    let share = tol * ON_A_LINE_SHARE;
+    if share.is_finite() && share > 0.0 {
         share
     } else {
         EFF_ZERO
-    };
-    let mut on_a_line = Vec::new();
-    for &face in side_faces.iter() {
-        if crate::topology::face::p2::surface(a.brep(brep)?, face)?
-            .is_some_and(|s| net_on_a_line(s, d))
-        {
-            on_a_line.push(face);
-        }
     }
-    if on_a_line.is_empty() || on_a_line.len() == side_faces.len() {
-        return Ok(());
-    }
-    for &face in &on_a_line {
-        a.delete_face_and_free_topology((brep, face))?;
-    }
-    side_faces.retain(|face| !on_a_line.contains(face));
-    if let Some(SkinSources::Traced(walls)) = trace.and_then(|t| t.sources.as_mut()) {
-        walls.retain(|(face, _)| !on_a_line.contains(face));
-    }
-    Ok(())
 }
 
 /// Whether every control point of a B-spline surface with positive weights lies within `d` of the
