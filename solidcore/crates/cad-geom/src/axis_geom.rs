@@ -154,6 +154,15 @@ pub fn points_to_axis(direction: Vec3, point: Vec3, on_axis: Vec3, axis: Vec3, s
     direction.dot(from) < -slack * direction.len() * from.len()
 }
 
+/// How much of the unit `direction`, at `point`, goes round the axis through `on_axis` along the
+/// unit `axis`: the cosine of the angle it makes with the way round there, 1 where it goes
+/// straight round right-handed, -1 the other way, 0 along the axis or straight out from it.
+/// `None` for a point on the axis ([`Orbit::of`]).
+#[must_use]
+pub fn share_round_axis(direction: Vec3, point: Vec3, on_axis: Vec3, axis: Vec3) -> Option<f64> {
+    Orbit::of(point, on_axis, axis).map(|orbit| direction.dot(orbit.y))
+}
+
 /// The radius of the cone with its apex at `apex`, about the unit `axis`, of half angle
 /// `half_angle` (radians), where the box `min`..`max` reaches farthest along the half of the
 /// cone that `on` lies on: the half along `axis` where `on` is level with the apex or past it
@@ -366,6 +375,29 @@ mod tests {
             axis,
             1e-6
         ));
+    }
+
+    /// At (4, 1, 6) by the axis up through (1, 1) the way round is +y. (0, 3, 4)/5 goes round by
+    /// 3/5 of its length; the way out and the axis go round by nothing; a point on the axis has no
+    /// way round. The axis turned over turns the way round over.
+    #[test]
+    fn a_direction_goes_round_an_axis_by_its_share_along_the_way_round() {
+        let (on_axis, axis) = (Vec3::new(1.0, 1.0, 0.0), Vec3::Z);
+        let point = Vec3::new(4.0, 1.0, 6.0);
+        let slanted = Vec3::new(0.0, 0.6, 0.8);
+        for (direction, share) in [
+            (slanted, 0.6),
+            (-slanted, -0.6),
+            (Vec3::X, 0.0),
+            (axis, 0.0),
+        ] {
+            assert_eq!(
+                share_round_axis(direction, point, on_axis, axis),
+                Some(share)
+            );
+        }
+        assert_eq!(share_round_axis(slanted, point, on_axis, -axis), Some(-0.6));
+        assert_eq!(share_round_axis(slanted, on_axis, on_axis, axis), None);
     }
 
     /// A cone of half angle 45° with its apex at the origin about z, in the box -1..1 by -1..1 by

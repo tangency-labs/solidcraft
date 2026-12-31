@@ -4989,7 +4989,7 @@ fn rim_boss_rounds(s: &Session, at: f64, r: f64) -> [bool; 2] {
         let cos = (20.0 * 20.0 + 20.5 * 20.5 - (r + 0.5) * (r + 0.5)) / (2.0 * 20.0 * 20.5);
         let angle = at.to_radians() + side * cos.det_acos();
         let (dx, dy) = (20.5 * angle.det_cos() - x, 20.5 * angle.det_sin() - y);
-        let d = dx.hypot(dy);
+        let d = dx.det_hypot(dy);
         solid_at(s, [x + 0.1 * dx / d, y + 0.1 * dy / d, 3.0])
     })
 }
@@ -5041,7 +5041,7 @@ fn a_fillet_beside_a_round_cut_stays_on_its_side_when_the_cut_moves_round_a_disc
                 let [x, y] = rim_corner(to, 4.0, corner);
                 // Into the disc and away from the cut, each a unit vector.
                 let (dx, dy) = ((x - mx) / 4.0 - x / 20.0, (y - my) / 4.0 - y / 20.0);
-                let d = dx.hypot(dy);
+                let d = dx.det_hypot(dy);
                 !solid_at(&s, [x + 0.05 * dx / d, y + 0.05 * dy / d, 5.0])
             });
             assert_eq!(rounded, [side > 0.0, side < 0.0], "side {side}, to {to}");

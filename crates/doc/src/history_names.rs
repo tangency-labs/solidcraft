@@ -1700,7 +1700,6 @@ fn in_wall_order(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, h: &His
 /// The faces `same` of `b` in their order round the axis of the one cylinder or cone they lie on, when each
 /// meets the next along one edge and the last does not meet the first; else `None`.
 fn wall_row(b: &ModelBody, h: &History, same: &[usize]) -> Option<Vec<usize>> {
-    use solidcraft_geom::prelude::*;
     use solidcraft_kernel::FaceSurface;
     let (origin, axis) = match solidcraft_kernel::face_surface(&b.body, *same.first()?)? {
         FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
@@ -1714,8 +1713,8 @@ fn wall_row(b: &ModelBody, h: &History, same: &[usize]) -> Option<Vec<usize>> {
         if x == y || !same.contains(x) || !same.contains(y) {
             continue;
         }
-        let round = cad_values::Vec3::from(axis).cross(solidcraft_kernel::edge_middle(&b.body, e).ok()?? - origin);
-        let inward = cad_values::Vec3::from(b.body.edge_inward(e, *x).ok()?).dot(round) / round.len();
+        let (middle, inward) = (solidcraft_kernel::edge_middle(&b.body, e).ok()??, b.body.edge_inward(e, *x).ok()?);
+        let inward = cad_geom::axis_geom::share_round_axis(inward.into(), middle, origin, axis.into())?;
         // An edge across the axis parts the wall in height, not round it.
         if inward.is_nan() || inward.abs() < 0.5 {
             return None;
