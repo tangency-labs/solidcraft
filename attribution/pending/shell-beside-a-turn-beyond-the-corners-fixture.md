@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/shell-beside-a-turn-beyond-the-corners-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a generated block with cubic corners, read from a STEP file written in code, saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |
