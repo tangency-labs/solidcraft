@@ -6013,7 +6013,7 @@ fn chamfers_of_a_slanted_end_take_the_corner_a_rounded_slope_left() {
                 let record = b.to_record().unwrap().0;
                 let of_kind = |flat: bool| {
                     let on = |s: &Surface| match s {
-                        Surface::Plane { .. } => flat,
+                        Surface::Plane { .. } | Surface::PlaneThrough { .. } => flat,
                         Surface::Cylinder { radius, .. } => !flat && (radius - foot).abs() < 1e-9,
                         _ => false,
                     };
