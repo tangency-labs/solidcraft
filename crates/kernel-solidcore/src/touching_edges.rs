@@ -7,7 +7,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
 use crate::history::EdgeOrigin;
-use crate::swept_face::{Together, solids_apart, stopped, unless_stopped};
+use crate::swept_face::{Together, solids_apart, solids_first, stopped, unless_stopped};
 use crate::{KernelError, Result};
 
 /// Where along an edge it is compared with another one, as parts of its interval.
@@ -168,7 +168,7 @@ pub(crate) fn blended_on_each_solid(
     }
     if let Some((why, group)) = too_large {
         let another = group.iter().any(|&i| asked.get(i).is_some_and(|&n| n > 0));
-        return Err(KernelError::TooLarge(if another { format!("{why}; {ANOTHER_TAKES_IT}") } else { why }));
+        return Err(KernelError::TooLarge(if another { format!("{why}; {}", another_takes_it()) } else { why }));
     }
     let solids: Vec<Body> = solids.into_iter().map(|(solid, _)| solid).collect();
     let Together::Made(made, history) = solids_apart(&solids, &blended)? else { return Err(by_themselves()) };
@@ -236,14 +236,14 @@ fn runs_on(solid: &Body, a: usize, b: usize) -> bool {
 
 /// What helps where the blend is too large for one of the solids that touch along its edge, and
 /// another one takes it.
-const ANOTHER_TAKES_IT: &str = "solids of the body touch along the edge, and another one of them takes this blend: split the body into \
-     its solids, blend that one, then join them again";
+fn another_takes_it() -> String {
+    format!("solids of the body touch along the edge, and another one of them takes this blend: {}", solids_first("blend that one"))
+}
 
 /// How a blend is refused where solids touch along its edge and it can't be made on each of them.
 fn by_themselves() -> KernelError {
-    KernelError::Failed(
-        "solids of the body touch along the edge, and the body can't take the blend on each of them: \
-         split the body into its solids, blend each, then join them again"
-            .into(),
-    )
+    KernelError::Failed(format!(
+        "solids of the body touch along the edge, and the body can't take the blend on each of them: {}",
+        solids_first("blend each")
+    ))
 }

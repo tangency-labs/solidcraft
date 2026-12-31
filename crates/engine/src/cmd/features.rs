@@ -4731,7 +4731,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
                 return Err(bad(
                     cmd,
                     format!(
-                        "at [{}, {}, {}] {} solids of the body touch along the edge, and this kind of blend takes one solid's edge: split the body into its solids, {verb} each, then join them again",
+                        "at [{}, {}, {}] {} solids of the body touch along the edge, and this kind of blend takes one solid's edge: unstitch the body, stitch the faces of each solid on their own, {verb} each, then join them with Combine (Join)",
                         shown.x,
                         shown.y,
                         shown.z,

@@ -35,6 +35,28 @@ fn assert_volume(s: &mut Session, want: f64, what: &str) {
     assert!((got - want).abs() < 1e-6 * want, "{what}: {got}, by hand {want}");
 }
 
+/// What the messages say to do first: "Sewn" is unstitched, and the faces of each of its two solids are
+/// stitched on their own, to "One" those whose box `of_one` says are its, to "Other" the rest.
+fn taken_apart(s: &mut Session, mut of_one: impl FnMut(Extent) -> bool) {
+    run(s, "surface.unstitch", json!({"body": "Sewn"}));
+    let (one, other): (Vec<_>, Vec<_>) = extents(s).into_iter().partition(|(_, extent)| of_one(*extent));
+    for (faces, name) in [(one, "One"), (other, "Other")] {
+        let faces: Vec<String> = faces.into_iter().map(|(name, _)| name).collect();
+        run(s, "surface.stitch", json!({"bodies": faces, "body_name": name}));
+    }
+}
+
+/// The lowest and the highest corner of a body's box.
+type Extent = [[f64; 3]; 2];
+
+/// Every body's name and box.
+fn extents(s: &mut Session) -> Vec<(String, Extent)> {
+    let measured = run(s, "inspect.measure", json!({}));
+    let corner = |b: &Value, end: &str| [0, 1, 2].map(|i| b["bbox"][end][i].as_f64().unwrap());
+    let bodies = measured["bodies"].as_array().unwrap().iter();
+    bodies.map(|b| (b["name"].as_str().unwrap().to_string(), [corner(b, "min"), corner(b, "max")])).collect()
+}
+
 /// What a round of radius `r` takes off a straight square edge of this length.
 fn taken(r: f64, length: f64) -> f64 {
     (1.0 - std::f64::consts::FRAC_PI_4) * r * r * length
@@ -448,7 +470,7 @@ fn a_round_saved_without_a_number_is_found_round_a_hole() {
 }
 
 /// The same where the round is too large for one of the halves only: the message says that another
-/// solid takes it, and splitting, rounding that one and joining them gives the body it says.
+/// solid takes it, and taking them apart, rounding that one and joining them gives the body it says.
 #[test]
 fn a_round_too_large_for_one_of_two_stitched_halves_says_how_the_other_takes_it() {
     let (w, h) = (28.482103499375214, 16.90740816508001);
@@ -468,25 +490,29 @@ fn a_round_too_large_for_one_of_two_stitched_halves_says_how_the_other_takes_it(
         json!({"corner": [14.0, 8.544631049812564, 10.144444899048006], "length": 12.0, "width": 8.544631049812564, "height": h, "operation": "cut", "targets": ["P"]}),
     );
     run(&mut s, "solid.split_body", json!({"body": "P", "plane": plane}));
-    for name in ["P", "P (1)"] {
-        run(&mut s, "surface.unstitch", json!({"body": name}));
-    }
-    let sheets: Vec<Value> = run(&mut s, "inspect.measure", json!({}))["bodies"].as_array().unwrap().iter().map(|b| b["name"].clone()).collect();
+    run(&mut s, "surface.unstitch", json!({"body": "P (1)"}));
+    // (the other half is one body yet)
+    let mut second: Vec<Extent> = extents(&mut s).into_iter().filter(|(name, _)| name != "P").map(|(_, extent)| extent).collect();
+    run(&mut s, "surface.unstitch", json!({"body": "P"}));
+    let sheets: Vec<String> = extents(&mut s).into_iter().map(|(name, _)| name).collect();
     run(&mut s, "surface.stitch", json!({"bodies": sheets, "body_name": "Sewn"}));
     let holds = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
     let was = holds(&mut s);
     let said = s.execute("solid.fillet", &json!({"body": "Sewn", "edges": rim, "radius": r})).unwrap_err().to_string();
     assert!(said.contains("larger than the faces beside its edges allow") && said.contains("another one of them takes this blend"), "{said}");
-    // what it says to do
-    run(&mut s, "solid.split_body", json!({"body": "Sewn", "plane": plane}));
+    // what it says to do; of the two walls on each other either will do
+    assert!(said.contains("unstitch the body, stitch the faces of each solid on their own"), "{said}");
+    let alike = |a: &Extent, b: &Extent| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6);
+    taken_apart(&mut s, |extent| second.iter().position(|e| alike(e, &extent)).map(|k| second.swap_remove(k)).is_some());
+    assert!(second.is_empty(), "every face of the second half is found: {second:?}");
     let on = |body: &str| json!({"body": body, "edges": rim, "radius": r});
-    let alone = s.execute("solid.fillet", &on("Sewn")).unwrap_err().to_string();
+    let alone = s.execute("solid.fillet", &on("Other")).unwrap_err().to_string();
     assert!(!alone.contains("another one of them"), "a solid by itself: {alone}");
-    run(&mut s, "solid.fillet", on("Sewn (1)"));
+    run(&mut s, "solid.fillet", on("One"));
     let want = holds(&mut s);
     assert!(was - want > 0.1, "the other solid loses its edge: {was}, {want}");
-    run(&mut s, "solid.combine", json!({"target": "Sewn", "tools": ["Sewn (1)"], "operation": "join"}));
-    assert_volume(&mut s, want, "split, rounded and joined");
+    run(&mut s, "solid.combine", json!({"target": "Other", "tools": ["One"], "operation": "join"}));
+    assert_volume(&mut s, want, "taken apart, rounded and joined");
 }
 
 /// A post of radius 5 and height 20 in a ring of radius 15 and height 10, one body of two solids. The
@@ -508,8 +534,14 @@ fn a_wall_moved_into_the_solid_round_it_says_what_is_in_the_way() {
     assert_volume(&mut s, 2500.0 * PI, "sewn");
     let wall = |by: f64| json!({"body": "Sewn", "faces": [[5.0, 0.0, 15.0]], "distance": by});
     let e = s.execute("solid.offset_face", &wall(1.0)).unwrap_err().to_string();
-    assert!(e.contains("the face goes into another solid of this body, one it touches"), "{e}");
+    assert!(e.contains("the face goes into another solid of this body; to make them one there, unstitch the body"), "{e}");
     assert_volume(&mut s, 2500.0 * PI, "refused");
     run(&mut s, "solid.offset_face", wall(-1.0));
     assert_volume(&mut s, 2320.0 * PI, "moved in");
+    run(&mut s, "edit.undo", json!({}));
+    // what it says to do: the post is 6 wide then, and the ring starts there
+    taken_apart(&mut s, |[low, high]| high[0] < 5.1 && !(low[2].abs() < 1e-6 && (high[2] - 10.0).abs() < 1e-6));
+    run(&mut s, "solid.offset_face", json!({"body": "One", "faces": [[5.0, 0.0, 15.0]], "distance": 1.0}));
+    run(&mut s, "solid.combine", json!({"target": "Other", "tools": ["One"], "operation": "join"}));
+    assert_volume(&mut s, 36.0 * PI * 20.0 + (225.0 - 36.0) * PI * 10.0, "taken apart, moved and joined");
 }

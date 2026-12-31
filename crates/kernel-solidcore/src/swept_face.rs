@@ -112,11 +112,7 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
             return Ok(Some(made));
         }
         // (another distance loses the other solid as well)
-        let way = if body.material_region_count() > 1 {
-            "split the body into its solids, move the face, then join them again"
-        } else {
-            "try another distance or angle"
-        };
+        let way = if body.material_region_count() > 1 { solids_first("move the face") } else { "try another distance or angle".into() };
         return Err(KernelError::Invalid(format!("{op}: a separate piece of the body would be lost; {way}")));
     }
     // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
@@ -168,6 +164,12 @@ pub(crate) fn instead(op: &str, body: &Body, faces: &[usize], along: f64) -> Res
     })
 }
 
+/// What helps where a step can't be made on one body of several solids: take them apart, do what
+/// `then` says, and join them. It needs no flat cut between them (a post in a ring has none).
+pub(crate) fn solids_first(then: &str) -> String {
+    format!("unstitch the body, stitch the faces of each solid on their own, {then}, then join them with Combine (Join)")
+}
+
 /// The body with each of its solids moved on its own ([`each_solid_alone`]), made when it is asked for.
 pub(crate) type Alone<'a> = &'a dyn Fn() -> Result<Option<Body>>;
 
@@ -213,7 +215,8 @@ pub(crate) fn each_solid_alone(
     match solids_apart(&solids, &moved)? {
         Together::Made(made, history) => Ok(Some(crate::offset_backend::moved_faces(*made, history, body, faces))),
         Together::Overlap => Err(KernelError::Invalid(format!(
-            "{op}: moved this far, the face goes into another solid of this body, one it touches; to make them overlap, split the body into its solids, move the face, then join them again"
+            "{op}: moved this far, the face goes into another solid of this body; to make them one there, {}",
+            solids_first("move the face")
         ))),
         Together::Unproved => Ok(None),
     }
@@ -545,7 +548,8 @@ pub(crate) fn tells_the_solid(op: &str, body: &Body, faces: &[usize], at: &[Vec3
         let facing = |n: Vec3| normals.iter().any(|&(picked, m)| !picked && n.dot(m) < -0.999);
         if normals.iter().any(|&(picked, n)| picked && facing(n)) {
             return Err(KernelError::Invalid(format!(
-                "{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it, or split the body into its solids, move the face, then join them again"
+                "{op}: two faces of the body lie on each other at the picked point; pick the face where no other lies on it, or {}",
+                solids_first("move the face")
             )));
         }
     }
