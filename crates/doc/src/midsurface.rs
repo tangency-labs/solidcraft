@@ -7202,8 +7202,7 @@ fn sewn_sheets(body: &Body, patches: &[Patch]) -> Result<Option<Vec<SewnSheet>>>
         Err(e @ KernelError::Stopped(_)) => Err(DocError::Kernel(e)),
         r => Ok(r.ok().flatten()),
     };
-    let Ok(record) = body.try_record() else { return Ok(None) };
-    let q = Query::new(record);
+    let q = Query::of(body);
     let close = (body.size() * 1e-5).max(1e-5);
     let mut sheets: Vec<Option<SewnSheet>> = vec![None; body.face_count()];
     for patch in patches {
