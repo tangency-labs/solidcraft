@@ -1,9 +1,8 @@
 //! Fit to circle: a closed ring of Form edges made round.
 //!
 //! Most cases use a flat sheet of 4 by 4 faces of 10 mm and its ring of eight points about the
-//! centre: four at 10 mm and four at 10 √2 mm from it. The least-squares circle has the radius
-//! sqrt((100 + 200) / 2) = 5 √6 = 12.2474 mm, as the kernel's test derives, and the points keep
-//! their directions.
+//! centre: four at 10 mm and four at 10 √2 mm from it. The nearest circle has the mean of the two
+//! as its radius, 5 + 5 √2 = 12.0711 mm, and the points keep their directions.
 use crate::Session;
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
@@ -58,7 +57,7 @@ fn the_surface_ring_goes_onto_the_nearest_circle_in_one_undo_step() {
     let others: Vec<usize> = (0..form(&s).cage.points.len()).filter(|id| !ids.contains(id)).collect();
     let beside = controls(&s, &others);
     let reply = s.execute("form.prototype.fit_circle", &json!({"edges":edges})).unwrap();
-    let radius = 150.0_f64.sqrt();
+    let radius = 5.0 + 50.0_f64.sqrt();
     assert_at(&on_surface(&s, &ids), &around(&RING, Vec3::ZERO, radius));
     let circle = &reply["fit_circle"];
     assert!((circle["diameter"].as_f64().unwrap() - 2.0 * radius).abs() < 1e-9);
@@ -308,7 +307,7 @@ fn the_tool_previews_from_its_source_and_applies_one_edit() {
     let request = |diameter: f64| json!({"fit_circle":{"edges":edges,"diameter":diameter,"points":"control"}});
     s.execute("form.prototype.tool.begin", &json!({})).unwrap();
     let reply = s.execute("form.prototype.tool.preview", &json!({"fit_circle":{"edges":edges}})).unwrap();
-    assert!((reply["fit_circle"]["diameter"].as_f64().unwrap() - 2.0 * 150.0_f64.sqrt()).abs() < 1e-9);
+    assert!((reply["fit_circle"]["diameter"].as_f64().unwrap() - 10.0 - 200.0_f64.sqrt()).abs() < 1e-9);
     s.execute("form.prototype.tool.preview", &request(40.0)).unwrap();
     s.execute("form.prototype.tool.preview", &request(26.0)).unwrap();
     assert_at(&controls(&s, &ids), &around(&RING, Vec3::ZERO, 13.0));
@@ -334,6 +333,7 @@ fn what_is_no_ring_or_cannot_be_round_is_refused_in_words() {
         (json!({"edges":open}), "the selected edges are an open chain: select the edges of a closed loop".to_owned()),
         (json!({"edges":edges,"diameter":0}), format!("{invalid}the diameter must be greater than 0")),
         (json!({"edges":edges,"diameter":-5}), format!("{invalid}the diameter must be greater than 0")),
+        (json!({"edges":edges,"diameter":1e-12}), format!("{invalid}the circle is too small to keep the points of the loop apart")),
         (json!({"edges":edges,"diameter":1e6}), format!("{invalid}the circle exceeds the Form coordinate budget")),
     ] {
         assert_eq!(message(s.execute("form.prototype.fit_circle", &request)), refusal, "{request}");

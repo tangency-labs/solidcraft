@@ -221,7 +221,7 @@ pub struct RingCircle {
 
 /// Fit to circle: the circle that the points of the closed `ring` go onto, evenly spaced and with
 /// the least way, in the plane in which the ring covers the largest area. `diameter` (mm) replaces
-/// the diameter of the least-squares circle. Refused in words for a ring that encloses no area.
+/// the diameter of the circle nearest the points. Refused in words for a ring that encloses no area.
 pub fn ring_circle(ring: &[Vec3], diameter: Option<f64>) -> solidcore::Result<RingCircle> {
     let circle = kernel::ring_circle::ring_circle(&checked_controls(ring)?, diameter)?;
     Ok(RingCircle {

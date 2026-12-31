@@ -732,26 +732,27 @@ edges of one closed loop (a double click on an edge selects its loop) and open
 **Fit to circle…**. The points of the loop go onto a circle, evenly spaced,
 and no point or face is added. The circle lies in the plane in which the loop
 covers the largest area. **Diameter** starts with that of the circle nearest
-the loop's points, by least squares, about whose centre another diameter is
-taken too; the points turn around the circle as little as they can. Eight
-points on the outline of a 20 mm square, its corners and the middles of its
-sides, come out at 24.495 mm. The view previews the circle, Apply is one Undo
-step, and a loop that lies evenly on its circle already is left as it is,
-without a step.
+the loop's points, twice their mean distance from its centre; another diameter
+is taken about the same centre. The points turn around the circle as little as
+they can. Eight points on the outline of a 20 mm square, its corners and the
+middles of its sides, come out at 24.142 mm. The view previews the circle,
+Apply is one Undo step, and a loop that lies evenly on its circle already is
+left as it is, without a step.
 
 With **Move control points** off, the diameter is that of the surface: the
 surface passes through the circle at each point of the loop, and SolidCraft
 solves for the control points, under the same limits as Edit by Curve. With it
 on, the control points go onto the circle, and a smooth surface runs inside
-it. Between its points the surface follows its own curve, not the circle, and
-the panel says how far off it is. The rim of a hole and a loop with a full
-crease stay close to it: with 8 points within 0.12% of the radius (0.012 mm on
-a 20 mm circle), with 4 points within 2.8%. A smooth loop inside the Form is
-pulled by the points beside it as well. Eight points in a flat sheet of 10 mm
-faces, put on a 20 mm circle, leave the surface about 1 mm off it, and 16
-points in a sheet of 5 mm faces about 0.6 mm. The distance is measured on the
-surface as displayed, and left out with **Preview detail** at 0 or 1 and on a
-Form Surface, where the display shows too little of it.
+it. Between its points the surface follows its own curve, not the circle. With
+**Move control points** off, the panel says how far off it is. The rim of a
+hole and a loop with a full crease stay close to it: with 8 points within
+0.12% of the radius (0.012 mm on a 20 mm circle), with 4 points within 2.8%. A
+smooth loop inside the Form is pulled by the points beside it as well. Eight
+points in a flat sheet of 10 mm faces, put on a 20 mm circle, leave the
+surface about 1 mm off it, and 16 points in a sheet of 5 mm faces about 0.6
+mm. The distance is measured on the surface as displayed, and left out with
+**Move control points** on, with **Preview detail** at 0 or 1 and on a Form
+Surface, where the display shows too little of it.
 
 A loop comes out round or not at all. One with a frozen point or a point on
 the rim of a Form Surface, which stay where they are, is refused, and the

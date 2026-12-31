@@ -132,9 +132,9 @@ mod tests {
         let nearest = json!({"fit_circle":{"edges":edges,"points":"surface"}});
         assert_eq!(params(&app, &state).unwrap(), nearest);
         previewed(&mut app, &mut state);
-        // Four points at 10 mm and four at 10 √2: the diameter is 2 sqrt(150) = 24.4949 mm. The
+        // Four points at 10 mm and four at 10 √2: the diameter is 10 + 10 √2 = 24.1421 mm. The
         // field shows it rounded, and the request stays the one for the circle itself.
-        assert_eq!(state.circle.as_ref().unwrap().diameter, "24.495 mm");
+        assert_eq!(state.circle.as_ref().unwrap().diameter, "24.142 mm");
         assert_eq!(params(&app, &state).unwrap(), nearest);
         assert!(can_apply(&state) && shown_report(&state).unwrap()["deviation"].as_f64().is_some());
         state.controls = true;

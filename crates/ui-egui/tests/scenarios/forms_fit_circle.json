@@ -1,5 +1,5 @@
 [
-  {"note": "Fit to circle on a flat sheet of 40 mm with 4 by 4 faces. The eight edges around its four middle faces are selected, a loop of eight points: four at 10 mm from the centre and four at 14.1 mm. The panel fills in the diameter of the nearest circle, 2 sqrt(150) = 24.495 mm. With 30 mm the point at (10, 0) of the surface goes to x = 15: the value is checked on the control points, which the checkbox moves instead, so that it is exact. Apply is one undo step, and Undo puts the sheet back."},
+  {"note": "Fit to circle on a flat sheet of 40 mm with 4 by 4 faces. The eight edges around its four middle faces are selected, a loop of eight points: four at 10 mm from the centre and four at 14.1 mm. The panel fills in the diameter of the nearest circle, 10 + 10 √2 = 24.142 mm. With 30 mm the point at (10, 0) of the surface goes to x = 15: the value is checked on the control points, which the checkbox moves instead, so that it is exact. Apply is one undo step, and Undo puts the sheet back."},
   {"call": "ui.resize", "params": {"width": 1280, "height": 1600}},
   {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [40, 40, 1], "segments": [4, 4, 1], "levels": 1}}},
   {"camera": {"yaw": 0, "pitch": 1.5707963267948966}},
@@ -25,7 +25,7 @@
   {"frames": 20},
   {"click": {"handle": "forms_fit_circle"}},
   {"expect": {"shown": "Closed loop of 8 points", "shown_handles": ["dialog:forms_fit_circle_diameter", "forms_tool_controls", "forms_tool_apply"]}},
-  {"until": {"not_shown": "Updating preview…", "shown": "24.495 mm"}},
+  {"until": {"not_shown": "Updating preview…", "shown": "24.142 mm"}},
   {"click": {"handle": "forms_tool_controls"}},
   {"click": {"handle": "dialog:forms_fit_circle_diameter"}},
   {"key": "A", "cmd": true},

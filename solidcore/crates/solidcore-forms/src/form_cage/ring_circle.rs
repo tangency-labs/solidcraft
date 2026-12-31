@@ -2,9 +2,10 @@
 //!
 //! The circle lies in the plane through the ring's middle (the mean of its points) in which the
 //! ring covers the largest area: the normal is the ring's vector area ([`face_areas`]), which also
-//! tells the way round. In that plane it is the least-squares circle of the points ([`circle_fit`]),
-//! so a ring that lies on a circle keeps its circle, however its points are spread. A diameter
-//! that is asked for replaces the fitted one about the same centre.
+//! tells the way round. In that plane its centre is that of the points' least-squares circle
+//! ([`circle_fit`]) and its radius their mean distance from there, which is the nearest to them all:
+//! a ring that lies on a circle keeps its circle, however its points are spread. A diameter that is
+//! asked for replaces the fitted one about the same centre.
 //!
 //! The points sit at equal steps around the circle, in the order of the ring. The turn they start
 //! with is the one that moves them least (the sum of the squared ways): with `z[k]` the point `k`
@@ -77,8 +78,10 @@ pub fn ring_circle(ring: &[Vec3], diameter: Option<f64>) -> Result<RingCircle> {
         .iter()
         .map(|p| Vec2::new(p.dot(u), p.dot(v)))
         .collect();
-    let (center, radius, _) = circle_fit(&flat).ok_or_else(folded)?;
-    let radius = diameter.map_or(radius, |diameter| 0.5 * diameter / reach);
+    // The fit takes the squares of the distances, so its own radius is too large for a long ring.
+    let (center, _, _) = circle_fit(&flat).ok_or_else(folded)?;
+    let mean = flat.iter().map(|&p| (p - center).length()).sum::<f64>() / count;
+    let radius = diameter.map_or(mean, |diameter| 0.5 * diameter / reach);
     let steps: Vec<Vec2> = (0..ring.len())
         .map(|k| {
             let (sin, cos) = det::sin_cos(TAU * k as f64 / count);
@@ -107,6 +110,16 @@ pub fn ring_circle(ring: &[Vec3], diameter: Option<f64>) -> Result<RingCircle> {
         .collect();
     if points.iter().any(|&point| !bounded(point)) {
         return Err(bad("the circle exceeds the Form coordinate budget"));
+    }
+    let next = points.iter().cycle().skip(1);
+    if points
+        .iter()
+        .zip(next)
+        .any(|(&a, &b)| (a - b).length() < 1e-9)
+    {
+        return Err(bad(
+            "the circle is too small to keep the points of the loop apart",
+        ));
     }
     Ok(RingCircle {
         center: place(center),
@@ -167,16 +180,20 @@ mod tests {
 
     #[test]
     fn a_square_ring_goes_onto_the_nearest_circle_without_a_turn() {
-        // Four points at 10 and four at 10 √2 from the middle: the least-squares radius is
-        // sqrt((100 + 200) / 2) = 12.2474487139 mm.
+        // Four points at 10 and four at 10 √2 from the middle: the radius is the mean, 5 + 5 √2.
         let circle = ring_circle(&square(), None).unwrap();
-        let radius = 150.0_f64.sqrt();
+        let radius = 5.0 + 50.0_f64.sqrt();
         assert!((circle.diameter - 2.0 * radius).abs() < 1e-9);
         assert!(close(circle.center, Vec3::ZERO) && close(circle.normal, Vec3::Z));
         // The even steps of 45 degrees are the directions the points had already.
         for (to, from) in circle.points.iter().zip(square()) {
             assert!(close(*to, from * (radius / from.length())), "{to:?}");
         }
+        // A long loop: two points at 100 and two at 1.
+        let long = [[100, 0], [0, 1], [-100, 0], [0, -1]]
+            .map(|[x, y]| Vec3::new(f64::from(x), f64::from(y), 0.0));
+        let circle = ring_circle(&long, None).unwrap();
+        assert!((circle.diameter - 101.0).abs() < 1e-9 && close(circle.center, Vec3::ZERO));
     }
 
     #[test]
@@ -238,7 +255,7 @@ mod tests {
             .points
             .iter()
             .all(|p| (*p - circle.center).dot(circle.normal).abs() < 1e-9));
-        assert!((circle.diameter - 2.0 * 150.0_f64.sqrt()).abs() < 1e-9);
+        assert!((circle.diameter - 10.0 - 200.0_f64.sqrt()).abs() < 1e-9);
         // An uneven ring and its mirror image across x = 0.
         let mirror = |p: Vec3| Vec3::new(-p.x, p.y, p.z);
         let mut uneven = ring;
@@ -293,6 +310,13 @@ mod tests {
                 error.contains("the diameter must be greater than 0"),
                 "{error}"
             );
+        }
+        // So small that rounding puts the points in one place, or its radius at 0.
+        for diameter in [1e-20, f64::from_bits(1)] {
+            let error = ring_circle(&square(), Some(diameter))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("too small to keep the points"), "{error}");
         }
         assert!(ring_circle(&square(), Some(1e6))
             .unwrap_err()
