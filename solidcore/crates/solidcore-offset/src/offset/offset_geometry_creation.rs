@@ -12263,6 +12263,11 @@ impl OffsetGeometryCreation {
         let mut other_branch = false;
         // (#39008) a curve was no candidate because the faces cross the other way along it
         let mut other_way = false;
+        // (#44991) how near the old edge the nearest such curve lies, measured as the
+        // candidates are ([`distance_from_old_middle`]), and how near the old edge's curve the
+        // nearest piece of no length the intersection gave, which is no candidate either
+        let mut other_way_dist = BIG_DOUBLE;
+        let mut no_length_dist = BIG_DOUBLE;
         let mut min_dist = BIG_DOUBLE;
         // (not upstream) the chosen curve's trim points that no neighbour gave
         let mut min_dropped = usize::MAX;
@@ -12283,7 +12288,16 @@ impl OffsetGeometryCreation {
             let c3 = *curves_3d.get(ii).ok_or(dangling("curve index"))?;
 
             // skip degenerate curve solutions
-            if curve_of(brep, c3)?.is_degenerate(k, EFF_ZERO, None)? {
+            let piece = curve_of(brep, c3)?;
+            if piece.is_degenerate(k, EFF_ZERO, None)? {
+                // (#44991) where it lies: its point from the nearest of the old edge, not from
+                // the edge's middle (beside a whole circle a piece near the seam is far from
+                // the middle). A piece the edge gives no nearest point for counts as on it.
+                let at = piece.evaluate_point(k, piece.natural_interval().evaluate(0.5))?;
+                let from_edge = brep
+                    .edge_closest_point(k, edge, at)?
+                    .map_or(0.0, |nearest| nearest.distance);
+                no_length_dist = min2(no_length_dist, from_edge);
                 continue;
             }
 
@@ -12439,6 +12453,10 @@ impl OffsetGeometryCreation {
                     )? =>
                 {
                     other_way = true;
+                    // (#44991) measured by the rule the candidates are below
+                    let dist =
+                        distance_from_old_middle(k, brep, edgeuse, c3, &t.interval, ssi_tol)?;
+                    other_way_dist = min2(other_way_dist, dist);
                     None
                 }
                 t => t,
@@ -12477,31 +12495,8 @@ impl OffsetGeometryCreation {
                 // when there is more than 1 intersection curve to check
                 if curves_3d.len() > 1 {
                     // save the trimmed XSectCurve that has the smallest change from the original 3DCurve.
-                    let orig_mid =
-                        edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?; // FALSE = 3d Eval
-                    let standalone_closed = is_standalone_closed_edge(brep, edgeuse)?;
-                    let curve = curve_of(brep, c3)?;
-                    let sample_pnt =
-                        if standalone_closed && curve.is_closed(k, &my_trim, ssi_tol)? {
-                            let dropped = curve.drop_point(
-                                k,
-                                &my_trim,
-                                orig_mid,
-                                None,
-                                ssi_tol,
-                                None,
-                                SolverOperation::Minimize,
-                            )?;
-                            if dropped.success {
-                                curve.evaluate_point(k, dropped.parameter)?
-                            } else {
-                                curve.evaluate_point(k, my_trim.evaluate(0.5))?
-                            }
-                        } else {
-                            curve.evaluate_point(k, my_trim.evaluate(0.5))?
-                        };
-
-                    let dist = distance(sample_pnt, orig_mid);
+                    // (one rule for every curve measured: [`distance_from_old_middle`])
+                    let dist = distance_from_old_middle(k, brep, edgeuse, c3, &my_trim, ssi_tol)?;
 
                     // Not upstream: a curve the neighbours' offsets bound at more of its ends
                     // comes first. An end no neighbour bounds is the base vertex dropped onto
@@ -12533,6 +12528,27 @@ impl OffsetGeometryCreation {
                 }
             }
         } // end iter every extended Surf/Surf intersection
+
+        // (not upstream, solidcraft#44991) Where the curve chosen lies farther from the old edge
+        // than one left out because the surfaces cross the other way along it, and the
+        // intersection also gave a piece of no length nearer the old edge than the curve chosen,
+        // the edge is not mated to it. The two curves are measured by one rule
+        // ([`distance_from_old_middle`]), the piece by its point from the old edge. The surfaces
+        // cross in turn one way and the other, so a meeting the right way lies nearer than the
+        // one left out: here it is the piece that came out without length (the wall of a turned
+        // part moved out by less than its groove beside a flat end is deep), and the curve chosen
+        // is the next one out, past all that lies between (the crest beside the groove, cut
+        // away). Without the piece of no length, or with one that lies past the curve chosen, the
+        // nearest curve the right way is the edge's, however far (a round top moved up past its
+        // axis). The edge is refused as one is whose curves all cross the other way.
+        if no_length_dist < min_dist
+            && curves_3d.len() > 1
+            && periodic_claims.is_empty()
+            && min_curve.is_some()
+            && min_dist > other_way_dist
+        {
+            min_curve = None;
+        }
 
         // (not upstream, solidcraft#39735) where the insets of an inside edge's faces only touch
         // along the curve chosen, a shell refused with it is tried with the edge round
@@ -15053,6 +15069,50 @@ fn uv_piece_in_domain(piece: &BSplineCurve, domain: &Extent2d) -> Result<PieceIn
     } else {
         PieceInDomain::Inside
     })
+}
+
+/// How far the curve `handle`, trimmed to `trim`, lies from the middle of `edgeuse`'s old edge:
+/// the rule by which the curves of an intersection are ranked as the edge's offset, and by which
+/// one left out is compared with the one chosen (`mate_edges`). The middle of the trimmed
+/// interval is measured; for a standalone closed edge ([`is_standalone_closed_edge`], its seam
+/// phase unpinned) and a trim closed within `tol`, the trimmed curve's nearest point, the middle
+/// where that point is not found.
+///
+/// # Errors
+///
+/// Those of the edge use's evaluation, [`Curve::is_closed`], [`Curve::drop_point`] and
+/// [`Curve::evaluate_point`]; a curve handle that cannot be resolved.
+fn distance_from_old_middle<O: ClassObject + SolutionObject>(
+    k: &Kernel,
+    brep: &mut impl OffsetBrep<O>,
+    edgeuse: O,
+    handle: O,
+    trim: &Extent1d,
+    tol: f64,
+) -> Result<f64> {
+    // FALSE = 3d Eval
+    let orig_mid = edgeuse_normalized_evaluate(k, brep, edgeuse, 0.5, false, false, true)?;
+    let standalone_closed = is_standalone_closed_edge(brep, edgeuse)?;
+    let curve = curve_of(brep, handle)?;
+    let sample_pnt = if standalone_closed && curve.is_closed(k, trim, tol)? {
+        let dropped = curve.drop_point(
+            k,
+            trim,
+            orig_mid,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if dropped.success {
+            curve.evaluate_point(k, dropped.parameter)?
+        } else {
+            curve.evaluate_point(k, trim.evaluate(0.5))?
+        }
+    } else {
+        curve.evaluate_point(k, trim.evaluate(0.5))?
+    };
+    Ok(distance(sample_pnt, orig_mid))
 }
 
 /// Whether `edgeuse`'s edge is a standalone closed loop edge whose single vertex has no
