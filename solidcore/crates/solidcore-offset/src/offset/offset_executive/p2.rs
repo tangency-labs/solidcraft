@@ -7712,10 +7712,11 @@ fn stitch_sheet_to_offset(
 ///
 /// Where two faces' walls overlap (a free end of the sheet inside another face's wall,
 /// solidcraft#43609), the space inside both is a region of its own, and the wall is the walls
-/// joined: as by winding numbers [Chen and McMains, polygon offsetting by computing winding
-/// numbers, 2005], a point inside two walls has number 2 and is kept. Every face of the shell
-/// bounds the wall on one side at least, so a region with a face whose other side is outside is
-/// inside the wall ([`inside_overlapping_walls`]): there the caps of both walls coincide.
+/// joined: as by winding numbers (polygon offsetting by computing winding numbers, reference 7 of
+/// `solidcore/docs/offset-and-shell.md`), a point inside two walls has number 2 and is kept.
+/// Every face of the shell bounds the wall on one side at least, so a region with a face whose
+/// other side is outside is inside the wall ([`inside_overlapping_walls`]): there the caps of
+/// both walls coincide.
 ///
 /// `None` where that side of a face is open, or is another face's far side: the pieces don't close
 /// a wall on the sheet then. Also where they close any other space, as a pit's walls that meet over
