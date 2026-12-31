@@ -496,7 +496,12 @@ fn scoped_update_links_asks_only_for_its_components_host() {
     crate::network_prompt::update_links_for(&mut h.app, Some(vec![ids[0]]));
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![ids[0]])), design: h.app.session.uid })
+        Some(NetworkPrompt {
+            hosts: vec!["selected.example".into()],
+            then: Then::UpdateLinks(Some(vec![ids[0]])),
+            design: h.app.session.uid,
+            scope: None
+        })
     );
     assert!(h.app.file_load.idle());
     answer(&mut h.app, Answer::Once);
@@ -515,7 +520,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     use crate::network_prompt::{Answer, NetworkPrompt, Then, answer};
     let mut h = crate::scenario::Harness::new();
     let asked_for = h.app.session.uid;
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: asked_for, scope: None });
     let active = h.app.docs.active;
     crate::documents::close(&mut h.app, active, true);
     h.settle();
@@ -523,7 +529,8 @@ fn a_pending_network_question_does_nothing_after_its_design_is_replaced() {
     answer(&mut h.app, Answer::Once);
     assert!(h.app.file_load.idle(), "nothing runs for the replaced design");
     assert_eq!(h.app.network_prompt, None);
-    h.app.network_prompt = Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for });
+    h.app.network_prompt =
+        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(None), design: asked_for, scope: None });
     h.frames(2);
     assert_eq!(h.app.network_prompt, None, "the window drops a question for another design");
 }
@@ -570,7 +577,7 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
     // Update Links asks, naming the server, and Cancel reads nothing.
     let assembly = h.app.session.doc.clone();
     h.app.start("component.update_links");
-    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid });
+    let asked = Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::UpdateLinks(None), design: h.app.session.uid, scope: None });
     assert_eq!(h.app.network_prompt, asked);
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     h.frames(2);
@@ -670,8 +677,12 @@ fn switching_designs_drops_a_pending_network_question() {
     crate::documents::new_tab(&mut h.app);
     h.settle();
     assert_eq!(h.app.docs.active, 1, "a second design is open");
-    h.app.network_prompt =
-        Some(NetworkPrompt { hosts: vec!["selected.example".into()], then: Then::UpdateLinks(Some(vec![1])), design: h.app.session.uid });
+    h.app.network_prompt = Some(NetworkPrompt {
+        hosts: vec!["selected.example".into()],
+        then: Then::UpdateLinks(Some(vec![1])),
+        design: h.app.session.uid,
+        scope: None,
+    });
     crate::documents::switch(&mut h.app, 0);
     assert_eq!(h.app.docs.active, 0);
     assert_eq!(h.app.network_prompt, None);
@@ -706,7 +717,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     reload_cloud(&mut h.app, id, crafted);
     assert_eq!(
         h.app.network_prompt,
-        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid })
+        Some(NetworkPrompt { hosts: vec!["evil.example".into()], then: Then::ReloadCloud(id), design: h.app.session.uid, scope: None })
     );
     assert!(h.app.file_load.idle(), "nothing is read while it asks");
     answer(&mut h.app, Answer::Cancel);
@@ -1240,6 +1251,59 @@ fn open_timed(path: &str) -> (Win, (f64, &'static str)) {
     let slowest = w.app.frame_watch.slowest;
     eprintln!("{path}: slowest frame {:.1} ms while {}, {} bodies", slowest.0, slowest.1, w.app.session.world_state().unwrap().bodies.len());
     (w, slowest)
+}
+
+/// An assembly a person opens has its parts locked together, as before; with Preferences > Design >
+/// "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
+/// mode, so a drag moves one at once. An insert stays locked, and a program that opens the file gets what it asked for (#25335).
+#[test]
+fn a_person_opens_an_assembly_with_its_parts_unlocked_when_the_preference_says_so() {
+    let dir = scratch("open-unlocked");
+    let path = {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner) in [("Base", [0, 0, 0]), ("Cover", [0, 0, 20])] {
+            s.execute("component.create", &json!({"name": name})).unwrap();
+            s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8, "corner": corner, "operation": "new"})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        let path = dir.join("two-parts.step").to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        path
+    };
+    assert!(!crate::prefs::Prefs::default().unlock_opened_assemblies, "off by default");
+    for (on, insert, program, locked) in
+        [(false, false, false, true), (true, false, false, false), (true, true, false, true), (true, false, true, true)]
+    {
+        let mut w = Win::new();
+        w.app.preferences.ask_import_options = false;
+        w.app.preferences.unlock_opened_assemblies = on;
+        w.app.home.open = false;
+        if program {
+            w.app.run("doc.open", json!({"path": path})).unwrap();
+        } else {
+            crate::file_load::begin(&mut w.app, &path, insert);
+        }
+        frames_until(&mut w, "the assembly is in", |app| app.file_load.idle() && bodies(app) == 2);
+        let s = &w.app.session;
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(locked), "preference {on}, insert {insert}, program {program}");
+        let cover = s.doc.occurrences.iter().find(|o| o.name.starts_with("Cover")).unwrap().id;
+        assert_eq!(s.held_by_rigid_group(cover).is_some(), locked);
+        assert_eq!(s.assembling(), !locked, "a drag moves a part in Assemble mode only");
+        assert_eq!(w.app.ui.tab == crate::workspace::ASSEMBLE_MODE_TAB, !locked);
+    }
+    // A file of a single part starts as it does without the preference.
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8})).unwrap();
+    s.execute("file.export", &json!({"path": single})).unwrap();
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.unlock_opened_assemblies = true;
+    w.app.home.open = false;
+    crate::file_load::begin(&mut w.app, &single, false);
+    frames_until(&mut w, "the part is in", |app| app.file_load.idle() && bodies(app) == 1);
+    assert!(!w.app.session.assembling(), "one part has nothing to pull aside");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The window stays responsive through every phase of opening a design: a STEP assembly imported,
@@ -2040,6 +2104,8 @@ fn control_sheet_export_to_file_lands_immediately_without_waiting() {
 
     // 2. Worker finishes while a modal dialog is open on the active tab.
     crate::documents::switch(&mut w.app, 0);
+    // The design comes back in its drawing (#44004); Extrude opens in the model.
+    crate::drawing_workspace::enter(&mut w.app, false).unwrap();
     let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
     let (started, release) = hold_next(&mut w);
     let (req, reply_rx) = crate::control::ControlRequest::new(
@@ -2199,6 +2265,25 @@ fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     assert!(h.app.stand_up_later.is_none(), "settled with the estimate still being made");
     assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note is offered once settled");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design 0.40.0 saved, with many areas picked by a number that may mean another one now: the status line
+/// names three of the steps and counts the rest, and Messages has one message with all of them.
+#[test]
+fn an_older_design_with_many_areas_to_check_says_so_once() {
+    use solidcraft_engine::doc::old_profile_places::PicksToCheck;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/equal-areas-0.40.0.sc");
+    let mut window = Win::new();
+    window.app.open_path_with(&path.to_string_lossy(), &serde_json::Map::new()).unwrap();
+    let messages: Vec<&str> = window.app.messages.iter().map(|m| m.text.as_str()).collect();
+    let all: Vec<_> = messages.iter().filter_map(|text| PicksToCheck::read(text)).collect();
+    let [all] = &all[..] else { panic!("{messages:?}") };
+    assert!(all.more == 0 && all.steps.len() > 50, "{all:?}");
+    let status = &window.app.status.as_ref().unwrap().0;
+    let named = format!("`{}` and {} more: check which areas", all.steps[..3].join("`, `"), all.steps.len() - 3);
+    assert!(status.contains(&named), "{status}");
+    assert!(!status.contains(&format!("`{}`", all.steps[3])), "{status}");
 }
 
 /// An OBJ file with a line that can't be read opens with a warning. The web's open

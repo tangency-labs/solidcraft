@@ -1,1 +1,0 @@
-offset: a chamfer that Move or Offset Faces puts back beside an arched top with a rounded end keeps its size (#41158)

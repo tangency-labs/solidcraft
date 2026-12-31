@@ -82,11 +82,11 @@ pub(crate) use imp::first_sound;
 pub(crate) use imp::{drop_path_onto_face, project_path_onto_face};
 
 pub(crate) use imp::{
-    at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops,
-    extrusion_sources, face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails,
-    loft_sections_to_point, loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain,
-    path_curve, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
-    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrude_loops, extrusion_sources,
+    face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
+    loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, path_runs,
+    placed_at_path_start, project_onto_face, project_onto_face_with_turns, project_past_face, rail_curves, railed_skin, revolve, screw,
+    screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 
 pub(crate) use imp::extrude_box;
@@ -135,7 +135,7 @@ pub(crate) fn refuse(what: &str) -> KernelError {
 
 mod imp {
     use cad_geom::det::DetMath;
-    use cad_geom::path_corner::{CornerSide, PathCorner, SectionReach};
+    use cad_geom::path_corner::{CollapsedMitre, CornerSide, MitreAdjustment, PathCorner, SectionReach};
     use std::collections::BTreeSet;
 
     use solidcore_ops::sweep::Curve as SkinCurve;
@@ -1348,6 +1348,12 @@ mod imp {
 
     /// [`sweep`] of a profile already where the sweep starts.
     fn sweep_from_start(plane: &Plane, pieces: &[Piece], path: &[crate::PathSeg], translate: bool) -> Result<Body> {
+        // An inner offset can consume a whole run. Resolve its supporting-line envelope before
+        // making solids: trimming that run alone would be empty, and its surviving neighbours
+        // must meet each other instead. The profile remains in its original world position.
+        let section: Vec<Seg2> = pieces.iter().map(|p| p.seg).collect();
+        let inset = if translate { None } else { cad_geom::path_corner::inset_past_consumed_runs(path, plane, &section) };
+        let path = inset.as_deref().unwrap_or(path);
         if translate {
             // Every segment's direction of travel, at its ends and between them.
             let bad = || KernelError::Invalid("a path segment has no direction".into());
@@ -1784,6 +1790,26 @@ mod imp {
         Brep::extrude(&outline, p(cut.direction), cut.height, 0.0, DraftCorner::default(), true).map(Some).map_err(|e| failed("mitre", e))
     }
 
+    /// Continue a plane cutter on the direct mitre of the outer runs
+    /// after the middle offset run disappears. The kernel computes the event and change;
+    /// this only sequences the two exact booleans.
+    fn adjusted_mitre_cutter(cut: Brep, corner: Option<CollapsedMitre>, side: CornerSide, section: &Plane, pieces: &[Piece]) -> Result<Brep> {
+        let Some(corner) = corner.filter(|c| c.is_square(section, side)) else { return Ok(cut) };
+        let at = corner.at(side);
+        let reach = |d: Vec3| reach_along(section.origin, section.x, section.y, pieces, at, d);
+        let (inward, axis) = (corner.inward(side), corner.axis());
+        let reach = SectionReach { inner: reach(inward), outer: reach(-inward), up: reach(axis), down: reach(-axis) };
+        let Some(change) = corner.adjustment(side, &reach) else { return Ok(cut) };
+        let (prism, op) = match change {
+            MitreAdjustment::Remove(p) => (p, solidcraft_smlib::BooleanOp::Subtract),
+            MitreAdjustment::Add(p) => (p, solidcraft_smlib::BooleanOp::Union),
+        };
+        let outline = prism.outline.segs.iter().map(|s| curve(&prism.plane, s)).collect::<Result<Vec<_>>>()?;
+        let prism = Brep::extrude(&outline, p(prism.direction), prism.height, 0.0, DraftCorner::default(), true)
+            .map_err(|e| failed("mitre adjustment", e))?;
+        combined(&cut, &prism, op, "mitre adjustment")
+    }
+
     /// Center, axis, and sweep angle of `s` when it is a circular arc, else `None`.
     fn arc_spec(s: &crate::PathSeg) -> Option<(Vec3, Vec3, f64)> {
         match *s {
@@ -1984,6 +2010,8 @@ mod imp {
         /// The runs into and out of the corner, this one among them, and which of the two it is.
         runs: Option<(&'a [crate::PathSeg], &'a [crate::PathSeg])>,
         side: CornerSide,
+        /// The run past the corner, where the profile outruns it and its neighbours meet.
+        lost: Option<CollapsedMitre>,
         /// How far the two runs are carried on past their other ends ([`run_leads`]).
         past: [f64; 2],
         /// Route index separating the corner stretch from the rest of the run: exclusive end for
@@ -2007,6 +2035,7 @@ mod imp {
             Some(cut) => cut,
             None => mitre_cutter_solid(&run_mitre_box(corner_pose, pieces, m))?,
         };
+        let cut = adjusted_mitre_cutter(cut, m.lost, m.side, corner_pose, pieces)?;
         cut_at_corner(piece, &cut, m.mitre.at)
     }
 
@@ -2444,6 +2473,30 @@ mod imp {
         } else {
             run_leads(plane, pieces, path, runs, closing, |turn, ahead| mitre_lead(&offsets, reach, turn, ahead))?
         };
+        // The runs as the path's shape has them: round a closed path that starts partway along a
+        // run, the last run and the first are one.
+        let mut whole: Vec<Vec<crate::PathSeg>> = runs.iter().map(|r| path.get(r.clone()).unwrap_or_default().to_vec()).collect();
+        let joined = closed && closing.is_none() && whole.len() > 1;
+        if joined
+            && let Some(end) = whole.pop()
+            && let Some(first) = whole.first_mut()
+        {
+            *first = match (&*end, &**first) {
+                (&[crate::PathSeg::Line { a, .. }], &[crate::PathSeg::Line { b, .. }]) => vec![crate::PathSeg::Line { a, b }],
+                (end, first) => [end, first].concat(),
+            };
+        }
+        // Run `i - n` of the `n` whole ones, going on round a closed path.
+        let whole_at = |i: usize| {
+            let i = if closed { i.checked_rem(whole.len()) } else { i.checked_sub(whole.len()) };
+            i.and_then(|i| whole.get(i)).map(Vec::as_slice)
+        };
+        // The mitre past that run, where the profile outruns it and its neighbours meet.
+        let lost = |i: usize| {
+            let ([a], [b], [c]) = (whole_at(i.checked_sub(1)?)?, whole_at(i)?, whole_at(i + 1)?) else { return None };
+            let outside = [i.checked_sub(2).and_then(whole_at).and_then(<[_]>::last), whole_at(i + 2).and_then(<[_]>::first)];
+            CollapsedMitre::new([a, b, c], outside)
+        };
         // How far the runs `before` and `after` a corner are carried on past their other ends.
         let past = |before: usize, after: usize| [leads.get(before).map_or(0.0, |l| l[0]), leads.get(after).map_or(0.0, |l| l[1])];
         for (ri, run) in runs.iter().enumerate() {
@@ -2461,6 +2514,8 @@ mod imp {
             let before = ri.checked_sub(1).unwrap_or(runs.len().saturating_sub(1));
             let after = if ri + 1 < runs.len() { ri + 1 } else { 0 };
             let run_at = |i: usize| runs.get(i).and_then(|r| path.get(r.clone()));
+            // This run's place for `whole_at`.
+            let place = whole.len() + if joined && ri + 1 == runs.len() { 0 } else { ri };
             // The plane halving the corner at the run's end, its corner axis, and the turn there.
             let exit = next.map(|t2| mitre_of(b1, t1, t2)).transpose()?;
             // Each piece's sweep says where it left the profile: half-way along it each wall lies
@@ -2504,6 +2559,7 @@ mod imp {
                         adjacent_arc: arc_spec(first),
                         runs: run_at(before).map(|b| (b, segs)),
                         side: CornerSide::After,
+                        lost: place.checked_sub(1).and_then(lost),
                         past: past(before, ri),
                         split: if entry_segs == segs.len() { route.len() } else { lead + entry_segs },
                         corner_seg: lead,
@@ -2516,6 +2572,7 @@ mod imp {
                         adjacent_arc: arc_spec(last),
                         runs: run_at(after).map(|a| (segs, a)),
                         side: CornerSide::Before,
+                        lost: lost(place + 1),
                         past: past(ri, after),
                         split: if exit_segs == segs.len() { 0 } else { lead + segs.len() - exit_segs },
                         corner_seg: lead + segs.len() - 1,
@@ -2619,11 +2676,48 @@ mod imp {
     /// travels beside the whole path, square to it, keeping its distance and side. `segs` are the
     /// profile's segments on `plane`: the solid sweep's outlines, or the surface sweep's chains.
     pub(crate) fn at_path_start<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg], translate: bool) -> Result<Plane> {
-        let Some(start) = path.first().map(crate::PathSeg::start) else { return Ok(*plane) };
+        let (Some(start), Some((at, along))) = (path.first().map(crate::PathSeg::start), drawn_along(plane, segs, path)) else {
+            return Ok(*plane);
+        };
+        let forward = if translate {
+            affine_moved(&IDENTITY, at - start)
+        } else {
+            carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
+        };
+        Ok(placed(plane, &affine_inverse(&forward)))
+    }
+
+    /// [`at_path_start`] for a sweep by `ctl`: over faces the profile goes back by the sweep's own
+    /// stations, so the body passes through it where it lies, and then it takes the lean.
+    pub(crate) fn placed_at_path_start<'a>(
+        plane: &Plane,
+        segs: impl Iterator<Item = &'a Seg2>,
+        path: &[crate::PathSeg],
+        ctl: &crate::SweepOptions,
+    ) -> Result<Plane> {
+        let bad = || KernelError::Invalid("a path segment has no direction".into());
+        let at_start = match &ctl.orientation {
+            crate::SweepOrientation::Stations(runs) => match drawn_along(plane, segs, path) {
+                Some((_, along)) => cad_geom::normal_frames::plane_at_start(plane, along, runs).ok_or_else(bad)?,
+                None => *plane,
+            },
+            o => at_path_start(plane, segs, path, *o == crate::SweepOrientation::Parallel)?,
+        };
+        if ctl.lean == 0.0 {
+            return Ok(at_start);
+        }
+        let first = path.first().ok_or_else(bad)?;
+        Ok(turned_plane(&at_start, first.start(), first.tangents().ok_or_else(bad)?.0, ctl.lean))
+    }
+
+    /// Where along `path` (the point, and the length to it) a profile drawn away from its start
+    /// belongs, by [`at_path_start`]'s rules; `None` for one drawn at the start.
+    fn drawn_along<'a>(plane: &Plane, segs: impl Iterator<Item = &'a Seg2>, path: &[crate::PathSeg]) -> Option<(Vec3, f64)> {
+        let start = path.first().map(crate::PathSeg::start)?;
         let lens: Vec<f64> = path.iter().map(seg_len).collect();
         let total: f64 = lens.iter().sum();
         if !(total > 0.0 && total.is_finite()) || plane.height(start).abs() <= (total * 1e-9).max(1e-9) {
-            return Ok(*plane);
+            return None;
         }
         let mids: Vec<Vec3> = segs.map(|s| plane.to_world(s.point_at(0.5))).collect();
         let centre = mids.iter().fold(Vec3::ZERO, |s, q| s + *q) * (1.0 / mids.len().max(1) as f64);
@@ -2655,15 +2749,7 @@ mod imp {
             before += len;
         }
         let nearest = crossings.into_iter().min_by(|a, b| a.0.dist(centre).total_cmp(&b.0.dist(centre)));
-        let Some((at, along)) = nearest.or_else(|| nearest_on_path(path, &lens, centre)) else {
-            return Ok(*plane);
-        };
-        let forward = if translate {
-            affine_moved(&IDENTITY, at - start)
-        } else {
-            carried_through(path, along).ok_or_else(|| KernelError::Invalid("a path segment has no direction".into()))?
-        };
-        Ok(placed(plane, &affine_inverse(&forward)))
+        nearest.or_else(|| nearest_on_path(path, &lens, centre))
     }
 
     /// The point of `path` (its segments `lens` long) nearest `q`, and the length along the path
@@ -2829,6 +2915,20 @@ mod imp {
         Ok((pts, tangents))
     }
 
+    /// The points and directions of travel a run is skinned through: the stations `ctl` brings, or
+    /// else [`path_samples`].
+    fn run_samples(path: &[crate::PathSeg], n: usize, ctl: &crate::SweepOptions) -> Result<(Vec<Vec3>, Vec<Vec3>)> {
+        match &ctl.orientation {
+            crate::SweepOrientation::Stations(runs) => Ok(runs.iter().flatten().map(|s| (s.at, s.tangent)).unzip()),
+            _ => path_samples(path, n),
+        }
+    }
+
+    /// The stretches of `path` between its corners, as the sweeps place their stations.
+    pub(crate) fn path_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
+        Ok(smooth_runs(path)?.0)
+    }
+
     /// How far the direction of travel turns along a path segment (radians, all told).
     fn path_turn(s: &crate::PathSeg) -> f64 {
         match *s {
@@ -2873,7 +2973,7 @@ mod imp {
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
         let parallel = ctl.orientation == crate::SweepOrientation::Parallel;
-        let plane = &at_path_start(plane, pieces.iter().map(|x| &x.seg), path, parallel)?;
+        let plane = &placed_at_path_start(plane, pieces.iter().map(|x| &x.seg), path, ctl)?;
         if !parallel {
             turning_check(plane, &pieces, path)?;
         }
@@ -3011,7 +3111,7 @@ mod imp {
         let step = std::f64::consts::PI / 180.0;
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / step).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
-        let (pts, tangents) = path_samples(path, n)?;
+        let (pts, tangents) = run_samples(path, n, ctl)?;
         let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
         let s0 = st.first().ok_or_else(|| KernelError::Invalid("sweep path".into()))?.at;
         let size = pts.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>() + region.outer.lp.signed_area().abs().sqrt();
@@ -3151,12 +3251,22 @@ mod imp {
             // The run's own laws on its section at the start: the twist over its length (less the
             // turn back to the orientation direction after a corner), the scale from where the
             // last run left it to where this one ends, the rails from corner to corner.
-            let back = match ctl.orientation {
+            let back = match &ctl.orientation {
+                crate::SweepOrientation::Stations(stations) if ri > 0 => {
+                    let corner = stations.get(ri - 1).and_then(|r| r.last()).zip(stations.get(ri).and_then(|r| r.first()));
+                    corner.and_then(|(a, b)| cad_geom::normal_frames::corner_offset(a, b)).ok_or_else(bad)?
+                }
                 crate::SweepOrientation::Direction(_) if ri > 0 => direction_offset(plane, start, first_t, a0, t0, u0, ctl, &at_start)?,
                 _ => 0.0,
             };
             let run_ctl = crate::SweepOptions {
-                orientation: ctl.orientation,
+                orientation: match &ctl.orientation {
+                    crate::SweepOrientation::Stations(stations) => {
+                        crate::SweepOrientation::Stations(vec![stations.get(ri).cloned().ok_or_else(bad)?])
+                    }
+                    o => o.clone(),
+                },
+                lean: 0.0,
                 twist: ctl.twist * (u1 - u0) - back,
                 scale: law(u1) / law(u0),
                 rails: rails.get(ri).cloned().unwrap_or_default(),
@@ -3165,7 +3275,7 @@ mod imp {
             // A station per degree the section turns, with the path and the twist.
             let turn: f64 = segs.iter().map(path_turn).sum::<f64>() + run_ctl.twist.abs();
             let n = ((turn / (std::f64::consts::PI / 180.0)).ceil() as usize).clamp(MIN_STATIONS, MAX_STATIONS);
-            let (pts, tangents) = path_samples(segs, n)?;
+            let (pts, tangents) = run_samples(segs, n, &run_ctl)?;
             let st = crate::sweep_path::controlled_stations(&pose, &pts, &tangents, &[], &run_ctl)?;
             let maps: Vec<Affine> = st
                 .iter()
@@ -3184,7 +3294,11 @@ mod imp {
                 let q = plane.to_world(x.seg.point_at(0.5));
                 let ahead = (affine_apply(&first_map, q) - a0).dot(t0);
                 let share = if translate || !(length > 0.0) { 0.5 } else { (0.5 - ahead / length).clamp(0.0, 1.0) };
-                let station = ((share * last_station as f64).round() as usize).min(last_station);
+                let station = match &run_ctl.orientation {
+                    crate::SweepOrientation::Stations(runs) => runs.first().and_then(|r| cad_geom::normal_frames::station_at_share(r, share)),
+                    _ => Some(((share * last_station as f64).round() as usize).min(last_station)),
+                }
+                .unwrap_or(last_station);
                 Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, exact: false }
             }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
