@@ -20,7 +20,7 @@
 use super::own_sections::{own_sections, Member, OffsetLaws, OwnOffsets};
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
-use crate::blend::chamfer_section;
+use crate::blend::chamfer_section::{self, AskedFeet};
 use crate::blend::chamfer_side::{
     narrowest_wedge_station, sides_kept_along_chains, widest_wedge_at_points, widest_wedge_bound,
     widest_wedge_station, MAX_WEDGE_PIECES,
@@ -160,6 +160,7 @@ struct Prepared {
     curved: Option<(ChamferDefinition, [f64; 2])>,
     faces: [Option<crate::topology::FaceId>; 2],
     section_feet: Option<[[f64; 2]; 2]>,
+    asked_feet: Option<AskedFeet>,
     held: Option<ChamferDefinition>,
 }
 
@@ -1516,7 +1517,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[], &[], &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -1530,6 +1531,7 @@ impl FilletSession<'_> {
         on_curves: &[bool],
         laws: &[Option<OffsetLaws>],
         section_feet: &[Option<[[f64; 2]; 2]>],
+        asked_feet: &[Option<AskedFeet>],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -1644,6 +1646,7 @@ impl FilletSession<'_> {
                     on_curves.get(index).copied().unwrap_or(false);
                 retained.base_mut().chamfer_section_feet =
                     section_feet.get(index).copied().flatten();
+                retained.base_mut().chamfer_asked_feet = asked_feet.get(index).copied().flatten();
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -2821,6 +2824,7 @@ impl FilletSession<'_> {
                 asked
             };
             let mut section_feet = None;
+            let mut asked_feet = None;
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
                 let target: &mut crate::Brep = &mut *self.objects.target;
@@ -2868,6 +2872,9 @@ impl FilletSession<'_> {
                             chamfer_section::Section::Fits(along_first) => {
                                 section_feet =
                                     chamfer_section::contact_coordinates(wedge, bends, size);
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 if on_second {
                                     section_feet = section_feet.map(|[a, b]| [b, a]);
                                 }
@@ -2929,6 +2936,9 @@ impl FilletSession<'_> {
                                         return Err(self.larger_than_face(id, Some(face)));
                                     }
                                 }
+                                asked_feet = Some(chamfer_section::asked_feet(
+                                    wedge, bends, size, on_second,
+                                ));
                                 None
                             }
                         }
@@ -2943,6 +2953,7 @@ impl FilletSession<'_> {
                 curved,
                 faces: [eu1::face(target, first)?, eu1::face(target, second)?],
                 section_feet,
+                asked_feet,
                 held: match size {
                     _ if !stationwise => None,
                     // measured from the support the distance is along, 1 or 2
@@ -3010,11 +3021,13 @@ impl FilletSession<'_> {
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
         let mut section_contacts = Vec::new();
+        let mut asked_contacts = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         let mut laws: Vec<Option<OffsetLaws>> = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             laws.push(None);
+            asked_contacts.push(None);
             let entry = built
                 .get(index)
                 .copied()
@@ -3024,6 +3037,7 @@ impl FilletSession<'_> {
                 curved,
                 faces: _,
                 section_feet,
+                asked_feet,
                 held,
             }) = entry
             else {
@@ -3080,6 +3094,12 @@ impl FilletSession<'_> {
             };
             on_curves.push(on_curve);
             section_contacts.push(if on_curve { section_feet } else { None });
+            // (a chain kept on straight sections keeps an edge's too that has offsets on its curves)
+            if held.is_none() && (on_curve || curved.is_none()) {
+                if let Some(slot) = asked_contacts.last_mut() {
+                    *slot = asked_feet;
+                }
+            }
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -3106,6 +3126,7 @@ impl FilletSession<'_> {
             &on_curves,
             &laws,
             &section_contacts,
+            &asked_contacts,
         )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)

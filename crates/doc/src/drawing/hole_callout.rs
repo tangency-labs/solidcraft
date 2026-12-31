@@ -2317,10 +2317,12 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
 /// A thread's designation with its tolerance class and hand: the class after the size, then `LH`
 /// for a left-hand thread, each after a hyphen (ISO 965-1's designation of a metric thread,
 /// `M22x1-6H-LH`; ASME B1.1's of a Unified one, `1/4-20 UNC-2B-LH`). A right-hand thread has no
-/// mark of its hand.
+/// mark of its hand. A side's one tolerance with no class letter (`internal`, as the thread
+/// service names a G or Rp hole's: [`crate::ScrewThread::unlettered_class`]) is not written: ISO
+/// 228-1 and ISO 7-1 designate such a thread by its size alone (`G 1/4`).
 fn designation(thread: &str, class: Option<&str>, hand: Option<ThreadHand>) -> String {
     let mut out = thread.to_string();
-    if let Some(class) = class {
+    if let Some(class) = class.filter(|class| !crate::thread_forms::unlettered(class)) {
         out.push('-');
         out.push_str(class);
     }
@@ -2342,18 +2344,9 @@ fn length(mm: f64, style: &TextStyle) -> Result<String> {
     if mm.is_nan() || mm <= 0.0 || nonzero(&shown) {
         return Ok(shown);
     }
-    // The decimals of its first significant digit, or one more where the binary value rounds
-    // down there (0.0995 → 0.10).
     let value = mm * display_units::unit_scale(&style.units).0;
-    let first = (-value.det_log10()).ceil();
-    if first.is_finite() && first <= f64::from(MAX_DECIMALS) {
-        let first = (first.max(0.0) as u8).max(style.decimals);
-        for decimals in [first, first.saturating_add(1).min(MAX_DECIMALS)] {
-            let shown = display_units::length_number(mm, &style.units, decimals);
-            if nonzero(&shown) {
-                return Ok(shown);
-            }
-        }
+    if let Some(decimals) = display_units::first_digit_decimals(value, style.decimals, MAX_DECIMALS) {
+        return Ok(display_units::length_number(mm, &style.units, decimals));
     }
     let unit: String = style.units.chars().take(32).collect();
     Err(DocError::Invalid(format!("a length of the hole is too small to show in {} with up to {MAX_DECIMALS} decimals", unit.escape_debug())))
@@ -2469,6 +2462,25 @@ mod tests {
         assert_eq!(designation("M8", None, Some(ThreadHand::Right)), "M8");
     }
 
+    /// A G or Rp tapped hole's one tolerance, which ISO 228-1 and ISO 7-1 give no class letter and
+    /// the thread service names `internal`, is not written after the size: the standards designate
+    /// such an internal thread by its size alone (`G 1/4`), then `-LH` for a left-hand one as any
+    /// thread here. A lettered class is written as before (`G 1/4` takes none, so 6H and A stand
+    /// for any lettered class).
+    #[test]
+    fn a_class_with_no_letter_is_not_written_after_the_size() {
+        let mut c = callout(1, Extent::Blind { depth: 15.0 }, Form::Simple);
+        c.thread = Some("G 1/4".into());
+        c.thread_class = Some("internal".into());
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4 ↧ 15.00"]);
+        c.hand = Some(ThreadHand::Left);
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["G 1/4-LH ↧ 15.00"]);
+        assert_eq!(designation("Rp 1/4", Some("internal"), Some(ThreadHand::Right)), "Rp 1/4");
+        assert_eq!(designation("1/2-14 NPSL", Some("external"), None), "1/2-14 NPSL");
+        assert_eq!(designation("M8", Some("6H"), None), "M8-6H");
+        assert_eq!(designation("G 1/4", Some("A"), None), "G 1/4-A");
+    }
+
     /// BTUSALLC/solidcraft issue 20: the thread's designation is the catalogue's, however typed.
     #[test]
     fn a_metric_thread_is_shown_by_its_standard_designation() {
@@ -2495,6 +2507,9 @@ mod tests {
         assert_eq!(text(&tiny, &style("mm", 0, "en")).unwrap(), ["⌀0.05 ↧ 0.2"]);
         assert_eq!(text(&tiny, &style("mm", 3, "en")).unwrap(), ["⌀0.050 ↧ 0.200"]);
         assert_eq!(text(&tiny, &style("um", 0, "en")).unwrap(), ["⌀50 ↧ 200"]);
+        // A millimetre in metres is a digit in the third decimal, not one past it.
+        let small = callout(1, Extent::Blind { depth: 0.1 }, Form::Simple);
+        assert_eq!(text(&HoleCallout { diameter: 1.0, ..small }, &style("m", 2, "en")).unwrap(), ["⌀0.001 ↧ 0.0001"]);
         // Too small to show even with every decimal: refused, never `⌀0`.
         tiny.diameter = 1e-7;
         assert!(text(&tiny, &style("mm", 0, "en")).unwrap_err().to_string().contains("too small to show"));

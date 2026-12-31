@@ -3054,7 +3054,7 @@ fn has_seam_problem_cached<O: LoopObject, M: CurveOnClassifyObjects<O>>(
     has_seam_problem_mut(
         k,
         f,
-        &mut SnapshotObjects::new(objects, b, cache.snapshot(b)),
+        &mut SnapshotObjects::new(objects, b, cache.snapshot(k, b)),
         opts,
     )
 }
