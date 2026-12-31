@@ -2264,8 +2264,10 @@ fn offset_faces_noting(
     warning: &mut Option<String>,
 ) -> Result<Body> {
     let body = &mb.body;
-    refuse_round_left_on_edge(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, None)?;
-    let moved = kernel::offset_faces(body, faces, d)?;
+    let moved = match move_rounds_on_edges(by, before.unwrap_or(mb), before.map(|_| mb.traced()).as_ref(), faces, d, None)? {
+        Some(moved) => moved,
+        None => kernel::offset_faces(body, faces, d)?,
+    };
     if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
         append_warning(
             warning,
@@ -2322,7 +2324,7 @@ impl MovedBy<'_> {
                     Err(e) if work_stopped(&e) => return Err(e.into()),
                     Err(_) => return Ok(true),
                 };
-                if left.iter().any(|&(r, holds)| is(r, round) && holds.is_some_and(|by| is(by, face))) {
+                if left.iter().any(|&(r, holds, _)| is(r, round) && holds.is_some_and(|by| is(by, face))) {
                     return Ok(true);
                 }
             }
@@ -2338,31 +2340,34 @@ fn before_this<'a>(bodies: Option<&'a [ModelBody]>, mb: &ModelBody) -> Option<&'
     bodies?.iter().find(|b| b.name == mb.name).filter(|b| !b.body.same(&mb.body))
 }
 
-/// Refuses a move of the faces at `faces` that a fillet's round, resting on a sharp edge, would not
-/// follow (#42589): it was left as it was, cut or carried, with nothing said. The kernel finds the
+/// Moves fillets resting on sharp edges with the faces at `faces`, or refuses the whole move
+/// where their supports cannot follow (#42589). The kernel finds the
 /// faces that lie so by their shape, and a face's name says that a fillet made it: an arc that was
 /// drawn stays where it was drawn, and a face with no such name (in an imported file) is let be.
 /// So is a fillet that the moved face cut into after it was made ([`crate::cut_later`]): it ends
-/// where that face is, wherever it goes. `by` is the feature that moves the faces.
+/// where that face is, wherever it goes. The wall such a fillet touches is refused: what the fillet
+/// lay on is gone, and its edge is only where the cut met it. `by` is the feature that moves the faces.
 /// `motion` is Transform Face's translation, origin, axis and angle. `step` is what the feature has
 /// made of `mb` so far, where it has changed it: such a body has no names yet, so its faces are
 /// followed back to those of `mb`.
-fn refuse_round_left_on_edge(
+fn move_rounds_on_edges(
     by: MovedBy<'_>,
     mb: &ModelBody,
     step: Option<&Traced>,
     faces: &[Vec3],
+    distance: f64,
     motion: Option<(Vec3, Vec3, Vec3, f64)>,
-) -> Result<()> {
+) -> Result<Option<Body>> {
     let MovedBy { doc, f, .. } = by;
-    let left = match kernel::rounds_left_on_edges(step.map_or(&mb.body, |step| &step.body), faces, motion) {
+    let body = step.map_or(&mb.body, |step| &step.body);
+    let left = match kernel::rounds_left_on_edges(body, faces, motion) {
         Ok(left) => left,
         Err(e) if work_stopped(&e) => return Err(e.into()),
-        // (a question that fails refuses nothing: the move itself says what is wrong)
-        Err(_) => return Ok(()),
+        // An inconclusive discovery query keeps the ordinary move's own answer.
+        Err(_) => Vec::new(),
     };
     if left.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let names = crate::naming::face_names(mb);
     // The faces of `mb` that face `f` was, and their names.
@@ -2400,12 +2405,14 @@ fn refuse_round_left_on_edge(
                     && made.origins.iter().all(|origin| matches!(origin, solidcraft_kernel::history::FaceOrigin::Edge { .. }))
             })
     };
+    // A round with no name after the edge it rounds, one the feature has just made or an earlier copy of a
+    // fillet, doesn't tell its ledge: such a move is refused.
     let stays_behind = |round: usize, holds: Option<usize>| -> Result<bool> {
         if just_made(round) {
             return Ok(holds.is_none_or(|face| was(face).into_iter().any(|before| moves == 1 || stayed(face, before))));
         }
         for round in named(round) {
-            if crate::naming::blend_sides(round).is_none() && !crate::cut_later::copied_round(doc, round) {
+            if !crate::cut_later::copied_round(doc, round) {
                 continue;
             }
             let Some(face) = holds else { return Ok(true) };
@@ -2417,12 +2424,63 @@ fn refuse_round_left_on_edge(
         }
         Ok(false)
     };
-    for &(round, holds) in &left {
+    for &(round, holds, _) in &left {
         if stays_behind(round, holds)? {
             return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
         }
     }
-    Ok(())
+    // Compare names, not positions: only surviving pieces of the original supports may
+    // establish the ledge. Include the copy suffix so a different instance cannot supply it.
+    let plain = |name: &str| crate::naming::strip_piece(&crate::piece_names::strip_qualifiers(name)).to_string();
+    // Whether the face named `face` was there, where it is now, when the fillet's round was made.
+    let there_first = |face: &str, round: &str| crate::cut_later::first_there(doc, f, face, round) == crate::cut_later::First::Face;
+    let mut rounds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (round, holds, past) in left {
+        let mut ledges = Vec::new();
+        let mut follows = false;
+        for name in named(round) {
+            // A copy of a copy carries one instance after another, and its supports carry them all.
+            let (core, copy) = crate::history_names::instance_suffix(name);
+            let Some((one, two)) = crate::naming::blend_sides(core) else { continue };
+            if let Some(face) = holds
+                && !named(face).into_iter().any(|face| there_first(face, name))
+            {
+                // A feature between the two may have brought the face to the round: where the
+                // round rested on it all the same, the move is refused.
+                for face in named(face) {
+                    if by.rested_first(face, name)? {
+                        return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+                    }
+                }
+                continue;
+            }
+            let rests = || past.is_some_and(|face| named(face).into_iter().any(|face| there_first(face, name)));
+            if holds.is_none() && !rests() {
+                return Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into()));
+            }
+            follows = true;
+            let supports = [plain(&format!("{one}{copy}")), plain(&format!("{two}{copy}"))];
+            for face in 0..body.face_count() {
+                if named(face).into_iter().any(|face| supports.contains(&plain(face)) && there_first(face, name)) {
+                    ledges.push(face);
+                }
+            }
+        }
+        if follows {
+            ledges.sort_unstable();
+            ledges.dedup();
+            rounds.entry(round).or_default().extend(ledges);
+        }
+    }
+    if rounds.is_empty() {
+        return Ok(None);
+    }
+    let rounds: Vec<_> = rounds.into_iter().collect();
+    match kernel::move_faces_with_edge_rounds(body, faces, distance, motion, &rounds) {
+        Ok(body) => Ok(Some(body)),
+        Err(e) if work_stopped(&e) => Err(e.into()),
+        Err(_) => Err(DocError::Invalid(ROUND_LEFT_ON_EDGE.into())),
+    }
 }
 
 /// Whether the kernel gave no answer because the work was stopped (Cancel, or out of fuel).
@@ -36361,9 +36419,11 @@ impl FaceMotion {
 
     /// `before` is [`before_this`] of `owner`.
     fn apply(self, by: MovedBy<'_>, owner: &mut ModelBody, before: Option<&ModelBody>) -> Result<()> {
-        let motion = (self.translate, self.origin, self.axis, self.angle);
-        refuse_round_left_on_edge(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], Some(motion))?;
-        let result = kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?;
+        let motion = Some((self.translate, self.origin, self.axis, self.angle));
+        let result = match move_rounds_on_edges(by, before.unwrap_or(owner), before.map(|_| owner.traced()).as_ref(), &[self.at], 0.0, motion)? {
+            Some(moved) => moved,
+            None => kernel::transform_face(&owner.body, self.at, self.translate, self.origin, self.axis, self.angle)?,
+        };
         if !result.same_shape(&owner.body) {
             *owner = owner.remade(Traced::step(result, &[&owner.traced()]));
         }

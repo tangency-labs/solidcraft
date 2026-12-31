@@ -702,12 +702,31 @@ pub fn offset_faces_numbered(b: &Body, faces: &[usize], distance: f64) -> Result
 /// `at` leaves behind (#42589); `motion` is [`transform_face`]'s translation, origin, axis and
 /// angle, none for [`offset_faces`]. An arc somebody drew can look the same. A body another
 /// kernel holds has none. With each the moved face that holds the edge, none where the wall the
-/// round is tangent to moves: a round that a later cut ended at that face looks the same.
+/// round is tangent to moves, and the face past the edge: a round that a later cut ended at that
+/// face looks the same.
 ///
 /// # Errors
 /// A point on no face; the kernel's failure.
-pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>)>> {
+pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, Vec3, f64)>) -> Result<Vec<(usize, Option<usize>, Option<usize>)>> {
     solidcraft_kernel_solidcore::rounds_left_on_edges(b, at, motion)
+}
+
+/// Move the faces at `at` together with the fillet faces in `rounds`. Each fillet carries the
+/// surviving faces named as its original supports; solidcore selects the ledge among them by
+/// geometry. `motion` takes precedence over `distance`. A result of the offset family, marked so
+/// here as [`delete_faces`]'s is: no routed operation runs that would mark it.
+///
+/// # Errors
+/// The kernel's refusal, including an unsupported round or a cancelled move.
+pub fn move_faces_with_edge_rounds(
+    b: &Body,
+    at: &[Vec3],
+    distance: f64,
+    motion: Option<(Vec3, Vec3, Vec3, f64)>,
+    rounds: &[(usize, Vec<usize>)],
+) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::move_faces_with_edge_rounds(b, at, distance, motion, rounds)
 }
 
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate

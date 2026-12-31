@@ -1462,15 +1462,19 @@ pub struct Motion {
     pub angle: f64,
 }
 
+/// By record index: a round a move leaves behind, the moved face that holds its edge, and the face
+/// past the edge ([`rounds_left_on_edges`]).
+pub type LeftOnEdge = (usize, Option<usize>, Option<usize>);
+
 /// (rounds a move leaves behind: [`rounds_left_on_edges`])
-impl crate::session::Answer for Vec<(usize, Option<usize>)> {}
+impl crate::session::Answer for Vec<LeftOnEdge> {}
 
 /// The faces of `body`, by record index, that look like a round resting on a sharp edge and that a
 /// move of `faces` would leave behind (solidcraft#42589): the wall the round is tangent to, the
 /// ledge it rests on the edge of, or the face past that edge moves, along its normal or, with
 /// `motion`, by it. Whether such a face is a fillet's, and no arc somebody drew, the caller knows.
-/// With each the one of `faces` that holds the edge, none where the wall moves: a round that a later
-/// cut ended at that face looks the same, and the caller knows that too.
+/// With each the one of `faces` that holds the edge, none where the wall moves, and the face past the
+/// edge: a round that a later cut ended at that face looks the same, and the caller knows that too.
 ///
 /// # Errors
 /// [`Error::Argument`] for an index past the faces; the kernel's failures.
@@ -1479,7 +1483,7 @@ pub fn rounds_left_on_edges(
     order: &Order,
     faces: &[usize],
     motion: Option<Motion>,
-) -> Result<Vec<(usize, Option<usize>)>> {
+) -> Result<Vec<LeftOnEdge>> {
     const CALL: &str = "RoundsLeftOnEdges";
     let picked = faces
         .iter()
@@ -1523,9 +1527,83 @@ pub fn rounds_left_on_edges(
         let place = |n: FaceId| order.faces.iter().position(|&f| f == n);
         Ok(left
             .into_iter()
-            .filter_map(|(round, by)| Some((place(round)?, by.and_then(place))))
+            .filter_map(|(round, by, past)| {
+                Some((place(round)?, by.and_then(place), past.and_then(place)))
+            })
             .collect())
     })
+}
+
+/// Moves faces together with the named fillets resting on edges. Each round is paired with
+/// surviving faces named as its original supports. A wall move needs no ledge; moving the
+/// edge needs a plane selected from those candidates. `motion` overrides the normal offset `distance`.
+///
+/// All rounds must pass exact contact checks and the body's result contract in one transaction.
+///
+/// # Errors
+/// Bad indices or parameters, unsupported supports, or a failed move or contact proof.
+/// A failure or cancellation leaves the body untouched.
+#[allow(clippy::too_many_arguments)] // the selection, motion and result contract
+pub fn move_faces_with_edge_rounds(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: f64,
+    motion: Option<Motion>,
+    rounds: &[(usize, Vec<usize>)],
+    contract: Contract,
+) -> Result<()> {
+    if faces.is_empty() || rounds.is_empty() || (motion.is_none() && !distance_ok(distance)) {
+        return Err(Error::Argument);
+    }
+    let picked = faces
+        .iter()
+        .map(|&f| order::face(order, f))
+        .collect::<Result<Vec<_>>>()?;
+    let rounds = rounds
+        .iter()
+        .map(|(round, ledges)| {
+            Ok((
+                order::face(order, *round)?,
+                ledges
+                    .iter()
+                    .map(|&f| order::face(order, f))
+                    .collect::<Result<Vec<_>>>()?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let motion = motion
+        .map(|m| {
+            FaceMotion::new(
+                Vec3::from_array(m.translate),
+                Vec3::from_array(m.origin),
+                Vec3::from_array(m.axis),
+                m.angle,
+            )
+        })
+        .transpose()
+        .map_err(|_| Error::Argument)?;
+    with_body_proof("MoveFacesWithEdgeRounds", body, |k, b, proof, kept| {
+        let expect = Expect::under(k, b, proof, contract)?;
+        if !expect.solid() {
+            return Ok(Err(Error::Argument));
+        }
+        if let Err(e) = solidcore::offset::offset_faces::move_with_edge_rounds(
+            k,
+            b,
+            &picked,
+            distance,
+            motion.as_ref(),
+            &rounds,
+        ) {
+            return Ok(Err(status(e, &in_order(order))));
+        }
+        let moved = std::mem::take(b);
+        match contract {
+            Contract::Proved => replace_keeping(k, b, moved, expect, kept),
+            Contract::Closed => replace_closed(k, b, moved, expect),
+        }
+    })?
 }
 
 /// [`transform_face`] under `contract`. [`Contract::Proved`] is [`transform_face`]'s own: the

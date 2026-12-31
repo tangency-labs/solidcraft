@@ -1,0 +1,1 @@
+offset: A straight fillet resting on a sharp edge follows a parallel wall move, or an edge sliding in its known original ledge plane, while its ball remains supported by the wall and edge (#42589).
