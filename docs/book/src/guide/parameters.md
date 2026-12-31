@@ -257,6 +257,17 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 (`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
 it, or Esc to go back to the value without it.
 
+To skip the prompt, turn on **Auto-name driven dimensions** in the Sketch panel while the
+Dimension tool runs. It is off by default and stays as you set it. Each driven dimension the tool
+places then gets the name the prompt would suggest, and clicking an unnamed one while you type a
+value names it and inserts the name. Nothing else in a design is renamed, and you can rename any of
+them at any time. A name that an expression still uses, though its dimension is deleted, is not given
+to another dimension.
+
+**Start names with sketch_** appears below it while it is on. It is for sketches you renamed: in a
+sketch named `Base plate`, `base_plate_length` becomes `sketch_base_plate_length`. A name that
+already starts with `sketch`, such as `sketch1_length`, stays as it is.
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a

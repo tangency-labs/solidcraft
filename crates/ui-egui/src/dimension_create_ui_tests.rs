@@ -6888,3 +6888,208 @@ fn another_tab_gives_up_a_held_feature_value_drag() {
     h.settle();
     assert_eq!((plate_height(&h), h.app.session.undo.len()), (5.0, undo), "nothing was applied");
 }
+
+/// The names of the driven dimensions of the sketch being edited, in order.
+fn driven_names(h: &Harness) -> Vec<Option<String>> {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    sk.constraints.iter().filter(|c| c.driven).map(|c| c.driven_param.clone()).collect()
+}
+
+/// The Dimension tool places a driven dimension on `l1`, whose length is dimensioned already, with
+/// its text at (10, `y`).
+fn place_driven(h: &mut Harness, y: f64) {
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+    h.step(&json!({"move":{"world":[10,y,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"world":[10,y,0]}})).unwrap();
+    assert!(!crate::dim_view::editing(), "a driven dimension has no value to edit");
+}
+
+/// A 20 mm line with its length, and a 12 mm one with `d2`.
+fn two_lines() -> Harness {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"20 mm","text_at":[10,8]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+    h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+    h.settle();
+    h
+}
+
+/// Click the driven dimension `id` while `2 * ` is typed as the value of `d2`.
+fn use_in_d2(h: &mut Harness, id: &str) {
+    h.app.tool = None;
+    crate::dim_view::edit_param(&h.app, "d2");
+    h.frames(5);
+    type_value(h, "2 * ");
+    h.frames(40);
+    h.step(&json!({"click":{"dimension":id}})).unwrap();
+    h.frames(40);
+}
+
+fn driven_id(h: &Harness) -> String {
+    let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    sk.constraints.iter().find(|c| c.driven).unwrap().id.clone()
+}
+
+/// #37434: with the Dimension tool's "Auto-name driven dimensions" on (off by default), a
+/// dimension it places driven has the name the prompt suggests at once: hovering shows it, a click
+/// while another value is typed inserts it without asking, and one undo takes it away with its
+/// dimension. Off, the dimension has no name and the click asks, as before.
+#[test]
+fn a_new_driven_dimension_gets_a_readable_name_when_the_tool_says_so() {
+    for on in [false, true] {
+        let mut h = two_lines();
+        assert!(!h.app.preferences.driven_dimension_auto_names, "off by default");
+        h.app.preferences.driven_dimension_auto_names = on;
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        place_driven(&mut h, 16.);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert_eq!(driven_names(&h), [on.then(|| "sketch1_length".to_string())], "on: {on}");
+        let placed = h.app.session.doc.to_json();
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), original, "on: {on}");
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), placed);
+
+        h.app.tool = None;
+        h.settle();
+        let driven = driven_id(&h);
+        h.step(&json!({"move":{"dimension":driven}})).unwrap();
+        h.frames(2);
+        assert_eq!(crate::dim_view::hover_tip().as_deref(), on.then_some("Parameter sketch1_length = 20 mm"));
+        use_in_d2(&mut h, &driven);
+        assert_eq!(h.widget("Name the driven dimension").is_some(), !on, "only an unnamed one asks for a name");
+        // Off, Enter takes the name the prompt suggests: the same one.
+        h.step(&json!({"key":"Enter"})).unwrap();
+        if !on {
+            h.frames(3);
+            h.step(&json!({"key":"Enter"})).unwrap();
+        }
+        assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "2 * sketch1_length", "on: {on}");
+        crate::dim_view::cancel();
+    }
+}
+
+/// With the option on, a driven dimension made without a name is named by the click that uses it,
+/// with no prompt, and by nothing else: turning the option on renames nothing. The value being
+/// typed goes on, for a dimension there is and for a new one.
+#[test]
+fn a_click_names_an_unnamed_driven_dimension_without_asking() {
+    for new in [false, true] {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"text_at":[10,20]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,-10],[12,-10]],"infer":false})).unwrap();
+        if !new {
+            h.app.run("sketch.dimension", json!({"entities":["l2"],"value":12,"text_at":[6,-16]})).unwrap();
+        }
+        let before = h.app.session.doc.to_json();
+        h.app.preferences.driven_dimension_auto_names = true;
+        h.settle();
+        assert_eq!(h.app.session.doc.to_json(), before, "turning it on changes no design");
+        let driven = driven_id(&h);
+        if new {
+            place(&mut h, &[[6., -10.]], [6., -16.]);
+            type_value(&mut h, "2 * ");
+            h.frames(40);
+            h.step(&json!({"click":{"dimension":driven}})).unwrap();
+            h.frames(40);
+        } else {
+            use_in_d2(&mut h, &driven);
+        }
+        assert!(h.widget("Name the driven dimension").is_none(), "no prompt");
+        assert_eq!(driven_names(&h), [Some("sketch1_distance".to_string())], "{:?}", h.app.status);
+        assert!(crate::dim_view::editing(), "the value stays open for more typing: {:?}", h.app.status);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        assert!(!crate::dim_view::editing(), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d2").unwrap().expr, "2 * sketch1_distance", "new: {new}");
+        assert!((h.app.session.doc.eval("d2", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 40.).abs() < 1e-6);
+        crate::dim_view::cancel();
+    }
+}
+
+/// An automatic name is not one an expression still uses though its dimension is deleted: that
+/// expression goes on failing, and does not take what the new dimension measures.
+#[test]
+fn an_automatic_name_is_not_a_deleted_one_that_is_still_used() {
+    let mut h = two_lines();
+    h.app.preferences.driven_dimension_auto_names = true;
+    place_driven(&mut h, 16.);
+    h.app.run("parameters.add", json!({"name":"half","expression":"sketch1_length / 2"})).unwrap();
+    let driven = driven_id(&h);
+    h.app.run("sketch.delete", json!({"entities":[driven]})).unwrap();
+    place_driven(&mut h, 18.);
+    assert_eq!(driven_names(&h), [Some("sketch1_length2".to_string())], "{:?}", h.app.status);
+    assert!(h.app.session.doc.eval("half", solidcraft_engine::doc::expr::Kind::Length).is_err(), "it still names what is missing");
+    crate::dim_view::cancel();
+}
+
+/// "Start names with sketch_" puts it in front of a name that has no `sketch` of its own, and only
+/// while names are automatic.
+#[test]
+fn sketch_goes_in_front_of_a_name_from_a_renamed_sketch() {
+    for (sketch, auto, prefix, expected) in [
+        ("Base plate", true, false, Some("base_plate_length")),
+        ("Base plate", true, true, Some("sketch_base_plate_length")),
+        ("Base plate", false, true, None),
+        ("Sketch1", true, true, Some("sketch1_length")),
+        ("2024", true, true, Some("sketch_length")),
+    ] {
+        let mut h = two_lines();
+        let id = h.app.session.active_sketch.unwrap();
+        if sketch != "Sketch1" {
+            h.app.run("timeline.rename", json!({"feature":id,"name":sketch})).unwrap();
+        }
+        assert!(!h.app.preferences.driven_dimension_name_prefix, "off by default");
+        h.app.preferences.driven_dimension_auto_names = auto;
+        h.app.preferences.driven_dimension_name_prefix = prefix;
+        place_driven(&mut h, 16.);
+        assert_eq!(driven_names(&h), [expected.map(str::to_string)], "{sketch}, {auto}, {prefix}: {:?}", h.app.status);
+        crate::dim_view::cancel();
+    }
+}
+
+/// The two options are rows of the Sketch panel while the Dimension tool runs, the second only
+/// while the first is on, and in no other tool. A click on one keeps a value being typed.
+#[test]
+fn the_dimension_tool_offers_the_naming_options_in_the_sketch_panel() {
+    const NAMES: &str = "sketch_palette:toggle:driven_dimension_auto_names";
+    const PREFIX: &str = "sketch_palette:toggle:driven_dimension_name_prefix";
+    let row = |name: &str| crate::scenario::rect_of(name).map(|r| r.center());
+    // In view as the panel opens, with no scrolling.
+    let click = |h: &mut Harness, name: &str| {
+        let shown = crate::scenario::rect_of("sketch_palette:options").expect("the panel's rows");
+        let row = crate::scenario::rect_of(name).expect("the row shows");
+        assert!(row.top() >= shown.top() - 1.0 && row.bottom() <= shown.bottom() + 1.0, "{name}: {row:?} in {shown:?}");
+        let at = row.center();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+    };
+    let mut h = line([20., 0.]);
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.settle();
+    h.step(&json!({"start":"sketch.line"})).unwrap();
+    h.frames(3);
+    assert!(row(NAMES).is_none() && row(PREFIX).is_none(), "not a mode of the Line tool");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    place(&mut h, &[[10., 0.]], [10., 8.]);
+    type_value(&mut h, "25");
+    h.frames(3);
+    assert!(row(PREFIX).is_none(), "only with automatic names");
+    click(&mut h, NAMES);
+    assert!(h.app.preferences.driven_dimension_auto_names);
+    assert!(crate::dim_view::editing(), "the value being typed stays");
+    click(&mut h, PREFIX);
+    assert!(h.app.preferences.driven_dimension_name_prefix);
+    assert!(crate::dim_view::editing(), "the value being typed stays");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "25", "{:?}", h.app.status);
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.frames(3);
+    click(&mut h, NAMES);
+    assert!(!h.app.preferences.driven_dimension_auto_names);
+    assert!(row(PREFIX).is_none());
+    crate::dim_view::cancel();
+}

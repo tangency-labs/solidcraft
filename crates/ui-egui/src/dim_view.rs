@@ -253,6 +253,7 @@ enum Reference {
     Named(String),
     /// A driven dimension of the sketch being edited that has no name yet (its constraint id):
     /// a prompt asks for one, the dimension gets it (`sketch.toggle_driven`), then it goes in.
+    /// With the Dimension tool's Auto-name driven dimensions on, it gets one unasked.
     Unnamed(String),
 }
 
@@ -581,6 +582,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
         with_far(&draft.far, &mut params);
+        if let Some(name) = name_prompt::automatic(app, draft.kind(&param).as_ref()) {
+            params["name"] = json!(name);
+        }
         AXIS.with(|axis| *axis.borrow_mut() = None);
         PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
@@ -3529,6 +3533,9 @@ fn flush_pending(app: &mut SolveApp, ctx: &egui::Context, edit: &mut Edit) {
     let name = match reference {
         Reference::Named(name) => name,
         Reference::Unnamed(constraint) => {
+            if name_prompt::name_at_once(app, ctx, edit, &constraint, selection) {
+                return;
+            }
             edit.naming = Some(name_prompt::Naming::new(app, constraint, selection, pos));
             return;
         }
