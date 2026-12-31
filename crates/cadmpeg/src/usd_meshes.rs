@@ -127,6 +127,10 @@ struct Reader<'a> {
     /// The look of each body and each definition's mesh (by CADIR body or tessellation id), from
     /// its material or its display colour.
     looks: HashMap<&'a str, Look>,
+    /// The meshes (by tessellation id) with a part that looks unlike the rest of its mesh body, and
+    /// how many of them are imported.
+    two_looks: HashSet<&'a str>,
+    two_looks_imported: usize,
     meshes: Vec<MeshData>,
     body_looks: Vec<Option<Look>>,
     slots: Vec<String>,
@@ -184,6 +188,8 @@ impl<'a> Reader<'a> {
             tessellations,
             definition_meshes,
             looks: HashMap::new(),
+            two_looks: HashSet::new(),
+            two_looks_imported: 0,
             meshes: Vec::new(),
             body_looks: Vec::new(),
             slots: Vec::new(),
@@ -253,12 +259,15 @@ impl<'a> Reader<'a> {
             *placements.entry(o.prototype.as_str()).or_default() += 1;
         }
         let prototype_of: HashMap<&str, &str> = ir.model.occurrences.iter().map(|o| (o.id.as_str(), o.prototype.as_str())).collect();
+        // The looks of parts of a mesh (the material of a `GeomSubset`).
+        let mut parts: Vec<(&str, Look)> = Vec::new();
         for binding in &ir.model.appearance_bindings {
             // A binding to one placed instance is not taken: its look is that placement's alone.
             if binding.target.path.is_some() {
                 continue;
             }
             let definition = |d: &str| shown_by.get(d).cloned().unwrap_or_default();
+            let mut part_of = None;
             let targets: Vec<&str> = match &binding.target.entity {
                 AppearanceTarget::Body(b) => vec![b.as_str()],
                 AppearanceTarget::Tessellation(t) => owner_of_tessellation.get(t.as_str()).copied().into_iter().collect(),
@@ -268,6 +277,10 @@ impl<'a> Reader<'a> {
                     Some(d) if placements.get(d) == Some(&1) => definition(d),
                     _ => Vec::new(),
                 },
+                AppearanceTarget::TriangleGroup { tessellation, .. } => {
+                    part_of = Some(tessellation.as_str());
+                    Vec::new()
+                }
                 _ => Vec::new(),
             };
             let Some(a) = appearances.get(binding.appearance.as_str()) else { continue };
@@ -281,8 +294,19 @@ impl<'a> Reader<'a> {
             {
                 look.pbr = solidcraft_doc::pbr_appearance::PbrParameters::new(metallic, roughness, 1.5).ok();
             }
+            if let Some(mesh) = part_of {
+                parts.push((mesh, look.clone()));
+            }
             for target in targets {
                 self.looks.insert(target, look.clone());
+            }
+        }
+        // Once every mesh body's own look is known.
+        for (mesh, part) in parts {
+            let Some(owner) = owner_of_tessellation.get(mesh) else { continue };
+            let shows = |l: &Look| l.color == part.color && l.opacity == part.opacity && l.pbr == part.pbr;
+            if !self.looks.get(owner).is_some_and(shows) {
+                self.two_looks.insert(mesh);
             }
         }
     }
@@ -304,6 +328,10 @@ impl<'a> Reader<'a> {
             if !self.reached.contains(d.id.as_str()) {
                 self.definition_meshes(d.id.as_str(), &owner, None, &IDENTITY);
             }
+        }
+        if self.two_looks_imported > 0 {
+            let which = if self.two_looks_imported == 1 { "1 mesh has".to_string() } else { format!("{} meshes have", self.two_looks_imported) };
+            self.warnings.push(format!("{which} parts with a colour or material of their own, which were not imported: a mesh body has one look"));
         }
         if self.cut_off {
             self.warnings.push("the prim tree is too large or too deep: the rest was left out".into());
@@ -548,6 +576,7 @@ impl<'a> Reader<'a> {
                 color: None,
             });
             self.body_looks.push(look);
+            self.two_looks_imported += usize::from(self.two_looks.contains(t.id.as_str()));
             self.plan_bodies.push(slot);
         }
         true

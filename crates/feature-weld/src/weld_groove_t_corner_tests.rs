@@ -1,7 +1,7 @@
 //! T and corner joints: a beveled corner, outside and flush, and a beveled T on a through plate
 //! longer than the stem, each filled flat to its groove's closed-form volume whichever part is
-//! passed first, the parts only read, and an outer face facing into the corner and a stem
-//! standing off its through plate refused; a 135° corner, and a stem on a chamfered through
+//! passed first, the parts only read, an outer face facing into the corner refused, and a stem
+//! standing off its through plate filled over the gap, refused past what is bridged; a 135° corner, and a stem on a chamfered through
 //! plate's edge, filled; a fillet over the T's groove (Q23) as one weld, its legs past the groove
 //! or short of it, flat and convex, and a leg off its face and a fillet with no groove under it
 //! refused.
