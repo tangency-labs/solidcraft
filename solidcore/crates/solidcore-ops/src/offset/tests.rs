@@ -33039,6 +33039,150 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
     }
 }
 
+fn fold_prism(plane: &solidcore_record::Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
+    let corners: Vec<solidcore_record::Vec2> = points
+        .iter()
+        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
+        .collect();
+    let region = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&corners),
+        holes: vec![],
+    };
+    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
+}
+
+fn fold_height(base: f64, [left, right]: [f64; 2], x: f64) -> f64 {
+    base + (x - 20.0) * if x < 20.0 { left } else { right }
+}
+
+fn fold_part(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
+    let far = slope * 20.0;
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, far],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let block = fold_prism(&solidcore_record::Plane::XY, &plan, -60.0, 100.0);
+    let mut side = Vec::new();
+    for x in [-5.0, 20.0, 45.0] {
+        if x != 20.0 || lower[0] != lower[1] {
+            side.push([x, fold_height(0.0, lower, x)]);
+        }
+    }
+    for x in [45.0, 20.0, -5.0] {
+        if x != 20.0 || upper[0] != upper[1] {
+            side.push([x, fold_height(40.0, upper, x)]);
+        }
+    }
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let between = fold_prism(&upright, &side, -100.0, 100.0);
+    crate::boolean::boolean(block, between, crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+#[allow(clippy::disallowed_methods)] // closed-form oracle in test
+fn fold_by_hand(slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
+    let second = out[1] * (1.0 + slope * slope).sqrt();
+    let lines = |x: f64| (-out[0], slope * (x - 20.0) - second);
+    let front = |x: f64| {
+        let (a, b) = lines(x);
+        if slope < 0.0 {
+            a.min(b)
+        } else {
+            a.max(b)
+        }
+    };
+    let corner = 20.0 + (second - out[0]) / slope;
+    let section =
+        |x: f64| (30.0 - front(x)) * (fold_height(40.0, upper, x) - fold_height(0.0, lower, x));
+    let piece =
+        |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
+    let (first, last) = (20.0_f64.min(corner), 20.0_f64.max(corner));
+    piece(0.0, first) + piece(first, last) + piece(last, 40.0)
+}
+
+/// At the new outside corner (20 - d, -d), the extension of the far top passes
+/// below the bottom for d > 10. Both folds stay at x = 20.
+#[test]
+fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
+    let plan = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, 20.0],
+        [40.0, 30.0],
+        [0.0, 30.0],
+    ];
+    let side = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [40.0, -10.0],
+        [40.0, 30.0],
+        [20.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let upright = solidcore_record::Plane {
+        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
+        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
+        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+    };
+    let start = crate::boolean::boolean(
+        fold_prism(&solidcore_record::Plane::XY, &plan, -50.0, 50.0),
+        fold_prism(&upright, &side, -50.0, 50.0),
+        crate::BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
+    for d in (10..=16).map(f64::from) {
+        let b = start.copy().unwrap();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
+        offset_faces(&b, &order, &[f], d).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{d}: {}", report.text);
+
+        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
+        let got = b.volume(1e-10).unwrap();
+        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
+
+        let mut ends = Vec::new();
+        for vertex in b.to_record().unwrap().0.vertices {
+            let [x, y, z] = vertex.point;
+            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
+                ends.push(z);
+            }
+        }
+        ends.sort_by(f64::total_cmp);
+        assert!(
+            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
+            "{d}: corner heights {ends:?}"
+        );
+    }
+}
+
+/// With a sloping near top and a shallower wall the corner moves twice as far
+/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4.
+#[test]
+fn outside_corner_ends_on_the_near_slope_of_the_top() {
+    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
+    let b = fold_part(0.5, lower, upper);
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], 8.0).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
+}
+
 /// A cross hole divides the end into two faces. Only the larger is open.
 /// At height z the hole removes a strip from the bar's disc. The near segment
 /// reaches the opening, the far one stops one wall below it and can vanish
