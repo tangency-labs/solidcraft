@@ -307,6 +307,8 @@ pub struct ViewportState {
     pub(crate) leader_end_evals: std::sync::atomic::AtomicUsize,
     /// Membership of the active assembly placement, shared by model and feedback rendering.
     active_bodies: std::sync::Mutex<Option<ActiveBodies>>,
+    /// The bodies the Joint window shows see-through ([`crate::dialogs_assembly::see_through_first`]).
+    pub(crate) joint_see_through: crate::dialogs_assembly::SeeThroughCache,
     /// World names of bodies a working sketch sits on, so each body asks once per change of the
     /// design or of what is shown ([`work_sketch_host`]).
     sketch_hosts: std::sync::Mutex<Option<SketchHosts>>,
@@ -1704,6 +1706,7 @@ fn view_keys(
     app.preview.rolled_back.hash(&mut h);
     frame_ghosting(app).hash(&mut h);
     crate::occurrence_drag::ghosted(app).hash(&mut h);
+    crate::dialogs_assembly::see_through_first(app).hash(&mut h);
     app.preferences.process_textures.hash(&mut h);
     app.preferences.section_hatch.hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -2214,6 +2217,13 @@ pub(crate) fn bead_passes_click(app: &SolveApp, body: &solidcraft_engine::doc::M
 /// still picked as before.
 pub(crate) fn assemble_ghosted(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
     crate::occurrence_drag::ghosted(app).is_some_and(|names| names.binary_search(&body.name).is_ok())
+}
+
+/// A body of a joint's first part while the second is picked, with the Joint window's See Through
+/// the First Part on (#5650): drawn see-through as Ghost Frame Members draws a member, and passed
+/// over by picks, so what is behind it shows and can be clicked.
+pub(crate) fn joint_ghosted(app: &SolveApp, body: &str) -> bool {
+    crate::dialogs_assembly::see_through_first(app).is_some_and(|names| names.iter().any(|name| name == body))
 }
 
 /// How the view can show what an Isolate hid, with each choice's id and label (#8120).
@@ -3420,7 +3430,7 @@ fn face_classes(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, active_bo
     if body_faded(app, b, active_bodies) || app.session.body_disabled(&b.name) {
         return vec![crate::gpu::TriClass::Faded; b.body.face_count()];
     }
-    if frame_ghosted(app, b) || assemble_ghosted(app, b) {
+    if frame_ghosted(app, b) || assemble_ghosted(app, b) || joint_ghosted(app, &b.name) {
         return vec![crate::gpu::TriClass::Glass; b.body.face_count()];
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
@@ -5409,12 +5419,15 @@ fn body_scene(
         // more than once that look the same share its slots: a slot per face of every placement
         // filled the palette (`MAX_PALETTE`) at a hundred placements of a large assembly, and the
         // rest were drawn in one grey, without edges.
-        let mut copy_keys: std::collections::HashMap<(usize, u64, bool), String> = std::collections::HashMap::new();
+        let mut copy_keys: std::collections::HashMap<(usize, u64, bool, bool), String> = std::collections::HashMap::new();
         let keyed: Vec<_> = shown
             .iter()
             .map(|b| {
                 // A disabled placement's bodies are drawn see-through, as faded ones are.
                 let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
+                // Ghost Frame Members, Assemble and a joint's first part: see-through in the plain
+                // body colour, whatever its appearance. One placement can be while its copies are not.
+                let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b) || joint_ghosted(app, &b.name));
                 let display = app.display_opacity(&b.name);
                 // (the Weld panel's preview changes colour with no edit of the design)
                 let identity = match appearance.keys.get(&b.name).copied().filter(|_| !crate::dialogs_weld::is_preview(app, &b.name)) {
@@ -5434,8 +5447,9 @@ fn body_scene(
                     .map(|definition| (definition, at_display_key(look_key(scene_doc, b, &appearance.faces, colored), display)));
                 let slots = match copy {
                     Some((definition, look)) => {
-                        let key =
-                            copy_keys.entry((definition, look, faded)).or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded}"));
+                        let key = copy_keys
+                            .entry((definition, look, faded, ghosted))
+                            .or_insert_with(|| format!("\u{0}placed {definition:x} {look:x} {faded} {ghosted}"));
                         arena.shared(&b.name, key, b.body.face_count())
                     }
                     None => arena.body(&b.name, b.body.face_count()),
@@ -5452,7 +5466,7 @@ fn body_scene(
                         resolved
                     }
                 };
-                (faded, slots, copy, triangle_edge, resolved)
+                (faded, ghosted, slots, copy, triangle_edge, resolved)
             })
             .collect();
         // Every shown body has its entries, so only a larger map holds bodies no longer shown.
@@ -5465,7 +5479,8 @@ fn body_scene(
     };
     // Each repeated part's faces as its copies in one look draw them, worked out for the first
     // copy: the copies share the part's slots ([`CopyLook`]), so the rest would write the same.
-    let mut copy_looks: std::collections::HashMap<(usize, u64, bool, crate::gpu::PaletteIndex, u32), CopyLook> = std::collections::HashMap::new();
+    let mut copy_looks: std::collections::HashMap<(usize, u64, bool, bool, crate::gpu::PaletteIndex, u32), CopyLook> =
+        std::collections::HashMap::new();
     let mut sc = GpuScene::with_palette(crate::gpu::Palette::with_stable(arena.entries()).with_motions(arena.motions()));
     let mut made: std::collections::HashMap<u64, CachedBlock> = std::collections::HashMap::new();
     // The whole scene's blocks' draws, in `sc.blocks` order, kept so a camera move patches the
@@ -5485,7 +5500,7 @@ fn body_scene(
     let mut thread_markings = solidcraft_engine::cosmetic_threads::Markings::new(&st.threads);
     let bead_looks = if app.preferences.process_textures && (shaded || using_body_styles(app)) { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
-    for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
+    for (b, (faded, ghosted, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
@@ -5525,8 +5540,6 @@ fn body_scene(
                 sc.hatch_line(*a, *c, slots.edge, *sizes);
             }
         }
-        // Ghost Frame Members: see-through in the plain body colour, whatever its appearance.
-        let ghosted = !faded && (frame_ghosted(app, b) || assemble_ghosted(app, b));
         let base = if ghosted { tk.body } else { resolved.component.or(resolved.body).unwrap_or(tk.body) };
         let col = if faded { at_display(faded_colour(c4(base)), display) } else { c4(base) };
         set_palette_color(&mut arena, &mut sc.palette, slots.body, col);
@@ -5544,7 +5557,7 @@ fn body_scene(
         // A face falls back to the body's own slot only when its face slots run short (the arena
         // full): only then do the copies' faces differ, each copy having a colour slot of its own.
         let fallback = if slots.faces != u32::MAX && slots.face_capacity as usize >= faces { crate::gpu::PaletteIndex(u32::MAX) } else { slots.body };
-        let copy_key = copy.map(|(definition, look)| (definition, look, faded, fallback, slots.faces));
+        let copy_key = copy.map(|(definition, look)| (definition, look, faded, ghosted, fallback, slots.faces));
         // A weld bead with its process's texture (W73): its look, its mesh and how that lies along
         // the run. Only with a slot per face (each face's width scales its texture), and not while
         // a Thickness analysis colours it.
@@ -8284,6 +8297,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
     app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins()).hash(&mut h);
     picking_member_ends(app).hash(&mut h);
+    crate::dialogs_assembly::see_through_first(app).hash(&mut h);
     let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
     coplanar_profiles.is_some().hash(&mut h);
     if let Some(input) = coplanar_profiles {
@@ -8474,7 +8488,8 @@ fn surface_under_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, options: &Pick
     let wireframe = uniform_wireframe(app);
     for i in candidates {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) {
+        if !crate::viewport::body_shown(app, &b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) || joint_ghosted(app, &b.name)
+        {
             continue;
         }
         let end_faces = match &ends {
@@ -8831,7 +8846,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let sketches = if through { st.sketches.iter().map(|s| s.feature).collect() } else { visible_sketches(app) };
     // A body no face, edge or vertex of is picked: one not shown, unless the pick sees through,
     // and what the open Weld panel draws that is no part ([`weld_ghost`]), whichever the pick.
-    let passed_over = |name: &str| if through { weld_ghost(app, name) } else { !body_shown(app, name) };
+    // A joint's first part shown see-through is passed over too ([`joint_ghosted`]).
+    let seen_through = crate::dialogs_assembly::see_through_first(app);
+    let passed_over = |name: &str| {
+        seen_through.as_ref().is_some_and(|names| names.iter().any(|n| n == name))
+            || if through { weld_ghost(app, name) } else { !body_shown(app, name) }
+    };
     let mut hits = Vec::new();
     let (o, d) = proj.ray(pos);
     // MID is an idle sketch selection target. Tools and dialogs keep their existing picks.
@@ -9730,6 +9750,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     || s.body_disabled(&b.name)
                     || frame_ghosted(app, b)
                     || wire_faces_absent(app, b, wireframe)
+                    || joint_ghosted(app, &b.name)
                     || bead_passes_click(app, b)
                 {
                     continue;
@@ -17550,7 +17571,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             let replaced = app.preview.effective_replaced();
             let mut nearest: Option<(f64, f64, Cover)> = None;
             for (i, b) in st.bodies.iter().enumerate() {
-                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, false) {
+                if !body_shown(app, &b.name)
+                    || replaced.contains(&b.name)
+                    || frame_ghosted(app, b)
+                    || wire_faces_absent(app, b, false)
+                    || joint_ghosted(app, &b.name)
+                {
                     continue;
                 }
                 let bb = bounds.get(i).map(|(_, bb)| *bb);
@@ -25770,6 +25796,54 @@ mod tests {
         assert_eq!(looks(&app).iter().map(|(_, n)| n).sum::<usize>(), 2, "the placement at 0% is not drawn");
         app.run("browser.opacity", json!({"percent": 100, "paths": [path]})).unwrap();
         assert_eq!(looks(&app), before);
+    }
+
+    /// Of a part placed more than once, only the placement picked first in the Joint window turns
+    /// see-through, whichever is drawn first: the others keep their solid look (#5650). A sketch
+    /// point picked first stands for the placement it is on.
+    #[test]
+    fn a_joints_first_part_is_seen_through_only_where_it_is_picked() {
+        use crate::gpu::InstanceLook;
+        let mut app = three_placed_parts(PARTS[0]);
+        app.run("component.activate", json!({"component": "Part"})).unwrap();
+        app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+        app.run("sketch.point", json!({"point": [5, 5], "id": "q"})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("component.activate", json!({"component": "root"})).unwrap();
+        app.run("select.clear", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("S").unwrap().id;
+        let part = app.session.doc.find_component("Part").unwrap();
+        app.preferences.joint_see_through_first = true;
+        app.start("joint.create");
+        let looks = |app: &SolveApp| {
+            let mut looks: Vec<_> = build_scene(app).instanced.iter().map(|m| (format!("{:?}", m.look), m.count())).collect();
+            looks.sort();
+            looks
+        };
+        let name = |look: InstanceLook| format!("{look:?}");
+        assert_eq!(looks(&app), [(name(InstanceLook::Opaque), 3)], "nothing picked yet");
+        let placements: Vec<Vec<u64>> = app.session.doc.occurrences.iter().map(|o| vec![o.id]).collect();
+        for path in placements {
+            let body = app.session.occurrence_bodies(&path, true).unwrap().remove(0);
+            let on_sketch = if path == app.session.feature_path(part) {
+                Sel::SketchPoint { id: format!("{sketch}:q") }
+            } else {
+                Sel::PlacedSketchPoint { sketch, id: "q".into(), path: path.clone() }
+            };
+            for pick in [Sel::Face { body: body.clone(), index: 0, point: Vec3::ZERO }, on_sketch] {
+                let d = app.dialog.as_mut().unwrap();
+                d.inputs[0].items = vec![pick.clone()];
+                d.active = 1;
+                assert_eq!(crate::dialogs_assembly::see_through_first(&app).as_deref(), Some([body.clone()].as_slice()), "{pick:?}");
+                assert_eq!(looks(&app), [(name(InstanceLook::Glass), 1), (name(InstanceLook::Opaque), 2)], "{pick:?}");
+                let arena = app.viewport.palette.lock().unwrap();
+                for b in &app.session.world_state().unwrap().bodies {
+                    let slots = arena.slots(&b.name).unwrap();
+                    let alpha = arena.get(slots.face(0)).unwrap()[3];
+                    assert_eq!(alpha < 255, b.name == body, "{pick:?}: {} at {alpha}", b.name);
+                }
+            }
+        }
     }
 
     /// A body at 0% is neither clicked nor taken by a selection box, though it is not hidden; at

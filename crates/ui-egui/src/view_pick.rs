@@ -332,7 +332,7 @@ fn face_candidates(
     let mut out = Vec::new();
     let wireframe = crate::viewport::uniform_wireframe(app);
     for (i, b) in st.bodies.iter().enumerate() {
-        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) || crate::viewport::joint_ghosted(app, &b.name) {
             continue;
         }
         let ghosted = crate::viewport::body_out_of_scope(app, b, active_bodies);
@@ -559,7 +559,7 @@ pub(crate) fn body_cut_at(
     let walk_eps = 1e-6 * (1.0 + crate::viewport::scene_radius(app));
     let wireframe = crate::viewport::uniform_wireframe(app);
     for (i, b) in st.bodies.iter().enumerate() {
-        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) || crate::viewport::joint_ghosted(app, &b.name) {
             continue;
         }
         if !include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies) {
@@ -646,7 +646,7 @@ fn near_edges(
     let mut best_e: Option<EdgeHit> = None;
     let mut best_v: Option<VertexHit> = None;
     for (i, b) in st.bodies.iter().enumerate() {
-        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) {
+        if !crate::viewport::body_shown(app, &b.name) || replaced.contains(&b.name) || crate::viewport::joint_ghosted(app, &b.name) {
             continue;
         }
         if (!include_ghosted && crate::viewport::body_out_of_scope(app, b, active_bodies)) || crate::viewport::bead_passes_click(app, b) {

@@ -1,0 +1,30 @@
+{
+  "en": {
+    "joint.see_through_first": "See through the first part",
+    "joint.see_through_first_hint": "Once the first part is picked it turns see-through, and clicks reach what is behind it, until the second is picked."
+  },
+  "ar": {
+    "joint.see_through_first": "الرؤية عبر الجزء الأول",
+    "joint.see_through_first_hint": "بعد اختيار الجزء الأول يصبح شفافًا وتصل النقرات إلى ما خلفه، حتى يُختار الجزء الثاني."
+  },
+  "de": {
+    "joint.see_through_first": "Durch das erste Teil hindurchsehen",
+    "joint.see_through_first_hint": "Sobald das erste Teil gewählt ist, wird es durchscheinend und Klicks erreichen, was dahinter liegt, bis das zweite gewählt ist."
+  },
+  "he": {
+    "joint.see_through_first": "ראייה דרך החלק הראשון",
+    "joint.see_through_first_hint": "לאחר בחירת החלק הראשון הוא נעשה שקוף למחצה ולחיצות מגיעות אל מה שמאחוריו, עד שנבחר החלק השני."
+  },
+  "ja": {
+    "joint.see_through_first": "1 つ目の部品を透かして表示",
+    "joint.see_through_first_hint": "1 つ目の部品を選択すると半透明になり、2 つ目を選択するまで、クリックは後ろにあるものに届きます。"
+  },
+  "vi": {
+    "joint.see_through_first": "Nhìn xuyên qua chi tiết thứ nhất",
+    "joint.see_through_first_hint": "Khi đã chọn chi tiết thứ nhất, nó trở nên trong suốt và cú nhấp chạm tới những gì ở phía sau, cho đến khi chọn chi tiết thứ hai."
+  },
+  "zh": {
+    "joint.see_through_first": "透视第一个零件",
+    "joint.see_through_first_hint": "选择第一个零件后，它会变为半透明，单击可选中其后面的对象，直到选择第二个零件。"
+  }
+}

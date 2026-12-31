@@ -171,6 +171,10 @@ pub fn update(app: &mut SolveApp, hits: &[Hit], keep: bool, near: Option<(&Proj,
     if app.viewport.woken.revision != app.session.revision {
         app.viewport.woken = Woken { revision: app.session.revision, ..Woken::default() };
     }
+    // A joint's first part turned see-through (#5650): its points sleep, clicks go past it.
+    if crate::dialogs_assembly::see_through_first(app).is_some_and(|names| app.viewport.woken.points.iter().any(|p| names.contains(&p.body))) {
+        app.viewport.woken = Woken { revision: app.session.revision, ..Woken::default() };
+    }
     if let Some(face) = pivot_face(app) {
         if app.viewport.woken.only_item(face, app.session.revision) {
             return;
@@ -418,15 +422,12 @@ pub fn shown(app: &SolveApp) -> Vec<(Vec3, &SnapPoint)> {
     {
         return Vec::new();
     }
+    // Nor one of a joint's first part while it is see-through: clicks go to what is behind it.
+    let through = crate::dialogs_assembly::see_through_first(app);
+    let passed = |body: &String| through.as_ref().is_some_and(|names| names.contains(body));
+    let offered = |p: &&SnapPoint| p.body.is_empty() || (app.body_drawn(&p.body) && !passed(&p.body));
     let cut = own_cut(app);
-    app.viewport
-        .woken
-        .points
-        .iter()
-        .filter(|p| p.body.is_empty() || app.body_drawn(&p.body))
-        .map(|p| (at(p), p))
-        .filter(|(at, _)| crate::view_pick::section_keeps(&cut, *at))
-        .collect()
+    app.viewport.woken.points.iter().filter(offered).map(|p| (at(p), p)).filter(|(at, _)| crate::view_pick::section_keeps(&cut, *at)).collect()
 }
 
 /// The woken holes' rims (centre, point on the rim) where they show, as [`shown`] places the
@@ -437,6 +438,9 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
         Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => body.as_str(),
         _ => "",
     };
+    if crate::viewport::joint_ghosted(app, body) {
+        return Vec::new();
+    }
     match crate::dialogs_move::chained(app) {
         Some((bodies, m)) if bodies.iter().any(|b| b == body) => {
             let at = |p: Vec3| solidcraft_engine::doc::apply_point(&m, p);
