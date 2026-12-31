@@ -3,12 +3,16 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use cad_values::Vec3;
 use egui::{Color32, Mesh, Shape, TextureHandle, TextureId, pos2};
+use solidcraft_engine::cmd::straightened_view;
 use solidcraft_engine::doc::ids::ObjectId;
-use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
+use solidcraft_engine::doc::{
+    blob::Blob,
+    canvas::{Canvas, CanvasPerspective},
+};
 
 use crate::SolveApp;
 use crate::gpu::GpuImage;
@@ -28,14 +32,40 @@ struct Cached {
     /// The orientation the pixels were turned by (#19112): a canvas can share its data with one turned
     /// otherwise (another open document's, or one saved before orientations were).
     orientation: u8,
-    decoded: Option<Decoded>,
+    /// How the photo is laid flat (#39296).
+    perspective: Option<CanvasPerspective>,
+    picture: Picture,
     /// Decode error waiting to be reported once to the user via [`report_decode_errors`].
     error: Option<String>,
     reported: bool,
 }
 
+impl Cached {
+    /// Whether it holds the picture `c` shows.
+    fn shows(&self, c: &Canvas) -> bool {
+        std::ptr::eq(self.data.as_bytes(), c.bytes()) && self.orientation == c.orientation && self.perspective == c.perspective
+    }
+
+    /// The pixels of `c`, which this holds the picture of, or why there are none.
+    fn shown(&mut self, c: &Canvas) -> Option<Decoded> {
+        let shown = self.picture.shown();
+        if matches!(self.picture, Picture::Ready(None)) && self.error.is_none() {
+            self.error = Some(cant_be_shown(c, "its photo can't be read"));
+        }
+        shown
+    }
+}
+
+/// A canvas's picture for the view.
+enum Picture {
+    Ready(Option<Decoded>),
+    /// Being laid flat on a thread of its own: nothing shows until it is there.
+    Working(mpsc::Receiver<Option<image::RgbaImage>>),
+}
+
 thread_local! {
-    static PIXELS: RefCell<HashMap<ObjectId, Cached>> = RefCell::new(HashMap::new());
+    /// The pictures by canvas id: canvases of several open designs can have the same one.
+    static PIXELS: RefCell<HashMap<ObjectId, Vec<Cached>>> = RefCell::new(HashMap::new());
     /// egui textures for the CPU path, by canvas id, with the version they hold.
     static TEX: RefCell<HashMap<ObjectId, (u64, TextureHandle)>> = RefCell::new(HashMap::new());
     /// The trace mask has its own texture namespace and lifetime, independent of saved canvases.
@@ -110,35 +140,104 @@ fn decode_reference(bytes: &[u8]) -> Option<image::DynamicImage> {
     decode_reference_checked(bytes).ok()
 }
 
-/// `c`'s picture decoded and turned by its orientation (#19112), at most `MAX_SIDE` on a side.
+/// `c`'s picture as it shows, at most `MAX_SIDE` on a side: decoded and turned by its orientation
+/// (#19112). One taken at an angle is laid flat on a thread of its own, and is `None` until that
+/// is done ([`preparing`]).
 fn pixels(c: &Canvas) -> Option<Decoded> {
     PIXELS.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(cached) = m.get(&c.id)
-            && std::ptr::eq(cached.data.as_bytes(), c.bytes())
-            && cached.orientation == c.orientation
-        {
-            return cached.decoded.clone();
+        let known = m.entry(c.id).or_default();
+        if let Some(cached) = known.iter_mut().find(|cached| cached.shows(c)) {
+            return cached.shown(c);
         }
-        let (d, error) = match decode_reference_checked(c.bytes()) {
-            Ok(mut i) => {
-                solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
-                let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
-                let rgba = i.to_rgba8();
-                let v = VERSION.with(|v| {
-                    v.set(v.get() + 1);
-                    v.get()
-                });
-                (Some((v, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))), None)
-            }
-            Err(e) => {
-                let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
-                (None, Some(format!("{label} can't be shown: {e}")))
+        let (picture, error) = if c.straightened().is_some() {
+            (laid_flat(c), None)
+        } else {
+            match decode_reference_checked(c.bytes()) {
+                Ok(mut i) => {
+                    solidcraft_engine::render::image_orientation::turn(&mut i, c.orientation);
+                    let i = if i.width() > MAX_SIDE || i.height() > MAX_SIDE { i.thumbnail(MAX_SIDE, MAX_SIDE) } else { i };
+                    (Picture::Ready(Some(decoded(i.to_rgba8()))), None)
+                }
+                Err(e) => (Picture::Ready(None), Some(cant_be_shown(c, &e))),
             }
         };
-        m.insert(c.id, Cached { data: c.data.clone(), orientation: c.orientation, decoded: d.clone(), error, reported: false });
-        d
+        let (data, perspective) = (c.data.clone(), c.perspective.clone());
+        let mut cached = Cached { data, orientation: c.orientation, perspective, picture, error, reported: false };
+        let shown = cached.shown(c);
+        known.push(cached);
+        shown
     })
+}
+
+/// What the user is told of a canvas that shows nothing.
+fn cant_be_shown(c: &Canvas, why: &str) -> String {
+    let label = if c.name.trim().is_empty() { format!("Canvas {}", c.id) } else { format!("Canvas '{}'", c.name) };
+    format!("{label} can't be shown: {why}")
+}
+
+impl Picture {
+    /// The pixels, taken over from the thread that made them once it is done.
+    fn shown(&mut self) -> Option<Decoded> {
+        if let Picture::Working(done) = self {
+            match done.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => *self = Picture::Ready(None),
+                Ok(picture) => *self = Picture::Ready(picture.map(decoded)),
+            }
+        }
+        match self {
+            Picture::Ready(decoded) => decoded.clone(),
+            Picture::Working(_) => None,
+        }
+    }
+}
+
+/// `c`'s photo being laid flat beside the window (#39296). Without a thread for it, as in the
+/// browser, it is done here.
+fn laid_flat(c: &Canvas) -> Picture {
+    let (tx, rx) = mpsc::channel();
+    let photo = c.clone();
+    let work = move || {
+        let _ = tx.send(straightened_view(&photo, MAX_SIDE));
+    };
+    match crate::worker::spawn("canvas-straighten", work) {
+        Ok(()) => Picture::Working(rx),
+        Err(_) => Picture::Ready(straightened_view(c, MAX_SIDE).map(decoded)),
+    }
+}
+
+/// `rgba` as a new version of a canvas's pixels.
+fn decoded(rgba: image::RgbaImage) -> Decoded {
+    let version = VERSION.with(|v| {
+        v.set(v.get() + 1);
+        v.get()
+    });
+    (version, [rgba.width(), rgba.height()], Arc::new(rgba.into_raw()))
+}
+
+/// Whether a visible canvas's photo is still being laid flat, started now if it wasn't: a
+/// screenshot waits for it.
+pub(crate) fn preparing(app: &SolveApp) -> bool {
+    // Each is started, not only the first.
+    straightened(app).filter(|c| pixels(c).is_none() && working(c)).count() > 0
+}
+
+/// Whether the view needs another frame for a photo being laid flat: it is not there yet, or came
+/// in only now, after this frame's pictures were taken.
+fn awaited(app: &SolveApp) -> bool {
+    let missing = straightened(app).any(working);
+    preparing(app) || missing
+}
+
+/// The visible canvases that show their photo laid flat.
+fn straightened(app: &SolveApp) -> impl Iterator<Item = &Canvas> {
+    app.session.doc.canvases.iter().filter(|c| c.perspective.is_some() && c.visible && c.opacity > 0.0)
+}
+
+/// Whether `c`'s photo is being laid flat, as far as the view knows ([`pixels`] asks again).
+fn working(c: &Canvas) -> bool {
+    PIXELS.with(|m| m.borrow().get(&c.id).is_some_and(|known| known.iter().any(|p| p.shows(c) && matches!(p.picture, Picture::Working(_)))))
 }
 
 /// Push any newly cached canvas decode failures to the user-visible message log once each.
@@ -146,6 +245,7 @@ pub(crate) fn report_decode_errors(app: &mut SolveApp) {
     let errors: Vec<String> = PIXELS.with(|m| {
         let mut m = m.borrow_mut();
         m.values_mut()
+            .flatten()
             .filter_map(|cached| {
                 if cached.reported {
                     return None;
@@ -164,7 +264,16 @@ pub(crate) fn report_decode_errors(app: &mut SolveApp) {
 
 fn forget_removed(app: &SolveApp) {
     let doc = &app.session.doc;
-    PIXELS.with(|m| m.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
+    // Laying a photo flat takes a while, so the designs in the other tabs keep theirs, done or not;
+    // the rest is read again quickly.
+    let elsewhere = app.docs.background().flat_map(|s| s.doc.canvases.iter()).filter(|c| c.perspective.is_some());
+    let kept: Vec<&Canvas> = doc.canvases.iter().chain(elsewhere).collect();
+    PIXELS.with(|m| {
+        m.borrow_mut().retain(|id, known| {
+            known.retain(|cached| kept.iter().any(|c| c.id == *id && cached.shows(c)));
+            !known.is_empty()
+        });
+    });
     TEX.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     COVER.with(|t| t.borrow_mut().retain(|id, _| doc.canvases.iter().any(|c| c.id == *id)));
     let tracing = app.tree.canvas_panel.as_ref().is_some_and(|p| {
@@ -494,8 +603,12 @@ fn paint_quad(painter: &egui::Painter, proj: &Proj, corners: [Vec3; 4], region: 
     }
 }
 
-/// CPU viewport only: the images over the rendered model.
+/// CPU viewport only: the images over the rendered model. Either viewport is drawn again until a
+/// photo being laid flat shows.
 pub fn show(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
+    if awaited(app) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
     if app.viewport.gpu.is_some() {
         return;
     }
@@ -942,6 +1055,168 @@ mod codec_tests {
         let images = super::gpu_images(&h.app);
         let [image] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
         assert_eq!(image.size, [32, 16], "the texture as stored");
+    }
+
+    /// A straightened photo (#39296) is laid flat beside the window: no picture shows until it is
+    /// there, a screenshot waits for it, and the photo is back at once when it is taken back.
+    /// Without a thread, as in the browser, it is there at once.
+    #[test]
+    fn a_straightened_photo_is_laid_flat_off_the_window_thread() {
+        use serde_json::json;
+
+        // Black above the middle, white below.
+        let photo = image::RgbaImage::from_fn(300, 200, |_, y| image::Rgba(if y < 100 { [0, 0, 0, 255] } else { [255; 4] }));
+        let mut png = std::io::Cursor::new(Vec::new());
+        photo.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "plane": "XY", "width": 60})).unwrap();
+        let straighten = |corners: serde_json::Value| json!({"canvas": "Canvas1", "corners": corners, "width": 40, "height": 24});
+        assert!(!super::preparing(&h.app), "a photo as taken needs no preparing");
+
+        h.app.run("canvas.straighten_perspective", straighten(json!([[50, 180], [250, 180], [220, 40], [80, 40]]))).unwrap();
+        // Held back here for as long as it takes to look.
+        let c = h.app.session.doc.canvases[0].clone();
+        let (done, working) = super::mpsc::channel();
+        let picture = super::Picture::Working(working);
+        let cached = super::Cached {
+            data: c.data.clone(),
+            orientation: c.orientation,
+            perspective: c.perspective.clone(),
+            picture,
+            error: None,
+            reported: false,
+        };
+        super::PIXELS.with(|m| m.borrow_mut().insert(c.id, vec![cached]));
+        let (shot, _reply) = crate::control::ControlRequest::new("ui.screenshot", json!({}));
+        assert!(super::preparing(&h.app));
+        assert!(super::gpu_images(&h.app).is_empty(), "nothing shows until it is laid flat");
+        assert!(h.app.request_must_hold(&shot, false, false), "the screenshot waits");
+        done.send(super::straightened_view(&c, super::MAX_SIDE)).unwrap();
+        assert!(!super::preparing(&h.app));
+        assert!(!h.app.request_must_hold(&shot, false, false), "the screenshot goes on");
+        let images = super::gpu_images(&h.app);
+        let [flat] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        assert_eq!(flat.size, c.shown_pixels());
+        assert_ne!(flat.size, [300, 200]);
+
+        // Again, on its own thread.
+        super::PIXELS.with(|m| m.borrow_mut().clear());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while super::preparing(&h.app) {
+            assert!(std::time::Instant::now() < end, "the photo is laid flat");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let again = super::gpu_images(&h.app);
+        assert!(again.len() == 1 && again[0].rgba == flat.rgba, "the same picture");
+
+        let mut other = c.clone();
+        other.perspective.as_mut().unwrap().width = 50.0;
+        let shown = crate::worker::refused(|| super::pixels(&other)).expect("laid flat here");
+        assert_eq!(shown.1, other.shown_pixels());
+
+        h.app.run("canvas.straighten_perspective", straighten(json!(null))).unwrap();
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.iter().map(|i| i.size).collect::<Vec<_>>(), [[300, 200]]);
+    }
+
+    /// A new canvas's photo, laid flat, whose picture is held back until the test sends it.
+    fn held_back(h: &mut crate::scenario::Harness, file: &str) -> (super::Canvas, super::mpsc::Sender<Option<image::RgbaImage>>) {
+        use serde_json::json;
+
+        h.app.run("canvas.insert", json!({"path": file, "plane": "XY", "width": 60})).unwrap();
+        let corners = json!([[50, 180], [250, 180], [220, 40], [80, 40]]);
+        h.app.run("canvas.straighten_perspective", json!({"canvas": "Canvas1", "corners": corners, "width": 40, "height": 24})).unwrap();
+        let c = h.app.session.doc.canvases[0].clone();
+        let (done, working) = super::mpsc::channel();
+        let picture = super::Picture::Working(working);
+        let cached = super::Cached {
+            data: c.data.clone(),
+            orientation: c.orientation,
+            perspective: c.perspective.clone(),
+            picture,
+            error: None,
+            reported: false,
+        };
+        super::PIXELS.with(|m| m.borrow_mut().entry(c.id).or_default().push(cached));
+        (c, done)
+    }
+
+    /// A photo that can't be laid flat because it can't be read is said once, as any other canvas is
+    /// that can't be shown.
+    #[test]
+    fn a_photo_that_cannot_be_laid_flat_is_said_once() {
+        let mut h = crate::scenario::Harness::new();
+        let (c, done) = held_back(&mut h, &photo_file());
+        h.app.messages.clear();
+        let said = |h: &mut crate::scenario::Harness| -> Vec<String> {
+            super::report_decode_errors(&mut h.app);
+            h.app.messages.iter().filter(|m| m.error).map(|m| m.text.clone()).collect()
+        };
+        assert!(super::pixels(&c).is_none() && said(&mut h).is_empty(), "nothing is wrong while it is worked on");
+        done.send(None).unwrap();
+        assert!(super::pixels(&c).is_none());
+        said(&mut h);
+        assert_eq!(said(&mut h), ["Canvas 'Canvas1' can't be shown: its photo can't be read"]);
+    }
+
+    fn photo_file() -> String {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(300, 200, image::Rgba([255; 4])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        crate::scenario::image_file(png.get_ref())
+    }
+
+    /// Two open designs whose canvases have the same id: neither's photo being laid flat (#39296)
+    /// is given up while the other tab is shown, and each gets its own picture. The work of a
+    /// closed one is.
+    #[test]
+    fn each_open_design_keeps_its_photo_being_laid_flat() {
+        use serde_json::json;
+
+        let one_pixel = |v: u8| Some(image::RgbaImage::from_pixel(1, 1, image::Rgba([v, v, v, 255])));
+        let file = photo_file();
+        let mut h = crate::scenario::Harness::new();
+        let (a, done_a) = held_back(&mut h, &file);
+        assert!(super::gpu_images(&h.app).is_empty());
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let (b, done_b) = held_back(&mut h, &file);
+        assert_eq!(a.id, b.id, "each design numbers its canvases from the start");
+        assert!(super::gpu_images(&h.app).is_empty());
+
+        done_a.send(one_pixel(10)).expect("the first tab's photo is still awaited");
+        assert!(super::preparing(&h.app), "the shown tab's own photo is not there yet");
+        assert!(super::gpu_images(&h.app).is_empty());
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        let first = super::gpu_images(&h.app).remove(0);
+        assert_eq!(first.rgba[..], [10, 10, 10, 255]);
+
+        done_b.send(one_pixel(20)).expect("so is the second tab's, behind the first");
+        h.app.run("view.next_tab", json!({})).unwrap();
+        let second = super::gpu_images(&h.app).remove(0);
+        assert_eq!(second.rgba[..], [20, 20, 20, 255]);
+        h.app.run("view.previous_tab", json!({})).unwrap();
+        assert_eq!(super::gpu_images(&h.app).remove(0).version, first.version, "not laid flat again");
+
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        let (_, never) = held_back(&mut h, &file);
+        super::gpu_images(&h.app);
+        let tab = h.app.docs.active;
+        crate::documents::close(&mut h.app, tab, true);
+        super::gpu_images(&h.app);
+        assert!(never.send(None).is_err(), "nobody waits for a closed design's");
+    }
+
+    /// A photo that is laid flat just after a frame took its pictures (#39296) shows in the next
+    /// one, which is asked for; then no more are.
+    #[test]
+    fn a_photo_laid_flat_after_the_frames_pictures_gets_another_frame() {
+        let mut h = crate::scenario::Harness::new();
+        let (c, done) = held_back(&mut h, &photo_file());
+        assert!(super::awaited(&h.app));
+        assert!(super::gpu_images(&h.app).is_empty());
+        done.send(super::straightened_view(&c, super::MAX_SIDE)).unwrap();
+        assert!(super::awaited(&h.app), "this frame was drawn without it");
+        assert_eq!(super::gpu_images(&h.app).len(), 1);
+        assert!(!super::awaited(&h.app));
     }
 
     /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a

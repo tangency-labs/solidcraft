@@ -74,7 +74,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`keep_small_contours` requires `regions`"));
     }
     let resolution = resolution_params(p, cmd)?;
-    let Loaded { w, h, ink, rgba } = load(bytes, canvas.orientation, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
+    let Loaded { w, h, ink, rgba } = load_canvas(&canvas, resolution).ok_or_else(|| bad(cmd, "the canvas image cannot be read"))?;
     // An anchored canvas is traced where its frame shows it: into its sketch's plane, each pixel
     // placed through the frame's corners (stretched, turned and mirrored as shown).
     let anchored = canvas.anchor.as_ref().and_then(|a| {
@@ -118,7 +118,8 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut loops = trace(&ink, w, h, &opts);
     // A drawing too light to show on white paper still stands out from transparent pixels (#37032).
-    if let Some(cover) = (whole && loops.is_empty()).then(|| coverage(&rgba)).flatten() {
+    // Round a photo laid flat they are only where it ends.
+    if let Some(cover) = (whole && loops.is_empty() && canvas.straightened().is_none()).then(|| coverage(&rgba)).flatten() {
         opts.threshold = otsu(&cover);
         loops = trace(&cover, w, h, &opts);
     }
@@ -197,11 +198,12 @@ fn pick(s: &Session, p: &Value, cmd: &str) -> Result<Canvas> {
     })
 }
 
-/// A canvas's picture `bytes` decoded under `limits` and turned by its `orientation`, as the canvas
-/// shows it (#19112); an error when it can't be read under them or isn't a PNG or JPEG, the only
-/// pictures a canvas holds. Tracing and the exports read a canvas's picture through this: tracing
-/// at most `MAX_PIXELS`, whatever the header said, and the exports what the view reads.
-pub(crate) fn shown_picture(bytes: &[u8], orientation: u8, limits: image::Limits) -> image::ImageResult<image::DynamicImage> {
+/// A canvas's picture `bytes` decoded under `limits` and turned by its `orientation` (#19112); an
+/// error when it can't be read under them or isn't a PNG or JPEG, the only pictures a canvas
+/// holds. Tracing and the exports read it through [`shown_picture`], which also lays a picture
+/// taken at an angle flat: tracing at most `MAX_PIXELS`, whatever the header said, and the exports
+/// what the view reads.
+pub(crate) fn turned_picture(bytes: &[u8], orientation: u8, limits: image::Limits) -> image::ImageResult<image::DynamicImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
     if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)) {
         return Err(image::ImageError::Unsupported(image::error::ImageFormatHint::Unknown.into()));
@@ -303,11 +305,21 @@ impl PreparedTrace {
 
     /// Read once at the requested longest side, without enlarging a smaller source.
     pub fn with_resolution(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Self> {
+        Self::read(bytes, resolution, || load(turned(bytes, orientation)?, None, resolution))
+    }
+
+    /// `canvas`'s picture as it shows, as `canvas.to_sketch` reads it: [`Self::with_resolution`],
+    /// with a picture taken at an angle laid flat (#39296).
+    pub fn of(canvas: &Canvas, resolution: u32) -> Option<Self> {
+        Self::read(canvas.bytes(), resolution, || load_canvas(canvas, resolution))
+    }
+
+    fn read(bytes: &[u8], resolution: u32, load: impl FnOnce() -> Option<Loaded>) -> Option<Self> {
         let (_, [w, h]) = image_info(bytes)?;
         if !(1..=Self::SOURCE_RESOLUTION).contains(&resolution) || u64::from(w) * u64::from(h) > MAX_PIXELS {
             return None;
         }
-        let Loaded { w, h, rgba, .. } = load(bytes, orientation, resolution)?;
+        let Loaded { w, h, rgba, .. } = load()?;
         Some(Self { resolution, w, h, rgba: rgba.into() })
     }
 
@@ -436,12 +448,51 @@ fn flood(rgba: &[[f64; 4]], w: usize, h: usize, seed: (usize, usize), tolerance:
     mask
 }
 
-/// Ink (0 background … 1 drawing) and each pixel's colour at the requested resolution, row-major,
-/// as the canvas shows it ([`shown_picture`], at most `MAX_PIXELS`).
-fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
+/// The picture `bytes` turned by its `orientation`, at most `MAX_PIXELS`.
+fn turned(bytes: &[u8], orientation: u8) -> Option<image::RgbaImage> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
-    let img = shown_picture(bytes, orientation, limits).ok()?.to_rgba8();
+    turned_picture(bytes, orientation, limits).ok().map(image::DynamicImage::into_rgba8)
+}
+
+/// [`load`] of `canvas`'s picture as it shows. Round a photo laid flat there is no picture: it
+/// counts as more of what the photo has along its own edge, so that the photo's edge is no outline.
+fn load_canvas(canvas: &Canvas, resolution: u32) -> Option<Loaded> {
+    let photo = turned(canvas.bytes(), canvas.orientation)?;
+    match canvas.straightened() {
+        Some(flat) => {
+            let edge = edge_ink(photo.width() as usize, photo.height() as usize, |x, y| {
+                photo.get_pixel_checked(x as u32, y as u32).map_or(0.0, |px| ink_of(px, 0.0))
+            });
+            // Finer than it is traced: laid flat at that size at once, the far side of the rectangle,
+            // which the photo shows smaller, would lose detail that the photo has.
+            let finer = resolution.saturating_mul(4);
+            load(super::canvas_perspective::laid_flat(&photo, &flat, finer), Some(edge), resolution)
+        }
+        None => load(photo, None, resolution),
+    }
+}
+
+/// How dark a pixel is, 0 (white) to 1 (black), with `clear` for how dark it is where it is
+/// transparent.
+fn ink_of(px: &image::Rgba<u8>, clear: f64) -> f64 {
+    let [r, g, b, a] = px.0;
+    let a = a as f64 / 255.0;
+    let lum = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0 * a + (1.0 - a);
+    1.0 - lum + (1.0 - a) * clear
+}
+
+/// The mean of `ink` along the edge of a picture `w` x `h` pixels, each at least 1.
+fn edge_ink(w: usize, h: usize, ink: impl Fn(usize, usize) -> f64) -> f64 {
+    let rows = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]);
+    let columns = (0..h).flat_map(|y| [(0, y), (w - 1, y)]);
+    rows.chain(columns).map(|(x, y)| ink(x, y)).sum::<f64>() / (2 * (w + h)) as f64
+}
+
+/// Ink (0 background … 1 drawing) and each pixel's colour of `img` at the requested resolution,
+/// row-major. Transparent counts as white paper, or, given `edge`, as dark as that: the paper round
+/// a photo whose edge has that ink.
+fn load(img: image::RgbaImage, edge: Option<f64>, resolution: u32) -> Option<Loaded> {
     let (iw, ih) = img.dimensions();
     if iw == 0 || ih == 0 {
         return None;
@@ -456,27 +507,10 @@ fn load(bytes: &[u8], orientation: u8, resolution: u32) -> Option<Loaded> {
             [r * a / 255.0, g * a / 255.0, b * a / 255.0, a]
         })
         .collect();
-    let mut ink: Vec<f64> = img
-        .pixels()
-        .map(|px| {
-            let [r, g, b, a] = px.0;
-            let a = a as f64 / 255.0;
-            // Transparent counts as white paper.
-            let lum = (0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64) / 255.0 * a + (1.0 - a);
-            1.0 - lum
-        })
-        .collect();
+    let mut ink: Vec<f64> = img.pixels().map(|px| ink_of(px, edge.unwrap_or(0.0))).collect();
     let (w, h) = (w as usize, h as usize);
     // A dark border means a light drawing on a dark background.
-    let mut border = Vec::new();
-    for x in 0..w {
-        border.extend([ink.get(x), ink.get((h - 1) * w + x)]);
-    }
-    for y in 0..h {
-        border.extend([ink.get(y * w), ink.get(y * w + w - 1)]);
-    }
-    let border: Vec<f64> = border.into_iter().flatten().copied().collect();
-    if !border.is_empty() && border.iter().sum::<f64>() / border.len() as f64 > 0.5 {
+    if edge.unwrap_or_else(|| edge_ink(w, h, |x, y| ink.get(y * w + x).copied().unwrap_or(0.0))) > 0.5 {
         ink.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
     Some(Loaded { w, h, ink, rgba })
