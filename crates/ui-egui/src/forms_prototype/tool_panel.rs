@@ -351,7 +351,13 @@ pub(super) fn topology_unavailable(app: &SolveApp, tool: &str) -> Option<&'stati
     {
         return Some("forms.fill.cap_topology_unavailable");
     }
-    if tool == "delete_edges" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
+    if tool == "spin_edge" && form.hierarchy.is_some() {
+        return Some("forms.prototype.base_tool_required");
+    }
+    if tool == "spin_edge" && form.matching.is_some() {
+        return Some("forms.symmetry.detach_match");
+    }
+    if matches!(tool, "delete_edges" | "spin_edge") && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Edge(_))) {
         return Some("forms.prototype.select_edges_for_tool");
     }
     if tool == "delete_points" && !app.forms_prototype.elements.iter().any(|element| matches!(element, Element::Vertex(_))) {
@@ -519,7 +525,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
         smooth,
         curve: (mode == Mode::EditCurve).then(|| curve_panel::Inputs::new(form, &edges)).flatten(),
         face_points: Vec::new(),
-        bridge: (mode == Mode::Bridge).then(bridge_panel::Inputs::new),
+        bridge: (mode == Mode::Bridge).then(|| bridge_panel::Inputs::new(&first_openings, &edges, local_bridge)),
         surface_partition: form.profile.as_ref().map_or(app.preferences.forms_surface_partition, |p| p.partition),
         surface_segments: form.profile.as_ref().map_or(["2".into(), "2".into()], |p| p.segments.map(|v| v.to_string())),
         match_adjacent: usize::from(form.matching.as_ref().map_or(app.preferences.forms_match_adjacent, |m| m.adjacent_faces)),
@@ -740,6 +746,9 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     }
     if state.mode == Mode::Bridge {
         let (segments, offset, blend) = bridge_panel::fields(app, state)?;
+        if bridge_panel::picked(state) {
+            return Ok(json!({"topology":{"tool":"bridge","picked":true,"edges":state.edges,"segments":segments,"blend":blend}}));
+        }
         topology["segments"] = json!(segments);
         topology["offset"] = json!(offset);
         topology["blend"] = json!(blend);
