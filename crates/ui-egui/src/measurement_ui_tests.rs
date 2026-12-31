@@ -968,7 +968,12 @@ fn measure_folds_a_flat_faces_second_moments_of_area() {
     assert!(!painted_text(&mut h).iter().any(|s| s.contains("mm⁴")), "folded at first");
     h.step(&json!({"click": {"handle": HEADER}})).unwrap();
     h.frames(3);
-    let text = painted_text(&mut h);
+    let mut text = painted_text(&mut h);
+    // Below the Snap points rows the opened section is longer than the window: its end scrolls in.
+    let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
+    h.call("ui.scroll", json!({"x":body.x,"y":body.y,"delta":-1000}));
+    h.frames(12);
+    text.extend(painted_text(&mut h));
     for want in ["1654.10 mm⁴", "6654.10 mm⁴", "Centroid  10.00 mm, 5.00 mm, 5.00 mm", "X axis  1.0000, 0.0000, 0.0000"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
@@ -1564,6 +1569,14 @@ fn pick_face(h: &mut Harness, body: &str, at: [f64; 3]) {
 
 #[track_caller]
 fn press(h: &mut Harness, handle: &str) {
+    // Below the Snap points rows the last results are out of view: scroll there, as a user does.
+    let body = crate::scenario::rect_of("dialog:body:viewport").expect("the window's fields");
+    if handle.starts_with("measure:keep:")
+        && let Some(at) = crate::scenario::handle_at(handle).filter(|at| !body.contains(*at))
+    {
+        h.call("ui.scroll", json!({"x": body.center().x, "y": body.center().y, "delta": body.center().y - at.y}));
+        h.frames(30);
+    }
     if let Err(e) = h.step(&json!({"click": {"handle": handle}})) {
         panic!("{handle}: {e}");
     }
@@ -1938,4 +1951,47 @@ fn measure_area_option_gives_the_area_inside_an_opening() {
     h.step(&json!({"click":{"handle":"measure:spacing"}})).unwrap();
     h.frames(3);
     assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { spacing: true, enclosed: false, .. }));
+}
+
+/// A Measure user only needs the hold key once there are points to keep.
+#[test]
+fn measure_explains_holding_snap_points_and_the_held_state() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":30,"width":20,"height":10})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let shown = |h: &Harness, text: &str| h.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(text)));
+    let shift = crate::tool_modifiers::ModifierCombo::SHIFT.shown_label();
+    let hint = crate::tr!("pick_snap.hold", key = &shift);
+    let held = crate::tr!("pick_snap.held");
+    assert!(!shown(&h, &hint));
+    h.step(&json!({"move":{"world":[8,6,10]}})).unwrap();
+    h.frames(3);
+    assert!(shown(&h, &hint) && !shown(&h, held));
+    for _ in 0..3 {
+        h.frame_with_modifiers(Vec::new(), egui::Modifiers::SHIFT);
+    }
+    assert!(shown(&h, held) && !shown(&h, &hint));
+    crate::prefs::set(&mut h.app, &json!({"snap_points":false})).unwrap();
+    h.frames(3);
+    assert!(!shown(&h, held) && !shown(&h, &hint));
+    assert!(!shown(&h, crate::tr!("pick_snap.filter")));
+}
+
+#[test]
+fn measure_picks_a_covered_center_only_with_pick_through_enabled() {
+    for through in [false, true] {
+        let h = crate::test_support::pick_covered_plate_center("inspect.measure", through);
+        let picked = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+        if through {
+            assert!(
+                matches!(picked.as_slice(), [Sel::Vertex { body, point }] if body == "Plate" && point.dist(cad_values::Vec3::new(30., 20., 10.)) < 1e-6),
+                "{picked:?}"
+            );
+        } else {
+            assert!(matches!(picked.as_slice(), [Sel::Face { body, .. }] if body == "Cap"), "{picked:?}");
+        }
+    }
 }
