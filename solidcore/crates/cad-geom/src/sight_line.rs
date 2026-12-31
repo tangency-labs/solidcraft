@@ -54,7 +54,8 @@ impl Sight {
         };
         let depth = eye + d.dot(self.dir);
         if depth > NEAREST * eye {
-            (eye / depth, -eye / (depth * depth))
+            // (not over the square of the depth, which is 0 for an eye next to the target)
+            (eye / depth, -(eye / depth) / depth)
         } else {
             (1.0 / NEAREST, 0.0)
         }
@@ -126,6 +127,14 @@ mod tests {
         assert_eq!(line(true).dir, Vec3::new(0.0, 0.0, -1.0));
         // An eye in the target sees nothing of it.
         assert!(Sight::from_eye(target, Vec3::X, target, true).is_none());
+    }
+
+    /// An eye next to its target still has a rate that is a number (#42172 review).
+    #[test]
+    fn an_eye_next_to_the_target_has_a_finite_rate() {
+        let line = Sight::new(Vec3::Z, Some(1e-200)).unwrap();
+        assert_eq!(line.shown(Vec3::X), (1.0, -1e200));
+        assert_eq!(line.shown(Vec3::ZERO), (1.0, -1e200));
     }
 
     /// The rate of a weighed miss is the derivative of the miss, in both kinds of view.
