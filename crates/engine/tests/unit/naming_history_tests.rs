@@ -2002,6 +2002,121 @@ fn a_round_saved_on_a_whole_closed_edge_builds_again_where_a_seam_split_it() {
     assert!((volume(&mut cold) - sharp).abs() < 1e-6 * sharp, "nothing is rounded");
 }
 
+/// A folded sheet `length` long with a flange at its end, a side flange with a return and an ear on
+/// the end flange, and one fillet, `Corners`, on a corner of the return and one of the ear.
+fn folded_sheet_with_two_rounded_corners(length: i32) -> Session {
+    let mut s = crate::session();
+    let end = -f64::from(length);
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": format!("{length} mm")}));
+    run(&mut s, "sheet.manage_rules", json!({"active": true, "name": "R", "thickness": "1.5 mm", "bend_radius": "1.5 mm", "k_factor": 0.4}));
+    let plane = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]});
+    run(&mut s, "sketch.create", json!({"name": "Base", "plane": plane, "project_edges": false}));
+    let lines = [("a", [[0, 0], [600, 0]]), ("b", [[0, 0], [0, length]]), ("c", [[0, length], [600, length]]), ("d", [[600, 0], [600, length]])];
+    for (id, points) in lines {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+    }
+    for (constraint, line) in [("horizontal", "a"), ("vertical", "b"), ("horizontal", "c"), ("vertical", "d")] {
+        run(&mut s, &format!("sketch.constraint.{constraint}"), json!({"line": line}));
+    }
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": "a.start"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["a.start", "b.end"], "type": "distance", "value": "L"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["b", "d"], "type": "distance", "value": 600}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "flip": true, "sketch": "Base", "name": "Plate"}));
+    for (name, edge, height) in
+        [("Wall", [300.0, -1.5, end], "90 mm"), ("Side", [600.0, 0.0, end / 2.0], "25 mm"), ("Return", [598.5, 23.5, end / 2.0], "25 mm")]
+    {
+        let flange = json!({"type": "edge", "name": name, "edges": [edge], "height": height, "angle": "90 deg", "position": "inside"});
+        run(&mut s, "sheet.flange", flange);
+    }
+    let plane = json!({"origin": [600, -90, "-L"], "x_dir": [0, 1, 0], "y_dir": [1, 0, 0]});
+    run(&mut s, "sketch.create", json!({"name": "Tab", "plane": plane, "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [85, 0], [85, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.tab", json!({"name": "Ear", "sketch": "Tab"}));
+    let corners = json!([[575, 22.75, end + 3.0], [620, -5, end + 0.75]]);
+    run(&mut s, "solid.fillet", json!({"name": "Corners", "radius": "3 mm", "edges": corners}));
+    s
+}
+
+/// A sketch `Later` at the sheet's end that projects the edge of the ear's round on its outer side.
+fn project_the_ears_round(s: &mut Session, length: i32) {
+    let plane = json!({"origin": [0, 0, "-L"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    run(s, "sketch.create", json!({"name": "Later", "plane": plane, "project_edges": false}));
+    run(s, "sketch.project", json!({"construction": true, "refs": [{"edge": [619.12132, -5.87868, -length]}]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// That `Later` still projects that edge, which ends at (620, -8).
+fn assert_on_the_ears_round(s: &Session, at: i32) {
+    assert_eq!(error(s, "Later"), None, "at {at} mm");
+    let state = s.model.state();
+    let sketch = &state.sketch(id(s, "Later")).unwrap().sketch;
+    assert!(sketch.points.iter().any(|p| cad_geom::det::hypot(p.pos.x - 620.0, p.pos.y + 8.0) < 1e-3), "at {at} mm: {:?}", sketch.points);
+}
+
+/// One fillet on two corners names each round after its own edge however far an edit moves them
+/// (#44699). The rounds have no exact history here, so geometry tells their edges: by where the
+/// edges are now, not by the saved picks: both rounds can be nearest to the same one.
+#[test]
+fn the_rounds_of_one_fillet_keep_their_own_edges_when_the_part_gets_much_shorter() {
+    // The names of the edges, in order, so that no numbering of the kernel's counts.
+    let names = |s: &mut Session| -> Vec<String> {
+        let listed = run(s, "model.edges", json!({"body": "Body1"}));
+        let mut names: Vec<String> = listed["edges"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        names.sort_unstable();
+        names
+    };
+    let mut s = folded_sheet_with_two_rounded_corners(1500);
+    let long = names(&mut s);
+    assert!(long.iter().any(|n| n.contains("F8:blend(F3:end0")) && long.iter().any(|n| n.contains("F8:blend(F5:end1")), "{long:?}");
+    project_the_ears_round(&mut s, 1500);
+    for length in [1300, 700, 400, 1500] {
+        change(&mut s, "L", &format!("{length} mm"));
+        assert_on_the_ears_round(&s, length);
+        assert_eq!(names(&mut s), names(&mut folded_sheet_with_two_rounded_corners(length)), "at {length} mm");
+    }
+}
+
+/// A design saved with the name builds before #44699 gave the ear's round after such an edit, the
+/// round of the return's corner, still finds the edge it was saved on.
+#[test]
+fn a_reference_saved_with_the_other_rounds_name_still_finds_its_edge() {
+    the_other_rounds_name_finds_the_ears_round(false);
+}
+
+/// So does one saved after a later hole in the sheet, which leaves the round as it was.
+#[test]
+fn a_reference_saved_with_the_other_rounds_name_after_a_later_hole_still_finds_its_edge() {
+    the_other_rounds_name_finds_the_ears_round(true);
+}
+
+fn the_other_rounds_name_finds_the_ears_round(hole: bool) {
+    let mut s = folded_sheet_with_two_rounded_corners(1500);
+    change(&mut s, "L", "700 mm");
+    if hole {
+        run(&mut s, "solid.hole", json!({"name": "Vent", "position": [300, 0, -200], "diameter": 6}));
+        assert_eq!(error(&s, "Vent"), None);
+    }
+    project_the_ears_round(&mut s, 700);
+    // As 0.77.0 saves it.
+    let then = "F3:bottom:F2:side:c|F8:blend(F5:end1:F4:far:F2:side:d|F5:far:F4:far:F2:side:d)\
+                #[F3:bottom:F2:side:c,F3:end0:F2:side:c,F3:top:F2:side:c,F7:past0:F3:bend.end0:F2:side:c]";
+    let later = id(&s, "Later");
+    let mut doc = solidcraft_doc::Document::clone(&s.doc);
+    let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(later).unwrap().kind else { panic!("sketch") };
+    sketch.links[0].edge_name = Some(then.into());
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_on_the_ears_round(&cold, 700);
+    // And at other lengths where 0.77.0 names the round so.
+    for length in [600, 800] {
+        change(&mut cold, "L", &format!("{length} mm"));
+        assert_on_the_ears_round(&cold, length);
+    }
+}
+
 /// A shell opened by a point pick on a bar's end face keeps opening that face when a parameter
 /// edit moves the bar so the stored point no longer lies on it (it now lies on the bottom face).
 /// The point is moved onto the named face clear of its edges: the face's nearest point to the old

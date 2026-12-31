@@ -3393,7 +3393,7 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage()).blended_at(b.names.blend_picks().cloned());
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -10694,7 +10694,8 @@ fn import_names_stored(f: &Feature, made: &[ModelBody]) -> Vec<bool> {
 
 /// Copies a body produced by feature `f` for an [`EvalCache`] change entry without retaining the
 /// superseded `before` naming chain or auxiliary cut/section caches. Replaying a change always
-/// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`].
+/// re-stamps non-saved, non-transfer bodies in [`ModelState::stamp`], which names a blend's rounds
+/// by where it found its edges: that is kept.
 ///
 /// A transferred body keeps its names, which are worked out from the body it was moved from (and
 /// that body's earlier model state): they are detached from it here, as a cached whole state's
@@ -10709,7 +10710,7 @@ fn strip_change_body(b: &ModelBody, f: &Feature) -> Option<ModelBody> {
             copy.names = crate::naming::try_detach_for_cache(b)?;
         }
     } else if !copy.names.is_saved() {
-        copy.names = crate::naming::NameCell::default();
+        copy.names = crate::naming::NameCell::default().blended_at(b.names.blend_picks().cloned());
     }
     Some(copy)
 }
@@ -18385,7 +18386,10 @@ fn absorb_sheet_cuts_unnoted(
             _ => None,
         };
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
+            // Where a blend found its edges names its rounds, which the sheet does not say (#44699).
+            let picks = b.names.blend_picks().cloned();
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
+            b.names = std::mem::take(&mut b.names).blended_at(picks);
         }
         sk.mirror_join = None;
         after.surface_sheets.set(i, sk);
@@ -22943,6 +22947,23 @@ fn resolve_saved_picks(
     lost.sort_unstable();
     lost.dedup();
     Ok((lost, found))
+}
+
+/// The edges of blend `feature`, found at the points `here` on `body` (each with its place in the
+/// saved `edges`), for naming the rounds (#44699). `None` when every edge is still at its pick: the
+/// picks tell the rounds apart then. Once one has moved, every edge is given by its middle: a pick
+/// can lie near an edge's end, farther from its own round than another edge's middle.
+fn moved_blend_edges(body: &Body, feature: u64, edges: &[crate::Position], here: &[(usize, Vec3)]) -> Result<Option<crate::naming::BlendPicks>> {
+    if here.iter().all(|(i, q)| edges.get(*i).is_some_and(|p| p.0 == *q)) {
+        return Ok(None);
+    }
+    let points: Vec<Vec3> = here.iter().map(|(_, q)| *q).collect();
+    let middles = match kernel::blend_edge_middles(body, &points) {
+        Ok(middles) if middles.len() == here.len() => middles,
+        Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+        _ => return Ok(None),
+    };
+    Ok(Some(crate::naming::BlendPicks { feature, middles: here.iter().map(|(i, _)| *i).zip(middles).collect() }))
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -46373,7 +46394,10 @@ fn eval_feature_kind(
             for (ti, nb) in blended {
                 if let Some(slot) = st.bodies.get_mut(ti) {
                     let (name, feat) = (slot.name.clone(), slot.feature);
+                    let here: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
+                    let moved = moved_blend_edges(&slot.body, f.id, edges, &here)?;
                     *slot = ModelBody::traced_new(name, nb, feat);
+                    slot.names = std::mem::take(&mut slot.names).blended_at(moved.map(Arc::new));
                 }
             }
             Ok(())
