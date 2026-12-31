@@ -195,7 +195,7 @@ impl<'de> Deserialize<'de> for SilhouetteParams {
         if value.get("view").is_some() && value.get("camera").is_some() {
             return Err(D::Error::custom(whole("give `view` or `camera`, not both")));
         }
-        serde_path_to_error::deserialize(&value).map(SilhouetteParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(SilhouetteParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

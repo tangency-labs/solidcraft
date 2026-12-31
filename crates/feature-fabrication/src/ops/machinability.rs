@@ -9,8 +9,7 @@
 use crate::Result;
 use crate::machinability as k;
 use cad_values::Vec3;
-use solidcraft_kernel::api::record::brep::Brep;
-use solidcraft_kernel::query::Query;
+use solidcraft_kernel::Body;
 
 pub use k::MAX_SETUPS;
 
@@ -117,7 +116,7 @@ pub struct Report {
     pub gaps: Vec<Gap>,
 }
 
-/// The rounds, sharp corners, undercuts, thin walls and gaps of `record` against `setups`
+/// The rounds, sharp corners, undercuts, thin walls and gaps of `body` against `setups`
 /// (directions the cutter comes from, each made a unit vector), with walls thinner than `min_wall`
 /// (mm) and gaps up to `max_gap` (mm) reported. Each face is read as its label says: where a
 /// face's NURBS form turns its normal against its label's, the side its shell uses is turned with
@@ -125,12 +124,12 @@ pub struct Report {
 /// form and may run against the label) and is left out.
 ///
 /// # Errors
-/// The kernel's refusal ([`crate::machinability::analyse`]): no setups or more than
+/// The kernel's refusal ([`crate::machinability::analyse_body`]): no setups or more than
 /// [`MAX_SETUPS`], a setup with no direction, a wall or gap limit outside 0…10⁶ mm, or a body of
 /// more than 20000 faces.
-pub fn analyse(record: &Brep, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
+pub fn analyse(body: &Body, setups: &[[f64; 3]], min_wall: f64, max_gap: f64) -> Result<Report> {
     let directions: Vec<Vec3> = setups.iter().map(|s| Vec3::from(*s)).collect();
-    let found = k::analyse(&Query::new(record), &directions, min_wall, max_gap)?;
+    let found = k::analyse_body(body, &directions, min_wall, max_gap)?;
     Ok(Report {
         setups: found.setups.iter().map(|d| <[f64; 3]>::from(*d)).collect(),
         shadows: found.shadows,

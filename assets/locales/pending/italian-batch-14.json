@@ -285,7 +285,7 @@
     "ai.prefs.allowed_folders_add": "Aggiungi cartella…",
     "ai.prefs.allowed_folders_clear": "Cancella tutto",
     "ai.prefs.allowed_folders_none": "Nessuna cartella aggiuntiva.",
-    "ai.prefs.allowed_folders_note": "Cartelle aggiuntive in cui l'Assistente può aprire, salvare e leggere progetti collegati (oltre alla cartella del progetto aperto). Riconnettiti o avvia una nuova chat perché gli strumenti lato CLI vedano le modifiche.",
+    "ai.prefs.allowed_folders_note": "Cartelle in cui un modello usato tramite un'API può aprire e salvare progetti e leggere progetti collegati, oltre alla cartella del progetto aperto. Gli agenti installati su questo computer possono aprire e salvare progetti in tutte le cartelle a cui hai accesso; le cartelle elencate qui sono anche quelle che Claude Code può leggere con i propri strumenti.",
     "ai.prefs.allowed_folders_remove": "Rimuovi cartella",
     "ai.prefs.control_failed": "Impossibile avviare il canale di controllo: {error}",
     "ai.prefs.control_from_launch": "Avviato con --control sulla porta {port} per questa esecuzione. Le modifiche qui hanno effetto al prossimo avvio di SolidCraft senza --control.",

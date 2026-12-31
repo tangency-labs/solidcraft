@@ -230,8 +230,10 @@ pub struct MixedDefinition {
 /// crossing a same-convexity vertical cylinder of radius `r` (concave pocket corner or convex
 /// outer corner) between walls square to the base plane: two planes, or a plane and a
 /// circular cylinder. The four actual supports (`base`, `cylinder`, `walls`) determine
-/// the exact rational patch (bound 0). Two planes retain the original `3 x 3`
-/// biquadratic construction; a cylindrical wall uses its own exact offsets.
+/// the exact rational patch (bound 0). Between two planes it is the surface the ball of
+/// radius `r` rolls out, of degree `(2, 8)` ([`TightCornerSpec::ball_patch_from_points`]);
+/// bodies saved before #42251 hold the `3 x 3` biquadratic patch with the same sides
+/// ([`TightCornerSpec::patch_from_points`]). A cylindrical wall uses its own exact offsets.
 #[derive(Debug, Clone)]
 pub struct TightCornerDefinition {
     /// The base plane face (floor / top plane `F`).
@@ -280,8 +282,8 @@ impl TightCornerDefinition {
     /// Re-certifies `net` against the four actual support surfaces (`base`, `cylinder`, `walls`):
     /// re-derives their exact offset geometry and rational patch, verifies agreement
     /// with the stored frame, and proves `net` matches the construction within
-    /// `self.tol`. The two-plane branch retains its original intersection and
-    /// biquadratic patch arithmetic. As an exact corner kind, returns `Ok(0.0)`.
+    /// `self.tol` (between two planes the ball's surface, or an older body's biquadratic).
+    /// As an exact corner kind, returns `Ok(0.0)`.
     fn recertify(&self, k: &Kernel, net: &Surface) -> Result<f64> {
         let geometry = TightCornerSpec::derive_support_geometry(
             k,
@@ -311,23 +313,35 @@ impl TightCornerDefinition {
                 "a tight corner's stored spec disagrees with its support faces",
             ));
         }
-        let (patch, mismatch) = match geometry {
+        let form = form_of(k, net)?;
+        let is_net =
+            |patch: &BSplineSurface| net_distance(patch, &form).is_some_and(|d| d <= self.tol);
+        match geometry {
             TightCornerSupports::Planar {
                 spec,
                 sharp_corner,
                 apex,
-            } => (
-                spec.patch_from_points(false, sharp_corner, apex)?,
-                "a tight corner's net is not its exact biquadratic patch",
-            ),
-            TightCornerSupports::Cylindrical(offsets) => (
-                offsets.smooth_patch(false)?,
-                "a tight corner's net is not its exact cylindrical-wall patch",
-            ),
-        };
-        match net_distance(&patch, &form_of(k, net)?) {
-            Some(d) if d <= self.tol => Ok(0.0),
-            _ => Err(refuse(mismatch)),
+            } => {
+                // the ball's own surface; a body saved before it (#42251), or a corner between
+                // walls too close to parallel for it, holds the biquadratic patch
+                let ball = spec.ball_patch_from_points(false, sharp_corner, apex)?;
+                if ball.as_ref().is_some_and(is_net)
+                    || is_net(&spec.patch_from_points(false, sharp_corner, apex)?)
+                {
+                    return Ok(0.0);
+                }
+                Err(refuse(
+                    "a tight corner's net is neither the ball's surface nor its biquadratic patch",
+                ))
+            }
+            TightCornerSupports::Cylindrical(offsets) => {
+                if is_net(&offsets.smooth_patch(false)?) {
+                    return Ok(0.0);
+                }
+                Err(refuse(
+                    "a tight corner's net is not its exact cylindrical-wall patch",
+                ))
+            }
         }
     }
 }
