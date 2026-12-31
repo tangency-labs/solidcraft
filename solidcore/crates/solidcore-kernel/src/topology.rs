@@ -907,7 +907,8 @@ pub struct Brep {
     trim_cover_raises: Stamped<TrimCoverRaises>,
     /// (not upstream) The edges, edge uses and faces written since an edit last left no
     /// geometry owned under its identities ([`Brep::mark_geometry_writes`]). A copy starts
-    /// without one.
+    /// without one. A classification snapshot logs its vertex/face gap
+    /// writes here too ([`Brep::mark_gap_writes`]).
     geometry_writes: Stamped<GeometryWriteLog>,
     /// (not upstream) Faces whose skeleton caches (`Face::loops` and every member
     /// `Loop::{face, edges}`) are verified equal to their authoritative use-arena derivation
@@ -937,11 +938,16 @@ impl core::fmt::Debug for FaceCacheSyncTracker {
     }
 }
 
-/// [`Brep::mark_geometry_writes`]' log, if marked. Its `Debug` shows nothing of it: no
-/// result reads it, and a B-rep printed whole prints the same with or without one. Boxed, so
-/// a `Brep` grows by one pointer, not by the log.
+/// The write logs of a B-rep, each kept only once marked. No result reads them, and `Debug`
+/// shows nothing of them: a B-rep printed whole prints the same with or without one. Boxed,
+/// so a `Brep` grows by two pointers, not by the logs.
 #[derive(Default)]
-pub(crate) struct GeometryWriteLog(Option<Box<GeometryWrites>>);
+pub(crate) struct GeometryWriteLog {
+    /// [`Brep::mark_geometry_writes`]' log.
+    geometry: Option<Box<GeometryWrites>>,
+    /// [`Brep::mark_gap_writes`]' log.
+    vertex_face_gaps: Option<Box<WriteLog<VertexuseId>>>,
+}
 
 impl core::fmt::Debug for GeometryWriteLog {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1159,6 +1165,44 @@ pub(crate) struct FaceTopologyStamps {
     edge_and_vertex_uses: u64,
     vertices: u64,
     edges: u64,
+}
+
+/// Where a classification snapshot stood at [`Brep::mark_gap_writes`]: the writes of every
+/// arena a lazy face query could edit besides the logged vertex/face gaps, and of the body's
+/// tolerance. Not a [`FaceTopologyStamps`]: that leaves out a gap filled into an empty cache,
+/// and an edge/face gap filled on the snapshot has to reach the B-rep.
+#[derive(Debug)]
+pub(crate) struct GapMark {
+    origin: Origin,
+    faceuses: u64,
+    loopuses: u64,
+    edgeuses: u64,
+    vertices: u64,
+    edges: u64,
+    shells: u64,
+    loops: u64,
+    regions: u64,
+    tolerance: u64,
+}
+
+impl GapMark {
+    /// Whether nothing but vertex uses and faces was written since the mark.
+    ///
+    /// `faces` cannot be compared: the gap queries clear and restore a face surface's owner
+    /// (`query::face::p2`'s `clear_surface_owner` scopes), which writes the face and leaves it
+    /// as it was. A face query must not leave any other edit on a face of its snapshot.
+    fn matches_besides_gaps(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+            && b.faceuses.writes() == self.faceuses
+            && b.loopuses.writes() == self.loopuses
+            && b.edgeuses.writes() == self.edgeuses
+            && b.vertices.writes() == self.vertices
+            && b.edges.writes() == self.edges
+            && b.shells.writes() == self.shells
+            && b.loops.writes() == self.loops
+            && b.regions.writes() == self.regions
+            && b.tolerance.writes() == self.tolerance
+    }
 }
 
 impl FaceTopologyStamps {
@@ -2213,6 +2257,54 @@ impl Brep {
             .ok_or_else(|| not_found("topology::Brep::edgeuse_mut", id))
     }
 
+    /// Starts logging the vertex/face gaps written from now on, for one classification on this
+    /// classification snapshot ([`Brep::gaps_written`]).
+    pub(crate) fn mark_gap_writes(&mut self) -> GapMark {
+        self.geometry_writes.vertex_face_gaps =
+            Some(Box::new(WriteLog::new(self.vertexuses.stamp())));
+        GapMark {
+            origin: self.faces.origin().clone(),
+            faceuses: self.faceuses.writes(),
+            loopuses: self.loopuses.writes(),
+            edgeuses: self.edgeuses.writes(),
+            vertices: self.vertices.writes(),
+            edges: self.edges.writes(),
+            shells: self.shells.writes(),
+            loops: self.loops.writes(),
+            regions: self.regions.writes(),
+            tolerance: self.tolerance.writes(),
+        }
+    }
+
+    /// Mutable access to the cached vertex/face gap of the vertex use `id`, logged after
+    /// [`Brep::mark_gap_writes`].
+    fn vertex_face_gap_mut(&mut self, id: VertexuseId) -> Result<&mut VertexFaceGap> {
+        self.note_vertex_face_gap_write(id);
+        Ok(&mut self.vertexuse_mut(id)?.vertex_face_gap)
+    }
+
+    /// Logs one mutable access of the vertex use arena that reaches the vertex/face gap of `id`
+    /// at most.
+    fn note_vertex_face_gap_write(&mut self, id: VertexuseId) {
+        let slots = self.vertexuses.slot_count();
+        if let Some(log) = self.geometry_writes.vertex_face_gaps.as_mut() {
+            log.note(id, slots);
+        }
+    }
+
+    /// The vertex uses whose vertex/face gap was written since `mark`, or `None` when that is
+    /// not all that was written (a trim, an edge/face gap, a tolerance, or a vertex use the log
+    /// did not see): the caller then has to compare the whole snapshot.
+    pub(crate) fn gaps_written(&self, mark: &GapMark) -> Option<Vec<VertexuseId>> {
+        if !mark.matches_besides_gaps(self) {
+            return None;
+        }
+        self.geometry_writes
+            .vertex_face_gaps
+            .as_ref()?
+            .written(&self.vertexuses.stamp())
+    }
+
     /// Stores the largest gap of edge use `id`'s edge to its face
     /// ([`Edgeuse::max_edge_face_gap`]; not upstream, #36542). The first one stored in an edge
     /// use is not a write for [`FaceTopologyStamps`].
@@ -2240,9 +2332,10 @@ impl Brep {
         gap: VertexFaceGap,
     ) -> Result<()> {
         if self.vertexuse(id)?.vertex_face_gap != VertexFaceGap::new() {
-            self.vertexuse_mut(id)?.vertex_face_gap = gap;
+            *self.vertex_face_gap_mut(id)? = gap;
             return Ok(());
         }
+        self.note_vertex_face_gap_write(id);
         self.vertexuses
             .fill()
             .get_mut(id, undo::log(&mut self.undo, |u| &mut u.vertexuses))
@@ -2533,7 +2626,7 @@ impl Brep {
             edgeuses: WriteLog::new(self.edgeuses.stamp()),
             faces: WriteLog::new(self.faces.stamp()),
         };
-        *self.geometry_writes = GeometryWriteLog(Some(Box::new(writes)));
+        self.geometry_writes.geometry = Some(Box::new(writes));
     }
 
     /// The edges, edge uses and faces written since [`Brep::mark_geometry_writes`] for
@@ -2542,7 +2635,7 @@ impl Brep {
     pub(crate) fn geometry_written(&self, serial: u64) -> Option<GeometryWritten> {
         let log = self
             .geometry_writes
-            .0
+            .geometry
             .as_ref()
             .filter(|w| w.serial == serial)?;
         Some(GeometryWritten {
@@ -2555,7 +2648,7 @@ impl Brep {
     /// Logs one mutable access of the edge arena, which reaches edge `id` at most.
     fn note_edge_write(&mut self, id: EdgeId) {
         let slots = self.edges.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.edges.note(id, slots);
         }
     }
@@ -2563,7 +2656,7 @@ impl Brep {
     /// Logs one mutable access of the edge use arena, which reaches edge use `id` at most.
     fn note_edgeuse_write(&mut self, id: EdgeuseId) {
         let slots = self.edgeuses.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.edgeuses.note(id, slots);
         }
     }
@@ -2571,7 +2664,7 @@ impl Brep {
     /// Logs one mutable access of the face arena, which reaches face `id` at most.
     fn note_face_write(&mut self, id: FaceId) {
         let slots = self.faces.slot_count();
-        if let Some(log) = self.geometry_writes.0.as_mut() {
+        if let Some(log) = self.geometry_writes.geometry.as_mut() {
             log.faces.note(id, slots);
         }
     }

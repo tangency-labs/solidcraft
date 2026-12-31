@@ -76,6 +76,7 @@ fn schemas_and_the_key_check_agree() {
             "effort",
             "exact_brep",
             "expand_linked",
+            "face_ids",
             "flat_faces",
             "floating_base",
             "follower_margin",

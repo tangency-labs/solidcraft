@@ -171,10 +171,11 @@ pub(crate) struct Centre {
 /// Centre-to-centre (axis to axis, axis to plane, line or point) between two items, when one
 /// of them is round. `None` for pairs without a round item and where an axis meets the other
 /// item at an angle that gives no single distance (a cylinder crossing a plane).
-pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+/// Only a picked datum axis runs past the ends of its representative line segment.
+pub(crate) fn centre_for_picks(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     match (a, b) {
-        (Shape::Round { .. }, _) => from_round(a, b),
-        (_, Shape::Round { .. }) => from_round(b, a).map(|c| Centre {
+        (Shape::Round { .. }, _) => from_round(a, b, line_is_axis),
+        (_, Shape::Round { .. }) => from_round(b, a, line_is_axis).map(|c| Centre {
             distance: c.distance,
             from: c.to,
             to: c.from,
@@ -185,7 +186,7 @@ pub(crate) fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
     }
 }
 
-fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
+fn from_round(a: &Shape, b: &Shape, line_is_axis: bool) -> Option<Centre> {
     let Shape::Round { center: ca, axis: na, radius: ra, planar: pa, lo: loa, hi: hia, .. } = *a else { return None };
     let full_a = a.full();
     let round_a = Round { center: ca, axis: na.vec(), radius: ra, lo: loa, hi: hia };
@@ -237,7 +238,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 };
                 Centre { distance: ca.dist(to), from: ca, to, min, max }
             } else {
-                let (p, q) = line_line(ca, na, la, dir);
+                let (p, q) = if line_is_axis { line_line(ca, na, la, dir) } else { cad_geom::axis_geom::closest_axis_segment(ca, na, la, lb)? };
                 let d = p.dist(q);
                 // The edge ends: only a point of it counts.
                 let on_edge = q.dist_to_segment(la, lb) <= 1e-9;
@@ -332,8 +333,14 @@ pub(crate) fn slot_outline(
 
 /// A slot cut or boss on a solid, found from one of its half-cylinder ends: another half
 /// cylinder of the same radius on a parallel axis, bulging the other way, and two planes along
-/// the slot `r` either side of its centre line. `faces` gives each face's surface and points.
-pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(solidcraft_kernel::FaceSurface, Vec<Vec3>)]) -> Option<Slot> {
+/// the slot `r` either side of its centre line. `faces` gives each face's index and surface, and
+/// `border` points on the exact edges around a face, read only for a possible other end.
+pub(crate) fn slot_from_faces(
+    picked: &Shape,
+    picked_pts: &[Vec3],
+    faces: &[(usize, solidcraft_kernel::FaceSurface)],
+    border: impl Fn(usize) -> Vec<Vec3>,
+) -> Option<Slot> {
     use solidcraft_kernel::FaceSurface;
     let Shape::Round { center, axis, radius, angle, planar: false, .. } = *picked else { return None };
     if (angle - PI).abs() > 0.3 {
@@ -341,32 +348,33 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
     }
     let tol = 1e-6 * (1.0 + radius) * 100.0;
     let out_a = bulge(center, axis, picked_pts)?;
-    for (s, pts) in faces {
+    for (face, s) in faces {
         let FaceSurface::Cylinder { origin, axis: ax, radius: r } = *s else { continue };
         if (r - radius).abs() > tol || !parallel(ax, axis) {
             continue;
         }
-        let Some(Shape::Round { center: cb, angle: ab, .. }) = cylinder(origin, ax, r, pts) else { continue };
+        let pts = border(*face);
+        let Some(Shape::Round { center: cb, angle: ab, .. }) = cylinder(origin, ax, r, &pts) else { continue };
         let w = cb - center;
         let off = w - axis * w.dot(axis);
         let Some(along) = off.normalized() else { continue };
         if (ab - PI).abs() > 0.3 || off.len() <= tol {
             continue;
         }
-        let Some(out_b) = bulge(cb, axis, pts) else { continue };
+        let Some(out_b) = bulge(cb, axis, &pts) else { continue };
         // Each end bulges away from the other.
         if out_a.dot(along) > -0.5 || out_b.dot(along) < 0.5 {
             continue;
         }
         let across = axis.cross(along);
-        let sides = faces.iter().filter(|(fs, _)| match *fs {
+        let sides = faces.iter().filter(|(_, fs)| match *fs {
             FaceSurface::Plane { normal, point } => {
                 parallel(normal, across) && ((point - center).dot(across).abs() - radius).abs() <= tol.max(radius * 1e-4)
             }
             _ => false,
         });
         let (mut pos, mut neg) = (false, false);
-        for (fs, _) in sides {
+        for (_, fs) in sides {
             if let FaceSurface::Plane { point, .. } = fs {
                 if (*point - center).dot(across) > 0.0 { pos = true } else { neg = true }
             }
@@ -384,6 +392,10 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use cad_values::Vec2;
+
+    fn centre(a: &Shape, b: &Shape) -> Option<Centre> {
+        centre_for_picks(a, b, false)
+    }
 
     fn circle(c: Vec3, r: f64) -> Shape {
         Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }
@@ -463,10 +475,12 @@ mod tests {
         assert!((c.distance - 15.0).abs() < 1e-12);
         assert!((c.min.unwrap().distance() - 12.5).abs() < 1e-12);
         assert!(c.from.dist(Vec3::new(10.0, 15.0, 10.0)) < 1e-12 && c.to.dist(Vec3::new(10.0, 0.0, 10.0)) < 1e-12);
-        // An edge that ends before the point nearest the axis is left to its own points.
+        // An edge that ends 0.1 before the point nearest the axis is measured from its end.
         let short = Shape::Line { a: Vec3::new(0.0, 0.0, 10.0), b: Vec3::new(9.9, 0.0, 10.0) };
         let c = centre(&cyl, &short).unwrap();
-        assert!((c.distance - 15.0).abs() < 1e-12 && c.min.is_none());
+        let want = 15_f64.det_hypot(0.1);
+        assert!((c.distance - want).abs() < 1e-12 && (c.min.unwrap().distance() - (want - 2.5)).abs() < 1e-12);
+        assert!(c.to.dist(Vec3::new(9.9, 0.0, 10.0)) < 1e-12);
     }
 
     #[test]

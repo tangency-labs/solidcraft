@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 pub enum Mode {
     /// Every change to the design, file and destructive action asks first.
     Ask,
-    /// Modelling commands run; files and destructive actions still ask (the default).
+    /// Modelling commands run; throwing away the user's own work still asks, and so do the file
+    /// actions of a model behind an API (`gate::Reach`). The default.
     #[default]
     Edits,
-    /// Nothing asks (crash reports and the folder limits still hold).
+    /// Nothing asks but a plugin run by a model behind an API (crash reports, and that model's folder
+    /// limits, still hold).
     All,
 }
 
