@@ -545,3 +545,40 @@ fn a_new_first_name_goes_to_the_first_pin_left() {
         assert_eq!(at(&mut s), are(&want));
     }
 }
+
+/// With the first pin lost, the pins left keep their names, their material and the step on one of them
+/// when the edit window takes one out, swaps them or adds one, without a new name.
+#[test]
+fn pins_picked_in_another_order_keep_their_names_while_one_is_missing() {
+    for picks in [vec![40], vec![40, 20], vec![20, 40], vec![40, 20, 60]] {
+        let mut s = Session::default();
+        let profiles = three_circles(&mut s);
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new", "body_name": "Pin", "name": "Pins"}),
+        );
+        run(&mut s, "material.assign", json!({"bodies": ["Pin (2)"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Pin (3)"], "material": "Brass"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Pin (3)"], "translate": [0, 0, 7], "name": "Lift"}));
+        run(&mut s, "sketch.delete", json!({"sketch": "Layout", "entities": ["a"]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 5, "id": "d", "sketch": "Layout"}));
+        assert_eq!(at(&mut s), are(&[("Pin (2)", 15.0), ("Pin (3)", 35.0)]));
+        let profiles: Vec<Value> = picks.iter().map(|x| json!({"point": [x, 0]})).collect();
+        let params = json!({"sketch": "Layout", "profiles": profiles, "distance": 10, "operation": "new"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Pins", "command": "solid.extrude", "params": params}));
+        let bodies = at(&mut s);
+        assert_eq!(bodies.len(), picks.len(), "{picks:?}: {bodies:?}");
+        for (name, x) in &bodies {
+            let low = s.model.state().body(name).unwrap().body.exact_bounds().unwrap().min.z;
+            let material = s.doc.body_material(name);
+            match *x {
+                15.0 => assert_eq!((name.as_str(), material.as_str(), low > 6.9), ("Pin (2)", "Steel", false), "{picks:?}"),
+                35.0 => assert_eq!((name.as_str(), material.as_str(), low > 6.9), ("Pin (3)", "Brass", true), "{picks:?}"),
+                // The new pin has a name none of the others had.
+                _ => assert!(!["Pin", "Pin (2)", "Pin (3)"].contains(&name.as_str()), "{picks:?}: {name}"),
+            }
+        }
+        assert_eq!(failing(&s), [], "{picks:?}");
+    }
+}

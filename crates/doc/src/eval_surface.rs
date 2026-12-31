@@ -340,11 +340,10 @@ pub(super) fn eval(
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            // Each fill has the name slot of its pick (#42077).
-            let picked = crate::pick_slots::of_profiles(st, f, made.len());
-            // A patch keeps its own tangent corners where the slots put the patches in another order.
+            // Each fill has the name slot of its pick (#42077), and takes its tangent corners along.
             tangent_corners.resize(made.len(), 0);
             let made: Vec<_> = made.into_iter().zip(tangent_corners).collect();
+            let picked = crate::pick_slots::of_profiles(st, f, made.len());
             let (made, slots) = match &picked {
                 Some(picked) => picked.sorted(made),
                 None => (made, Vec::new()),

@@ -6711,8 +6711,12 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
     if made.is_empty() {
         made = old.body_names.iter().filter(|n| !n.trim().is_empty()).cloned().collect();
     }
+    // The names stored for the bodies there are, without those of picks that make none (#42077).
+    let slots = old.body_name_slots_left_out(made.len(), &names_and_empty_slots(s, old.id).1);
+    let of_made = |names: &[String]| -> Vec<String> { slots.iter().map(|slot| names.get(*slot).cloned().unwrap_or_default()).collect() };
+    let (had, had_asked) = (of_made(&old.body_names), of_made(&old.requested_body_names));
     let picked = picked_profiles(before, &old.kind, &new.kind).filter(|(was, now)| {
-        let stored = old.body_names.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
+        let stored = had.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
         stored && made.len() == was.len() && built.is_none_or(|built| built == now.len())
     });
     let Some((was, now)) = picked else {
@@ -6742,9 +6746,9 @@ fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feat
         taken.insert(name.clone());
         name
     };
-    let names = places.iter().map(|place| place.and_then(|at| old.body_names.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
-    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| old.requested_body_names.get(at)).cloned().unwrap_or_default()).collect();
-    let gone = old.body_names.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
+    let names = places.iter().map(|place| place.and_then(|at| had.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
+    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| had_asked.get(at)).cloned().unwrap_or_default()).collect();
+    let gone = had.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
     NamesByProfile::Move { names, requests: Feature::requests(&asked), gone: gone.collect() }
 }
 
@@ -6837,6 +6841,7 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection follows a renamed body, and goes back when the edit is refused: the session
     // puts back the rest.
     let selection = s.selection.clone();
+    // The names the edit was made with, before the bodies are renamed.
     let named = feature_id(s, p.get("feature"), "timeline.redefine").ok().and_then(|id| s.doc.feature(id).cloned());
     let done = rename_the_bodies_first(s, p).and_then(|told| Ok((told, redefine(s, p, named.as_ref())?)));
     let (NotFollowed { left, reused }, mut reply) = done.inspect_err(|_| s.selection = selection)?;
@@ -6853,7 +6858,7 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
-/// `named` is the feature from before its bodies were renamed for the edit ([`rename_the_bodies_first`]).
+/// `named` is the feature before its bodies were renamed for the edit, `None` where none were.
 fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -8187,10 +8192,12 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         {
             slot.keep_pattern_names_with_sources(old_bodies);
         }
-        if old.names_by_pick {
+        if matches!(by_profile, NamesByProfile::Move { .. }) {
+            // The names are those of the bodies there are, one after another.
+            slot.names_by_pick = false;
+        } else if old.names_by_pick {
             let given = params.get("body_name").is_some() || params.get("body_names").is_some();
             let (made, left_out) = names_and_empty_slots(s, id);
-            // The names given are told from the ones the bodies had, not from those they were just renamed to.
             slot.close_empty_pick_slots(named.unwrap_or(&old), &made, &left_out, given);
         }
         slot.edge_refs = new.edge_refs;
