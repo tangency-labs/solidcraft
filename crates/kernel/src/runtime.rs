@@ -203,6 +203,38 @@ mod tests {
         assert_eq!(used, [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Sketch]);
     }
 
+    /// A box built on a helper thread is marked on the thread that shared the work out. Each of the two
+    /// items waits for the other to start, so one of them is on a helper thread, and only that one builds.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_box_built_on_a_helper_thread_is_marked_on_the_calling_thread() {
+        use crate::result_versions::{Family, take_used};
+        use cad_values::Vec3;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+        if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+            return;
+        }
+        let _ = take_used();
+        let caller = std::thread::current().id();
+        let started = AtomicUsize::new(0);
+        let built = map_on_threads(&[0, 1], 2, |_| {
+            started.fetch_add(1, Ordering::SeqCst);
+            let since = Instant::now();
+            while started.load(Ordering::SeqCst) < 2 {
+                assert!(since.elapsed() < Duration::from_secs(30), "the other item never started");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let helper = std::thread::current().id() != caller;
+            if helper {
+                crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+            }
+            helper
+        });
+        assert_eq!(built.iter().filter(|b| **b == Some(true)).count(), 1, "one item on a helper thread: {built:?}");
+        assert!(take_used().has(Family::Make), "the box's mark is lost with the helper thread");
+    }
+
     /// Cancelling `either` stops it and the token it was made from, never the other one; a
     /// counting token turns cancelled at its `n`-th poll.
     #[test]
