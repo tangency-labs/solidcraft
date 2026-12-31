@@ -201,11 +201,16 @@ struct Span {
     row: Vec<Corner>,
 }
 
+/// Whether triangles are made between two neighbouring lines.
+fn joined(left: &Line, right: &Line) -> bool {
+    !right.apart && left.spans.len() == right.spans.len()
+}
+
 /// The spans that lie side by side on two neighbouring lines.
 fn columns(lines: &[Line]) -> impl Iterator<Item = (&Span, &Span)> {
     let pairs = lines.iter().zip(lines.iter().skip(1));
     pairs
-        .filter(|(left, right)| !right.apart && left.spans.len() == right.spans.len())
+        .filter(|(left, right)| joined(left, right))
         .flat_map(|(left, right)| left.spans.iter().zip(&right.spans))
 }
 
@@ -383,9 +388,8 @@ impl<'a> Surface<'a> {
             } else {
                 right.apart = !beside(left, &right, flat.chord);
             }
-            let spans = right.spans.len();
-            if spans == left.spans.len() {
-                found = found.saturating_add(spans);
+            if joined(left, &right) {
+                found = found.saturating_add(right.spans.len());
             }
             // Each column gives two triangles at least.
             if found.saturating_mul(2) > self.most {
@@ -404,12 +408,14 @@ impl<'a> Surface<'a> {
         flat: &Flat,
         poll: &mut Poll<'_>,
     ) -> Result<(Vec<Line>, usize), End> {
-        let sides: Vec<usize> = lines.iter().map(|line| line.spans.len()).collect();
-        for (i, line) in lines.iter_mut().enumerate() {
-            // A line unlike both its neighbours is in no column, and need not be read finer.
-            let beside = [i.checked_sub(1), i.checked_add(1)];
-            let alike = |j: Option<usize>| j.and_then(|j| sides.get(j)) == sides.get(i);
-            if !beside.into_iter().any(alike) {
+        // A line joined to neither of its neighbours is in no column. It need not be flat, and read
+        // finer it would hold corners that nothing bounds.
+        let pairs = lines.iter().zip(lines.iter().skip(1));
+        let pairs: Vec<bool> = pairs.map(|(left, right)| joined(left, right)).collect();
+        let before = std::iter::once(false).chain(pairs.iter().copied());
+        let after = pairs.iter().copied().chain(std::iter::once(false));
+        for (line, (before, after)) in lines.iter_mut().zip(before.zip(after)) {
+            if !(before || after) {
                 line.spans.clear();
             }
         }
@@ -1075,6 +1081,26 @@ mod tests {
         // places more; 8 steps would be 128 triangles.
         let (got, used) = noisy(0.0);
         assert!(got.is_none() && used <= first + 8 * 6 + 9 * 4, "{used}");
+    }
+
+    /// Lines that stay too far apart to be joined make no triangle, however many there are, so they
+    /// need not be read finer.
+    #[test]
+    fn lines_that_are_all_apart_are_read_once() {
+        for most in [100_000, 40_000] {
+            let mut face = square(|_| Some(vec![[0.0, 10.0]]));
+            // Each line lies at a height of its own, up to 1,000,000, and its normals are noise.
+            face.surface = Box::new(|x, y| {
+                let (s, c) = det::sin_cos(y * y * 9876.54);
+                let height = 1e6 * det::sin(x * x * 12_345.678);
+                (v(x, y, height), v(s, c, 0.0), 1.0)
+            });
+            let (got, used) = at_most(face, most);
+            // The places for the scale, and of each line its spans and 5 places. The two lines on
+            // the ends ask for their spans twice.
+            assert_eq!(got, Some(0), "{most}");
+            assert!(used <= 9 + 32_769 * 6 + 2, "{used}");
+        }
     }
 
     #[test]
