@@ -95,7 +95,7 @@
 //!   part of this unit.
 
 use crate::error::topology::TopologyFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::attribute::AttributeStore;
 #[cfg(test)]
 use crate::geom::attribute::ObjectKey;
@@ -157,16 +157,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores an ordinary upstream status; unported dependencies, cancellation and
-/// unavailable face trims propagate.
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// Ignores the status of a topology call upstream ignores, letting
@@ -656,7 +646,7 @@ pub fn calc_vertex_face_gap(
         // keep equivalent vertexuses synchronized
         for &x in core::iter::once(&vu).chain(&siblings) {
             if b.vertexuse(x)?.vertex_face_gap != VertexFaceGap::new() {
-                b.vertexuse_mut(x)?.vertex_face_gap.reset();
+                b.vertex_face_gap_mut(x)?.reset();
             }
         }
     }
