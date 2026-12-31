@@ -266,7 +266,22 @@ pub(crate) fn remove_partition_contacts(
             for &e in &contacts {
                 let faces = solidcore::topology::edge::faces(b, e, None)?;
                 let keep = keep_face.filter(|f| faces.contains(f));
+                // The imprint gave each piece its own part of the one surface's domain. The face
+                // that is left needs both: a trim rebuilt on it over one piece's part ends
+                // where that piece did.
+                let mut domain: Option<Extent2d> = None;
+                for &f in &faces {
+                    let piece = b.face(f)?.uv_domain;
+                    domain = Some(domain.map_or(piece, |d| d.union(&piece)));
+                }
                 delete_edge(k, b, &mut DeleteEnv::from_notify(scope.env), e, keep)?;
+                if let Some(domain) = domain {
+                    for &f in &faces {
+                        if b.face(f).is_ok() {
+                            face_p2::set_uv_domain(b, f, &domain)?;
+                        }
+                    }
+                }
             }
             Ok(())
         })?;
