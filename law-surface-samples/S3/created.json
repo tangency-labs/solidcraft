@@ -1,0 +1,66 @@
+{
+  "bodies": [
+    {
+      "area_mm2": 8809.574886438566,
+      "bbox": {
+        "max": [
+          29.0,
+          29.0,
+          25.0
+        ],
+        "min": [
+          -29.0,
+          -29.0,
+          -25.0
+        ]
+      },
+      "center_of_mass": [
+        -5.561874576467557e-17,
+        -2.182072382500893e-16,
+        5.561874576467556e-17
+      ],
+      "closed": true,
+      "density_g_cm3": 1.29,
+      "edges": 12,
+      "face_types": {
+        "other": 6
+      },
+      "faces": 6,
+      "kernel": {
+        "edges": 12,
+        "faces": 6,
+        "shells": 1,
+        "vertices": 8
+      },
+      "mass_g": 85.40111983678268,
+      "material": "Default",
+      "measured_by": "smlib",
+      "name": "BodyS3",
+      "notes": [],
+      "vertices": 8,
+      "volume_mm3": 66202.41847812611
+    }
+  ],
+  "body_count": 1,
+  "total": {
+    "area_mm2": 8809.574886438566,
+    "bbox": {
+      "max": [
+        29.0,
+        29.0,
+        25.0
+      ],
+      "min": [
+        -29.0,
+        -29.0,
+        -25.0
+      ]
+    },
+    "edges": 12,
+    "faces": 6,
+    "mass_g": 85.40111983678268,
+    "open_bodies_skipped": 0,
+    "vertices": 8,
+    "volume_mm3": 66202.41847812611
+  }
+}

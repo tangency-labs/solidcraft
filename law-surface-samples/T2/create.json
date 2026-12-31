@@ -1,0 +1,26 @@
+{
+  "commands": [
+    {
+      "command": "solid.law_surface",
+      "params": {
+        "recipe": {
+          "major": 34,
+          "minor": 10,
+          "amplitude": 3.5,
+          "n": 5,
+          "m": 3,
+          "phase": 0.5235987755982988,
+          "family": "torus.v1"
+        },
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "name": "LawT2",
+        "body_name": "BodyT2",
+        "operation": "new"
+      }
+    }
+  ]
+}

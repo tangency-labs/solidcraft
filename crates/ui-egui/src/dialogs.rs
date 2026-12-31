@@ -30,6 +30,7 @@ pub(crate) mod attachment;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+mod law;
 mod pick_list;
 pub(crate) mod section;
 pub(crate) mod section_box;
@@ -97,6 +98,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "solid.cylinder", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.sphere", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.torus", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
+    ToolModifiers { tool: "solid.law_surface", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.cone", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.wedge", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "solid.coil", scopes: SELECT_ONLY, bindings: &[], audit: Audit::VerifiedNoOp },
@@ -126,8 +128,8 @@ pub(crate) fn body_name_slot(kind: &Kind) -> Option<bool> {
 
 /// The primitives whose cut can keep the material it removes (#29393): every one with an
 /// operation.
-pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 7] =
-    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"];
+pub(crate) const KEEP_REMOVED_PRIMITIVES: [&str; 8] =
+    ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.law_surface", "solid.cone", "solid.wedge", "solid.coil"];
 
 /// Whether the window's feature cuts with an operation that can keep the material it removes
 /// (#29393): an Extrude, Revolve, Loft, Sweep, Pipe, Thicken or solid primitive set to Cut.
@@ -2215,6 +2217,16 @@ impl Dialog {
                     refs: Default::default(),
                 },
                 crate::primitive_placement::inputs("solid.sphere"),
+            ),
+            "solid.law_surface" => Dialog::new(
+                Kind::Primitive {
+                    cmd: "solid.law_surface",
+                    fields: law::initial(0),
+                    operation: 0,
+                    at: None,
+                    refs: Default::default(),
+                },
+                crate::primitive_placement::inputs("solid.law_surface"),
             ),
             "solid.torus" => Dialog::new(
                 Kind::Primitive {
@@ -5968,6 +5980,7 @@ fn title(k: &Kind) -> &'static str {
             "solid.box" => "BOX",
             "solid.cylinder" => "CYLINDER",
             "solid.sphere" => "SPHERE",
+            "solid.law_surface" => "cmd.solid.law_surface",
             "solid.coil" => "COIL",
             "solid.cone" => "CONE",
             "solid.wedge" => "ui.wedge_title",
@@ -14754,8 +14767,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let mut p = serde_json::Map::new();
-            for (k, v) in fields {
-                p.insert((*k).into(), json!(v));
+            if *cmd == "solid.law_surface" {
+                law::parameters(fields, &mut p);
+            } else {
+                for (k, v) in fields {
+                    p.insert((*k).into(), json!(v));
+                }
             }
             if *cmd == "solid.coil" {
                 let (sketch, selected_profiles) = profiles();
@@ -17875,6 +17892,18 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d.kind = Kind::Primitive {
                 cmd: "solid.sphere",
                 fields: vec![round_size(s, radius)],
+                operation: op_index(operation),
+                at: None,
+                refs: Default::default(),
+            };
+            d.extra.insert("center".into(), pt_expr(center));
+            d
+        }
+        FeatureKind::LawSurface { center, recipe, spans, operation } => {
+            let mut d = start("solid.law_surface")?;
+            d.kind = Kind::Primitive {
+                cmd: "solid.law_surface",
+                fields: law::fields(*recipe, *spans),
                 operation: op_index(operation),
                 at: None,
                 refs: Default::default(),

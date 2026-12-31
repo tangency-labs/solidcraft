@@ -21,11 +21,13 @@ cargo +1.100.1 test --manifest-path solidcore/Cargo.toml --locked -p cad-geom --
 cargo +1.100.1 test --manifest-path solidcore/Cargo.toml --locked --release -p cad-geom --test law -- --nocapture
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_INCREMENTAL = '0'
-cargo +1.100.1 build --locked -p solidcraft-kernel-solidcore --example compiled_law --example law_operations
+cargo +1.100.1 build --locked -p solidcraft-kernel-solidcore --example compiled_law --example law_operations --example law_queries
 $exe = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/compiled_law.exe'
 py -B examples/compiled-laws/exchange.py $exe ../law-results
 $ops = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/law_operations.exe'
 py -B examples/compiled-laws/probes.py $ops ../law-results
+$queries = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/law_queries.exe'
+py -B examples/compiled-laws/queries.py $queries ../law-queries
 ```
 
 Use `--case T1` with exchange.py for a single case. Each process writes
@@ -68,6 +70,94 @@ The count controls resolution. No accuracy is implied for a custom recipe.
 ```powershell
 .\examples\compiled-laws\run-law-showcase.ps1 -Mode Prepare -OutputDirectory ..\law-commands
 ```
+
+## Build the application and Python client
+
+Run these commands at the repository root. They put the CLI, desktop,
+generated Python bindings and results outside the checkout. Use a fresh
+directory for each modelling run. The PowerShell examples use the pinned
+Rust version, the Python launcher and the SolidCore feature. The commands
+omit optional renderer assets and use one compiler job to limit memory use.
+
+```powershell
+$work = Join-Path (Resolve-Path ..) 'law-local'
+$env:CARGO_TARGET_DIR = Join-Path $work 'app'
+$env:CARGO_BUILD_JOBS = '1'
+$env:CARGO_INCREMENTAL = '0'
+$env:CARGO_PROFILE_DEV_DEBUG = '0'
+$env:CARGO_PROFILE_DEV_OPT_LEVEL = '0'
+$profileArgs = @('--config','profile.dev.package."*".opt-level=0')
+$bin = Join-Path $env:CARGO_TARGET_DIR 'debug'
+$cli = Join-Path $bin 'solidcraft-cli.exe'
+$env:SOLIDCRAFT_CLI = $cli
+$env:SOLIDCRAFT_NO_DOWNLOAD = '1'
+cargo +1.100.1 build --locked -p solidcraft-cli --bin solidcraft-cli --no-default-features --features solidcore @profileArgs
+$env:PYTHONPATH = Join-Path $work 'client'
+New-Item -ItemType Directory -Path $env:PYTHONPATH -Force | Out-Null
+Copy-Item -LiteralPath python/src/solidcraft -Destination $env:PYTHONPATH -Recurse -Force
+cargo +1.100.1 run --locked -p xtask @profileArgs -- python --cli $cli --out "$env:PYTHONPATH/solidcraft/_generated"
+cargo +1.100.1 build --locked -p solidcraft --bin solidcraft --no-default-features --features solidcore @profileArgs
+```
+
+The headless run creates each model with a generated command and saves it.
+A new process reopens the design, measures it, performs an edit, undo and
+redo, checks a failed edit and exports the restored shape at a 0.025 mm mesh
+chord setting. S1 also changes harmonic. The pair run uses both the typed API
+and the plain command ID. It saves the two-body showcase and reopens it.
+
+```powershell
+$out = Join-Path $work 'verified'
+.\examples\compiled-laws\run-law-showcase.ps1 -OutputDirectory $out
+.\examples\compiled-laws\run-law-showcase.ps1 -Mode Pair -OutputDirectory "$out/Showcase"
+py -B examples/compiled-laws/stress.py $cli "$work/stress"
+```
+
+Use `-Case S4` and a different output directory to build only the
+elevation-modulated sphere. The live launcher opens a new window and
+checks the PID of its control endpoint before modifying the design. In
+interactive mode the Python session is available as `d`.
+
+```powershell
+.\examples\compiled-laws\run-law-showcase.ps1 -Mode Live -BinaryDirectory $bin
+```
+
+## Verify and package a headless run
+
+Set `$ops` to the law_operations executable built in the first section.
+The independent control generator needs only cad-geom. It does not call
+either exchange reader. Check every command's exit status before packaging.
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path $work 'geometry'
+cargo +1.100.1 build --manifest-path solidcore/Cargo.toml --locked -p cad-geom --example law_reference
+$controls = Join-Path $env:CARGO_TARGET_DIR 'debug/examples/law_reference.exe'
+py -B examples/compiled-laws/verify.py $out $controls $ops
+py -B examples/compiled-laws/gallery.py $out
+py -B examples/compiled-laws/pack.py $out "$work/SolidCraft-law-surfaces.zip"
+```
+
+The readers in verify.py and check_iges.py accept the untrimmed bicubic
+subset produced here. They check knot sequences, weights and every control
+against the pre-sewing fit. For equal knots the surface displacement is
+bounded by the largest control displacement. This is a comparison of the
+parsed binary64 values. The adapter separately reopens the actual files,
+checking body count, face count, shell count, validity, warnings and volume.
+
+STL vertices are matched by exact coordinate equality. The 3MF reader
+requires millimetres and a single object with identity placement. Both
+readers check the link of each vertex and opposite edge uses. After those
+tests, radial.py checks that the closed mesh projects one-to-one onto the
+sphere or the torus of directions. It uses integer predicates on the
+binary or decimal coordinates of the file. This self-intersection check
+depends on the radial geometry of these examples. A general mesh can fail
+this test even when it is embedded. Error measurements pair points on the
+mesh with the analytic shape along those directions. They sample vertices,
+edge midpoints and triangle centroids. They do not certify the entire mesh.
+
+The pack includes an HTML gallery, measured data, a SHA-256 manifest and
+the files for all nine cases. It re-extracts the ZIP and checks every file.
+The separate print_iges.py comparison uses an independently tessellated
+IGES net. Keep its outputs separate from the application exports.
 
 ## Data and units
 

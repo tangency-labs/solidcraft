@@ -1,0 +1,20 @@
+{
+  "stl": {
+    "radial_degree": 1,
+    "positive_triangles": 17518,
+    "sampled": {
+      "vertex_mm": 7.103780659178938e-05,
+      "edge_midpoint_mm": 0.02516508169190601,
+      "centroid_mm": 0.027839142301896658
+    }
+  },
+  "3mf": {
+    "radial_degree": 1,
+    "positive_triangles": 17518,
+    "sampled": {
+      "vertex_mm": 7.113959805593595e-05,
+      "edge_midpoint_mm": 0.02516500082022688,
+      "centroid_mm": 0.02783930687557401
+    }
+  }
+}

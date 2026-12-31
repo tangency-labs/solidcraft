@@ -4698,7 +4698,7 @@ impl SolveApp {
         let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
-        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
+        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.law_surface" | "solid.wedge") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     // A point kept from a sketch finished before names that sketch, not this one.
@@ -4730,7 +4730,7 @@ impl SolveApp {
                 .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
                 .cloned()
                 .collect(),
-            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
+            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.law_surface" | "solid.wedge") => self
                 .session
                 .selection
                 .iter()

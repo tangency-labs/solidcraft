@@ -1,7 +1,7 @@
 //! Reference mesh for comparison with the CAD export. Samples the compiled
 //! formula directly. Coordinates are millimetres and endpoints wrap exactly.
 use cad_geom::{
-    law::{Patch, Recipe},
+    law::{Patch, Recipe, fit},
     vector::{cross, unit},
 };
 use std::{
@@ -26,6 +26,19 @@ fn main() -> Result<(), String> {
         serde_json::from_str(&args.next().ok_or("missing recipe")?).map_err(|e| e.to_string())?;
     let out = args.next().ok_or("missing output")?;
     let ring = matches!(recipe, Recipe::Torus { .. });
+    // Expose the pre-sewing nets for an independent check of the two CAD
+    // writers. No topology, import, or interchange code participates here.
+    if out == "--controls" {
+        let counts = if ring { [96, 64] } else { [32, 32] };
+        let faces = fit(recipe, counts).map_err(|e| format!("{e:?}"))?;
+        let nets: Vec<_> = faces
+            .into_iter()
+            .map(|f| (f.u_knots, f.v_knots, f.points))
+            .collect();
+        let mut output = BufWriter::new(std::io::stdout().lock());
+        serde_json::to_writer(&mut output, &nets).map_err(|e| e.to_string())?;
+        return output.flush().map_err(|e| e.to_string());
+    }
     let (faces, nu, nv): (u8, u32, u32) = if ring { (1, 384, 192) } else { (6, 128, 128) };
     recipe.chart(0).map_err(|e| format!("{e:?}"))?;
     let mut w = BufWriter::new(File::create_new(out).map_err(|e| e.to_string())?);

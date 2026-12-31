@@ -1,0 +1,65 @@
+{
+  "file": "S4",
+  "volume_mm3": 67641.29853639794,
+  "reference_mm3": 67641.87796607669,
+  "vertices": 8,
+  "max_edge_control_gap_mm": 0.0,
+  "max_sampled_normal_deg": 0.021904918089007283,
+  "edges": 12,
+  "faces": 6,
+  "spans": 6144,
+  "euler": 2,
+  "max_iges_control_delta_mm": 0.0,
+  "max_step_control_delta_mm": 0.0,
+  "step_schema": "AP242",
+  "stl": {
+    "file": "S4.stl",
+    "triangles": 50758,
+    "vertices": 25381,
+    "euler": 2,
+    "volume_mm3": 67606.46756924971,
+    "reference_mm3": 67641.87796607669,
+    "relative_error": 0.0005234981329870214,
+    "bounds_mm": [
+      [
+        -28.10627555847168,
+        32.998680114746094
+      ],
+      [
+        -31.719953536987305,
+        31.726839065551758
+      ],
+      [
+        -24.999135971069336,
+        24.999135971069336
+      ]
+    ]
+  },
+  "3mf": {
+    "file": "S4.3mf",
+    "triangles": 50758,
+    "vertices": 25381,
+    "euler": 2,
+    "volume_mm3": 67606.4675560738,
+    "reference_mm3": 67641.87796607669,
+    "relative_error": 0.0005234983277763172,
+    "bounds_mm": [
+      [
+        -28.106276,
+        32.99868
+      ],
+      [
+        -31.719954,
+        31.72684
+      ],
+      [
+        -24.999136,
+        24.999136
+      ]
+    ]
+  },
+  "fresh_imports": {
+    "igs": "faces=6 shells=1 volume_mm3=67641.29853639803 faults=[]",
+    "step": "faces=6 shells=1 volume_mm3=67641.29853639803 faults=[]"
+  }
+}

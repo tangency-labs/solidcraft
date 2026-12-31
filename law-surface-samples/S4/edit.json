@@ -1,0 +1,42 @@
+{
+  "commands": [
+    {
+      "command": "timeline.redefine",
+      "params": {
+        "feature": "LawS4",
+        "command": "solid.law_surface",
+        "params": {
+          "recipe": {
+            "radius": 25,
+            "amplitude": 0,
+            "k": 5,
+            "phase": 0,
+            "elevation": 3,
+            "bands": 5,
+            "family": "latitude.v1"
+          },
+          "center": [
+            0,
+            0,
+            0
+          ],
+          "name": "LawS4",
+          "body_name": "BodyS4",
+          "operation": "new"
+        }
+      }
+    },
+    {
+      "command": "edit.undo",
+      "params": {}
+    },
+    {
+      "command": "edit.redo",
+      "params": {}
+    },
+    {
+      "command": "edit.undo",
+      "params": {}
+    }
+  ]
+}

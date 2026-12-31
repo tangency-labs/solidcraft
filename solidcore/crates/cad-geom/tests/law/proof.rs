@@ -216,21 +216,37 @@ fn outward(net: &Block, major: Option<f64>) -> bool {
     dot.is_positive() && dot.is_finite()
 }
 
+#[derive(Debug)]
+enum Refusal {
+    Budget,
+    Unresolved,
+}
+
+struct Limits {
+    boxes: usize,
+    budget: usize,
+    target: f64,
+}
+
 fn certify(
     chart: Chart,
     major: Option<f64>,
     dom: Domain,
     net: &Block,
     depth: u8,
-    count: &mut usize,
-) -> f64 {
-    *count += 1;
-    let r = bound(chart, dom, net);
-    assert!(r.is_finite() && *count <= 500_000);
-    if r <= TARGET && outward(net, major) {
-        return r;
+    limits: &mut Limits,
+) -> Result<f64, Refusal> {
+    if limits.boxes >= limits.budget {
+        return Err(Refusal::Budget);
     }
-    assert!(depth < 5, "unresolved {dom:?} at {r}");
+    limits.boxes += 1;
+    let r = bound(chart, dom, net);
+    if r.is_finite() && r <= limits.target && outward(net, major) {
+        return Ok(r);
+    }
+    if depth >= 5 || !r.is_finite() {
+        return Err(Refusal::Unresolved);
+    }
     let halves = dom.map(|[a, b]| {
         let m = (a + b) * I::from(0.5);
         [[a, m], [m, b]]
@@ -247,11 +263,11 @@ fn certify(
                 [halves[0][i], halves[1][j]],
                 &child,
                 depth + 1,
-                count,
-            ));
+                limits,
+            )?);
         }
     }
-    max
+    Ok(max)
 }
 
 #[test]
@@ -261,8 +277,13 @@ fn certify_fitted_positions() {
             cad_geom::law::Recipe::Torus { major, .. } => Some(major),
             _ => None,
         };
-        let mut boxes = 0;
+        let mut limits = Limits {
+            boxes: 0,
+            budget: 500_000,
+            target: TARGET,
+        };
         let mut max = 0_f64;
+        let mut worst = [0; 3];
         for (face, f) in fit(recipe, counts).unwrap().into_iter().enumerate() {
             let chart = recipe
                 .chart(if sectors == 1 { face as u8 } else { 0 })
@@ -301,11 +322,83 @@ fn certify_fitted_positions() {
                         axis(&f.v_knots, face % sectors, j),
                     ];
                     let net = from_fn(|a| from_fn(|b| cols[3 * j + b][3 * i + a]));
-                    max = max.max(certify(chart, major, dom, &net, 0, &mut boxes));
+                    let r =
+                        certify(chart, major, dom, &net, 0, &mut limits).unwrap_or_else(|why| {
+                            panic!(
+                                "{why:?} for {recipe:?}, face {face}, span {i},{j}, domain {dom:?}"
+                            )
+                        });
+                    if r > max {
+                        max = r;
+                        worst = [face, i, j];
+                    }
                 }
             }
         }
-        eprintln!("{recipe:?} position upper bound {max:e} mm over {boxes} boxes");
+        eprintln!(
+            "{recipe:?} position upper bound {max:e} mm over {} boxes, worst [face,u,v] {worst:?}",
+            limits.boxes
+        );
         assert!(max <= TARGET);
     });
+}
+
+#[test]
+fn aliased_tube_and_corrupt_controls_are_not_certified() {
+    use cad_geom::law::{Recipe, hermite};
+    // Exactly one modulation period per span. Every corner sees the
+    // maximum radius with zero modulation slope.
+    let chart = Recipe::Torus {
+        major: 30.,
+        minor: 10.,
+        amplitude: 3.,
+        n: 8,
+        m: 0,
+        phase: 0.,
+    }
+    .chart(0)
+    .unwrap();
+    let h = std::f64::consts::FRAC_PI_4;
+    let span = [[0., h]; 2];
+    let net = hermite(&chart, span).unwrap();
+    for (i, u) in [(0, 0.), (3, h)] {
+        for (j, v) in [(0, 0.), (3, h)] {
+            assert_eq!(net[i][j], chart.point(u, v).unwrap());
+        }
+    }
+    let block = net.map(|row| row.map(|p| p.map(I::from)));
+    let half = I::from(0.5);
+    let mid = curve(block.map(|row| curve(row, half)), half);
+    let point = chart.point(h / 2., h / 2.).unwrap();
+    assert!(mid[0].lo - point[0] > 4.);
+    let mut limits = Limits {
+        boxes: 0,
+        budget: 1,
+        target: TARGET,
+    };
+    let dom = span.map(|v| v.map(I::from));
+    assert!(matches!(
+        certify(chart, Some(30.), dom, &block, 0, &mut limits),
+        Err(Refusal::Budget)
+    ));
+    limits.budget = 10000;
+    assert!(matches!(
+        certify(chart, Some(30.), dom, &block, 0, &mut limits),
+        Err(Refusal::Unresolved)
+    ));
+
+    let small = [[0., h / 16.]; 2];
+    let dom = small.map(|v| v.map(I::from));
+    let mut fine = hermite(&chart, small)
+        .unwrap()
+        .map(|row| row.map(|p| p.map(I::from)));
+    assert!(certify(chart, Some(30.), dom, &fine, 0, &mut limits).unwrap() <= TARGET);
+    let mut reversed = fine;
+    reversed.reverse();
+    assert!(!outward(&reversed, Some(30.)));
+    fine[0][0][1] = fine[0][0][1] + I::from(0.01);
+    assert!(matches!(
+        certify(chart, Some(30.), dom, &fine, 0, &mut limits),
+        Err(Refusal::Unresolved)
+    ));
 }

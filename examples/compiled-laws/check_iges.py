@@ -45,7 +45,7 @@ def insert(knots, points):
     return out
 
 
-def net(row):
+def net(row, surfaces=None):
     nu, nv = int(row[0])+1, int(row[1])+1
     require(row[2:4] == [b"3", b"3"] and min(nu, nv) >= 4, "expected bicubic")
     offset = 9 + nu + nv + 8
@@ -55,8 +55,10 @@ def net(row):
     require(all(float(x) == 1 for x in row[offset:offset+nu*nv]), "unsupported weight")
     require(list(map(float, row[-4:])) == [0., 1., 0., 1.], "partial surface")
     xyz = iter(map(float, row[offset+nu*nv:-4]))
-    rows = [insert(ku, [(next(xyz), next(xyz), next(xyz)) for _ in range(nu)])
-            for _ in range(nv)]
+    grid = [[(next(xyz), next(xyz), next(xyz)) for _ in range(nu)] for _ in range(nv)]
+    if surfaces is not None:
+        surfaces.append((ku, kv, list(zip(*grid))))
+    rows = [insert(ku, row) for row in grid]
     return [insert(kv, col) for col in zip(*rows)]
 
 
@@ -137,7 +139,7 @@ def flux(points):
     return total/3
 
 
-def audit(path, expected_chi, collect=None):
+def audit(path, expected_chi, collect=None, surfaces=None):
     records = path.read_bytes().splitlines()
     require(all(len(r) == 80 for r in records), "bad record width")
     require(b"2HMM" in b"".join(r[:72] for r in records if r[72:73] == b"G"), "units")
@@ -182,7 +184,7 @@ def audit(path, expected_chi, collect=None):
         faces.add(face)
         surface, loops, outer, loop = map(int, fields(face, 510))
         require(directory[surface] == 128 and loops == outer == 1, face)
-        cols = net(fields(surface, 128))
+        cols = net(fields(surface, 128), surfaces)
         for cell in cells(cols):
             volumes.append((1 if sense else -1)*flux(cell))
             if collect is not None:

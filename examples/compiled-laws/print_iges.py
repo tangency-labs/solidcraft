@@ -87,11 +87,12 @@ def write(stem, vertices, triangles):
             stream.write(b'</triangles></mesh></object></resources><build><item objectid="1"/></build></model>')
 
 
-def read_print(path):
+def indexed_mesh(path, number=float):
     """Strict single-object, identity placement subset used by this comparison."""
     with zipfile.ZipFile(path) as package:
-        rel, = ET.fromstring(package.read("_rels/.rels"))
-        require(rel.get("Target") == "/"+MODEL and rel.get("Type", "").endswith("/3dmodel"), "model part")
+        relationships = ET.fromstring(package.read("_rels/.rels"))
+        rel, = (r for r in relationships if r.get("Type", "").endswith("/3dmodel"))
+        require(rel.get("Target") == "/"+MODEL and rel.get("TargetMode", "Internal") == "Internal", "model part")
         root = ET.fromstring(package.read(MODEL))
     ns = {"": CORE}
     require(root.tag == "{"+CORE+"}model" and root.get("unit") == "millimeter", "unit")
@@ -100,11 +101,20 @@ def read_print(path):
     require(obj.get("type") == "model" and obj.get("id") == item.get("objectid"), "build item")
     require("transform" not in item.attrib, "expected identity placement")
     mesh, = obj.findall("mesh", ns)
-    points = [tuple(float(p.attrib[k]) for k in "xyz") for p in mesh.findall("vertices/vertex", ns)]
+    points = [tuple(number(p.attrib[k]) for k in "xyz") for p in mesh.findall("vertices/vertex", ns)]
     require(len(set(points)) == len(points), "duplicate 3MF vertices")
+    triangles = []
     for t in mesh.findall("triangles/triangle", ns):
         indices = [int(t.attrib[k]) for k in ("v1", "v2", "v3")]
         require(all(0 <= i < len(points) for i in indices), "bad index")
+        triangles.append(indices)
+    require(set(range(len(points))) == {i for row in triangles for i in row}, "unused vertices")
+    return points, triangles
+
+
+def read_print(path):
+    points, triangles = indexed_mesh(path)
+    for indices in triangles:
         a, b, c = (points[i] for i in indices)
         yield (*normal(a, b, c), *a, *b, *c)
 

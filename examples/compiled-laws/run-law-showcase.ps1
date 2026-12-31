@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Headless", "Live", "Prepare")]
+    [ValidateSet("Headless", "Live", "Prepare", "Pair")]
     [string]$Mode = "Headless",
     [string]$OutputDirectory,
     [string]$Case,
@@ -24,6 +24,7 @@ if ($Mode -eq 'Prepare') {
     }
     $cli = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'solidcraft-cli.exe')).Path
     $parameters += @('--cli', $cli)
+    if ($Mode -eq 'Pair') { $parameters += '--pair' }
     if ($Mode -eq 'Live') {
         $desktop = (Resolve-Path -LiteralPath (Join-Path $BinaryDirectory 'solidcraft.exe')).Path
         $parameters = @('-i') + $parameters + @('--desktop', $desktop)

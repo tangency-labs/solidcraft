@@ -116,10 +116,17 @@ def main():
             '<style>body{max-width:1200px;margin:4vh auto;padding:1rem;font:17px system-ui;color:#173543}',
             'section{display:grid;grid-template-columns:repeat(3,1fr);gap:1em} img{width:100%}',
             'h2{margin-top:2em}a{color:#126574}</style><h1>SolidCraft law surfaces</h1>',
-            '<p>Views from the IGES-derived print mesh. Each scale bar represents 10 mm.</p>']
+            '<p>Views from each saved STL. Each scale bar represents 10 mm.</p>']
+    if (args.root / "Showcase" / "Showcase.sc").is_file():
+        html.append('<a href="Showcase/Showcase.sc">Open the two-body SolidCraft design</a>')
     for case in cases:
         path = args.root / case / (case+".stl")
-        html.append(f'<h2>{case}</h2><section>')
+        html.append(f'<h2>{case}</h2>')
+        links = [(f"{case}.{ext}", ext.upper()) for ext in ("sc", "igs", "step", "3mf", "stl")]
+        links += [("create.json", "Recipe"), (f"{case}.metrics.json", "Measurements")]
+        html.append('<p>' + " &nbsp; ".join(
+            f'<a href="{case}/{filename}">{label}</a>' for filename, label in links
+            if (path.parent / filename).is_file()) + '</p><section>')
         for view, label in (("iso", "Isometric"), ("top", "Top"), ("section", "Section at Z = 0 mm")):
             draw(path, case, view)
             img = f"{case}/{case}.{view}.png"

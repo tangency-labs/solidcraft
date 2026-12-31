@@ -1,0 +1,106 @@
+{
+  "bodies": [
+    {
+      "area_mm2": 14133.368247094484,
+      "bbox": {
+        "max": [
+          -7.0,
+          42.31264564453372,
+          13.0
+        ],
+        "min": [
+          -90.3206274232057,
+          -42.31264564453372,
+          -13.0
+        ]
+      },
+      "center_of_mass": [
+        -50.0,
+        -7.83807054514009e-16,
+        3.215895910575412e-15
+      ],
+      "closed": true,
+      "density_g_cm3": 1.29,
+      "edges": 32,
+      "face_types": {
+        "other": 16
+      },
+      "faces": 16,
+      "kernel": {
+        "edges": 32,
+        "faces": 16,
+        "shells": 1,
+        "vertices": 16
+      },
+      "mass_g": 79.82774691482348,
+      "material": "Default",
+      "measured_by": "smlib",
+      "name": "BodyT1",
+      "notes": [],
+      "vertices": 16,
+      "volume_mm3": 61881.97435257634
+    },
+    {
+      "area_mm2": 8693.441520387933,
+      "bbox": {
+        "max": [
+          80.0,
+          28.820464913713195,
+          25.0
+        ],
+        "min": [
+          24.542784484200276,
+          -28.8204649137132,
+          -25.0
+        ]
+      },
+      "center_of_mass": [
+        49.99999227243668,
+        -2.2163734157292044e-15,
+        -2.1659867237287646e-15
+      ],
+      "closed": true,
+      "density_g_cm3": 1.29,
+      "edges": 12,
+      "face_types": {
+        "other": 6
+      },
+      "faces": 6,
+      "kernel": {
+        "edges": 12,
+        "faces": 6,
+        "shells": 1,
+        "vertices": 8
+      },
+      "mass_g": 86.30153658347926,
+      "material": "Default",
+      "measured_by": "smlib",
+      "name": "BodyS1",
+      "notes": [],
+      "vertices": 8,
+      "volume_mm3": 66900.41595618548
+    }
+  ],
+  "body_count": 2,
+  "total": {
+    "area_mm2": 22826.809767482417,
+    "bbox": {
+      "max": [
+        80.0,
+        42.31264564453372,
+        25.0
+      ],
+      "min": [
+        -90.3206274232057,
+        -42.31264564453372,
+        -25.0
+      ]
+    },
+    "edges": 44,
+    "faces": 22,
+    "mass_g": 166.12928349830275,
+    "open_bodies_skipped": 0,
+    "vertices": 24,
+    "volume_mm3": 128782.39030876182
+  }
+}

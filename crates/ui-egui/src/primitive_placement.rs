@@ -27,7 +27,7 @@ fn keys(cmd: &str) -> &'static [&'static str] {
         "solid.box" => &["corner", "center"],
         "solid.wedge" => &["corner"],
         "solid.cylinder" | "solid.cone" => &["base"],
-        "solid.sphere" | "solid.torus" => &["center"],
+        "solid.sphere" | "solid.torus" | "solid.law_surface" => &["center"],
         _ => &[],
     }
 }
@@ -42,7 +42,7 @@ const BOX_PLACEMENTS: [&str; 2] = ["Corner", "Center"];
 /// takes that place on it (#37017).
 pub(crate) fn inputs(cmd: &str) -> Vec<SelInput> {
     match cmd {
-        "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge" => {
+        "solid.box" | "solid.sphere" | "solid.torus" | "solid.law_surface" | "solid.wedge" => {
             vec![
                 SelInput::new("Point", VERTICES | EDGES | FACES | ORIGIN | POINTS | EXTERNAL_POINTS | SNAP_POINTS | CURVE_PLACES, false)
                     .tip("dialog.primitive_point_tip"),
