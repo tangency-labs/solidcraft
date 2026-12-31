@@ -132,6 +132,11 @@ When both items are faces of one component, **Part axes (1 to 2)** picks that co
 the history leaves it out, Measure says so and gives no offsets until you pick again or clear the field. Agents pass
 the same as `frame` to `inspect.measure`.
 
+Point at a row of a distance in Measure to see only that in the view: **Distance**, **Center distance**, **Min** or
+**Max** without its offsets, or the distance with just the offset pointed at. **Show offsets in view** hides the
+offsets in the view until you point at one, along a pick too; it is the same setting as
+**Preferences › Tools › Axis distances in Measure**.
+
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
 faces twice. Click a row to see what it measures, rename it or pick something else. A value that

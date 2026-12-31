@@ -2982,12 +2982,12 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if quick != app.preferences.quick_measure {
                 let _ = app.run("view.quick_measure", json!({"on":quick}));
             }
-            let drawn = labels.hovered_axis;
+            let drawn = labels.pointed;
             let mut suggested = None;
             let along = (frame.as_ref().zip(frame_name.as_deref()), &mut suggested);
-            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, along), (spacing, enclosed), &mut labels.hovered_axis);
+            let kept = measure_rows(app, host, result.as_ref(), of, show, (dual_units, along), (spacing, enclosed), &mut labels.pointed);
             // The view was painted before these rows: paint it again for the new hover.
-            if labels.hovered_axis != drawn {
+            if labels.pointed != drawn {
                 host.request_repaint();
             }
             if let Some(params) = kept {
@@ -3327,16 +3327,16 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
 /// closed flat loop, the area inside and the perimeter. `picks`: what `r` measured.
 /// `measurement.add`'s parameters for a Keep button pressed.
 fn measure_rows(
-    app: &SolveApp,
+    app: &mut SolveApp,
     host: &mut impl ToolBody,
     r: Option<&Value>,
     picks: &[Sel],
     show: &mut Option<Shown>,
     (dual, (frame, suggested)): (&mut bool, (Option<(&crate::measure_frame::Picked, &str)>, &mut Option<Sel>)),
     (spacing, enclosed): (&mut bool, &mut bool),
-    hovered_axis: &mut Option<usize>,
+    pointed: &mut Option<PointedRow>,
 ) -> Option<Value> {
-    *hovered_axis = None;
+    *pointed = None;
     let before = (*spacing, *enclosed);
     let distance = r.and_then(|result| shown_distance(result, *show));
     if let Some((crate::measure_frame::Picked { found: Err(why), .. }, _)) = frame {
@@ -3353,14 +3353,27 @@ fn measure_rows(
         }
     }
     let frame = frame.map(|(_, name)| name);
+    let mut offsets_in_view = app.preferences.measure_axis_distances;
     render(
         host,
         [
             Field::toggle("dual_units", tr!("measure.dual_units"), dual).target("measure:dual_units"),
+            Field::toggle("axis_distances", tr!("measure.offsets_in_view"), &mut offsets_in_view)
+                .with_help(tr!("settings.measure_axis_distances_help"))
+                .target("measure:axis_distances"),
             Field::toggle("spacing", tr!("measure.spacing_option"), spacing).target("measure:spacing"),
             Field::toggle("enclosed", tr!("measure.enclosed_option"), enclosed).target("measure:enclosed"),
         ],
     );
+    // The preference itself, so this switch and the one in Preferences always agree (#44920). As with
+    // `view.quick_measure`, a choice made here stays when an open Preferences is cancelled.
+    if offsets_in_view != app.preferences.measure_axis_distances {
+        app.preferences.measure_axis_distances = offsets_in_view;
+        if let Some(snapshot) = app.prefs_window.shell.snapshot_mut() {
+            snapshot.prefs.measure_axis_distances = offsets_in_view;
+        }
+    }
+    let app = &*app;
     // The one just turned on turns the other off.
     if *spacing && *enclosed {
         *spacing = !before.0;
@@ -3523,7 +3536,11 @@ fn measure_rows(
     if items_last {
         kept = measured_item_rows(app, host, &keep, items, *dual, false);
     }
-    *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+    *pointed = hovered.and_then(|i| rows.get(i)).and_then(|(key, .., choice, _)| match choice {
+        Some(which) => Some(PointedRow::Distance(*which)),
+        None if key == "distance" => current.map(PointedRow::Distance),
+        None => offset_axis(key).map(PointedRow::Offset),
+    });
     kept.or_else(|| keep.params(kept_as(&acted.and_then(|i| rows.get(i))?.0)?, None))
 }
 
@@ -3554,6 +3571,15 @@ pub(crate) const AXIS_OFFSETS: [&str; 3] = ["ΔX", "ΔY", "ΔZ"];
 pub(crate) fn axis_offsets(a: Vec3, b: Vec3) -> [f64; 3] {
     let delta = b - a;
     [delta.x.abs(), delta.y.abs(), delta.z.abs()]
+}
+
+/// The row of a pair the pointer is on in the Measure panel: the view then shows only that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PointedRow {
+    /// This distance, without its offsets.
+    Distance(Shown),
+    /// This offset (0, 1, 2) of the world's or of the picked frame, beside the distance.
+    Offset(usize),
 }
 
 /// Which offset (0, 1, 2) a Measure row with this key shows: along the world's axes or a frame's.
@@ -3631,7 +3657,7 @@ mod tests {
                         |ui| {
                             crate::ui_kit::scope(ui, |ui| {
                                 measure_rows(
-                                    &h.app,
+                                    &mut h.app,
                                     ui,
                                     Some(&r),
                                     &[],
@@ -3694,7 +3720,7 @@ mod tests {
             "center_distance":10,"center_from":[0,0,0],"center_to":[10,0,0],
             "max":16,"max_from":[0,0,0],"max_to":[16,0,0]});
             let ctx = h.ctx.clone();
-            let draw = |app: &SolveApp, shown: &mut Option<Shown>, result: &Value, events| {
+            let draw = |app: &mut SolveApp, shown: &mut Option<Shown>, result: &Value, events| {
                 let mut dual = dual;
                 solidcraft_ui_registry::clear_handles();
                 solidcraft_ui_kit::test_support::raw_frame(
@@ -3714,7 +3740,7 @@ mod tests {
                 )
             };
             for _ in 0..3 {
-                draw(&h.app, &mut shown, &result, vec![]);
+                draw(&mut h.app, &mut shown, &result, vec![]);
             }
             let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
             assert_eq!(scenario::rect_of("dialog:column:measure_results:in").is_some(), dual);
@@ -3730,17 +3756,17 @@ mod tests {
             }
             let pos = scenario::handle_at("dialog:list:max").unwrap();
             for pressed in [true, false] {
-                draw(&h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, pressed));
+                draw(&mut h.app, &mut shown, &result, solidcraft_ui_kit::test_support::pointer(pos, pressed));
             }
             assert!(shown == Some(Shown::Max));
             let plain = json!({"items":[], "distance_mm":4,"from":[0,0,0],"to":[4,0,0]});
             shown = None;
             for _ in 0..3 {
-                draw(&h.app, &mut shown, &plain, vec![]);
+                draw(&mut h.app, &mut shown, &plain, vec![]);
             }
             let pos = scenario::handle_at("measure:copy:distance").unwrap();
-            draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, true));
-            let output = draw(&h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, false));
+            draw(&mut h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, true));
+            let output = draw(&mut h.app, &mut shown, &plain, solidcraft_ui_kit::test_support::pointer(pos, false));
             assert!(
                 output.platform_output.commands.iter().any(
                     |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
@@ -3749,21 +3775,21 @@ mod tests {
             // The offsets and the angle copy their own values; angle leaves the second length unit column blank.
             let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
             for _ in 0..3 {
-                draw(&h.app, &mut shown, &angled, vec![]);
+                draw(&mut h.app, &mut shown, &angled, vec![]);
             }
             assert!(scenario::rect_of("dialog:report:angle:secondary").is_none());
             let length = |value| crate::prefs::show_measure(&h.app, value, 1, dual);
             for (key, value) in [("ΔX", length(3.0)), ("ΔY", length(4.0)), ("ΔZ", length(12.0)), ("angle", "30.000°".to_owned())] {
                 let pos = scenario::handle_at(&format!("measure:copy:{key}")).unwrap();
-                draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
-                let output = draw(&h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
+                draw(&mut h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, true));
+                let output = draw(&mut h.app, &mut shown, &angled, solidcraft_ui_kit::test_support::pointer(pos, false));
                 let copied = |command: &egui::OutputCommand| matches!(command, egui::OutputCommand::CopyText(text) if *text == value);
                 assert!(output.platform_output.commands.iter().any(copied), "{key}: {:?}", output.platform_output.commands);
             }
             if dual {
                 std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
                 for _ in 0..3 {
-                    draw(&h.app, &mut shown, &plain, vec![]);
+                    draw(&mut h.app, &mut shown, &plain, vec![]);
                 }
                 let value_col = scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
                 let mm_col = scenario::rect_of("dialog:column:measure_results:mm").expect("mm column for inch doc");
