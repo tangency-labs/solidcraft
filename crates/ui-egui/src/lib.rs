@@ -608,6 +608,7 @@ mod weld_figures;
 mod weld_import;
 #[doc(hidden)]
 pub mod weld_panel;
+mod weld_part_definition;
 mod weld_part_hover;
 mod weld_part_pictures;
 mod weld_part_sketch;

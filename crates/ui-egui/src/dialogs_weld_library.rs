@@ -13,6 +13,8 @@ use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::weld::TYPES;
 use solidcraft_engine::doc::weld_procedure::MAX_LISTED;
+use solidcraft_ui_intent::NodeId;
+use solidcraft_ui_intent::form::registration::{Input, Mode, Route};
 use solidcraft_ui_text::tr_by_id;
 use std::sync::Arc;
 
@@ -47,7 +49,7 @@ enum Group {
     Last,
 }
 
-/// A row of the form: a field of the record at `key`, one inside another apart by `/`.
+/// A row of the form: a field of the record at `key`, one inside another apart by a dot.
 struct Row {
     group: Group,
     key: &'static str,
@@ -84,10 +86,10 @@ const COVER: &[Row] = &[
     row(Group::First, "positions", "ui.weld.library.positions", Is::List, "PA, PB"),
     row(Group::First, "materials", "ui.weld.library.materials", Is::Names, "S235; S355"),
     row(Group::First, "material_group", "ui.weld.library.material_group", Is::Text, ""),
-    row(Group::First, "thickness_mm/min", "ui.weld.library.thickness_min", Is::Length, ""),
-    row(Group::First, "thickness_mm/max", "ui.weld.library.thickness_max", Is::Length, ""),
-    row(Group::First, "outside_diameter_mm/min", "ui.weld.library.diameter_min", Is::Length, ""),
-    row(Group::First, "outside_diameter_mm/max", "ui.weld.library.diameter_max", Is::Length, ""),
+    row(Group::First, "thickness_mm.min", "ui.weld.library.thickness_min", Is::Length, ""),
+    row(Group::First, "thickness_mm.max", "ui.weld.library.thickness_max", Is::Length, ""),
+    row(Group::First, "outside_diameter_mm.min", "ui.weld.library.diameter_min", Is::Length, ""),
+    row(Group::First, "outside_diameter_mm.max", "ui.weld.library.diameter_max", Is::Length, ""),
 ];
 const FILLER: &[Row] = &[
     row(Group::First, "designation", "ui.weld.library.designation", Is::Text, "ISO 14341-A G 3Si1"),
@@ -117,7 +119,7 @@ const RUN: &[Row] = &[
 impl Row {
     /// Its text in the saved record `was`; a length in the design's unit.
     fn shown(&self, was: &Value, doc: &Document) -> String {
-        let Some(value) = was.pointer(&format!("/{}", self.key)) else { return String::new() };
+        let Some(value) = was.pointer(&format!("/{}", self.key.replace('.', "/"))) else { return String::new() };
         let joined = |by: &str| value.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(by);
         match self.is {
             Is::Text => value.as_str().unwrap_or_default().to_owned(),
@@ -153,7 +155,7 @@ impl Row {
 /// `new` at `key` of the record, or nothing there; a part of the record left empty goes too.
 fn set(record: &mut Value, key: &str, new: Option<Value>) {
     let Some(fields) = record.as_object_mut() else { return };
-    let Some((part, rest)) = key.split_once('/') else {
+    let Some((part, rest)) = key.split_once('.') else {
         match new {
             Some(value) => fields.insert(key.to_owned(), value),
             None => fields.remove(key),
@@ -467,6 +469,93 @@ fn run_rows(host: &mut impl ToolBody, form: &mut Form, doc: &Document) -> bool {
         form.runs.push(Part::new(RUN, None, doc));
     }
     enter
+}
+
+/// What the form takes from the user, for the registry test of the commands that open a tool
+/// ([`crate::tools::REGISTRATIONS`]): every input of `weld.library.set`, by the row it is set in.
+pub(crate) fn definition() -> Result<(NodeId, Vec<Mode>), String> {
+    Ok((node("weld_library")?, vec![definition_of(Of::Procedure)?, definition_of(Of::Filler)?]))
+}
+
+fn node(path: &str) -> Result<NodeId, String> {
+    NodeId::new(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The input a row sets, inside `of` of the command; a list's one member stands for all.
+fn input_of(row: &Row, of: &str) -> String {
+    let list = if matches!(row.is, Is::List | Is::Names) { "[]" } else { "" };
+    format!("{of}.{}{list}", row.key)
+}
+
+fn definition_of(of: Of) -> Result<Mode, String> {
+    let doc = Document::default();
+    let part = |rows| Part::new(rows, None, &doc);
+    let (mut own, mut cover, mut filler, mut run) = (part(PROCEDURE), part(COVER), part(FILLER), part(RUN));
+    let mut kinds = [false; TYPES.len()];
+    let (mut what, mut entry, mut form, mut preliminary, mut delete) = (0, 0, 0, false, false);
+
+    // Every input with the row it is set in, or with none in the other of the two forms.
+    let mut set: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let procedure = of == Of::Procedure;
+    let here = |shown: bool, path: String| shown.then_some(path);
+    for row in PROCEDURE {
+        let path = match row.group {
+            Group::First | Group::Last => row.key.to_owned(),
+            Group::Work => format!("work/{}", row.key),
+            Group::Heat => format!("heat/{}", row.key),
+        };
+        set.push((Some(input_of(row, "procedure")), here(procedure, path)));
+    }
+    set.extend(COVER.iter().map(|row| (Some(input_of(row, "procedure.cover")), here(procedure, format!("cover/{}", row.key)))));
+    set.extend(RUN.iter().map(|row| (Some(input_of(row, "procedure.runs[]")), here(procedure, format!("weld_run_0/{}", row.key)))));
+    set.extend(FILLER.iter().map(|row| (Some(input_of(row, "procedure.filler")), here(procedure, format!("filler/{}", row.key)))));
+    set.extend(FILLER.iter().map(|row| (Some(input_of(row, "filler")), here(!procedure, row.key.to_owned()))));
+    set.push((Some("procedure.preliminary".to_owned()), here(procedure, "preliminary".to_owned())));
+    set.push((Some("procedure.filler.form".to_owned()), here(procedure, "filler/form".to_owned())));
+    set.push((Some("filler.form".to_owned()), here(!procedure, "form".to_owned())));
+    // (a switch for each kind of weld, together one list)
+    let mut covers = Some("procedure.cover.weld_kinds[]".to_owned());
+    if procedure {
+        set.extend(TYPES.iter().map(|kind| (covers.take(), Some(format!("cover/weld_kinds/{kind}")))));
+    }
+    set.extend(covers.map(|kinds| (Some(kinds), None)));
+    // (which entry the form is about: the command knows it by its number or its designation)
+    set.extend(["weld_library_what", "weld_library_entry", "weld_library_delete"].map(|row| (None, Some(row.to_owned()))));
+
+    let mut rows = vec![Field::choice("weld_library_what", "", &mut what, &[]), Field::choice("weld_library_entry", "", &mut entry, &[])];
+    let mut filled = filler.fields(Group::First);
+    filled.push(Field::choice("form", "", &mut form, &[]));
+    if procedure {
+        rows.push(Field::toggle("preliminary", "", &mut preliminary));
+        let mut covered = cover.fields(Group::First);
+        covered.push(Field::section("weld_kinds", "", true, TYPES.iter().zip(&mut kinds).map(|(kind, on)| Field::toggle(kind, "", on)).collect()));
+        rows.push(Field::section("cover", "", true, covered));
+        rows.push(Field::section("filler", "", true, filled));
+        rows.push(Field::section("weld_run_0", "", true, run.fields(Group::First)));
+        let (mut work, mut heat) = (Vec::new(), Vec::new());
+        for (row, text) in own.rows.iter().zip(&mut own.texts) {
+            let field = Field::text(row.key, "", text, "");
+            match row.group {
+                Group::First | Group::Last => rows.push(field),
+                Group::Work => work.push(field),
+                Group::Heat => heat.push(field),
+            }
+        }
+        rows.extend([Field::section("work", "", true, work), Field::section("heat", "", true, heat)]);
+    } else {
+        rows.extend(filled);
+    }
+    rows.push(Field::toggle("weld_library_delete", "", &mut delete));
+
+    let mut inputs = Vec::new();
+    for (parameter, row) in &set {
+        let route = match row {
+            Some(row) => Route::Panel(node(&format!("weld_library/{row}"))?),
+            None => Route::System { reason: "a row of the form's other half, which its first row turns to" },
+        };
+        inputs.push(Input { parameter: parameter.as_deref(), route });
+    }
+    Mode::bind(node(if procedure { "procedure" } else { "filler" })?, &node("weld_library")?, &rows, &inputs, None)
 }
 
 #[cfg(test)]

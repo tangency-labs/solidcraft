@@ -441,6 +441,7 @@ inspect.thickness                 display analysis: shading, and a read-only que
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
 inspect.undercuts                 read-only query: tested in crates/engine/tests/unit/cmd/undercuts_tests.rs, crates/engine/tests/unit/schema/undercuts_tests.rs and crates/feature-fabrication/tests/undercut.rs
 inspect.value_at                  exact read query: tested in crates/engine/src/schema/inspect_tests.rs
+inspect.weld_check                display: weld beads coloured by how they stand: crates/ui-egui/src/weld_check_view_tests.rs and crates/engine/src/cmd/weld_check.rs
 inspect.where_used                reads the link information of designs on disk, no geometry: crates/engine/src/cmd/where_used_tests.rs
 inspect.zebra                     display analysis: shading
 joint.dynamics                    URDF joint dynamics: no geometry built (crates/engine/src/cmd/urdf_tests.rs)
@@ -990,6 +991,7 @@ view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
 view.wireframe                    display only: crates/ui-egui/src/keymap.rs::tests::wireframe_shortcut_restores_the_shaded_style
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
+weld.along                        copied parts' welds made again by the weld builders: crates/engine/src/cmd/weld_along_tests.rs
 weld.copy                         a weld record moved or mirrored onto other parts, built by the weld builders: crates/engine/src/schema/weld.rs::tests::weld_copy_mirrors_or_moves_a_weld_onto_other_parts
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs
@@ -997,7 +999,7 @@ weld.edit                         sets the manufacturing data of weld records, n
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
 weld.export                       reads the saved weld records and their beads' lengths and mass into a JSON or CSV list, nothing changed: crates/engine/src/cmd/weld_export_tests.rs
 weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs
-weld.sequence                     the design's weld sequence, a list of weld ids, no geometry: crates/engine/src/schema/weld.rs::tests::weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld
+weld.inspection                   a weld's test results, a record, no geometry: crates/engine/src/schema/weld.rs::tests::a_weld_keeps_its_test_results_w71
 weld.library.apply                gives welds the manufacturing data of a library procedure, no geometry: crates/engine/src/cmd/weld_library_tests.rs
 weld.library.check                compares welds with the library's procedures, nothing changed: crates/engine/src/cmd/weld_library_tests.rs
 weld.library.delete               removes a record from the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
@@ -1007,14 +1009,19 @@ weld.library.list                 reads the user's weld library, nothing changed
 weld.library.set                  saves a record in the user's weld library, no design changed: crates/engine/src/cmd/weld_library_tests.rs
 weld.like                         weld.create on another joint with a weld's settings: crates/engine/src/schema/weld.rs::tests::weld_like_takes_the_settings_and_not_the_place
 weld.next                         steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
+weld.part.edit                    a weld-on part and its weld, built by the part and weld builders: crates/engine/src/cmd/weld_on_tests.rs
+weld.part.library                 reads the list of weld-on parts, nothing changed: crates/engine/src/cmd/weld_on_tests.rs
+weld.part.place                   a weld-on part and its weld, built by the part and weld builders: crates/engine/src/cmd/weld_on_tests.rs
 weld.previous                     steps to another weld's record, nothing changed: crates/engine/src/schema/weld.rs::tests::weld_next_and_previous_go_round_the_designs_welds
-weld.rename                       a weld record's number or label, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
-weld.renumber                     the weld records' numbers, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
 weld.procedure.apply              gives welds the manufacturing data of a procedure, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
 weld.procedure.check              compares welds with the design's procedures, nothing changed: crates/engine/src/cmd/weld_cover_tests.rs
 weld.procedure.delete             removes a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
 weld.procedure.list               reads the design's procedures, nothing changed: crates/engine/src/cmd/weld_procedure_tests.rs
 weld.procedure.set                saves a procedure's record, no geometry: crates/engine/src/cmd/weld_procedure_tests.rs
+weld.rename                       a weld record's number or label, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
+weld.renumber                     the weld records' numbers, no geometry: crates/engine/src/schema/weld.rs::tests::weld_rename_and_renumber
+weld.review                       a weld's review mark, a record, no geometry: crates/engine/src/schema/weld.rs::tests::a_weld_keeps_its_review_mark_t283
+weld.sequence                     the design's weld sequence, a list of weld ids, no geometry: crates/engine/src/schema/weld.rs::tests::weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.standard                     the design's weld symbol standard, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_standard_is_the_design_s_and_new_welds_take_it
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs

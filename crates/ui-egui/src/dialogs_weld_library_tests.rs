@@ -84,8 +84,8 @@ fn a_procedure_is_entered_changed_and_deleted() {
         ("processes", "135, 138"),
         ("positions", "pa pb"),
         ("materials", "S355; Steel, mild"),
-        ("thickness_mm/min", "0.125 in"),
-        ("thickness_mm/max", "0.5"),
+        ("thickness_mm.min", "0.125 in"),
+        ("thickness_mm.max", "0.5"),
         ("designation", "ISO 14341-A G 3Si1"),
         ("preheat", "min 100 °C"),
         ("current", "180 - 220 A"),
@@ -110,7 +110,7 @@ fn a_procedure_is_entered_changed_and_deleted() {
     let mut d = Dialog::for_command(&app, SET).unwrap();
     let seen = drawn(&app, &mut d, Hand { choose: &[("weld_library_entry", 0)], ..Hand::default() });
     assert!(["0.5 in", "S355; Steel, mild", "180 - 220 A"].iter().all(|text| seen.iter().any(|own| own == text)), "{seen:?}");
-    drawn(&app, &mut d, Hand { types: &[("thickness_mm/min", ""), ("note", "made up")], ..Hand::default() });
+    drawn(&app, &mut d, Hand { types: &[("thickness_mm.min", ""), ("note", "made up")], ..Hand::default() });
     run_dialog(&mut app, &d).unwrap();
     let mut changed = procedure;
     changed["note"] = json!("made up");

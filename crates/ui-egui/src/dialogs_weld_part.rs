@@ -26,7 +26,7 @@ const PLACE: &str = "weld.part.place";
 const EDIT: &str = "weld.part.edit";
 /// The labels of the two pick boxes.
 pub(crate) const PLACES: &str = "ui.weld_part.places";
-const DIRECTION: &str = "ui.weld_part.direction";
+pub(crate) const DIRECTION: &str = "ui.weld_part.direction";
 /// The groups in the order of their buttons: a group's id in the library and its label.
 const GROUPS: [(&str, &str); 4] = [
     ("stud", "ui.weld_part.group.stud"),

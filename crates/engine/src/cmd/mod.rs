@@ -589,6 +589,7 @@ pub use weld_on::outline::{
     WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
 };
 pub use weld_on::place_sketch::weld_part_step;
+pub use weld_on::weld_part_dimension_keys;
 mod surface_boundary;
 mod surface_match;
 mod surface_morph;

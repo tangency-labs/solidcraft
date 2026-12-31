@@ -72,6 +72,7 @@ pub struct WeldPartPlaceParams {
     pub size: Option<String>,
     /// Dimensions in mm by the kind's keys: all of them, or with `size` those that differ.
     #[serde(default)]
+    #[schemars(schema_with = "typed_schema")]
     pub typed: Option<BTreeMap<String, f64>>,
     /// The name of an inch or other thread, `1/4-20 UNC`: only with `typed` and without `size`.
     #[serde(default)]
@@ -129,6 +130,7 @@ pub struct WeldPartEditParams {
     pub size: Option<String>,
     /// The new typed dimensions, mm.
     #[serde(default)]
+    #[schemars(schema_with = "typed_schema")]
     pub typed: Option<BTreeMap<String, f64>>,
     /// The new name of an inch or other thread: only with `typed` and without `size`.
     #[serde(default)]
@@ -159,6 +161,19 @@ pub struct WeldPartEditParams {
 
 fn component_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"description": "The part's component, by id or name.", "type": ["number", "string"]})
+}
+
+/// Every key some kind has; whether the kind asked for has it is the command's check.
+fn typed_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let dims: serde_json::Map<String, serde_json::Value> = crate::cmd::weld_part_dimension_keys()
+        .into_iter()
+        .map(|key| (key.to_owned(), serde_json::json!({"type": "number", "format": "double"})))
+        .collect();
+    schemars::json_schema!({
+        "description": "Dimensions in mm by the kind's keys, which `weld.part.library` lists: all of them, or with `size` those that differ.",
+        "type": ["object", "null"],
+        "properties": dims
+    })
 }
 
 fn sketch_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {

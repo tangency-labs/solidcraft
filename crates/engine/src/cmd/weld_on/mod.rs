@@ -191,6 +191,11 @@ pub(crate) fn kinds() -> impl Iterator<Item = &'static WeldKind> {
     studs::KINDS.iter().chain(small::KINDS.iter())
 }
 
+/// Every dimension some kind has, by its key: what `typed` may name.
+pub fn weld_part_dimension_keys() -> std::collections::BTreeSet<&'static str> {
+    kinds().flat_map(|kind| kind.keys).copied().collect()
+}
+
 /// The kind `id` names.
 pub(crate) fn kind(id: &str) -> Option<&'static WeldKind> {
     kinds().find(|k| k.id.eq_ignore_ascii_case(id.trim()))
