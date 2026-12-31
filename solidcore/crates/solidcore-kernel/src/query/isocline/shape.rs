@@ -310,7 +310,8 @@ impl Shape {
                     let near = near.unwrap_or(0) as f64;
                     let n = STEPS as f64;
                     let (mut lo, mut hi) = ((near - 1.0).max(0.0) / n, (near + 1.0).min(n) / n);
-                    for _ in 0..40 {
+                    // a third off each time: down to rounding, however long the span
+                    for _ in 0..80 {
                         let (x, y) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
                         if on_bezier(&b, x).distance(p) < on_bezier(&b, y).distance(p) {
                             hi = y;
