@@ -88,13 +88,18 @@ impl Document {
         if self.measurements.is_empty() || renames.is_empty() {
             return;
         }
+        let by_name = renames.iter().map(|(_, old, new)| (old.clone(), new.clone())).collect();
         let mut measurements = std::mem::take(&mut self.measurements);
         for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
             let its = |maker: &u64| item.maker == *maker || item.maker == 0;
             if let Some((.., new)) = renames.iter().find(|(maker, old, _)| *old == item.body && its(maker)) {
                 item.body.clone_from(new);
+                crate::body_face_names::rename_bodies_in_face_name(&mut item.name, &by_name);
             } else if renames.iter().any(|(maker, _, new)| *new == item.body && its(maker)) {
                 item.gone = true;
+            } else if !renames.iter().any(|(_, old, _)| *old == item.body) {
+                // A face of another body, named by its number on one of these.
+                crate::body_face_names::rename_bodies_in_face_name(&mut item.name, &by_name);
             }
         }
         self.measurements = measurements;

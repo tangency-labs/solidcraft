@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::persistent_name::EdgeName;
+use crate::saved_sections::SectionGeometry;
 use crate::{Document, Feature, PlaneRef};
 
 /// What separates the parts of a name.
@@ -20,7 +22,7 @@ fn stand_in(name: &str, old: &str, plain: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut from = 0;
     for (at, _) in name.match_indices(&numbered) {
-        let first = at == start || matches!(name.as_bytes().get(at.wrapping_sub(1)), Some(b'|' | b'[' | b'(' | b','));
+        let first = at == start || matches!(name.as_bytes().get(at.wrapping_sub(1)), Some(b'|' | b'[' | b'(' | b',' | b':'));
         if first && name.as_bytes().get(at + numbered.len()).is_some_and(u8::is_ascii_digit) {
             out.push_str(&name[from..at]);
             out.push_str(plain);
@@ -32,7 +34,8 @@ fn stand_in(name: &str, old: &str, plain: &str) -> String {
 }
 
 /// Give the bodies in face or edge name `name` their new names (`renames`, old to new, all at once).
-/// The name is read, not searched: `Leg` is not found in `Leg2:face:1`. Whether it changed.
+/// The name is read, not searched: `Leg` is not found in `Leg2:face:1`. A name that holds none of the
+/// bodies stays exactly as it is, and so does one that can't be read. Whether it changed.
 pub fn rename_bodies_in_face_name(name: &mut String, renames: &BTreeMap<String, String>) -> bool {
     if !name.contains(":face:") {
         return false;
@@ -45,6 +48,20 @@ pub fn rename_bodies_in_face_name(name: &mut String, renames: &BTreeMap<String, 
             read = stand_in(&read, old, &plain);
         }
         bodies.insert(plain, new.clone());
+    }
+    let Ok(edge) = EdgeName::parse(crate::naming::legacy_name(&read).unwrap_or(&read)) else { return false };
+    let mut held = false;
+    for face in &edge.faces {
+        if !face.reads_whole() {
+            return false;
+        }
+        face.map(&mut |id, _| Some(id), &mut |body| {
+            held |= bodies.contains_key(body);
+            None
+        });
+    }
+    if !held {
+        return false;
     }
     let new = crate::remap_topology(&read, &BTreeMap::new(), &bodies);
     if new == *name {
@@ -98,6 +115,17 @@ impl Document {
             }
         }
         rename_bodies_in_each(self.bend_notes.iter_mut().map(|note| &mut note.face.name), renames);
+        if self.kept_faces.keys().any(|name| name.contains(":face:")) || self.kept_faces.values().any(|kept| kept.name.contains(":face:")) {
+            for (mut name, mut kept) in std::mem::take(&mut self.kept_faces) {
+                rename_bodies_in_each([&mut name, &mut kept.name], renames);
+                self.kept_faces.insert(name, kept);
+            }
+        }
+        for attachment in self.saved_sections.iter_mut().flat_map(|section| &mut section.planes).filter_map(|plane| plane.attachment.as_mut()) {
+            if let SectionGeometry::Face(name) | SectionGeometry::Bore(name) | SectionGeometry::Edge(name) = &mut attachment.support.geometry {
+                rename_bodies_in_each([name], renames);
+            }
+        }
         // An attached canvas follows with its attachment ([`Document::rename_canvas_body`]).
         for canvas in &mut self.canvases {
             if let PlaneRef::Face { name: Some(name), anchor: None, .. } = &mut canvas.plane {
@@ -161,6 +189,31 @@ mod tests {
             let edge = format!("{other}:face:0|{other}:face:1");
             assert_eq!(renamed("C:face:0|C:face:1", &[("C", other)]), edge);
             assert_eq!(renamed(&edge, &[(other, "C")]), "C:face:0|C:face:1");
+        }
+    }
+
+    /// Neither a body whose name ends in the renamed one's after a separator, nor any body beside it.
+    #[test]
+    fn another_body_with_a_separator_in_its_name_keeps_its_faces() {
+        for name in [
+            "My|Leg:face:1",
+            "My|Leg:face:0|My|Leg:face:1",
+            "F2:top#[My,Leg:face:1]",
+            "Side|Left:face:3",
+            "A|B:face:0|A|B:face:1",
+            "A,B:face:0|A,B:face:1",
+            "F9:side:l2|F2:top",
+        ] {
+            assert_eq!(renamed(name, &[("Leg", "Bank")]), name);
+        }
+        assert_eq!(renamed("X|A|B:face:1", &[("A|B", "C")]), "X|A|B:face:1");
+        // Nor is a name changed twice, where the new body's name ends in the old one's.
+        for (old, new) in [("Leg", "Side|Left"), ("Leg", "Left|Leg"), ("Leg", "x,Leg"), ("A|B", "X|A|B"), ("Leg", "My Leg")] {
+            for text in [format!("{old}:face:3"), format!("{old}:face:0|{old}:face:2")] {
+                let once = renamed(&text, &[(old, new)]);
+                assert_eq!(once, text.replace(&format!("{old}:"), &format!("{new}:")));
+                assert_eq!(renamed(&once, &[(old, new)]), once, "{old} -> {new}");
+            }
         }
     }
 

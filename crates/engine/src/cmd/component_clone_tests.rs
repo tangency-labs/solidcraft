@@ -3671,18 +3671,50 @@ fn renaming_a_body_past_400_features_keeps_what_is_picked_on_it() {
             s.doc.appearances.faces.iter().all(|f| f.body == new && f.name.as_deref().is_none_or(|n| !n.contains(":face:") || n.starts_with(new)))
         );
     }
+    // New names that end in the old one after a `|`, or are cut by it in another order.
+    for new in ["Side|Left", "Left|Leg", "Leg"] {
+        let old = s.doc.appearances.faces[0].body.clone();
+        run(&mut s, "body.rename", json!({"body":old,"name":new}));
+        assert!(feature_errors(&s).is_empty(), "{new}: {:?}", feature_errors(&s));
+        near(leg_volume(&s, new), volume);
+    }
     // The command's form for a list of bodies.
     run(&mut s, "body.rename", json!({"bodies":["Leg"],"name":"Post"}));
     near(leg_volume(&s, "Post"), volume);
     assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
-    // Undone whole: the five renames and the box.
-    for _ in 0..6 {
+    // Undone whole: the eight renames and the box.
+    for _ in 0..9 {
         run(&mut s, "edit.undo", json!({}));
     }
     assert!(feature_errors(&s).is_empty(), "{:?}", feature_errors(&s));
     near(leg_volume(&s, "Leg"), volume);
     let names = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["features"].clone();
     assert_eq!(names(&s.doc.to_json()), names(&before));
+}
+
+/// The colour of a face and a kept measurement on it, of a body that a component took: no feature is
+/// picked on it, so the rename could do without building the design again, but its faces have the names
+/// of the body it was before (#45671).
+#[test]
+fn a_moved_bodys_colour_and_measurement_follow_its_new_name() {
+    let mut s = a_leg_moved(400);
+    component(&mut s, "Part");
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "component.move_bodies", json!({"bodies":["Leg"],"component":"Part"}));
+    run(&mut s, "appearance.assign", json!({"faces":[[6,0,3]],"body":"Leg","color":"#ff0000"}));
+    let name = s.doc.appearances.faces[0].name.clone().unwrap();
+    assert!(name.starts_with("Leg:face:"), "the case is the one meant: {name}");
+    let maker = s.model.state().body("Leg").unwrap().feature;
+    let item = serde_json::json!({"type":"face","body":"Leg","maker":maker,"name":name});
+    let kept = serde_json::from_value(serde_json::json!({"id":900000,"name":"M","value":"area","items":[item]})).unwrap();
+    s.doc_mut().measurements.push(kept);
+    run(&mut s, "body.rename", json!({"body":"Leg","name":"Bank"}));
+    let wanted = name.replace("Leg:", "Bank:");
+    assert_eq!(s.doc.appearances.faces[0].name.as_ref(), Some(&wanted));
+    assert_eq!((s.doc.measurements[0].items[0].body.as_str(), &s.doc.measurements[0].items[0].name), ("Bank", &wanted));
+    let state = s.model.state();
+    let faces = solidcraft_doc::naming::face_names(state.body("Bank").unwrap());
+    assert!(faces.contains(&wanted), "the model has the names the design does: {faces:?}");
 }
 
 /// A joint on faces picked by their numbers follows the rename too (see the test above it).

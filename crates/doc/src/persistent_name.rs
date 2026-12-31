@@ -374,6 +374,20 @@ impl FaceName {
         self.map_in(Place::Name, f, body)
     }
 
+    /// Whether it and every name inside it reads as the name of a face. One that does not is part of a
+    /// body's own name, cut at a separator in it: `My|Leg:face:1` reads as an edge of `My` and a face
+    /// of `Leg`.
+    pub(crate) fn reads_whole(&self) -> bool {
+        let base = match &self.base {
+            Base::Other(_) => false,
+            Base::Blend { rounds: Rounds::Edge(edge), .. } => edge.faces.iter().all(Self::reads_whole),
+            Base::Inner { offsets, .. } => offsets.reads_whole(),
+            _ => true,
+        };
+        let around = |s: &Suffix| if let Suffix::Piece(q) = s { q.around.iter().all(Self::reads_whole) } else { true };
+        base && self.suffixes.iter().all(around)
+    }
+
     fn map_in(
         &self,
         place: Place,
