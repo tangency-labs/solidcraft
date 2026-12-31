@@ -1,1 +1,0 @@
-offset: Delete Face on several separate rounds that each end in a later round's corner takes them off one after the other where one step left a ridge of an old round in a corner or was refused, and a round it cannot take off without such a ridge is refused (#38572)

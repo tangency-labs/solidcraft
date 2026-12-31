@@ -12,11 +12,74 @@ use crate::{ConstraintKind, CurveKind, Sketch};
 /// A radius this close (mm) to its dimension is there already.
 const SAME_RADIUS: f64 = 1e-9;
 
+/// How many radii the centre of a rounded corner may be from the point where its two lines meet for
+/// the arc to be scaled about that point: lines at 29 degrees or more. The arc's centre moves by as
+/// many times the change of the radius. The round end of a tab whose sides are nearly parallel would
+/// slide far along it, the lines meeting far away.
+const CORNER_REACH: f64 = 4.0;
+
+/// A rounded corner asked for a larger radius than the lines beside it have room for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TightRound {
+    /// The arc of the corner.
+    pub arc: String,
+    /// The radius it is asked for.
+    pub radius: f64,
+    /// The radius at which a line beside it has no length left.
+    pub largest: f64,
+}
+
 impl Sketch {
+    /// The rounded corner that has no room for the radius `asked` gives it, the lines of this solved
+    /// sketch staying where they are. `asked` is the same sketch with new dimension values. `None`
+    /// when every corner has room, or when the corners that change do not all grow to one radius:
+    /// there is no single largest one then.
+    ///
+    /// An arc tangent to two lines scales about the point where they meet, so each end of a line
+    /// moves along it in proportion to the radius: the length left is linear in the radius.
+    pub fn round_without_room(&self, asked: &Sketch) -> Option<TightRound> {
+        // Per line end at a growing arc: the arc, the point its lines meet at and its radius.
+        let mut ends: BTreeMap<usize, (usize, Vec2, f64)> = BTreeMap::new();
+        let mut lines = std::collections::BTreeSet::new();
+        let mut radius: Option<f64> = None;
+        for (arc, wanted) in asked.dimensioned_radii() {
+            let Some(CurveKind::Arc { a, b, .. }) = self.curves.get(arc).map(|x| x.kind.clone()) else { continue };
+            let Some(now) = self.radius(arc).filter(|r| *r > SAME_RADIUS) else { continue };
+            if (wanted - now).abs() <= SAME_RADIUS {
+                continue;
+            }
+            let (Some(first), Some(second)) = (self.tangent_line_at(arc, a), self.tangent_line_at(arc, b)) else { continue };
+            let Some(corner) = self.lines_corner(first, second) else { continue };
+            if wanted < now || radius.is_some_and(|r| (r - wanted).abs() > SAME_RADIUS) {
+                return None;
+            }
+            radius = Some(wanted);
+            for p in [a, b] {
+                ends.insert(p, (arc, corner, now));
+            }
+            lines.extend([first, second]);
+        }
+        let radius = radius?;
+        let mut tight: Option<(usize, f64)> = None;
+        for line in lines {
+            let (a, b) = self.line_points(line)?;
+            let rounds = [a, b].map(|p| ends.get(&p));
+            let Some(&(arc, ..)) = rounds.into_iter().flatten().next() else { continue };
+            let line = [self.point(a)?, self.point(b)?];
+            let limit = cad_geom::sketch::radius_using_up_line(line, rounds.map(|r| r.map(|&(_, corner, now)| (corner, now))));
+            if let Some(limit) = limit.filter(|l| *l < radius && tight.is_none_or(|(_, least)| *l < least)) {
+                tight = Some((arc, limit));
+            }
+        }
+        let (arc, largest) = tight?;
+        Some(TightRound { arc: self.curves.get(arc)?.id.clone(), radius, largest })
+    }
+
     /// Puts each arc that rounds the corner of two lines, tangent to both at its ends, at the radius
     /// its dimension gives (its own, or through Equal constraints), and the ends of the two lines
     /// with it: the arc is scaled about the point where the lines meet, so the lines only get longer
-    /// or shorter. Returns whether any arc changed. Where a line has no room for the new arc, or a
+    /// or shorter. An arc more than [`CORNER_REACH`] radii from that point is left as it is.
+    /// Returns whether any arc changed. Where a line has no room for the new arc, or a
     /// point that would move is held, nothing does and the answer is `false`.
     ///
     /// Other constraints are not looked at: solve the sketch afterwards.
@@ -33,6 +96,9 @@ impl Sketch {
             }
             let (Some(first), Some(second)) = (self.tangent_line_at(arc, a), self.tangent_line_at(arc, b)) else { continue };
             let Some(corner) = self.lines_corner(first, second) else { continue };
+            if self.point(c).is_none_or(|at| at.dist(corner) > CORNER_REACH * now) {
+                continue;
+            }
             for p in [c, a, b] {
                 let Some(at) = self.point(p) else { return false };
                 let to = corner + (at - corner) * (radius / now);

@@ -109,8 +109,8 @@ fn a_rod_cut_by_one_crossing_it_at_8_degrees_still_leaves_all_of_it() {
 /// SolidCraft 0.69.0 saved `crossed-rods-join-refused-0.69.0.sc`: the rods of radius 5 and 2
 /// crossing at 20 degrees, their distance apart the parameter `d`, joined at 30 mm and then changed
 /// to 6.99998 mm. 0.69.0 refused the join and saved the first rod alone, `pi 25 200`. Opened, the
-/// design is shown as saved, the rebuild says the body came out differently, and Undo shows the
-/// two joined.
+/// design is shown as saved, then the rebuild shows the two joined and says so, and Undo shows it
+/// as it was saved.
 #[test]
 fn a_join_of_crossed_rods_refused_by_0_69_0_builds_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/crossed-rods-join-refused-0.69.0.sc");
@@ -121,10 +121,10 @@ fn a_join_of_crossed_rods_refused_by_0_69_0_builds_when_its_design_is_opened() {
     assert!(rel(shown, saved) < 1e-9, "shown as saved: {shown}");
     assert!(s.model.results.iter().any(|r| r.name == "Cylinder2" && r.error.is_some()), "0.69.0 refused it: {:?}", s.model.results);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently"), "{said}");
-    let kept = volume(&mut s);
-    assert!(rel(kept, saved) < 1e-9, "kept as saved: {kept}");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains("Cylinder2 failed when this design was saved") && said.contains("so Body1 is shown as rebuilt"), "{said}");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     joined(&mut s, "rebuilt");
+    run(&mut s, "edit.undo", json!({}));
+    let undone = volume(&mut s);
+    assert!(rel(undone, saved) < 1e-9, "Undo shows it as saved: {undone}");
 }

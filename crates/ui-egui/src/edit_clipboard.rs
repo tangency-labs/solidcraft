@@ -191,14 +191,12 @@ pub fn pasting_features(app: &SolveApp) -> bool {
         && (!app.session.clipboard.is_empty() || foreign(app).is_some_and(|c| !c.features.is_empty()))
 }
 
-/// The same engine paste serves the keyboard and the Sketches folder/group menus.
-fn paste_features(app: &mut SolveApp, component: u64, path: Vec<u64>) -> Result<Value, String> {
+/// The same engine paste serves the keyboard and the Sketches folder/group menus. The pasted
+/// sketches go into `group`, as `browser.move` takes it.
+fn paste_features(app: &mut SolveApp, component: u64, path: Vec<u64>, group: Option<Value>) -> bool {
     let copy = foreign(app).filter(|c| !c.features.is_empty()).cloned();
-    let from_design = copy.is_some();
-    if let Some(copy) = copy {
-        app.session.foreign_copy = Some(copy);
-    }
-    app.run("timeline.paste", json!({ "component": component, "component_path": path, "from_design": from_design }))
+    let params = json!({ "component": component, "component_path": path, "from_design": copy.is_some() });
+    crate::paste_job::features(app, copy, params, group)
 }
 
 /// Whether copied or cut bodies are what Paste pastes now (a Bodies folder's menu offers them).
@@ -221,23 +219,15 @@ pub fn paste_into_group(
 ) -> bool {
     let (Some(group), Some((component, path))) = (group, into.clone()) else { return paste_into(app, at, false, into) };
     if folder == "sketches" && pasting_features(app) {
-        let Ok(out) = paste_features(app, component, path) else { return false };
-        let items: Vec<String> = out
-            .get("pasted")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("id").and_then(Value::as_u64))
-            .filter(|id| app.session.doc.feature(*id).is_some_and(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })))
-            .map(|id| id.to_string())
-            .collect();
-        if !items.is_empty() {
-            let _ = app.run("browser.move", json!({ "component": component, "folder": "sketches", "items": items, "group": group }));
-        }
-        return true;
+        return paste_features(app, component, path, Some(json!({ "component": component, "folder": "sketches", "group": group })));
     }
+    let before = crate::paste_job::latest(app);
     if !paste_into(app, at, false, into) {
         return false;
+    }
+    // Bodies of another design may still be on their way.
+    if crate::paste_job::then_group(app, before, json!({ "component": component, "folder": "bodies", "group": group })) {
+        return true;
     }
     let items: Vec<String> =
         app.session.selection.iter().filter_map(|s| if let Sel::Body { name } = s { Some(name.clone()) } else { None }).collect();
@@ -345,7 +335,8 @@ pub fn copy(app: &mut SolveApp) -> bool {
         let n = out.get("curves").and_then(Value::as_u64).unwrap_or(0) + out.get("points").and_then(Value::as_u64).unwrap_or(0);
         let k = out.get("constraints").and_then(Value::as_u64).unwrap_or(0);
         let text = format!("SolidCraft sketch geometry: {n} entities, {k} constraints and dimensions");
-        app.set_status(format!("Copied {n} sketch entities with {k} constraints and dimensions"), false);
+        let said = tr!(app, "clipboard.copied_sketch", count = &n.to_string(), constraints = &k.to_string());
+        app.set_localized_status(said, false);
         leave_text(app, text);
         return true;
     }
@@ -358,15 +349,9 @@ pub fn copy(app: &mut SolveApp) -> bool {
         app.session.clipboard.clear();
         replace_clipboard(app);
         let names: Vec<String> = placements.iter().filter_map(|p| app.session.occurrence_placement(p).ok()).map(|p| p.name).collect();
-        app.set_status(
-            format!(
-                "Copied {} ({} pastes an instance, {} a new copy)",
-                names.join(", "),
-                crate::ui_kit::chord_label("Ctrl+V"),
-                crate::ui_kit::chord_label("Ctrl+Shift+V")
-            ),
-            false,
-        );
+        let (paste, paste_new) = (crate::ui_kit::chord_label("Ctrl+V"), crate::ui_kit::chord_label("Ctrl+Shift+V"));
+        let said = tr!(app, "clipboard.copied_components", names = &names.join(", "), paste = &paste, paste_new = &paste_new);
+        app.set_localized_status(said, false);
         leave_text(app, format!("SolidCraft components: {}", names.join(", ")));
         app.foreign_copy = solidcraft_engine::ForeignCopy::of(&app.session, Vec::new(), placements.clone()).ok().map(std::sync::Arc::new);
         app.copied_placements = placements;
@@ -376,7 +361,7 @@ pub fn copy(app: &mut SolveApp) -> bool {
     if features.is_empty() && !bodies.is_empty() {
         app.session.clipboard.clear();
         replace_clipboard(app);
-        app.set_status(format!("Copied {}", bodies.join(", ")), false);
+        app.set_localized_status(tr!(app, "clipboard.copied", names = &bodies.join(", ")), false);
         leave_text(app, format!("SolidCraft bodies: {}", bodies.join(", ")));
         app.foreign_copy = solidcraft_engine::ForeignCopy::of(&app.session, bodies.clone(), Vec::new()).ok().map(std::sync::Arc::new);
         app.copied_bodies = bodies;
@@ -391,7 +376,7 @@ pub fn copy(app: &mut SolveApp) -> bool {
     replace_clipboard(app);
     app.foreign_copy = app.session.foreign_copy.clone();
     let names: Vec<&str> = out.get("copied").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    app.set_status(format!("Copied {}", names.join(", ")), false);
+    app.set_localized_status(tr!(app, "clipboard.copied", names = &names.join(", ")), false);
     leave_text(app, format!("SolidCraft features: {}", names.join(", ")));
     true
 }
@@ -467,17 +452,24 @@ fn cut_set(app: &SolveApp) -> Result<CutSet, String> {
 }
 
 /// What Cut says it marked, and how to leave it: "Cut 1 component, 3 features, 1 body (Esc to Cancel)".
-fn cut_summary(set: &CutSet) -> String {
-    let count = |n: usize, one: &str, many: &str| (n > 0).then(|| format!("{n} {}", if n == 1 { one } else { many }));
-    let parts: Vec<String> = [
-        count(set.placements.len(), "component", "components"),
-        count(set.features.len(), "feature", "features"),
-        count(set.bodies.len(), "body", "bodies"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    format!("Cut {} (Esc to Cancel)", parts.join(", "))
+fn cut_summary(app: &SolveApp, set: &CutSet) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match set.placements.len() {
+        0 => {}
+        1 => parts.push(tr!(app, "clipboard.cut_component_one", count = "1")),
+        n => parts.push(tr!(app, "contact.components_count", count = &n.to_string())),
+    }
+    match set.features.len() {
+        0 => {}
+        1 => parts.push(tr!(app, "ui.ai_tool_sum_features_one", count = "1")),
+        n => parts.push(tr!(app, "ui.ai_tool_sum_features_other", count = &n.to_string())),
+    }
+    match set.bodies.len() {
+        0 => {}
+        1 => parts.push(tr!(app, "ui.browser_bodies_one", count = "1")),
+        n => parts.push(tr!(app, "ui.browser_bodies_other", count = &n.to_string())),
+    }
+    tr!(app, "clipboard.cut_marked", what = &parts.join(", "))
 }
 
 /// The names of what `set` marks, for the system clipboard text.
@@ -506,7 +498,7 @@ pub fn cut(app: &mut SolveApp) -> bool {
         };
         clear_clipboard(app);
         let names = cut_names(app, &set);
-        app.set_status(cut_summary(&set), false);
+        app.set_localized_status(cut_summary(app, &set), false);
         leave_text(app, format!("SolidCraft cut: {}", names.join(", ")));
         // Another design pastes copies of the bodies and components cut, but features never leave their
         // design: a cut that holds any feature leaves another design nothing to paste.
@@ -528,7 +520,7 @@ pub fn cut(app: &mut SolveApp) -> bool {
     replace_clipboard(app);
     app.foreign_sketch_clip = app.session.sketch_clipboard.clone();
     let n = out.get("curves").and_then(Value::as_u64).unwrap_or(0) + out.get("points").and_then(Value::as_u64).unwrap_or(0);
-    app.set_status(format!("Cut {n} sketch entities"), false);
+    app.set_localized_status(tr!(app, "clipboard.cut_sketch", count = &n.to_string()), false);
     leave_text(app, format!("SolidCraft sketch geometry: {n} entities"));
     true
 }
@@ -587,7 +579,7 @@ pub fn paste_sketch(app: &mut SolveApp, at: Option<Pos2>, how: SketchPaste) -> b
     };
     let Ok(out) = app.run("sketch.paste", params) else { return false };
     let n = out.get("curves").and_then(Value::as_array).map_or(0, Vec::len) + out.get("points").and_then(Value::as_array).map_or(0, Vec::len);
-    app.set_status(format!("Pasted {n} sketch entities (selected: drag them, or press M to move them)"), false);
+    app.set_localized_status(tr!(app, "clipboard.pasted_sketch", count = &n.to_string()), false);
     true
 }
 
@@ -666,7 +658,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
             return false;
         };
         let made: Vec<&str> = out.get("bodies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        app.set_status(format!("Pasted {}", made.join(", ")), false);
+        app.set_localized_status(tr!(app, "clipboard.pasted", names = &made.join(", ")), false);
         return true;
     }
     if app.session.clipboard.is_empty() {
@@ -675,7 +667,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
     }
     // Into that component (that placement), each where its original is in the world.
     let (component, path) = into;
-    app.run("timeline.paste", json!({ "component": component, "component_path": path })).is_ok()
+    crate::paste_job::features(app, None, json!({ "component": component, "component_path": path }), None)
 }
 
 /// Place the copied design's origin on the pointed solid surface, otherwise its parent's
@@ -717,27 +709,12 @@ fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
 /// origin; they are selected.
 fn paste_from_design(app: &mut SolveApp, copy: std::sync::Arc<solidcraft_engine::ForeignCopy>, (component, path): (u64, Vec<u64>)) -> bool {
     if !copy.features.is_empty() {
-        return paste_features(app, component, path).is_ok();
+        return paste_features(app, component, path, None);
     }
-    let design = copy.design.clone();
-    app.session.foreign_copy = Some(copy);
     // Components go to the target's origin, or where they were in the world (#17621).
     let placement = if app.preferences.paste_components_at_origin { "origin" } else { "world" };
-    let Ok(out) = app.run("component.paste_from_design", json!({ "component": component, "component_path": path, "placement": placement })) else {
-        return false;
-    };
-    if let Some(paths) = out.get("paths").and_then(Value::as_array) {
-        // Pasted components arrive folded.
-        for path in paths {
-            let path: Vec<u64> = path.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
-            crate::browser::close_placement(app, &path);
-        }
-        app.set_status(format!("Pasted independent copies of the components copied in {design}"), false);
-        return true;
-    }
-    let made: Vec<&str> = out.get("bodies").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-    app.set_status(format!("Pasted {} as imported bodies (without their history)", made.join(", ")), false);
-    true
+    let params = json!({ "component": component, "component_path": path, "placement": placement });
+    crate::paste_job::foreign(app, copy, params, path)
 }
 
 /// Move what was cut into `into` (a component, placed by its placement), where it is, in one
@@ -792,7 +769,11 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
     }
     let count = moved.len();
     let _ = app.run("select.set", json!({ "items": moved }));
-    app.set_status(format!("Moved {count} {}", if count == 1 { "item" } else { "items" }), false);
+    let said = match count {
+        1 => tr!(app, "clipboard.moved_one", count = "1"),
+        n => tr!(app, "clipboard.moved_other", count = &n.to_string()),
+    };
+    app.set_localized_status(said, false);
     true
 }
 
@@ -802,26 +783,20 @@ fn paste_cut(app: &mut SolveApp, (component, path): (u64, Vec<u64>)) -> bool {
 fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Vec<u64>)) -> bool {
     let mut made = Vec::new();
     let mut names = Vec::new();
-    // What a new copy leaves behind (a joint to a part not copied, an image): said with the paste.
-    let mut notices: Vec<String> = Vec::new();
+    let mut copies = Vec::new();
     for path in app.copied_placements.clone() {
         let Some(placement) = app.session.occurrence_placement(&path).ok() else { continue };
         // Placed by that placement: a component placed more than once gets it in each.
         let source = json!({ "occurrence": placement.occurrence, "path": path, "parent": active, "parent_path": base, "in_place": true });
-        let out = if new_copy {
+        if new_copy {
             let mut p = source;
             p["component"] = json!(placement.component);
-            app.run("component.paste_new", p)
-        } else {
-            app.run("occurrence.copy", source)
-        };
-        // A paste that can't be done (into itself) has said why.
-        let Ok(out) = out else { return false };
-        for notice in out["notices"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if !notices.iter().any(|n| n == notice) {
-                notices.push(notice.to_string());
-            }
+            copies.push(p);
+            names.push(placement.name);
+            continue;
         }
+        // A paste that can't be done (into itself) has said why.
+        let Ok(out) = app.run("occurrence.copy", source) else { return false };
         if let Some(id) = out.get("occurrence").and_then(Value::as_u64) {
             let path: Vec<u64> = base.iter().copied().chain([id]).collect();
             // Pasted components arrive folded.
@@ -830,18 +805,15 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
         }
         names.push(placement.name);
     }
-    if made.is_empty() {
+    if made.is_empty() && copies.is_empty() {
         app.set_status(tr!(app, "clipboard.components_gone").to_string(), true);
         return false;
     }
-    let _ = app.run("select.set", json!({ "items": made }));
-    let how = if new_copy { "a new copy" } else { "a new instance" };
-    let done = format!("Pasted {how} of {}", names.join(", "));
-    if notices.is_empty() {
-        app.set_status(done, false);
-    } else {
-        app.set_status(format!("{done}. {}", notices.join("; ")), false);
+    if new_copy {
+        return crate::paste_job::components(app, copies, names, base);
     }
+    let _ = app.run("select.set", json!({ "items": made }));
+    app.set_status(format!("Pasted a new instance of {}", names.join(", ")), false);
     true
 }
 

@@ -610,8 +610,8 @@ fn a_vertex_a_hair_before_the_corner_face_keeps_the_run() {
     }
 }
 
-/// A corner's lean runs on through the joints of the curve beside it (`targets`' module notes, A lean
-/// runs on through the cuts). The plane z = 0, side `b` leaving the corner at the slant `(1, 2)`, so
+/// A corner's lean runs on through the joints of the curve beside it (`targets`' module notes, A
+/// corner's lean runs on through the cuts). The plane z = 0, side `b` leaving the corner at the slant `(1, 2)`, so
 /// `a`, along x there, leans; `a` follows its free row, its corner at its start or its end.
 /// - A line with a joint (a knot held three times, which changes no point) a length `h` from the
 ///   corner has the rows of the line without one. The bound is rounding's: a stretch's `T_2` holds
@@ -641,7 +641,7 @@ fn a_corners_lean_runs_on_through_a_joint() {
             fade: 0.25,
             bisect: None,
         };
-        // no lean at the free end, which a joint on the way would stop
+        // no lean at the free end: only the corner's is read here
         let mut vertices = [v(free), v(Vec3::Y)];
         if at_end {
             vertices.reverse();
@@ -654,7 +654,7 @@ fn a_corners_lean_runs_on_through_a_joint() {
             lines: &[],
         };
         let mut pa = side_plan(&side, None).unwrap();
-        pa.follow(&[], &mut |_| Ok(free)).unwrap();
+        pa.follow(&[], &mut |_, _| Ok(Vec3::Y)).unwrap();
         let pb = plan_of(&fb, order, Vec3::X, false);
         let [ca, _] = corner_solve(
             CornerSide { plan: &pa, at_end },
