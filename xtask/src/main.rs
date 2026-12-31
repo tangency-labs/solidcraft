@@ -312,8 +312,9 @@ commands:
                   (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step).
                   --affected runs, instead of every test, those of the changed modules and the ones
-                  under a second in the packages that depend on them (xtask/src/affected.rs), and no
-                  clippy, tests or web-offline-test when no code changed; it needs cargo-nextest.
+                  that take CI under 1.5 s in the packages that depend on them (xtask/src/affected.rs),
+                  and no clippy, tests or web-offline-test when no code changed; it needs
+                  cargo-nextest, and gh, logged in, to download the times of CI's nightly run.
                   --list prints what --affected would run
 ";
 

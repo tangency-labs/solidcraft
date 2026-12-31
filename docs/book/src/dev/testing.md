@@ -50,17 +50,20 @@ tests it runs only the ones your change is likely to break:
 
 - every test of the modules whose files changed (`src/cmd/sheet.rs` is `cmd::sheet`), or of the whole
   package when its tests are few or the change does not name a module (`lib.rs`, its manifest);
-- of the changed packages and all that depend on them, the tests that take under a second.
+- of the changed packages and all that depend on them, the tests that take CI under 1.5 seconds.
 
 When no code changed, it runs no clippy, tests or web-offline-test. When only `xtask` can be affected,
-as by a change to a skill in `.agents/`, it checks and tests that package alone. `--list` prints what it would run
-and about how long that takes, and stops. It needs cargo-nextest. It reads each test's time from the
-reports that earlier runs of `ci` and `fast` left in `target/`, in this checkout and its other
-worktrees. Without any, it runs all of those packages' tests once. It builds the workspace's tests as
-`ci` does, so it saves test time, not build time.
+as by a change to a skill in `.agents/`, it checks and tests that package alone. `--list` prints what
+it would run and about how long that takes, and stops.
+
+The times are those of CI's last nightly run on `main`, so the same change runs the same tests on
+every machine. The GitHub CLI, `gh`, downloads them (about 2 MB) when there is a newer run, and needs
+you to be logged in. Without it, or offline, the times downloaded last are used, and with none, all
+tests of those packages run. It also needs cargo-nextest. It builds the workspace's tests as CI does,
+so it saves test time, not build time.
 
 It can miss a break. On 341 pull requests whose own CI run had failed, it would have shown a failure
-in 86 % of them, for about a fifth of the test time. The merge batch runs the rest.
+in 86 % of them, for less than a quarter of the test time. The merge batch runs the rest.
 
 CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
 compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what

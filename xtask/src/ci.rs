@@ -304,8 +304,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             return Err("--affected needs cargo-nextest (https://nexte.st/docs/installation/pre-built-binaries/)".into());
         }
         let meta = crate::metadata()?;
-        let times = crate::affected::Times::recorded(root, &meta);
-        let choice = crate::affected::choose(root, &meta, paths, &times)?;
+        let reached = crate::affected::Reached::by(root, &meta, paths)?;
+        let times = if reached.needs_times() { crate::affected::Times::from_ci(root, &meta) } else { Default::default() };
+        let choice = reached.choose(&times);
         eprint!("{}", choice.report(&times, std::thread::available_parallelism().map_or(1, |n| n.get())));
         if o.list {
             return Ok(());

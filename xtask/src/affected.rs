@@ -8,34 +8,33 @@
 //! - of the changed packages and every package that depends on them, the tests that take under
 //!   [`QUICK`].
 //!
-//! `scripts/ci/affected.py` maps files to packages, as it does for CI. A test's time is read from
-//! the reports that earlier nextest runs of `cargo xtask ci` and `fast` left in the `target/` of this
-//! checkout and its other worktrees: a test that no report names runs, and its time is known from
-//! then on. It is a guess, not a proof: the merge batch runs every dependent's tests.
+//! `scripts/ci/affected.py` maps files to packages, as it does for CI. A test's time is the one it
+//! took in CI's last nightly run on main, which runs them all: the same for everyone, so the same
+//! change runs the same tests on a fast machine and on a slow one. `gh` downloads that run's report,
+//! and `target/ci-test-times/` keeps it until the next. A test that is not in the report runs. It is a
+//! guess, not a proof: the merge batch runs every dependent's tests.
 //!
 //! Why these rules: on 341 pull requests whose own CI run failed between 19 November and 28 December
-//! 2026, they would have shown a failure in 86 % of them for about a fifth of the suite's test time.
-//! The changed packages alone (`cargo xtask fast`) would have in 75 %, for a third of the time.
+//! 2026, they would have shown a failure in 86 % of them for less than a quarter of the suite's test
+//! time. The changed packages alone (`cargo xtask fast`) would have in 75 %, for a third of the time.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
-/// A dependent's test runs when it takes less than this, in seconds.
-const QUICK: f64 = 1.0;
+/// A dependent's test runs when it takes less than this in CI, in seconds.
+const QUICK: f64 = 1.5;
 
-/// A changed package whose tests take less than this together, in seconds, runs whole.
+/// A changed package whose tests take less than this in CI together, in seconds, runs whole.
 const SMALL_PACKAGE: f64 = 600.0;
 
-/// How many reports are read, newest first, and how many of a test's times count: the fastest of
-/// them, so one run on a busy machine does not make a quick test look slow.
-const REPORTS: usize = 40;
-const TIMES_PER_TEST: usize = 3;
+/// Where CI runs.
+const CI_REPOSITORY: &str = "tangency-labs/solidcraft";
 
 /// What runs of one changed package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +57,7 @@ pub struct Choice {
     solidcore: bool,
 }
 
-/// The recorded time of each test, in seconds, by nextest's binary id and the test's name.
+/// What each test took in CI, in seconds, by nextest's binary id and the test's name.
 #[derive(Debug, Default)]
 pub struct Times(BTreeMap<String, BTreeMap<String, f64>>);
 
@@ -76,51 +75,112 @@ impl Times {
         self.0.keys().any(|b| package_of(b) == package)
     }
 
-    /// From the texts of junit reports, the newest first.
-    fn from_reports<'a>(reports: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut seen: HashMap<(String, String), (usize, f64)> = HashMap::new();
-        for xml in reports {
-            // A report cut short by a stopped run still says what its tests took.
-            for (binary, test, time) in junit_times(xml) {
-                let (n, fastest) = seen.entry((binary, test)).or_insert((0, f64::INFINITY));
-                if *n < TIMES_PER_TEST {
-                    *n += 1;
-                    *fastest = fastest.min(time);
+    /// From CI's last nightly run, for the test binaries that `meta` (`cargo metadata`) has too.
+    /// Without `gh` or a connection it says so and takes the report kept from an earlier run. With
+    /// none it knows no times, and every test the change can reach runs.
+    pub fn from_ci(root: &Path, meta: &serde_json::Value) -> Self {
+        let target = root.join(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| "target".into()));
+        let folder = target.join("ci-test-times");
+        let report = latest_report(&folder).or_else(|e| {
+            let kept = kept_reports(&folder).pop();
+            match &kept {
+                Some((run, _)) => {
+                    eprintln!("ci: --affected: cannot get CI's latest test times ({e}): using those of its run {run}, kept from before")
                 }
+                None => eprintln!("ci: --affected: no test times from CI ({e}): every test the change can reach runs"),
             }
-        }
+            kept.map(|(_, path)| path).ok_or(())
+        });
+        let xml = report.ok().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        let mut times = Self::from_report(&xml);
+        times.keep(&binary_ids(meta));
+        times
+    }
+
+    fn from_report(xml: &str) -> Self {
         let mut times = Self::default();
-        for ((binary, test), (_, time)) in seen {
+        for (binary, test, time) in junit_times(xml) {
             times.0.entry(binary).or_default().insert(test, time);
         }
         times
     }
 
-    /// From the reports in the target directories of this checkout and its other worktrees, for the
-    /// test binaries that `meta` (`cargo metadata`) still has.
-    pub fn recorded(root: &Path, meta: &serde_json::Value) -> Self {
-        let mut targets: BTreeSet<PathBuf> = worktrees(root).into_iter().map(|w| w.join("target")).collect();
-        targets.insert(root.join(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| "target".into())));
-        let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for runs in targets.iter().filter_map(|t| std::fs::read_dir(t.join("xtask-nextest")).ok()) {
-            for report in runs.filter_map(|r| r.ok()).map(|r| r.path().join("junit.xml")) {
-                if let Ok(at) = report.metadata().and_then(|m| m.modified()) {
-                    files.push((at, report));
-                }
-            }
-        }
-        files.sort_by(|a, b| b.cmp(a));
-        let texts: Vec<String> = files.iter().take(REPORTS).filter_map(|(_, f)| std::fs::read_to_string(f).ok()).collect();
-        let mut times = Self::from_reports(texts.iter().map(String::as_str));
-        times.keep(&binary_ids(meta));
-        times
-    }
-
     /// Forgets the binaries that are not in `ids`: nextest refuses a filter that names one it does
-    /// not know, and an old report can hold a test binary that was renamed or removed since.
+    /// not know, and main can have a test binary that this branch does not.
     fn keep(&mut self, ids: &BTreeSet<String>) {
         self.0.retain(|binary, _| ids.contains(binary));
     }
+}
+
+/// The reports in `folder`, each with the CI run it is from, the newest run last.
+fn kept_reports(folder: &Path) -> Vec<(u64, PathBuf)> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().filter_map(|f| f.ok()).map(|f| f.path());
+    let mut kept: Vec<_> =
+        files.filter(|f| f.extension().is_some_and(|e| e == "xml")).filter_map(|f| Some((f.file_stem()?.to_str()?.parse().ok()?, f))).collect();
+    kept.sort();
+    kept
+}
+
+/// The junit report of CI's last nightly run on main that has one, in `folder`: downloaded unless it
+/// is there already. GitHub gives it only to someone logged in, so `gh` fetches it.
+fn latest_report(folder: &Path) -> Result<PathBuf, String> {
+    let runs = "run list --workflow ci.yml --event schedule --branch main --status completed --limit 5 --json databaseId --jq .[].databaseId";
+    let runs = gh(&runs.split(' ').collect::<Vec<_>>(), Duration::from_secs(20))?;
+    let mut result = Err("it has no finished nightly run".to_string());
+    for run in runs.split_whitespace() {
+        let report = folder.join(format!("{run}.xml"));
+        if report.is_file() {
+            return Ok(report);
+        }
+        eprintln!("ci: --affected: downloading the test times of CI's nightly run {run} (about 2 MB)");
+        result = download_report(run, folder, &report);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+/// Downloads the junit report of `run` to `report`, and drops the older ones in `folder`.
+fn download_report(run: &str, folder: &Path, report: &Path) -> Result<PathBuf, String> {
+    let part = folder.join(format!("part-{}", std::process::id()));
+    let fetched = gh(&["run", "download", run, "--name", "junit", "--dir", &part.to_string_lossy()], Duration::from_secs(60)).and_then(|_| {
+        let xml = std::fs::read_to_string(part.join("junit.xml")).map_err(|e| format!("run {run}: {e}"))?;
+        crate::known_failing::validate_report(&xml).map_err(|e| format!("run {run}: {e}"))?;
+        for (_, old) in kept_reports(folder) {
+            std::fs::remove_file(old).ok();
+        }
+        std::fs::rename(part.join("junit.xml"), report).map_err(|e| format!("{}: {e}", report.display()))
+    });
+    std::fs::remove_dir_all(&part).ok();
+    fetched.map(|()| report.to_path_buf())
+}
+
+/// What `gh`, asked about CI's repository, prints. It never prompts, and is stopped after `limit`.
+fn gh(args: &[&str], limit: Duration) -> Result<String, String> {
+    let mut c = Command::new("gh");
+    c.args(args).args(["--repo", CI_REPOSITORY]).env("GH_PROMPT_DISABLED", "1").env("GH_NO_UPDATE_NOTIFIER", "1");
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "the GitHub CLI, gh, is not installed (https://cli.github.com)".to_string(),
+        _ => format!("gh: {e}"),
+    })?;
+    let start = Instant::now();
+    // Its output is a few lines, which the pipes hold until it has ended.
+    while child.try_wait().map_err(|e| format!("gh: {e}"))?.is_none() {
+        if start.elapsed() > limit {
+            child.kill().ok();
+            child.wait().ok();
+            return Err(format!("gh gave no answer in {} s", limit.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().map_err(|e| format!("gh: {e}"))?;
+    if out.status.success() {
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(format!("gh: {}", why.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it failed without saying why")))
 }
 
 /// nextest's ids of the workspace's test binaries: `package` for a library, `package::name` for an
@@ -142,13 +202,6 @@ fn binary_ids(meta: &serde_json::Value) -> BTreeSet<String> {
         }
     }
     ids
-}
-
-/// The folders of this repository's worktrees, this one included; none when git cannot say.
-fn worktrees(root: &Path) -> Vec<PathBuf> {
-    let out = Command::new("git").args(["worktree", "list", "--porcelain"]).current_dir(root).output();
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    text.lines().filter_map(|l| l.strip_prefix("worktree ")).map(PathBuf::from).collect()
 }
 
 /// Each test a junit report ran: its binary id, its name and its seconds. Reads up to the first error.
@@ -205,7 +258,7 @@ fn reach(path: &str) -> Reach {
     if names.is_empty() { Reach::Package } else { Reach::Module(names.join("::")) }
 }
 
-/// What runs of a package, from its changed files (paths in the package) and its recorded times.
+/// What runs of a package, from its changed files (paths in the package) and its tests' times.
 fn part(files: &[&str], package: &str, times: &Times) -> Part {
     let mut modules = BTreeSet::new();
     for r in files.iter().map(|f| reach(f)) {
@@ -227,26 +280,58 @@ fn parse_changed(out: &str) -> Result<(BTreeSet<String>, Vec<String>, bool), Str
     Ok((tests.split_whitespace().map(str::to_string).collect(), unread, solidcore))
 }
 
-/// Selects the tests for the changed `paths`, in the workspace of `meta` (`cargo metadata`).
-pub fn choose(root: &Path, meta: &serde_json::Value, paths: &[String], times: &Times) -> Result<Choice, String> {
-    let dirs = crate::fast::package_dirs(meta)?;
-    let (full, mut reached) = crate::fast::parse_owners(&crate::fast::affected_py(root, paths, &[])?)?;
-    if full {
-        reached = dirs.iter().map(|(_, n)| n.clone()).collect();
+/// What a change can reach, before its tests are chosen.
+#[derive(Debug)]
+pub struct Reached {
+    /// The packages whose own files changed, with those files (paths in the package).
+    changed: BTreeMap<String, Vec<String>>,
+    /// Those and every package that depends on one.
+    packages: BTreeSet<String>,
+    unread: Vec<String>,
+    solidcore: bool,
+}
+
+/// `xtask`, when it is all that `packages` holds.
+fn only_xtask(packages: &BTreeSet<String>) -> Option<&str> {
+    packages.first().filter(|p| packages.len() == 1 && *p == "xtask").map(String::as_str)
+}
+
+impl Reached {
+    /// What the changed `paths` reach in the workspace of `meta` (`cargo metadata`).
+    pub fn by(root: &Path, meta: &serde_json::Value, paths: &[String]) -> Result<Self, String> {
+        let dirs = crate::fast::package_dirs(meta)?;
+        let (full, mut packages) = crate::fast::parse_owners(&crate::fast::affected_py(root, paths, &[])?)?;
+        if full {
+            packages = dirs.iter().map(|(_, n)| n.clone()).collect();
+        }
+        let (own, unread, solidcore) = parse_changed(&crate::fast::affected_py(root, paths, &["--changed"])?)?;
+        packages.extend(own.iter().cloned());
+        let changed = own
+            .into_iter()
+            .map(|p| {
+                let dir = dirs.iter().find(|(_, n)| *n == p).map_or("", |(d, _)| d.as_str());
+                // Test data and embedded files map to a package without being in its folder.
+                let files = if dir.is_empty() { Vec::new() } else { paths.iter().filter_map(|f| f.strip_prefix(dir)).map(str::to_string).collect() };
+                (p, files)
+            })
+            .collect();
+        Ok(Self { changed, packages, unread, solidcore })
     }
-    let (packages, unread, solidcore) = parse_changed(&crate::fast::affected_py(root, paths, &["--changed"])?)?;
-    let changed = packages
-        .into_iter()
-        .map(|p| {
-            let dir = dirs.iter().find(|(_, n)| *n == p).map_or("", |(d, _)| d.as_str());
-            // Test data and embedded files map to a package without being in its folder.
-            let files: Vec<&str> = if dir.is_empty() { Vec::new() } else { paths.iter().filter_map(|f| f.strip_prefix(dir)).collect() };
-            let part = part(&files, &p, times);
+
+    /// Whether test times decide what runs: not for a change to no code, nor to xtask alone, which
+    /// runs whole.
+    pub fn needs_times(&self) -> bool {
+        !self.packages.is_empty() && only_xtask(&self.packages).is_none()
+    }
+
+    /// The tests to run, by their `times`.
+    pub fn choose(self, times: &Times) -> Choice {
+        let part = |(p, files): (String, Vec<String>)| {
+            let part = part(&files.iter().map(String::as_str).collect::<Vec<_>>(), &p, times);
             (p, part)
-        })
-        .collect::<BTreeMap<_, _>>();
-    reached.extend(changed.keys().cloned());
-    Ok(Choice { changed, reached, unread, solidcore })
+        };
+        Choice { changed: self.changed.into_iter().map(part).collect(), reached: self.packages, unread: self.unread, solidcore: self.solidcore }
+    }
 }
 
 /// `text` as a nextest matcher argument: its special characters escaped.
@@ -275,10 +360,7 @@ impl Choice {
     /// others, `-p` works out their dependencies' features anew, which builds the kernel a second
     /// time (see `fast::workspace_tests`).
     pub fn build_only(&self) -> Option<&str> {
-        match self.reached.first() {
-            Some(p) if self.reached.len() == 1 && p == "xtask" => Some(p),
-            _ => None,
-        }
+        only_xtask(&self.reached)
     }
 
     /// Cargo's flags for the test build: as CI's (`.github/workflows/ci.yml`, "Run tests"), without the
@@ -333,10 +415,18 @@ impl Choice {
             };
             let _ = writeln!(s, "ci: --affected: {package} changed: {what}");
         }
-        if self.reached.len() > self.changed.len() || self.changed.values().any(|p| *p != Part::Whole) {
+        if times.0.is_empty() {
+            if self.reached.len() > self.changed.len() {
+                let _ = writeln!(
+                    s,
+                    "ci: --affected: and, without CI's test times, all the tests of the packages that depend on them ({} in all)",
+                    self.reached.len()
+                );
+            }
+        } else if self.reached.len() > self.changed.len() || self.changed.values().any(|p| *p != Part::Whole) {
             let _ = writeln!(
                 s,
-                "ci: --affected: and, of those packages and the ones that depend on them ({} in all), the tests under {QUICK} s",
+                "ci: --affected: and, of those packages and the ones that depend on them ({} in all), the tests that take CI under {QUICK} s",
                 self.reached.len()
             );
         }
@@ -357,10 +447,8 @@ impl Choice {
             }
         }
         let minutes = |t: f64| (t / 60.0 / cpus.max(1) as f64).ceil();
-        if run + left == 0 {
-            s.push_str("ci: --affected: no earlier run's test times were found, so this run takes every one of those packages' tests, and later runs know them\n");
-        } else {
-            let _ = write!(s, "ci: --affected: by earlier runs' times, {run} tests, about {} min on {cpus} CPUs", minutes(run_time));
+        if run + left > 0 {
+            let _ = write!(s, "ci: --affected: {run} tests, about {} min at CI's speed on {cpus} CPUs", minutes(run_time));
             if left > 0 {
                 let _ = write!(s, "; {left} slower ones (about {} min) are left to the merge batch", minutes(left_time));
             }
@@ -430,7 +518,7 @@ mod tests {
             ("engine", "cmd::a::slow", 9.0),
             ("engine", "cmd::b::slow", 9.0),
             ("engine", "cmd::b::quick", 0.2),
-            ("engine::integration", "b_slow", 1.0),
+            ("engine::integration", "b_slow", QUICK),
             ("ui", "x::quick", 0.1),
         ]);
         let c = choice(&[("engine", modules(&["cmd::a"])), ("io", Part::Whole)], &["engine", "io", "ui"]);
@@ -443,11 +531,13 @@ mod tests {
         let r = c.report(&t, 1);
         assert!(r.contains("engine changed: the tests of cmd::a\n"), "{r}");
         assert!(r.contains("io changed: all its tests\n"), "{r}");
-        assert!(r.contains("3 tests, about 1 min on 1 CPUs; 2 slower ones"), "{r}");
-        assert!(r.contains("(3 in all), the tests under 1 s"), "{r}");
-        assert!(c.report(&Times::default(), 1).contains("no earlier run's test times"));
+        assert!(r.contains("3 tests, about 1 min at CI's speed on 1 CPUs; 2 slower ones"), "{r}");
+        assert!(r.contains("(3 in all), the tests that take CI under 1.5 s"), "{r}");
+        let r = c.report(&Times::default(), 1);
+        assert!(r.contains("without CI's test times, all the tests of the packages that depend on them (3 in all)"), "{r}");
+        assert!(!r.contains("under") && !r.contains(" min "), "{r}");
         let whole = choice(&[("ui", Part::Whole)], &["ui"]).report(&t, 1);
-        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: by earlier runs' times, 1 tests, about 1 min on 1 CPUs\n");
+        assert_eq!(whole, "ci: --affected: ui changed: all its tests\nci: --affected: 1 tests, about 1 min at CI's speed on 1 CPUs\n");
     }
 
     #[test]
@@ -466,16 +556,43 @@ mod tests {
         assert_eq!(choice(&[("xtask", Part::Whole)], &["ui", "xtask"]).build_only(), None);
     }
 
-    /// The fastest of a test's three newest times counts, and a report cut short is read to the cut.
+    /// A report cut short is read to the cut.
     #[test]
-    fn times_come_from_the_newest_reports() {
-        let report = |t: &str| format!("<testsuites><testsuite name=\"p::it\"><testcase name=\"m::a\" time=\"{t}\"/></testsuite></testsuites>");
-        let (a, b, c, d) = (report("5.0"), report("0.4"), report("6.0"), report("0.1"));
-        let cut = "<testsuites><testsuite name=\"p\"><testcase name=\"m::b\" time=\"2.5\"><failure/></testcase><testcase name=\"m::c";
-        let t = Times::from_reports([a.as_str(), cut, b.as_str(), c.as_str(), d.as_str()]);
+    fn times_are_read_from_a_junit_report() {
+        let xml = "<testsuites><testsuite name=\"p::it\"><testcase name=\"m::a\" time=\"0.4\"/></testsuite>\
+                   <testsuite name=\"p\"><testcase name=\"m::b\" time=\"2.5\"><failure/></testcase><testcase name=\"m::c";
+        let t = Times::from_report(xml);
         assert_eq!(t.0["p::it"]["m::a"], 0.4);
         assert_eq!(t.0["p"], BTreeMap::from([("m::b".to_string(), 2.5)]));
-        assert!((t.total("p") - 2.9).abs() < 1e-9);
+        assert!((t.total("p") - 2.9).abs() < 1e-9 && t.knows("p") && !t.knows("q"));
+        assert!(Times::from_report("").0.is_empty());
+    }
+
+    /// The newest run is the one with the highest id, not the last by name; a part of a download is none.
+    #[test]
+    fn the_newest_kept_report_is_found() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-ci-test-times-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("part-1")).unwrap();
+        for name in ["99.xml", "1000.xml", "notes.xml", "2000.txt"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        let runs: Vec<u64> = kept_reports(&folder).into_iter().map(|(run, _)| run).collect();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(runs, [99, 1000]);
+        assert!(kept_reports(&folder).is_empty());
+    }
+
+    /// Only a change that more than xtask can feel asks CI for its times.
+    #[test]
+    fn times_are_asked_for_only_when_they_decide_something() {
+        let reached = |p: &[&str]| Reached {
+            changed: BTreeMap::new(),
+            packages: p.iter().map(|s| s.to_string()).collect(),
+            unread: Vec::new(),
+            solidcore: false,
+        };
+        assert!(!reached(&[]).needs_times() && !reached(&["xtask"]).needs_times());
+        assert!(reached(&["solidcraft-ui-egui"]).needs_times() && reached(&["solidcraft-ui-egui", "xtask"]).needs_times());
     }
 
     /// What [`Choice::build_only`] relies on: checking xtask alone leaves nothing out.
@@ -516,7 +633,7 @@ mod tests {
     #[test]
     fn real_paths_reach_what_ci_says_they_do() {
         let (root, meta) = (crate::root(), crate::metadata().unwrap());
-        let choose = |p: &str| choose(&root, &meta, &[p.to_string()], &Times::default()).unwrap();
+        let choose = |p: &str| Reached::by(&root, &meta, &[p.to_string()]).unwrap().choose(&Times::default());
         assert!(!choose("docs/book/src/dev/testing.md").code_changed());
         assert_eq!(choose(".agents/skills/solidcraft-tests/SKILL.md").build_only(), Some("xtask"));
         let engine = choose("crates/engine/src/cmd/sheet.rs");
