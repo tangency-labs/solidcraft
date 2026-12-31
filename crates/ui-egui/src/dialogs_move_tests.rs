@@ -2630,8 +2630,9 @@ fn what_belongs_to_the_moving_component_follows_the_steps_made_so_far() {
     near(Vec3::new(on.x, on.y, 0.), Vec3::new(15., 4., 0.));
 }
 
-/// Free Move's Pivot and Reference are the field Align's From and To are (#39314): each takes the
-/// same picks and reads the same position and direction in them. The part is turned a quarter about
+/// Free Move's Pivot and Reference and the Joint window's two sides are the field Align's From and
+/// To are (#39314): each takes the same picks and reads the same position and direction in them. The
+/// part is turned a quarter about
 /// X, which takes (x, y, z) to (x, -z, y), then moved by (50, 20, 10). So its origin is at
 /// (50, 20, 10), the joint origin set at (3, 4, 5) on it at (53, 15, 14), the centre (55, 5, 10) of
 /// its top face at (105, 10, 15) and the middle (55, 0, 10) of an edge there at (105, 10, 10), and
@@ -2648,6 +2649,7 @@ fn free_move_takes_the_frames_align_takes() {
     set(&mut h.app, &mut d, REFERENCE, CUSTOM);
     let mut align = Dialog::for_command(&h.app, "occurrence.align").unwrap();
     crate::dialogs_align::frames::configure(&mut align, true);
+    let mut joint = Dialog::for_command(&h.app, "joint.create").unwrap();
 
     let s = &h.app.session;
     let key = |item: &str| solidcraft_engine::origins::key(&[other], item);
@@ -2664,10 +2666,10 @@ fn free_move_takes_the_frames_align_takes() {
         (axis("X".into()), Vec3::ZERO, Some(Vec3::X)),
         (Sel::Vertex { body: String::new(), point: Vec3::ZERO }, Vec3::ZERO, Some(Vec3::Z)),
         (crate::dialogs::face_sel(s, Vec3::new(105., 10., 15.)).unwrap(), Vec3::new(105., 10., 15.), Some(down)),
-        // Align turns an edge's frame to a face beside it, Free Move along the edge.
+        // Align turns an edge's frame to a face beside it, a joint and Free Move along the edge.
         (crate::dialogs::edge_sel(s, Vec3::new(105., 10., 10.)).unwrap(), Vec3::new(105., 10., 10.), None),
     ] {
-        for (window, fields) in [(&mut align, [1, 2]), (&mut d, [1, 2])] {
+        for (window, fields) in [(&mut align, [1, 2]), (&mut d, [1, 2]), (&mut joint, [0, 1])] {
             for i in fields {
                 window.active = i;
                 window.pick(s, pick.clone());
@@ -2675,11 +2677,50 @@ fn free_move_takes_the_frames_align_takes() {
             }
         }
         let shared = crate::pick_frame::world(&h.app, &align.inputs[2], &pick);
-        for m in [shared, picked_frame(&h.app, &d, &pick)] {
+        // The side as `joint.create` gets it, where the joint holds it.
+        let side = crate::dialogs_assembly::snap_in(&h.app, &joint.inputs[0], &pick).unwrap().param;
+        let side = joints::resolve_for_align(&s.placed_document(), &s.model.state(), &s.joint_origin_for_alignment(&side).unwrap(), true).ok();
+        for m in [shared, picked_frame(&h.app, &d, &pick), side] {
             let m = m.unwrap_or_else(|| panic!("no frame for {pick:?}"));
             assert!(apply_point(&m, Vec3::ZERO).dist(at) < 1e-7, "{pick:?}: {m:?}");
             assert!(z.is_none_or(|z| apply_vector(&m, Vec3::Z).dist(z) < 1e-7), "{pick:?}: {m:?}");
         }
+    }
+}
+
+/// A face or a round edge of the moving part is read where the steps made so far show it: raised by
+/// its own height of 20 mm, the cube's bottom lies where its top was, and is still its bottom, its
+/// centre at (10, 10, 20) and its Z down. The lower rim of the pin beside it, 5 mm in radius about
+/// (40, 0) and as high, is centred at (40, 0, 20), its Z down too.
+#[test]
+fn free_move_reads_a_face_and_a_round_edge_where_the_steps_made_so_far_show_them() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    h.app.run("component.activate", json!({"component": "Part"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [40, 0, 0], "radius": 5, "height": 20, "body_name": "Pin"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    let up = Vec3::Z * 20.;
+    let Kind::Move { z, .. } = &mut d.kind else { panic!() };
+    *z = "20 mm".into();
+    switch_type(&h.app, &mut d, ROTATE);
+    switch_type(&h.app, &mut d, FREE);
+    assert!(chain(&d).is_some());
+    set(&mut h.app, &mut d, REFERENCE, CUSTOM);
+    let shown = |pick| match pick {
+        Sel::Face { body, index, point } => Sel::Face { body, index, point: point + up },
+        Sel::Edge { body, index, point } => Sel::Edge { body, index, point: point + up },
+        other => other,
+    };
+    let s = &h.app.session;
+    for (pick, at) in [
+        (crate::dialogs::face_sel(s, Vec3::new(10., 10., 0.)).unwrap(), Vec3::new(10., 10., 20.)),
+        (crate::dialogs::edge_sel(s, Vec3::new(45., 0., 0.)).unwrap(), Vec3::new(40., 0., 20.)),
+    ] {
+        let m = picked_frame(&h.app, &d, &shown(pick.clone())).unwrap();
+        near(apply_point(&m, Vec3::ZERO), at);
+        near(apply_vector(&m, Vec3::Z), -Vec3::Z);
     }
 }
 

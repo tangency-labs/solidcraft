@@ -65,43 +65,42 @@ fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
     if path.is_empty() { Some(IDENTITY) } else { Some(app.session.occurrence_placement(&path).ok()?.world) }
 }
 
-/// The frame a pick stands for, as every field for a frame reads it (`pick_frame::world`), with
-/// what a move adds: a pick on the moving part follows the steps made so far, a straight edge
-/// gives its nearer end as well as its middle, and a body and a sketch line are frames too.
-/// A pick with a direction alone turns its X toward the world's. A bare vertex has no direction.
+/// The frame `pick` stands for in Free Move, where the steps made so far leave it. Where it is and
+/// where its Z points come from [`crate::pick_frame::world`], as in Align. Free Move adds what it
+/// needs to turn by numbers: X lies along the world's X as far as Z lets it, unless the pick has an
+/// X of its own (a component, a joint origin, a plane); a point, which has no direction, keeps the
+/// world's axes; a straight edge gives its line, from the end or the middle that was picked; and a
+/// body and a sketch line, which only Free Move takes, are read here.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
-    let s = &app.session;
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
     let carried = chain(d).filter(|_| goes_along(app, d, pick));
-    let shared = || crate::pick_frame::world(app, &input("Pivot"), pick);
+    // A picked place already includes earlier steps, and the model does not
+    // (from_shown has removed the active move only). Undo them to read the model.
+    let modelled = |point: Vec3| match carried {
+        Some(c) => Some(Vec3::from(affine::apply_point(&mat_inverse(&c)?, point.into()))),
+        None => Some(point),
+    };
+    let shared = |pick: &Sel| crate::pick_frame::world(app, &input("Pivot"), pick);
+    let along_world_x = |[_, _, [x, y, z, _], [ox, oy, oz, _]]: Mat| joints::frame_of(Vec3::new(ox, oy, oz), Vec3::new(x, y, z), Some(Vec3::X));
     let frame = match pick {
         Sel::Body { .. } => object_frame(app, pick)?,
-        Sel::Occurrence { .. } | Sel::JointOrigin { .. } => shared()?,
-        Sel::ConstructionPoint { name, feature: None } if s.origin_point(name).is_some() => shared()?,
-        // Its row in the Browser is a pick while its Origin folder is hidden, too.
-        Sel::Plane { name, feature: None } if s.origin_plane(name).is_some() => shared()?,
-        Sel::Plane { name, feature } => {
-            let pl = crate::dialogs::plane_of_pick(s, name, *feature)?;
-            joints::frame_of(pl.origin, pl.normal(), Some(pl.x))?
-        }
-        Sel::Axis { .. } | Sel::SketchCurve { .. } => {
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } | Sel::Plane { .. } => shared(pick)?,
+        Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => shared(pick)?,
+        Sel::Axis { .. } => along_world_x(shared(pick)?)?,
+        Sel::Face { body, index, point } => along_world_x(shared(&Sel::Face { body: body.clone(), index: *index, point: modelled(*point)? })?)?,
+        Sel::SketchCurve { .. } => {
             let (o, z) = crate::dialogs::picked_axis(app, pick)?;
             joints::frame_of(o, z, Some(Vec3::X))?
         }
         Sel::Edge { body, index, point } => {
-            let world = crate::open_meshing::session_world(s);
+            let hit = modelled(*point)?;
+            let world = crate::open_meshing::session_world(&app.session);
             let edge = &world.body(body)?.body;
-            if let Some(circle) = solidcraft_engine::kernel::edge_circle(edge, *index) {
-                joints::frame_of(circle.center, circle.axis.vec(), Some(Vec3::X))?
+            if solidcraft_engine::kernel::edge_circle(edge, *index).is_some() {
+                along_world_x(shared(&Sel::Edge { body: body.clone(), index: *index, point: hit })?)?
             } else {
                 let line = edge.edge_line(*index)?;
-                // from_shown has removed the active move. Undo earlier steps
-                // only for the endpoint comparison against the exact edge.
-                let hit = match carried {
-                    Some(c) => Vec3::from(affine::apply_point(&mat_inverse(&c)?, (*point).into())),
-                    None => *point,
-                };
                 // A straight analytic edge is exactly one segment. Choose the
                 // end zones here, leaving projection and interpolation to cad-geom.
                 let segment = [line.start, line.end];
@@ -115,10 +114,6 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 };
                 joints::frame_of(origin, line.direction, Some(Vec3::X))?
             }
-        }
-        Sel::Face { .. } => {
-            let [_, _, [x, y, z, _], [ox, oy, oz, _]] = shared()?;
-            joints::frame_of(Vec3::new(ox, oy, oz), Vec3::new(x, y, z), Some(Vec3::X))?
         }
         Sel::Vertex { point, .. } => {
             // The point already includes earlier steps. A face marker can
