@@ -1434,7 +1434,7 @@ fn tangent_end_rib_with(
                 end,
                 section,
                 sigma0,
-                d_sigma: sigma1 - sigma0,
+                d_sigma: fillet.sections(sigma0, sigma1),
                 sigma_lin,
                 odd,
                 order,
