@@ -144,6 +144,20 @@ the joint that holds the part, which then moves only along that joint's free axe
 parameter expression controls stays locked. To swing or slide a jointed part by hand, drag it in
 Assemble mode, or drag a part that joints hold to something grounded anywhere.
 
+**Turn before sliding.** A pocket door must swing open before it can slide into its cabinet.
+Give its pin-slot joint angle limits of 0 to 90° and slide limits of 0 to 60 mm, for example.
+For a joint named Door, run `joint.limits` with `{"joint":"Door","turn_then_slide":true}`.
+The slide stays at 0 until the door reaches 90°. At that point you can swing it closed again
+or slide it back. Once it slides, pull it all the way out before swinging it closed.
+To open and stow it, call `joint.drive` with `{"joint":"Door","index":0,"value":90}`
+and then with `{"joint":"Door","index":1,"value":60}`. To close it, drive index 1 to 0
+first and then index 0 to 0. Each drive changes one motion at a time.
+
+The rule uses the angle's maximum and the slide's minimum, including when a parameter
+changes them. It works without contact sets. Pass `"turn_then_slide":false` to remove the
+rule and keep the two ranges. Clearing either range or changing the joint type also removes
+the rule. Pin-slot joints without this option keep both motions independent.
+
 **Joint motion handles.** For a jointed part the Move/Copy panel has a **Joint Handles** button:
 it closes the panel and shows handles for the joint's free axes in the view, for this move only;
 the next Move opens the panel again. A part inside a flexible linked subassembly, which Move/Copy

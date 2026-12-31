@@ -46246,6 +46246,7 @@ pub fn combine_tool_placement(
             starts_at: None,
             constraint: Some(c.rule),
             center_faces: false,
+            turn_then_slide: false,
             dynamics: Vec::new(),
         };
         rules.push(PlacementJoint { joint, a: fa, b: fb });

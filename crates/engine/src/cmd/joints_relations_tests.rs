@@ -265,6 +265,7 @@ fn a_panel_full_of_parts_placed_by_relations_stays_solved() {
                 starts_at: None,
                 constraint: None,
                 center_faces: false,
+                turn_then_slide: false,
                 dynamics: Vec::new(),
             };
             if let Some(q) = solidcraft_doc::joints::relation_values(&s.doc, &s.model.state(), &j) {

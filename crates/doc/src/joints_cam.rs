@@ -1122,6 +1122,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            turn_then_slide: false,
             dynamics: Vec::new(),
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
@@ -1215,6 +1216,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            turn_then_slide: false,
         };
         let occ = |id: u64, grounded: bool| crate::Occurrence {
             id,

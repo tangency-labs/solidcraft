@@ -1629,6 +1629,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            turn_then_slide: false,
             dynamics: Vec::new(),
         });
         s.refresh();
@@ -4229,6 +4230,7 @@ mod tests {
             starts_at: None,
             constraint: None,
             center_faces: false,
+            turn_then_slide: false,
             dynamics: Vec::new(),
         };
 

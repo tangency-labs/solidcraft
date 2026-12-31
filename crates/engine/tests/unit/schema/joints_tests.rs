@@ -66,7 +66,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CreateConstraintParams>(), &["a", "angle", "b", "center_faces", "flip", "name", "offset", "quiet", "type"]);
     assert_keys(input_schema_for::<AsBuiltJointParams>(), &["a", "at", "b", "limits", "name", "quiet", "type", "value", "values"]);
     assert_keys(input_schema_for::<DriveJointParams>(), &["continuous", "index", "joint", "keep", "quiet", "stop_at_budget", "value", "values"]);
-    assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet"]);
+    assert_keys(input_schema_for::<JointLimitsParams>(), &["index", "joint", "max", "min", "quiet", "turn_then_slide"]);
     assert_keys(input_schema_for::<DeleteJointParams>(), &["joint", "link", "origin", "quiet"]);
     assert_keys(
         input_schema_for::<ListJointsParams>(),
@@ -624,6 +624,8 @@ fn the_types_read_each_key_as_the_handlers_do() {
         issues("joint.limits", all)
     };
     assert_eq!(limits(json!({})), none());
+    assert_eq!(limits(json!({"turn_then_slide": true})), none());
+    assert_eq!(limits(json!({"turn_then_slide": "yes"})), ["`turn_then_slide` must be true or false"]);
     assert_eq!(limits(json!({"min": -90, "max": "w / 2", "index": 0, "quiet": true})), none());
     assert_eq!(limits(json!({"index": -3.5})), none());
     assert_eq!(limits(json!({"min": 1})), ["give both `min` and `max`, or neither to clear"]);
@@ -730,6 +732,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<JointLimitsParams>(),
         &[
             (json!({"joint": "Hinge"}), true),
+            (json!({"joint": "Door", "turn_then_slide": false}), true),
+            (json!({"joint": "Door", "turn_then_slide": null}), false),
             (json!({"joint": 1, "index": 1, "min": -1, "max": "w"}), true),
             (json!({"index": 1}), false),
             (json!({"joint": 1, "min": true, "max": 1}), false),
