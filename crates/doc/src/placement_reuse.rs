@@ -1398,6 +1398,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_named_before: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,

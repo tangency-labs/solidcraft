@@ -9120,6 +9120,12 @@ pub struct Document {
     /// Saved only while that is still to be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rounds_named_before: bool,
+    /// An older build saved this design with an Unstitch whose pieces were ordered by kernel face
+    /// index rather than by each piece itself (#42831): the open compares them with its saved
+    /// bodies and keeps their saved names. Saved only while that is still to be done, so a later
+    /// open does it; ignored by equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unstitch_named_before: bool,
     /// The names that gave them, for a copy of the design edited meanwhile. Never saved; ignored by
     /// equality.
     #[serde(skip)]
@@ -10075,6 +10081,7 @@ impl Document {
             faces_renumbered: false,
             pieces_named_before: false,
             rounds_named_before: false,
+            unstitch_named_before: false,
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             threads_as_symbols: false,
@@ -10628,6 +10635,7 @@ impl Document {
             faces_renumbered: _,
             pieces_named_before: _,
             rounds_named_before: _,
+            unstitch_named_before: _,
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,

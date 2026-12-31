@@ -1518,11 +1518,14 @@ pub(super) fn eval(
         FeatureKind::Unstitch { body, faces, edges } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (pieces, rest) = match (faces.is_empty(), edges.is_empty()) {
+            let (mut pieces, mut rest) = match (faces.is_empty(), edges.is_empty()) {
                 (_, true) => kernel::unstitch(&mb.body, &crate::plain(faces))?,
                 (true, false) => kernel::unstitch_edges(&mb.body, &crate::plain(edges))?,
                 (false, false) => return Err(DocError::Invalid(crate::UNSTITCH_FACES_OR_EDGES.into())),
             };
+            if faces.is_empty() {
+                order_unstitch_pieces(&mb, f, &mut pieces, &mut rest);
+            }
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -5576,6 +5579,154 @@ fn say_distance_notes(notes: &[kernel::ExtendNote], d: f64, feature: &str, warni
         };
         if let Some(said) = said {
             super::append_warning(warning, said);
+        }
+    }
+}
+
+/// Exact geometric tie-breaker for [`order_unstitch_pieces`]: quantized bounding-box centre and
+/// extents (1e-4 mm, so symmetric faces differing only by floating-point noise tie cleanly on their
+/// shared coordinate) followed by exact bit-ordered extents.
+#[derive(Clone, Copy)]
+struct UnstitchGeomKey {
+    has_bounds: bool,
+    center_q: [i64; 3],
+    min_q: [i64; 3],
+    max_q: [i64; 3],
+    exact: [f64; 6],
+}
+
+impl UnstitchGeomKey {
+    fn of(piece: &kernel::Body) -> Self {
+        let q = |v: f64| -> i64 {
+            if !v.is_finite() {
+                return 0;
+            }
+            let scaled = (v * 1e4).round();
+            if scaled >= i64::MAX as f64 {
+                i64::MAX
+            } else if scaled <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                scaled as i64
+            }
+        };
+        match piece.exact_bounds().ok().filter(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite()) {
+            Some(b) => {
+                let c = (b.min + b.max) * 0.5;
+                Self {
+                    has_bounds: true,
+                    center_q: [q(c.x), q(c.y), q(c.z)],
+                    min_q: [q(b.min.x), q(b.min.y), q(b.min.z)],
+                    max_q: [q(b.max.x), q(b.max.y), q(b.max.z)],
+                    exact: [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z],
+                }
+            }
+            None => Self { has_bounds: false, center_q: [0; 3], min_q: [0; 3], max_q: [0; 3], exact: [0.0; 6] },
+        }
+    }
+}
+
+impl PartialEq for UnstitchGeomKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for UnstitchGeomKey {}
+
+impl PartialOrd for UnstitchGeomKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for UnstitchGeomKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (!self.has_bounds)
+            .cmp(&!other.has_bounds)
+            .then_with(|| self.center_q.cmp(&other.center_q))
+            .then_with(|| self.min_q.cmp(&other.min_q))
+            .then_with(|| self.max_q.cmp(&other.max_q))
+            .then_with(|| self.exact.iter().zip(&other.exact).fold(std::cmp::Ordering::Equal, |acc, (a, b)| acc.then_with(|| a.total_cmp(b))))
+    }
+}
+
+/// Least non-fallback face name carried by `piece` from its source body `source_names`.
+fn unstitch_real_face_name(piece: &kernel::Body, source_names: &[String]) -> Option<String> {
+    piece
+        .history()?
+        .faces
+        .iter()
+        .flat_map(|prov| &prov.origins)
+        .filter_map(|origin| match *origin {
+            kernel::history::FaceOrigin::Face { operand: 0, face } => source_names.get(face),
+            _ => None,
+        })
+        .filter(|name| !name.contains(":face:"))
+        .min()
+        .cloned()
+}
+
+/// Order the pieces of an Unstitch that took no explicit face picks by each piece's own face name
+/// (or exact bounds when faces carry only fallback index names), independent of how earlier steps
+/// stored the body's faces (#42831).
+fn order_unstitch_pieces(mb: &ModelBody, f: &Feature, pieces: &mut Vec<kernel::Body>, rest: &mut Option<kernel::Body>) {
+    if pieces.len() <= 1 && rest.is_none() {
+        return;
+    }
+    let source_names = crate::naming::face_names(mb);
+    let key_of = |p: &kernel::Body| {
+        let name = unstitch_real_face_name(p, &source_names);
+        (name.is_none(), name, UnstitchGeomKey::of(p))
+    };
+    match rest.take() {
+        None => {
+            let mut keyed: Vec<_> = std::mem::take(pieces).into_iter().map(|p| (key_of(&p), p)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            *pieces = keyed.into_iter().map(|(_, p)| p).collect();
+        }
+        Some(rest_body) if pieces.is_empty() => {
+            *rest = Some(rest_body);
+        }
+        Some(rest_body) if mb.body.shell_count() == 1 => {
+            let mut all = Vec::with_capacity(pieces.len() + 1);
+            all.push((key_of(&rest_body), rest_body));
+            for p in std::mem::take(pieces) {
+                all.push((key_of(&p), p));
+            }
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            if let Some((_, kept_key)) = f.name_kept_by.as_deref().and_then(|r| r.first()) {
+                let slot = kept_key.strip_prefix("piece:").and_then(|s| s.parse::<usize>().ok()).filter(|&k| k < all.len()).or_else(|| {
+                    let mut matches = all.iter().enumerate().filter_map(|(idx, (_, p))| {
+                        let has = p.history().is_some_and(|h| {
+                            h.faces
+                                .iter()
+                                .flat_map(|prov| &prov.origins)
+                                .filter_map(|origin| match *origin {
+                                    kernel::history::FaceOrigin::Face { operand: 0, face } => source_names.get(face),
+                                    _ => None,
+                                })
+                                .any(|n| n == kept_key)
+                        });
+                        has.then_some(idx)
+                    });
+                    matches.next().filter(|_| matches.next().is_none())
+                });
+                if let Some(slot) = slot
+                    && let Some(prefix) = all.get_mut(..=slot)
+                {
+                    prefix.rotate_right(1);
+                }
+            }
+            let mut iter = all.into_iter().map(|(_, p)| p);
+            *rest = iter.next();
+            *pieces = iter.collect();
+        }
+        Some(rest_body) => {
+            *rest = Some(rest_body);
+            let mut keyed: Vec<_> = std::mem::take(pieces).into_iter().map(|p| (key_of(&p), p)).collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            *pieces = keyed.into_iter().map(|(_, p)| p).collect();
         }
     }
 }

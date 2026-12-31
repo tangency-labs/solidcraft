@@ -3137,7 +3137,7 @@ fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &s
     }
     // The pieces a join of an older design split a body into, named as that design has them, and the
     // faces of its rounds, named as today. One taken as saved is looked at when its rebuild ends.
-    if !rebuild && (opened.doc.pieces_named_before || opened.doc.rounds_named_before) {
+    if !rebuild && (opened.doc.pieces_named_before || opened.doc.rounds_named_before || opened.doc.unstitch_named_before) {
         read_stale(&mut stale, &mut unread);
         linked.extend(super::piece_names::settle_pieces(&mut opened, stale.as_ref()));
     }
@@ -4745,7 +4745,7 @@ impl Session {
         if let Some(keep) = keep {
             keep.write(&opened);
         }
-        if opened.doc.pieces_named_before || opened.doc.rounds_named_before {
+        if opened.doc.pieces_named_before || opened.doc.rounds_named_before || opened.doc.unstitch_named_before {
             // Only the names of its pieces and of its rounds' faces are taken from an older build's
             // model (#37253, #36528).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
