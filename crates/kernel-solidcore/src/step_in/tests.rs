@@ -605,6 +605,25 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
 }
 
+/// A bar with a side hole, its walls circles swept a hair off their axes and its points rounded to
+/// five decimals (#8721). The bar's own wall meets the hole in a curve no closed form fits, so the
+/// kernel makes the trims of the wall; with its seam and rims put on looser closed forms first,
+/// they did not meet and the wall was left out.
+#[test]
+fn a_swept_bar_with_a_side_hole_keeps_its_wall() {
+    use std::f64::consts::PI;
+    let imp = step_import(include_str!("../../../../tests/step-regressions/bar_side_hole_swept_walls.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && !imp.warnings.iter().any(|w| w.contains("left out")), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!((m.faces, m.edges, m.vertices, m.shells), (5, 6, 4, 1));
+    // The hole runs from the axis to the wall: the integral of sqrt(2.5² - y²) over its round
+    // section, of radius 1.441235, worked out apart from the kernel.
+    // Five decimals move a wall of 314 mm² by up to 5e-6 mm.
+    let volume = PI * 2.5 * 2.5 * 20.0 - 15.604639;
+    assert!((m.volume - volume).abs() < 2e-3, "volume {} vs {volume}", m.volume);
+}
+
 /// The same ring with its flat's plane a hair off the edge round it (#39138), further than the
 /// 1e-5 mm the file states allows an exact pcurve: moved along x either way, or turned about y.
 /// The flat's loop still runs the way it did, so the ring is still the rest of the torus; from
@@ -7209,6 +7228,69 @@ fn a_shell_the_sewing_closes_has_no_incomplete_import_note() {
     // Sewing coincident edges changes no geometry: the unit cube has volume 1 mm³.
     assert!(rel(m.volume, 1.0) < 1e-9, "volume {}", m.volume);
     assert!(m.notes.iter().all(|n| !n.contains("imported as surfaces") && !n.contains("faces left out")), "{:?}", m.notes);
+}
+
+/// The entities of a box `size` as some writers put it: each face with points, vertices, lines and
+/// edges of its own, so no two faces share an edge in the file. The solid is #101, 'Box'.
+fn box_of_faces_written_apart(size: [f64; 3]) -> String {
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let corner = |i: usize| [0, 1, 2].map(|k| corners[i][k] * size[k]);
+    // Along an edge of the unit box: 1 long as it is.
+    let along = |a: usize, b: usize| [0, 1, 2].map(|k| corners[b][k] - corners[a][k]);
+    let triple = |v: [f64; 3]| format!("({:?},{:?},{:?})", v[0], v[1], v[2]);
+    // Each face's corners and its normal.
+    let faces = [
+        ([0, 3, 2, 1], [0., 0., -1.]),
+        ([4, 5, 6, 7], [0., 0., 1.]),
+        ([0, 1, 5, 4], [0., -1., 0.]),
+        ([1, 2, 6, 5], [1., 0., 0.]),
+        ([2, 3, 7, 6], [0., 1., 0.]),
+        ([3, 0, 4, 7], [-1., 0., 0.]),
+    ];
+    let mut t = String::new();
+    for (f, (quad, normal)) in faces.into_iter().enumerate() {
+        let id = 1000 + 100 * f;
+        for k in 0..4 {
+            let (a, b) = (quad[k], quad[(k + 1) % 4]);
+            let (n, e) = (id + 10 * k, id + 50 + k);
+            t += &format!("#{n}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{n});\n", triple(corner(a)), n + 1);
+            t += &format!(
+                "#{}=DIRECTION('',{});\n#{}=VECTOR('',#{},1.);\n#{}=LINE('',#{n},#{});\n",
+                n + 2,
+                triple(along(a, b)),
+                n + 3,
+                n + 2,
+                n + 4,
+                n + 3
+            );
+            t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", n + 5, n + 1, id + 10 * ((k + 1) % 4) + 1, n + 4);
+            t += &format!("#{e}=ORIENTED_EDGE('',*,*,#{},.T.);\n", n + 5);
+        }
+        t += &format!("#{}=DIRECTION('',{});\n#{}=AXIS2_PLACEMENT_3D('',#{id},#{},#{});\n", id + 60, triple(normal), id + 61, id + 60, id + 2);
+        t += &format!("#{}=PLANE('',#{});\n#{}=EDGE_LOOP('',(#{},#{},#{},#{}));\n", id + 62, id + 61, id + 63, id + 50, id + 51, id + 52, id + 53);
+        t += &format!("#{}=FACE_OUTER_BOUND('',#{},.T.);\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id + 64, id + 63, id + 65, id + 64, id + 62);
+    }
+    t + "#100=CLOSED_SHELL('',(#1065,#1165,#1265,#1365,#1465,#1565));\n#101=MANIFOLD_SOLID_BREP('Box',#100);\n"
+}
+
+/// #17730: a closed solid whose file writes each face with edges of its own comes in whole once its
+/// faces are sewn. It was reported as surfaces, left out of the count of solids and not checked.
+#[test]
+fn a_solid_whose_faces_share_no_edges_is_reported_as_the_solid_it_is() {
+    let mut t = String::from(HEAD) + &box_of_faces_written_apart([4.0, 3.0, 2.0]);
+    t += &context(10, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += "#9=ADVANCED_BREP_SHAPE_REPRESENTATION('Box',(#101),#10);\n";
+    t += TAIL;
+    let imp = step_import(&t).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && !body.body.is_surface() && body.refused.is_none(), "{:?} {:?}", body.refused, imp.warnings);
+    assert_eq!((body.file_faces, body.body.face_count()), (6, 6));
+    assert!(rel(measure(&body.body).unwrap().volume, 24.0) < 1e-9);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 1), "{:?}", imp.warnings);
+    let kinds: Vec<IssueKind> = imp.report.issues.iter().map(|i| i.kind).collect();
+    assert_eq!(kinds, [IssueKind::Repaired], "{:?}", imp.warnings);
+    assert!(imp.warnings[0].contains("6 faces sewn into a closed solid"), "{:?}", imp.warnings);
 }
 
 /// A solid whose shell the file leaves open (a unit cube written without its top face, as a
