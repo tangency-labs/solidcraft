@@ -2689,8 +2689,8 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
     /// `failed`: the parameters of the spans whose measured skin was refused, none for a
     /// construction, which names no span. Where one lies inside what the cut keeps, the shorter
     /// skin would be refused there too, at the cost of the first: there is no shorter
-    /// construction. (A span that ends where the cut does is measured with its neighbour past
-    /// the cut, so it may hold without it.)
+    /// construction. (A span that ends where the trace was cut is measured with its neighbour
+    /// past the cut, so it may hold without it; at an end left as it was, it is as before.)
     fn cut_unused_run_on<S: FilletSolverOps<FilletGeom = G>>(
         &self,
         solver: &mut S,
@@ -2704,9 +2704,14 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         let Some(mut kept) = unused_run_on(solver, k, &original)? else {
             return Ok(None);
         };
-        if let (Some(first), Some(last)) = (kept.first(), kept.last()) {
-            let (lo, hi) = (first.curve_parameter, last.curve_parameter);
-            if failed.iter().any(|&[from, to]| lo < from && to < hi) {
+        let ends = |pnts: &[TsectPnt]| {
+            let (first, last) = (pnts.first()?, pnts.last()?);
+            Some((first.curve_parameter, last.curve_parameter))
+        };
+        if let (Some((start, end)), Some((lo, hi))) = (ends(&original), ends(&kept)) {
+            let inside =
+                |&[from, to]: &[f64; 2]| (lo < from || lo <= start) && (to < hi || end <= hi);
+            if failed.iter().any(inside) {
                 return Ok(None);
             }
         }
@@ -5296,6 +5301,60 @@ mod tests {
             "{error:?}"
         );
         assert!(built.iter().all(|range| *range == whole), "{built:?}");
+    }
+
+    /// The rule of the test above by itself, on the same supports: which refused spans leave a
+    /// shorter construction. The cut keeps -0.4 to 1.4 of a trace that runs past both ends, and
+    /// nothing is cut at an end where the trace has no run-on to spare. One span inside is enough
+    /// to rule it out, also one at an end that is not cut; a span over the cut or past it is not.
+    #[test]
+    fn a_refused_span_rules_the_shorter_run_on_out_only_inside_what_it_keeps() {
+        let k = &Kernel::default();
+        let (a, b) = surfaces();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let fi: FilletIntersector<'_, '_, NoSurfaceHandle, ()> =
+            FilletIntersector::new(k, &a, &d, &b, &d, None).unwrap();
+        let bases = [
+            bilinear([
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 1.0, 0.0],
+            ]),
+            bilinear([
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [1.0, 0.0, 1.0],
+            ]),
+        ];
+        let both = [-2.0, -1.0, -0.4, -0.2, 0.0, 0.5, 1.0, 1.2, 1.4, 2.0, 3.0];
+        let (at_end, at_start) = (&both[4..], &both[..7]);
+        let cases: [(&[f64], &[[f64; 2]], Option<[f64; 2]>); 9] = [
+            // no span named (a construction), past the cut, and over it on the kept side
+            (&both, &[], Some([-0.4, 1.4])),
+            (&both, &[[-2.0, -1.0], [2.0, 3.0]], Some([-0.4, 1.4])),
+            (&both, &[[-0.4, -0.2], [1.2, 1.4]], Some([-0.4, 1.4])),
+            // inside, alone and beside one in the run-on
+            (&both, &[[0.0, 0.5]], None),
+            (&both, &[[2.0, 3.0], [0.5, 1.0]], None),
+            // the trace starts at 0, or ends at 1: not cut there
+            (at_end, &[[0.0, 0.5]], None),
+            (at_end, &[[1.2, 1.4]], Some([0.0, 1.4])),
+            (at_start, &[[0.5, 1.0]], None),
+            (at_start, &[[-0.4, -0.2]], Some([-0.4, 1.0])),
+        ];
+        for (ts, failed, want) in cases {
+            let mut mock = SkinMock::new(1.0, 0.0, None);
+            mock.run_on = Some(bases.clone());
+            let mut original = Some(skin_stations(ts));
+            let made = fi
+                .cut_unused_run_on(&mut mock, k, &mut original, failed)
+                .unwrap();
+            let kept = made.map(|(_, knots)| [knots[0], knots[knots.len() - 1]]);
+            assert_eq!(kept, want, "{ts:?}, refused at {failed:?}");
+            assert!(original.is_none(), "the one cut is used up");
+        }
     }
 
     /// A caller's solver whose smoothing hands back fewer curves than it took is the
