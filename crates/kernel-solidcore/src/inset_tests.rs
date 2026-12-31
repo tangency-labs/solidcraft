@@ -76,6 +76,29 @@ fn a_quarter_cylinder_insets_along_its_surface() {
     assert!((b.max.x - 10.0 * 0.2f64.det_cos()).abs() < 1e-4 && (b.max.y - 10.0 * 0.2f64.det_cos()).abs() < 1e-4, "{b:?}");
 }
 
+/// The reported radius-3, 270-degree wall unrolls to [0, 9π/2] × [0, 30]. Its
+/// centre is 9π/4 = 7.06858... from either ruling, although the chord is only
+/// 6 sin(3π/8) = 5.54327... . Inset d keeps [d, 9π/2-d] × [d, 30-d], of area
+/// (9π/2-2d)(30-2d). The reflected wall has the same development. Inset 2 is a
+/// neighbouring case whose keep point was already accepted; 7.08 exceeds the half-width.
+#[test]
+fn a_tightly_curved_wall_measures_the_keep_point_along_the_surface() {
+    for side in [1.0, -1.0] {
+        let turn = side * 1.5 * PI;
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 3.0, start: 0.0, sweep: turn };
+        let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 30.0).unwrap_or_else(|e| panic!("wall {side}: {e}"));
+        let keep = Vec3::new(3.0 * (0.5 * turn).det_cos(), 3.0 * (0.5 * turn).det_sin(), 15.0);
+        for d in [2.0, 6.36] {
+            let cut = inset_face(&wall, 0, d, &[keep], TOL).unwrap_or_else(|e| panic!("wall {side}, inset {d}: {e}"));
+            let want = (4.5 * PI - 2.0 * d) * (30.0 - 2.0 * d);
+            assert!((area(&cut) - want).abs() < 1e-3, "wall {side}, inset {d}: {} vs {want}", area(&cut));
+            let bounds = cut.exact_bounds().unwrap_or_else(|e| panic!("wall {side}, inset {d}, bounds: {e}"));
+            assert!((bounds.min.z - d).abs() < TOL && (bounds.max.z - (30.0 - d)).abs() < TOL, "wall {side}, inset {d}: {bounds:?}");
+        }
+        assert!(inset_face(&wall, 0, 7.08, &[keep], TOL).is_err(), "wall {side}: an inset wider than half the wall");
+    }
+}
+
 /// A 40 × 20 rectangle with corners rounded r 4 (every corner smooth: each line runs tangent into
 /// its arc), inset 2: the 36 × 16 rectangle with corners rounded r 2 (each arc's offset is the
 /// arc of radius 4 − 2 about the same centre), 576 less the four corner squares 2 × 2 outside
@@ -169,6 +192,41 @@ fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
         let b = cut.exact_bounds().unwrap();
         assert!((b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
     }
+}
+
+/// A sheet of two faces side by side in one plane (two 20 × 20 walls in a row, 40 × 20), inset
+/// 5: the 30 × 10 rectangle across both, 300, the same as one 40 × 20 face. The edge the faces
+/// share is no boundary: the outline runs straight on across it.
+#[test]
+fn a_sheet_of_two_faces_in_a_row_insets_across_both() {
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let body = extrude_sheet(&Plane::XY, &[vec![line((0.0, 0.0), (20.0, 0.0)), line((20.0, 0.0), (40.0, 0.0))]], 0.0, 20.0).unwrap();
+    assert_eq!(body.face_count(), 2);
+    let cut = inset_face(&body, 0, 5.0, &[Vec3::new(10.0, 0.0, 10.0)], TOL).unwrap();
+    assert!((area(&cut) - 300.0).abs() < 1e-6, "{}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    assert!(b.min.dist(Vec3::new(5.0, 0.0, 5.0)) < 1e-6 && b.max.dist(Vec3::new(35.0, 0.0, 15.0)) < 1e-6, "{b:?}");
+    // A point on either face keeps the same region.
+    let other = inset_face(&body, 0, 5.0, &[Vec3::new(30.0, 0.0, 10.0)], TOL).unwrap();
+    assert!((area(&other) - 300.0).abs() < 1e-6, "{}", area(&other));
+}
+
+/// A flat 20 × 20 face running tangent into a quarter of the cylinder of radius 10 (a sheet bent
+/// round, 20 high): unrolled, the (20 + 5π) × 20 rectangle; inset 2 along it,
+/// (20 + 5π − 4) × 16, the band's edge running from the flat face onto the round one.
+#[test]
+fn a_flat_face_running_into_a_round_insets_along_both() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, arc]], 0.0, 20.0).unwrap();
+    assert_eq!(body.face_count(), 2);
+    let cut = inset_face(&body, 0, 2.0, &[Vec3::new(10.0, 0.0, 10.0)], TOL).unwrap();
+    let want = (20.0 + 5.0 * PI - 4.0) * 16.0;
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    // From x = 2 on the flat face to 0.2 rad short of the round's far end, z from 2 to 18.
+    assert!((b.min.x - 2.0).abs() < 1e-5 && (b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
+    assert!((b.max.x - (20.0 + 10.0 * (PI / 2.0 - 0.2).det_sin())).abs() < 1e-4, "{b:?}");
 }
 
 /// Tubes of radius R inset by 1 to 4% of it, 2π R (H − 2 d), at the fit the feature asks for
@@ -306,6 +364,90 @@ fn an_l_on_a_cylinder_insets_round_its_re_entrant_corner_along_the_surface() {
     };
     assert!(cut.nearest_face(along(1.9)).is_some_and(|(d, _)| d > 0.05), "{:?}", cut.nearest_face(along(1.9)));
     assert!(cut.nearest_face(along(2.1)).is_some_and(|(d, _)| d < 1e-6));
+}
+
+/// The report's front notch is (-30, 0), (-26, 2), (-27, 0) on a radius-50
+/// quarter wall, height 38. Unroll by s = 50 asin(y/50): its tip is at
+/// c = -50 asin(26/50). For d = 13 or 14 only the tip's radius-d disc reaches
+/// the inset rectangle [a, -a] × [d, 38-d], a = -25π/2+d. With q = a-c and
+/// h = d-2 its overlap has area ∫[q, sqrt(d²-h²)] (sqrt(d²-t²)-h) dt.
+/// Subtract this from (25π-2d)(38-2d): about 623.218 and 499.676 mm².
+#[test]
+fn a_leaning_notch_keeps_the_part_of_its_corner_arc_on_the_cylinder() {
+    for side in [1.0, -1.0] {
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 50.0, start: -PI / 4.0, sweep: PI / 2.0 };
+        let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 38.0).unwrap_or_else(|e| panic!("wall {side}: {e}"));
+        let front = Plane { origin: Vec3::new(50.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let mut corners = [(-40.0 * side, -5.0), (-26.0 * side, 2.0), (-29.5 * side, -5.0)];
+        if side < 0.0 {
+            corners.reverse();
+        }
+        let [a, b, c] = corners.map(|(x, y)| Vec2::new(x, y));
+        let tool = SplitTool::Curves {
+            plane: front,
+            curves: vec![vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }]],
+            along: None,
+            one_curve: Vec::new(),
+        };
+        let keep = Vec3::new(50.0, 0.0, 19.0);
+        let notched = trim_keep(&wall, &tool, TrimKeep::Side(keep)).unwrap_or_else(|e| panic!("notch {side}: {e}"));
+        for d in [13.0, 14.0] {
+            let q = -12.5 * PI + d + 50.0 * (26.0 / 50.0f64).det_asin();
+            let h = d - 2.0;
+            let m = (d * d - h * h).sqrt();
+            let primitive = |t: f64| 0.5 * (t * (d * d - t * t).sqrt() + d * d * (t / d).det_asin()) - h * t;
+            let want = (25.0 * PI - 2.0 * d) * (38.0 - 2.0 * d) - (primitive(m) - primitive(q));
+            let cut = inset_face(&notched, 0, d, &[keep], TOL).unwrap_or_else(|e| panic!("notch {side}, inset {d}: {e}"));
+            // The fitted boundary is within TOL of the exact arc: its ~130 mm perimeter
+            // permits under 0.002 mm² of area error, including the projected trim's fit.
+            assert!((area(&cut) - want).abs() < 0.002, "notch {side}, inset {d}: {} vs {want}", area(&cut));
+        }
+    }
+}
+
+/// A sheet bent once: `legs` long either side of a round of radius 5 that turns `turn`, 20 high, with
+/// a point on the first leg.
+fn bent(legs: f64, turn: f64) -> (Body, Vec3) {
+    let round = Seg2::Arc { center: Vec2::new(legs, 5.0), radius: 5.0, start: -0.5 * PI, sweep: turn };
+    let from = Vec2::new(legs + 5.0 * turn.det_sin(), 5.0 - 5.0 * turn.det_cos());
+    let to = Vec2::new(from.x + legs * turn.det_cos(), from.y + legs * turn.det_sin());
+    let run = vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(legs, 0.0) }, round, Seg2::Line { a: from, b: to }];
+    (extrude_sheet(&Plane::XY, &[run], 0.0, 20.0).unwrap(), Vec3::new(0.5 * legs, 0.0, 10.0))
+}
+
+/// A sheet of two 30 long legs and a round of radius 5 between them, inset 2, is the smaller
+/// rectangle bent the same way, (60 + 5 turn - 4) x 16, however far it bends: past 90 degrees the
+/// line cut along one leg's end faces the other leg too, and is no cut of that; at 180 the legs
+/// face each other.
+#[test]
+fn a_bent_sheet_insets_to_the_smaller_rectangle_however_far_it_bends() {
+    let mut wrong = Vec::new();
+    for degrees in [60.0f64, 85.0, 89.0, 91.0, 95.0, 120.0, 150.0, 180.0] {
+        let (body, keep) = bent(30.0, degrees.to_radians());
+        let want = (56.0 + 5.0 * degrees.to_radians()) * 16.0;
+        match inset_face(&body, 0, 2.0, &[keep], TOL).map(|c| (area(&c), c.face_count())) {
+            Ok((got, 3)) if (got - want).abs() < 1e-3 => {}
+            got => wrong.push(format!("{degrees}: {got:?} vs {want}")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A notch nearer than the distance to an edge two faces share: the round about its corner goes on
+/// across that edge, which is not supported yet, so it is refused, never the notch left out. The
+/// 25 x 20 plate split at x = 20, a notch 4 deep (or 12) from x = 23 to 24, inset 4; the 40 x 20
+/// one with a notch 4 deep from 12 to 15, inset 6.
+#[test]
+fn a_notch_near_an_edge_two_faces_share_is_refused_where_its_round_crosses_it() {
+    for (width, from, to, deep, d) in [(25.0, 23.0, 24.0, 4.0, 4.0), (25.0, 23.0, 24.0, 12.0, 4.0), (40.0, 12.0, 15.0, 4.0, 6.0)] {
+        let corners = [(0.0, 0.0), (from, 0.0), (from, deep), (to, deep), (to, 0.0), (width, 0.0), (width, 20.0), (0.0, 20.0)];
+        let whole = sheet(&corners, vec![]);
+        let tool = Plane { origin: Vec3::new(20.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let split = split_faces(&whole, &[0], &SplitTool::Plane(tool)).unwrap();
+        assert_eq!(split.face_count(), 2);
+        let e = inset_face(&split, 0, d, &[Vec3::new(9.0, 13.0, 0.0)], TOL).map(|c| area(&c)).unwrap_err();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+    }
 }
 
 /// What lies at least `d` inside the polygon `loops` (its outline and holes) and joined to `keep`
@@ -488,7 +630,8 @@ fn checked(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep)
 }
 
 fn placed(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> Result<()> {
-    crate::inset::lies_the_distance_inside(r, 50.0, cut, 5.0, TOL, &[], None)
+    let plate = sheet(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)], vec![]);
+    crate::inset::lies_the_distance_inside(r, &plate, cut, 5.0, TOL, &[])
 }
 
 /// An edge the kernel can't measure (here one whose interval is empty) fails both checks: it
