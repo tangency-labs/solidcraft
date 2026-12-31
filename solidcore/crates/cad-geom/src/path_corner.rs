@@ -563,6 +563,213 @@ pub struct PathCorner {
     past: [f64; 2],
 }
 
+/// Three straight runs whose two opposite turns can eliminate the middle offset run.
+/// After that event the outer runs meet each other, rather than the eliminated run.
+#[derive(Clone, Copy, Debug)]
+pub struct CollapsedMitre {
+    frame: Plane,
+    sides: [Step; 3],
+    /// The straight runs before the first and after the last of the three, where there are any.
+    outside: [Option<Step>; 2],
+    meeting: Vec2,
+    level: f64,
+}
+
+/// How a plane cutter changes after an offset run disappears.
+#[derive(Clone, Debug)]
+pub enum MitreAdjustment {
+    /// Remove this prism from the cutter, extending the surviving sweep run.
+    Remove(MitreCut),
+    /// Add this prism to the cutter, shortening the surviving sweep run.
+    Add(MitreCut),
+}
+
+impl CollapsedMitre {
+    /// The event between three connected coplanar lines with opposite turns. `outside` are the
+    /// spans before the first and after the last, `None` at the path's free ends. `None` for
+    /// other spans, neighbours that are no line in the same plane, or parallel outer lines.
+    #[must_use]
+    pub fn new(spans: [&PathSpan; 3], outside: [Option<&PathSpan>; 2]) -> Option<Self> {
+        let [a, b, c] = spans;
+        let (_, into) = a.tangents()?;
+        let (along, _) = b.tangents()?;
+        let axis = into.cross(along).normalized()?;
+        let frame = Plane {
+            origin: b.start(),
+            x: into,
+            y: axis.cross(into),
+        };
+        let straight = |span| match on_plane(span, &frame, axis)? {
+            line @ Seg2::Line { .. } => Step::new(&line, 1.0),
+            _ => None,
+        };
+        let mut sides = [straight(a)?, straight(b)?, straight(c)?];
+        let [before, after] = outside;
+        let mut outside = [None; 2];
+        if let Some(span) = before {
+            outside[0] = Some(straight(span)?);
+        }
+        if let Some(span) = after {
+            outside[1] = Some(straight(span)?);
+        }
+        let [first, middle, last] = sides;
+        if first.to.dist(middle.from) > FLAT
+            || middle.to.dist(last.from) > FLAT
+            || middle.ways[1].cross(last.ways[0]) >= 0.0
+        {
+            return None;
+        }
+        // On the first bisector p(d) = h*d (its corner is the frame origin).
+        // The third offset line reaches it when n2.p(d) - n2.c = d.
+        let h = *both_at(&first, &middle, 1.0).first()?;
+        let n = last.normals()[0];
+        let level = n.dot(last.from) / (n.dot(h) - 1.0);
+        if !level.is_finite() || level == 0.0 {
+            return None;
+        }
+        let meeting = h * level;
+        // The disappearing side may lie on either side of the path.
+        for side in sides.iter_mut().chain(outside.iter_mut().flatten()) {
+            side.left = level.signum();
+        }
+        // Parallel outer offsets have no continuing bisector.
+        let [first, _, last] = sides;
+        if first.normals()[0].cross(last.normals()[0]) == 0.0 {
+            return None;
+        }
+        Some(Self {
+            frame,
+            sides,
+            outside,
+            meeting,
+            level: level.abs(),
+        })
+    }
+
+    /// The corner at the end of the incoming outer run or start of the outgoing one.
+    #[must_use]
+    pub fn at(&self, side: CornerSide) -> Vec3 {
+        let [_, middle, _] = self.sides;
+        self.frame.to_world(match side {
+            CornerSide::Before => middle.from,
+            CornerSide::After => middle.to,
+        })
+    }
+
+    /// The offset direction on an outer run toward the disappearing side.
+    #[must_use]
+    pub fn inward(&self, side: CornerSide) -> Vec3 {
+        let [first, _, last] = self.sides;
+        let n = match side {
+            CornerSide::Before => first.normals()[0],
+            CornerSide::After => last.normals()[0],
+        };
+        self.frame.x * n.x + self.frame.y * n.y
+    }
+
+    /// The prism's axis, perpendicular to the path plane.
+    #[must_use]
+    pub fn axis(&self) -> Vec3 {
+        self.frame.x.cross(self.frame.y)
+    }
+
+    /// Whether the section is square to the selected outer run, so its points keep
+    /// their signed offset and height throughout the two turns.
+    #[must_use]
+    pub fn is_square(&self, section: &Plane, side: CornerSide) -> bool {
+        let [first, _, last] = self.sides;
+        let t = match side {
+            CornerSide::Before => first.ways[0],
+            CornerSide::After => last.ways[0],
+        };
+        let way = self.frame.x * t.x + self.frame.y * t.y;
+        section
+            .x
+            .cross(section.y)
+            .normalized()
+            .is_some_and(|n| n.cross(way).len() <= SMOOTH)
+            && section.height(self.at(side)).abs() <= FLAT
+    }
+
+    /// Whether both outer runs still have length at `level`, between their mitre and their
+    /// corners with the runs outside. Where one of them has gone too, other runs meet there and
+    /// this event alone says nothing about the cut.
+    fn outer_runs_last(&self, level: f64) -> bool {
+        let [first, _, last] = self.sides;
+        let [before, after] = self.outside;
+        let corner = |a: &Step, b: &Step| both_at(a, b, level).first().copied();
+        let ends = || {
+            let mitre = corner(&first, &last)?;
+            let start = match before {
+                Some(b) => corner(&b, &first)?,
+                None => first.from,
+            };
+            let end = match after {
+                Some(a) => corner(&last, &a)?,
+                None => last.to,
+            };
+            Some((
+                (mitre - start).dot(first.ways[0]),
+                (end - mitre).dot(last.ways[0]),
+            ))
+        };
+        ends().is_some_and(|(a, b)| a > NO_LENGTH && b > NO_LENGTH)
+    }
+
+    /// Beyond the collapse, end the run on the outer runs' bisector. Change the cutter
+    /// rather than the body, so the original profile still decides where material lies.
+    /// `None` where an outer run is gone already when the middle one collapses: the cut there is
+    /// that of the runs that are left.
+    #[must_use]
+    pub fn adjustment(&self, side: CornerSide, section: &SectionReach) -> Option<MitreAdjustment> {
+        let SectionReach {
+            inner,
+            outer,
+            up,
+            down,
+        } = *section;
+        if ![inner, outer, up, down].iter().all(|x| x.is_finite())
+            || inner <= self.level
+            || !self.outer_runs_last(self.level)
+            || !self.outer_runs_last(inner)
+        {
+            return None;
+        }
+        let [first, middle, last] = self.sides;
+        let reach = inner + 0.05 * (inner + outer.max(0.0)) + 1e-3;
+        let old = match side {
+            CornerSide::Before => both_at(&first, &middle, reach),
+            CornerSide::After => both_at(&middle, &last, reach),
+        };
+        let old = *old.first()?;
+        let new = *both_at(&first, &last, reach).first()?;
+        if !old.is_finite() || !new.is_finite() {
+            return None;
+        }
+        let axis = self.axis();
+        let pad = 0.05 * (up + down).max(0.0) + 1e-3;
+        let prism = MitreCut {
+            plane: Plane {
+                origin: self.frame.origin - axis * (down + pad),
+                ..self.frame
+            },
+            outline: Loop2::polygon(&[self.meeting, old, new]).ccw(),
+            direction: axis,
+            height: up + down + 2.0 * pad,
+            near_plane: false,
+        };
+        let extends = match side {
+            CornerSide::Before => (new - old).dot(first.ways[0]) > 0.0,
+            CornerSide::After => (new - old).dot(last.ways[0]) < 0.0,
+        };
+        Some(if extends {
+            MitreAdjustment::Remove(prism)
+        } else {
+            MitreAdjustment::Add(prism)
+        })
+    }
+}
+
 impl PathCorner {
     /// The corner between `before`, the smooth run of the path into it, and `after`, the one out
     /// of it. `None` where a side does not start at the corner with a line or an arc in the plane
@@ -1131,6 +1338,88 @@ mod tests {
         )
         .unwrap();
         assert!(c.cut(CornerSide::After, &reach(4.0, 1.0), 2.0).is_none());
+    }
+
+    /// The path (0, 0), (40, 0), (40, 5), then 6 long at 45 degrees, then up. The second run
+    /// goes at d1 = 5 / (2 - sqrt(2)) = 8.536 to the left. From there the third shortens at both
+    /// ends by (sqrt(2) - 1) for each unit of d, so it goes at d1 + 3 / (sqrt(2) - 1) = 15.778.
+    /// Below that the outer runs' mitre holds; past it the first and the fourth run meet, which
+    /// this event doesn't describe.
+    #[test]
+    fn a_mitre_past_a_second_lost_run_is_left_alone() {
+        let end = [40.0 + 18.0_f64.sqrt(), 5.0 + 18.0_f64.sqrt()];
+        for mirror in [1.0, -1.0] {
+            let at = |p: [f64; 2]| [p[0], mirror * p[1]];
+            let path = [
+                line([0.0, 0.0], [40.0, 0.0]),
+                line([40.0, 0.0], at([40.0, 5.0])),
+                line(at([40.0, 5.0]), at(end)),
+            ];
+            let up = line(at(end), at([end[0], end[1] + 30.0]));
+            let c = CollapsedMitre::new(path.each_ref(), [None, Some(&up)])
+                .unwrap_or_else(|| panic!("mirror {mirror}: no event"));
+            for side in [CornerSide::Before, CornerSide::After] {
+                for (inner, holds) in [(8.0, false), (12.0, true), (15.7, true), (15.8, false)] {
+                    assert_eq!(
+                        c.adjustment(side, &reach(inner, 1.0)).is_some(),
+                        holds,
+                        "mirror {mirror}, {side:?}, inner {inner}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn opposite_mitres_continue_between_the_surviving_offset_lines() {
+        // Offset corners: (40-d,d), (40-d,5+(sqrt(2)-1)*d).
+        // They meet at d=5/(2-sqrt(2)). Beyond that event the outer lines
+        // y=d and y=x-35+sqrt(2)*d meet at (35+(1-sqrt(2))*d,d).
+        let root = 2.0_f64.sqrt();
+        for mirror in [1.0, -1.0] {
+            let path = [
+                line([0.0, 0.0], [40.0, 0.0]),
+                line([40.0, 0.0], [40.0, mirror * 5.0]),
+                line([40.0, mirror * 5.0], [70.0, mirror * 35.0]),
+            ];
+            let c = CollapsedMitre::new(path.each_ref(), [None; 2])
+                .unwrap_or_else(|| panic!("mirror {mirror}: no event"));
+            assert!((c.level - 5.0 / (2.0 - root)).abs() < 1e-12, "{mirror}");
+            for side in [CornerSide::Before, CornerSide::After] {
+                assert!(
+                    c.adjustment(side, &reach(8.0, 0.0)).is_none(),
+                    "{mirror}: {side:?}"
+                );
+                let change = c
+                    .adjustment(side, &reach(20.0, 0.0))
+                    .unwrap_or_else(|| panic!("mirror {mirror}, side {side:?}: no adjustment"));
+                let ((CornerSide::Before, MitreAdjustment::Remove(relief))
+                | (CornerSide::After, MitreAdjustment::Add(relief))) = (side, change)
+                else {
+                    panic!("mirror {mirror}, side {side:?}: wrong cutter change")
+                };
+                // Its two rays share the exact event point. The third vertex is on
+                // the virtual bisector, n0.p = n2.(p-c), not the vanished line.
+                let [first, _, last] = c.sides;
+                let vertices: Vec<Vec2> = relief.outline.segs.iter().map(Seg2::start).collect();
+                assert!(
+                    vertices.iter().any(|p| p.dist(c.meeting) < 1e-12),
+                    "{mirror}: {side:?}"
+                );
+                assert!(
+                    vertices.iter().any(|p| {
+                        (first.level(*p) - last.level(*p)).abs() < 1e-12 && first.level(*p) > 20.0
+                    }),
+                    "{mirror}: {side:?}"
+                );
+            }
+        }
+        let same_turn = [
+            line([0.0, 0.0], [40.0, 0.0]),
+            line([40.0, 0.0], [40.0, 5.0]),
+            line([40.0, 5.0], [10.0, 35.0]),
+        ];
+        assert!(CollapsedMitre::new(same_turn.each_ref(), [None; 2]).is_none());
     }
 
     #[test]
