@@ -83,7 +83,7 @@ pub(super) fn evaluation() -> String {
 }
 
 pub(super) fn identity() -> Value {
-    identity_for_route(solidcraft_kernel::active_backend(), &solidcraft_kernel::held_kernel::route().spelling())
+    identity_for_route(solidcraft_kernel::active_backend(), solidcraft_kernel::held_kernel::route_for_a_cache())
 }
 
 /// What a model kept for an opened design is keyed by ([`super::ImportCache::design_key`]): the
@@ -91,34 +91,27 @@ pub(super) fn identity() -> Value {
 /// kernels), never the version, commit or source of the build that computed it, so the next
 /// day's build takes it too, as a design's own saved model.
 pub(super) fn kept_identity() -> Value {
-    let route = solidcraft_kernel::held_kernel::route().spelling();
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(solidcraft_kernel::active_backend())];
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(solidcraft_kernel::held_kernel::route_for_a_cache().map(Value::from));
     Value::Array(identity)
 }
 
 /// Keep the normal import identity unchanged and separate caches from other kernels.
 #[cfg(test)]
 pub(super) fn identity_for_kernel(kernel: &str) -> Value {
-    identity_for_route(kernel, &std::collections::BTreeMap::new())
+    identity_for_route(kernel, None)
 }
 
 /// [`identity_for_kernel`] on a route that asks registered kernels for some operations (its
 /// spelling, `docs/design/kernel-layer.md` §8: "the route enters the evaluation cache key only
 /// when it isn't all-solidcore"): its bodies are those kernels', so its caches are its own. The
 /// all-solidcore route (empty) keeps the identity every cache has today.
-pub(super) fn identity_for_route(kernel: &str, route: &std::collections::BTreeMap<String, String>) -> Value {
+pub(super) fn identity_for_route(kernel: &str, route: Option<String>) -> Value {
     let mut identity = vec![json!(FORMAT), json!(PRODUCER), json!(env!("CARGO_PKG_VERSION")), json!(build())];
     if kernel != "solidcore" {
         identity.push(json!(kernel));
     }
-    if !route.is_empty() {
-        let spelled: Vec<String> = route.iter().map(|(op, k)| format!("{op}={k}")).collect();
-        identity.push(json!(format!("route:{}", spelled.join(","))));
-    }
+    identity.extend(route.map(Value::from));
     Value::Array(identity)
 }
 
@@ -232,7 +225,15 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     if solidcraft_kernel::persistent_cache_backend().is_none() {
         return Err(invalid("model cache disabled after an explicit kernel override"));
     }
-    let encoded = Encoded::of(model, document)?;
+    let mut encoded = Encoded::of(model, document)?;
+    // A weld's bead that does not survive the round-trip costs that weld a build on opening, not a
+    // state of the model, and the other bodies no second encoding.
+    let rest = model.without_weld_beads(&encoded.unusable);
+    if let Some((_, kept)) = &rest {
+        log::info!("the model cache cannot hold every weld's beads: opening builds the others again");
+        encoded.keep(kept);
+    }
+    let model = rest.as_ref().map_or(model, |(rest, _)| rest);
     let total = encoded.slices.iter().fold(0usize, |n, s| n.saturating_add(s.len()));
     let max_payload = max_design();
     let cap = max_manifest().min(max_payload);
@@ -319,7 +320,7 @@ pub(super) fn encode_model_with_budget(model: &SavedModel, document: &[u8], file
     if unpacked >= max_payload / 8 * 7 {
         budget = budget.min(unpacked);
     }
-    let size = |s: &usize| encoded.slices.get(*s).map_or(0, Vec::len);
+    let size = |s: &usize| encoded.slices.get(*s).map_or(0, |bytes| bytes.len());
     let pieces: Vec<Vec<(usize, usize)>> = encoded
         .bodies
         .iter()
@@ -438,7 +439,7 @@ fn partial_note(failures: &[String], left_out: usize) -> String {
 /// every placed copy shows.
 struct Encoded {
     /// Each stored body's encoding (kept apart: only what a cache keeps is copied into its payload).
-    slices: Vec<Vec<u8>>,
+    slices: Vec<std::sync::Arc<Vec<u8>>>,
     /// Each model body's slice, with the part (its index in `parts`) and the matrix of a placed copy.
     bodies: Vec<(usize, Option<(usize, [[f64; 4]; 4])>)>,
     /// Each placed part's slice.
@@ -447,6 +448,8 @@ struct Encoded {
     /// body, its feature and the reason. A body that has one has no slice: [`NO_SLICE`] stands
     /// in its place, and no cache keeps it (#21610).
     failures: Vec<String>,
+    /// For each failure the first body that has it, by its place in the model encoded.
+    first_in: Vec<Option<usize>>,
     /// Per model body: whether it, or the part its display shows, is among the failures.
     unusable: Vec<bool>,
 }
@@ -670,18 +673,18 @@ impl Encoded {
         }
         // A body the last save encoded, unchanged since ([`LastEncoded`]), takes those bytes:
         // they were checked to decode to it then.
-        let kept: Vec<Option<std::sync::Arc<[u8]>>> = LastEncoded::bytes_for(&unique_bodies);
+        let kept: Vec<Option<EncodedBody>> = LastEncoded::bytes_for(&unique_bodies);
         #[cfg(test)]
         ENCODED_UNIQUE.with(|n| n.set(n.get() + kept.iter().filter(|k| k.is_none()).count()));
-        let work: Vec<(&solidcraft_kernel::Body, Option<std::sync::Arc<[u8]>>)> = unique_bodies.iter().copied().zip(kept).collect();
+        let work: Vec<(&solidcraft_kernel::Body, Option<EncodedBody>)> = unique_bodies.iter().copied().zip(kept).collect();
         // A body is kept only when it decodes to itself: one the codec gave back with other
         // topology (two loose vertices more on a pattern copy cut by an extrude) would open as
         // another body. Then no state that holds it is kept (a state lists all of its bodies, so
         // it cannot be kept without one), and opening the design evaluates those again; when
         // the final state holds it, nothing is kept ([`encode_model_with_budget`]).
         let encoded = solidcraft_kernel::map_on_threads(&work, 16, |(b, kept)| {
-            if let Some(bytes) = kept {
-                return Ok(bytes.to_vec());
+            if let Some(encoded) = kept {
+                return Ok(encoded.clone());
             }
             if b.is_mesh() {
                 let Some(bytes) = encode_mesh_body(b) else {
@@ -693,7 +696,7 @@ impl Encoded {
                 if !same_mesh(b, &back) {
                     return Err("mesh body differed on round-trip".into());
                 }
-                return Ok(bytes);
+                return Ok(EncodedBody::new(bytes));
             }
             let bytes = solidcraft_kernel::encode_native_body(b).map_err(|e| format!("native body encoding failed: {e}"))?;
             let back = solidcraft_kernel::decode_native_body(&bytes).map_err(|e| format!("native body decoding failed: {e}"))?;
@@ -704,19 +707,20 @@ impl Encoded {
                     "body differed on round-trip: decoded with {fb} faces, {eb} edges, {vb} vertices vs original {fa} faces, {ea} edges, {va} vertices"
                 ));
             }
-            Ok(bytes)
+            Ok(EncodedBody::new(bytes))
         });
-        LastEncoded::keep(&unique_bodies, &encoded);
+        LastEncoded::keep(&unique_bodies, &encoded, last_encoded_bytes());
         let mut slices = Vec::new();
         let mut by_digest = std::collections::HashMap::new();
         let mut unique_slices = Vec::with_capacity(encoded.len());
         let mut failed_unique = vec![false; encoded.len()];
         let mut failures = Vec::new();
+        let mut first_in = Vec::new();
         for (u, res) in encoded.into_iter().enumerate() {
             let detail = match res {
-                Some(Ok(bytes)) => {
+                Some(Ok(EncodedBody { bytes, digest })) => {
                     let next = slices.len();
-                    let i = *by_digest.entry(sha256(&bytes)).or_insert(next);
+                    let i = *by_digest.entry(digest).or_insert(next);
                     if i == next {
                         slices.push(bytes);
                     }
@@ -767,6 +771,7 @@ impl Encoded {
             };
             log::info!("the model cache cannot hold a body: {refusal}");
             failures.push(refusal);
+            first_in.push(body_index);
             if let Some(failed) = failed_unique.get_mut(u) {
                 *failed = true;
             }
@@ -794,7 +799,24 @@ impl Encoded {
                 }
             }
         }
-        Ok(Encoded { slices, bodies: body_slices.iter().copied().zip(placed).collect(), parts: part_slices.to_vec(), failures, unusable })
+        let bodies = body_slices.iter().copied().zip(placed).collect();
+        Ok(Encoded { slices, bodies, parts: part_slices.to_vec(), failures, first_in, unusable })
+    }
+
+    /// Keep only the model's bodies at `kept` (its own and the beads that stay), in that order, with why any of
+    /// them failed and the slices they need.
+    fn keep(&mut self, kept: &[usize]) {
+        self.bodies = kept.iter().filter_map(|b| self.bodies.get(*b).copied()).collect();
+        self.unusable = kept.iter().filter_map(|b| self.unusable.get(*b).copied()).collect();
+        let failures = std::mem::take(&mut self.failures).into_iter().zip(std::mem::take(&mut self.first_in));
+        (self.failures, self.first_in) = failures.filter(|(_, first)| first.is_none_or(|b| kept.contains(&b))).unzip();
+        let shown = |part: usize| self.parts.get(part).copied();
+        let needed: std::collections::BTreeSet<usize> =
+            self.bodies.iter().flat_map(|(s, placed)| std::iter::once(*s).chain(placed.and_then(|(part, _)| shown(part)))).collect();
+        for (_, unneeded) in self.slices.iter_mut().enumerate().filter(|(s, _)| !needed.contains(s)) {
+            // (a new empty slice: the bytes may be shared with the last save, which keeps them)
+            *unneeded = std::sync::Arc::default();
+        }
     }
 
     /// The cache of a model with these `records`, whose bodies are these of the model's (indices
@@ -1057,14 +1079,35 @@ pub(super) fn by_another_build(manifest: &Value) -> bool {
 
 /// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
 /// the next save takes the bytes of a body unchanged since instead of encoding it and decoding it
-/// back again. Only the last save's bodies are kept, at most [`LAST_ENCODED_BYTES`] of them, and a
+/// back again. Only the last save's bodies are kept, at most [`last_encoded_bytes`] of them, and a
 /// save replaces them all, so a body no longer saved is let go at the next save.
 struct LastEncoded;
 
-/// The most bytes [`LastEncoded`] keeps.
-const LAST_ENCODED_BYTES: usize = 256 << 20;
+/// The most bytes [`LastEncoded`] keeps: a whole saved model, which is at most the design file
+/// limit in force. Someone who raised the limit for a large design saves it as fast again as a
+/// smaller one; the default limit keeps what it always did. A limit lowered since takes effect at
+/// the next save.
+fn last_encoded_bytes() -> usize {
+    max_design()
+}
 
-type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, std::sync::Arc<[u8]>)>>;
+/// A body as the cache stores it, and the SHA-256 of that: worked out once, on the thread that
+/// encoded it, and shared by the save and [`LastEncoded`].
+#[derive(Clone)]
+struct EncodedBody {
+    bytes: std::sync::Arc<Vec<u8>>,
+    digest: [u8; 32],
+}
+
+impl EncodedBody {
+    /// `bytes` without the room the encoder left behind them, which [`LastEncoded`] would keep too.
+    fn new(mut bytes: Vec<u8>) -> Self {
+        bytes.shrink_to_fit();
+        Self { digest: sha256(&bytes), bytes: std::sync::Arc::new(bytes) }
+    }
+}
+
+type LastEncodedMap = std::collections::HashMap<usize, Vec<(solidcraft_kernel::EncodedIdentity, EncodedBody)>>;
 
 #[cfg(not(test))]
 static LAST_ENCODED: std::sync::Mutex<Option<LastEncodedMap>> = std::sync::Mutex::new(None);
@@ -1086,11 +1129,11 @@ fn with_last_encoded<R>(f: impl FnOnce(&mut Option<LastEncodedMap>) -> R) -> Opt
 
 impl LastEncoded {
     /// For each body, the bytes the last save encoded it to, when it is unchanged since.
-    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    fn bytes_for(bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<EncodedBody>> {
         with_last_encoded(|last| last.as_ref().map(|last| Self::find(last, bodies))).flatten().unwrap_or_else(|| vec![None; bodies.len()])
     }
 
-    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<std::sync::Arc<[u8]>>> {
+    fn find(last: &LastEncodedMap, bodies: &[&solidcraft_kernel::Body]) -> Vec<Option<EncodedBody>> {
         bodies
             .iter()
             .map(|b| {
@@ -1098,23 +1141,24 @@ impl LastEncoded {
                     return None;
                 }
                 let bucket = last.get(&b.solid_id())?;
-                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, bytes)| bytes.clone())
+                bucket.iter().find(|(id, _)| id.matches(b)).map(|(_, encoded)| encoded.clone())
             })
             .collect()
     }
 
-    /// Keep what this save encoded, for the next save, in place of what the last one did.
-    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<Vec<u8>, String>>]) {
+    /// Keep what this save encoded, at most `limit` bytes of it, for the next save, in place of
+    /// what the last one did.
+    fn keep(bodies: &[&solidcraft_kernel::Body], encoded: &[Option<std::result::Result<EncodedBody, String>>], limit: usize) {
         let mut map = LastEncodedMap::new();
         let mut total = 0usize;
         for (b, res) in bodies.iter().zip(encoded) {
-            let Some(Ok(bytes)) = res else { continue };
-            if b.is_mesh() || total.saturating_add(bytes.len()) > LAST_ENCODED_BYTES {
+            let Some(Ok(encoded)) = res else { continue };
+            if b.is_mesh() || total.saturating_add(encoded.bytes.len()) > limit {
                 continue;
             }
-            total = total.saturating_add(bytes.len());
+            total = total.saturating_add(encoded.bytes.len());
             let id = solidcraft_kernel::encoded_identity(b);
-            map.entry(id.bucket()).or_default().push((id, std::sync::Arc::from(bytes.as_slice())));
+            map.entry(id.bucket()).or_default().push((id, encoded.clone()));
         }
         with_last_encoded(|last| *last = Some(map));
     }
@@ -1351,6 +1395,32 @@ pub(super) const ENTRIES: [&str; 2] = [MANIFEST, PAYLOAD];
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_values::Vec3;
+
+    /// The next save finds the bodies that fit the limit, each with the bytes and the digest it
+    /// was encoded to, and the limit is the one set for design files.
+    #[test]
+    fn the_last_encoded_bodies_are_kept_up_to_the_design_file_limit() {
+        let cube = |x: f64| solidcraft_kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 1.0, 1.0)).unwrap();
+        let (a, b) = (cube(0.0), cube(5.0));
+        let bodies = [&a, &b];
+        let encode = |body| Some(Ok(EncodedBody::new(solidcraft_kernel::encode_native_body(body).unwrap())));
+        let encoded: Vec<Option<std::result::Result<EncodedBody, String>>> = vec![encode(&a), encode(&b)];
+        let sizes: Vec<usize> = encoded.iter().flatten().flatten().map(|e| e.bytes.len()).collect();
+        let found = |limit| {
+            LastEncoded::keep(&bodies, &encoded, limit);
+            LastEncoded::bytes_for(&bodies)
+        };
+        let both = found(sizes[0] + sizes[1]);
+        for (kept, was) in both.iter().zip(encoded.iter().flatten().flatten()) {
+            let kept = kept.as_ref().expect("a body within the limit is kept");
+            assert!(std::sync::Arc::ptr_eq(&kept.bytes, &was.bytes), "shared, not copied");
+            assert_eq!(kept.digest, was.digest);
+        }
+        let one: Vec<bool> = found(sizes[0] + sizes[1] - 1).iter().map(Option::is_some).collect();
+        assert_eq!(one, [true, false]);
+        assert_eq!(last_encoded_bytes(), max_design());
+    }
 
     /// 200 states of 10,000 bytes unpacked, whose file takes 10,000 bytes for the first and 10 for
     /// each more, as they repeat it. Room for 10,500 holds 51 of them. In proportion to the unpacked

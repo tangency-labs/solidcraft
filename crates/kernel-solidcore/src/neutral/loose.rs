@@ -19,7 +19,7 @@ use solidcraft_kernel_services::brep::eval::CurveEval;
 use solidcraft_kernel_services::brep::form;
 
 use super::read::{Carried, Read, Reader, Used, named, refused};
-use super::{P3, along, dot, sub};
+use super::{P3, along, dot, sub, unit};
 use crate::Result;
 
 /// A vertex's tolerance over how far it lies off its edge's end: the kernel holds a vertex's gap
@@ -44,6 +44,8 @@ pub(super) struct Loose<'r, 'm> {
     /// The model vertices and edges on the region's faces.
     vertices_on_faces: HashSet<usize>,
     edges_on_faces: HashSet<usize>,
+    /// The record vertex each model vertex of the faces' edges is; `None` where that is not told.
+    ends: HashMap<usize, Option<u32>>,
     /// The record vertex at each point of the faces' own; `None` where there are several.
     at: HashMap<[u64; 3], Option<u32>>,
     /// Model vertex → the record's.
@@ -91,7 +93,30 @@ impl<'r, 'm> Loose<'r, 'm> {
             let i = index(i)?;
             at.entry(bits(v.point)).and_modify(|one| *one = None).or_insert(Some(i));
         }
-        Ok(Loose { r, read, one_with, vertices_on_faces, edges_on_faces, at, made: HashMap::new() })
+        let mut loose = Loose { r, read, one_with, vertices_on_faces, edges_on_faces, ends: HashMap::new(), at, made: HashMap::new() };
+        loose.ends = loose.ends_of_edges()?;
+        Ok(loose)
+    }
+
+    /// Which record vertex each model vertex became, by the edges they end: two corners of the
+    /// model at one place are told apart by the edges that meet in each.
+    fn ends_of_edges(&self) -> Result<HashMap<usize, Option<u32>>> {
+        let mut ends = HashMap::<usize, Option<u32>>::new();
+        for (now, from) in self.read.brep.edges.iter().zip(&self.read.edges) {
+            let Some(was) = from.and_then(|e| self.r.m.edges.get(e)) else { continue };
+            let [start, end] = [self.model_vertex(&was.start)?, self.model_vertex(&was.end)?];
+            for v in [start, end] {
+                let Some(place) = self.r.m.vertices.get(v) else { continue };
+                let place = bits(self.r.point(place.point)?);
+                let mut there = now.vertices.into_iter().filter(|&x| self.read.brep.vertices.get(x as usize).is_some_and(|x| bits(x.point) == place));
+                // An edge split on the way has its own vertices between, at neither end's place.
+                let Some(one) = there.next() else { continue };
+                // Both ends at one place: the edge does not say which is which.
+                let told = there.all(|x| x == one).then_some(one);
+                ends.entry(v).and_modify(|x| *x = x.filter(|x| Some(*x) == told)).or_insert(told);
+            }
+        }
+        Ok(ends)
     }
 
     /// The region with the wire edges and free vertices of `shells` in it.
@@ -197,10 +222,11 @@ impl<'r, 'm> Loose<'r, 'm> {
         let from = self.r.m.vertices.get(v).ok_or_else(|| refused("no such vertex"))?;
         let point = self.r.point(from.point)?;
         let made = if self.vertices_on_faces.contains(&v) {
-            self.at
-                .get(&bits(point))
-                .copied()
-                .flatten()
+            // By its edges, and one that no edge tells of, a pole's, by its place.
+            let by_place = || self.at.get(&bits(point)).copied().flatten();
+            let by_edges = self.ends.get(&v).copied().flatten();
+            by_edges
+                .or_else(by_place)
                 .ok_or_else(|| refused(format!("which vertex of its faces {id} became could not be told, and a wire edge ends there")))?
         } else {
             let tolerance = self.tolerance(from.tolerance, "a vertex's tolerance")?;
@@ -247,9 +273,11 @@ impl<'r, 'm> Loose<'r, 'm> {
                 let (curve, interval, _) = r.bounded(carried, interval)?;
                 (curve, interval)
             }
-            // The line between its vertices, each at the nearest point of it.
-            (Some(Carried::Line { origin, direction: d }), None) => {
-                let [start, end] = ends.map(|p| along(origin, d, dot(sub(p, origin), d) / dot(d, d)));
+            // The line between its vertices, each at the nearest point of it. Its speed doesn't count
+            // here, and the square of a very long or short direction is not finite or nothing.
+            (Some(Carried::Line { origin, direction }), None) => {
+                let d = unit(direction).ok_or_else(|| refused("an edge on a line without a direction"))?;
+                let [start, end] = ends.map(|p| along(origin, d, dot(sub(p, origin), d)));
                 (Curve::Line { start, end }, [0.0, 1.0])
             }
             (Some(_), None) => return Err(refused("an edge without its parameters, on a curve that is not a line")),

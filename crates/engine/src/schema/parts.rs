@@ -39,7 +39,8 @@ pub struct PartsInsertParams {
     /// wood_screw or tee_nut.
     #[serde(deserialize_with = "family")]
     pub family: String,
-    /// The size, as `parts.library` lists it: `M6`, `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
+    /// The size, as `parts.library` lists it: `M6`, `M10x1` with one of the size's `fine_pitches`
+    /// (hex_bolt, hex_nut, socket_head_cap_screw), `608` or `683ZZ` for a bearing, `1/2-13 UNC` for an
     /// inch screw or nut, `1/2` for an inch washer, `4` for a wood screw. Left out with `at` or
     /// `picks`: the size the first picked hole was made for.
     #[serde(default, deserialize_with = "size")]
@@ -81,6 +82,10 @@ pub struct PartsInsertParams {
     /// over about its own X axis, its +X kept (default false).
     #[serde(default)]
     pub flip: Option<bool>,
+    /// With `at` or `picks`: how far each part is moved out of its face along the hole, in mm, negative into the hole.
+    /// It is its joint's offset, so an expression makes the part follow the parameters it names.
+    #[serde(default)]
+    pub offset: Option<super::joints::JointValue>,
     /// Physical material for the generated solid (default: "Steel").
     #[serde(default)]
     pub material: Option<String>,
@@ -326,7 +331,7 @@ fn size<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
 
 fn size_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "The size, as parts.library lists it (M6, 608 for a bearing, 1/2-13 UNC for an inch screw). Left out with `at` or `picks`: the size the first picked hole was made for.",
+        "description": "The size, as parts.library lists it (M6, M10x1 with one of its fine_pitches, 608 for a bearing, 1/2-13 UNC for an inch screw). Left out with `at` or `picks`: the size the first picked hole was made for.",
         "type": ["string", "null"]
     })
 }
@@ -441,8 +446,9 @@ pub struct PartFamily {
     pub standard: String,
     /// `metric` or `inch`.
     pub system: String,
-    /// Each size with its dimensions in mm (which depend on the family), and `default_length`
-    /// where the part has a length.
+    /// Each size with its dimensions in mm (which depend on the family), `default_length`
+    /// where the part has a length, and `fine_pitches` (mm) where its standard also has the size
+    /// with a fine pitch: `M10x1` is such a size.
     #[schemars(schema_with = "sizes_schema")]
     pub sizes: Vec<Value>,
     /// The standard lengths (mm), for the families that have one; else `null`.
