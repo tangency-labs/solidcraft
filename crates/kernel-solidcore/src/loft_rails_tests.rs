@@ -315,6 +315,29 @@ fn scale_rails_that_cross_at_one_point_keep_the_prism() {
     }
 }
 
+/// As [`scale_rails_that_cross_at_one_point_keep_the_prism`], but the second rail crosses the
+/// first halfway up, where a station of the loft falls (#42908): it is still the plain prism. A
+/// second rail that only touches the first there passes round the sections and is refused.
+#[test]
+fn scale_rails_that_cross_halfway_keep_the_prism() {
+    let sections = [(at(0.0), square(10.0)), (at(40.0), square(10.0))];
+    let along = vec![Vec3::new(-10.0, -10.0, 0.0), Vec3::new(10.0, -10.0, 40.0)];
+    let across = vec![Vec3::new(5.0, -10.0, 0.0), Vec3::new(-5.0, -10.0, 40.0)];
+    for fit in [RailFit::Scale, RailFit::Stretch] {
+        for rails in [[along.clone(), across.clone()], [across.clone(), along.clone()]] {
+            let v = volume(&loft_with_rails(&sections, &rails, fit).unwrap());
+            assert!(close(v, 16_000.0, 1e-7), "{fit:?}: volume {v} vs 16000");
+        }
+    }
+    let sheet: Vec<_> = sections.iter().map(|(plane, shape)| (*plane, shape.segs.clone())).collect();
+    let area = measure(&loft_sheet_with_rails(&sheet, &[along.clone(), across], RailFit::Scale).unwrap()).unwrap().area;
+    assert!(close(area, 3200.0, 1e-7), "area {area} vs 3200");
+
+    let touching = vec![Vec3::new(5.0, -10.0, 0.0), Vec3::new(0.0, -10.0, 20.0), Vec3::new(5.0, -10.0, 40.0)];
+    let made = loft_with_rails(&sections, &[along, touching], RailFit::Scale);
+    assert!(matches!(made, Err(KernelError::Invalid(_))), "{made:?}");
+}
+
 /// Three squares going down are lofted last first; the rails pass each other between the first two
 /// as they are given, and the refusal says those two.
 #[test]

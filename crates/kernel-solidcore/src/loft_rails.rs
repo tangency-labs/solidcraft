@@ -595,7 +595,7 @@ fn railed_ending(
         for (track, (_, a1)) in tracks.iter_mut().zip(&ends) {
             track.push(a1.on);
         }
-        let mut cursors = start;
+        let mut cursors = start.clone();
         let stations = spaced(&tracks, per, 0.5 * tol, at)
             .into_iter()
             .map(|s| -> Result<(f64, Guided)> {
@@ -610,11 +610,27 @@ fn railed_ending(
         } else {
             // Each station turned about `about`, or about the loft's direction there.
             let turned = |about: Option<Vec3>| -> Result<Vec<Vec<CurveN<4>>>> {
+                let station_at = |v: f64, g: &Guided| {
+                    let (mid, dir) = middle(v)?;
+                    moved(&g.station, &g.pairs, (mid, about.unwrap_or(dir)), fit, size, &planes)
+                };
                 stations
                     .iter()
                     .map(|(v, g)| {
-                        let (mid, dir) = middle(*v)?;
-                        moved(&g.station, &g.pairs, (mid, about.unwrap_or(dir)), fit, size, &planes)
+                        station_at(*v, g).or_else(|refused| {
+                            // Where the rails cross, the guided points and the rails are each at
+                            // one point, and a station right there has no chord to size it by. It
+                            // is the mean of the two a little to each side, where they agree: rails
+                            // that only touch turn the station over there, and stay refused (#42908).
+                            if !matches!(g.pairs.as_slice(), [(p1, q1), (p2, q2)] if p1.dist(*p2) <= tol && q1.dist(*q2) <= tol) {
+                                return Err(refused);
+                            }
+                            let beside = |step: f64| {
+                                let w = v + step * (v1 - v0);
+                                station_at(w, &guided((w - v0) / (v1 - v0), &mut start.clone())?)
+                            };
+                            mean_station(&beside(-BESIDE_CROSSING)?, &beside(BESIDE_CROSSING)?, 10.0 * tol).ok_or(refused)
+                        })
                     })
                     .collect()
             };
@@ -628,6 +644,23 @@ fn railed_ending(
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
     Ok((out, out_along))
+}
+
+/// How far to each side of a crossing of the rails, as a fraction of the span, the stations are
+/// taken that the one at the crossing is the mean of.
+const BESIDE_CROSSING: f64 = 1e-4;
+
+/// The mean of the stations `a` and `b`, control point by control point; none where some control
+/// points of the two lie more than `apart` from each other.
+fn mean_station(a: &[CurveN<4>], b: &[CurveN<4>], apart: f64) -> Option<Vec<CurveN<4>>> {
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| {
+            let near = points(a).0.iter().zip(points(b).0).all(|(p, q)| p.dist(q) <= apart);
+            let ctrl = a.ctrl.iter().zip(&b.ctrl).map(|(p, q)| [0, 1, 2, 3].map(|i| 0.5 * (p[i] + q[i]))).collect();
+            near.then(|| CurveN { degree: a.degree, knots: a.knots.clone(), ctrl })
+        })
+        .collect()
 }
 
 /// The stations of the span between the sections `ends` (their normals `normals`), as `turned`
