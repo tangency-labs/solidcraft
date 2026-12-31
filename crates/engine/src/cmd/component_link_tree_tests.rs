@@ -4574,8 +4574,12 @@ fn update_links_keeps_each_step_copy_when_two_repeated_products_exchange_order()
     let top = run(&mut s, "file.insert_step", json!({"path": step, "flatten": false}))["component"].as_u64().unwrap();
     let tp = component(&s, "TP");
     let c = component(&s, "C");
-    let pins = placements(&s, tp, top);
-    let capacitors = placements(&s, c, top);
+    // Swapping the two copies' transforms leaves the sorted boxes and the list of ids unchanged.
+    let copies = |s: &Session, component: u64| {
+        s.doc.occurrences.iter().filter(|o| o.component == component && o.parent == top).map(|o| (o.id, o.transform)).collect::<Vec<_>>()
+    };
+    let pins = copies(&s, tp);
+    let capacitors = copies(&s, c);
     assert_eq!((pins.len(), capacitors.len()), (2, 2));
     let mut reversed = STEP_V1.to_vec();
     reversed.reverse();
@@ -4583,8 +4587,8 @@ fn update_links_keeps_each_step_copy_when_two_repeated_products_exchange_order()
         export_step_parts(&step, order);
         run(&mut s, "component.update_links", json!({}));
         assert_eq!(boxes(&s), step_v1_boxes());
-        assert_eq!(placements(&s, tp, top), pins);
-        assert_eq!(placements(&s, c, top), capacitors);
+        assert_eq!(copies(&s, tp), pins);
+        assert_eq!(copies(&s, c), capacitors);
     }
 }
 
