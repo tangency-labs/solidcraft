@@ -332,6 +332,33 @@ fn chamfers_saved_too_large_by_0_73_0_that_are_refused_now_open_as_saved_and_say
     assert!((got - part).abs() < 1e-4, "{got} against {part}");
 }
 
+/// #45171: `chamfer-rim-past-flat-0.79.0.sc`, saved by SolidCraft 0.79.0: a block 26 x 30 x 16 with a top edge rounded
+/// 4.5, a hole of radius 2.75 with its middle 9 from that side, and the hole's rim chamfered 2.4. The flat between
+/// the rim and the round is 1.75 wide. 0.79.0 carried the chamfer down the round and took off 67.65 mm³. By hand it is
+/// 64.217, the integral over the depth of the ring the 45° cone cuts, less its part past the round. The design opens as
+/// saved, the note says that it came out differently, and Undo shows the chamfer as one cone.
+#[test]
+fn a_rim_chamfer_saved_too_large_past_its_flat_by_0_79_0_opens_as_saved_and_says_so() {
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"length": 26, "width": 30, "height": 16, "corner": [0, 0, 0]}));
+    run(&mut fresh, "solid.fillet", json!({"edges": [[0, 15, 16]], "radius": 4.5}));
+    run(&mut fresh, "solid.cylinder", json!({"base": [9, 15, 0], "radius": 2.75, "height": 16, "operation": "cut"}));
+    let bare = volume(&mut fresh);
+    run(&mut fresh, "solid.chamfer", json!({"edges": [[9, 17.75, 16]], "distance": 2.4}));
+    let now = volume(&mut fresh);
+    assert!((bare - now - 64.21749).abs() < 1e-3, "{} taken off", bare - now);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-rim-past-flat-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut s) - 11901.846922).abs() < 1e-4, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - now).abs() < 1e-4, "{got} against {now}");
+}
+
 /// #41948: the command keeps the offset chamfer, but names its smallest straight setback.
 /// The boxes, unit concave round and blind bore have volume `21640 - 410*pi` before it.
 /// At y=0 the upper foot is `(34/3,0,9-2*sqrt(2)/3)`, so its distance from `(10,0,8)`
