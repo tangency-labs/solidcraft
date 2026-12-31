@@ -54992,7 +54992,10 @@ fn two_oval_feet_close_together_on_a_hub_are_chamfered_as_wide_as_asked() {
         let out = [cos, sin, 0.0];
         let foot = extrude(&[oval], out, 22.0, 0.0, DraftCorner::Curvature, true).unwrap();
         hub = boolean(hub, foot, BooleanOp::Union).unwrap().unwrap();
-        picks.push([big * cos, big * sin, a]);
+        // on the foot, between the ellipse's axes: the post's seam ends on it at the long axis
+        let (across, along) = (b * half, a * half);
+        let out = (big * big - across * across).sqrt();
+        picks.push([out * cos - across * sin, out * sin + across * cos, along]);
     }
     let want = 2.0 * post_foot_adds(big, [a, b], 1.0);
     let [together, in_turn] = chamfered_together_and_in_turn(&hub, &picks, &[1.0, 1.0]);

@@ -1749,13 +1749,13 @@ impl Chamfers<'_> {
                 let (Some(&here), Some(&there)) = (own.first(), beside.0.first()) else {
                     return Ok(None);
                 };
-                let apart = match found.apart.get(&[here, there]) {
-                    Some(&apart) => apart,
-                    None => {
-                        let apart = self.proved_apart(k, b, [&rim, &beside], &faces)?;
-                        found.apart.insert([here, there], apart);
-                        apart
-                    }
+                let known = found.apart.get(&[here, there]).copied();
+                let apart = if let Some(apart) = known {
+                    apart
+                } else {
+                    let apart = self.proved_apart(k, b, [&rim, &beside], &faces)?;
+                    found.apart.insert([here, there], apart);
+                    apart
                 };
                 let Some(as_far_on_one) = apart else {
                     return Ok(None);
