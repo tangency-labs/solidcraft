@@ -668,7 +668,10 @@ fn keep_link_pictures(
         }
         let ways = || within.iter().filter(move |(id, _, _)| there && *id == owner);
         let last = picture.below.last();
-        let mut same_occurrence = ways().filter(|(_, path, _)| last.is_some() && path.last() == last);
+        // Through every occurrence it was reached by: a part of a component placed twice is one
+        // occurrence, and the way to it in the other placement is not the way to this one.
+        let mut same_occurrence =
+            ways().filter(|(_, path, _)| last.is_some() && path.last() == last && picture.below.iter().all(|id| path.contains(id)));
         let way = match (same_occurrence.next(), same_occurrence.next()) {
             (Some(way), None) => Some(way),
             _ if switched || last.is_none_or(|last| d.occurrences.iter().any(|o| o.id == *last)) => {

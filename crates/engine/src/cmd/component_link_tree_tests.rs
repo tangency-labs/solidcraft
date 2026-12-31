@@ -2323,6 +2323,38 @@ fn a_picture_follows_a_part_its_design_moves_into_another_component() {
     }
 }
 
+/// A picture on a part inside a component the linked design places twice goes with the placement it is
+/// on: where the design takes that placement out, it does not go to the same part in the other one,
+/// whose picture stays. The plate's top faces are at (20, 15, 10) and, 60 mm along X, at (80, 15, 10).
+#[test]
+fn a_picture_inside_a_placement_taken_out_goes_to_no_other_placement() {
+    let dir = scratch("picture-placement-taken-out");
+    let (picture, unit) = (save_picture(&dir), dir.join("unit.sc"));
+    let mut source = Session::default();
+    run(&mut source, "component.create", json!({"name": "Pair", "parent": "root", "activate": false}));
+    run(&mut source, "component.create", json!({"name": "Plate", "parent": "Pair", "activate": true}));
+    run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "occurrence.copy", json!({"component": "Pair", "translate": [60, 0, 0]}));
+    run(&mut source, "file.save", json!({"path": unit}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}));
+    for (name, at) in [("First", [20, 15, 10]), ("Later", [80, 15, 10])] {
+        run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": at}, "width": 8, "name": name}));
+    }
+    let was = picture_corners(&s);
+    assert!(was["First"].is_some() && was["Later"].is_some(), "{was:?}");
+    run(&mut source, "selection.delete", json!({"occurrences": ["Pair:2"]}));
+    run(&mut source, "file.save", json!({}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+    let now = picture_corners(&s);
+    assert_eq!(now["Later"], None);
+    let (first, still) = (was["First"].unwrap(), now["First"].unwrap());
+    assert!(first.iter().zip(&still).all(|(a, b)| (*a - *b).length() < 1e-6), "{first:?} {still:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A kept measurement (#39287) of a part its design moves into another component stays on that
 /// placement of it, in each placement of the unit. Where the other component is placed twice, the
 /// part is in two places and the measurement is lost rather than read at one of them.
