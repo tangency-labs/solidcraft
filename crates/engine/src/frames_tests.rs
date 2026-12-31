@@ -3219,14 +3219,18 @@ fn a_curve_drawn_on_a_moved_and_turned_part_stays_where_it_was_drawn() {
             if cmd == "sketch.helix" {
                 run(&mut s, cmd, json!({"face": shown(&frame, 55.0, 10.0, 5.0), "turns": 2}));
             } else {
-                run(&mut s, cmd, json!({"face": shown(&frame, 50.0, 5.0, 5.0), "curves": [{"sketch": "Source", "curve": "l1"}]}));
+                run(
+                    &mut s,
+                    cmd,
+                    json!({"face": shown(&frame, 50.0, 5.0, 5.0), "curves": [{"sketch": "Source", "curve": "l1"}], "direction": "curve"}),
+                );
             }
             let drawn_in = s.active_component_frame();
             // The next edit reads the sketch's curves again.
             run(&mut s, "sketch.line", json!({"points": [[200, 200], [210, 200]]}));
             run(&mut s, "sketch.finish", json!({}));
             let pts = curves_on_part(&s, "Mark", &drawn_in, &frame);
-            let off = pts.iter().map(|p| ((p.x - 50.0).hypot(p.y - 10.0) - 5.0).abs()).fold(0.0, f64::max);
+            let off = pts.iter().map(|p| (cad_geom::det::hypot(p.x - 50.0, p.y - 10.0) - 5.0).abs()).fold(0.0, f64::max);
             let (low, high) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), p| (low.min(p.z), high.max(p.z)));
             let span = if cmd == "sketch.helix" { (0.0, 10.0) } else { (5.0, 5.0) };
             assert!(
