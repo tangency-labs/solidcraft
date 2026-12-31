@@ -21,6 +21,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
+use crate::geom::a_object::BooleanOperation;
 use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
@@ -30,6 +31,7 @@ use crate::geom::tol::{
 };
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -44,7 +46,7 @@ use crate::topology::brep::validation::{
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::face::p4::vertices as face_vertices;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, Snapshot};
+use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, Snapshot};
 
 /// How far the rounding of the stored coordinates of `p` and `q` can move `(p - q)` along
 /// `direction`, times the length of `direction`. A body moved or turned into place stores each
@@ -421,6 +423,84 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
+/// A straight edge parallel to a planar wall stays a fixed distance from it.
+/// A drop inside the trimmed wall can be in the intersection search band
+/// without being a contact. Imprinting it as a contact can erase the entire
+/// wedge between the two adjacent faces and the wall.
+fn distinct_edge_plane(k: &Kernel, stock: &Brep, tool: &mut Brep) -> Result<f64> {
+    // Index the line midpoints once. A midpoint projected inside the trim
+    // witnesses an overlap of the two supports there, even when the ends
+    // of the edge extend beyond the wall.
+    let mut lines = Vec::new();
+    let mut widest = 0.0_f64;
+    for e in stock.edges().ids() {
+        let ed = stock.edge(e)?;
+        if let Some(CurveKind::Line(line)) = ed.curve.as_ref().map(Curve::kind) {
+            let mid = line.evaluate_point(ed.interval.mid());
+            lines.push((mid, line, ed.tolerance));
+            widest = widest.max(ed.tolerance);
+        }
+    }
+    let mut smallest = f64::INFINITY;
+    if lines.is_empty() {
+        return Ok(smallest);
+    }
+    let index = SpatialIndex::new(lines.iter().map(|(p, _, _)| Some(Extent3d::from_point(*p))));
+    for f in tool.faces().ids().collect::<Vec<_>>() {
+        k.check_cancelled("boolean::operand_tolerances::distinct_edge_plane")?;
+        let face = tool.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let origin = plane.position().origin();
+        // Only a corner on the empty side can be left standing. On the
+        // material side the cut shaves the corner. Refining that shave
+        // can split one edge into two and change a later fillet.
+        let Some(fu) = face::p2::outer_faceuse(tool, f)? else {
+            continue;
+        };
+        let normal = match tool.faceuse(fu)?.orientation {
+            OrientType::Same => plane.position().z_axis(),
+            OrientType::Opposite => -plane.position().z_axis(),
+            OrientType::Unknown => continue,
+        };
+        let len = normal.length();
+        let zone = face.tolerance;
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let unit = normal / len;
+        let nearby = index.select(|bounds| {
+            let size = origin.length() + bounds.min().length() + bounds.max().length();
+            bounds.distance_to_plane(origin, unit).abs()
+                <= zone + widest + gamma(32) * size + UNDERFLOW_ROOT
+        });
+        for i in nearby {
+            let Some(&(mid, line, tol)) = lines.get(i) else {
+                continue;
+            };
+            if line.line_vector().dot(normal) != 0.0 {
+                continue;
+            }
+            let p = line.line_point();
+            let gap = (p - origin).dot(normal) / len;
+            let size = p.length() + origin.length();
+            let separation = gap - (gamma(12) * size + UNDERFLOW_ROOT);
+            let reach = tol + zone;
+            if !(separation > coincidence_reach_3d(k, tol, zone, size)
+                && separation <= reach
+                && separation < smallest)
+            {
+                continue;
+            }
+            if crate::query::face::p1::point_inside_face(k, tool, f, mid, reach)? {
+                smallest = separation;
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 const OP_SMOOTH_CIRCLES: &str = "boolean::operand_tolerances::distinct_smooth_circles";
 
 /// A circle, or an arc of one, with one surface on both its sides, so that the body's boundary
@@ -635,25 +715,27 @@ fn distinct_clearances(k: &Kernel, a: &Brep, b: &Brep) -> Result<(f64, f64)> {
     Ok((first.min(second), distinct_parallel_planes(k, a, b)?))
 }
 
-/// The operands as they were before the gap between two parallel planes, or between two rims,
-/// tightened them, for a boolean that is refused at that finer tolerance
-/// ([`matched_tolerances_or_without_gap`]).
-pub struct WithoutGap {
+/// The operands as they were before a clearance tightened them, and another way to match them for a
+/// boolean that is refused as it was matched first ([`matched_tolerances_or_other_clearance`]).
+pub struct OtherClearance {
     a: Snapshot,
     b: Snapshot,
-    left_out: LeftOut,
+    retry: Retry,
 }
 
-/// The rule of [`matched_tolerances`] a [`WithoutGap`] leaves out.
-enum LeftOut {
-    /// The planes', with the clearance of the corner feet, which holds whatever the planes do.
-    Planes { feet: f64 },
-    /// The rims'. The rules before it have been applied.
-    Rims,
+/// How an [`OtherClearance`] differs from the first try.
+enum Retry {
+    /// Without the gap of the planes or the walls, at the clearance of the corner feet, which holds
+    /// whatever the gap does.
+    WithoutGap { feet: f64 },
+    /// With the gap of the walls, which the first try left out.
+    WithWalls { walls: f64 },
+    /// Without the rims' rule. The rules before it have been applied.
+    WithoutRims,
 }
 
-impl WithoutGap {
-    /// Both operands, matched by every rule of [`matched_tolerances`] but the one left out.
+impl OtherClearance {
+    /// Both operands, matched by every rule of [`matched_tolerances`] as [`Retry`] says.
     ///
     /// # Errors
     /// As [`matched_tolerances`].
@@ -661,36 +743,63 @@ impl WithoutGap {
         let (mut a, mut b) = (Brep::new(), Brep::new());
         a.restore(self.a);
         b.restore(self.b);
-        match self.left_out {
-            LeftOut::Planes { feet } => {
-                tighten_for_clearance(k, &mut a, &mut b, feet)?;
+        match self.retry {
+            Retry::WithoutGap { feet: clearance } | Retry::WithWalls { walls: clearance } => {
+                tighten_for_clearance(k, &mut a, &mut b, clearance)?;
                 matched_after_clearance(k, &mut a, &mut b)?;
             }
-            LeftOut::Rims => matched_after_rims(k, &mut a, &mut b)?,
+            Retry::WithoutRims => matched_after_rims(k, &mut a, &mut b)?,
         }
         Ok((a, b))
     }
 }
 
-fn resolve_distinct_corner_feet(
+/// Tightens the operands of `op` for the features between them, and gives the clearance to try
+/// where that boolean is refused ([`matched_tolerances_or_other_clearance`]).
+fn resolve_distinct_features(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutGap>> {
+    op: BooleanOperation,
+) -> Result<Option<OtherClearance>> {
     let (feet, planes) = distinct_clearances(k, a, b)?;
+    // Only a cut or an intersection has a wedge between an edge and a wall to keep or to shave off.
+    // A union joins the two: at a finer zone, walls a hair apart would stay apart.
+    let cuts = matches!(op, BooleanOperation::Difference);
+    let shaves = matches!(op, BooleanOperation::Intersection);
+    let walls = if cuts || shaves {
+        distinct_edge_plane(k, a, b)?.min(distinct_edge_plane(k, b, a)?)
+    } else {
+        f64::INFINITY
+    };
     let before = (a.tolerance(), b.tolerance());
-    let need = zone_tolerance(FEATURE_MARGIN * planes);
-    let kept = if planes < feet && need > 0.0 && need < before.0.max(before.1) {
-        Some(WithoutGap {
-            a: a.snapshot()?,
-            b: b.snapshot()?,
-            left_out: LeftOut::Planes { feet },
-        })
+    let tightens = |clearance: f64| {
+        let need = zone_tolerance(FEATURE_MARGIN * clearance);
+        need > 0.0 && need < before.0.max(before.1)
+    };
+    // What an edge leaves past a wall is outside the other operand: an intersection shaves it
+    // off, and a finer zone would only split the edge the shave leaves.
+    let gaps = if shaves { planes } else { planes.min(walls) };
+    let clearance = feet.min(gaps);
+    let other = if gaps < feet && tightens(gaps) {
+        Some(Retry::WithoutGap { feet })
+    } else if walls < clearance && tightens(walls) {
+        Some(Retry::WithWalls { walls })
     } else {
         None
     };
-    tighten_for_clearance(k, a, b, feet.min(planes))?;
-    Ok(kept.filter(|_| (a.tolerance(), b.tolerance()) != before))
+    let kept = match other {
+        Some(retry) => Some(OtherClearance {
+            a: a.snapshot()?,
+            b: b.snapshot()?,
+            retry,
+        }),
+        None => None,
+    };
+    tighten_for_clearance(k, a, b, clearance)?;
+    // Without the gaps nothing differs where they tightened neither operand.
+    let differs = (a.tolerance(), b.tolerance()) != before;
+    Ok(kept.filter(|other| differs || matches!(other.retry, Retry::WithWalls { .. })))
 }
 
 /// Whether a corner of `body` wider than `need` stands beside a straight edge of `other`: no
@@ -859,7 +968,8 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
     Ok(shortest)
 }
 
-/// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
+/// `a` and `b`, the operands of a union or an imprint (a cut and an intersection take
+/// [`matched_tolerances_or_other_clearance`]), made to agree on what each one's tolerance resolves:
 /// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
 /// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
 /// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
@@ -871,10 +981,11 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 /// # Errors
 /// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
-    matched_tolerances_or_without_gap(k, a, b).map(|_| ())
+    matched_tolerances_or_other_clearance(k, a, b, BooleanOperation::Union).map(|_| ())
 }
 
-/// [`matched_tolerances`], and the operands to run the boolean on once more if it is refused.
+/// [`matched_tolerances`] for `op`, and the operands to run the boolean on once more if it is
+/// refused.
 ///
 /// A gap between two parallel planes that the operands' tolerances would take for one place is a
 /// step to imprint, so it tightens both ([`distinct_parallel_planes`]). Where one body has a
@@ -882,24 +993,40 @@ pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<
 /// boolean's loops open there: a box cut from beside a twisted leg, 0.000015 mm below the top of
 /// the plate the leg stands on (#37439). At the tolerances the operands came with it builds.
 ///
-/// So does a gap between two rims about one centre ([`distinct_circular_rims`]). A flange's rim
+/// In a cut, a gap between an edge and a wall ([`distinct_edge_plane`]) is such a step too. A union
+/// joins the two and is matched without that gap, or walls a hair apart would stay two bodies. An
+/// intersection shaves off what is past the wall, and at the finer zone the shaved corner
+/// has two edges a hair apart, which no fillet or chamfer takes. An intersection is matched
+/// without that gap, and only one that is refused is tried with it.
+///
+/// A gap between two rims about one centre ([`distinct_circular_rims`]) tightens both too, whatever
+/// `op` is. A flange's rim
 /// and the ring that is to cut it off, solved to 40.0000000001 and 40, left a skin that thin to
 /// imprint, and the boolean was refused at the tolerance it asks for (SolidCraft #7549). At the
 /// tolerances the operands came with, the two walls are one.
 ///
-/// `None` where neither tightened anything. Where both did, only the planes' is left out.
+/// `None` where there is no other clearance to try. Where the rims' gap and that of the planes or
+/// the walls both tightened, only the latter is left out; where the walls' gap was left out and the
+/// rims' tightened, the rims' is.
 ///
 /// # Errors
 /// As [`matched_tolerances`].
-pub fn matched_tolerances_or_without_gap(
+pub fn matched_tolerances_or_other_clearance(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutGap>> {
+    op: BooleanOperation,
+) -> Result<Option<OtherClearance>> {
     tightened_to_finer(k, a, b)?;
-    let without_planes = resolve_distinct_corner_feet(k, a, b)?;
+    let other = resolve_distinct_features(k, a, b, op)?;
     let without_rims = matched_after_clearance(k, a, b)?;
-    Ok(without_planes.or(without_rims))
+    Ok(match other {
+        Some(OtherClearance {
+            retry: Retry::WithWalls { .. },
+            ..
+        }) => without_rims.or(other),
+        _ => other.or(without_rims),
+    })
 }
 
 /// The rules of [`matched_tolerances`] after the feet's and the planes'. The operands as they
@@ -908,15 +1035,15 @@ fn matched_after_clearance(
     k: &mut Kernel,
     a: &mut Brep,
     b: &mut Brep,
-) -> Result<Option<WithoutGap>> {
+) -> Result<Option<OtherClearance>> {
     let rims = distinct_circular_rims(k, a, b)?;
     let before = (a.tolerance(), b.tolerance());
     let need = zone_tolerance(FEATURE_MARGIN * rims);
     let kept = if need > 0.0 && need < before.0.max(before.1) {
-        Some(WithoutGap {
+        Some(OtherClearance {
             a: a.snapshot()?,
             b: b.snapshot()?,
-            left_out: LeftOut::Rims,
+            retry: Retry::WithoutRims,
         })
     } else {
         None
@@ -1426,6 +1553,27 @@ mod tests {
             .cover(&k, &mut own)
             .unwrap();
         assert!(own.tolerance() > before, "{}", own.tolerance());
+    }
+
+    #[test]
+    fn only_a_distinct_edge_over_the_trim_needs_a_finer_zone() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let stock = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let zone = stock.tolerance();
+        for (gap, y, resolves) in [
+            (0.0, -0.5, false),
+            (zone, -0.5, false),
+            (1.5 * zone, -0.5, true),
+            (-1.5 * zone, -0.5, false),
+            (1.5 * zone, 2.0, false),
+            (3.0 * zone, -0.5, false),
+        ] {
+            let mut wall = create_box(&mut k, Point3::new(gap, y, -0.5), 2.0, 2.0, 2.0).unwrap();
+            let clearance = distinct_edge_plane(&k, &stock, &mut wall).unwrap();
+            assert_eq!(clearance.is_finite(), resolves, "gap {gap}, y {y}");
+        }
     }
 
     /// Parallel supports inside the native coincidence reach must not shrink

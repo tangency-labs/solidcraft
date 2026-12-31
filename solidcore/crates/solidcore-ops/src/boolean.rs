@@ -20,8 +20,8 @@ use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance,
-    WithoutGap,
+    matched_tolerances, matched_tolerances_or_other_clearance, sized_tolerances, CoarserTolerance,
+    OtherClearance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -538,7 +538,8 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             read_balls(&mut cb, balls)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
-        let mut without_gap = matched_tolerances_or_without_gap(k, &mut ca, &mut cb)?;
+        let mut other_clearance =
+            matched_tolerances_or_other_clearance(k, &mut ca, &mut cb, operation(op))?;
         let done = pair_past_leaning_walls(k, ca, cb, |k, ca, cb| {
             // (#39711) The operands for a second try, where the user combines a ball or a ring. Not
             // inside a later try of another kind, or the tries would multiply; nor where the call's
@@ -559,13 +560,13 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
             } else {
                 (matched_pair(k, ca, cb, op, expect, contract), None)
             };
-            // (#37439, #7549) The gap of two planes or two rims tightened both bodies and that
-            // boolean is refused, or its body is not sound: once more without it. Only a sound body
-            // with every piece is taken. Not inside a later try of another kind, or the tries would
-            // multiply.
-            if let Some(without) = without_gap.take() {
+            // (#37439, #7549) A gap tightened both bodies, or was left out of an intersection, and that
+            // boolean is refused, or its body is not sound: once more without the gap, or with it.
+            // Only a sound body with every piece is taken.
+            // Not inside a later try of another kind, or the tries would multiply.
+            if let Some(other) = other_clearance.take() {
                 if expect.solid() && !later_try() && refused_or_unsound(k, &mut done)? {
-                    match without_the_gap(k, without, op, expect) {
+                    match at_other_clearance(k, other, op, expect) {
                         Ok(Some(body)) => (done, again) = (Ok(body), None),
                         Err(stop) if stop.is_cancelled() => return Err(stop),
                         Ok(None) | Err(_) => {}
@@ -664,17 +665,16 @@ fn refused_or_unsound(k: &mut Kernel, done: &mut KernelResult<Done>) -> KernelRe
     })
 }
 
-/// The boolean of [`boolean_with`] on its operands as they were before a gap between two planes
-/// or two rims tightened them, where that gives a body that is proved and passes the check
-/// [`refused_or_unsound`] makes of the first one, and that has every piece of the operands
-/// ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
+/// The boolean of [`boolean_with`] on its operands matched at another clearance, where that gives a
+/// body that is proved and passes the check [`refused_or_unsound`] makes of the first one, and that
+/// has every piece of the operands ([`has_every_piece`]); else `None`. The refusal before it says the bodies meet, and at the wider
 /// tolerance the boolean can miss a wedge that starts a hair inside the tool.
 ///
 /// # Errors
 /// The kernel's, from the matching, the boolean and the checks.
-fn without_the_gap(
+fn at_other_clearance(
     k: &mut Kernel,
-    operands: WithoutGap,
+    operands: OtherClearance,
     op: BooleanOp,
     expect: Expect,
 ) -> KernelResult<Option<Done>> {
@@ -1503,7 +1503,7 @@ fn intersect_pair(
     contract: Contract,
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
-    matched_tolerances(k, &mut a, &mut b)?;
+    matched_tolerances_or_other_clearance(k, &mut a, &mut b, operation(BooleanOp::Intersect))?;
     pair_past_leaning_walls(k, a, b, |k, a, b| {
         let primary_orig_slots = a
             .faces()

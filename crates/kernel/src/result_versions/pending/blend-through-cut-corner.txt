@@ -1,0 +1,1 @@
+blend: a round or chamfer made with a cut inside it keeps the narrow corner a straight edge just outside a planar wall leaves (#40737)

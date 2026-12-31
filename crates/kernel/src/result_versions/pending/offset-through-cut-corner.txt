@@ -1,0 +1,1 @@
+offset: a shell or a draft whose cut passes a straight edge just inside a corner keeps the narrow corner (#40737)
