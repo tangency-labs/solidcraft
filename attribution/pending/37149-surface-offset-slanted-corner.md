@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-offset-slanted-corner-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: two extruded lines stitched into a floor and a wall, and both faces offset, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

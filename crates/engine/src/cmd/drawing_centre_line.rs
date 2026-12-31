@@ -4,20 +4,23 @@ use super::CommandSpec;
 use super::drawing_dimension::status_words;
 use super::drawing_view::{centre_warning, check_drawn};
 use crate::params::bad;
-use crate::schema::drawing_centre_line::{AddParams, ChangeResult, EditParams, LineParams, LineResult};
+use crate::schema::drawing_centre_line::{AddParams, BetweenParams, ChangeResult, EditParams, LineParams, LineResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 use serde_json::Value;
-use solidcraft_doc::drawing::centre_line::CentreLine;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::centre_line::{CentreLine, LineEnds};
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::ids;
 use std::sync::Arc;
 
 const ADD: &str = "drawing.center_line.add";
+const BETWEEN: &str = "drawing.center_line.between";
 const EDIT: &str = "drawing.center_line.edit";
 const INSPECT: &str = "drawing.center_line.inspect";
 const REMOVE: &str = "drawing.center_line.remove";
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
+const BETWEEN_CONTRACT: TypedContract<BetweenParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const LINE_CONTRACT: TypedContract<LineParams> = TypedContract::new();
 
@@ -28,6 +31,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<LineResult>)
         .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: model point picks; overshoot_mm: extension on paper at each end. The view must draw both parts and show the assembled design. One undo step."),
+    CommandSpec::new(BETWEEN, "Add Center Line Between Edges", crate::checked!("drawing.center_line.between", between))
+        .icon("new")
+        .in_drawing()
+        .contract(&BETWEEN_CONTRACT)
+        .output(output_schema_for::<LineResult>)
+        .params("view: saved view id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); a and b: straight edge picks; overshoot_mm: extension on paper at each end. Parallel edges get the line midway between them, other edges the line halving the angle between them; either runs over the length both edges share in the view. Refused when an edge isn't straight or is seen end on, when the edges lie on one line or share no length, or when it names one edge twice. The view must draw both parts and show the assembled design. One undo step."),
     CommandSpec::new(EDIT, "Edit Center Line", crate::checked!("drawing.center_line.edit", edit))
         .icon("edit")
         .in_drawing()
@@ -61,28 +70,50 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc.corner_reference(&s.model, &pick.pick, &pick.path).map_err(|e| bad(ADD, e.to_string()))
     };
     let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
-    check_drawn(s, &record, view, a.references().into_iter().chain(b.references()), ADD)?;
-    let id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
-    let line = CentreLine { id, view, a, b, overshoot_mm: request.overshoot_mm, end_overshoot_mm: None };
-    let mut probe = (*record).clone();
+    add_line(s, ADD, &record, view, LineEnds::Points { a, b }, request.overshoot_mm)
+}
+
+/// `drawing.center_line.between`: the centre line between two straight edges, as the Center Line
+/// tool makes from two picked edges.
+fn between(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: BetweenParams = crate::schema::read(BETWEEN, p)?;
+    let record = s.drawing(BETWEEN)?.clone();
+    let view = request.view.resolve(s, BETWEEN)?;
+    record.view(view).ok_or_else(|| bad(BETWEEN, format!("the drawing has no view {}", ids::encode(view))))?;
+    crate::drawing_view::check_centre_view(&record, view, "centre lines", BETWEEN)?;
+    let resolve = |edge: &crate::schema::drawing_dimension::EdgeParam| {
+        s.doc.edge_reference(&s.model, &edge.pick, &edge.path).map_err(|e| bad(BETWEEN, e.to_string()))
+    };
+    let (a, b) = (resolve(&request.a)?, resolve(&request.b)?);
+    add_line(s, BETWEEN, &record, view, LineEnds::Between { a, b }, request.overshoot_mm)
+}
+
+/// Adds the centre line between what `runs` names to view `view` in one undo step, once its
+/// references are drawn in the view, the drawing with it is valid and its ends are found on the
+/// model now; otherwise says why and changes nothing.
+fn add_line(s: &mut Session, cmd: &str, record: &Drawing, view: u64, runs: LineEnds, overshoot_mm: f64) -> Result<Value> {
+    check_drawn(s, record, view, runs.references(), cmd)?;
+    let id = record.allocate_id(&mut s.ids).map_err(|e| bad(cmd, e.to_string()))?;
+    let line = CentreLine { id, view, runs, overshoot_mm, end_overshoot_mm: None };
+    let mut probe = record.clone();
     probe.add_centre_lines([Arc::new(line.clone())]);
-    probe.validate().map_err(|e| bad(ADD, e.to_string()))?;
+    probe.validate().map_err(|e| bad(cmd, e.to_string()))?;
     let result = s
         .doc
         .resolve_centre_lines(&s.model, &probe, &[id])
-        .map_err(|e| bad(ADD, e.to_string()))?
+        .map_err(|e| bad(cmd, e.to_string()))?
         .into_iter()
         .next()
-        .ok_or_else(|| bad(ADD, "the centre line could not be resolved"))?;
+        .ok_or_else(|| bad(cmd, "the centre line could not be resolved"))?;
     if !matches!(&result.status, Status::Ok) {
         let (status, why, _) = status_words(result.status);
-        return Err(bad(ADD, why.unwrap_or_else(|| format!("the reference is {status}"))));
+        return Err(bad(cmd, why.unwrap_or_else(|| format!("the reference is {status}"))));
     }
-    s.edit_drawing(ADD, |d| {
+    s.edit_drawing(cmd, |d| {
         d.add_centre_lines([Arc::new(line)]);
         Ok(())
     })?;
-    answer(s, ADD, id)
+    answer(s, cmd, id)
 }
 
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -147,7 +178,7 @@ fn answer(s: &Session, cmd: &str, id: u64) -> Result<Value> {
         points: r.points.map(|points| points.map(|p| [p.x, p.y, p.z])),
         exact: r.exact,
         candidates,
-        warnings: centre_warning(s, d, line.view, line.a.references().into_iter().chain(line.b.references())),
+        warnings: centre_warning(s, d, line.view, line.runs.references()),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(EngineError::from)

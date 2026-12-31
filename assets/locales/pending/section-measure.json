@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.section.measure": "Measure Section"
+  },
+  "ar": {
+    "cmd.inspect.section.measure": "قياس المقطع"
+  },
+  "de": {
+    "cmd.inspect.section.measure": "Schnitt messen"
+  },
+  "he": {
+    "cmd.inspect.section.measure": "מדידת חתך"
+  },
+  "ja": {
+    "cmd.inspect.section.measure": "断面を測定"
+  },
+  "ko": {
+    "cmd.inspect.section.measure": "단면 측정"
+  },
+  "vi": {
+    "cmd.inspect.section.measure": "Đo mặt cắt"
+  },
+  "zh": {
+    "cmd.inspect.section.measure": "测量截面"
+  }
+}

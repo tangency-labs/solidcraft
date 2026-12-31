@@ -31,10 +31,13 @@ pub(super) fn title(app: &SolveApp) -> String {
     {
         return solidcraft_ui_text::Locale::for_language(&app.preferences.language).given_name(&feature.name);
     }
+    let generator = generator(app);
     app.tr(if form.profile.is_some() {
         msg!("forms.prototype.surface_edit_title")
-    } else if extruded(app) {
+    } else if generator == Some(tool_panel::Mode::Extrude) {
         msg!("forms.extrude.edit_title")
+    } else if generator == Some(tool_panel::Mode::Revolve) {
+        msg!("forms.revolve.edit_title")
     } else if form.pipe.is_some() {
         msg!("forms.prototype.pipe_edit_title")
     } else if form.imported.is_some() {
@@ -133,32 +136,78 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     });
 }
+/// Edit Face's points lie on a net: the picked ones grow to their whole rows or columns, or to the
+/// block of the net between them.
+pub(super) fn net_lines(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let picked = app.forms_prototype.selected.len();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(tr!(app, "forms.edit_face.grow"));
+        for (name, label, help, least, grow) in [
+            ("forms_select_row", msg!("forms.edit_face.row"), msg!("forms.edit_face.row_help"), 1, selection::NetGrowth::Rows),
+            ("forms_select_column", msg!("forms.edit_face.column"), msg!("forms.edit_face.column_help"), 1, selection::NetGrowth::Columns),
+            ("forms_select_region", msg!("forms.edit_face.region"), msg!("forms.edit_face.region_help"), 2, selection::NetGrowth::Region),
+        ] {
+            let r = crate::ui_kit::button(ui, app.tr(label), crate::ui_kit::Button::Enabled(picked >= least));
+            crate::scenario::publish_handle(name, r.rect.center());
+            if r.backing_on_hover_text(app.tr(help)).clicked() {
+                selection::grow_on_net(app, grow);
+            }
+        }
+    });
+}
+/// The steps that change the selection from what is picked, but for Select edge loop and Select
+/// connected, which are in the row above. Folded like the groups below it: open, the buttons take
+/// three rows, which push the rest of the card down.
+fn selection_steps(app: &mut SolveApp, ui: &mut egui::Ui) {
+    use selection::Step;
+    ui.horizontal_wrapped(|ui| step_buttons(app, ui, &[Step::Ring, Step::Next, Step::Grow, Step::Shrink, Step::Invert]));
+}
+fn step_buttons(app: &mut SolveApp, ui: &mut egui::Ui, steps: &[selection::Step]) {
+    let has_edges = app.forms_prototype.elements.iter().any(|e| matches!(e, Element::Edge(_)));
+    let any = !app.forms_prototype.elements.is_empty();
+    let last = selection::active(app).is_some();
+    use selection::Step;
+    let mut clicked = None;
+    for &step in steps {
+        let (label, help, handle, enabled) = match step {
+            Step::Loop => (tr!(app, "forms.prototype.edge_loop"), None, "forms_select_loop", has_edges),
+            Step::Ring => (tr!(app, "forms.prototype.edge_ring"), Some(tr!(app, "forms.prototype.edge_ring_help")), "forms_select_ring", has_edges),
+            Step::Next => (tr!(app, "forms.prototype.select_next"), Some(tr!(app, "forms.prototype.select_next_help")), "forms_select_next", last),
+            Step::Connected => (tr!(app, "forms.prototype.connected"), None, "forms_select_connected", any),
+            Step::Grow => (tr!(app, "forms.prototype.grow"), Some(tr!(app, "forms.prototype.grow_help")), "forms_select_grow", any),
+            Step::Shrink => (tr!(app, "forms.prototype.shrink"), Some(tr!(app, "forms.prototype.shrink_help")), "forms_select_shrink", any),
+            Step::Invert => (tr!(app, "forms.prototype.invert"), Some(tr!(app, "forms.prototype.invert_help")), "forms_select_invert", any),
+        };
+        // As in the topology row: a plain button inside `add_enabled` takes part in the wrap.
+        let mut r = ui.add_enabled(enabled, |ui: &mut egui::Ui| crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal));
+        if let Some(help) = help {
+            r = r.backing_on_hover_text(help).backing_on_disabled_hover_text(help);
+        }
+        crate::scenario::publish_handle(handle, r.rect.center());
+        if r.clicked() {
+            clicked = Some(step);
+        }
+    }
+    if let Some(step) = clicked {
+        selection::apply(app, step);
+    }
+}
 /// Everything that isn't the selection or the active tool: under More, as on Sketch's card.
 fn more_options(app: &mut SolveApp, ui: &mut egui::Ui, profile: bool, pipe: bool, imported: bool) {
     if !profile {
         tools::show_options(app, ui, true);
     }
-    ui.horizontal(|ui| {
-        let has_edges = app.forms_prototype.elements.iter().any(|e| matches!(e, Element::Edge(_)));
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.edge_loop"), crate::ui_kit::Button::Enabled(has_edges));
-        crate::scenario::publish_handle("forms_select_loop", r.rect.center());
-        if r.clicked() {
-            selection::expand(app, false);
-        }
-        let r = crate::ui_kit::button(
-            ui,
-            tr!(app, "forms.prototype.connected"),
-            crate::ui_kit::Button::Enabled(!app.forms_prototype.elements.is_empty()),
-        );
-        crate::scenario::publish_handle("forms_select_connected", r.rect.center());
-        if r.clicked() {
-            selection::expand(app, true);
-        }
-    });
+    ui.horizontal(|ui| step_buttons(app, ui, &[selection::Step::Loop, selection::Step::Connected]));
+    section(app, ui, "forms.prototype.selection", false, selection_steps);
+    if combine_preview::edit_face(app) {
+        net_lines(app, ui);
+    }
     freeze(app, ui);
     soft_selection::show(app, ui);
     controls::transform_frame(app, ui);
     translation_snap::show(app, ui);
+    point_snap::show(app, ui);
+    translation_snap::show_scale(app, ui);
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.fit"), crate::ui_kit::Button::Normal).clicked() {
             fit(app);
@@ -400,13 +449,24 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Extrude);
     }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.revolve.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_revolve", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Revolve);
+    }
 }
-/// Whether the open Form is an extruded profile (Form Extrude) and not a pipe along its source.
-fn extruded(app: &SolveApp) -> bool {
-    app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()).is_some_and(|pipe| pipe.generator.is_some())
+/// The tool that made the open Form of its source when that is no pipe along it: Form Extrude or
+/// Form Revolve.
+fn generator(app: &SolveApp) -> Option<tool_panel::Mode> {
+    use solidcraft_engine::doc::forms::Generator;
+    match app.session.forms_prototype.as_ref()?.pipe.as_ref()?.generator.as_ref()? {
+        Generator::Extrude(_) => Some(tool_panel::Mode::Extrude),
+        Generator::Revolve(_) => Some(tool_panel::Mode::Revolve),
+    }
 }
 fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let extrude = extruded(app);
+    let generator = generator(app);
+    let (extrude, revolve) = (generator == Some(tool_panel::Mode::Extrude), generator == Some(tool_panel::Mode::Revolve));
     if let Some(pipe) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()) {
         let source = match &pipe.source {
             solidcraft_engine::doc::forms::PipeSource::Sketch { sketch, .. } => app
@@ -417,20 +477,34 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
                 .unwrap_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned()),
             solidcraft_engine::doc::forms::PipeSource::Edges { body, .. } => body.0.clone(),
         };
-        ui.label(if extrude { tr!("forms.extrude.summary", source = &source) } else { tr!("forms.prototype.pipe_summary", source = &source) });
-        let status = match (pipe.follow_path, extrude) {
-            (true, false) => tr!(app, "forms.prototype.pipe_parametric"),
-            (true, true) => tr!(app, "forms.extrude.parametric"),
-            (false, false) => tr!(app, "forms.prototype.pipe_sculpted"),
-            (false, true) => tr!(app, "forms.extrude.sculpted"),
+        ui.label(if extrude {
+            tr!("forms.extrude.summary", source = &source)
+        } else if revolve {
+            tr!("forms.revolve.summary", source = &source)
+        } else {
+            tr!("forms.prototype.pipe_summary", source = &source)
+        });
+        let status = match (pipe.follow_path, extrude, revolve) {
+            (true, true, _) => tr!(app, "forms.extrude.parametric"),
+            (true, _, true) => tr!(app, "forms.revolve.parametric"),
+            (true, false, false) => tr!(app, "forms.prototype.pipe_parametric"),
+            (false, true, _) => tr!(app, "forms.extrude.sculpted"),
+            (false, _, true) => tr!(app, "forms.revolve.sculpted"),
+            (false, false, false) => tr!(app, "forms.prototype.pipe_sculpted"),
         };
         ui.add(egui::Label::new(status).wrap());
     }
-    let label = if extrude { tr!(app, "forms.extrude.settings") } else { tr!(app, "forms.prototype.pipe_settings") };
+    let label = if extrude {
+        tr!(app, "forms.extrude.settings")
+    } else if revolve {
+        tr!(app, "forms.revolve.settings")
+    } else {
+        tr!(app, "forms.prototype.pipe_settings")
+    };
     let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_pipe_settings", r.rect.center());
     if r.clicked() {
-        tool_panel::start(app, if extrude { tool_panel::Mode::Extrude } else { tool_panel::Mode::Pipe });
+        tool_panel::start(app, generator.unwrap_or(tool_panel::Mode::Pipe));
     }
 }
 fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
@@ -480,7 +554,11 @@ fn edited_points(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.ui.forms_cage = selected == 1;
     }
 }
-fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(super) fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let label = tr!(app, "forms.prototype.cage_only").to_owned();
+    let (help, needs_cage) = (tr!(app, "forms.prototype.cage_only_help").to_owned(), tr!(app, "forms.prototype.cage_only_needs_cage").to_owned());
+    let r = ui.add_enabled_ui(cage::on(app), |ui| ui_kit::checkbox(ui, &label, &mut app.ui.forms_cage_only).backing_on_hover_text(help)).inner;
+    crate::scenario::publish_handle("forms_cage_only", r.backing_on_disabled_hover_text(needs_cage).rect.center());
     // The cage always shows its points.
     let surface = !cage::on(app);
     ui.add_enabled_ui(surface, |ui| ui_kit::checkbox(ui, tr!("forms.prototype.show_points"), &mut app.forms_prototype.points));

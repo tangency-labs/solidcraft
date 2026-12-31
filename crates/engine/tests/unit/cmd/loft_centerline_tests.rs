@@ -77,6 +77,80 @@ fn circles_lofted_along_a_quarter_circle_make_a_quarter_torus() {
     assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
 }
 
+/// A centerline drawn in a 3D sketch is followed as its curves are, not as the lines between
+/// their display points. A line is the same loft as the same line drawn in 2D. An arc through the
+/// middles of the sections is the quarter torus of the first test, `250 pi^2` (the chords between
+/// its display points are corners, which the loft refuses).
+#[test]
+fn a_loft_along_a_3d_line_or_arc_centerline_builds_as_along_the_same_curve_in_2d() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line2"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [0, 20]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat", json!({"centerline": {"sketch": "Line2", "curves": ["l"]}})).unwrap();
+    run(&mut s, "sketch.create3d", json!({"name": "Line3"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [0, 20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat3", json!({"centerline": {"sketch": "Line3", "curves": [line]}})).unwrap();
+    let (flat, flat3) = (volume(&s, "Flat"), volume(&s, "Flat3"));
+    assert!((flat3 - flat).abs() < 1e-9 * flat, "volume {flat3} vs {flat}");
+
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Arc3"}));
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Elbow3", json!({"centerline": {"sketch": "Arc3", "curves": [arc]}})).unwrap();
+    let want = 250.0 * PI * PI;
+    let built = volume(&s, "Elbow3");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+/// The solid loft follows a spline of a 3D sketch itself, not the lines between its display points,
+/// whose corners it refuses (#43383). The spline meets both circles of radius 2 square to them, so
+/// the volume is their area times its length, 35.52428264 (as in `a_surface_loft_follows_a_3d_spline`),
+/// by Pappus. Picked as the only guide rail it runs through the circles' middles and does the same.
+/// The design builds the same loft when it is opened again.
+#[test]
+fn a_loft_follows_a_3d_spline() {
+    let mut s = setup();
+    for (name, origin, x_dir, y_dir) in [("Low", [0, 0, 0], [1, 0, 0], [0, 1, 0]), ("High", [20, 5, 20], [0, 1, 0], [0, 0, 1])] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": origin, "x_dir": x_dir, "y_dir": y_dir}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2, "id": "c"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [0, 0, 10], [10, 5, 20], [20, 5, 20]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let line = json!({"sketch": "Space", "curves": [spline]});
+    let want = 4.0 * PI * 35.52428264;
+    for (body, along) in [("Duct", json!({"centerline": line})), ("Railed", json!({"rails": [line]}))] {
+        loft(&mut s, ["Low", "High"], body, along).unwrap();
+        let built = volume(&s, body);
+        assert!((built - want).abs() < 1e-3 * want, "{body}: volume {built} vs {want}");
+    }
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&reopened, "Duct") - volume(&s, "Duct")).abs() < 1e-9 * want);
+}
+
+/// A straight spline of a 3D sketch was built before the loft followed splines, as the line through
+/// its points, and still is: the same solid, with the same faces, as along a 3D line.
+#[test]
+fn a_loft_along_a_straight_3d_spline_is_the_loft_along_the_line() {
+    let mut s = setup();
+    run(&mut s, "sketch.create3d", json!({"name": "Space"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [0, 20, 0]]}))["curves"][0].clone();
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": [[20, 0, 0], [15, 5, 0], [0, 20, 0]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let mut built = |body: &str, curve: Value| {
+        loft(&mut s, ["Start", "End"], body, json!({"centerline": {"sketch": "Space", "curves": [curve]}})).unwrap();
+        (volume(&s, body), s.world_state().unwrap().body(body).unwrap().body.face_count())
+    };
+    let ((v, faces), (straight, straight_faces)) = (built("Line", line), built("Spline", spline));
+    assert!((straight - v).abs() < 1e-9 * v, "volume {straight} vs {v}");
+    assert_eq!(straight_faces, faces);
+}
+
 /// A U bend: `Start` and `Far` are drawn on one plane, and the centerline is the half circle
 /// of two arcs between their middles. The plain loft has no volume to build there; along the
 /// centerline it is half of the torus, `pi r^2 * pi R = 500 pi^2`.
@@ -384,6 +458,28 @@ fn a_surface_loft_centerline_with_what_it_cannot_take_is_refused() {
     let joined = said(&mut s, json!({"centerline": line, "connectors": [[{"curve": "c", "at": 0}, {"curve": "c", "at": 1}]]}));
     assert!(joined.contains("takes no connectors"), "{joined}");
     assert_eq!(s.doc.features.len(), before);
+}
+
+/// Along the half circle through three circles, 200 pi^2 of walls: keeping the part between two of
+/// the sections (#36116) is refused, saying so, never built whole or without the centerline. The
+/// first and the last section name the whole loft, which builds.
+#[test]
+fn a_surface_loft_along_a_centerline_is_not_kept_between_two_sections() {
+    let mut s = setup();
+    let before = s.doc.features.len();
+    let loft = |keep: [usize; 2]| {
+        json!({"sections": [{"sketch": "Start"}, {"sketch": "End"}, {"sketch": "Far"}], "body_name": "Bend",
+            "centerline": {"sketch": "Path", "curves": ["quarter", "rest"]}, "keep_between": keep})
+    };
+    for keep in [[0, 1], [1, 2]] {
+        let said = s.execute("surface.loft", &loft(keep)).expect_err("refused").to_string();
+        assert!(said.contains("between two sections of a surface loft along a centerline"), "{said}");
+    }
+    assert_eq!(s.doc.features.len(), before);
+    run(&mut s, "surface.loft", loft([0, 2]));
+    let want = 200.0 * PI * PI;
+    let built = area(&s, "Bend");
+    assert!((built - want).abs() < 1e-3 * want, "area {built} vs {want}");
 }
 
 /// A file edited by hand can hold both a centerline and a connector, which the command refuses.

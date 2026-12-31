@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/sweep-strip-past-a-corner-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a line swept along two lines and an arc, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

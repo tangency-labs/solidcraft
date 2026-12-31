@@ -1,0 +1,143 @@
+{
+  "en": {
+    "ui.drawing_browser_placed_symbol": "Symbol {number}",
+    "ui.drawing_panel.placed_symbol": "Placed symbol",
+    "ui.drawing_panel.symbol": "Symbol",
+    "ui.drawing_panel.symbol_scale": "Scale"
+  },
+  "ar": {
+    "ui.drawing_browser_placed_symbol": "رمز {number}",
+    "ui.drawing_panel.placed_symbol": "الرمز الموضوع",
+    "ui.drawing_panel.symbol": "الرمز",
+    "ui.drawing_panel.symbol_scale": "المقياس"
+  },
+  "de": {
+    "ui.drawing_browser_placed_symbol": "Symbol {number}",
+    "ui.drawing_panel.placed_symbol": "Platziertes Symbol",
+    "ui.drawing_panel.symbol": "Symbol",
+    "ui.drawing_panel.symbol_scale": "Maßstab"
+  },
+  "he": {
+    "ui.drawing_browser_placed_symbol": "סמל {number}",
+    "ui.drawing_panel.placed_symbol": "סמל ממוקם",
+    "ui.drawing_panel.symbol": "סמל",
+    "ui.drawing_panel.symbol_scale": "קנה מידה"
+  },
+  "ja": {
+    "ui.drawing_browser_placed_symbol": "記号 {number}",
+    "ui.drawing_panel.placed_symbol": "配置した記号",
+    "ui.drawing_panel.symbol": "記号",
+    "ui.drawing_panel.symbol_scale": "尺度"
+  },
+  "ko": {
+    "ui.drawing_browser_placed_symbol": "기호 {number}",
+    "ui.drawing_panel.placed_symbol": "배치된 기호",
+    "ui.drawing_panel.symbol": "기호",
+    "ui.drawing_panel.symbol_scale": "배율"
+  },
+  "vi": {
+    "ui.drawing_browser_placed_symbol": "Ký hiệu {number}",
+    "ui.drawing_panel.placed_symbol": "Ký hiệu đã đặt",
+    "ui.drawing_panel.symbol": "Ký hiệu",
+    "ui.drawing_panel.symbol_scale": "Tỷ lệ"
+  },
+  "zh": {
+    "ui.drawing_browser_placed_symbol": "符号 {number}",
+    "ui.drawing_panel.placed_symbol": "已放置的符号",
+    "ui.drawing_panel.symbol": "符号",
+    "ui.drawing_panel.symbol_scale": "比例"
+  },
+  "hi": {
+    "ui.drawing_browser_placed_symbol": "प्रतीक {number}",
+    "ui.drawing_panel.placed_symbol": "रखा गया प्रतीक",
+    "ui.drawing_panel.symbol": "प्रतीक",
+    "ui.drawing_panel.symbol_scale": "पैमाना"
+  },
+  "bg": {
+    "ui.drawing_panel.symbol_scale": "Мащаб"
+  },
+  "bs": {
+    "ui.drawing_panel.symbol_scale": "Razmjera"
+  },
+  "ca": {
+    "ui.drawing_panel.symbol_scale": "Escala"
+  },
+  "cs": {
+    "ui.drawing_panel.symbol_scale": "Měřítko"
+  },
+  "da": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "es": {
+    "ui.drawing_panel.symbol_scale": "Escala"
+  },
+  "eu": {
+    "ui.drawing_panel.symbol_scale": "Eskala"
+  },
+  "fi": {
+    "ui.drawing_panel.symbol_scale": "Skaala"
+  },
+  "fr": {
+    "ui.drawing_panel.symbol_scale": "Échelle"
+  },
+  "gl": {
+    "ui.drawing_panel.symbol_scale": "Escala"
+  },
+  "hr": {
+    "ui.drawing_panel.symbol_scale": "Mjerilo"
+  },
+  "hu": {
+    "ui.drawing_panel.symbol_scale": "Skála"
+  },
+  "id": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "it": {
+    "ui.drawing_panel.symbol_scale": "Scala"
+  },
+  "ka": {
+    "ui.drawing_panel.symbol_scale": "მასშტაბი"
+  },
+  "lv": {
+    "ui.drawing_panel.symbol_scale": "Mērogs"
+  },
+  "ms": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "nb": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "nl": {
+    "ui.drawing_panel.symbol_scale": "Schaal"
+  },
+  "pl": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "pt-BR": {
+    "ui.drawing_panel.symbol_scale": "Escala"
+  },
+  "pt-PT": {
+    "ui.drawing_panel.symbol_scale": "Escala"
+  },
+  "ro": {
+    "ui.drawing_panel.symbol_scale": "Scară"
+  },
+  "ru": {
+    "ui.drawing_panel.symbol_scale": "Масштаб"
+  },
+  "sr": {
+    "ui.drawing_panel.symbol_scale": "Razmera"
+  },
+  "sv": {
+    "ui.drawing_panel.symbol_scale": "Skala"
+  },
+  "tr": {
+    "ui.drawing_panel.symbol_scale": "Ölçek"
+  },
+  "uk": {
+    "ui.drawing_panel.symbol_scale": "Масштаб"
+  },
+  "zh-TW": {
+    "ui.drawing_panel.symbol_scale": "比例"
+  }
+}
