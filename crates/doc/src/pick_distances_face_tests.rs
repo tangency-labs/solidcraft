@@ -107,7 +107,10 @@ fn distances_an_older_build_left_alone_are_kept() {
 /// units), numbers alone that come to 0, and a parameter that says inches. A sum and a parameter that
 /// is only a number were 6.35 mm and 101.6 mm and would be 0.25 mm and 4 mm: the list is dropped,
 /// with a warning. So it is where the length is the same now and wouldn't be once `w` changes: `(w - 4) / 4` is 0 in both, and 6.35 mm or
-/// 0.25 mm with `w` at 5; `max(w, 1)` is 4 in, and 1 in or 1 mm with `w` at 0.
+/// 0.25 mm with `w` at 5; `max(w, 1)` is 4 in, and 1 in or 1 mm with `w` at 0. So `w` is then changed
+/// to 5 and to 0, in the opened design and in the one in inches: a distance that was kept is as long
+/// in both each time. One that was dropped would not have been at one of the three, and the one
+/// distance, 2 mm, is what every face goes by.
 #[test]
 fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
     for (second, unit, kept) in [
@@ -137,11 +140,65 @@ fn distances_that_read_otherwise_in_new_units_are_dropped_with_a_warning() {
         }
         let mut file = saved(&d);
         file["units"] = json!("mm");
-        let opened = Document::from_json(&file.to_string()).unwrap();
+        let mut opened = Document::from_json(&file.to_string()).unwrap();
         let FeatureKind::SurfaceOffset { face_distances, .. } = &opened.features[0].kind else { panic!("{second}") };
         assert_eq!(face_distances.len(), if kept { 2 } else { 0 }, "{second} {unit}");
         let dropped = opened.load_warnings.iter().any(|said| said.starts_with("Each: changed in an older SolidCraft") && said.contains("(2 mm, "));
         assert_eq!((opened.load_warnings.len(), dropped), if kept { (0, false) } else { (1, true) }, "{second} {unit}: {:?}", opened.load_warnings);
+
+        // the lengths of the inputs labelled `label`, by their names, in millimetres
+        let lengths = |d: &Document, label: &str| -> Vec<f64> {
+            let (values, errors) = d.param_values();
+            assert!(errors.is_empty(), "{second} {unit}: {errors:?}");
+            let inputs = d.features[0].kind.inputs();
+            inputs.iter().zip(&d.features[0].param_names).filter(|((l, ..), _)| *l == label).map(|(_, name)| values[name].v).collect()
+        };
+        let mut as_written = d.clone();
+        as_written.units = "mm".into();
+        let mut as_long = true;
+        for w in ["4", "5", "0"] {
+            for d in [&mut d, &mut opened, &mut as_written] {
+                d.set_param("w", w, Some(unit), None).unwrap();
+            }
+            let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-9);
+            let own = lengths(&d, "Face distance");
+            as_long &= same(&lengths(&as_written, "Face distance"), &own);
+            if kept {
+                assert!(same(&lengths(&opened, "Face distance"), &own), "{second} {unit}, w = {w}: {own:?}");
+            } else {
+                assert!(lengths(&opened, "Face distance").is_empty(), "{second} {unit}, w = {w}");
+                assert!(same(&lengths(&opened, "Distance"), &[2.0]), "{second} {unit}, w = {w}");
+            }
+        }
+        assert_eq!(as_long, kept, "{second} {unit}");
+    }
+}
+
+/// A table that writes a Surface Offset's `Distance` writes its first face's own distance, the same
+/// value under another name, so a new row that reads either takes the unit of what it comes to then,
+/// whichever row comes first: (2 mm) ^ 3 = 8 mm³, where the distance before, 2 mm, would make it mm².
+#[test]
+fn an_imported_distance_is_its_first_faces_own_for_the_rows_that_read_that() {
+    let mut design = each();
+    if let FeatureKind::SurfaceOffset { distance, face_distances, .. } = &mut design.features[0].kind {
+        *distance = "2 mm".into();
+        *face_distances = vec!["2 mm".into(), "4 mm".into()];
+    }
+    design.features[0].param_names = ["overall", "first_face", "second_face"].map(String::from).to_vec();
+    for (written, read) in [("overall", "first_face"), ("first_face", "overall"), ("overall", "overall")] {
+        let rows = [json!({"name": written, "expression": "3 mm"}), json!({"name": "x", "expression": format!("(2 mm) ^ ({read} / (1 mm))")})];
+        for order in [[0, 1], [1, 0]] {
+            let mut d = design.clone();
+            let table = json!([rows[order[0]], rows[order[1]]]);
+            d.import_params(&table.to_string()).unwrap_or_else(|e| panic!("{table}: {e}"));
+            let (values, errors) = d.param_values();
+            assert!(errors.is_empty(), "{table}: {errors:?}");
+            let unit = d.params.iter().find(|p| p.name == "x").map(|p| p.unit.as_str());
+            assert_eq!(unit, Some("mm³"), "{table}");
+            for (name, want) in [("overall", 3.0), ("first_face", 3.0), ("second_face", 4.0), ("x", 8.0)] {
+                assert!((values[name].v - want).abs() < 1e-9, "{table}: {name} is {}", values[name].v);
+            }
+        }
     }
 }
 

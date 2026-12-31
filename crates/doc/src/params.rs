@@ -117,6 +117,15 @@ impl FeatureKind {
     /// to both: a Surface Offset's `distance` is the first of its `face_distances` when it has
     /// them (#34044), so its `Distance` input and its first `Face distance` are one distance.
     pub(crate) fn paired_input(&self, k: usize) -> Option<usize> {
+        match self.input_pair()? {
+            (distance, first) if k == distance => Some(first),
+            (distance, first) if k == first => Some(distance),
+            _ => None,
+        }
+    }
+
+    /// The two inputs that are one value ([`FeatureKind::paired_input`]), where the feature has them.
+    fn input_pair(&self) -> Option<(usize, usize)> {
         let FeatureKind::SurfaceOffset { face_distances, .. } = self else { return None };
         if face_distances.is_empty() {
             return None;
@@ -124,11 +133,7 @@ impl FeatureKind {
         let labels: Vec<&str> = self.inputs().into_iter().map(|(label, _, _)| label).collect();
         let distance = labels.iter().position(|l| *l == "Distance")?;
         let first = labels.iter().position(|l| *l == "Face distance")?;
-        match k {
-            _ if k == distance => Some(first),
-            _ if k == first => Some(distance),
-            _ => None,
-        }
+        Some((distance, first))
     }
 
     /// Write input `k` (as [`FeatureKind::inputs_mut`] numbers them) and the input paired with
@@ -1359,8 +1364,27 @@ impl Document {
     fn with_imported_rows(&self, rows: &[ImportRow], text_rows: &[bool]) -> Result<(Self, BTreeMap<String, Value>)> {
         let graph: Vec<_> =
             rows.iter().zip(text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
-        let ordered_rows =
-            import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
+        // A row for one of two names for one value ([`FeatureKind::paired_input`]) defines the other too,
+        // where that one has no row of its own.
+        let defined: BTreeSet<&str> = rows.iter().map(|(name, ..)| name.as_str()).collect();
+        let mut partner = BTreeMap::new();
+        for f in &self.features {
+            if let Some((a, b)) = f.kind.input_pair()
+                && let (Some(a), Some(b)) = (f.param_names.get(a), f.param_names.get(b))
+            {
+                partner.extend([(a.as_str(), b), (b.as_str(), a)]);
+            }
+        }
+        let references = |expression: &str| {
+            let mut read = expr::references(expression);
+            for name in read.iter_mut().filter(|name| !defined.contains(name.as_str())) {
+                if let Some(other) = partner.get(name.as_str()) {
+                    *name = (*other).clone();
+                }
+            }
+            read
+        };
+        let ordered_rows = import_order::order(&graph, references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
 
         // Evaluate in dependency order, but keep the Parameters table and reply in input
         // order. Existing parameters retain their positions; new ones follow first appearance.
@@ -1433,9 +1457,15 @@ impl Document {
         if let Some((i, k)) = hit {
             let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let expr_s = self.with_design_unit(expr_s, kind);
+            let def = input_def(name, &expr_s.as_str().into(), kind, self.input_design_unit());
+            let value = eval_def_in(&def, vals, &self.units);
             if let Some(f) = self.features.get_mut(i) {
                 refuse_two_values(f, (i, k), &expr_s, written, name)?;
                 f.kind.set_input(k, &expr_s);
+                let partner = f.kind.paired_input(k).and_then(|pair| f.param_names.get(pair)).filter(|n| !n.is_empty());
+                for name in partner.map(String::as_str).into_iter().chain([name]) {
+                    set_or_remove(vals, name, value);
+                }
             }
             written.insert((i, k), expr_s);
             if let Some(c) = comment {
@@ -1485,15 +1515,23 @@ impl Document {
         }
         self.user_parameter_groups.bind(name, namespace);
         let def = self.params.iter().find(|p| p.name == name).map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() });
-        let value = def.and_then(|d| {
-            expr::eval_def(&d, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)).ok()
-        });
-        match value {
-            Some(v) => vals.insert(name.to_string(), v),
-            None => vals.remove(name),
-        };
+        let value = def.and_then(|d| eval_def_in(&d, vals, &self.units));
+        set_or_remove(vals, name, value);
         Ok(())
     }
+}
+
+/// The value of `def` with the values so far, `vals`, in a design in `units`; none where it has an error.
+fn eval_def_in(def: &ParamDef, vals: &BTreeMap<String, Value>, units: &str) -> Option<Value> {
+    expr::eval_def(def, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(units)).ok()
+}
+
+/// Make `value` the one of `name` in `vals`, or leave it without one.
+fn set_or_remove(vals: &mut BTreeMap<String, Value>, name: &str, value: Option<Value>) {
+    match value {
+        Some(value) => vals.insert(name.to_string(), value),
+        None => vals.remove(name),
+    };
 }
 
 /// Two names for one value ([`FeatureKind::paired_input`]) given two values in one change: input
