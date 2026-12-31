@@ -657,6 +657,240 @@ fn a_top_moved_past_a_whole_chamfered_hole_leaves_no_fin() {
     }
 }
 
+/// A block `long` by `wide` and `top` high whose top falls off from x = `line` to its side at x = 0,
+/// by `slope` for each millimetre.
+#[derive(Clone, Copy, Debug)]
+struct Sloped {
+    long: f64,
+    wide: f64,
+    top: f64,
+    line: f64,
+    slope: f64,
+}
+
+impl Sloped {
+    /// The block of tangency-labs/solidcraft#43401: 30 degrees.
+    const PART: Self = Self {
+        long: 45.0,
+        wide: 30.0,
+        top: 16.906_641,
+        line: 10.840_205,
+        slope: 6.258_595 / 10.840_205,
+    };
+
+    /// The block whose top is `d` higher, on the same slope.
+    fn raised(self, d: f64) -> Self {
+        Self {
+            top: self.top + d,
+            line: self.line + d / self.slope,
+            ..self
+        }
+    }
+
+    fn body(self) -> Body {
+        let low = self.top - self.line * self.slope;
+        let at = [
+            [0.0, 0.0],
+            [self.long, 0.0],
+            [self.long, self.top],
+            [self.line, self.top],
+            [0.0, low],
+        ]
+        .map(|[x, z]| [x, 0.0, z]);
+        let outline: Vec<Curve> = (0..5)
+            .map(|i| Curve::Line {
+                start: at[i],
+                end: at[(i + 1) % 5],
+            })
+            .collect();
+        let along = [0.0, 1.0, 0.0];
+        let corner = DraftCorner::default();
+        stored(&extrude(&outline, along, self.wide, 0.0, corner, true).unwrap())
+    }
+
+    /// The block with `tools` cut out of it or joined to it.
+    fn with(self, tools: &[(BooleanOp, Body)]) -> Body {
+        tools.iter().fold(self.body(), |b, (op, tool)| {
+            boolean(b, stored(tool), *op).unwrap().unwrap()
+        })
+    }
+
+    /// The top moved by `d`, against the block made at the new height: `Ok(true)` for the same
+    /// volume and number of faces, `Ok(false)` where the move is refused, else what is wrong.
+    fn moved_top(self, tools: &[(BooleanOp, Body)], d: f64) -> Result<bool, String> {
+        let at = [self.long - 0.5, self.wide - 0.6, self.top];
+        let Ok(got) = moved(self.with(tools), at, d) else {
+            return Ok(false);
+        };
+        let want = self.raised(d).with(tools);
+        let [got, want] = [got, want].map(|b| {
+            let faces = b.to_record().unwrap().0.faces.len();
+            (b.volume(1e-10).unwrap(), faces)
+        });
+        if (got.0 - want.0).abs() < 1e-6 * want.0 && got.1 == want.1 {
+            Ok(true)
+        } else {
+            Err(format!("{got:?} against {want:?}"))
+        }
+    }
+}
+
+/// A hole of radius `r` at (x, y), through the block or down to z = `floor`.
+fn bore([x, y, r]: [f64; 3], floor: f64) -> (BooleanOp, Body) {
+    let drill = make_cylinder([x, y, floor], r, 90.0).unwrap();
+    (BooleanOp::Subtract, drill)
+}
+
+/// A pin of radius `r` at (x, y), from inside the block up to z = `top`.
+fn pin([x, y, r]: [f64; 3], top: f64) -> (BooleanOp, Body) {
+    let pin = make_cylinder([x, y, 2.0], r, top - 2.0).unwrap();
+    (BooleanOp::Union, pin)
+}
+
+/// Where the hole of tangency-labs/solidcraft#43401 is.
+const HOLE: [f64; 3] = [12.380_524, 11.720_824, 2.205_354];
+
+/// The top moved until the slope's upper edge has passed a hole or a pin that cut it, or not so far,
+/// down and up: always the block made at the new height. Past it, the move left the old slope standing
+/// between the two old corners, on two upright walls (18,619.836 for 18,603.246 with the hole
+/// through the block, by -2.725763), or was refused.
+#[test]
+fn a_top_moved_past_a_hole_or_a_pin_that_cuts_its_edge_is_the_block_made_there() {
+    let through = || bore(HOLE, -1.0);
+    type Case = (&'static str, Vec<(BooleanOp, Body)>);
+    let cases: [Case; 5] = [
+        ("a hole", vec![through()]),
+        ("a blind hole", vec![bore(HOLE, 6.0)]),
+        ("a pin", vec![pin(HOLE, 30.0)]),
+        ("two holes", vec![through(), bore([12.0, 22.0, 2.0], -1.0)]),
+        (
+            "and one in the top",
+            vec![through(), bore([30.0, 20.0, 3.0], -1.0)],
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (what, tools) in &cases {
+        for d in [-4.0, -2.725_763, -0.5, -0.3, 0.3, 1.0, 2.5, 3.5, 5.0] {
+            match Sloped::PART.moved_top(tools, d) {
+                Ok(true) => {}
+                Ok(false) => failed.push(format!("{what} by {d}: refused")),
+                Err(e) => failed.push(format!("{what} by {d}: {e}")),
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The volume of the part of tangency-labs/solidcraft#43401 by hand: its section less the hole, which
+/// is all under the flat top once the slope's upper edge has passed it.
+#[test]
+fn a_top_moved_down_past_the_hole_has_the_volume_worked_out_by_hand() {
+    let d = -2.725_763;
+    let b = Sloped::PART.with(&[bore(HOLE, -1.0)]);
+    let b = moved(b, [44.3, 29.3, Sloped::PART.top], d).unwrap();
+    let Sloped {
+        long,
+        wide,
+        top,
+        line,
+        slope,
+    } = Sloped::PART.raised(d);
+    let section = long * top - 0.5 * line * line * slope;
+    let want = section * wide - PI * HOLE[2] * HOLE[2] * top;
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-5, "{got} against {want}");
+    assert!((want - 18_603.246_5).abs() < 1e-3, "{want}");
+    assert_eq!(b.to_record().unwrap().0.faces.len(), 8);
+}
+
+/// A square pocket and a square pin across the edge: right or refused, never another part.
+#[test]
+fn a_top_moved_past_a_square_pocket_or_pin_is_right_or_refused() {
+    let [x, y, r] = HOLE;
+    let post = |z: f64, h: f64| make_box([x - r, y - r, z], [2.0 * r, 2.0 * r, h]).unwrap();
+    let pocket = [(BooleanOp::Subtract, post(-1.0, 90.0))];
+    let boss = [(BooleanOp::Union, post(2.0, 28.0))];
+    let mut wrong = Vec::new();
+    for (what, tools) in [("pocket", &pocket), ("pin", &boss)] {
+        for d in [-4.0, -2.725_763, -0.5, -0.3, 1.0, 2.5, 5.0] {
+            if let Err(e) = Sloped::PART.moved_top(tools, d) {
+                wrong.push(format!("{what} by {d}: {e}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A pin whose top the moved face passes, and a blind hole whose floor it passes: nothing of either
+/// is left to put back, so the move is refused or gives the block made there.
+#[test]
+fn a_top_moved_past_the_end_of_a_pin_or_a_blind_hole_is_right_or_refused() {
+    let low_pin = [pin(HOLE, 18.0)];
+    let shallow = [bore(HOLE, 14.6)];
+    for (what, tools, d) in [("pin", &low_pin, 3.5), ("hole", &shallow, -2.725_763)] {
+        if let Err(e) = Sloped::PART.moved_top(tools, d) {
+            panic!("{what} by {d}: {e}");
+        }
+    }
+}
+
+/// Blocks of many sizes and slopes with a hole or a pin somewhere across the slope's upper edge, their
+/// tops moved to all sides of it. None may come out as another part than the block made at the new
+/// height, and none may be refused.
+#[test]
+fn tops_moved_beside_holes_across_a_slopes_edge_are_the_blocks_made_there() {
+    // a fixed sequence of numbers in 0..1 (Lehmer's, modulus 2^31 - 1)
+    let mut state: u64 = 43_401;
+    let mut next = move |from: f64, to: f64| {
+        state = state * 48_271 % 2_147_483_647;
+        from + (to - from) * f64::from(u32::try_from(state).unwrap()) / 2_147_483_647.0
+    };
+    let (mut wrong, mut refused, mut past, mut tried) = (Vec::new(), Vec::new(), 0, 0);
+    while tried < 48 {
+        let (long, wide, top) = (next(25.0, 80.0), next(20.0, 50.0), next(10.0, 30.0));
+        let line = next(6.0, 0.55 * long);
+        let slope = det::tan(next(12.0, 65.0).to_radians());
+        let r = next(1.0, 4.0);
+        let x = line + next(-0.95, 0.95) * r;
+        let y = next(r + 2.0, wide - r - 2.0);
+        let up = if tried % 2 == 0 { 1.0 } else { -1.0 };
+        let d = up * next(0.02, 2.2) * r * slope;
+        let block = Sloped {
+            long,
+            wide,
+            top,
+            line,
+            slope,
+        };
+        let new = block.raised(d);
+        let low = top - line * slope;
+        if low < 2.5 || new.top - low < 1.0 || new.line > long - 3.0 || x - r < 1.0 {
+            continue;
+        }
+        let tools = match tried % 4 {
+            3 => [pin([x, y, r], top.max(new.top) + 8.0)],
+            2 => [bore([x, y, r], 0.4 * low)],
+            _ => [bore([x, y, r], -1.0)],
+        };
+        past += usize::from((new.line - x).abs() > r);
+        let what = format!("case {tried}, {block:?}, hole {x} {y} {r}, by {d}");
+        match block.moved_top(&tools, d) {
+            Ok(true) => {}
+            Ok(false) => refused.push(what),
+            Err(e) => wrong.push(format!("{what}: {e}")),
+        }
+        tried += 1;
+    }
+    assert!(
+        past >= 10,
+        "only {past} of {tried} tops moved past their hole"
+    );
+    assert!(
+        wrong.is_empty() && refused.is_empty(),
+        "of {past} moved past their hole, wrong: {wrong:#?}, refused: {refused:#?}"
+    );
+}
+
 /// How deep the plates below are.
 const DEEP: f64 = 10.0;
 
