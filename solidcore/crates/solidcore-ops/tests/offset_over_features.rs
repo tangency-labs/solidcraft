@@ -891,6 +891,42 @@ fn tops_moved_beside_holes_across_a_slopes_edge_are_the_blocks_made_there() {
     );
 }
 
+/// The top moved together with the pin's own top, or with the blind hole's floor: both go, also where
+/// the pin or the hole is taken off for it. Put back at its old height, the end that was picked
+/// stayed behind with nothing said.
+#[test]
+fn a_top_moved_with_the_end_of_a_pin_or_a_hole_takes_the_end_along() {
+    let [x, y, _] = HOLE;
+    let part = Sloped::PART;
+    let top = [part.long - 0.5, part.wide - 0.6, part.top];
+    type Tool = fn([f64; 3], f64) -> (BooleanOp, Body);
+    let tools: [(&str, Tool, f64); 2] = [("a pin", pin, 25.0), ("a blind hole", bore, 6.0)];
+    for (what, tool, end) in tools {
+        for d in [-2.725_763, -0.3, 1.0, 3.5] {
+            let picks = [top, [x, y, end]];
+            let got = moved_together(part.with(&[tool(HOLE, end)]), &picks, d)
+                .unwrap_or_else(|e| panic!("{what} by {d}: {e}"));
+            same_volume(what, &got, &part.raised(d).with(&[tool(HOLE, end + d)]));
+        }
+    }
+}
+
+/// The top moved together with the wall of the pin: the pin gets thinner by as much, or the move is
+/// refused. It is never the pin as it was.
+#[test]
+fn a_top_moved_with_the_wall_of_a_pin_is_right_or_refused() {
+    let ([x, y, r], d) = (HOLE, -1.2);
+    let part = Sloped::PART;
+    let picks = [
+        [part.long - 0.5, part.wide - 0.6, part.top],
+        [x, y + r, 22.0],
+    ];
+    if let Ok(got) = moved_together(part.with(&[pin(HOLE, 25.0)]), &picks, d) {
+        let thin = part.raised(d).with(&[pin([x, y, r + d], 25.0)]);
+        same_volume("a thinner pin", &got, &thin);
+    }
+}
+
 /// How deep the plates below are.
 const DEEP: f64 = 10.0;
 

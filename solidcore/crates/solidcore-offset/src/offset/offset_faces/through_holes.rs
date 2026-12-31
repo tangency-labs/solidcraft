@@ -116,6 +116,8 @@ struct FlatEnd {
     at: f64,
     /// It is the lower end of the wall along the axis.
     low: bool,
+    /// Its face is moved too.
+    moved: bool,
     /// What its face carries.
     attributes: Vec<Attribute>,
 }
@@ -776,7 +778,13 @@ fn through_hole(
         return Ok(None);
     }
     let (mut end, mut boss) = (None, false);
+    let marked =
+        |b: &Brep, f: FaceId| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED);
     if across == Across::Edge {
+        // (a wall that moves too has another radius after the move)
+        if wall.iter().any(|&f| marked(b, f)) {
+            return Ok(None);
+        }
         match closed_ends(b, &wall, &mouth)?.as_slice() {
             [] => {}
             &[face] => {
@@ -789,6 +797,7 @@ fn through_hole(
                 end = Some(FlatEnd {
                     at,
                     low: (at - reach[0]).abs() <= (at - reach[1]).abs(),
+                    moved: marked(b, face),
                     attributes: keep(b, EntityRef::Face(face)),
                 });
                 mouth.retain(|&(_, g)| g != face);
@@ -811,8 +820,6 @@ fn through_hole(
     if closing.curved != (across == Across::Round) {
         return Ok(None);
     }
-    let marked =
-        |b: &Brep, f: FaceId| FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED);
     if closing
         .around
         .iter()
@@ -1132,6 +1139,15 @@ impl Drill {
         }
     }
 
+    /// The flat end taken along by a move by `distance` where its own face is moved too: outwards is
+    /// away from a boss's wall, and up into a hole.
+    fn take_end_along(&mut self, distance: f64) {
+        let boss = self.boss;
+        if let Some(end) = self.end.as_mut().filter(|end| end.moved) {
+            end.at += if end.low == boss { -distance } else { distance };
+        }
+    }
+
     /// Cuts the hole out of `b`, or puts the boss back on it, the drill `past` each end of the wall
     /// as it was but a flat one. Returns whether it went through: an end of the drill that is not
     /// the hole's or the boss's own is not left as a face.
@@ -1263,7 +1279,8 @@ impl OffsetFacesExecutive {
         if across == Across::Round && self.followed == 0 {
             return Ok(None);
         }
-        for drill in drills.iter().rev() {
+        for drill in drills.iter_mut().rev() {
+            drill.take_end_along(distance);
             let had = all_faces(b, None)?.len();
             if !drill.cut(k, b, drill.past(distance), tol)? {
                 return Ok(None);
