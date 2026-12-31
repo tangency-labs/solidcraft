@@ -100,6 +100,112 @@ fn a_sheet_moved_or_stretched_says_nothing() {
     }
 }
 
+/// The area of body `name`.
+fn area_of(s: &mut Session, name: &str) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let b = m["bodies"].as_array().and_then(|all| all.iter().find(|b| b["name"] == name)).cloned().unwrap_or_default();
+    b["area_mm2"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// A block B, W wide (40), 30 deep and `high` high, from the origin.
+fn block(high: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 30, "height": high, "corner": [0, 0, 0], "body_name": "B"}));
+    s
+}
+
+/// #45351: a boundary surface between a front and a back edge of a block 10 high goes on between them when
+/// the block is narrower. Picked at the middle, the edges have their old picks on the block's corners at
+/// 20 mm, and picked at a quarter at 10 mm: there it went to an edge beside the back one, in silence.
+#[test]
+fn a_boundary_surface_on_a_block_keeps_its_edges_where_their_picks_land_on_corners() {
+    for x in [20.0, 10.0] {
+        for (front, back) in [(0.0, 0.0), (0.0, 10.0), (10.0, 0.0), (10.0, 10.0)] {
+            let mut s = block(10.0);
+            let u = json!([{"edges": [[x, 0, front]], "body": "B"}, {"edges": [[x, 30, back]], "body": "B"}]);
+            run(&mut s, "surface.boundary", json!({"u": u, "body_name": "S", "name": "Across"}));
+            let rise: f64 = back - front;
+            for w in [40.0, 30.0, 20.0, 19.95, 15.0, 10.0, 40.0] {
+                set(&mut s, "W", &format!("{w} mm"));
+                let (got, want) = (area_of(&mut s, "S"), w * (900.0 + rise * rise).sqrt());
+                assert!((got - want).abs() < 1e-6, "picked at {x}, from {front} to {back}, {w} wide: {got}, not {want}");
+                assert_eq!(said(&mut s, "Across"), "", "picked at {x}, {w} wide");
+            }
+        }
+    }
+}
+
+/// #45351: a patch on a block's four top edges, which failed at 20 mm ("the edges do not form a closed
+/// loop"), also with one edge that has a continuity of its own.
+#[test]
+fn a_patch_on_a_blocks_edges_keeps_them_where_their_picks_land_on_corners() {
+    let edges = json!([[20, 0, 10], [40, 15, 10], [20, 30, 10], [0, 15, 10]]);
+    for continuity in [json!({}), json!({"edges": [{"edge": [20, 30, 10], "g": "g0"}]})] {
+        let mut s = block(10.0);
+        run(&mut s, "surface.patch", json!({"body": "B", "body_name": "S", "edges": edges, "continuity": continuity}));
+        for w in [40.0, 30.0, 20.0, 15.0, 10.0, 40.0] {
+            set(&mut s, "W", &format!("{w} mm"));
+            let got = area_of(&mut s, "S");
+            assert!((got - 30.0 * w).abs() < 1e-6, "{continuity}, {w} wide: {got}");
+        }
+    }
+}
+
+/// On a plate 0.02 thin, thinner than a pick is exact, the middle of an edge is still that edge's: from
+/// the front bottom edge to the back top one.
+#[test]
+fn the_middle_of_a_thin_plates_edge_is_not_the_edge_beside_it() {
+    let mut s = block(0.02);
+    let u = json!([{"edges": [[20, 0, 0]], "body": "B"}, {"edges": [[20, 30, 0.02]], "body": "B"}]);
+    run(&mut s, "surface.boundary", json!({"u": u, "body_name": "S"}));
+    for w in [40.0, 20.0, 10.0] {
+        set(&mut s, "W", &format!("{w} mm"));
+        assert_bounds(&mut s, "S", [0.0, 0.0, 0.0, w, 30.0, 0.02]);
+        assert!((area_of(&mut s, "S") - w * (900.0_f64 + 0.0004).sqrt()).abs() < 1e-6, "{w}");
+    }
+}
+
+/// A pick made on a corner stays on the edge the surface was built on, whichever the name is of. At the
+/// foot of a half round the name is the upright edge's and the surface is built on the half circle,
+/// 1480.080 mm2; on the upright edge it is 915.492.
+#[test]
+fn a_boundary_surface_picked_on_a_corner_is_built_as_before() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [-10, 0]}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "K", "distance": 15, "body_name": "B"}));
+    for (z, want) in [(0.0, 1480.080), (7.5, 915.492)] {
+        let u = json!([{"point": [90, 70, -60]}, {"edges": [[-10, 0, z]], "body": "B"}]);
+        run(&mut s, "surface.boundary", json!({"u": u, "body_name": format!("S{z}")}));
+        let got = area_of(&mut s, &format!("S{z}"));
+        assert!((got - want).abs() < 1e-2, "at {z}: {got}");
+    }
+}
+
+/// An extension picked where the seam between two faces of a sheet meets its rim is of the rim, also when
+/// the sheet changes: only a free edge can be extended. The name of this pick is the seam's. A straight
+/// side L long (20) and a quarter round of radius 10, 12 high, each 5 higher.
+#[test]
+fn an_extension_picked_where_two_faces_meet_the_rim_stays_on_the_rim() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "K"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [["-L", 0], [0, 0]]}))["created"]["curves"][0].clone();
+    let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 10], "start": [0, 0], "end": [10, 10]}))["created"]["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "K", "curves": [line, arc], "distance": 12, "body_name": "S"}));
+    run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 12]], "distance": 5, "name": "Up"}));
+    for l in [20.0, 30.0] {
+        set(&mut s, "L", &format!("{l} mm"));
+        let (got, want) = (area_of(&mut s, "S"), 17.0 * (l + 5.0 * std::f64::consts::PI));
+        assert!((got - want).abs() < 1e-6, "{l} long: {got}, not {want}");
+        assert_eq!(said(&mut s, "Up"), "", "{l} long");
+    }
+}
+
 /// Wider than high, the edges are numbered left, bottom, top, right; higher than wide, bottom,
 /// left, right, top. So past 100 mm the top edge's number is the right-hand edge's. By its place
 /// around the rim the top edge is found, 100 by 140 and 10 mm above. A design saved that high with the
