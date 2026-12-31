@@ -4,6 +4,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
 use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_kernel::history::FaceOrigin;
 
 use crate::geom::{Aabb3, Mesh};
 use crate::render::{FaceAppearance, ProductMesh, ProductScene};
@@ -130,7 +131,7 @@ pub fn extract_with(s: &Session, beads: &ShownBeads) -> Result<ProductScene> {
         return Ok(scene);
     }
     for bead in &beads.0 {
-        add(s, &mut scene, bead, bead_skin(&crate::view::picture_mesh(bead)?))?;
+        add(s, &mut scene, bead, None, bead_skin(&crate::view::picture_mesh(bead)?))?;
     }
     Ok(scene)
 }
@@ -151,24 +152,77 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
 fn extract_read(s: &Session, keep: impl Fn(&ModelBody) -> bool, read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>) -> Result<ProductScene> {
     settled(s)?;
     let world = s.world_state()?;
+    extract_bodies(s, &world, None, keep, read)
+}
+
+/// A section keeps the original placement indices but a Boolean can split and
+/// renumber its faces. Resolve picks on the original, including points in the
+/// discarded half. Only faces traced back to the model inherit its overrides.
+fn face_looks(s: &Session, body: &ModelBody, original: Option<&ModelBody>) -> Vec<(usize, solidcraft_doc::appearance::Look)> {
+    let Some(original) = original.filter(|b| b.name == body.name) else {
+        return s.doc.face_colors(body);
+    };
+    if original.body.same(&body.body) {
+        return s.doc.face_colors(original);
+    }
+    let Some(history) = body.body.history().filter(|h| h.operands == 2) else {
+        return s.doc.face_colors(body);
+    };
+    let looks: std::collections::BTreeMap<_, _> = s.doc.face_colors(original).into_iter().collect();
+    if looks.is_empty() {
+        return Vec::new();
+    }
+    history
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(index, face)| {
+            let mut origins = face.origins.iter().filter_map(|origin| match origin {
+                FaceOrigin::Face { operand: 0, face } => Some(face),
+                _ => None,
+            });
+            let look = looks.get(origins.next()?)?;
+            // A merged face with incompatible looks has no single inherited colour.
+            origins.all(|from| looks.get(from) == Some(look)).then(|| (index, look.clone()))
+        })
+        .collect()
+}
+
+/// A drawing section supplies its cut bodies in world order and the original
+/// state they were cut from. All other products use their own face topology.
+pub(crate) fn extract_state(s: &Session, world: &ModelState, original: Option<&ModelState>) -> Result<ProductScene> {
+    extract_bodies(s, world, original, |_| true, |body| Ok(body.mesh()))
+}
+
+fn extract_bodies(
+    s: &Session,
+    world: &ModelState,
+    original: Option<&ModelState>,
+    keep: impl Fn(&ModelBody) -> bool,
+    read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>,
+) -> Result<ProductScene> {
+    settled(s)?;
     let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
-    for body in world.bodies.iter().filter(|b| keep(b)) {
-        add(s, &mut scene, body, read(body)?)?;
+    for (index, body) in world.bodies.iter().enumerate().filter(|(_, b)| keep(b)) {
+        if scene.meshes.len() >= MAX_PRODUCT_BODIES {
+            return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
+        }
+        let mesh = read(body)?;
+        add(s, &mut scene, body, original.and_then(|state| state.bodies.get(index)), mesh)?;
     }
     Ok(scene)
 }
 
-/// Add `body` to `scene`, drawn as `mesh`, in the looks the design gives it.
-fn add(s: &Session, scene: &mut ProductScene, body: &ModelBody, mesh: Arc<Mesh>) -> Result<()> {
+/// Add `body` to `scene`, drawn as `mesh`, in the looks the design gives it: those of `original`,
+/// where it is cut from that ([`face_looks`]).
+fn add(s: &Session, scene: &mut ProductScene, body: &ModelBody, original: Option<&ModelBody>, mesh: Arc<Mesh>) -> Result<()> {
     if scene.meshes.len() >= MAX_PRODUCT_BODIES {
         return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
     }
     scene.bounds = scene.bounds.union(&mesh.bounds());
     let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
-    let faces = s
-        .doc
-        .face_colors(body)
+    let faces = face_looks(s, body, original)
         .into_iter()
         .map(|(face, look)| {
             Ok(FaceAppearance {

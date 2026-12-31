@@ -548,7 +548,9 @@ pub struct Bom {
     /// With `welds` and a CSV `path`: the second file, which lists the welds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub welds_path: Option<String>,
-    /// Older links whose suppressed parts may be counted until Update Links reads the source.
+    /// Older links whose suppressed parts may be counted until Update Links reads the source; with
+    /// `mass`, the first few bodies weighed at the default density, as no usable material is assigned
+    /// to them and no mass is given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
