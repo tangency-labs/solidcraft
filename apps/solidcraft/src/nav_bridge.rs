@@ -16,7 +16,12 @@
 //! that on a frame at a time, as the cap would move the view as far. `view` shows a standard view
 //! as a 3D mouse key set to it does.
 //!
-//! A device app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
+//! The rest is for any helper app, whatever device it reads, or none (docs/helper-apps.md). `run` runs
+//! a command by its id as a click on its toolbar button does (`command_run::run_by_id`), for an app
+//! that asked for the state (below), so it knows which commands can start. SolidCraft's hello says it
+//! can (`"run": 1`).
+//!
+//! An app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
 //! so its display can show a screen for each place and grey the keys that would do nothing:
 //! `context`, where the user is, most specific first (`sketch`, the ribbon tab, the workspace), and,
 //! once the app named the commands on its keys (`watch`), `unavailable`, the ones of those that would
@@ -34,6 +39,7 @@ use std::time::{Duration, Instant};
 use egui::Context;
 use serde_json::{Value, json};
 use solidcraft_ui_egui::SolveApp;
+use solidcraft_ui_egui::command_run;
 use solidcraft_ui_egui::space_mouse::{
     BRIDGE_VIEWS, ButtonSet, Buttons, CapTravel, bridge_device, bridge_step, cap_shares_frame, device_app_views, drag_travel,
 };
@@ -42,6 +48,8 @@ use solidcraft_ui_egui::space_mouse::{
 const MAX_LINE: usize = 4096;
 /// Standard views waiting for the next frame; past this many, more are a flood and dropped.
 const MAX_VIEWS: usize = 8;
+/// Commands asked for between two frames that are kept.
+const MAX_RUNS: usize = 8;
 /// The longest name a device app may give for itself or its device, in characters.
 const MAX_NAME: usize = 64;
 /// How long a connection attempt waits.
@@ -73,7 +81,7 @@ const MAX_CONTEXT_ID: usize = 40;
 const MAX_COMMAND_ID: usize = 64;
 
 /// The places SolidCraft names to a device app, by the name SolidCraft keeps for them, with the
-/// id the app hears. The ids are part of the protocol (docs/3d-mouse.md): they stay when a tab is
+/// id the app hears. The ids are part of the protocol (docs/helper-apps.md): they stay when a tab is
 /// renamed or translated, and a test keeps every tab of SolidCraft's own in this list. A plugin's
 /// own tabs and workspaces get ids made from their names ([`made_id`]).
 const PLACES: &[(&str, &str)] = &[
@@ -139,6 +147,8 @@ struct Shared {
     height: Option<f64>,
     /// Standard views asked for since then.
     views: Vec<String>,
+    /// Commands to run asked for since then, by id.
+    runs: Vec<String>,
     /// The app's 3D mouse, once it sent `motion` or `button`.
     cap: Option<Cap>,
     /// Counts connections, so keys held across a reconnect are not pressed again.
@@ -247,6 +257,14 @@ fn consume_at(line: &[u8], mode: &mut Mode, shared: &mut Shared, now: Instant) -
                 _ => false,
             }
         }
+        // Only for an app that hears which commands cannot start, so none presses them blind.
+        Some("run") => match msg.get("command").and_then(Value::as_str) {
+            Some(id) if shared.state && command_id(id) && shared.runs.len() < MAX_RUNS => {
+                shared.runs.push(id.to_string());
+                true
+            }
+            _ => false,
+        },
         Some(kind @ ("motion" | "rest")) => {
             let cap = shared.cap.get_or_insert_default();
             cap.shares = if kind == "motion" { MOTION_AXES.map(|axis| number(&msg, axis)) } else { [0.0; 6] };
@@ -320,7 +338,7 @@ impl Lines {
 
 /// What SolidCraft says first, so the device app knows which program it is driving.
 fn hello() -> Value {
-    json!({"t": "hello", "app": "solidcraft", "version": env!("CARGO_PKG_VERSION")})
+    json!({"t": "hello", "app": "solidcraft", "version": env!("CARGO_PKG_VERSION"), "run": 1})
 }
 
 /// A place's id for a device app, from the name SolidCraft keeps for it ([`where_now`]): its id in
@@ -428,6 +446,16 @@ fn write_state(mut stream: TcpStream, wake: Receiver<()>, shared: &Mutex<Shared>
     }
 }
 
+/// Takes in what was read from the device app on `port`, unless the preferences chose another port (or
+/// none) while the read waited. Returns whether it asks for a new frame.
+fn received(shared: &Mutex<Shared>, port: u16, lines: &mut Lines, mode: &mut Mode, data: &[u8]) -> bool {
+    let mut news = false;
+    if let Some(mut shared) = lock(shared).filter(|shared| shared.wanted == Some(port)) {
+        lines.feed(data, |line| news |= consume(line, mode, &mut shared));
+    }
+    news
+}
+
 /// Reads one connection until the device app closes it, it fails, or the preferences no longer
 /// ask for this port; then forgets what it had. A writer thread sends the state lines meanwhile.
 fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>) {
@@ -458,11 +486,7 @@ fn serve(mut stream: TcpStream, port: u16, ctx: &Context, shared: &Mutex<Shared>
             match stream.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(size) => {
-                    let mut news = false;
-                    if let Some(mut shared) = lock(shared) {
-                        lines.feed(chunk.get(..size).unwrap_or_default(), |line| news |= consume(line, &mut mode, &mut shared));
-                    }
-                    if news {
+                    if received(shared, port, &mut lines, &mut mode, chunk.get(..size).unwrap_or_default()) {
                         ctx.request_repaint();
                     }
                 }
@@ -584,7 +608,11 @@ impl NavBridge {
         // `navigate_frame` takes a long gap as a short frame, so the first frame of motion moves too.
         let seconds = self.last_frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64());
         self.last_frame = Some(now);
-        let Some((views, connected, device, travel, cap)) = lock(&self.shared).map(|mut shared| {
+        let Some((views, runs, connected, device, travel, cap)) = lock(&self.shared).map(|mut shared| {
+            if shared.wanted != wanted {
+                // Another port: commands the app on the old one asked for are not run.
+                shared.runs.clear();
+            }
             shared.wanted = wanted;
             shared.height = height.or(shared.height);
             if wanted.is_none() {
@@ -593,13 +621,18 @@ impl NavBridge {
             }
             let travel = shared.travel.take_shares(seconds);
             let cap = shared.cap_device().zip(shared.cap.as_mut().map(|cap| (cap.shares, cap.at, std::mem::take(&mut cap.arrived))));
-            (std::mem::take(&mut shared.views), shared.connected.clone(), shared.device_key(), travel, cap)
+            (std::mem::take(&mut shared.views), std::mem::take(&mut shared.runs), shared.connected.clone(), shared.device_key(), travel, cap)
         }) else {
             return;
         };
         app.space_mouse.bridge = connected.filter(|_| wanted.is_some());
         if wanted.is_some() && !views.is_empty() {
             device_app_views(app, ctx, &views);
+        }
+        if wanted.is_some() {
+            for id in &runs {
+                command_run::run_by_id(app, ctx, id);
+            }
         }
         let travelling = travel != [0.0; 6];
         match (cap, device) {
@@ -655,9 +688,8 @@ impl NavBridge {
         }
         self.reported.at = Some(now);
         let context = context_ids(&solidcraft_ui_egui::workspace::where_now(app));
-        let unavailable: Option<Vec<String>> = watch
-            .as_deref()
-            .map(|watch| solidcraft_ui_egui::space_mouse::commands_not_running_now(app, watch).into_iter().map(String::from).collect());
+        let unavailable: Option<Vec<String>> =
+            watch.as_deref().map(|watch| command_run::cannot_start(app, watch).into_iter().map(String::from).collect());
         let context = (self.reported.context.as_ref() != Some(&context)).then(|| {
             let line = context_line(&context);
             self.reported.context = Some(context);
@@ -1117,13 +1149,13 @@ mod tests {
     /// documentation: renaming a tab cannot change what a device app hears.
     #[test]
     fn every_place_of_solidcrafts_own_has_a_fixed_documented_id() {
-        let docs = include_str!("../../../docs/3d-mouse.md");
+        let docs = include_str!("../../../docs/helper-apps.md");
         let names: Vec<&str> = solidcraft_ui_egui::workspace::builtin_tabs().chain(["design", "drawing", "render"]).collect();
         for name in &names {
             let id = PLACES.iter().find(|(place, _)| place == name).map(|(_, id)| *id);
             let id = id.unwrap_or_else(|| panic!("{name} has no id in PLACES"));
             assert!(fits_the_pattern(id), "{id}");
-            assert!(docs.contains(&format!("`{id}`")), "{id} is missing from docs/3d-mouse.md");
+            assert!(docs.contains(&format!("`{id}`")), "{id} is missing from docs/helper-apps.md");
             assert_eq!(context_ids(&[name]), [id]);
         }
         for (place, _) in PLACES {
@@ -1416,6 +1448,56 @@ mod tests {
         worker.join().unwrap();
         let after = shared.lock().unwrap();
         assert!(after.wake.is_none() && after.connected.is_none() && after.wanted == Some(port), "still wanted, so the reader connects again");
+    }
+
+    /// `run` runs a command once, for an app that asked for the state and only with the bridge on; an
+    /// id of the wrong shape or no string is passed over, and so are more than a frame's few.
+    #[test]
+    fn a_run_message_runs_the_command_for_an_app_that_asked_for_the_state() {
+        assert_eq!(hello()["run"], 1);
+        let (mut bridge, _woken) = asking_bridge();
+        let (mut app, ctx) = connected_app(&bridge);
+        app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let line = "{\"t\":\"run\",\"command\":\"sketch.line\"}\n";
+        let send = |bridge: &NavBridge, text: &str| feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), text);
+        bridge.shared.lock().unwrap().state = false;
+        assert!(!send(&bridge, line), "before it asks for the state");
+        send(&bridge, "{\"t\":\"hello\",\"server\":\"Open Orbital\",\"state\":1}\n");
+        for wrong in ["\"Sketch.Line\"", "\"\"", "7", "null", "[\"sketch.line\"]", "\"sketch line\""] {
+            assert!(!send(&bridge, &format!("{{\"t\":\"run\",\"command\":{wrong}}}\n")), "{wrong}");
+        }
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(app.tool.is_none());
+        assert!(send(&bridge, line));
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert_eq!(app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.line"));
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(app.tool.is_some(), "once: a second run would end the tool");
+        app.tool = None;
+        assert!(send(&bridge, line));
+        app.preferences.nav_bridge_enabled = false;
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        app.preferences.nav_bridge_enabled = true;
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(app.tool.is_none(), "the bridge off runs nothing, also not later");
+        assert!(send(&bridge, line));
+        app.preferences.nav_bridge_port += 1;
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(app.tool.is_none(), "another port: what the app on the old one asked for does not run");
+        send(&bridge, &line.repeat(20));
+        assert_eq!(bridge.shared.lock().unwrap().runs.len(), MAX_RUNS);
+    }
+
+    /// What arrives on the old connection after the preferences chose another port is not taken.
+    #[test]
+    fn a_line_sent_after_the_port_changed_is_not_taken() {
+        let shared = Mutex::new(Shared { wanted: Some(9000), state: true, ..Default::default() });
+        let (mut lines, mut mode) = (Lines::default(), Mode::default());
+        let line = b"{\"t\":\"run\",\"command\":\"sketch.line\"}\n";
+        assert!(received(&shared, 9000, &mut lines, &mut mode, line));
+        shared.lock().unwrap().wanted = Some(9001);
+        assert!(!received(&shared, 9000, &mut lines, &mut mode, line));
+        assert_eq!(shared.lock().unwrap().runs, ["sketch.line"], "only the one sent before");
     }
 
     /// `view` shows the standard view as the 3D mouse key set to it does, and only with the bridge on.

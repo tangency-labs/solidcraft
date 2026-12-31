@@ -347,26 +347,12 @@ pub fn default_long_button_jobs(device: &str) -> std::collections::BTreeMap<u8, 
     table.unwrap_or_default().into_iter().filter_map(|(number, action)| Some((number, job_of(action)?))).collect()
 }
 
-/// Whether a button may do anything now: only where navigation and the keyboard shortcuts would
-/// work (`navigate_frame`, `toolbar::shortcuts`), so a press in the background, with a picker open
-/// or while a field takes the keyboard doesn't move the view or run a command. The display says
-/// "paused" while this is false for a window with the focus.
+/// Whether a button may do anything now: with the 3D mouse on, where any input may run a command
+/// ([`crate::command_run::input_free`]), so a press in the background, with a picker open or while a
+/// field takes the keyboard doesn't move the view or run a command. The display says "paused" while
+/// this is false for a window with the focus.
 pub fn buttons_active(app: &SolveApp, ctx: &egui::Context, focused: bool) -> bool {
-    app.preferences.space_mouse_enabled
-        && focused
-        && !app.prefs_window.shell.open
-        && app.space_mouse.calibrating.is_none()
-        && !app.home.open
-        && !app.file_picker_busy()
-        && !app.file_load_holds()
-        // The keyboard shortcuts wait for a report draft too (`SolveApp::logic`).
-        && app.issue_report.draft.is_none()
-        && !crate::keymap::capturing(app)
-        && !(egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
-        && !ctx.egui_wants_keyboard_input()
-        && !crate::dim_view::editing()
-        && !crate::dialogs_save_mesh::popup_open(ctx)
-        && crate::toolbar::design_shown(app)
+    app.preferences.space_mouse_enabled && crate::command_run::input_free(app, ctx, focused)
 }
 
 /// The 3D mouse's buttons this frame (`buttons`, bit N for button N + 1), before the app sees the
@@ -509,39 +495,19 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
         }
         ButtonJob::Key(_) => {}
         ButtonJob::Command(id) => {
-            if job_runs_now(app, job) {
-                app.start(id);
-            }
+            crate::command_run::run(app, id, crate::command_run::Source::DeviceKey);
         }
     }
 }
 
-/// Whether a key with `job` would run it now: a command only when the engine lets it start in the
-/// current state (a sketch tool only in a sketch); views, keys and Settings always.
+/// Whether a key with `job` would run it now: a command only where a click on its toolbar button
+/// would start it ([`crate::command_run::can_start`]); views, keys and Settings always.
 /// The display greys what this is false for, so it shows what the keys do.
 pub fn job_runs_now(app: &SolveApp, job: &ButtonJob) -> bool {
     match job {
-        ButtonJob::Command(id) => solidcraft_engine::find_command(id).is_some_and(|c| command_runs_now(app, c)),
+        ButtonJob::Command(id) => crate::command_run::can_start(app, id),
         ButtonJob::Settings | ButtonJob::View(_) | ButtonJob::Key(_) => true,
     }
-}
-
-/// Whether `command` would start now: the engine allows it in the current state, the check that
-/// decides whether the toolbar shows it enabled ([`solidcraft_engine::CommandSpec::allowed`]).
-fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> bool {
-    command.allowed(&app.session).is_ok()
-}
-
-/// The commands of `watched` that would not start now, in the order given: one SolidCraft does not
-/// know, a planned one (it never runs), or one the engine does not let start in the current state
-/// ([`command_runs_now`], the toolbar's check). A device app on the navigation bridge names the
-/// commands on its keys and greys these.
-pub fn commands_not_running_now<'a>(app: &SolveApp, watched: &'a [String]) -> Vec<&'a str> {
-    watched
-        .iter()
-        .map(String::as_str)
-        .filter(|id| !solidcraft_engine::find_command(id).is_some_and(|command| command.planned.is_none() && command_runs_now(app, command)))
-        .collect()
 }
 
 /// Whether `job` acts as a held keyboard modifier rather than a standalone action.
@@ -1487,7 +1453,7 @@ mod tests {
         (1..=u8::MAX).find(|&number| button_name("smed 256f:c633", number, false) == key).unwrap_or_else(|| panic!("no key {key}"))
     }
 
-    /// A command job runs only when the engine lets its command start now; the other jobs always do.
+    /// A command job runs only when its command can start now; the other jobs always do.
     #[test]
     fn a_job_runs_now_unless_its_command_cannot_start() {
         let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -1497,28 +1463,6 @@ mod tests {
         for job in [ButtonJob::Settings, ButtonJob::View("top".into()), ButtonJob::Key(ButtonKey::Esc)] {
             assert!(job_runs_now(&app, &job), "{job:?}");
         }
-    }
-
-    /// Of the commands a device app names, the ones that would not start now: the sketch tools
-    /// without a sketch, an id SolidCraft does not know and a planned command; not one that can
-    /// start, also when no ribbon shows it.
-    #[test]
-    fn the_commands_not_running_now_are_the_named_ones_a_key_would_not_run() {
-        let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
-        let specs = solidcraft_engine::command_specs();
-        let off_ribbon = |command: &&solidcraft_engine::CommandSpec| command.tab.is_empty() && crate::workspace::destination(command).is_none();
-        let hidden_runs = specs.iter().find(|c| off_ribbon(c) && c.planned.is_none() && command_runs_now(&app, c)).map(|c| c.id);
-        let planned = specs.iter().find(|c| c.planned.is_some()).map(|c| c.id);
-        let mut watched: Vec<String> = ["sketch.line", "edit.undo", "no.such.command", "sketch.line"].map(String::from).to_vec();
-        watched.extend(hidden_runs.into_iter().chain(planned).map(String::from));
-        let off = commands_not_running_now(&app, &watched);
-        let mut want = vec!["sketch.line", "no.such.command", "sketch.line"];
-        want.extend(planned);
-        assert_eq!(off, want, "in the order named, each as often as named");
-        for id in off.iter().filter(|id| solidcraft_engine::find_command(id).is_some_and(|c| c.planned.is_none())) {
-            assert!(!job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}: a key would not run it either");
-        }
-        assert!(commands_not_running_now(&app, &[]).is_empty());
     }
 
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the
