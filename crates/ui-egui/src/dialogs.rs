@@ -12367,17 +12367,23 @@ fn section_from_geometry(s: &Session, d: &mut Dialog, plane: solidcraft_engine::
     d.extra.insert("plane".into(), json!({"origin": base, "normal": canonical}));
 }
 
-/// The first "Section N" no saved section of the design is called.
-pub(crate) fn next_section_name(s: &Session) -> String {
+/// The first "Section N" no other row of the Analysis folder shows: a saved section's name, or the
+/// number of a plane that is not saved ([`crate::browser::section_row_label`]). `saving` is the
+/// plane that gets the name, whose own row goes.
+pub(crate) fn next_section_name(app: &SolveApp, saving: Option<u64>) -> String {
+    let s = &app.session;
+    let numbered = |n: u64| s.section.iter().chain(&s.section_hidden).any(|c| c.id == n && saving != Some(n) && saved_section_of(app, c).is_none());
     (1..)
+        .filter(|n| !numbered(*n))
         .map(|n| tr!("section.plane_row", n = &n.to_string()).to_string())
         .find(|name| !s.doc.saved_sections.iter().any(|x| &x.name == name))
         .unwrap_or_default()
 }
 
 /// The saved section the window's Save keeps: the one opened, else the next "Section N".
-fn section_save_name(s: &Session, d: &Dialog) -> String {
-    d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(s), str::to_string)
+fn section_save_name(app: &SolveApp, d: &Dialog) -> String {
+    let opened = if let Kind::Section { edit, .. } = &d.kind { *edit } else { None };
+    d.extra.get("saved").and_then(Value::as_str).map_or_else(|| next_section_name(app, opened), str::to_string)
 }
 
 /// Whether a plane of the section is a saved one: the same cut, and the same slice if any.
@@ -14400,7 +14406,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         }
         Kind::Section { .. } if section_box::on(&d.kind) => {
             let mut p = section_box::params(s, d, preview)?;
-            p["save"] = json!(section_save_name(s, d));
+            p["save"] = json!(section_save_name(app, d));
             ("inspect.section", p)
         }
         Kind::Section { offset, flip, hatch, edit, slice, thickness, .. } => {
@@ -14416,7 +14422,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 _ => json!({"origin": pt(cut.origin), "normal": pt(cut.normal())}),
             };
             // It joins the planes on show, or moves the one opened.
-            let name = section_save_name(s, d);
+            let name = section_save_name(app, d);
             // An emptied field is zero; the command refuses an empty text.
             let length = |text: &str| crate::length_input::or_zero(&s.doc, text, ValueKind::Length);
             let mut p = json!({"plane": plane, "offset": length(offset), "flip": flip, "hatch": hatch, "save": name});

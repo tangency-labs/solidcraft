@@ -327,7 +327,37 @@ fn cancelling_a_new_section_keeps_the_earlier_cut() {
     ok(&mut h);
     assert_eq!(h.app.session.section.len(), 2, "Save adds the section to the one on show");
     let names: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.planes.len())).collect();
-    assert_eq!(names, [("Section 1".to_string(), 1)], "kept in the design, one plane");
+    assert_eq!(names, [("Section 2".to_string(), 1)], "kept in the design, one plane, and not called as the row of the earlier cut");
+}
+
+/// #45043: a saved cut gets a name no other row of the Analysis folder shows, from the row's menu
+/// too, and keeps it. A cut saved from its own row may take the number the row showed.
+#[test]
+fn a_saved_cut_is_not_called_as_the_row_of_an_unsaved_one() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":60,"width":36,"height":30})).unwrap();
+    for (plane, offset) in [("XY", 22), ("YZ", 20), ("XZ", 10)] {
+        h.app.run("inspect.section", json!({"plane": plane, "offset": offset, "add": true})).unwrap();
+    }
+    h.frames(3);
+    let names = |h: &Harness| h.app.session.doc.saved_sections.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    let rows = |of: [bool; 4]| {
+        let listed = |n: usize| crate::scenario::handle_at(&format!("row:Section {n}")).is_some();
+        assert_eq!([listed(1), listed(2), listed(3), listed(4)], of);
+    };
+    rows([true, true, true, false]);
+    menu(&mut h, 2, "Save");
+    assert_eq!(names(&h), ["Section 2"], "numbers 1 and 3 are other rows");
+    rows([true, true, true, false]);
+    // A hidden cut keeps its row, so its number stays taken.
+    click(&mut h, "eye:Section 1");
+    menu(&mut h, 3, "Save");
+    assert_eq!(names(&h), ["Section 2", "Section 3"]);
+    h.app.run("inspect.section", json!({"remove": 1})).unwrap();
+    h.frames(3);
+    assert_eq!(names(&h), ["Section 2", "Section 3"], "a saved name stays when another cut goes");
+    rows([false, true, true, false]);
 }
 
 /// The open dialog works its cut out once for each change, not once for each part of the window
@@ -1238,7 +1268,7 @@ fn saved_sections_live_in_the_analysis_folder() {
 
     h.app.run("inspect.section", json!({"plane": "XY", "offset": 2, "add": true})).unwrap();
     h.frames(3);
-    let id = h.app.session.section.iter().map(|c| c.id).max().unwrap();
+    let id = h.app.session.section.iter().find(|c| c.normal.z.abs() > 0.5).unwrap().id;
     menu(&mut h, id, "Save");
     assert!(h.app.session.doc.saved_sections.iter().any(|x| x.name == "Section 1"), "kept as the next Section N");
 }
