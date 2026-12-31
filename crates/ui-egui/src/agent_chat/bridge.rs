@@ -33,8 +33,7 @@ use super::backend::ToolStatus;
 use super::context::Context as Chips;
 use super::{
     AgentChat, Item, MAX_PENDING, MAX_PROMPT, Pending, State, bridge_allow_paths, cancel, cancel_by_client, cancel_on, cancel_on_as, decline_all,
-    decline_all_on, end_turn, end_turn_on, interrupt_on, shown, start_turn_with_on, take_back_running_call, take_back_running_call_on,
-    typed_request,
+    decline_all_on, end_turn, end_turn_on, interrupt_on, shown, start_turn_with_on, take_back_running_call, take_back_running_call_on, typed_request,
 };
 use crate::SolveApp;
 use crate::control::{ControlRequest, ControlResponse};
