@@ -8255,6 +8255,7 @@ mod exact_loop_tests {
                 copy_of: None,
                 sheet: false,
                 unchecked_faces: Vec::new(),
+                own_form: None,
             }],
             Vec::new(),
             Vec::new(),
