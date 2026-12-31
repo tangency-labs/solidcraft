@@ -21,10 +21,14 @@ use solidcraft_kernel::{Body, FaceSurface};
 /// The area of the patch of faces `patch` of `body`, worked out on the surface behind
 /// them: a flat patch, a cylinder's band, or on a sphere, cone or torus the sum of the faces'
 /// exact areas. A cylinder patch that is no band between two rims (a hole split out of it, a
-/// bore through the wall) is that sum as well (#32385). `None` where the surface does not
-/// give one, and the caller keeps the measure of the mesh.
+/// bore through the wall) is that sum as well (#32385). A patch on a freeform surface, such
+/// as the wall of a cylinder scaled unevenly, is the sum of its faces' exact areas too.
+/// `None` where the kernel gives none, and the caller keeps the measure of the mesh.
 pub(crate) fn patch_area(body: &Body, mesh: &Mesh, patch: &[usize]) -> Option<f64> {
-    match solidcraft_kernel::face_surface(body, *patch.first()?)? {
+    let Some(surface) = solidcraft_kernel::face_surface(body, *patch.first()?) else {
+        return patch.iter().map(|&f| face_area(body, f)).sum();
+    };
+    match surface {
         FaceSurface::Plane { normal, point } => flat_patch(body, patch, normal, point),
         FaceSurface::Cylinder { origin, axis, radius } => {
             cylinder_band(body, mesh, patch, origin, axis, radius).or_else(|| surface_faces(body, patch, radius * 1e-6))
@@ -245,6 +249,24 @@ pub(crate) fn patch_perimeter(mesh: &Mesh, patch: &[usize], flat: bool, edge_len
     }
     let outer_inner = flat.then(|| outer_loop_length(mesh, &edges, &lengths)).flatten().map(|outer| (outer, total - outer));
     Some(Perimeter { total, outer_inner })
+}
+
+/// The radius of the one circle that bounds the flat patch of faces `patch` (a pin's end), whole
+/// or in arcs that go all the way round it. `circle` gives an edge's centre, radius and angle when
+/// it is exactly a circle or an arc. `None` for any other border: a face with a hole, too, has no
+/// diameter of its own (#37720).
+pub(crate) fn patch_circle(mesh: &Mesh, patch: &[usize], tol: f64, circle: impl Fn(usize) -> Option<(Vec3, f64, f64)>) -> Option<f64> {
+    let mut found: Option<(Vec3, f64)> = None;
+    let mut turn = 0.0;
+    for edge in border_edges(mesh, patch).into_iter().filter(|&edge| mesh.edge_visible(edge)) {
+        let (center, radius, angle) = circle(edge)?;
+        let (c, r) = *found.get_or_insert((center, radius));
+        if c.dist(center) > tol || (r - radius).abs() > tol {
+            return None;
+        }
+        turn += angle.abs();
+    }
+    found.filter(|_| (turn - std::f64::consts::TAU).abs() < 1e-3).map(|(_, radius)| radius)
 }
 
 /// The length of the outer loop of a flat face's border `edges`, when they form several loops.

@@ -60,7 +60,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                 out.clear = cleared(&clear, &chip);
                 if let Some(open) = pick.expanded {
                     let at = rect.translate(egui::vec2(-square.x, 0.0));
-                    let tip = solidcraft_ui_text::tr_label(if open { "Hide the picked items" } else { "Show the picked items" });
+                    let tip = if open { tr!("ui.picked_items_hide") } else { tr!("ui.picked_items_show") };
                     let toggle = kit::disclosure_button_at(ui, at, open, tip);
                     crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
                     out.toggle = toggle.clicked();
@@ -105,10 +105,10 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                     PickTone::Error => t.form_error,
                 };
                 let background = ui.painter().add(egui::Shape::Noop);
-                // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
+                // A row with a turn of its own (a Frame Member's path line, an Endplate Connector's end) shows it, and how to turn it.
                 let row = match list.turn.and_then(|turn| turn(index)) {
                     Some(degrees) => {
-                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees, list.flip);
                         if let Some(degrees) = turned {
                             out.turned = Some((index, degrees));
                         }

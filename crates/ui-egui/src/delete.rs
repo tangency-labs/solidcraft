@@ -21,6 +21,9 @@ pub struct Pending {
     pub session: u64,
     pub params: Value,
     pub report: Value,
+    /// The features the card names as not checked: none once its note was stopped for good
+    /// ([`unchecked_to_name`]). Taken when it opens, so ticking the box doesn't pull the note away.
+    pub unchecked: Vec<String>,
     /// What the dry run computed ahead, for the delete to find (#9917).
     pub kept: Option<Arc<KeptResults>>,
 }
@@ -191,9 +194,47 @@ pub fn request(app: &mut SolveApp, mut params: Value) {
     if is_empty(&params) {
         return;
     }
+    let params = checked_as_preferred(app, params);
     let mut dry = params.clone();
     dry["dry_run"] = json!(true);
     app.check_delete(vec![("selection.delete".to_string(), dry)], crate::deferred::AfterCheck::Selection(params));
+}
+
+/// `params` of a delete or its check, which stops at the history marker when Design's "Check
+/// deletes only up to the history marker" is on (#6958): the features after the marker are not
+/// built again to ask about them.
+pub(crate) fn checked_as_preferred(app: &SolveApp, mut params: Value) -> Value {
+    if app.preferences.delete_check_to_marker && app.session.doc.marker.is_some() {
+        params["to_marker"] = json!(true);
+    }
+    params
+}
+
+/// The features a delete's reports left unchecked that the confirmation is to name: none once its
+/// "Don't show this note again" was ticked.
+pub(crate) fn unchecked_to_name(app: &SolveApp, report: &Value) -> Vec<String> {
+    if app.preferences.delete_names_unchecked { names(report, "unchecked") } else { Vec::new() }
+}
+
+/// The confirmation's note about the features after the history marker that were not checked, with
+/// the box that stops it. What the delete is known to take or break is asked about all the same.
+pub(crate) fn unchecked_note(ui: &mut egui::Ui, names: &[String], show_again: &mut bool) {
+    if names.is_empty() {
+        return;
+    }
+    let mut list = names.iter().take(MAX_LISTED).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > MAX_LISTED {
+        list = format!("{list} {}", tr!("delete.and_more", count = &(names.len() - MAX_LISTED).to_string()));
+    }
+    ui_kit::text(ui, &tr!("delete.unchecked_after_marker", names = &list), ui_kit::Text::Report("unchecked", false));
+    if ui_kit::checkbox_row(ui, "delete_unchecked_again", tr!("delete.unchecked_dont_show"), !*show_again) {
+        *show_again = !*show_again;
+    }
+}
+
+/// The names a delete's report lists under `key`.
+pub(crate) fn names(report: &Value, key: &str) -> Vec<String> {
+    report[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
 /// [`request`] once its dry run's report is in.
@@ -212,8 +253,9 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
     let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
-    if extra || fails || shared {
-        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, kept });
+    let unchecked = unchecked_to_name(app, &report);
+    if extra || fails || shared || !names(&report, "lost_canvases").is_empty() || !unchecked.is_empty() {
+        app.menu.confirm = Some(Pending { session: app.session.uid, params, report, unchecked, kept });
     } else {
         run(app, &params, kept);
     }
@@ -264,9 +306,7 @@ pub fn confirm(app: &mut SolveApp, accept: bool) -> bool {
 /// The confirmation card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(p) = app.menu.confirm.clone().filter(|p| p.session == app.session.uid) else { return };
-    let list = |k: &str| -> Vec<String> {
-        p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
-    };
+    let list = |k: &str| names(&p.report, k);
     let (mut deleted, fails) = (list("deleted"), list("would_fail"));
     // A drawing's views are listed by the names the browser gives them: those that go beyond the
     // ones selected, as the report's ids say.
@@ -291,6 +331,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let shared = shared_occurrences(app, &p.params);
     // A drawing's delete takes views with it, not features: the list is headed so.
     let of_drawing = p.params["items"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "drawing"));
+    let mut show_again = app.preferences.delete_names_unchecked;
     let also = if of_drawing { tr!("delete.views_too") } else { solidcraft_ui_text::tr_label("These features will be deleted:") };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_delete_confirm"), "delete", solidcraft_ui_text::tr_label("Delete"))
         .tone(ui_kit::Tone::Danger)
@@ -318,7 +359,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, &tr!("delete.and_more", count = &more), ui_kit::Text::Report(&format!("{key}:more"), error));
                 }
             }
+            let canvases = list("lost_canvases");
+            if !canvases.is_empty() {
+                let lost = tr!("delete.canvases_lose_sketch", names = &canvases.join(", "));
+                ui_kit::text(ui, &lost, ui_kit::Text::Report("lost_canvases", true));
+            }
+            unchecked_note(ui, &p.unchecked, &mut show_again);
         });
+    app.preferences.delete_names_unchecked = show_again;
     match action {
         ui_kit::Action::Ok => drop(confirm(app, true)),
         ui_kit::Action::Cancel => drop(confirm(app, false)),
