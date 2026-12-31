@@ -115,6 +115,7 @@
 //! tangency-labs/smlib 66b02de passes on (`SER`) are returned (WR-661); upstream drops them.
 //!
 
+use crate::blend::chamfer_section::AskedFeet;
 use crate::blend::edge_support::FanParameter;
 use crate::blend::fillet_classification::{FilletClassObject, LegacyClassificationObjects};
 use crate::blend::fillet_corner::p3::FilletCorner;
@@ -671,6 +672,12 @@ pub struct FilletSolver {
     pub edge_blend_factor: f64,
     /// `m_pSurfaces`.
     pub surfaces: [Option<OffsetSurfaceSlot>; 2],
+    /// Original face offset surfaces replaced by `FilletSession::end_round_on_outline`
+    /// (one per rail, `Some` only where an outline support replaced that rail's face), so
+    /// refusal-size bisection evaluates smaller trial radii on the original faces (or their
+    /// own outline supports at the trial radius) rather than on the requested radius's fixed
+    /// outline support.
+    pub(crate) outline_original_surfaces: [Option<OffsetSurfaceSlot>; 2],
     /// `m_dOrientations` (not initialised upstream; `1.0` here, see [`FilletSolver::new`]).
     pub orientations: [f64; 2],
     /// `m_pFGForSurfaces`.
@@ -738,6 +745,12 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: a chamfer kept as its own flat past a crease
+    /// (`FilletSession::offset_rails_to`). [`FilletSolver::chamfer`] is then its definition on
+    /// the faces it was rolled onto, whose setbacks count from where those faces would cross, not
+    /// from the edge, and the chamfer is the flat asked for: no width short of the asked is noted
+    /// of it (`FilletSession::note_rolled_chamfer_widths`).
+    pub chamfer_kept_flat: bool,
     /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
     /// sizes along the faces' curves on an exact section
     /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
@@ -748,6 +761,12 @@ pub struct FilletSolver {
     /// into the face and square to it towards the other face. These identify the intended
     /// offset-intersection component even where it is farther from the picked edge.
     pub(crate) chamfer_section_feet: Option<[[f64; 2]; 2]>,
+    /// Not upstream: where a chamfer beside a round face is asked to end, on the faces' curves
+    /// carried on. Where no offsets from the faces hold it, [`FilletSolver::chamfer`] is the
+    /// straight section's, whose feet lie elsewhere. The flat between these feet can still
+    /// run on over a round side shorter than itself
+    /// ([`crate::blend::fillet_tangent_rollover::flat_past_round_sides`]).
+    pub(crate) chamfer_asked_feet: Option<AskedFeet>,
     /// Not upstream (#36730): whether the chamfer keeps its edge's own offset beside a curved face
     /// where its chain's edges between planes have another. Where that face is flat under the
     /// chamfer it is then built on the flat's plane, as between two planes: the chain's next
@@ -799,6 +818,11 @@ pub struct FilletSolver {
     /// do the roll-over and the corners take a piece's end on that seam
     /// (`session/tangent_rollover.rs`, `fillet_corner::p3`, `fillet_corner::topology::join`).
     pub seam_split: bool,
+    /// Not upstream (#16948): the round is a piece rolled onto an edge that runs tangentially into
+    /// the round's own where the face beside it closes to a point
+    /// ([`crate::blend::ride_to_point`]): it fades out there, and its corner is the one that runs
+    /// out.
+    pub(crate) point_ride: Option<crate::blend::ride_to_point::PointRide>,
     /// Not upstream (solidcore-native, #18411): whether `rolled_faces` is proved after the
     /// trace or was decided in closed form ([`RolloverProof`]).
     pub rollover_proof: RolloverProof,
@@ -954,6 +978,7 @@ impl FilletSolver {
             rolled_edges: [None, None],
             ridden_edges: [Vec::new(), Vec::new()],
             seam_split: false,
+            point_ride: None,
             edgeuses: [None, None],
             executive: None,
             executive_self_intersection_handler: None,
@@ -963,6 +988,7 @@ impl FilletSolver {
             tangency_tolerance,
             edge_blend_factor: 1.0,
             surfaces: [None, None],
+            outline_original_surfaces: [None, None],
             orientations: [1.0, 1.0],
             fg_for_surfaces: None,
             lent_geometry: None,
@@ -994,8 +1020,10 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_kept_flat: false,
             chamfer_on_curves: false,
             chamfer_section_feet: None,
+            chamfer_asked_feet: None,
             chamfer_keeps_own_offset: false,
             station_weights: [1.0, 1.0],
             station_rates: None,

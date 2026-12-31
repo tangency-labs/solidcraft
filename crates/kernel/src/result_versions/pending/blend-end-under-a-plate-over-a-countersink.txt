@@ -1,1 +1,0 @@
-blend: a round or chamfer whose edge ends in a countersink or a chamfered mouth under a plate stops at the plate's underside, where it could cut a notch up into the plate (#42145)

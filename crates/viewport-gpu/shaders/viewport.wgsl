@@ -420,6 +420,18 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 }
 
 
+/// A perspective fragment may lie far off the centre ray. Use the direction
+/// from the fragment to the eye; orthographic rays are still parallel.
+fn viewing_direction(wp: vec3<f32>) -> vec3<f32> {
+    let toward = select(u.back.xyz, u.eye.xyz - wp, u.eye.w > 0.5);
+    return toward * inverseSqrt(max(dot(toward, toward), 1e-30));
+}
+
+/// Face the visible side of a surface for lighting and ambient occlusion.
+fn lighting_facing(i: TOut, n: vec3<f32>) -> vec3<f32> {
+    return select(n, -n, dot(n, viewing_direction(i.wp)) < 0.0);
+}
+
 /// Opaque model surfaces: cut by the section, the inside shows as a hatched cap.
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -601,7 +613,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     // Derivatives first, in uniform control flow (browsers' WGSL compilers reject them after
     // a branch that returns; the whole shader module then fails and nothing is drawn).
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
     return solid_shaded(i, front, k, ndv, fw);
@@ -613,7 +625,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
 /// passes the depth test when drawn, back faces too, since these pipelines cull none.
 fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     return solid_shaded(i, front, k, ndv, fw);
 }
@@ -775,8 +787,7 @@ fn occlusion(i: TOut) -> f32 {
 fn occlusion_term(i: TOut) -> f32 {
     let radius = u.ao.x;
     if (radius <= 0.0 || length(i.n) < 0.5) { return 1.0; }
-    var n = normalize(i.n);
-    if (dot(n, u.back.xyz) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     let axis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.9);
     let tangent = normalize(cross(axis, n));
     let bitangent = cross(n, tangent);
@@ -1398,8 +1409,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return out_color(base);
     }
     let v = normalize(u.back.xyz);
-    var n = normalize(i.n);
-    if (dot(n, v) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     if u.product_lights_meta.x>0.0 {
         var radiance=vec3<f32>(0.0);
         let albedo=srgb_decode(base.rgb);
@@ -1563,13 +1573,10 @@ fn is_sided(wbits: u32) -> bool {
     return (wbits & 0xf0000000u) == 0x70000000u;
 }
 
-/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
-/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
-/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
-/// section, which opens it. A face's normal turns away least at one of the ends, so they tell for
-/// the whole edge.
-fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
-    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+/// Whether the faces beside an edge (`na`, `nb`; zero: not known) hide it from the eye: at an
+/// inner corner when one turns away, else when both do. A face's normal turns away least at one of
+/// the ends, so `a` and `b` tell for the whole edge.
+fn edge_faces_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> bool {
     var ta = normalize(u.back.xyz);
     var tb = ta;
     if (u.eye.w > 0.5) {
@@ -1579,6 +1586,15 @@ fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<
     let first = max(dot(na, ta), dot(na, tb)) < -TURNED_AWAY;
     let second = max(dot(nb, ta), dot(nb, tb)) < -TURNED_AWAY;
     return select(first && second, first || second, inner);
+}
+
+/// Whether the body hides its edge from `a` to `b`, with normals `na` and `nb` beside it (zero:
+/// not known): at an inner corner when one of them turns away from the eye, else when both do. Only
+/// where the edge's colour `c` says its body is drawn solid (`Palette::set_solid`), and with no
+/// section, which opens it.
+fn edge_behind(inner: bool, na: vec3<f32>, nb: vec3<f32>, a: vec3<f32>, b: vec3<f32>, c: u32) -> bool {
+    if (sectioned() || (palette_entry(c).y & 0x80000000u) == 0u) { return false; }
+    return edge_faces_behind(inner, na, nb, a, b);
 }
 
 /// A line's corner that draws nothing.
@@ -1601,9 +1617,6 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     let a = placed_by(m, local_a);
     let b = placed_by(m, local_b);
     let sided = is_sided(wbits);
-    if (sided && edge_behind((wbits & 0x01000000u) != 0u, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)), a, b, c)) {
-        return no_line();
-    }
     var pa = a;
     var pb = b;
     var ca = u.vp * vec4<f32>(a, 1.0);
@@ -1631,11 +1644,12 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     // quotients keep the same direction and the fallback for a point.
     if (len < 1e-6) { dir = vec2<f32>(1.0, 0.0); } else { dir = vec2<f32>(dir.x / len, dir.y / len); }
     let nrm = vec2<f32>(-dir.y, dir.x);
-    // Two triangles: corners (t, side).
-    var ts = array<f32, 6>(0.0, 1.0, 1.0, 0.0, 1.0, 0.0);
-    var ss = array<f32, 6>(-1.0, -1.0, 1.0, -1.0, 1.0, 1.0);
-    let t = ts[vi];
-    let s = ss[vi];
+    // Two triangles: corners (t, side) = (0,-1), (1,-1), (1,1), (0,-1), (1,1), (0,1).
+    // Kept as scalar selects instead of local arrays, and octahedral normals decoded once below,
+    // so Intel Ivy Bridge OpenGL 4.0 (`ig7icd64.dll`) does not spill registers or corrupt
+    // subsequent egui draws in the same frame.
+    let t = select(0.0, 1.0, vi == 1u || vi == 2u || vi == 4u);
+    let s = select(-1.0, 1.0, vi == 2u || vi == 4u || vi == 5u);
     let base = select(ca, cb, t > 0.5);
     // A line thinner than a pixel is drawn a pixel wide, faded by the width it lacks: a narrower
     // quad covers no pixel centre when it falls between two rows, so without multisampling thin
@@ -1651,17 +1665,29 @@ fn line_vertex_as(vi: u32, local_a: vec3<f32>, local_b: vec3<f32>, c: u32, wbits
     if (wa == MODEL_EDGE && u.screen.w > 0.5 && in_studio()) { wa *= STUDIO_EDGE; }
     let wd = max(wa, 1.0);
     let off = nrm * s * wd * 0.5 + dir * (t * 2.0 - 1.0) * wd * 0.5;
+    let entry = palette_entry(c);
     var z = base.z;
-    if (lifted && base.w > 1e-6) {
-        let p = select(pa, pb, t > 0.5);
-        let g = grazing(p, turned_by(m, octahedral(wbits & 4095u)), turned_by(m, octahedral((wbits >> 12u) & 4095u)));
-        z = lifted_z(p, base, wd * 0.5 * g + 1.0, half);
+    var hide = false;
+    if (sided || (lifted && base.w > 1e-6)) {
+        let na = turned_by(m, octahedral(wbits & 4095u));
+        let nb = turned_by(m, octahedral((wbits >> 12u) & 4095u));
+        if (sided) {
+            hide = !sectioned() && (entry.y & 0x80000000u) != 0u && edge_faces_behind((wbits & 0x01000000u) != 0u, na, nb, a, b);
+        } else {
+            let p = select(pa, pb, t > 0.5);
+            let g = grazing(p, na, nb);
+            z = lifted_z(p, base, wd * 0.5 * g + 1.0, half);
+        }
     }
     var o: LOut;
-    o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
-    let col = palette(c);
-    o.wp = select(pa, pb, t > 0.5);
-    o.c = vec4<f32>(col.rgb, col.a * (wa / wd) * hatch_fade(own, o.wp, base, len, wd, half));
+    if (hide) {
+        o = no_line();
+    } else {
+        let col = unpack_color(entry.x);
+        o.pos = face_pushed(vec4<f32>(base.xy + off / half * base.w, z, base.w));
+        o.wp = select(pa, pb, t > 0.5);
+        o.c = vec4<f32>(col.rgb, col.a * (wa / wd) * hatch_fade(own, o.wp, base, len, wd, half));
+    }
     return o;
 }
 
