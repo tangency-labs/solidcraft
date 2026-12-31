@@ -20,6 +20,7 @@ pub(crate) mod centre_mark;
 pub(crate) mod detail;
 pub(crate) mod dimension;
 pub(crate) mod drawing_settings;
+pub(crate) mod edge_indication;
 pub(crate) mod edge_pick;
 pub(crate) mod export;
 mod first_sheet;
@@ -83,6 +84,8 @@ pub struct State {
     prefer_hidden_dimension: bool,
     balloon: Option<balloon::Draft>,
     balloon_edit: Option<balloon::Edit>,
+    /// The Edge Indication tool's edge and fields, or a placed one's card (#37705).
+    edge_indication: Option<edge_indication::Draft>,
     /// The picture Insert Image places next (#19031).
     image: Option<insert_image::Draft>,
     /// The Center Line tool's overshoot and the holes it has picked (#19942).
@@ -189,6 +192,7 @@ pub fn enter(app: &mut SolveApp, drawing: bool) -> Result<(), String> {
         app.drawing_workspace.centre_align = None;
         app.drawing_workspace.balloon = None;
         app.drawing_workspace.balloon_edit = None;
+        app.drawing_workspace.edge_indication = None;
         app.drawing_workspace.image = None;
         app.drawing_workspace.parts_list = None;
         app.drawing_workspace.shown_for = None;
@@ -551,10 +555,10 @@ pub(crate) fn placing_balloon(app: &SolveApp) -> bool {
     app.drawing_workspace.options == Some(Tool::Balloon(None))
 }
 
-/// Drops the picks of the tool in hand, Dimension's, Balloon's or Center Line's, and keeps the tool:
+/// Drops the picks of the tool in hand, Dimension's, Balloon's, Center Line's or Edge Indication's, and keeps the tool:
 /// the first Esc, as in a sketch. Whether there were any.
 pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
-    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app)
+    dimension::clear_picks(app) || balloon::clear_picks(app) || centre_line::clear_picks(app) || edge_indication::clear_picks(app)
 }
 
 /// Whether a command works on a drawing's sheet: the drawing's own commands, and the design
@@ -741,6 +745,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.centre_align = None;
     app.drawing_workspace.balloon = None;
     app.drawing_workspace.balloon_edit = None;
+    app.drawing_workspace.edge_indication = None;
     app.drawing_workspace.image = None;
     app.drawing_workspace.parts_list = None;
     app.drawing_workspace.shown_for = None;
@@ -777,7 +782,7 @@ pub(crate) fn escape_panel(app: &mut SolveApp) -> bool {
     close_panel(app) || app.drawing_workspace.apply_template.take().is_some() || app.drawing_workspace.drawing_settings.take().is_some()
 }
 
-/// The one view, dimension, note, balloon or revision tag selected shows its options in the right panel, where a tool
+/// The one view, dimension, note, balloon, revision tag or edge indication selected shows its options in the right panel, where a tool
 /// shows its own, and they go when it is no longer the selection. A tool in hand, the sheet's
 /// settings or a panel opened another way stays as it is; the panel closed by hand stays closed
 /// until the selection changes.
@@ -905,6 +910,7 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         "drawing.datum" => "drawing.gdt.datum.add",
         "drawing.parts_list" => "drawing.table.add",
         "drawing.balloon" => "drawing.balloon.add",
+        "drawing.edge_indication" => "drawing.edge_indication.add",
         "drawing.centre_mark" => "drawing.center_mark.add",
         "drawing.centre_line" => "drawing.center_line.add",
         "drawing.image" => "drawing.image.add",
@@ -1156,6 +1162,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         kinds::Editor::PartsList => Tool::PartsList(Some(object)),
         kinds::Editor::FeatureFrame => Tool::Gdt(Some(object)),
         kinds::Editor::DatumFeature => Tool::Datum(Some(object)),
+        kinds::Editor::EdgeIndication => Tool::EdgeIndication(Some(object)),
         kinds::Editor::PlacedSymbol => Tool::PlacedSymbol(object),
         // A revision table's editor is the table window, in place of whatever the right panel showed.
         kinds::Editor::RevisionTable => {
@@ -1774,6 +1781,7 @@ pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
         Some(Tool::Balloon(None)) => balloon::card(app, ctx),
         Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
         Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),
+        Some(Tool::EdgeIndication(selected)) => edge_indication::card(app, ctx, selected),
         Some(Tool::PlacedSymbol(placed)) => placed_symbol::card(app, ctx, placed),
         Some(Tool::PartsList(selected)) => parts_list::card(app, ctx, selected),
         _ => {}
@@ -3837,6 +3845,16 @@ mod tests {
             let spec = solidcraft_engine::find_command(id).unwrap();
             assert!(!crate::toolbar::coming_soon(&h.app, spec), "{id} is drawn as a working tool, not faded");
         }
+        // Edge Indication is a row of its group's menu, not a button (#37705).
+        close_panel(&mut h.app);
+        h.app.ui.tab = "DRAWING ANNOTATE".into();
+        h.frames(4);
+        for handle in ["panel:DRAWING ANNOTATE:SYMBOLS", "menu:drawing.edge_indication"] {
+            h.step(&serde_json::json!({"click":{"handle":handle}})).unwrap();
+            h.frames(4);
+        }
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::EdgeIndication(None)), "its row opens its panel");
+        assert!(!crate::toolbar::coming_soon(&h.app, solidcraft_engine::find_command("drawing.edge_indication").unwrap()));
         let auxiliary = solidcraft_engine::find_command("drawing.view.auxiliary.planned").unwrap();
         assert!(crate::toolbar::coming_soon(&h.app, auxiliary), "Auxiliary View opens nothing yet: faded, coming soon");
         assert_eq!(h.app.tr_by_id("ui.drawing_ribbon.planned"), "Coming soon");

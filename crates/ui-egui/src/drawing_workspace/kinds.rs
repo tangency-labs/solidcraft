@@ -23,6 +23,7 @@ pub(crate) enum Editor {
     RevisionTag,
     FeatureFrame,
     DatumFeature,
+    EdgeIndication,
     PlacedSymbol,
 }
 
@@ -40,6 +41,7 @@ impl Editor {
             Editor::RevisionTag => "revision_tag",
             Editor::FeatureFrame => "feature_frame",
             Editor::DatumFeature => "datum_feature",
+            Editor::EdgeIndication => "edge_indication",
             Editor::PlacedSymbol => "placed_symbol",
         }
     }
@@ -56,6 +58,7 @@ impl Editor {
             Editor::RevisionTag => ("drawing.revision.tag.edit", "tag"),
             Editor::FeatureFrame => ("drawing.gdt.frame.edit", "frame"),
             Editor::DatumFeature => ("drawing.gdt.datum.edit", "datum"),
+            Editor::EdgeIndication => ("drawing.edge_indication.edit", "edge_indication"),
             Editor::PlacedSymbol => ("drawing.symbol.placed.edit", "placement"),
         }
     }
@@ -71,6 +74,7 @@ impl Editor {
             | Editor::RevisionTag
             | Editor::FeatureFrame
             | Editor::DatumFeature
+            | Editor::EdgeIndication
             | Editor::PlacedSymbol => true,
             Editor::PartsList | Editor::RevisionTable => false,
         }
@@ -92,6 +96,7 @@ pub(crate) fn editor(drawing: &Drawing, object: u64) -> Option<Editor> {
         RecordKind::RevisionTag => Some(Editor::RevisionTag),
         RecordKind::FeatureFrame => Some(Editor::FeatureFrame),
         RecordKind::DatumFeature => Some(Editor::DatumFeature),
+        RecordKind::EdgeIndication => Some(Editor::EdgeIndication),
         RecordKind::PlacedSymbol => Some(Editor::PlacedSymbol),
         // No editor yet (#32740): centre annotations, an image, a weld symbol (#33763), a sheet sketch and its fills.
         RecordKind::CentreMark
@@ -139,6 +144,7 @@ pub(crate) fn grips(drawing: &Drawing, object: u64) -> Option<Grips> {
         | RecordKind::FeatureFrame
         | RecordKind::DatumFeature
         | RecordKind::WeldAnnotation
+        | RecordKind::EdgeIndication
         | RecordKind::Table
         | RecordKind::Sketch
         | RecordKind::Fill => None,
@@ -169,10 +175,11 @@ pub(crate) fn browser_row(kind: RecordKind) -> Option<BrowserRow> {
         // Views are listed as a tree of their own, each under the view it is projected from.
         RecordKind::View => None,
         // Not listed yet, so they have no Open either (#32740): GD&T frames and datums, weld symbols,
-        // centre annotations, sheet sketches and their fills.
+        // edge indications, centre annotations, sheet sketches and their fills.
         RecordKind::FeatureFrame
         | RecordKind::DatumFeature
         | RecordKind::WeldAnnotation
+        | RecordKind::EdgeIndication
         | RecordKind::CentreMark
         | RecordKind::CentreLine
         | RecordKind::CentreCircle
@@ -183,7 +190,7 @@ pub(crate) fn browser_row(kind: RecordKind) -> Option<BrowserRow> {
 
 /// Whether a press on what the sheet draws as `kind` drags it by itself (`drawing.object.move`): a
 /// dimension's text, a note (hole and hardware callouts are notes), a balloon, a GD&T frame or datum
-/// feature, a weld symbol, a table, a revision tag, an image, a view's label and a placed symbol. A view
+/// feature, a weld symbol, an edge indication, a table, a revision tag, an image, a view's label and a placed symbol. A view
 /// drags by its own drag, which snaps; a centre mark or line sits on what it marks; a sheet sketch moves
 /// by editing it; the sheet's borders and title block stay put.
 pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
@@ -194,6 +201,7 @@ pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
         | ObjectKind::WeldAnnotation
+        | ObjectKind::EdgeIndication
         | ObjectKind::PartsList
         | ObjectKind::RevisionTable
         | ObjectKind::RevisionTag
@@ -214,7 +222,7 @@ pub(crate) fn drags_alone(kind: ObjectKind) -> bool {
 
 /// Whether a double-click on what the sheet draws as `kind` opens the editor of its record
 /// ([`editor`]): a view's, a dimension's, a note's, a balloon's, a table's, a revision tag's, a GD&T
-/// frame's or datum feature's, a placed symbol's. A view's label opens nothing yet, though its view has
+/// frame's or datum feature's, an edge indication's, a placed symbol's. A view's label opens nothing yet, though its view has
 /// an editor (#32740); the rest have none.
 pub(crate) fn double_click_opens(kind: ObjectKind) -> bool {
     match kind {
@@ -227,6 +235,7 @@ pub(crate) fn double_click_opens(kind: ObjectKind) -> bool {
         | ObjectKind::RevisionTag
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
+        | ObjectKind::EdgeIndication
         | ObjectKind::PlacedSymbol => true,
         ObjectKind::ViewLabel
         | ObjectKind::SheetImage
@@ -255,6 +264,7 @@ pub(crate) fn covers_title_cells(kind: ObjectKind) -> bool {
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
         | ObjectKind::WeldAnnotation
+        | ObjectKind::EdgeIndication
         | ObjectKind::ViewLabel
         | ObjectKind::SheetImage
         | ObjectKind::CentreMark

@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 #[schemars(deny_unknown_fields)]
 pub struct MoveParams {
     /// The things on the open drawing's sheets to move, by id: views, dimensions, notes (hole and
-    /// hardware callouts too), balloons, feature control frames, datum features, tables, revision
-    /// tags, placed symbols, images, and a view's label by its view's id with `labels`.
+    /// hardware callouts too), balloons, feature control frames, datum features, weld annotations,
+    /// edge indications, tables, revision tags, placed symbols, images, and a view's label by its
+    /// view's id with `labels`.
     pub objects: Vec<String>,
     /// How far, `[x, y]` in millimetres of paper.
     pub by_mm: [f64; 2],

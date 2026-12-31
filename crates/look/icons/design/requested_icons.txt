@@ -130,6 +130,7 @@ drawing_dimension	false
 drawing_dimension_chain	false
 drawing_dimension_suggest	false
 drawing_dimension_tidy	false
+drawing_edge_indication	false
 drawing_edit_table	false
 drawing_gdt	false
 drawing_hatch	false

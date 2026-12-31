@@ -1557,6 +1557,8 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                 item.icon = "restore".into();
                 v.push(item);
             }
+        } else if drawing.edge_indication(*one).is_some() {
+            v.push(act("ui.drawingEdit", tr!(app, "cmd.drawing.edge_indication.edit"), "edit").with(object));
         }
     }
     // Selected centre marks turn to lie along a straight edge picked next, or go back on the

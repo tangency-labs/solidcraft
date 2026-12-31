@@ -477,6 +477,22 @@ corner it bites that wall only; at a sharper corner it also bites the other wall
 - **For translators:** not a fillet or a round (those add material or round an edge off); the
   relief removes material beyond the corner.
 
+### edge indication
+
+What a drawing asks of an edge it gives no shape: how much material may stand past the sharp edge,
+or has to be taken off it.
+
+Material past an outside edge is a *burr*, and past an inside edge a *passing*. Material taken off
+either is an *undercut*. The limits are signed: plus for a burr or a passing, minus for an undercut.
+
+- **In SolidCraft:** the Edge Indication tool on the Annotate tab; the `drawing.edge_indication.*`
+  commands; the `edge_indications` design-file key;
+  [scope and limits](https://github.com/tangency-labs/solidcraft/blob/main/docs/edge-indication.md).
+- **Don't use:** edge break, deburr note; chamfer or fillet (a modelled shape with its own dimension).
+- **Elsewhere:** edge condition, edge of undefined shape, ISO 13715 symbol.
+- **For translators:** the terms of ISO 13715 in your language: German *Kantenangabe*, with *Grat*,
+  *Übergang* and *Abtragung* for burr, passing and undercut.
+
 ### edge ring
 
 A row of a Form cage's edges in which each edge lies across a four-sided face from the next.

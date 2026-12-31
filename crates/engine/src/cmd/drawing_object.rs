@@ -3,8 +3,8 @@
 //! a script or an agent calls to do the same. Each kind of thing says how its place moves: a view's
 //! centre (the views lined up with it follow, and what sits on it goes with it), a dimension's text
 //! (as `drawing.dimension.edit`'s `text_to_mm` drags it) or a chain's or a set's line (as its
-//! `line_through_mm` does), a note's, a balloon's, a frame's, a datum feature's, a revision tag's and a
-//! placed symbol's point, a table's corner (an anchored table keeps its anchor, its offset moved), an
+//! `line_through_mm` does), a note's, a balloon's, a frame's, a datum feature's, a weld annotation's, an
+//! edge indication's, a revision tag's and a placed symbol's point, a table's corner (an anchored table keeps its anchor, its offset moved), an
 //! image's rectangle and a view label's middle.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(MOVE, "Move on Sheet", 
     .output(output_schema_for::<MoveResult>)
     .params(
         "objects: ids of things on the open drawing's sheets: views, dimensions, notes (hole and hardware callouts are notes), balloons, \
-         feature control frames, datum features, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
+         feature control frames, datum features, weld annotations, edge indications, tables, revision tags, placed symbols, images; labels?: ids of views whose label moves \
          (the view stays); by_mm: [x, y] on paper → {moved: [ids], not_moved?: [{object, why}]}. Each moves its own place by by_mm: a \
          view its centre (a view lined up with its parent moves along the line only, and the views lined up with it follow); what sits on \
          a view asked for goes with it, once, and a thing asked for on a view that only followed still ends by_mm from where it was; a dimension its text, as drawing.dimension.edit's text_to_mm drags it, and a chain or a set its line across, as \
@@ -174,6 +174,10 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
             Some(RecordKind::WeldAnnotation) => original.weld_annotation(id).is_some_and(|weld| {
                 way(Some(weld.view))
                     .is_none_or(|way| nudge(&mut d.weld_annotations, original.weld_annotations.index_of(id), |w| w.at = shifted(w.at, way)))
+            }),
+            Some(RecordKind::EdgeIndication) => original.edge_indication(id).is_some_and(|edge| {
+                way(Some(edge.view))
+                    .is_none_or(|way| nudge(&mut d.edge_indications, original.edge_indications.index_of(id), |e| e.at = shifted(e.at, way)))
             }),
             Some(RecordKind::PlacedSymbol) => original.placed_symbols.by_id(id).is_some_and(|placed| {
                 way(placed.anchor.view())

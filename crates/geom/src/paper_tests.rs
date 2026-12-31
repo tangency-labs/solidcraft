@@ -94,6 +94,7 @@ fn each_kind_names_its_layer_in_the_capitals_of_its_id() {
         (Balloon, "BALLOON"),
         (Sketch, "SKETCH"),
         (WeldAnnotation, "WELD_ANNOTATION"),
+        (EdgeIndication, "EDGE_INDICATION"),
     ] {
         assert_eq!(kind.layer(), layer);
         let id = layer.to_ascii_lowercase();
@@ -123,6 +124,7 @@ fn each_kind_paints_in_its_band() {
         (RevisionTable, 4, 4),
         (Sketch, 5, 5),
         (WeldAnnotation, 3, 3),
+        (EdgeIndication, 3, 3),
         (TitleBlock, 6, 6),
     ] {
         assert_eq!((kind.band(DrawnFor::View), kind.band(DrawnFor::Sheet)), (for_view, for_sheet), "{kind:?}");

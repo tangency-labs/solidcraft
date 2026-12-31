@@ -5695,10 +5695,18 @@ fn add_weld_symbol(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
     solidcraft_engine::doc::ids::decode(added["weld"].as_str().unwrap()).unwrap()
 }
 
+/// Adds an edge indication to the plate's front view: a burr of 0.3 at most on the front bottom edge.
+fn add_edge_indication(h: &mut Harness, view: &str, at: [f64; 2]) -> u64 {
+    let burr = json!({"limits": {"one": {"sign": "plus", "size_mm": 0.3}}});
+    let added = h.app.run("drawing.edge_indication.add", json!({"view": view, "edge": [50, 0, 0], "at": at, "indication": burr})).unwrap();
+    solidcraft_engine::doc::ids::decode(added["edge_indication"].as_str().unwrap()).unwrap()
+}
+
 /// Everything placed on a sheet drags by itself as a note does, by the drag a sketch dimension's
-/// text drags by: a GD&T feature control frame, a datum feature and a weld symbol (their leaders
-/// still end on the edge they control), a revision table (its anchor kept), a revision tag and a view's label. Each
-/// lights up under the pointer, follows it in one undo step, and the undo puts it back.
+/// text drags by: a GD&T feature control frame, a datum feature, a weld symbol and an edge
+/// indication (their leaders still end on the edge they control), a revision table (its anchor
+/// kept), a revision tag and a view's label. Each lights up under the pointer, follows it in one
+/// undo step, and the undo puts it back.
 #[test]
 fn every_placed_annotation_drags_like_a_note() {
     use solidcraft_engine::doc::drawing::{Drawing, table::Place};
@@ -5709,6 +5717,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let frame = json!({"view": front, "controls": {"edge": [50, 0, 20]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
     let frame = decode(&h.app.run("drawing.gdt.frame.add", frame).unwrap(), "frame");
     let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
     let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
     let row = h.app.run("drawing.revision.add", json!({"set": {}})).unwrap()["row"].clone();
@@ -5722,6 +5731,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let datum_at: Place2 = |d, id| d.datum_feature(id).unwrap().at;
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
     let weld_at: Place2 = |d, id| d.weld_annotation(id).unwrap().at;
+    let burr_at: Place2 = |d, id| d.edge_indication(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
     let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
         Place::Anchor { offset_mm, .. } => offset_mm,
@@ -5733,6 +5743,7 @@ fn every_placed_annotation_drags_like_a_note() {
         (frame, ObjectKind::FeatureFrame, frame_at),
         (datum, ObjectKind::DatumFeature, datum_at),
         (weld, ObjectKind::WeldAnnotation, weld_at),
+        (burr, ObjectKind::EdgeIndication, burr_at),
         (table, ObjectKind::RevisionTable, table_at),
         (tag, ObjectKind::RevisionTag, tag_at),
     ] {
@@ -6140,7 +6151,8 @@ fn a_placed_symbols_browser_row_selects_opens_and_deletes_it() {
 /// The workspace's one table of kinds answers as the lists it replaced did (#32740): for every kind of
 /// group the sheet draws, whether a press drags it by itself and whether a double-click opens its editor;
 /// and the page that edits one record of each kind that has one, and none for a kind that has none. Only
-/// a placed symbol answers otherwise: it drags by itself and opens its own card now.
+/// a placed symbol answers otherwise: it drags by itself and opens its own card now, as an edge indication
+/// does (#37705).
 #[test]
 fn the_kind_table_answers_as_before() {
     use crate::drawing_workspace::{kinds, page_for};
@@ -6155,6 +6167,7 @@ fn the_kind_table_answers_as_before() {
         | ObjectKind::RevisionTag
         | ObjectKind::FeatureFrame
         | ObjectKind::DatumFeature
+        | ObjectKind::EdgeIndication
         | ObjectKind::PlacedSymbol => (true, true),
         ObjectKind::SheetImage | ObjectKind::ViewLabel | ObjectKind::WeldAnnotation => (true, false),
         ObjectKind::SheetBorder
@@ -6187,6 +6200,7 @@ fn the_kind_table_answers_as_before() {
         ObjectKind::FeatureFrame,
         ObjectKind::DatumFeature,
         ObjectKind::WeldAnnotation,
+        ObjectKind::EdgeIndication,
         ObjectKind::Provenance,
     ];
     for kind in every {
@@ -6209,6 +6223,7 @@ fn the_kind_table_answers_as_before() {
     let stroke = json!([{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]);
     let symbol = h.app.run("drawing.symbol.define", json!({"name": "Mark", "pieces": stroke})).unwrap()["symbol"].clone();
     let placed = h.app.run("drawing.symbol.place", json!({"symbol": symbol, "anchor": {"sheet": sheet}, "at": [20, 20]})).unwrap();
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     for (object, page) in [
@@ -6219,6 +6234,7 @@ fn the_kind_table_answers_as_before() {
         (decode(&revisions, "table"), Some("revision_table")),
         (decode(&tag, "tag"), Some("revision_tag")),
         (decode(&frame, "frame"), Some("feature_frame")),
+        (burr, Some("edge_indication")),
         (decode(&datum, "datum"), Some("datum_feature")),
         (decode(&line, "line"), None),
         (decode(&placed, "placement"), Some("placed_symbol")),
@@ -6246,6 +6262,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         (Editor::RevisionTag, "revision_tag", ("drawing.revision.tag.edit", "tag"), true),
         (Editor::FeatureFrame, "feature_frame", ("drawing.gdt.frame.edit", "frame"), true),
         (Editor::DatumFeature, "datum_feature", ("drawing.gdt.datum.edit", "datum"), true),
+        (Editor::EdgeIndication, "edge_indication", ("drawing.edge_indication.edit", "edge_indication"), true),
         (Editor::PlacedSymbol, "placed_symbol", ("drawing.symbol.placed.edit", "placement"), true),
     ];
     for (editor, page, command, on_select) in editors {
@@ -6266,8 +6283,8 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         // As before: a GD&T frame and a datum have no Browser row, so no Open there, though both have an
         // editor. A bug, kept here as it is; a later commit of #32740 lists them.
         RecordKind::FeatureFrame | RecordKind::DatumFeature => None,
-        // A weld symbol (#33763) has no row on main either.
-        RecordKind::WeldAnnotation => None,
+        // A weld symbol (#33763) and an edge indication (#37705) have no row either.
+        RecordKind::WeldAnnotation | RecordKind::EdgeIndication => None,
         RecordKind::CentreMark | RecordKind::CentreLine | RecordKind::CentreCircle | RecordKind::Sketch | RecordKind::Fill => None,
     };
     let records = [
@@ -6284,6 +6301,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         RecordKind::FeatureFrame,
         RecordKind::DatumFeature,
         RecordKind::WeldAnnotation,
+        RecordKind::EdgeIndication,
         RecordKind::Table,
         RecordKind::Sketch,
         RecordKind::Fill,
@@ -6313,6 +6331,7 @@ fn the_browser_selection_and_title_cell_lists_answer_as_before() {
         ObjectKind::FeatureFrame,
         ObjectKind::DatumFeature,
         ObjectKind::WeldAnnotation,
+        ObjectKind::EdgeIndication,
         ObjectKind::Provenance,
     ];
     for kind in drawn {
@@ -6865,13 +6884,15 @@ fn esc_during_a_dimension_drag_puts_its_ink_back_without_tessellating() {
 /// before (#30731). Moving a view also moves the views lined up with it and what sits on it, and a
 /// view lined up with its parent keeps to its free axis. On the last frame of the drag, each thing
 /// the preview shows goes as far as the release then moves it: the front view with a note (the right
-/// view follows it up and down, the front view's dimension and weld symbol go with it), and the right view with a
-/// note (along its free axis only, the front view and what sits on it staying).
+/// view follows it up and down, the front view's dimension, weld symbol and edge indication go with
+/// it), and the right view with a note (along its free axis only, the front view and what sits on it
+/// staying).
 #[test]
 fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
     use solidcraft_engine::doc::drawing::Drawing;
     let (mut h, front) = plate_sheet();
     let weld = add_weld_symbol(&mut h, &front, [-60.0, 40.0]);
+    let burr = add_edge_indication(&mut h, &front, [-60.0, -40.0]);
     let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
     let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["note"].as_str().unwrap()).unwrap();
     let note = decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap());
@@ -6903,7 +6924,7 @@ fn a_drag_of_a_view_and_a_note_shows_each_thing_where_the_move_puts_it() {
         for v in [front, right] {
             assert!(near(shift(v), went(v)), "{what}: view {v} shown going {:?}, moved {:?}", shift(v), went(v));
         }
-        for on_front in [dimension, weld] {
+        for on_front in [dimension, weld, burr] {
             assert!(near(shift(on_front), went(front)), "{what}: {on_front} goes with the front view: {:?}", shift(on_front));
         }
         let note_went = Vec2::from(after.notes.by_id(note).unwrap().at) - Vec2::from(before.notes.by_id(note).unwrap().at);
@@ -7544,6 +7565,255 @@ fn an_edge_note_previews_exactly_as_it_is_placed() {
     let added = h.app.run("drawing.note.add", params).unwrap();
     let id = solidcraft_engine::doc::ids::decode(added["note"].as_str().unwrap()).unwrap();
     assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what was placed");
+}
+
+/// The edge indications of the drawing in front (#37705).
+fn edge_indications(h: &Harness) -> Vec<solidcraft_engine::doc::drawing::edge_indication::EdgeIndication> {
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    drawing.edge_indications.iter().map(|indication| (**indication).clone()).collect()
+}
+
+/// Chooses the row reading `row` of the edge indication card's `list`.
+fn choose_edge_row(h: &mut Harness, list: &str, row: &str) {
+    h.step(&json!({"click": {"handle": format!("drawing:edge_indication:{list}")}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": row})).unwrap();
+    h.frames(2);
+}
+
+/// The Edge Indication tool (#37705): the first click picks an edge, the next places the symbol
+/// there in one undo step, with what the card's fields ask of the edge. The tool and its fields stay
+/// for the next one; Esc drops the pick, then leaves the tool, and Finish leaves it too.
+#[test]
+fn edge_indication_tool_points_at_the_edge_clicked_and_stays_in_hand() {
+    use crate::drawing_workspace::edge_indication;
+    use solidcraft_engine::geom::edge_indication::{Direction, Limits, Sign};
+    let (mut h, front) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    h.frames(4);
+    assert!(in_a_card(&h), "its options: a tool card");
+    let says = |h: &Harness, text: &str| crate::scenario::rect_of(&format!("dialog:status:{text}")).is_some() || h.widget(text).is_some();
+    assert!(says(&h, tr!("ui.drawing_edge_indication.pick")));
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.minus"));
+    choose_edge_row(&mut h, "direction", tr!("ui.drawing_edge_indication.vertical"));
+    retype(&mut h, "drawing:edge_indication:size", "0.5");
+    let undo = h.app.session.undo.len();
+    click_paper(&mut h, 60.0, 60.0);
+    assert!(says(&h, tr!("ui.drawing_edge_indication.pick")), "a click on empty paper picks nothing");
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(edge_indications(&h).is_empty(), "the first click picks the edge and places nothing");
+    assert!(says(&h, tr!("ui.drawing_edge_indication.place")));
+    h.frames(30);
+    click_paper(&mut h, 100.0, 140.0);
+    let placed = edge_indications(&h);
+    let [one] = &placed[..] else { panic!("the second click places one: {placed:?}, {:?}", status(&h)) };
+    assert_eq!(one.view, solidcraft_engine::doc::ids::decode(&front).unwrap());
+    assert!((one.at[0] + 40.0).abs() < 1.0 && (one.at[1] + 40.0).abs() < 1.0, "where the click was: {:?}", one.at);
+    assert_eq!(one.indication.limits, Limits::One { sign: Sign::Minus, size_mm: 0.5 });
+    assert_eq!((one.indication.direction, one.indication.all_round), (Some(Direction::Vertical), false));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let read = json!({"edge_indication": solidcraft_engine::doc::ids::encode(one.id)});
+    assert_eq!(h.app.run("drawing.edge_indication.inspect", read).unwrap()["status"], "ok");
+    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.pick")), "it picks the next edge");
+
+    // A limit the card refuses says why there, and the click places nothing.
+    settle(&mut h);
+    click_paper(&mut h, 125.0, 175.0);
+    for (bad, why) in [("0", "ui.drawing_edge_indication.out_of_range"), ("a", "ui.drawing_parts_list.number")] {
+        retype(&mut h, "drawing:edge_indication:size", bad);
+        assert!(says(&h, solidcraft_ui_text::tr_by_id(why)), "{bad}: the card says why");
+        assert!(!says(&h, tr!("ui.drawing_edge_indication.place")), "{bad}: and not that a click places it");
+        h.frames(30);
+        click_paper(&mut h, 100.0, 120.0);
+        assert_eq!((edge_indications(&h).len(), status(&h)), (1, None), "{bad}");
+    }
+    // 0.00001 mm is a limit, but the sheet writes four decimals: found as the preview is drawn.
+    retype(&mut h, "drawing:edge_indication:size", "0.00001");
+    h.step(&json!({"move": on_screen(100.0, 118.0)})).unwrap();
+    h.frames(4);
+    assert!(says(&h, tr!("ui.drawing_edge_indication.rounds_to_zero")));
+
+    // Two limits carry their own signs, so what they refuse is said for both.
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.two"));
+    for (upper, lower) in [("0", "-0.1"), ("0.3", "0"), ("-0.1", "-1001")] {
+        retype(&mut h, "drawing:edge_indication:upper", upper);
+        retype(&mut h, "drawing:edge_indication:lower", lower);
+        assert!(says(&h, tr!("ui.drawing_edge_indication.two_out_of_range")), "{upper} and {lower}");
+    }
+    retype(&mut h, "drawing:edge_indication:lower", "-0.5");
+    assert!(says(&h, tr!("ui.drawing_edge_indication.place")), "both may be negative");
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.minus"));
+
+    // Esc closes a list open in the card and nothing else.
+    retype(&mut h, "drawing:edge_indication:size", "0.5");
+    h.step(&json!({"click": {"handle": "drawing:edge_indication:direction"}})).unwrap();
+    h.frames(2);
+    assert!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx), "the list is open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(4);
+    assert!(!(egui::Popup::is_any_open(&h.ctx) || crate::ui_kit::Menu::any_open(&h.ctx)), "Esc closed it");
+    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.place")), "the tool and its pick stay");
+
+    retype(&mut h, "drawing:edge_indication:size", "0.4");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(edge_indication::open(&h.app) && says(&h, tr!("ui.drawing_edge_indication.pick")), "the first Esc drops the pick, typed in a field too");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!edge_indication::open(&h.app), "the next leaves the tool");
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    h.frames(4);
+    finish_leaves(&mut h, edge_indication::open);
+}
+
+/// A double-click on a placed edge indication opens the same card on it: OK sends what changed in
+/// one undo step and nothing when nothing did, and an undo behind the open card fills it again. Its
+/// edge is picked again in its own view only.
+#[test]
+fn a_placed_edge_indications_card_edits_it_and_picks_another_edge() {
+    use solidcraft_engine::geom::edge_indication::{Limits, Sign};
+    let (mut h, front) = plate_sheet();
+    let burr = json!({"limits": {"one": {"sign": "plus", "size_mm": 0.3}}});
+    h.app.run("drawing.edge_indication.add", json!({"view": front, "edge": [50, 0, 0], "at": [-40, -40], "indication": burr})).unwrap();
+    settle(&mut h);
+    let id = edge_indications(&h)[0].id;
+    let open = |h: &mut Harness| {
+        settle(h);
+        let sheet = active_sheet(&h.app).unwrap();
+        let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+        let bounds = objects.iter().find(|one| one.object == id).unwrap().bounds_mm;
+        let middle = (bounds.min + bounds.max) * 0.5;
+        h.frames(60);
+        h.step(&json!({"click": on_screen(middle.x, middle.y), "double": true})).unwrap();
+        h.frames(4);
+        assert_eq!(crate::drawing_workspace::inspector_title(&h.app), tr!("cmd.drawing.edge_indication"));
+    };
+    let press = |h: &mut Harness, button: &str| {
+        h.step(&json!({"widget": button})).unwrap();
+        h.frames(4);
+    };
+    open(&mut h);
+    let undo = h.app.session.undo.len();
+    press(&mut h, tr!("ui.heading_ok"));
+    assert_eq!(h.app.session.undo.len(), undo, "an untouched OK changes nothing");
+    assert!(crate::scenario::rect_of("dialog:card").is_none(), "and closes the card");
+
+    open(&mut h);
+    choose_edge_row(&mut h, "allowance", tr!("ui.drawing_edge_indication.two"));
+    retype(&mut h, "drawing:edge_indication:upper", "0.2");
+    // As a sheet prints it.
+    retype(&mut h, "drawing:edge_indication:lower", "\u{2212}0,4");
+    press(&mut h, "Apply");
+    let two = Limits::Two { upper_mm: 0.2, lower_mm: -0.4 };
+    assert_eq!((edge_indications(&h)[0].indication.limits, h.app.session.undo.len()), (two, undo + 1), "{:?}", status(&h));
+    assert!(in_a_card(&h), "Apply keeps the card");
+    retype(&mut h, "drawing:edge_indication:lower", "0.4");
+    let why = format!("dialog:status:{}", tr!("ui.drawing_edge_indication.out_of_order"));
+    assert!(crate::scenario::rect_of(&why).is_some(), "the card says why OK waits");
+    press(&mut h, tr!("ui.heading_ok"));
+    assert_eq!((edge_indications(&h)[0].indication.limits, h.app.session.undo.len()), (two, undo + 1));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(4);
+    press(&mut h, tr!("ui.heading_ok"));
+    let one = Limits::One { sign: Sign::Plus, size_mm: 0.3 };
+    assert_eq!((edge_indications(&h)[0].indication.limits, h.app.session.undo.len()), (one, undo), "the card followed the undo");
+
+    // Another edge: refused on the other view, taken on its own.
+    open(&mut h);
+    h.step(&json!({"click": {"handle": "drawing:edge_indication:edge"}})).unwrap();
+    h.frames(30);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let other = drawing.views.iter().find(|view| view.id != edge_indications(&h)[0].view).unwrap().id;
+    let other = view_edge(&mut h, &solidcraft_engine::doc::ids::encode(other));
+    h.step(&json!({"click": [other.x, other.y]})).unwrap();
+    h.frames(30);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_edge_indication.other_view")));
+    let before = edge_indications(&h)[0].edge.clone();
+    click_paper(&mut h, 165.0, 180.0);
+    press(&mut h, tr!("ui.heading_ok"));
+    let after = edge_indications(&h)[0].clone();
+    assert_ne!(after.edge, before, "{:?}", status(&h));
+    assert_eq!((after.at, h.app.session.undo.len()), ([-40.0, -40.0], undo + 1), "the symbol stays where it is");
+}
+
+/// The preview belongs to the edge picked: one dropped with Esc and another picked where the pointer
+/// rests shows that edge's leader at once, as moving away and back does.
+#[test]
+fn an_edge_indications_preview_follows_the_edge_picked_under_a_still_pointer() {
+    let preview = |h: &Harness| crate::drawing_workspace::edge_indication::previewed(&h.app).map(|marks| format!("{:?}", marks.groups[0].marks));
+    let (mut h, _) = plate_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    h.frames(4);
+    click_paper(&mut h, 125.0, 175.0);
+    let rest = on_screen(165.0, 180.0);
+    h.step(&json!({"move": rest})).unwrap();
+    h.frames(30);
+    let first = preview(&h).expect("the first edge's symbol under the pointer");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": rest})).unwrap();
+    h.frames(4);
+    let second = preview(&h).expect("the second edge's symbol, the pointer where it was");
+    assert_ne!(second, first, "its leader goes to the edge picked now");
+    h.step(&json!({"move": on_screen(200.0, 210.0)})).unwrap();
+    h.frames(4);
+    h.step(&json!({"move": rest})).unwrap();
+    h.frames(4);
+    assert_eq!(preview(&h).unwrap(), second, "as if it had been drawn afresh");
+    assert!(edge_indications(&h).is_empty());
+}
+
+/// A view that shows another configuration takes no edge indication: its edges aren't shaded, and a
+/// click on one says why and picks nothing. The view back on the active one takes them again.
+#[test]
+fn the_edge_indication_tool_refuses_a_view_of_another_configuration() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("parameters.add", json!({"name": "L", "expression": "100 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "L", "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    h.app.run("config.configure", json!({"params": ["L"]})).unwrap();
+    h.app.run("config.row", json!({"name": "Long", "values": {"L": "120 mm"}})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.edge_indication"));
+    for (row, takes) in [("Long", false), ("active", true)] {
+        h.app.status = None;
+        h.app.run("drawing.view.edit", json!({"view": view, "set": {"configuration": row}})).unwrap();
+        settle(&mut h);
+        h.frames(30);
+        click_paper(&mut h, 125.0, 175.0);
+        let place = tr!("ui.drawing_edge_indication.place");
+        let says = crate::scenario::rect_of(&format!("dialog:status:{place}")).is_some() || h.widget(place).is_some();
+        assert_eq!(says, takes, "{row}: {:?}", status(&h));
+        assert_eq!(status(&h).is_some_and(|text| text.contains("configuration")), !takes, "{row}: {:?}", status(&h));
+        assert!(edge_indications(&h).is_empty());
+    }
+}
+
+/// An edge indication previews as it will be placed, item for item, for every place its limits can
+/// stand and on either side of its edge, and the preview adds nothing.
+#[test]
+fn an_edge_indication_previews_exactly_as_it_is_placed() {
+    use solidcraft_engine::doc::drawing::edge_indication::EdgeIndication;
+    let (mut h, front) = plate_sheet();
+    for (direction, at) in [(json!(null), [-40.0, -40.0]), (json!("horizontal"), [-60.0, 30.0]), (json!("vertical"), [50.0, -30.0])] {
+        let indication = json!({"limits": {"two": {"upper_mm": 0.2, "lower_mm": -0.4}}, "direction": direction, "all_round": true});
+        let params = json!({"view": front, "edge": [50, 0, 0], "at": at, "indication": indication});
+        let added = h.app.run("drawing.edge_indication.add", params).unwrap();
+        let id = solidcraft_engine::doc::ids::decode(added["edge_indication"].as_str().unwrap()).unwrap();
+        let placed = drawn_group(&mut h, id);
+        let record = edge_indications(&h).into_iter().find(|one| one.id == id).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        settle(&mut h);
+        let undo = h.app.session.undo.len();
+        let record = EdgeIndication { id: 0, ..record };
+        let preview = drawing_scene::edge_indication::preview_scene(&h.app.session, &record).unwrap().expect("the test's fonts are found at once");
+        assert_eq!((edge_indications(&h).len(), h.app.session.undo.len()), (0, undo), "the preview adds nothing");
+        let [shown] = &preview.groups[..] else { panic!("one group: {:?}", preview.groups.len()) };
+        assert_eq!(drawn_items(shown), drawn_items(&placed), "{at:?}");
+    }
 }
 
 /// The plate sheet with two revision rows: the harness and the rows' ids, the oldest first.

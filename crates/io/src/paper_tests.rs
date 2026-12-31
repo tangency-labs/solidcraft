@@ -150,6 +150,7 @@ fn every_kind_of_mark_has_its_line_role() {
         (ObjectKind::FeatureFrame, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::DatumFeature, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::WeldAnnotation, [Line, Line, Line, Line, Line, Text, Ink]),
+        (ObjectKind::EdgeIndication, [Line, Line, Line, Line, Line, Text, Ink]),
         (ObjectKind::ViewLabel, [Ink, Ink, Ink, Ink, Ink, Text, Ink]),
         (ObjectKind::CentreMark, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),
         (ObjectKind::CentreLine, [Centre, Centre, Centre, Centre, Centre, Text, Ink]),

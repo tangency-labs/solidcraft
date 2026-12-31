@@ -238,6 +238,13 @@ impl NewerDrawing {
         plan.read(value, "weld_annotations", "weld annotation", super::weld::MAX_WELD_ANNOTATIONS, |w: super::weld::WeldAnnotation| {
             [Some(w.view), None]
         })?;
+        plan.read(
+            value,
+            "edge_indications",
+            "edge indication",
+            super::edge_indication::MAX_EDGE_INDICATIONS,
+            |e: super::edge_indication::EdgeIndication| [Some(e.view), None],
+        )?;
         plan.read(value, "centre_marks", "centre mark", super::centre_mark::MAX_CENTRE_MARKS, |m: super::centre_mark::CentreMark| {
             [Some(m.view), None]
         })?;
@@ -442,6 +449,7 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "feature_frames" => d.feature_frames.len(),
         "datum_features" => d.datum_features.len(),
         "weld_annotations" => d.weld_annotations.len(),
+        "edge_indications" => d.edge_indications.len(),
         image::FILES => d.images.len(),
         image::PLACED => d.sheet_images.len(),
         image::LOGOS => d.logos().count(),

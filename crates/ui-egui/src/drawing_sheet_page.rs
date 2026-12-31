@@ -1055,6 +1055,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicked = response.clicked() && !response.double_clicked();
         crate::drawing_workspace::balloon::on_sheet(app, &painter, at, sheet, point, band, clicked);
     }
+    // The Edge Indication tool picks an edge, then places; a placed one's card shades its new edge.
+    let edge_clicks = owns_tools && crate::drawing_workspace::edge_indication::takes_clicks(app);
+    if owns_tools
+        && crate::drawing_workspace::edge_indication::open(app)
+        && let Some(point) = hover
+    {
+        let clicked = edge_clicks && response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::edge_indication::on_sheet(app, &painter, at, sheet, point, band, clicked);
+    }
     let placing_image = owns_tools && crate::drawing_workspace::placing_image(app);
     if placing_image && let Some(point) = on_paper {
         let image_painter = painter.with_clip_rect(sheet_rect.intersect(painter.clip_rect()));
@@ -1098,6 +1107,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         || placing_centre_mark
         || placing_centre_line
         || placing_tag
+        || edge_clicks
         || gdt_clicks;
     let refused = view_tools::Canvas {
         interactive: owns_tools,
@@ -1346,6 +1356,7 @@ fn kind_name(kind: ObjectKind) -> &'static str {
         ObjectKind::FeatureFrame => "feature_frame",
         ObjectKind::DatumFeature => "datum_feature",
         ObjectKind::WeldAnnotation => "weld_annotation",
+        ObjectKind::EdgeIndication => "edge_indication",
         ObjectKind::Provenance => "provenance",
     }
 }

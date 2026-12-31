@@ -165,6 +165,31 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes the cable, the edge and the radius as parameters",
         })
     },
+    crate::drawing_edge_indication_tool_panel::registration,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.edge_indication.add",
+            reason: "the Edge Indication tool's click on the sheet runs it",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.edge_indication.edit",
+            reason: "the card of a placed one runs it",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.edge_indication.inspect",
+            reason: "it only reads",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "drawing.edge_indication.remove",
+            reason: "it takes a placed one away at once",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "sketch.line.segment_kind",

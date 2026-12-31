@@ -205,6 +205,10 @@ drawing.dimension.inspect         a drawing: its tests in crates/engine/src/cmd/
 drawing.dimension.repair          a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension.snaps           a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.dimension_spacing.set     a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
+drawing.edge_indication.add       a drawing: edge indications, tested in crates/engine/src/cmd/drawing_edge_indication_tests.rs
+drawing.edge_indication.edit      a drawing: edge indications, tested in crates/engine/src/cmd/drawing_edge_indication_tests.rs
+drawing.edge_indication.inspect   a drawing: edge indications, tested in crates/engine/src/cmd/drawing_edge_indication_tests.rs
+drawing.edge_indication.remove    a drawing: edge indications, tested in crates/engine/src/cmd/drawing_edge_indication_tests.rs
 drawing.export                    a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.fill.delete               a drawing fill: crates/engine/src/cmd/drawing_tests.rs
 drawing.fill.edit                 a drawing fill: crates/engine/src/cmd/drawing_tests.rs

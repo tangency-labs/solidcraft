@@ -313,6 +313,10 @@ pub struct SelectionDeleteResult {
     /// own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weld_annotations: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the edge indications that went, with their views or on their
+    /// own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_indications: Option<Vec<String>>,
     /// A drawing's delete: the ids of the sketches that went with their views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sketches: Option<Vec<String>>,

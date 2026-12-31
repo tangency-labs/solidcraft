@@ -283,6 +283,7 @@ pub(super) fn groups(
     let mut out = super::gdt::groups(s, drawing, frames, dimensions);
     out.extend(centre_groups(s, drawing, frames, shown));
     out.extend(super::manual_weld::groups(s, drawing, frames, wait));
+    out.extend(super::edge_indication::groups(s, drawing, frames, wait));
     out
 }
 
@@ -553,6 +554,16 @@ pub(super) fn unframed(drawing: &Drawing, id: u64, status: &super::Status) -> Ve
         object: weld.id,
         view: id,
         kind: ObjectKind::WeldAnnotation,
+        group: None,
+        why: Some("its view has no frame".into()),
+        fonts: Vec::new(),
+        pending: false,
+        rim: None,
+    }));
+    marks.extend(drawing.edge_indications.iter().filter(|edge| edge.view == id).map(|edge| Mark {
+        object: edge.id,
+        view: id,
+        kind: ObjectKind::EdgeIndication,
         group: None,
         why: Some("its view has no frame".into()),
         fonts: Vec::new(),
