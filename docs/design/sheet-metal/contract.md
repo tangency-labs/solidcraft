@@ -66,6 +66,9 @@ The sentences are short, with one point in each. Each word in this table has onl
    rule. If it has no relief, there is none. A part is never refused because a mark is missing.
 6. **Nothing else.** These are not the part: a 2D outline, a position on the flat, a list of cuts, a base panel, or a
    number that tells which panel came first.
+7. **Any mark can be changed at any time,** also after cuts. A rip can become a lap or a bend, a gap can get another
+   size, and a corner can get another style. The part is then built from the same surface with the new marks. Where a cut
+   took the edge itself, there is no join left to change.
 
 ## 2. The eight rules
 
@@ -288,15 +291,17 @@ These lines all follow from the rules. They are tests. If you change one of thes
 ## 7. Rules for the engine
 
 1. **What is saved.** The engine saves only the surface, its marks and its sheet rule. CI saves each part in this way.
-   Then it opens the part in a new program and builds it.
+   Then it opens the part in a new program and builds it. Only a cut takes anything away from the saved surface. It takes
+   the places where its tool goes into metal, and the places in a gap where the panel would have metal. Rips, laps,
+   bends, tears, slots, reliefs and gaps are made from the marks each time the part is built.
 2. **The flat decides nothing on the 3D part:** no position, size, name or refusal. Only a size that a person gives on
    the blank is measured on the blank.
 3. **Who can use the bend curve.** One function has the curve. It takes an angle, a radius and a thickness. It gives one
    length.
    - Only the flat, and the tools that take a size on the blank, can call it. Those tools are corner reliefs, corner
      breaks, bend notches, perforation past a bend, Fold and Jog. There are no others.
-   - They use it to draw the size on the surface, before the solid is made. The routine that makes the solid cannot call
-     it.
+   - They use it to draw the size on the surface, before the solid is made. A corner relief is drawn on a copy for that
+     build. It is never saved in the surface. The routine that makes the solid cannot call the bend curve.
    - A corner break or a bend notch is measured along the metal, around its own corner or bend. A part with no flat can
      have one too.
 4. **The flat stays up to date.**
@@ -371,9 +376,11 @@ These lines add nothing. They show the answer where a rule can be read in two wa
 
 **From Rule 5**
 - Cuts give the same part in any order, and all at once.
-- A tool that stays in a gap removes nothing.
-- If a cut takes away the metal on one side of a rip, the metal on the other side does not change. The rim that stays
-  there is now a free edge.
+- A tool that stays in a gap removes no metal. If the rip becomes a lap later, the lap is cut there.
+- If a cut takes away the metal on one side of a rip, the metal on the other side does not change. Its panel is drawn to
+  the sharp edge, and it stopped short only because of the metal that is now gone. But a cut adds nothing, so it stays
+  where it was. Where the cut took the edge itself, the rim that stays is now a free edge, and a later change of the rip
+  does not move it.
 - If a cut takes the full edge of a bend, the bend is gone. The panel that stays is not bent there. The same tool then
   cuts it as it is. The full edge goes from one end of the bend to its other end. In a row of bends and rips, each bend
   has its own edge.
