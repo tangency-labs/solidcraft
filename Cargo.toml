@@ -388,6 +388,19 @@ opt-level = 1
 opt-level = 1
 debug = "line-tables-only"
 
+# Opt-in fast cold local check/compile profile (`cargo check --profile dev-fast`):
+# drops optimization to 0 for workspace crates, dependencies, and build scripts/proc-macros
+# while leaving default `dev`, `ci`, and `mutants` profiles completely unchanged.
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 0
+
+[profile.dev-fast.package."*"]
+opt-level = 0
+
+[profile.dev-fast.build-override]
+opt-level = 0
+
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.
 [profile.ci]
