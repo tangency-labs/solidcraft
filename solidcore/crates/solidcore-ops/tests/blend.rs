@@ -11915,6 +11915,117 @@ fn an_inside_blend_wider_than_the_wall_below_its_bend_ends_on_the_bend() {
     }
 }
 
+/// An inside corner's chamfer that crosses its wall's bend, over holes in the step's level face: the
+/// fill, backed by the wall only, lay over them with no message, a closed void under it. Each mouth
+/// runs on up through the fill, which is `d - x` high at `x` off the edge.
+#[test]
+fn an_inside_chamfer_past_a_bend_keeps_the_holes_in_its_band_open() {
+    use solidcore_ops::{
+        boolean::boolean,
+        BooleanOp::{Subtract, Union},
+    };
+    /// What it is, its tool, and how much of it a chamfer covers over the area of a round one.
+    type Hole = (&'static str, Body, fn(f64) -> f64);
+    let foot = 133.0 - BENT_OUTSIDE - 0.6;
+    let cut = |body, tool| boolean(body, tool, Subtract).unwrap().unwrap();
+    for (thick, inner) in [(13.4, Some(BENT_OUTSIDE - 13.4)), (41.0, None)] {
+        for (side, d) in [(-1.0, 7.3), (1.0, 3.7)] {
+            let whole = stepped_below_its_bend(-187.0, thick, inner);
+            let from = if side < 0.0 { -6.0 } else { 48.6 };
+            let off = make_box(
+                [from, -6.0, foot],
+                [if side < 0.0 { 54.6 } else { 79.0 }, 79.0, 133.0],
+            );
+            let part = cut(whole, off.unwrap());
+            // a round tool about [x off the edge, y], between two heights over the step
+            let round = |[x, y]: [f64; 2], r: f64, low: f64, high: f64| {
+                make_cylinder([48.6 + side * x, y, foot + low], r, high - low).unwrap()
+            };
+            let slot = |x: [f64; 2], y: [f64; 2], low: f64| {
+                let [a, b] = x.map(|x| 48.6 + side * x);
+                make_box(
+                    [a.min(b), y[0], foot + low],
+                    [(a - b).abs(), y[1] - y[0], 0.3 - low],
+                )
+                .unwrap()
+            };
+            let both = |a, b| boolean(a, b, Union).unwrap().unwrap();
+            let sink = make_cone([48.6 + side * 1.3, 5.2, foot - 0.3], 0.3, 0.6, 0.3).unwrap();
+            let area = PI * 0.6 * 0.6;
+            let holes: [Hole; 6] = [
+                ("blind", round([1.3, 5.2], 0.6, -6.2, 0.3), |d| d - 1.3),
+                ("through", round([1.3, 6.7], 0.6, -163.0, 0.3), |d| d - 1.3),
+                (
+                    "countersunk",
+                    both(round([1.3, 5.2], 0.3, -6.2, 0.0), sink),
+                    |d| d - 1.3,
+                ),
+                (
+                    "with a post",
+                    cut(
+                        round([1.3, 6.7], 0.6, -2.0, 0.3),
+                        round([1.3, 6.7], 0.3, -2.5, 0.8),
+                    ),
+                    |d| 0.75 * (d - 1.3),
+                ),
+                (
+                    "two",
+                    both(
+                        round([1.3, 3.9], 0.6, -6.2, 0.3),
+                        round([1.3, 9.2], 0.6, -4.3, 0.3),
+                    ),
+                    |d| 2.0 * (d - 1.3),
+                ),
+                (
+                    "crossed slots",
+                    both(
+                        slot([1.0, 1.4], [3.1, 7.9], -2.0),
+                        slot([0.7, 2.1], [5.1, 5.7], -3.0),
+                    ),
+                    |d| {
+                        let crossed = 1.92 * (d - 1.2) + 0.84 * (d - 1.4) - 0.24 * (d - 1.2);
+                        crossed / (PI * 0.6 * 0.6)
+                    },
+                ),
+            ];
+            let chamfer = |b: &Body| {
+                let e = edge_at(b, [48.6, 1.4, foot]);
+                let v0 = volume(b);
+                blend(b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled).map(|_| volume(b) - v0)
+            };
+            let plain = chamfer(&part.copy().unwrap()).unwrap();
+            for (what, hole, less) in &holes {
+                let what = format!("{thick}, {side}, {d}, {what}");
+                let b = cut(part.copy().unwrap(), hole.copy().unwrap());
+                let added = chamfer(&b).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let want = plain - area * less(d);
+                assert!((added - want).abs() < 2e-4, "{what}: {added} {want}");
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+                assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+            }
+            // what it cannot keep open it is refused over: a slot out through the front or the
+            // back, alone or crossed by another, and a hole its contact line crosses
+            for (what, hole) in [
+                ("front", slot([1.1, 1.9], [-1.0, 4.1], -2.3)),
+                ("back", slot([1.1, 1.9], [thick - 4.1, thick + 1.0], -2.3)),
+                (
+                    "crossed",
+                    both(
+                        slot([1.0, 1.4], [-1.0, 7.9], -2.0),
+                        slot([0.7, 2.1], [5.1, 5.7], -3.0),
+                    ),
+                ),
+                ("contact line", round([d, 6.7], 0.6, -6.2, 0.3)),
+            ] {
+                let b = cut(part.copy().unwrap(), hole);
+                let v0 = volume(&b);
+                assert!(chamfer(&b).is_err(), "{thick}, {side}, {d}, {what}");
+                assert_eq!(volume(&b), v0);
+            }
+        }
+    }
+}
+
 /// The groove's two top front edges chamfered 0.5 together (SolidCraft #12316): the kernel
 /// refuses each End at the groove (its side edge is a 0.017 sliver where the groove's chamfers
 /// meet), and both are carried on past it as one prism. Together they build what chamfering

@@ -1554,8 +1554,12 @@ its prism fills the air that stands over the part just behind that face, whose o
 and its bend (`blend::run_out::crosses_seams`, `RunOut::backing_slabs`). The part behind the
 edge's other face shows only the flat wall, whose plane carried on would stand out over a bend that
 turns away and stop short of one that turns out, so it does not back the fill. The wall may meet the
-edge square or at a slant. Test: `blend.rs`
-`an_inside_blend_wider_than_the_wall_below_its_bend_ends_on_the_bend`.
+edge square or at a slant. The part behind one face knows nothing of an opening in the other, so the
+mouth of each hole or pocket that a chamfer's fill covers is carried on through it, square to its face
+(`openings_kept`, `blend::run_out::openings_beside`); a chamfer over what stays covered, a slot out
+through the wall's side, is refused. Tests: `blend.rs`
+`an_inside_blend_wider_than_the_wall_below_its_bend_ends_on_the_bend`,
+`an_inside_chamfer_past_a_bend_keeps_the_holes_in_its_band_open`.
 
 A fixed-offset concave round whose rail runs into an adjoining concave wall is trimmed at its crease with
 that wall by the same construction. Every off-face run's exit and return must cross classified

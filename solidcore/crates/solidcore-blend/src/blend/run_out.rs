@@ -6455,6 +6455,153 @@ pub fn beside_outline(
     Ok(points)
 }
 
+/// Where a flat face beside a concave edge has outlines nearer the edge than a blend's reach, those
+/// of holes and pockets in it or its own, notched ([`openings_beside`]).
+#[derive(Debug, Clone)]
+pub struct Openings {
+    /// The face's plane, z its outward normal.
+    pub frame: Frame,
+    /// From just behind the face to past the blend, along z.
+    pub levels: [f64; 2],
+    /// What each of the face's inner outlines encloses, read exactly, less the flat faces that
+    /// stand in it in the same plane. Empty where that is not read.
+    pub mouths: Vec<Region2>,
+    /// Points on both sides of the outlines.
+    pub points: Vec<BesideOutline>,
+}
+
+/// A point beside an outline of a flat face, just behind the face and just in front of it: both
+/// are in the open where it is in an opening's mouth or past the face's own outline, and the one in
+/// front ends up inside a fill that covers the opening. Both are much nearer the face than the
+/// outline, so a countersunk mouth shows too.
+#[derive(Debug, Clone, Copy)]
+pub struct BesideOutline {
+    /// Behind the face.
+    pub behind: Point3,
+    /// In front of it.
+    pub front: Point3,
+    /// Which of [`Openings::mouths`] it is in.
+    pub mouth: Option<usize>,
+}
+
+/// The [`Openings`] nearer the edge `e` than `reach` in each of its two flat faces that has any.
+/// None where `e` is not a straight edge between flat faces.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and evaluations.
+pub fn openings_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    reach: f64,
+    tolerance: f64,
+) -> Result<Vec<Openings>> {
+    /// Places looked at along each edge of an outline, in the middle of as many equal parts.
+    const PLACES: u32 = 8;
+    let mut openings = Vec::new();
+    let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+        return Ok(openings);
+    };
+    let by = BESIDE * reach;
+    for ((face, normal), into) in w.faces.into_iter().zip(w.normals).zip(w.into) {
+        let mut points = Vec::new();
+        let loops = face_get_boundary_loops(b, face)?;
+        let mut rest = loops.edges.as_slice();
+        for n in loops.edge_counts {
+            let (own, after) = rest.split_at_checked(n).unwrap_or((rest, &[]));
+            rest = after;
+            for &side in own {
+                if side == e {
+                    continue;
+                }
+                let Some(curve) = edge::curve(b, side)? else {
+                    continue;
+                };
+                let interval = edge::interval(b, side)?;
+                for i in 0..PLACES {
+                    let t = interval.evaluate((f64::from(i) + 0.5) / f64::from(PLACES));
+                    let read = curve.evaluate(k, t, 1, true, true)?;
+                    let (Some(&p), Some(&d)) = (read.first(), read.get(1)) else {
+                        continue;
+                    };
+                    let p = Point3::new(p.x, p.y, p.z);
+                    let across = normal.cross(d);
+                    let length = across.length();
+                    if !(length > EFF_ZERO && length.is_finite())
+                        || edge_closest_point(k, b, e, p)?.closest.distance >= reach
+                    {
+                        continue;
+                    }
+                    let across = across * (by / length);
+                    for at in [p + across, p - across] {
+                        points.push(at);
+                    }
+                }
+            }
+        }
+        if points.is_empty() {
+            continue;
+        }
+        let y = normal.cross(into);
+        let frame = Frame {
+            origin: [w.start.x, w.start.y, w.start.z],
+            x_axis: [into.x, into.y, into.z],
+            y_axis: [y.x, y.y, y.z],
+        };
+        let mouths = mouths_of(k, b, face, &frame, tolerance).unwrap_or_default();
+        let beside = |at: Point3| {
+            let flat = Vec2::new((at - w.start).dot(into), (at - w.start).dot(y));
+            let within = |m: &Region2| {
+                m.outer.holds(flat) == Some(true)
+                    && m.holes.iter().all(|h| h.holds(flat) == Some(false))
+            };
+            BesideOutline {
+                behind: at - normal * (0.1 * by),
+                front: at + normal * (0.1 * by),
+                mouth: mouths.iter().position(within),
+            }
+        };
+        openings.push(Openings {
+            points: points.into_iter().map(beside).collect(),
+            levels: [-by, 2.0 * reach],
+            frame,
+            mouths,
+        });
+    }
+    Ok(openings)
+}
+
+/// What each inner outline of the flat `face` encloses in `frame`, less the flat faces in the same
+/// plane that stand in it. An outline with a face in it that has an opening of its own is left out.
+///
+/// # Errors
+/// The kernel's errors from the read of the faces.
+fn mouths_of(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    frame: &Frame,
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let level = regions_in_plane(k, b, frame, tolerance)?;
+    let own = planar_face_regions(k, b, frame, tolerance, |f, _| Ok(f == face))?.regions;
+    let mut mouths = Vec::new();
+    for outline in own.into_iter().flat_map(|r| r.holes) {
+        let right = outline.signed_area()?.sign() == Some(false);
+        let outer = if right { outline.reversed() } else { outline };
+        let within = |r: &&Region2| {
+            let from = r.outer.segs.first().map(|s| s.point_at(0.5));
+            from.is_some_and(|p| outer.holds(p) == Some(true))
+        };
+        let standing: Vec<&Region2> = level.iter().filter(within).collect();
+        if standing.iter().all(|r| r.holes.is_empty()) {
+            let holes = standing.iter().map(|r| r.outer.reversed()).collect();
+            mouths.push(Region2 { outer, holes });
+        }
+    }
+    Ok(mouths)
+}
+
 /// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a
 /// curved face ([`narrow_end_into_curve`]).
 fn narrow_end(
