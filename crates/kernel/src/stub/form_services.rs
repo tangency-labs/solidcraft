@@ -35,6 +35,7 @@ fn nan() -> cad_values::Vec3 {
 /// Control cages: primitives, extrusion, projection, offsets and cubic tensor fits.
 pub mod form_cage {
     use super::{Result, refused};
+    use crate::stub::unanswered;
     use cad_values::Vec3;
 
     /// The most controls an editable cage may have (solidcore's bound).
@@ -216,7 +217,14 @@ pub mod form_cage {
     }
 
     /// Refused: no kernel places the rings of a bridge.
-    pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
+    pub fn bridge_rings(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        segments: usize,
+        blend: f64,
+    ) -> Result<Vec<Vec3>> {
         refused("Form bridge")
     }
 
@@ -248,6 +256,11 @@ pub mod form_cage {
     /// Refused: no kernel offsets a limit surface.
     pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
         refused("Form limit offset")
+    }
+
+    /// Unanswered: false.
+    pub fn face_opposite_ways(first: [Vec3; 2], second: [Vec3; 2]) -> bool {
+        unanswered("form_services::face_opposite_ways", false)
     }
 
     /// Refused: no kernel measures whether a face's corners lie on one line.
