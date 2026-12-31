@@ -154,6 +154,7 @@ mod exact_round;
 mod fill_past_flat;
 mod fill_to_mitre;
 mod flared_mouths;
+mod foot_run_out;
 mod joint_corner;
 mod past_opening;
 mod past_voids;
@@ -9287,6 +9288,49 @@ fn blend_routes(
                     ends: picked_ends.as_ref(),
                 };
                 taken_whole::at_open_limit(body, order, kind, edges, &each, options, asked)
+            }) {
+                Ok(Some(made)) => Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                }),
+                Err(e) if ends_the_work(&e) => Err(e),
+                Ok(None) | Err(_) => {
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    Err(refused)
+                }
+            }
+        }
+        other => other,
+    };
+    let blended = match blended {
+        // (not upstream, tangency-labs/solidcraft#43894) a round post's foot whose blend reaches
+        // past a corner of the opening the foot ends at: its section turned about the post's
+        // axis, ended where the opening's walls stand
+        // ([`foot_run_out::blend_foot_past_corner`]). Tried after every route above, so whatever
+        // one of them builds keeps its result; where it does not build either, the refusal
+        // stands
+        Err(refused)
+            if matches!(kind, Blend::Round | Blend::Chamfer)
+                && (kind != Blend::Chamfer || options.chamfer_corner == ChamferCorner::Mitre)
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns)
+                && matches!(
+                    refused,
+                    Error::TooLarge {
+                        why: Some(RoomReason::RailLeavesFace | RoomReason::EndOverflowsSideEdge),
+                        ..
+                    }
+                ) =>
+        {
+            // the refusal's note, code and words, put back where this gives up
+            let note = crate::session::note();
+            let failed = crate::session::failed_so_far();
+            match crate::attempts::run_opt("ops.blend.foot_past_corner", || {
+                foot_run_out::blend_foot_past_corner(body, order, kind, edges, &each, options)
             }) {
                 Ok(Some(made)) => Ok(Blended {
                     dropped: vec![false; edges.len()],
