@@ -4337,7 +4337,6 @@ fn inherit_faces(
     }
     s.doc_mut().appearances.faces = local;
     blocked.extend(s.doc.authored_face_colors(body).into_iter().map(|(index, _)| index));
-    let spots = if source.faces.is_empty() { Vec::new() } else { solidcraft_doc::naming::face_spots(body) };
     let mut assignments = Vec::new();
     for (index, look) in &source.faces {
         if blocked.contains(index) {
@@ -4355,7 +4354,7 @@ fn inherit_faces(
             continue;
         }
         let Some(face_name) = names.get(*index).filter(|name| !name.is_empty()) else { continue };
-        let Some(spot) = spots.get(*index).and_then(|spot| *spot) else { continue };
+        let Some(spot) = solidcraft_doc::naming::face_spot(body, *index) else { continue };
         let face = FaceLook {
             body: name.into(),
             point: spot.point,

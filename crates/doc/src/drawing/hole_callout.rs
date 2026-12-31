@@ -875,11 +875,8 @@ fn stray_bore(st: &ModelState, id: u64, holes: &[Vec3], dir: Vec3, r: f64) -> bo
     };
     st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
         let names = crate::naming::face_names(b);
-        if !names.iter().any(|n| is_bore(n)) {
-            return false;
-        }
-        let spots = crate::naming::face_spots(b);
-        names.iter().zip(spots.iter()).any(|(name, spot)| is_bore(name) && spot.is_some_and(|s| !on_an_axis(s.point)))
+        let stray = |face: usize| crate::naming::face_spot(b, face).is_some_and(|spot| !on_an_axis(spot.point));
+        names.iter().enumerate().any(|(face, name)| is_bore(name) && stray(face))
     })
 }
 
@@ -1240,12 +1237,13 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
         if !names.iter().any(|n| n.starts_with(prefix)) {
             continue;
         }
-        // One pass over the body's triangles for all its faces, not one per bore face.
-        let spots = crate::naming::face_spots(b);
-        for (face, (name, spot)) in names.iter().zip(spots.iter()).enumerate() {
+        for (face, name) in names.iter().enumerate() {
             // A copy a pattern or mirror made (`…@F<pattern>.<instance>`) is another hole, even
             // where it lies on this one's axis: it is read by `count_copies`, not as this one's floor.
-            let Some(spot) = spot.filter(|_| name.starts_with(prefix) && !name.contains('@')) else { continue };
+            if !name.starts_with(prefix) || name.contains('@') {
+                continue;
+            }
+            let Some(spot) = crate::naming::face_spot(b, face) else { continue };
             // The wall is a cylinder along the axis. Its radius is checked wherever its spot lies:
             // a wall moved out lies past the radius the spots are looked for in below.
             let cylinder = match spot.surface {
@@ -1265,8 +1263,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
                 continue;
             }
             // A flat bottom or a drill point lies across the axis. Only a face of no known surface
-            // is told by where its spot is: the wall at the radius (a facet of a curved face lies
-            // inside it by its sag, so this is a fallback).
+            // is told by where its spot is: the wall at the radius.
             let across = match spot.surface {
                 _ if cylinder.is_some() => false,
                 Some(FaceSurface::Plane { normal, .. }) if cosine(Vec3::from(normal), dir).abs() > 1.0 - 1e-6 => {
@@ -1281,8 +1278,7 @@ fn bore_floor(st: &ModelState, prefix: &str, at: Vec3, dir: Vec3, (r, sized): (f
                 floor = true;
             } else {
                 wall = true;
-                // Out from the axis towards a point of the wall itself: the spot is on a triangle of
-                // the display mesh, and lies in another direction in another mesh (#42580).
+                // Out from the axis towards a point of the wall itself, the same in every mesh (#42580).
                 if outward.is_none()
                     && let Ok(p) = b.body.point_inside_face(face)
                 {

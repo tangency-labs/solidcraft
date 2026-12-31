@@ -1103,10 +1103,9 @@ fn faces_to_color(c: &compare::Comparison, r: &compare::Region) -> Vec<(usize, u
 fn color_regions(s: &mut Session, c: &compare::Comparison, names: [&String; 2], colors: [[u8; 3]; 2]) -> Result<usize> {
     use solidcraft_doc::appearance::{FaceLook, Look};
     let st = s.model.state();
-    // Where each face of the two bodies is, as the design file names and finds it. A body placed
-    // by an occurrence is coloured where it is defined, if at all.
-    let found: Vec<_> =
-        names.iter().map(|n| st.body(n).map(|b| (solidcraft_doc::naming::face_spots(b), solidcraft_doc::naming::face_names(b)))).collect();
+    // The two bodies with their faces' names. A body placed by an occurrence is coloured where it is
+    // defined, if at all.
+    let found: Vec<_> = names.iter().map(|n| st.body(n).map(|b| (b, solidcraft_doc::naming::face_names(b)))).collect();
     let mut picks: Vec<(String, Vec3, Option<String>, Look)> = Vec::new();
     // Smallest region first, so the largest one's colour is the one that stays.
     for r in c.regions.iter().rev() {
@@ -1114,8 +1113,9 @@ fn color_regions(s: &mut Session, c: &compare::Comparison, names: [&String; 2], 
         let mut look = Look::custom(colour, 1.0);
         look.name = if r.side == Side::OnlyInA { "Only in a".into() } else { "Only in b".into() };
         for (m, f) in faces_to_color(c, r) {
-            let (Some(Some((spots, face_names))), Some(name)) = (found.get(m), names.get(m)) else { continue };
-            let Some(spot) = spots.get(f as usize).copied().flatten() else { continue };
+            let (Some(Some((b, face_names))), Some(name)) = (found.get(m), names.get(m)) else { continue };
+            // Where the face is, as the design file finds it.
+            let Some(spot) = solidcraft_doc::naming::face_spot(b, f as usize) else { continue };
             picks.retain(|(b, pt, _, _)| !(b == *name && pt.dist(spot.point) < 1e-9));
             picks.push(((*name).clone(), spot.point, face_names.get(f as usize).cloned(), look.clone()));
         }
