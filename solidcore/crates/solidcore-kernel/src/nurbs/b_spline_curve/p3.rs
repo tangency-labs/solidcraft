@@ -360,6 +360,10 @@ const SHARP_END_CUTS: usize = 53;
 /// has a longer diagonal than this many times the largest distance in what it holds.
 const ROOT_3_AND_MORE: f64 = 1.7321;
 
+/// 1 and twice the square root of 2, each rounded up as [`ROOT_3_AND_MORE`]: a cylinder of length
+/// `d` and radius `r` has no longer box diagonal than `d + 2 sqrt(2) r`.
+const LONG_AND_THIN: [f64; 2] = [1.00003, 2.8285];
+
 /// The most control points [`BSplineCurve::widest_box`] compares two by two.
 const WIDEST_BOX_PAIRS: usize = 256;
 
@@ -2461,8 +2465,17 @@ impl BSplineCurve {
 
     /// At least the diagonal of this curve's box along the axes, however the curve is turned.
     /// The curve lies in the hull of its control points, so along any axis it is no wider than
-    /// their largest distance `d`, and the diagonal is at most `sqrt(3) d`. `None` without a hull
-    /// (a weight that is not positive) or a finite distance.
+    /// their largest distance `d`, and the diagonal is at most `sqrt(3) d`.
+    ///
+    /// Of a long, thin hull that is up to `sqrt(3)` times too much. The hull also lies in a
+    /// cylinder about the line through the two points that far apart: `d` long, since a point past
+    /// one of them would be further than `d` from the other, and as wide as the points lie off
+    /// the line, `r`. Along an axis at the angle `w` to the line that is at most
+    /// `d |cos w| + 2 r sin w` wide. Over three square axes the squares of the cosines add up to 1
+    /// and those of the sines to 2, so the diagonal is at most `d + 2 sqrt(2) r`.
+    ///
+    /// The smaller of the two. `None` without a hull (a weight that is not positive) or a finite
+    /// distance.
     fn widest_box(&self) -> Option<f64> {
         let mut points: Vec<Point3> = Vec::new();
         for index in 0..=self.nurb.as_ref()?.n() {
@@ -2482,16 +2495,29 @@ impl BSplineCurve {
             (points.len(), 1.0)
         };
         let mut most = 0.0_f64;
+        let mut furthest = None;
         for a in points.iter().take(from) {
             for b in &points {
                 let apart = (*a - *b).length();
                 if !apart.is_finite() {
                     return None;
                 }
-                most = most.max(apart);
+                if apart > most {
+                    most = apart;
+                    furthest = Some((*a, *b - *a));
+                }
             }
         }
-        (most > 0.0).then_some(most * twice * ROOT_3_AND_MORE)
+        let (start, along) = furthest?;
+        let any = most * twice * ROOT_3_AND_MORE;
+        if from < points.len() {
+            return Some(any);
+        }
+        let off = points.iter().fold(0.0_f64, |off, p| {
+            off.max((*p - start).cross(along).length() / most)
+        });
+        let [long, thin] = LONG_AND_THIN;
+        Some(any.min(long * most + thin * off))
     }
 
     /// This curve cut in two beyond `bend`, the parameter of its smallest radius `radius`, so
@@ -6192,12 +6218,17 @@ mod tests {
     #[test]
     fn a_bend_beside_an_end_is_cut_off_in_every_direction() {
         let k = Kernel::default();
-        for (h, reversed) in [(0.01, false), (0.01, true), (0.001, false), (0.001, true)] {
+        // (at h = 0.00003 the end piece is hardly longer than the zone tolerance: a bound on its size
+        // that is too large by the root of 3 leaves none)
+        for (h, reversed) in [0.01, 0.001, 0.000_03]
+            .into_iter()
+            .flat_map(|h| [(h, false), (h, true)])
+        {
             for turn in [0.0, 20.0, 45.0, 90.0, 135.0_f64] {
                 for tilt in [0.0, 30.0, 54.735_610_317_245_35, 90.0_f64] {
                     let at = format!("h {h}, reversed {reversed}, turned {turn}, leaning {tilt}");
                     let c = bent_beside_end(h, reversed, turn.to_radians(), tilt.to_radians());
-                    // (at h = 0.001 the bend is within 4.2e-7 of the end, so which of the two the
+                    // (at h = 0.001 and less the bend is within 4.2e-7 of the end, so which of the two the
                     // search gives is not held here: it is cut either way)
                     if h == 0.01 {
                         assert!(c.split_sharp_ends(&k).unwrap().is_none(), "{at}");
@@ -6222,6 +6253,36 @@ mod tests {
                         let d = p.evaluate_point(t).unwrap() - c.evaluate_point(t).unwrap();
                         assert!(d.length() <= 1e-12, "{at}: {d:?}");
                     }
+                }
+            }
+        }
+    }
+
+    /// The control points (0, 0), (1, 0), (2, 0), (2, h) lie `sqrt(4 + h^2)` apart at most, and off
+    /// that diagonal by `2 h / sqrt(4 + h^2)` at most, that of (2, 0). No turned copy's box has a
+    /// longer diagonal than the bound, and for a small h the bound is hardly over 2. At h = 2 the
+    /// hull is no thin one, and the bound is `sqrt(3) sqrt(8)`.
+    #[test]
+    fn no_turned_box_is_wider_than_the_widest() {
+        let widest = |h: f64| bent_beside_end(h, false, 0.0, 0.0).widest_box().unwrap();
+        assert!(
+            widest(0.001) > 2.0 && widest(0.001) < 2.003,
+            "{}",
+            widest(0.001)
+        );
+        assert!(
+            (widest(2.0) - (3.0_f64 * 8.0).sqrt()).abs() < 1e-3,
+            "{}",
+            widest(2.0)
+        );
+        for h in [0.001, 0.3, 2.0] {
+            for turn in 0..12 {
+                for tilt in 0..12 {
+                    let [turn, tilt] = [turn, tilt].map(|n| f64::from(n) * PI / 24.0);
+                    let turned = bent_beside_end(h, false, turn, tilt);
+                    let size = turned.box_diagonal().unwrap().unwrap();
+                    assert!(size <= widest(h), "{h} {turn} {tilt}: {size}");
+                    assert!((turned.widest_box().unwrap() - widest(h)).abs() < 1e-12);
                 }
             }
         }
