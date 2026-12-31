@@ -262,4 +262,24 @@ mod tests {
         let kind = crate::CurveKind::Spline { pts, control: true, degree: 5, periodic: true, nurbs: None, handles: Vec::new() };
         assert!(quintic.add_curve(kind, None).is_err(), "a closed quintic needs 6 control points");
     }
+
+    #[test]
+    fn closed_control_link_projection_keeps_mode_updates_and_breaks() {
+        let cv = closed_control_points();
+        let mut sk = Sketch::new();
+        let source = crate::LinkSource::SketchCurve { sketch: 99, curve: "source".into() };
+        let geometry = crate::LinkGeom::Spline { pts: cv.clone(), control: true, degree: 3, periodic: true, nurbs: None };
+        let id = sk.add_link(crate::LinkKind::Project, source, &[geometry]).unwrap();
+        let curve = sk.link_curves(&id)[0];
+        assert!(matches!(sk.curves[curve].kind, crate::CurveKind::Spline { control: true, degree: 3, periodic: true, .. }));
+        assert_eq!(crate::find_profiles(&sk).len(), 1, "a projected closed control spline encloses one profile");
+        let moved: Vec<Vec2> = cv.iter().map(|p| *p + Vec2::new(3.0, -2.0)).collect();
+        let updated = crate::LinkGeom::Spline { pts: moved, control: true, degree: 3, periodic: true, nurbs: None };
+        let report = sk.update_link_detail(&id, &[updated]).unwrap();
+        assert!(!report.rebuilt, "moving a projected closed control spline updates in place");
+        let before = sk.exact_segs(curve).unwrap();
+        sk.break_link(&id).unwrap();
+        assert_eq!(sk.exact_segs(curve).unwrap(), before);
+        sk.validate_periodic_splines().unwrap();
+    }
 }

@@ -43,6 +43,7 @@ use std::collections::{HashMap, HashSet};
 
 use solidcore_record::Vec3;
 use solidcore_record::brep as b;
+use solidcore_record::brep::blend::BlendDefinition;
 
 use crate::core::MAX_VALUE;
 use crate::flat::{self, *};
@@ -205,14 +206,18 @@ impl Brep {
     fn with_definitions(&self, record: &mut b::Brep, order: &Order) -> Res<()> {
         let definitions = crate::core::definition::definitions(self.core()).map_err(ExportError::Smlib)?;
         for (i, definition) in definitions.into_iter().enumerate() {
-            let Some(definition) = definition else { continue };
+            let Some(mut definition) = definition else { continue };
             let at = if order.faces.is_empty() { i } else { *order.faces.get(i).ok_or_else(|| invalid("a face the order does not place"))? };
             let face = record.faces.get_mut(at).ok_or_else(|| invalid("a face the record does not have"))?;
-            let net = face.nurbs.as_ref().unwrap_or(&face.surface);
+            let net = face.nurbs.as_deref().unwrap_or(&face.surface);
             if !matches!(net, b::Surface::Spline { .. } | b::Surface::RationalSpline { .. }) {
                 continue;
             }
-            let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone());
+            let net = face.nurbs.take().unwrap_or_else(|| face.surface.clone().into());
+            if let BlendDefinition::Offset(offset) = &mut definition {
+                offset.bound = crate::core::call::ops("offset bound", || solidcore_ops::blend_definition::offset_bound_as_read(offset, &net))
+                    .map_err(ExportError::Smlib)?;
+            }
             face.surface = b::Surface::Blend { definition: Box::new(definition) };
             face.nurbs = Some(net);
         }
@@ -226,7 +231,7 @@ impl Brep {
                 continue;
             }
             let net = std::mem::replace(&mut face.surface, b::Surface::Sweep { definition: Box::new(definition) });
-            face.nurbs = Some(net);
+            face.nurbs = Some(net.into());
         }
         Ok(())
     }
@@ -633,7 +638,15 @@ fn curves(flat: View, n_edges: usize) -> Res<(Vec<(b::Curve, Option<b::Curve>, [
                 let (o, d) = (v3(flat.f(EDGE_LINE_ORIGIN), lines, "line")?, v3(flat.f(EDGE_LINE_DIRECTION), lines, "line")?);
                 lines += 1;
                 // The C side maps a line's trims onto the line's STEP parameter, the record's.
-                (b::Curve::Line { start: o, end: [o[0] + d[0], o[1] + d[1], o[2] + d[2]] }, None, r, Some([1.0, 0.0]))
+                // Its second point lies as far on as the edge needs to keep its direction: one
+                // direction from the first, and further only where rounding would move the edge's end.
+                let n = cad_geom::forms::line_reach(o, d, r);
+                (
+                    b::Curve::Line { start: o, end: [o[0] + d[0] * n, o[1] + d[1] * n, o[2] + d[2] * n] },
+                    None,
+                    [r[0] / n, r[1] / n],
+                    Some([1.0 / n, 0.0]),
+                )
             }
             CURVE_CIRCLE => {
                 let f = conic_frame(
@@ -1738,7 +1751,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
         let edge = edges.get(e as usize).ok_or_else(|| invalid("edge"))?;
         let source = edge_source.get(e as usize).copied().ok_or_else(|| invalid("edge"))?;
         edge_records.push(b::Edge {
-            nurbs: edge.nurbs.clone(),
+            nurbs: edge.nurbs.clone().map(Into::into),
             curve: edge.curve.clone(),
             interval: edge.interval,
             vertices,
@@ -1748,7 +1761,7 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
     }
     let record_geometry = |e: u32| {
         let edge = edge_records.get(e as usize)?;
-        Some(EdgeGeometry { curve: edge.nurbs.as_ref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
+        Some(EdgeGeometry { curve: edge.nurbs.as_deref().unwrap_or(&edge.curve), interval: edge.interval, tolerance: edge.tolerance })
     };
     let mut face_records = Vec::with_capacity(face_order.len());
     for (fi, &f) in face_order.iter().enumerate() {
@@ -1773,12 +1786,16 @@ fn canonical(parts: Parts, n_vertices: usize, flat: View, tolerances: &Tolerance
                         return Err(invalid("pcurves"));
                     }
                     b::Loop::Edges {
-                        edges: uses.iter().zip(pcs).map(|(&(edge, forward), pcurve)| b::OrientedEdge { edge, forward, pcurve }).collect(),
+                        edges: uses
+                            .iter()
+                            .zip(pcs)
+                            .map(|(&(edge, forward), pcurve)| b::OrientedEdge { edge, forward, pcurve: pcurve.into() })
+                            .collect(),
                     }
                 }
             });
         }
-        face_records.push(b::Face { nurbs: face.nurbs.clone(), surface: face.surface.clone(), domain: face.domain, loops });
+        face_records.push(b::Face { nurbs: face.nurbs.clone().map(Into::into), surface: face.surface.clone(), domain: face.domain, loops });
     }
     let positions = flat.f(VERTEX_POSITION);
     let vertices = vertex_order

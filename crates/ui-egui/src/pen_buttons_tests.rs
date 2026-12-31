@@ -27,7 +27,7 @@ fn button(button: PointerButton, pressed: bool) -> Event {
 fn run(h: &mut Harness, pens: Vec<PointerEvent>, events: Vec<Event>) -> Vec<Event> {
     let mut raw = RawInput { events, ..Default::default() };
     h.app.pointers.begin_frame(stream(pens), &raw.events);
-    apply(&mut h.app, &mut raw);
+    apply(&mut h.app, &h.ctx, &mut raw);
     raw.events
 }
 
@@ -234,7 +234,7 @@ fn a_lost_frame_ends_the_holds() {
     run(&mut h, vec![pen(Phase::Down, AT, 2)], vec![]);
     let mut raw = RawInput::default();
     h.app.pointers.begin_frame(PointerFrame { lost: true, ..PointerFrame::default() }, &raw.events);
-    apply(&mut h.app, &mut raw);
+    apply(&mut h.app, &h.ctx, &mut raw);
     assert_eq!(presses(&raw.events, PointerButton::Secondary), [false]);
     let mouse = run(&mut h, vec![], vec![button(PointerButton::Middle, true)]);
     assert_eq!(presses(&mouse, PointerButton::Middle), [true], "the mouse's middle click is its own again");
@@ -288,7 +288,7 @@ fn cursor_orbit_pivots_under_the_pen_hold_start() {
     h.call("ui.view", serde_json::json!({"view": "top"}));
     h.call("ui.camera", serde_json::json!({"target": [20, 20, 0], "distance": 200}));
     h.settle();
-    h.app.preferences.orbit_around = crate::prefs::OrbitAround::Cursor;
+    h.app.preferences.navigation.orbit_around = crate::prefs::OrbitAround::Cursor;
     let [x, y] = h.at(&serde_json::json!({"world": [30, 25, 20]})).unwrap();
     let from = pos2(x as f32, y as f32);
     h.frame_with_input(vec![Event::PointerMoved(from)], stream(vec![pen(Phase::Down, from, 2)]));
@@ -378,7 +378,7 @@ fn every_end_of_a_hold_lets_go_of_the_right_button() {
             frame.lost = *lost;
             let mut raw = RawInput::default();
             h.app.pointers.begin_frame(frame, &raw.events);
-            apply(&mut h.app, &mut raw);
+            apply(&mut h.app, &h.ctx, &mut raw);
             assert_eq!(presses(&raw.events, PointerButton::Secondary), [false], "{name}, saved {saved}");
             let mouse = run(&mut h, vec![], vec![button(PointerButton::Secondary, true)]);
             assert_eq!(presses(&mouse, PointerButton::Secondary), [true], "{name}, saved {saved}: the next right click is the mouse's");

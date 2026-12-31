@@ -453,3 +453,126 @@ fn precompile_refuses_unknown_plugin() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("plugin"));
 }
+
+#[test]
+fn plugin_test_delivers_ui_event_in_the_same_shape_as_the_app() {
+    let scratch = Scratch::new();
+    let (package_name, version) = API.split_once('@').unwrap();
+    let box_args = r#"{"length":2,"width":3,"height":4}"#;
+    // Echo the entry's `params` JSON back as the ok result so the test verifies the exact
+    // `UiValue`-tagged event shape the guest receives when `params` is omitted.
+    let source = include_str!("../../../crates/craft-plugin-wasm/src/ui_fixture.wat")
+        .replace("\r\n", "\n")
+        .replace("__PACKAGE__", package_name)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "solid.box")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", &box_args.replace('"', "\\\""))
+        .replace("__ARGS_LEN__", &box_args.len().to_string())
+        .replace(
+            "      i32.const 0\n    )",
+            "      i32.const 0 i32.const 0 i32.store\n      i32.const 4 local.get 2 i32.store\n      i32.const 8 local.get 3 i32.store\n      i32.const 0\n    )",
+        );
+    let component = wat::parse_str(source).unwrap();
+    let manifest = json!({
+        "id": "panelbox",
+        "name": "Panel Box",
+        "version": "1.0.0",
+        "capabilities": ["commands@0.1", "ui@0.1"],
+        "runtime": {
+            "module": "panelbox.wasm",
+            "entries": [{
+                "name": "make",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "panel": {"type": "string"},
+                        "event": {"type": "string"},
+                        "path": {"type": "string"},
+                        "row": {"type": ["string", "null"]},
+                        "value": {}
+                    }
+                }
+            }],
+            "commands": ["solid.box"],
+            "limits": {"fuel": 100000, "memory_mib": 1, "deadline_ms": 5000},
+            "ui": {
+                "ui_version": 1,
+                "panels": [{
+                    "id": "jobs",
+                    "title": "Jobs",
+                    "zones": ["bottom"],
+                    "layout": {
+                        "root": 0,
+                        "nodes": [{
+                            "widget": {
+                                "table": {
+                                    "bind": "/jobs",
+                                    "row_id": "id",
+                                    "columns": [{"key": "state", "label": "state", "unit": null}],
+                                    "select": "single",
+                                    "on_select": "make",
+                                    "on_edit": "make"
+                                }
+                            }
+                        }]
+                    }
+                }],
+                "workspaces": []
+            }
+        }
+    });
+    let number_event = json!({"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": {"number": 6.0}});
+    let geom_event = json!({"panel": "jobs", "event": "select", "path": "/jobs", "row": "op1", "value": {"geometry-ref": "Face1"}});
+    let none_event = json!({"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": "none"});
+    let path = package(
+        &scratch.0,
+        &manifest,
+        &component,
+        &[
+            (
+                "number_value",
+                json!({"entry": "make", "ui_event": number_event, "expect": {"reply": {"result": number_event}, "model": {"body_count": 1}}}),
+            ),
+            (
+                "geometry_ref",
+                json!({"entry": "make", "ui_event": geom_event, "expect": {"reply": {"result": geom_event}, "model": {"body_count": 1}}}),
+            ),
+            ("none_value", json!({"entry": "make", "ui_event": none_event, "expect": {"reply": {"result": none_event}, "model": {"body_count": 1}}})),
+            // Plain untagged scalars (the old mismatch in #26375 item 4) are refused by the real host.
+            (
+                "plain_value_refused",
+                json!({"entry": "make", "ui_event": {"panel": "jobs", "event": "edit", "path": "/jobs", "row": "op1", "value": 6.0}, "expect": {"error": "invalid_input"}}),
+            ),
+            (
+                "unknown_panel_refused",
+                json!({
+                    "entry": "make",
+                    "ui_event": {"panel": "other", "event": "edit", "path": "/jobs", "row": "op1", "value": null},
+                    "expect": {"error": "any", "message": "unknown panel event target"}
+                }),
+            ),
+        ],
+    );
+    let output = cli(&["plugin", "test", &path, "--json"]);
+    assert!(output.status.success(), "{}\n{}", text(&output.stdout), text(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["passed"], 5, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+
+    // Importers reject `ui_event` plainly.
+    let imp_dir = package(
+        &scratch.0,
+        &importer_manifest(),
+        &wat::parse_str(fixture("importer")).unwrap(),
+        &[(
+            "bad_ui_event",
+            json!({"entry": "convert", "file": "part.smp", "ui_event": {"panel": "jobs", "event": "edit", "path": "/jobs", "row": null, "value": null}}),
+        )],
+    );
+    std::fs::write(Path::new(&imp_dir).join("tests/part.smp"), b"{}").unwrap();
+    let imp_out = cli(&["plugin", "test", &imp_dir, "--json"]);
+    assert!(!imp_out.status.success());
+    let imp_report: Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    assert!(imp_report["cases"][0]["message"].as_str().unwrap_or_default().contains("no panel UI"), "{imp_report}");
+}

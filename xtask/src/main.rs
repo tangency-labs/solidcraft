@@ -46,6 +46,7 @@ mod rustfmt;
 mod shared;
 mod skills;
 mod solidcore_paths;
+mod step_records;
 mod symbols;
 mod test;
 mod test_nextest;
@@ -76,7 +77,8 @@ commands:
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
                   and no app crate names a kernel module inside an open maths crate
-                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs)
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs);
+                  and every app that has the window turns on all default features of solidcraft-ui-egui
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -250,6 +252,12 @@ commands:
                   non-test file of crates/engine/src that calls std::fs directly and
                   xtask/raw-files.txt does not list, and on a listed one that no longer does.
                   --print lists today's calls
+  step-records [--base REF]
+                  check xtask/step-records.txt, what SolidCraft does with each record type of STEP
+                  AP242 on import (used, kept, named, helper, silent): fails on a record type that is
+                  missing or listed twice, on one marked `used` that the reader does not name, on one
+                  it names with another state, and when more are `silent` than at the base (git
+                  merge-base HEAD REF with --base, else git merge-base HEAD origin/main, else HEAD~1)
   ui-text-ids [--add-imports] [--base REF]
                   check that new code reads interface text with tr!(id), not a string key
                   (tr(id), app.tr(id) with a literal): fails on a file with more string-key calls than at
@@ -295,8 +303,8 @@ commands:
   ci [--all] [--base REF] [--status-file PATH]
                   the check before a push: runs what the change needs. Always fmt --check,
                   assets, icons, licences --check, lists, skills, layers, shared, ui-containers, ui-modules,
-                  mesh-decisions, app-geometry, maths-copies, raw-files, ui-text-ids, clippy -D warnings, then the tests with the wasm
-                  check alongside, then web-offline-test when Chrome is installed; and, when the
+                  mesh-decisions, app-geometry, maths-copies, raw-files, step-records, ui-text-ids, clippy -D warnings, then the tests with
+                  the wasm check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
                   paths, i18n --check, kernel-cases --coverage, plugin-examples, the
                   design-format pending check and the kernel result pending check
@@ -350,6 +358,7 @@ fn main() -> ExitCode {
         Some("app-geometry") => app_geometry::run(&root(), &rest),
         Some("maths-copies") => maths_copies::run(&root(), &rest),
         Some("raw-files") => raw_files::run(&root(), &rest),
+        Some("step-records") => step_records::run(&root(), &rest),
         Some("ui-text-ids") => ui_text_ids::run(&root(), &rest),
         Some("fmt") => match rest[..] {
             [] => rustfmt::run(&root(), false),
@@ -552,7 +561,9 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     violations.extend(layers::adapter_check(&crates, &adapter));
     violations.extend(layers::standalone_check(&layers::read_solidcore_manifests(&root())?));
     let cadmpeg = std::fs::read_to_string(root().join(layers::CADMPEG_LIST)).map_err(|e| format!("{}: {e}", layers::CADMPEG_LIST))?;
-    violations.extend(layers::cadmpeg_check(&layers::read_all_manifests(&root())?, &cadmpeg));
+    let manifests = layers::read_all_manifests(&root())?;
+    violations.extend(layers::cadmpeg_check(&manifests, &cadmpeg));
+    violations.extend(layers::window_features_check(&manifests));
     // One scan of every path into a solidcore crate serves both ratchets: the non-public ones
     // (solidcore-paths.txt) and all of them in app crates (kernel-coupling.txt).
     let all = solidcore_paths::scan(&root(), &solidcore_paths::solidcore_idents(&layers::read_solidcore_manifests(&root())?), &[])?;
