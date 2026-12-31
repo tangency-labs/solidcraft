@@ -2846,6 +2846,126 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
+/// The list must not allocate system IDs, change a frame or consume a redo step.
+fn datum_systems(s: &mut Session, params: Value) -> Value {
+    let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
+    let reply = run(s, "annotation.datum_system.list", params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before);
+    reply
+}
+
+#[test]
+fn datum_systems_read_saved_frames_without_evaluating_a_stale_model() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40., 20., 0.]);
+    let frame = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let saved = datum_systems(&mut s, json!({}));
+    assert_eq!(saved["systems"][0]["frames"], json!([frame]));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale());
+    let evaluations = s.evaluation_count();
+    assert_eq!(datum_systems(&mut s, json!({})), saved);
+    assert!(s.model.is_stale(), "listing saved frames must leave the live drag alone");
+    assert_eq!(s.evaluation_count(), evaluations);
+}
+
+#[test]
+fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier() {
+    let mut s = model_fixture();
+    let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let top = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, front, [40., 20., 0.]);
+    let b = datum_on(&mut s, top, [0., 20., 15.]);
+    let hole = json!({"face": [46, 20, 15]});
+    tolerance_on(&mut s, front, hole.clone(), "cylindricity", 0.02, &[]);
+    assert_eq!(datum_systems(&mut s, json!({})), json!({"systems": [], "unresolved": []}));
+
+    let first = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["A", "B"]);
+    let second = tolerance_on(&mut s, top, hole.clone(), "surface_profile", 0.2, &["A", "B"]);
+    let reverse = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["B", "A"]);
+    let modified = tolerance_on(&mut s, front, hole, "surface_profile", 0.1, &["A", "B"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": modified, "set": {"datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}}));
+
+    let primary = json!({"letters": "A", "material": "none", "status": "resolved", "datum": a});
+    let secondary = json!({"letters": "B", "material": "none", "status": "resolved", "datum": b});
+    let least = json!({"letters": "B", "material": "least", "status": "resolved", "datum": b});
+    let expected = json!({"systems": [
+        {"component": 0, "datums": [primary, secondary], "frames": [first, second]},
+        {"component": 0, "datums": [primary, least], "frames": [modified]},
+        {"component": 0, "datums": [secondary, primary], "frames": [reverse]}
+    ], "unresolved": []});
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+
+    // Keep today's rename behaviour. The four consumers still ask for B, including the
+    // reverse order's first reference. Undo restores the original feature and sharing.
+    run(&mut s, "annotation.datum.edit", json!({"datum": b, "set": {"letters": "D"}}));
+    let lost = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(lost["systems"], json!([]));
+    let rows = lost["unresolved"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, id) in rows.iter().zip([first, reverse, modified, second]) {
+        assert_eq!(row["frame"], id);
+        let i = usize::from(id != reverse);
+        assert_eq!(row["datums"][1 - i], primary);
+        assert_eq!(row["datums"][i]["letters"], "B");
+        assert_eq!(row["datums"][i]["status"], "missing");
+        assert!(row["datums"][i].get("datum").is_none());
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), lost);
+}
+
+#[test]
+fn datum_systems_never_borrow_a_letter_or_guess_between_duplicate_datums() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [20., 10., 0.]);
+    let side = json!({"face": [40, 10, 5]});
+    let inner = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let other = datum_on(&mut s, root, [20., 10., 0.]);
+    let outer = tolerance_on(&mut s, root, side, "perpendicularity", 0.1, &["A"]);
+    let both = datum_systems(&mut s, json!({}));
+    assert_eq!(both["systems"].as_array().unwrap().len(), 2);
+    assert_eq!(both["systems"][0]["datums"][0]["datum"], other);
+    assert_eq!(both["systems"][0]["frames"], json!([outer]));
+    assert_eq!(both["systems"][1]["datums"][0]["datum"], a);
+    assert_eq!(both["systems"][1]["frames"], json!([inner]));
+
+    run(&mut s, "annotation.datum.delete", json!({"datum": other}));
+    let missing = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(missing["systems"], json!([]));
+    assert_eq!(missing["unresolved"][0]["frame"], outer);
+    assert_eq!(missing["unresolved"][0]["datums"][0]["status"], "missing");
+    run(&mut s, "edit.undo", json!({}));
+    // Simulate a saved design with a repeated letter, which the editor refuses to create.
+    datum_on(&mut s, root, [0., 10., 5.]);
+    s.doc_mut().annotations.plane_mut(root).unwrap().datums[1].letters = "A".into();
+    let repeated = datum_systems(&mut s, json!({}));
+    assert_eq!(repeated["systems"], json!([both["systems"][1]]));
+    assert_eq!(
+        repeated["unresolved"],
+        json!([{"component": 0, "frame": outer, "datums": [
+            {"letters": "A", "material": "none", "status": "ambiguous"}
+        ]}])
+    );
+    assert_eq!(datum_systems(&mut s, json!({"component": part})), json!({"systems": [both["systems"][1]], "unresolved": []}));
+    assert!(s.execute("annotation.datum_system.list", &json!({"component": -1})).is_err());
+}
+
 /// `command` with `params`, which leaves the design and its undo steps as they were.
 fn read_only(s: &mut Session, command: &str, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
@@ -4655,6 +4775,173 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// The distance between the edges of `body` at `ends`, on `plane`, with a position frame on it: the
+/// frame has no size a STEP file can hold yet, the dimension is written.
+fn frame_on_a_width(s: &mut Session, plane: &Value, body: &str, ends: [[i32; 3]; 2], datums: Value) {
+    let entities = ends.map(|at| json!({"edge": at, "body": body}));
+    run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "text_at": [-10, 20]}));
+    let on = s.doc.annotations.planes.iter().find(|p| Some(p.id) == plane.as_u64()).unwrap();
+    let width = on.sketch.constraints.iter().rfind(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let frame = json!({"plane": plane, "controls": {"dimension": width}, "at": [-10, 30], "characteristic": "position", "tolerance_mm": 0.2, "datums": datums});
+    run(s, "annotation.frame.add", frame);
+}
+
+/// A 60 × 40 × 10 plate with an 8 mm slot down to z 5 and a ⌀12 hole, on whose top plane stand
+/// datum A on the bottom, the hole's ⌀, the slot's width with a position frame, which has no size a
+/// STEP file can hold yet, and a note: the session and the plane.
+fn slotted_plate() -> (Session, u64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 8, "height": 5, "corner": [5, 16, 5], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 12, "base": [48, 20, -1], "operation": "cut", "targets": ["Plate"], "name": "Hole"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [2, 2, 0]}, "at": [0, -10]}));
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [54, 20, 10], "body": "Plate"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    frame_on_a_width(&mut s, &json!(plane), "Plate", [[20, 16, 10], [20, 24, 10]], json!([{"letters": "A"}]));
+    run(&mut s, "note.add", json!({"text": "Deburr", "anchor": [0, 0, 10]}));
+    (s, plane)
+}
+
+/// #36562: `dry_run` says before the file is written what the export's reply says after it, for
+/// every choice that decides what the file holds, and leaves the disk and the design alone.
+#[test]
+fn a_dry_step_export_says_what_the_export_leaves_out_and_writes_nothing() {
+    let (mut s, _) = slotted_plate();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Pin"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-dry-run-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    run(&mut s, "named_selection.save", json!({"name": "Base", "items": [{"type": "face", "body": "Plate", "index": 0}]}));
+    // The export's reply without the file, and the dry run's, for the same parameters.
+    let compare = |s: &mut Session, params: Value| -> Value {
+        let mut asked = params.clone();
+        asked["pmi"] = json!(true);
+        asked["path"] = json!(at("Plate.step"));
+        std::fs::write(at("Plate.step"), "kept").unwrap();
+        let files = || std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+        let state = |s: &Session| (s.revision, s.undo.len(), s.redo.len(), serde_json::to_string(&*s.doc).unwrap());
+        let (before, there) = (state(s), files());
+        asked["dry_run"] = json!(true);
+        let dry = run(s, "file.export_step", asked.clone());
+        assert_eq!(state(s), before, "the design is as it was: {params}");
+        assert_eq!((files(), std::fs::read_to_string(at("Plate.step")).unwrap().as_str()), (there, "kept"), "{params}");
+        assert_eq!((dry["dry_run"].as_bool(), dry.get("path"), dry.get("bytes")), (Some(true), None, None), "{dry}");
+        asked["dry_run"] = json!(false);
+        let written = run(s, "file.export_step", asked.clone());
+        for key in ["pmi", "skipped", "warnings", "format", "ap242_edition"] {
+            assert_eq!(dry.get(key), written.get(key), "{key} of {params}");
+        }
+        // Without a path the answer is the same.
+        asked["dry_run"] = json!(true);
+        asked.as_object_mut().unwrap().remove("path");
+        assert_eq!(run(s, "file.export_step", asked), dry, "{params}");
+        dry
+    };
+    let every = compare(&mut s, json!({}));
+    assert_eq!(
+        (every["pmi"]["datums"].as_u64(), every["pmi"]["tolerances"].as_u64(), every["pmi"]["dimensions"].as_u64()),
+        (Some(1), Some(0), Some(2))
+    );
+    let left_out = every["pmi"]["not_written"].as_array().unwrap();
+    assert_eq!(left_out.len(), 2, "{every}");
+    let slot = left_out[0].as_str().unwrap();
+    assert!(slot.contains(" on Top: its dimension is not a ") && slot.contains(" or R"), "{every}");
+    assert_eq!(left_out[1], "1 note: notes are not written to STEP");
+    for params in [
+        json!({"bodies": ["Plate"]}),
+        json!({"bodies": ["Pin"]}),
+        json!({"named_selections": true}),
+        json!({"persistent_face_names": true, "stamp": true}),
+        json!({"ap242_edition": 3}),
+    ] {
+        compare(&mut s, params);
+    }
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    let lost = compare(&mut s, json!({}));
+    assert!(lost["pmi"]["not_written"].to_string().contains("the model geometry it measures is gone"), "{lost}");
+    // An inserted mesh is a component of its own, so the file is one of the bodies on show.
+    run(&mut s, "file.export_stl", json!({"path": at("pin.stl"), "bodies": ["Pin"]}));
+    run(&mut s, "file.insert_mesh", json!({"path": at("pin.stl")}));
+    let mixed = compare(&mut s, json!({"visible_only": true}));
+    assert_eq!((mixed["skipped"].as_array().map(Vec::len), mixed["pmi"]["datums"].as_u64()), (Some(1), Some(1)), "the mesh body: {mixed}");
+    run(&mut s, "browser.visibility", json!({"items": ["Plate"], "visible": false}));
+    let hidden = compare(&mut s, json!({"visible_only": true}));
+    assert_eq!(hidden["pmi"]["datums"], 0, "its body is hidden: {hidden}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A dry run is refused where the export is, in the same words, and says what it needs itself.
+#[test]
+fn a_dry_step_export_refuses_what_the_export_refuses() {
+    let (mut s, _) = slotted_plate();
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-refused-{}.step", std::process::id()));
+    for params in [
+        json!({"pmi": true, "bodies": ["Nothing"]}),
+        json!({"pmi": true, "face_names": {"Plate": {"no such face": "Base"}}}),
+        json!({"pmi": true, "structure": "products"}),
+        json!({"pmi": "yes"}),
+    ] {
+        let mut export = params.clone();
+        export["path"] = json!(path.to_string_lossy());
+        let mut dry = params;
+        dry["dry_run"] = json!(true);
+        assert_eq!(refused(&mut s, "file.export_step", dry), refused(&mut s, "file.export_step", export));
+    }
+    assert!(!path.exists());
+    assert!(refused(&mut s, "file.export_step", json!({"dry_run": true})).contains("give `pmi: true` with it"));
+    assert!(refused(&mut s, "file.export_step", json!({"dry_run": "yes", "pmi": true})).contains("`dry_run` must be true or false"));
+    for params in [json!({"pmi": true}), json!({"pmi": true, "dry_run": false}), json!({"pmi": true, "dry_run": null})] {
+        assert!(refused(&mut s, "file.export_step", params).contains("`path` is required"));
+    }
+}
+
+/// #36562: the Top planes of two components read alike in what an export leaves out, so each is
+/// named with its component. Two components of one name are told apart by their ids, a plane of the
+/// design itself has the design's name, and a plane name nothing shares stays as it is.
+#[test]
+fn a_step_export_names_the_component_of_a_plane_whose_name_another_component_has_too() {
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, body: &str, x: i32, view: &str| -> u64 {
+        run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [x, 0, 0], "body_name": body}));
+        run(s, "component.activate", json!({"component": "root"}));
+        let component = s.doc.components.iter().map(|c| c.id).max().unwrap();
+        let plane = run(s, "annotation.plane.add", json!({"component": component, "on": {"view": view}}))["plane"].clone();
+        let ends = if view == "top" { [[x + 20, 0, 10], [x + 20, 40, 10]] } else { [[x + 20, 0, 0], [x + 20, 0, 10]] };
+        frame_on_a_width(s, &plane, body, ends, json!([]));
+        component
+    };
+    part(&mut s, "PartA", "BodyA", 0, "top");
+    let left_out = |s: &mut Session| -> Vec<String> {
+        let reply = run(s, "file.export_step", json!({"pmi": true, "visible_only": true, "dry_run": true}));
+        reply["pmi"]["not_written"].as_array().unwrap().iter().map(|line| line.as_str().unwrap().to_owned()).collect()
+    };
+    let on = |lines: &[String], name: &str| lines.iter().filter(|line| line.contains(&format!(" on {name}: "))).count();
+    let lines = left_out(&mut s);
+    assert_eq!((lines.len(), on(&lines, "Top")), (1, 1), "one Top needs no component: {lines:?}");
+    part(&mut s, "PartB", "BodyB", 100, "top");
+    part(&mut s, "PartC", "BodyC", 200, "front");
+    let lines = left_out(&mut s);
+    assert_eq!((lines.len(), on(&lines, "Top (PartA)"), on(&lines, "Top (PartB)"), on(&lines, "Front")), (3, 1, 1, 1), "{lines:?}");
+    let twin = part(&mut s, "PartB", "BodyD", 300, "top");
+    let design = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}));
+    assert_eq!(design["name"], "Top");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [400, 0, 0], "body_name": "Loose"}));
+    frame_on_a_width(&mut s, &design["plane"], "Loose", [[420, 0, 10], [420, 40, 10]], json!([]));
+    let lines = left_out(&mut s);
+    let own = format!("Top ({})", s.doc.name);
+    assert_eq!(
+        (lines.len(), on(&lines, "Top (PartA)"), on(&lines, &format!("Top (PartB, component {twin})")), on(&lines, &own)),
+        (5, 1, 1, 1),
+        "{lines:?}"
+    );
+    assert!(s.doc.annotations.planes.iter().filter(|plane| plane.name == "Top").count() == 4, "the design's own names stay");
+}
+
 /// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
 /// (on faces and an edge) and the frames come back on the imported faces and edges, with their
 /// letters, characteristics, zones, modifiers and datums, every reference found; the second
@@ -5239,7 +5526,8 @@ fn parallelism_ties(text: &str) -> Vec<(String, Vec<String>, Vec<(String, String
 
 /// #38932: two components each have a datum A on a face, and a parallelism frame that names it.
 /// The file holds one datum A, PartA's: PartA's tolerance is tied to it, and PartB's is listed with
-/// why. Before the fix PartB's tolerance was written too, against the bottom face of BodyA.
+/// why. Before the fix PartB's tolerance was written too, against the bottom face of BodyA. Both
+/// planes are a Top, so the list names PartB with its plane (#36562).
 #[test]
 fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum() {
     let (mut s, planes) = two_part_fixture();
@@ -5260,9 +5548,9 @@ fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum() {
     assert_eq!(
         pmi["not_written"],
         json!([
-            "datum A on Top: another datum A is written already",
+            "datum A on Top (PartB): another datum A is written already",
             format!(
-                "∥ frame {} on Top: it names datum A of its own component, which is not written; the file's datum A is another component's",
+                "∥ frame {} on Top (PartB): it names datum A of its own component, which is not written; the file's datum A is another component's",
                 frames[1]
             ),
         ])
@@ -5302,7 +5590,7 @@ fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum_on_a_
     assert_eq!((name, toleranced.as_slice()), (&frames[0].to_string(), ["BodyA".to_owned()].as_slice()), "{text}");
     assert!(!datum.is_empty() && datum.iter().all(|(body, surface)| body == "BodyA" && surface == "CYLINDRICAL_SURFACE"), "{datum:?}\n{text}");
     assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64(), pmi["dimensions"].as_u64()), (Some(1), Some(1), Some(2)), "{pmi}");
-    let left_out = format!("∥ frame {} on Top: it names datum A of its own component", frames[1]);
+    let left_out = format!("∥ frame {} on Top (PartB): it names datum A of its own component", frames[1]);
     assert!(pmi["not_written"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().starts_with(&left_out)), "{pmi}");
 }
 
@@ -5577,6 +5865,52 @@ fn step_export_with_pmi_writes_plane_dimensions_on_their_faces_and_edges() {
     assert!(text.contains("LIMITS_AND_FITS('H','hole','7','')"), "{text}");
     assert!(text.contains("DESCRIPTIVE_REPRESENTATION_ITEM('dimensional note','theoretical')"), "{text}");
     assert_eq!((text.matches("PLUS_MINUS_TOLERANCE(").count(), text.matches("TOLERANCE_VALUE(").count()), (1, 0), "{text}");
+}
+
+/// Two corners one above the other are 0 apart sideways. A STEP dimension's length is above 0, and
+/// the writer refuses the whole file for one, so the export and its dry run list the dimension as
+/// left out and the height between the same corners is written.
+#[test]
+fn step_export_with_pmi_leaves_out_a_dimension_of_0() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for (axis, text_at) in [("vertical", [-20, 15]), ("horizontal", [10, 40])] {
+        let corners = [[0, 0, 0], [0, 0, 30]].map(|at| json!({"vertex": at, "body": "Box"}));
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": corners, "type": axis, "text_at": text_at}));
+    }
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-zero-{}.step", std::process::id()));
+    let dry = run(&mut s, "file.export_step", json!({"pmi": true, "dry_run": true}));
+    let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(dry["pmi"], reply["pmi"]);
+    assert_eq!(reply["pmi"]["dimensions"].as_u64(), Some(1), "{reply}");
+    let left_out = reply["pmi"]["not_written"].as_array().unwrap();
+    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    assert_eq!(text.matches("DIMENSIONAL_LOCATION(").count(), 1, "{text}");
+}
+
+/// The same for the dimensions of the part's own sketch: the dry run answers what the export does,
+/// and the 0 the left side runs sideways is left out of both, while the 80 between the sides is written.
+#[test]
+fn a_dry_step_export_lists_a_sketchs_dimensions_as_the_export_does() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let outline = json!({"points": [[0, 0], [80, 0], [80, 50], [0, 50]], "closed": true, "infer": false, "ids": ["bottom", "right", "top", "left"]});
+    run(&mut s, "sketch.line", outline);
+    let within = json!({"plus": 0.1, "minus": 0.1});
+    run(&mut s, "sketch.dimension", json!({"entities": ["bottom"], "value": 80, "tolerance": within}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["left"], "type": "horizontal", "driven": true, "tolerance": within}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 12}));
+    let ids = sketch_dimensions(&s, "Plate");
+    let dry = run(&mut s, "file.export_step", json!({"pmi": true, "dry_run": true}));
+    let (reply, written, _) = pmi_written(&mut s, json!({}));
+    assert_eq!(dry["pmi"], reply);
+    assert_eq!((ids.len(), reply["dimensions"].as_u64(), written.len()), (2, Some(1), 1), "{reply}");
+    let left_out = reply["not_written"].as_array().unwrap();
+    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().starts_with(&format!("dimension {} of sketch Plate: ", ids[1])), "{reply}");
+    assert!(left_out[0].as_str().unwrap().contains("both its ends are on one face"), "{reply}");
 }
 
 /// A distance from the hole's centre (its projected circle's centre point) to the left side edge
