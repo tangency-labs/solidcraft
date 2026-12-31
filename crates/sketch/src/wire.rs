@@ -663,12 +663,18 @@ impl Sketch {
     }
 
     /// [`Sketch::move_drawn_point`] for several points at once: every place is read before any
-    /// point moves, and a place picked more than once moves once, to its first target.
+    /// point moves, and a place picked more than once moves once, to its first target. A 3D
+    /// equation curve's points stay where its formulas place them: picked, they are refused,
+    /// and at the place of a picked point they are left behind.
     pub fn move_drawn_points(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let formulas = self.equation_wires();
         let mut targets: Vec<(WireSpace, Vec3, Vec3)> = Vec::new();
         for (wire, index, to) in moves {
             if !in_range3(*to) {
                 return Err(SketchError::Invalid("3D point out of range".into()));
+            }
+            if formulas.contains(wire.as_str()) {
+                return Err(SketchError::Invalid(format!("`{wire}` is placed by its equation, so it cannot be moved")));
             }
             let w = self.wire_index(wire).ok_or_else(|| SketchError::Unknown(wire.clone()))?;
             let space = self
@@ -688,7 +694,8 @@ impl Sketch {
         // Blends that follow their curves whose points as moved make no curve on their own:
         // they are made again from their curves below, and judged then.
         let mut deferred: Vec<(usize, SketchError)> = Vec::new();
-        for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| !w.fit.is_empty() && w.link.is_none()) {
+        let movable = |w: &Wire| !w.fit.is_empty() && w.link.is_none() && !formulas.contains(w.id.as_str());
+        for (index, w) in self.wires.iter().enumerate().filter(|(_, w)| movable(w)) {
             let mut fit = w.fit.clone();
             let mut changed = false;
             for p in fit.iter_mut() {

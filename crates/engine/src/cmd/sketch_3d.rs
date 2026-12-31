@@ -602,6 +602,7 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
 /// where it was put. Returns how many points moved.
 fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: Vec3, cmd: &str) -> Result<usize> {
     let point = WirePoint { wire: wire.to_string(), index };
+    off_equations(sk, std::iter::once(wire), cmd)?;
     if sk.wire_point_fixed(&point) {
         return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
     }
@@ -1033,6 +1034,15 @@ pub(super) fn off_traces<'a>(doc: &solidcraft_doc::Document, id: u64, mut wires:
     let traces = trace_wires(doc, id);
     match wires.find(|w| traces.contains(w)) {
         Some(w) => Err(bad(cmd, format!("`{w}` is a motion trace's curve, which the motion places: draw a curve on it and constrain that"))),
+        None => Ok(()),
+    }
+}
+
+/// Refused when any of `wires`, whose points are to move, is a 3D equation curve: its formulas
+/// place them again at every solve, as a plane equation curve's.
+fn off_equations<'a>(sk: &solidcraft_sketch::Sketch, mut wires: impl Iterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    match wires.find(|w| sk.is_equation_wire(w)) {
+        Some(w) => Err(bad(cmd, format!("`{w}` is placed by its equation, so it cannot be moved; edit or delete the equation curve"))),
         None => Ok(()),
     }
 }
@@ -1979,6 +1989,7 @@ pub(super) fn carry_exact(w: &mut solidcraft_sketch::Wire, cmd: &str, point: imp
 /// A translation of a selection with a fixed point is refused by name, since no part of a
 /// translation can leave that point where it is.
 pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+    off_equations(sk, moves.iter().map(|(w, _, _)| w.as_str()), cmd)?;
     if sk.drawn_move_is_translation(moves)
         && let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i }))
     {

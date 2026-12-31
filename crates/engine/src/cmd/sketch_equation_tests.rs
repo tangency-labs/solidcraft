@@ -660,6 +660,62 @@ fn a_3d_curve_a_constraint_names_keeps_its_points() {
     );
 }
 
+/// The formulas define a 3D equation curve completely, so a sketch that holds only it is fully
+/// constrained, as one that holds only a plane equation curve is (#45530).
+#[test]
+fn a_3d_curve_from_a_formula_is_fully_constrained_as_a_plane_one_is() {
+    for z in [None, Some("t")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let mut curve = json!({"x": "10*cos(t*1 rad)", "y": "10*sin(t*1 rad)", "start": 0, "end": 3});
+        if let Some(z) = z {
+            curve["z"] = json!(z);
+        }
+        run(&mut s, "sketch.equation_curve", curve);
+        let state = run(&mut s, "sketch.inspect", json!({}));
+        assert_eq!((&state["dof"], &state["fully_constrained"]), (&json!(0), &json!(true)), "z = {z:?}: {state}");
+    }
+}
+
+/// A line drawn before a 3D equation curve and joined to its start goes to where the formulas put
+/// it, and follows them; the curve was pulled to the line (#45530). The curve does not move by
+/// hand: the refusals name its equation.
+#[test]
+fn a_3d_curve_a_line_is_joined_to_stays_on_its_formulas() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [35, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let made = run(&mut s, "sketch.equation_curve", json!({"x": "r * cos(360 * t)", "y": "r * sin(360 * t)", "z": "4 * t", "start": 0, "end": 2}));
+    let id = made["curve"].as_str().unwrap().to_string();
+    let drawn = wire_points(&s, &id);
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": format!("{id}.start")}));
+    let joined = |s: &Session, r: f64| {
+        let (curve, line) = (wire_points(s, &id), wire_points(s, &line));
+        assert!(curve[0].dist(Vec3::new(r, 0.0, 0.0)) < 1e-9 && line[0].dist(curve[0]) < 1e-9, "{:?} {line:?}", curve[0]);
+        assert!(line[1].dist(Vec3::new(35.0, 0.0, 0.0)) < 1e-9, "{line:?}");
+    };
+    joined(&s, 10.0);
+    assert_eq!(wire_points(&s, &id), drawn);
+    let state = run(&mut s, "sketch.inspect", json!({}));
+    assert_eq!(state["dof"], 3, "the line's free end: {state}");
+    for (cmd, params) in [
+        ("sketch.move3d", json!({"wire": id, "index": 0, "to": [15, 0, 0]})),
+        ("sketch.move", json!({"entities": [id], "translate": [5, 0]})),
+        ("sketch.move", json!({"entities": [id], "angle": 90})),
+    ] {
+        let why = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(why.contains(&id) && why.contains("placed by its equation"), "{cmd}: {why}");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    no_trouble(&s);
+    joined(&s, 12.0);
+}
+
 /// A construction point on a 3D equation curve's fit point, named by its index (`curve:index`),
 /// stays at the same place along the curve when a parameter change takes the curve out of its
 /// tolerance (#29376): the curve keeps its points, so the index is still the same value of `t`.

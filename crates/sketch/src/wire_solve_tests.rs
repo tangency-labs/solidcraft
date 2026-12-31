@@ -1928,3 +1928,115 @@ fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
     assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
     assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
 }
+
+/// A 3D equation curve whose formulas placed its points at `at`.
+fn equation_curve(sk: &mut Sketch, at: &[Vec3]) -> String {
+    let equation = crate::EquationCurve {
+        curve: String::new(),
+        x: Some("t".into()),
+        y: "0".into(),
+        z: Some("t".into()),
+        start: "0".into(),
+        end: "1".into(),
+        tolerance: 0.01,
+        variable_unit: crate::VariableUnit::Number,
+        radians_trig: false,
+        units: None,
+        coordinates: crate::Coordinates::Cartesian,
+    };
+    sk.add_equation_wire(at, equation).unwrap()
+}
+
+fn join(sk: &mut Sketch, a: &str, b: &str) -> String {
+    let (a, b) = (sk.wire_point(a).unwrap(), sk.wire_point(b).unwrap());
+    sk.add_wire_constraint(WireConstraintKind::Coincident { a, b }).unwrap()
+}
+
+/// The formulas place every point of a 3D equation curve, so none is a freedom (#45530): alone
+/// it leaves 0, and beside it only the line's 6 count, less the 2 that lying along X takes.
+#[test]
+fn a_3d_equation_curves_points_are_no_freedoms() {
+    let mut sk = Sketch::new();
+    equation_curve(&mut sk, &[v(10.0, 0.0, 0.0), v(0.0, 10.0, 1.0), v(-10.0, 0.0, 2.0)]);
+    assert_eq!(sk.solve_wires(None).dof, 0);
+    let l = line(&mut sk, v(20.0, 0.0, 0.0), v(35.0, 0.0, 0.0));
+    assert_eq!(sk.solve_wires(None).dof, 6);
+    sk.add_wire_constraint(WireConstraintKind::AlongAxis { line: l, axis: Axis::X }).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(rep.dof, 4);
+}
+
+/// A line drawn before a 3D equation curve and joined to its start goes to the curve; the curve
+/// was pulled 10 mm off its formulas to the line (#45530). The line's other end keeps its 3
+/// freedoms.
+#[test]
+fn a_line_joined_to_a_3d_equation_curve_goes_to_the_curve() {
+    let points = [v(10.0, 0.0, 0.0), v(0.0, 10.0, 1.0), v(-10.0, 0.0, 2.0)];
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(20.0, 0.0, 0.0), v(35.0, 0.0, 0.0));
+    let c = equation_curve(&mut sk, &points);
+    join(&mut sk, &format!("{l}.start"), &format!("{c}.start"));
+    let curve = sk.wires[sk.wire_index(&c).unwrap()].clone();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(sk.wires[sk.wire_index(&c).unwrap()], curve, "the curve stays on its formulas");
+    assert_eq!(at(&sk, &format!("{l}.start")), points[0]);
+    assert_eq!(at(&sk, &format!("{l}.end")), v(35.0, 0.0, 0.0));
+    assert_eq!(rep.dof, 3);
+}
+
+/// A point joined to the ends of two 3D equation curves 5 mm apart cannot be at both: both joints
+/// are named, and nothing moves.
+#[test]
+fn a_point_joined_to_two_3d_equation_curves_apart_fails_and_moves_nothing() {
+    let mut sk = Sketch::new();
+    let q = sk.add_drawn_wire_in(&[v(1.0, 1.0, 1.0)], WireSpace::Component).unwrap();
+    let a = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(0.0, 0.0, 10.0)]);
+    let b = equation_curve(&mut sk, &[v(5.0, 0.0, 0.0), v(5.0, 0.0, 10.0)]);
+    let joints = vec![join(&mut sk, &q, &format!("{a}.start")), join(&mut sk, &q, &format!("{b}.start"))];
+    let before = sk.wires.clone();
+    let rep = sk.solve_wires(None);
+    assert!(!rep.ok);
+    assert_eq!(rep.failing, joints);
+    assert_eq!(sk.wires, before);
+}
+
+/// A Fix on a 3D equation curve's point says where it was when it was added. The formulas place
+/// the point: moved 7 mm up by a parameter, it stays there, and the line joined to it follows.
+#[test]
+fn a_fix_on_a_3d_equation_curves_point_follows_the_formulas() {
+    let mut sk = Sketch::new();
+    let c = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0)]);
+    let l = line(&mut sk, v(10.0, 0.0, 0.0), v(20.0, 0.0, 0.0));
+    let end = sk.wire_point(&format!("{c}.end")).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: end, at: v(10.0, 0.0, 0.0), exprs: None }).unwrap();
+    join(&mut sk, &format!("{c}.end"), &format!("{l}.start"));
+    let wi = sk.wire_index(&c).unwrap();
+    sk.place_equation_wire_points(wi, &[v(0.0, 0.0, 7.0), v(10.0, 0.0, 7.0)]).unwrap();
+    let rep = sk.solve_wires(None);
+    assert!(rep.ok, "{rep:?}");
+    assert_eq!(at(&sk, &format!("{c}.end")), v(10.0, 0.0, 7.0));
+    assert_eq!(at(&sk, &format!("{l}.start")), v(10.0, 0.0, 7.0));
+    assert_eq!(rep.dof, 3);
+}
+
+/// A 3D equation curve's points are fixed, and so is a line's end joined to one. A line that only
+/// touches the curve moves away and leaves the curve where it was.
+#[test]
+fn a_3d_equation_curves_points_are_fixed_and_do_not_move() {
+    let mut sk = Sketch::new();
+    let c = equation_curve(&mut sk, &[v(0.0, 0.0, 0.0), v(10.0, 0.0, 5.0)]);
+    let joined = line(&mut sk, v(0.0, 0.0, 0.0), v(0.0, 20.0, 0.0));
+    let touching = line(&mut sk, v(10.0, 0.0, 5.0), v(20.0, 0.0, 5.0));
+    join(&mut sk, &format!("{joined}.start"), &format!("{c}.start"));
+    let fixed = |sk: &Sketch, r: String| sk.wire_point_fixed(&sk.wire_point(&r).unwrap());
+    assert!(fixed(&sk, format!("{c}.start")) && fixed(&sk, format!("{c}.end")) && fixed(&sk, format!("{joined}.start")));
+    assert!(!fixed(&sk, format!("{joined}.end")) && !fixed(&sk, format!("{touching}.start")));
+    let before = sk.clone();
+    assert!(sk.move_drawn_point(&c, 1, v(10.0, 9.0, 5.0)).is_err());
+    assert_eq!(sk, before);
+    assert_eq!(sk.move_drawn_point(&touching, 0, v(10.0, 9.0, 5.0)).unwrap(), 1);
+    assert_eq!(at(&sk, &format!("{touching}.start")), v(10.0, 9.0, 5.0));
+    assert_eq!(at(&sk, &format!("{c}.end")), v(10.0, 0.0, 5.0));
+}

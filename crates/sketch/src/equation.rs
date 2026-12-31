@@ -337,6 +337,17 @@ impl Sketch {
         Ok(())
     }
 
+    /// The 3D curves whose points their formulas place. Those points are fixed, as a plane
+    /// equation curve's are: no constraint or drag moves them (#45530).
+    pub(crate) fn equation_wires(&self) -> std::collections::HashSet<&str> {
+        self.equations.iter().filter(|e| e.is_3d()).map(|e| e.curve.as_str()).collect()
+    }
+
+    /// Whether 3D curve `wire` is one whose points its formulas place.
+    pub fn is_equation_wire(&self, wire: &str) -> bool {
+        self.equation_wires().contains(wire)
+    }
+
     /// Add a 3D equation curve (#12662): a drawn 3D curve through `at` (fit points, as a 3D
     /// spline's), with `equation` kept beside it. Returns the wire's id. The curve closes
     /// smoothly where its last point is its first again, and its coordinates are the sketch's own
