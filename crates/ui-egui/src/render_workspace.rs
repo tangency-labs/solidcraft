@@ -4008,8 +4008,9 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             let same = follows_view == app.viewport.highlight_follows_view();
             app.viewport.hl_key = if same { highlight_key } else { crate::viewport::highlight_key(app) };
         }
-        // Live plugin screens show in the Render preview as in the 3D view.
-        let screens = crate::plugin_screens::gpu_images(app);
+        // Face decals and live plugin screens show in the Render preview as in the 3D view.
+        let mut images = crate::ref_images::decal_gpu_images(app);
+        images.extend(crate::plugin_screens::gpu_images(app));
         let slot = app.render_workspace.slot.clone();
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -4036,7 +4037,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
             clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             cap: [0.0; 4],
-            images: screens,
+            images,
             clouds: Vec::new(),
             analysis: [0.0; 8],
             analysis_colors: [0.0; 44],

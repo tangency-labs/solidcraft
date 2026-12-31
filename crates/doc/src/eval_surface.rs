@@ -911,7 +911,14 @@ pub(super) fn eval(
                     say_distance_notes(&notes, d, &f.name, warning);
                     (out, notes)
                 }
-                Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
+                Some(crate::ExtendTo::Bounds) => {
+                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?;
+                    // Never silent: a face that could not be sewn back to the faces beside it.
+                    for said in notes.iter().filter_map(left_apart) {
+                        super::append_warning(warning, said);
+                    }
+                    (out, notes)
+                }
                 Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
                 Some(crate::ExtendTo::Plane(plane)) => {
                     // A plane given by its place is kept in the sheet's frame; one the design
@@ -5657,6 +5664,25 @@ fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     }
 }
 
+/// What Surface Extend says of a face back on its bounds that is left apart from the faces it
+/// was sewn to ([`kernel::ExtendNote::BoundsLeftApart`], #34039), and why, in the user's terms: a
+/// failure in the kernel's words is for the log. Nothing for another note.
+fn left_apart(n: &kernel::ExtendNote) -> Option<String> {
+    let kernel::ExtendNote::BoundsLeftApart { why } = n else { return None };
+    let why = match why {
+        kernel::BoundsApart::Parted => "no longer meets the faces beside it along the edges they shared",
+        kernel::BoundsApart::LiesAlong => "would lie along an edge of a face it was not sewn to there",
+        kernel::BoundsApart::HeldByACorner => {
+            "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone"
+        }
+        kernel::BoundsApart::NotSewn { why } => {
+            log::debug!("Surface Extend: the face was not sewn back: {why}");
+            "could not be sewn back to the faces beside it"
+        }
+    };
+    Some(format!("the face is back on its bounds but {why}, so it is left apart from the other faces, its edges open"))
+}
+
 /// Adds to `warning` what the notes of the Surface Extend `feature`, extended a distance `d`,
 /// say: each edge met at its side's middle only ([`middle_only`]), and once, however many faces
 /// it was missed on, that the self-crossing check could not be made ([`self_crossing_unchecked`]).
@@ -5937,6 +5963,26 @@ mod tests {
             offsets_cross(&c, "P"),
             "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
         );
+    }
+
+    /// #34039: a face back on its bounds and left apart is said to be, with why; a failure in the
+    /// kernel's words is not shown. Another note is not taken for it.
+    #[test]
+    fn a_face_left_apart_on_its_bounds_says_why() {
+        let said = |why| left_apart(&kernel::ExtendNote::BoundsLeftApart { why });
+        for (why, words) in [
+            (kernel::BoundsApart::Parted, "no longer meets the faces beside it along the edges they shared"),
+            (kernel::BoundsApart::LiesAlong, "would lie along an edge of a face it was not sewn to there"),
+            (
+                kernel::BoundsApart::HeldByACorner,
+                "could not be sewn back to the faces beside it without letting go of a face held to the others by a corner alone",
+            ),
+            (kernel::BoundsApart::NotSewn { why: "SMLib stitch: status 7".into() }, "could not be sewn back to the faces beside it"),
+        ] {
+            let want = format!("the face is back on its bounds but {words}, so it is left apart from the other faces, its edges open");
+            assert_eq!(said(why), Some(want));
+        }
+        assert_eq!(left_apart(&kernel::ExtendNote::TangentFollowsSurface), None);
     }
 
     /// #39926: the places are named to a thousandth of a mm, three at the most.
