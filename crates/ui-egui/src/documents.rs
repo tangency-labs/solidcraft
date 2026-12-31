@@ -2738,7 +2738,7 @@ pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String
     let left = tab_id_mut(app, app.docs.active);
     let kept = left_open(app);
     let level = app.session.param_check;
-    open_tab(app, Session::default())?;
+    open_tab(app, Session::new_design("Untitled"))?;
     crate::prefs::apply_new_design(app);
     app.session.param_check = level;
     Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, held: None })
@@ -3383,7 +3383,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
     if from_assistant && !app.preferences.agent_follow_opened_tabs {
-        open_tab_behind(app, Session::default())?;
+        open_tab_behind(app, Session::new_design("Untitled"))?;
         let at = app.docs.active + 1;
         let app_only = app.docs.app_only_caller;
         let result = {
@@ -3423,7 +3423,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         };
     }
     let before = app.docs.active;
-    open_tab(app, Session::default())?;
+    open_tab(app, Session::new_design("Untitled"))?;
     crate::prefs::apply_new_design(app);
     let at = app.docs.active;
     match app.run(id, params) {
@@ -3610,7 +3610,7 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if left.is_some() {
         room_beside(app)?;
     }
-    let session = Session::opened_validating(doc, None, app.session.validation());
+    let session = Session::opened_from_text(doc, app.session.validation());
     open_tab(app, session)?;
     if left.is_none() {
         close(app, replaced, true);
@@ -3650,7 +3650,7 @@ pub fn new_design(app: &mut SolveApp) {
         app.session.save_extension = None;
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3668,7 +3668,7 @@ pub fn new_tab(app: &mut SolveApp) {
         return;
     }
     app.home.open = false;
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3683,7 +3683,7 @@ pub fn prepare_open(app: &mut SolveApp) {
         crate::prefs::apply_new_design(app);
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -4029,7 +4029,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.tool = None;
         app.bom = None;
         crate::stand_up::clear_offer(app);
-        let mut old = app.session.replace_design_keeping_old(Session::default());
+        let mut old = app.session.replace_design_keeping_old(Session::new_design("Untitled"));
         old.release_for_close();
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
