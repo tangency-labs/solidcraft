@@ -136,12 +136,43 @@ fn a_support_frame_refuses_a_leave_direction_that_crosses_back_at_a_fold() {
     );
 }
 
+/// On z = |x| a direction that runs along the crease on the one side but for rounding, and down the
+/// other side, leaves into that other one.
+#[test]
+fn a_direction_along_a_crease_on_one_side_only_leaves_into_the_other() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let rows = [-1.0_f64, 0.0, 1.0]
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .to_vec();
+    let net = Net::new(
+        rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (sheet, edge) = positive_u_sheet(&mut k, net);
+    let leave = Vec3::new(-1.0, 1.0, 1.0 - 1e-13);
+    let want = Vec3::new(-1.0, 1.0, 1.0).unitize().unwrap();
+    for f in section_frames(&k, &sheet, &[edge], leave, &opts(3)).unwrap() {
+        assert!(near(f.leave, want, 1e-9), "{:?}", f.leave);
+    }
+}
+
 /// A wall over an arc of more than 90° has a knot in its middle, where the middle one of an odd
 /// number of stations stands. Left down and towards the axis, in the arc's plane of symmetry, the
 /// frame there leaves straight down the wall: its part round the wall is rounding, which must not
 /// decide the side of the knot. Every station leaves by the direction's part in the wall's plane
 /// there and bends by the wall's normal curvature, `-sin^2(a) / R`, `sin(a)` that part's share
-/// round the wall.
+/// round the wall, also far from the origin, where the rounding is larger.
 #[test]
 fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
     use solidcore::geom::extent2d::Extent2d;
@@ -152,7 +183,11 @@ fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
     use solidcore::surface::surface::Surface;
     use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
 
-    for radius in [5.0, 12.0, 25.0, 40.0] {
+    let far = Vec3::new(3e4, -7e4, 0.0);
+    for (radius, centre) in [5.0, 12.0, 25.0, 40.0]
+        .into_iter()
+        .flat_map(|r| [(r, Vec3::ZERO), (r, far)])
+    {
         for degrees in (95..=175).step_by(5) {
             let sweep = f64::from(degrees).to_radians();
             // Two rational quadratic arcs of half the sweep each.
@@ -166,7 +201,9 @@ fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
                         (radius, 1.0)
                     };
                     [0.0, 20.0]
-                        .map(|z| CPoint::weighted(Vec3::new(reach * cos, reach * sin, z), w))
+                        .map(|z| {
+                            CPoint::weighted(centre + Vec3::new(reach * cos, reach * sin, z), w)
+                        })
                         .to_vec()
                 })
                 .collect();
@@ -184,20 +221,28 @@ fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
             let trim = Extent2d::from_points(Point2::new(0.0, 0.0), Point2::new(1.0, 1.0));
             face_on(&mut k, &mut sheet, surface, &trim).unwrap();
             let (sin, cos) = det::sin_cos(sweep / 2.0);
-            let foot = pick(&k, &sheet, [radius * cos, radius * sin, 0.0]);
+            let foot = pick(
+                &k,
+                &sheet,
+                [centre.x + radius * cos, centre.y + radius * sin, 0.0],
+            );
             for inward in [0.1, 0.35, 0.6, 1.0, 1.7] {
                 let leave = Vec3::new(-inward * cos, -inward * sin, -1.0);
-                let frames = section_frames(&k, &sheet, &[foot], leave, &opts(33))
-                    .unwrap_or_else(|e| panic!("R{radius}, {degrees}°, inward {inward}: {e}"));
+                let frames =
+                    section_frames(&k, &sheet, &[foot], leave, &opts(33)).unwrap_or_else(|e| {
+                        panic!("R{radius} about {centre:?}, {degrees}°, inward {inward}: {e}")
+                    });
                 let to = leave.unitize().unwrap();
                 for f in &frames {
-                    let out = Vec3::new(f.p.x, f.p.y, 0.0).unitize().unwrap();
+                    let out = Vec3::new(f.p.x - centre.x, f.p.y - centre.y, 0.0)
+                        .unitize()
+                        .unwrap();
                     let round = Vec3::new(-out.y, out.x, 0.0);
                     let want = (to - out * to.dot(out)).unitize().unwrap();
                     let bend = -det::powi(want.dot(round), 2) / radius;
                     assert!(
                         near(f.leave, want, 1e-9) && (f.bend.dot(out) - bend).abs() < 1e-9,
-                        "R{radius}, {degrees}°, inward {inward}: {f:?}, not {want:?}, {bend}"
+                        "R{radius} about {centre:?}, {degrees}°, inward {inward}: {f:?}, not {want:?}, {bend}"
                     );
                 }
             }

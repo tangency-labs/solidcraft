@@ -1851,8 +1851,11 @@ impl Walk {
     }
 }
 
-/// The share of a unit direction across a knot line up to which it runs along that line.
-const ALONG_KNOT: f64 = 1e-12;
+/// The share of a unit direction across a knot line up to which it runs along that line, when the
+/// two spans beside the line each point to the other. The direction, and with it the frame, is the
+/// same on both to within this share, so it bounds what taking either one changes; it is no
+/// estimate of the rounding.
+const ALONG_KNOT: f64 = 1e-9;
 
 #[derive(Clone, Copy, PartialEq)]
 enum SpanSide {
@@ -1882,6 +1885,32 @@ pub fn stop_frame(
     frame_at(k, surf, at.p, leave, SpanSide::Material { along_in_edge })
 }
 
+/// The span beside a knot line that [`frame_at`] has left for the other one: the share of the
+/// direction that ran across the line there.
+#[derive(Clone, Copy, Default)]
+struct LeftSpan(Option<f64>);
+
+impl LeftSpan {
+    /// The side to go on with from `now`, whose span points to the side `to` with the share
+    /// `across` of the direction. It is `to`, but for a span left before: the two spans point to
+    /// each other then, which at a smooth knot is only rounding in their own derivatives, and
+    /// `now` stays where both shares are within [`ALONG_KNOT`]. At a crease one of them is not.
+    fn next(
+        &mut self,
+        now: crate::nurbs::knots::Side,
+        to: crate::nurbs::knots::Side,
+        across: f64,
+    ) -> crate::nurbs::knots::Side {
+        if to == now {
+            return now;
+        }
+        match self.0.replace(across) {
+            Some(before) if before.max(across) <= ALONG_KNOT => now,
+            _ => to,
+        }
+    }
+}
+
 /// The frame at `p` on `surf` leaving along `leave`'s part in the tangent plane
 /// ([`section_frames`]).
 fn frame_at(
@@ -1901,6 +1930,7 @@ fn frame_at(
     // A geometrically smooth knot may change parameter speed. Choose the outgoing span
     // with its own Jacobian, then use that same span for all three derivatives.
     let mut sides = (Side::Left, Side::Left);
+    let mut left = [LeftSpan::default(); 2];
     for _ in 0..4 {
         let d = surf.evaluate(
             k,
@@ -1946,20 +1976,10 @@ fn frame_at(
                 current
             }
         };
-        // How far the unit `w` runs across a knot line, 0 where that is only rounding: its sign
-        // can change with each side's own derivatives, and either span has the frame's shape
-        // then, as they share the surface and its derivatives along the line.
-        let crossing = |d: f64, along: Vec3| {
-            if d.abs() * along.length() <= ALONG_KNOT {
-                0.0
-            } else {
-                d
-            }
-        };
         let target = match span_side {
             SpanSide::Outgoing => (
-                side(crossing(du, su), sides.0),
-                side(crossing(dv, sv), sides.1),
+                left[0].next(sides.0, side(du, sides.0), du.abs() * su.length()),
+                left[1].next(sides.1, side(dv, sides.1), dv.abs() * sv.length()),
             ),
             SpanSide::Material { along_in_edge } => {
                 let (du_in, dv_in) = (-du, -dv);
