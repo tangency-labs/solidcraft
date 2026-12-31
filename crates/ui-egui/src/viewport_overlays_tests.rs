@@ -236,6 +236,41 @@ fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_compan
     assert!((plane(&h).1 - flipped.1).len() < 1e-9);
 }
 
+/// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
+#[test]
+fn section_details_keep_a_saved_section_on_the_plane_it_follows() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"gap","expression":"2 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Datum","offset":"gap","follow":true,"save":"Cut"})).unwrap();
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run("inspect.section", params).unwrap();
+    };
+    let offset = |h: &Harness| h.app.session.doc.saved_sections[0].planes[0].attachment.as_ref().map(|a| a.offset.clone());
+    let height = |h: &Harness| h.app.session.section[0].origin.z;
+    let start = height(&h);
+    edit(&mut h, "hatch", V::Check(false));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "hatch lines");
+    assert!(!h.app.session.section_hatch);
+    assert!((height(&h) - start).abs() < 1e-9);
+    let flip = h.app.session.section[0].normal.z < 0.0;
+    edit(&mut h, "flip", V::Check(!flip));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "flip");
+    assert!((height(&h) - start).abs() < 1e-9);
+    assert_eq!(h.app.session.section[0].normal.z < 0.0, !flip);
+    h.app.run("parameters.change", json!({"name":"gap","expression":"4 mm"})).unwrap();
+    assert!((height(&h) - start).abs() > 1.0, "the typed offset still drives the cut");
+    // A new distance replaces the typed offset; the cut still follows its plane.
+    edit(&mut h, "offset", V::Length { value: 25.0, units: "mm".into(), decimals: 2 });
+    assert!((height(&h) - 25.0).abs() < 1e-9);
+    h.app.run("parameters.change", json!({"name":"station","expression":"13 mm"})).unwrap();
+    assert!((height(&h) - 28.0).abs() < 1e-9, "{}", height(&h));
+}
+
 #[test]
 fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_camera() {
     use crate::ui_kit::{DetailEvent, DetailValue as V};
@@ -3941,6 +3976,42 @@ fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
     h.settle();
     assert!(listed_notes(&mut h)[0].3, "Hide keeps the note, hidden");
     assert!(h.at(&callout).is_err(), "a hidden note has no callout");
+}
+
+/// #36559: Part of the requirements, in Add Note's panel: off for a new note, which is personal;
+/// switched on, the note is added with it; a double-click on the note shows it as it is, and
+/// switching it off makes the note personal again, one undo step each. Typing goes on after a
+/// click on the switch.
+#[test]
+fn the_note_panels_switch_makes_a_note_part_of_the_requirements() {
+    let mut h = notes_block();
+    let flags = |h: &Harness| h.app.session.doc.notes.iter().map(|n| (n.text.clone(), n.requirement)).collect::<Vec<_>>();
+    let switch = json!({"handle": "dialog:note_requirement"});
+    let on = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.requirement,
+        _ => panic!("the note tool is open"),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Personal"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h), [("Personal".to_string(), false)], "off unless switched on");
+
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [30, 20, 10]}}, {"text": "Ream after"}, {"click": switch.clone()}])).unwrap();
+    assert!(on(&h));
+    h.run(&json!([{"text": " plating"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), true));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    let callout = json!({"handle": format!("note:{}", h.app.session.doc.notes[1].id)});
+    h.run(&json!([{"click": callout.clone()}, {"click": callout, "double": true}])).unwrap();
+    assert!(on(&h), "the switch shows what the note is");
+    h.run(&json!([{"click": switch}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), false), "a personal note again, its text as it was");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(flags(&h)[1].1);
 }
 
 /// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
