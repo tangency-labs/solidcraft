@@ -379,6 +379,7 @@ pub mod op_auto;
 pub mod opacity_menu;
 pub mod open_elsewhere;
 pub(crate) mod open_meshing;
+pub use open_meshing::framing as design_still_meshing;
 pub mod operations;
 pub mod panel_runtime;
 mod parameter_hover;

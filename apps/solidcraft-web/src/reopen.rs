@@ -4,13 +4,13 @@
 //! A phone's browser ends a page that needs more memory than it allows and loads it again. A page
 //! that opens a large design from its link then opened it again, and ended again, without end. So
 //! the page notes each link before it opens it, in storage that outlives a reload of the tab, and
-//! takes the note back once the design has stayed on screen a while, or could not be opened. A page
+//! takes the note back once the whole design has stayed on screen a while, or could not be opened. A page
 //! that starts and finds the note for its own link asks first (`linked::Download::start`).
 
 use std::collections::BTreeMap;
 
-/// How long a design must stay shown before its note goes (seconds): its first frames, which put
-/// it on the graphics card, need the most memory.
+/// How long a design must stay shown, once all its parts are meshed, before its note goes
+/// (seconds): the frames that put the last of them on the graphics card need the most memory.
 pub const STAYS: f64 = 5.0;
 
 /// The links being opened in this tab, each with how often it was tried. More than one: frames of

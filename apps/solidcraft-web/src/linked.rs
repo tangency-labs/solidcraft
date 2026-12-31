@@ -26,8 +26,8 @@ pub struct Download {
     link: Option<String>,
     /// The link's design is open.
     shown: bool,
-    /// When a frame first followed the one that showed it (seconds).
-    shown_since: Option<f64>,
+    /// Since when all its parts are drawn (seconds): `None` while they are still being meshed.
+    drawn_since: Option<f64>,
 }
 
 /// This tab's own storage, which outlives a reload. `None` when the browser blocks it: links then
@@ -95,13 +95,16 @@ impl Download {
         self.shown = false;
     }
 
-    /// Take the note back once the design has stayed shown.
-    fn watch_shown(&mut self, ctx: &egui::Context) {
+    /// Take the note back once the design has stayed shown with all its parts: a large one is shown
+    /// early and needs more and more memory while its parts are meshed.
+    fn watch_shown(&mut self, app: &SolveApp, ctx: &egui::Context) {
         if !self.shown {
             return;
         }
         let now = ctx.input(|i| i.time);
-        if reopen::stayed(*self.shown_since.get_or_insert(now), now) {
+        if solidcraft_ui_egui::design_still_meshing(app) {
+            self.drawn_since = None;
+        } else if reopen::stayed(*self.drawn_since.get_or_insert(now), now) {
             self.finish_link();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -140,7 +143,7 @@ impl Download {
 
     pub fn tick(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         self.held_link(app, ctx);
-        self.watch_shown(ctx);
+        self.watch_shown(app, ctx);
         if let Some((name, count)) = self.progress.borrow().as_ref() {
             let mb = format!("{:.1}", *count as f64 / 1_000_000.);
             let label = solidcraft_ui_egui::tr!("web.mesh_download", name = name, mb = &mb);
