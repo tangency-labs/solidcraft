@@ -9154,6 +9154,72 @@ fn bodies_renamed_in_their_feature_keep_their_own_material() {
     assert_eq!(made_of(&s), rows(&[("Pad (2)", 0, "Steel"), ("Pad (2) (2)", 40, "Brass"), ("Pad", 200, "Default")]));
 }
 
+/// #42775: profiles taken out, added or picked in another order leave every body its material, and a new
+/// one has none, whether the edit gives the names again or not. It is one undo step.
+#[test]
+fn bodies_keep_their_material_when_other_profiles_are_picked() {
+    type Want<'a> = &'a [(&'a str, i64, &'a str)];
+    let keep = json!({});
+    let again = json!({"body_name": "Foot"});
+    let edits: [(&[i64], &Value, Want); 10] = [
+        (&[40, 0], &keep, &[("Foot (2)", 40, "Brass"), ("Foot", 0, "Steel")]),
+        (&[40], &keep, &[("Foot (2)", 40, "Brass")]),
+        (&[80, 0, 40], &keep, &[("Foot (3)", 80, "Default"), ("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass")]),
+        (&[0, 40, 80], &keep, &[("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass"), ("Foot (3)", 80, "Default")]),
+        (&[0, 80], &keep, &[("Foot", 0, "Steel"), ("Foot (3)", 80, "Default")]),
+        (&[40, 0], &again, &[("Foot", 40, "Brass"), ("Foot (2)", 0, "Steel")]),
+        (&[40], &again, &[("Foot", 40, "Brass")]),
+        (&[80, 0, 40], &again, &[("Foot", 80, "Default"), ("Foot (2)", 0, "Steel"), ("Foot (3)", 40, "Brass")]),
+        (&[0, 40, 80], &again, &[("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass"), ("Foot (3)", 80, "Default")]),
+        (&[0, 80], &again, &[("Foot", 0, "Steel"), ("Foot (2)", 80, "Default")]),
+    ];
+    for (picks, names, want) in edits {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        let (before, undo) = (made_of(&s), s.undo.len());
+        let reply = edit_feet(&mut s, picks, names.clone());
+        assert_eq!(made_of(&s), rows(want), "{picks:?} {names}");
+        assert!(reply.get("note").is_none(), "{picks:?} {names}: {reply}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(made_of(&reopened), rows(want), "{picks:?} {names} reopened");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(made_of(&s), before, "{picks:?} {names} undone");
+    }
+    // A profile picked again after its body was gone makes a new body, one more in front of a single
+    // body too; and so do the names the design counts.
+    for (named, first, second, third) in [(json!({"body_name": "Foot"}), "Foot", "Foot (2)", "Foot (3)"), (json!({}), "Body1", "Body2", "Body3")] {
+        let mut s = feet(&[0, 40], named);
+        run(&mut s, "material.assign", json!({"bodies": [first], "material": "Steel"}));
+        edit_feet(&mut s, &[40], json!({}));
+        edit_feet(&mut s, &[0, 40], json!({}));
+        assert_eq!(made_of(&s), rows(&[(third, 0, "Default"), (second, 40, "Default")]));
+    }
+    // Taking every profile of the sketch and then some of them tells the bodies apart as well.
+    let mut s = feet(&[0, 40, 80], json!({"body_name": "Foot", "profiles": Value::Null}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot (3)"], "material": "Brass"}));
+    edit_feet(&mut s, &[80], json!({}));
+    assert_eq!(made_of(&s), rows(&[("Foot (3)", 80, "Brass")]));
+}
+
+/// #42775: a later step goes on acting on the body it named, and fails when that body's profile is taken out.
+#[test]
+fn later_steps_stay_on_their_body_when_other_profiles_are_picked() {
+    let moved = |names: &Value, picks: &[i64]| {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        let step = run(&mut s, "solid.move", json!({"bodies": ["Foot"], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
+        edit_feet(&mut s, picks, names.clone());
+        let at: Vec<_> = placed(&s).into_iter().map(|(low, ..)| (low[0], low[2])).collect();
+        (at, s.model.result(step).unwrap().error.is_some())
+    };
+    for names in [json!({}), json!({"body_name": "Foot"})] {
+        assert_eq!(moved(&names, &[40, 0]), (vec![(0, 50), (40, 0)], false), "{names}");
+        assert_eq!(moved(&names, &[80, 0, 40]), (vec![(0, 50), (40, 0), (80, 0)], false), "{names}");
+    }
+    assert_eq!(moved(&json!({}), &[40]), (vec![(40, 0)], true));
+}
+
 /// #42755: where an edit doesn't tell which body is which, none takes another's material, and the
 /// reply names the bodies left out.
 #[test]

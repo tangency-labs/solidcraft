@@ -6468,14 +6468,17 @@ fn rename_the_bodies_first(s: &mut Session, p: &Value) -> Result<Vec<String>> {
         }
     }
     let made = made_bodies_of(s, id);
-    let several = made.len() > 1 || matches!(f.kind, FeatureKind::Pattern { .. });
+    // Profiles picked again may be others, or in another order, under the names it had (#42775).
+    let picks = params.get("profiles").and_then(Value::as_array).map_or(0, Vec::len);
+    let repicked = made.len().max(picks) > 1 && picks > 0 && !f.kind.profile_sels().is_empty();
+    let several = made.len() > 1 || repicked || matches!(f.kind, FeatureKind::Pattern { .. });
     let renames = match (&f.kind, params.as_object()) {
         (FeatureKind::FrameMember { names, .. }, Some(params)) => {
             params.get("names").is_some_and(|given| *given != json!(names))
                 || super::browser::member_pins(s, id)
                     .is_some_and(|pins| pins.keys().any(|line| member_group_name(&f.kind, line) != given_group_name(params, line)))
         }
-        _ if several => Feature::requests(&asked) != f.requested_body_names,
+        _ if several => repicked || Feature::requests(&asked) != f.requested_body_names,
         _ => true,
     };
     if made.is_empty() || !renames {
@@ -6517,13 +6520,20 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
     if redefine(&mut edited, p).is_err() {
         return Vec::new();
     }
-    let found = same_bodies(s, &edited, id).unwrap_or_default();
+    let found = same_bodies(s, &edited, id);
+    // Profiles tell which bodies are new and which are gone; a new one that takes the name of one that is
+    // gone starts without what was set on that one (#42775).
+    let told = found.is_some() && s.doc.feature(id).is_some_and(|f| !f.kind.profile_sels().is_empty());
+    let found = found.unwrap_or_default();
     let now = made_bodies_of(&edited, id);
-    let unknown = now.iter().any(|n| !found.iter().any(|(_, new)| new == n));
+    let is_new = |n: &String| !found.iter().any(|(_, new)| new == n);
+    let unknown = !told && now.iter().any(is_new);
     let not_found = made.iter().filter(|n| !found.iter().any(|(old, _)| old == *n)).cloned();
     // The bodies the edit takes away give up their names, and what is kept under them.
     let (mut left, gone): (Vec<String>, std::collections::BTreeSet<String>) =
         if unknown { (not_found.collect(), Default::default()) } else { (Vec::new(), not_found.collect()) };
+    let taken = now.iter().filter(|n| is_new(n) && gone.contains(*n) && !a_later_body_has(s, id, n)).cloned().collect();
+    super::browser::forget_gone_bodies(s, &taken);
     let mut pairs: Vec<(String, String)> = found.into_iter().filter(|(old, new)| old != new).collect();
     // A body goes by its name through the later features, also to one that takes it away. So neither
     // name may be another body's there; the new one may be that of a body which takes another here.
@@ -6548,7 +6558,7 @@ fn rename_as_the_edit_does(s: &mut Session, p: &Value, id: u64, made: &[String])
 
 /// Which body of feature `id` in `s` is which in `edited`, by name. A frame's members are the same
 /// along the same line. The bodies of profiles are the same in order while the profiles are, and else
-/// where each is one profile's, picked by the same curves. Others are the same in order when the edit
+/// where each is one profile's, by the profile. Others are the same in order when the edit
 /// changed names alone. A single body stays the same one.
 fn same_bodies(s: &Session, edited: &Session, id: u64) -> Option<Vec<(String, String)>> {
     let (was, now) = (&s.doc.feature(id)?.kind, &edited.doc.feature(id)?.kind);
@@ -6561,20 +6571,88 @@ fn same_bodies(s: &Session, edited: &Session, id: u64) -> Option<Vec<(String, St
     if old.len() == new.len() && (old.len() == 1 || was == now || !before.is_empty() && before == after) {
         return Some(old.into_iter().zip(new).collect());
     }
-    let ([(sketch, before)], [(same, after)]) = (before.as_slice(), after.as_slice()) else { return None };
-    let (before, after) = (each_pick(before)?, each_pick(after)?);
-    (sketch == same && before.len() == old.len() && after.len() == new.len()).then(|| {
-        let now = |pick: &std::collections::BTreeSet<&str>| new.get(after.iter().position(|p| p == pick)?).cloned();
+    let (before, after) = picked_profiles(&edited.model.state(), was, now)?;
+    (before.len() == old.len() && after.len() == new.len()).then(|| {
+        let now = |pick: &usize| new.get(after.iter().position(|p| p == pick)?).cloned();
         old.into_iter().zip(&before).filter_map(|(name, pick)| Some((name, now(pick)?))).collect()
     })
 }
 
-/// The curves around each profile of a pick by curves; `None` for another pick, and when two have the same.
-fn each_pick(sel: &solidcraft_doc::ProfileSel) -> Option<Vec<std::collections::BTreeSet<&str>>> {
-    let solidcraft_doc::ProfileSel::Curves { loops, .. } = sel else { return None };
-    let picks: Vec<std::collections::BTreeSet<&str>> = loops.iter().map(|curves| curves.iter().map(String::as_str).collect()).collect();
-    let different = picks.iter().collect::<std::collections::BTreeSet<_>>().len() == picks.len();
-    different.then_some(picks)
+/// The profiles `was` and `now` take of one sketch, as the sketch in `state` numbers them, each in the
+/// order picked. `None` for profiles of another sketch or of several, and where a pick can't be told.
+fn picked_profiles(state: &solidcraft_doc::ModelState, was: &FeatureKind, now: &FeatureKind) -> Option<(Vec<usize>, Vec<usize>)> {
+    let (before, after) = (was.profile_sels(), now.profile_sels());
+    let ([(sketch, before)], [(same, after)]) = (before.as_slice(), after.as_slice()) else { return None };
+    let solved = state.sketch(*sketch).filter(|_| sketch == same)?;
+    let each = |sel: &solidcraft_doc::ProfileSel| {
+        let picks = solidcraft_doc::profile_selection_indices(solved, sel).ok()?;
+        let different = picks.iter().collect::<std::collections::BTreeSet<_>>().len() == picks.len();
+        different.then_some(picks)
+    };
+    Some((each(before)?, each(after)?))
+}
+
+/// What an edit that gives no names does to the names of a feature's bodies.
+enum NamesByProfile {
+    /// Each body keeps the place its name is stored at.
+    Stay,
+    /// The names and the requested ones in the new order, and the names of the bodies that are gone.
+    Move { names: Vec<String>, requests: Vec<String>, gone: Vec<String> },
+    /// The edit doesn't tell which of these bodies became which.
+    Unknown(Vec<String>),
+}
+
+/// The names of `old`'s bodies after an edit to `new` that picks other profiles, or the same in another
+/// order, and gives no names (#42775). Names are stored in the order of the profiles, so each goes along
+/// with its profile: what goes by the name (material, colour, later steps) stays with the body. A
+/// profile picked anew gets a name no body has or had. `built` is how many bodies the edit makes, and
+/// `before` the model it is made in.
+fn names_by_profile(s: &Session, before: &solidcraft_doc::ModelState, old: &Feature, new: &Feature, built: usize) -> NamesByProfile {
+    if old.keep_removed || new.keep_removed || old.kind.profile_sels() == new.kind.profile_sels() {
+        return NamesByProfile::Stay;
+    }
+    // Where the history is rolled back to before the feature it has made none: its stored names tell.
+    let made = made_bodies_of(s, old.id);
+    let picked = picked_profiles(before, &old.kind, &new.kind).filter(|(was, now)| {
+        let stored = old.body_names.get(..was.len()).is_some_and(|names| names.iter().all(|n| !n.trim().is_empty()));
+        stored && now.len() == built && (made.is_empty() || made.len() == was.len())
+    });
+    let Some((was, now)) = picked else {
+        return if made.len() > 1 { NamesByProfile::Unknown(made) } else { NamesByProfile::Stay };
+    };
+    let places: Vec<Option<usize>> = now.iter().map(|profile| was.iter().position(|p| p == profile)).collect();
+    // One body stays the same one when its profile is picked anew.
+    let one = was.len() == 1 && places.iter().all(Option::is_none);
+    if one || places.iter().take(was.len()).enumerate().all(|(at, place)| *place == Some(at)) {
+        return NamesByProfile::Stay;
+    }
+    let mut taken = super::clipboard::body_names_from(s, 0);
+    taken.extend(s.doc.reserved_body_names.iter().cloned());
+    taken.extend(s.doc.recorded_body_names().into_iter().map(str::to_string));
+    taken.extend(before.bodies.iter().chain(&s.model.state().bodies).map(|b| b.name.clone()));
+    let first = old.body_names.first().map(|n| n.trim()).unwrap_or_default();
+    let base = solidcraft_doc::disambiguated_body_name_base(first).unwrap_or(first);
+    let mut fresh = || {
+        let name = if solidcraft_doc::is_counted_body_name(base) {
+            (1..=taken.len().saturating_add(1)).map(|n| format!("Body{n}")).find(|n| !taken.contains(n)).unwrap_or_default()
+        } else {
+            solidcraft_doc::copy_name(base, |n| taken.contains(n))
+        };
+        taken.insert(name.clone());
+        name
+    };
+    let names = places.iter().map(|place| place.and_then(|at| old.body_names.get(at)).cloned().unwrap_or_else(&mut fresh)).collect();
+    let asked: Vec<String> = places.iter().map(|place| place.and_then(|at| old.requested_body_names.get(at)).cloned().unwrap_or_default()).collect();
+    let gone = old.body_names.iter().take(was.len()).enumerate().filter(|(at, _)| !places.contains(&Some(*at))).map(|(_, n)| n.clone());
+    NamesByProfile::Move { names, requests: Feature::requests(&asked), gone: gone.collect() }
+}
+
+/// Said of bodies an edit doesn't tell apart: what goes by their names stays with the names.
+fn stays_with_the_names(left: &[String]) -> String {
+    let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    format!(
+        "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, or another body has one of its names"
+    )
 }
 
 /// The copies of a pattern of components edited by the placements picked (#34928), listing by
@@ -6661,10 +6739,7 @@ fn redefine_keeping_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let done = rename_the_bodies_first(s, p).and_then(|left| Ok((left, redefine(s, p)?)));
     let (left, mut reply) = done.inspect_err(|_| s.selection = selection)?;
     if !left.is_empty() {
-        let names = left.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-        let left = format!(
-            "what was set on {names} (material, colour) and what names them stay with those names: the edit doesn't tell which body each became, or another body has one of its names"
-        );
+        let left = stays_with_the_names(&left);
         let note = reply.get("note").and_then(Value::as_str).map_or_else(|| left.clone(), |note| format!("{note}. {left}"));
         reply["note"] = json!(note);
     }
@@ -7529,6 +7604,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    let built = made_bodies_of(&trial, made).len();
     // A support edit keeps the local frame unless the caller explicitly replaces or clears it.
     if params.get("attachment").is_none()
         && let (
@@ -7912,6 +7988,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         std::collections::HashMap::new()
     };
     let names_given = params.get("body_name").is_some() || params.get("body_names").is_some();
+    let by_profile = if names_given { NamesByProfile::Stay } else { names_by_profile(s, &model_before, &old, &new, built) };
+    if let NamesByProfile::Move { gone, .. } = &by_profile {
+        // Kept back as a renamed body's is (#4957): no later body starts with what was set on it.
+        trial.doc_mut().reserved_body_names.extend(gone.iter().cloned());
+    }
     // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
     let keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
@@ -7935,6 +8016,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
+        }
+        if let NamesByProfile::Move { names, requests, .. } = &by_profile {
+            slot.body_names.clone_from(names);
+            slot.requested_body_names.clone_from(requests);
         }
         if !old.kind.same_frame_inputs(&new.kind) {
             slot.profile_frame =
@@ -8211,7 +8296,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
     let resized = resized.then(|| saved_radii_dropped_note(&name));
     let moved = moved_onto_its_rails(s, id, on_its_rails);
-    let note = [unbuilt, resized, moved, table].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
+    let untold = if let NamesByProfile::Unknown(left) = &by_profile { Some(stays_with_the_names(left)) } else { None };
+    let note = [unbuilt, resized, moved, table, untold].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,
