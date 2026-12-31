@@ -1317,6 +1317,35 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #40202: a planar face is the mirror plane under the strict parameter check too, as the command
+    /// takes it, in `timeline.redefine` as well, and the published schema lists it. The face is the
+    /// side at x = 0 of a box beside the cap, so the match is the one in YZ.
+    #[test]
+    fn a_match_takes_a_face_as_its_mirror_plane_under_the_strict_check() {
+        let area = |s: &mut Session| run(s, "model.faces", json!({"body": "Cap"}))["faces"][0]["area"].as_f64().unwrap();
+        let given = |plane: Value| json!({"body": "Cap", "edges": [[0, 15, 20]], "order": "mirror", "plane": plane});
+        let mut home = flat_cap(0.0);
+        run(&mut home, "surface.match", given(json!("YZ")));
+        let want = area(&mut home);
+
+        let mut s = flat_cap(0.0);
+        run(&mut s, "solid.box", json!({"corner": [-5, 0, 100], "length": 5, "width": 30, "height": 10, "body_name": "Stop"}));
+        s.param_check = crate::schema::ParamCheck::Strict;
+        let face = || given(json!({"face": [0, 15, 105]}));
+        run(&mut s, "surface.match", face());
+        assert!((area(&mut s) - want).abs() < 1e-9 * want, "{} for {want}", area(&mut s));
+        let id = s.doc.features.last().unwrap().id;
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.match", "params": given(json!("YZ"))}));
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "surface.match", "params": face()}));
+        assert!((area(&mut s) - want).abs() < 1e-9 * want, "redefined: {} for {want}", area(&mut s));
+        assert!(matches!(s.doc.feature(id).unwrap().kind.mirror_planes()[..], [solidcraft_doc::PlaneRef::Face { .. }]));
+        assert!(s.execute("surface.match", &given(json!({"face": "no point"}))).is_err());
+
+        let schema = COMMANDS[0].contract.unwrap().input_schema().to_value();
+        assert!(schema["properties"]["plane"].to_string().contains("/PlaneOrFace"), "{}", schema["properties"]["plane"]);
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #40202, #36313: the mirror plane lies on the sheet, also where the target is in a component
     /// moved another way.
     #[test]

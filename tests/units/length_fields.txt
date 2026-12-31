@@ -2131,11 +2131,12 @@ surface.loft .sections[].edges[] Point3
 surface.loft .sections[].profiles<Profiles>[].point Point2
 surface.match .edges[] Point3
 surface.match .faces[] Point3
-surface.match .plane<Plane>.origin PointExpr3
-surface.match .plane<Plane>.origin<PointExpr3>.x LengthExpr
-surface.match .plane<Plane>.origin<PointExpr3>.y LengthExpr
-surface.match .plane<Plane>.origin<PointExpr3>.z LengthExpr
-surface.match .plane<Plane>.origin<PointExpr3>[] LengthExpr
+surface.match .plane<PlaneOrFace>.face Point3
+surface.match .plane<PlaneOrFace><Plane>.origin PointExpr3
+surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.x LengthExpr
+surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.y LengthExpr
+surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>.z LengthExpr
+surface.match .plane<PlaneOrFace><Plane>.origin<PointExpr3>[] LengthExpr
 surface.midsurface .exclude[] Point3
 surface.midsurface .max_thickness LengthExpr
 surface.midsurface .min_thickness LengthExpr

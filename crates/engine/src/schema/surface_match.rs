@@ -12,7 +12,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::check::whole;
 use super::surface_mirror::is_mirror;
-use super::types::{PlaneParam, Point3, StringList, present};
+use super::types::{PlaneOrFace, Point3, StringList, present};
 use crate::params;
 
 /// Rebuild one face of a surface body so that its boundary nearest a picked edge chain of another
@@ -38,10 +38,10 @@ pub struct MatchSurfaceParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "MatchOrder")]
     pub order: Option<MatchOrder>,
-    /// With `order` mirror: the mirror plane. Left out, it is found from the picked edges, which
-    /// must then not be straight.
+    /// With `order` mirror: the mirror plane, or a planar face in it. Left out, it is found from the
+    /// picked edges, which must then not be straight.
     #[serde(default)]
-    pub plane: Option<PlaneParam>,
+    pub plane: Option<PlaneOrFace>,
     /// Whether the body's other faces stay, joined to the rebuilt one. Default: true;
     /// `timeline.redefine` without it keeps what the match has. False leaves the rebuilt face alone in
     /// the body, and of several faces on one surface rebuilds the first, not the picked one, as
