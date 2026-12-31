@@ -13,23 +13,35 @@ pub(crate) fn fold(text: &str) -> String {
         return text.to_ascii_lowercase();
     }
     let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
+    // Whether a mark that follows sits on a Latin or Greek letter.
+    let mut accented = false;
+    // Composed first, so that a letter typed as two code points is the same letter.
+    for c in text.chars().flat_map(char::to_lowercase).nfc() {
         match c {
-            // Letters with no accent to take off, typed as these on an English keyboard.
-            'ı' => out.push('i'),
-            'ł' => out.push('l'),
-            'ø' => out.push('o'),
-            'đ' => out.push('d'),
-            'ß' => out.push_str("ss"),
-            'œ' => out.push_str("oe"),
-            'æ' => out.push_str("ae"),
-            'ё' => out.push('е'),
-            'ς' => out.push('σ'),
-            // Latin, Greek and the combining accents themselves.
-            '\u{80}'..='\u{3ff}' | '\u{1e00}'..='\u{1fff}' => {
-                out.extend(std::iter::once(c).nfd().filter(|d| !matches!(d, '\u{300}'..='\u{36f}')));
+            '\u{300}'..='\u{36f}' if accented => {}
+            // Latin and Greek.
+            '\0'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1fff}' => {
+                accented = c.is_alphabetic();
+                for d in std::iter::once(c).nfd().filter(|d| !matches!(d, '\u{300}'..='\u{36f}')) {
+                    match d {
+                        // Letters with no accent to take off, typed like this on an English keyboard.
+                        'ı' => out.push('i'),
+                        'ł' => out.push('l'),
+                        'ø' => out.push('o'),
+                        'đ' => out.push('d'),
+                        'ß' => out.push_str("ss"),
+                        'œ' => out.push_str("oe"),
+                        'æ' => out.push_str("ae"),
+                        'ς' => out.push('σ'),
+                        d => out.push(d),
+                    }
+                }
             }
-            c => out.push(c),
+            c => {
+                accented = false;
+                // Russian is commonly typed with е for ё.
+                out.push(if c == 'ё' { 'е' } else { c });
+            }
         }
     }
     out

@@ -1472,12 +1472,16 @@ mod tests {
             ("wcisnij", "Wciśnij"),
             ("zaokraglenie", "Zaokrąglenie"),
             ("εξωθηση", "Εξώθηση"),
+            ("sor", "Sǿr"),
+            ("cara", "C\u{30c}a\u{301}ra"),
+            ("и\u{306}", "й"),
         ] {
             assert!(command_score(query, label) >= 600, "{query}: {label}");
         }
         // Marks that make another letter still count.
         assert_eq!(command_score("か", "が"), 0);
         assert_eq!(command_score("и", "й"), 0);
+        assert_eq!(command_score("и\u{306}", "и"), 0);
         assert_eq!(closest("xyzzy nothing", &BTreeSet::new()), None);
         assert_eq!(closest("fliet", &BTreeSet::new()), Some("Fillet"));
     }
