@@ -209,29 +209,38 @@ fn a_name_in_the_older_form_finds_the_blend_of_a_side_split_since() {
     assert_eq!(matches(&names, 0, "F5:blend:F2:+x|F2:+z"), None);
 }
 
-/// The same where the edge's first side was a piece already when the name was saved, and is the same
-/// piece still (`F5:blend(F2:+x#[F6:-y]|F2:+z)`): only the second side was split since (#45384).
+/// A blend saved before a side of its edge was in pieces is found as the one blend beside a piece of
+/// that side, whichever side it is and however deep it is in the name (#45384). A name that fits a blend
+/// on each piece finds both, so its caller takes neither.
 #[test]
-fn a_blend_beside_the_same_piece_is_found_when_its_other_side_is_split_since() {
+fn a_blend_is_found_once_either_side_of_its_edge_is_in_pieces() {
     let saved = "F5:blend(F2:+x#[F6:-y]|F2:+z)";
     let faces = [
         "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
         "F5:blend(F2:+x#[F6:+y]|F2:+z#[F7:-y])",
-        "F5:blend(F2:+x|F2:+z#[F7:-y])",
         "F5:blend(F2:+x#[F6:-y]|F2:-z#[F7:-y])",
         "F8:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])",
         "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1",
+        "F5:blend(F2:+x#[F6:-y]|F2:+z#[F7:-y])@F9.1#[F2:-x]",
+        "F5:blend(F2:-y#[F7:-y]|F2:+z#[F6:-y])",
+        "F9:blend(F5:blend(F2:-y#[F7:-y]|F2:+z)|F2:-x)",
+        "F5:blend(F2:+y#[F6:-x]|F2:-x)",
+        "F5:blend(F2:+y#[F6:+x]|F2:-x)",
     ];
     let names = qualify(named(&faces), &[]);
-    assert_eq!(matches(&names, 0, saved), Some(Match::Piece));
-    // Beside another piece of the first side, beside the whole of it, of another edge, by another
-    // feature, and on a copy: not that face.
-    for (face, name) in faces.iter().enumerate().skip(1) {
-        assert_eq!(matches(&names, face, saved), None, "{name}");
+    let found = |saved: &str| crate::split_since::blends(&names, &crate::persistent_name::FaceName::parse(saved).unwrap());
+    // Not beside another piece of the first side, nor of another edge or feature, nor on a copy.
+    assert_eq!(found(saved), [0], "the second side is in pieces since");
+    assert_eq!(found("F5:blend(F2:+x#[F6:-y]|F2:+z)@F9.1"), [4, 5], "on the copy alone");
+    assert_eq!(found("F5:blend(F2:-y|F2:+z#[F6:-y])"), [6], "the first side is");
+    assert_eq!(found("F5:blend:F2:-y|F2:+z#[F6:-y]"), Vec::<usize>::new(), "the older form's qualifier is the blend's own");
+    assert_eq!(found("F9:blend(F5:blend(F2:-y|F2:+z)|F2:-x)"), [7], "a side of the blend it stands beside is");
+    assert_eq!(found("F5:blend(F2:+y|F2:-x)"), [8, 9], "a blend on each piece");
+    for other in ["F2:+x", "F5:blend(F2:+x#[F6:-x]|F2:+z)", "F5:blend(F2:+z|F2:+x#[F6:-y])", "F5:blend:0", "?"] {
+        assert_eq!(found(other), Vec::<usize>::new(), "{other}");
     }
-    // The face index answers as the comparison does.
-    let lookup = crate::name_lookup::FaceNameLookup::new(&names);
-    assert_eq!(lookup.matching_faces(saved, names.faces.len()), [0]);
+    // The comparison every body is asked with first still says no: a copy with the very face is found.
+    assert_eq!(matches(&names, 0, saved), None);
 }
 
 /// A shell's inner wall over a piece of a face that an earlier feature split names that piece inside

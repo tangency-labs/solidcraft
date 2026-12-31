@@ -22747,7 +22747,8 @@ fn blend_bodies(
             let Some(name) = trusted_edge_name(f, i, p) else {
                 return Err(lost_blend_edge(doc, stored.as_str()));
             };
-            if let Some(ti) = named_body(st, name, p, &names) {
+            let since = || crate::split_since::edge(st.bodies.iter().enumerate(), name, p).map(|(ti, _)| ti);
+            if let Some(ti) = named_body(st, name, p, &names).or_else(since) {
                 out.push(BlendPickTarget::Body(ti));
             } else {
                 let makers = suppressed_edge_makers(doc, f, name);
@@ -22925,6 +22926,12 @@ pub(crate) fn blend_edges_on(
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
+                }
+                // The edge is there, beside a blend named after the pieces of its sides since (#45384).
+                if let Some((_, hit)) = named.and_then(|n| crate::split_since::edge(std::iter::once((0, mb)), n, p)) {
+                    out.push((i, off_the_ends(mb, hit.edge, hit.point)));
+                    notes.extend(hit.note(stored));
                     continue;
                 }
                 if collect_lost {

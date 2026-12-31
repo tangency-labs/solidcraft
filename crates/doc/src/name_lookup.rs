@@ -2969,7 +2969,8 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| numbered_rib_face(st, name, p, false))
             .or_else(|| only_face_of_numbered_feature(st, name, p))
             .or_else(|| recover_positional_face(st, name, p))
-            .or_else(|| face_of_combine(st, name, p)),
+            .or_else(|| face_of_combine(st, name, p))
+            .or_else(|| crate::split_since::face(st, name, p)),
         Err(Miss::Several) => None,
     }
 }
@@ -5126,8 +5127,8 @@ pub(crate) struct FaceNameLookup<'a> {
     /// Faces indexed by `(strip_piece(current_core), instance_suffix)` of `written_now(face)`,
     /// in ascending face order; a piece of a copy's face split since also by [`split_copy`].
     by_core_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
-    /// Faces indexed by `(blend_beside_whole(current_core), instance_suffix)`: blends by the name
-    /// they had before their edge's second side was split, in ascending face order.
+    /// Faces indexed by `(blend_stem(current_core), instance_suffix)` when the blend's first
+    /// side is unqualified, in ascending face order.
     by_blend_stem: HashMap<OwnedStemKey<'a>, Vec<usize>>,
     /// Faces indexed by `(inner_stem(strip_piece(current_core)), instance_suffix)`: a shell's inner
     /// walls over a piece of a face, and their pieces, by the wall over the whole face.
@@ -5177,7 +5178,8 @@ impl<'a> FaceNameLookup<'a> {
                         push_unique(by_core_stem.entry(OwnedStemKey(Cow::Borrowed(root), Cow::Borrowed(copy))).or_default(), i);
                     }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
-                        && let Some(bs) = naming::blend_beside_whole(current_core)
+                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
+                        && let Some(bs) = naming::blend_stem(current_core)
                     {
                         push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Borrowed(here))).or_default(), i);
                     }
@@ -5193,7 +5195,8 @@ impl<'a> FaceNameLookup<'a> {
                         push_unique(by_core_stem.entry(OwnedStemKey(Cow::Owned(root.to_string()), Cow::Owned(copy.to_string()))).or_default(), i);
                     }
                     if (current_core.contains(":blend(") || current_core.contains(":blend:"))
-                        && let Some(bs) = naming::blend_beside_whole(current_core)
+                        && naming::blend_sides(current_core).is_some_and(|(a, _)| strip_piece(a) == a)
+                        && let Some(bs) = naming::blend_stem(current_core)
                     {
                         push_unique(by_blend_stem.entry(OwnedStemKey(Cow::Owned(bs), Cow::Owned(here.to_string()))).or_default(), i);
                     }
