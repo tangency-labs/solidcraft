@@ -197,6 +197,18 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.own_grants",
+            reason: "tells a running plugin what the user approved for it, and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "plugin.undo_own",
+            reason: "a running plugin asks for its own last step to be undone",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "tolerance.study.simulate",
             reason: "draws samples of a study a program gives it, and changes nothing",
         })
