@@ -1495,6 +1495,7 @@ fn weld_symbol_settings_change_painted_geometry_or_labels() {
 /// A weld whose symbol standard this version does not know: no symbol is drawn, the panel says why and keeps the name.
 #[test]
 fn an_unknown_symbol_standard_is_named_in_the_panel() {
+    crate::i18n::install();
     let mut state = WeldPanelState { symbol_standard: "gost_9_999_2031".into(), ..WeldPanelState::default() };
     assert!(symbol::drawn(&state).is_err());
     assert!(symbol::told(&state).is_some_and(|told| told.contains("gost_9_999_2031")));
@@ -1533,6 +1534,7 @@ fn weld_standards_use_the_decided_identification_position_and_keep_the_arrow() {
 /// without letters, which is told, and goes with a type that takes no contour.
 #[test]
 fn a_finishing_is_offered_by_a_contour_where_the_standard_has_letters() {
+    crate::i18n::install();
     let mut state = WeldPanelState { face: Face::Concave, finishing: "chipping".into(), ..WeldPanelState::default() };
     for (name, offered) in [("iso2553_2019_a", 0), ("iso2553_2019_b", 0), ("aws_a2_4_2020", 0), ("jis_z_3021_2016", 4)] {
         state.symbol_standard = name.into();

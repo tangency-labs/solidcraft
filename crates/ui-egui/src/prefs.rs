@@ -16894,7 +16894,7 @@ mod ambient_occlusion_tests {
 }
 
 /// Manual edits are preserved and shown as Custom rather than claiming to match a preset. The looks of weld beads
-/// a preset also sets do not count: the defaults are Performance's settings with both looks on.
+/// a preset also sets do not count.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
         (true, "normal", 1.0, _) => "default",
@@ -17245,7 +17245,7 @@ mod graphics_preset_tests {
             let p = &h.app.preferences;
             (graphics_preset(p), p.weld_section_lines, p.process_textures)
         };
-        assert_eq!(shown(&h), ("performance", true, true), "the defaults keep both looks");
+        assert_eq!(shown(&h), ("default", true, true), "the defaults keep both looks");
         for (preset, on) in [("performance", false), ("quality", true), ("performance", false)] {
             h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":preset}}));
             assert_eq!(shown(&h), (preset, on, on));

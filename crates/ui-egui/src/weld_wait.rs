@@ -155,7 +155,7 @@ pub(crate) fn ok_held(d: &Dialog) -> bool {
 /// computed or held.)
 pub(crate) fn delete_asked(app: &SolveApp) -> bool {
     let asks = |d: &Dialog| matches!(d.kind, Kind::ConfirmDelete { .. }) && !ok_held(d) && app.applying.is_none();
-    app.menu.confirm.is_some() || app.dialog.as_ref().is_some_and(asks)
+    app.menu.confirm.as_ref().is_some_and(|asked| asked.session == app.session.uid) || app.dialog.as_ref().is_some_and(asks)
 }
 
 /// Whether the design shown lacks something the user asked for already: the one rule for every save and close. A save

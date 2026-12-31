@@ -1058,9 +1058,8 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
-    // Nor may a Delete asked in the old design run here, where its numbers name other features; the other cards of the
-    // menus are about the old design as well.
-    app.menu.confirm = None;
+    // The other cards of the menus are about the old design as well. (A Delete asked there keeps its card: it knows its
+    // design, and waits until that is shown again.)
     app.menu.link_copies = None;
     app.menu.joint_move_warning = None;
     crate::open_meshing::resume_if_cold(app, false);

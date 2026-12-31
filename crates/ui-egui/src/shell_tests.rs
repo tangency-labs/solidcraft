@@ -2077,8 +2077,8 @@ fn status_bar_names_what_is_edited_and_the_sketch_state() {
     assert_eq!(crate::i18n::tr_name("Sketch1"), "スケッチ1");
 }
 
-/// W64: the bar counts what is selected in the view, a weld picked in its folder too; with nothing
-/// selected it shows no count.
+/// W64: the bar names what is selected in the view by kind, and counts a weld picked in its folder; with nothing
+/// selected it shows neither.
 #[test]
 fn status_bar_counts_what_is_selected() {
     use crate::scenario::handle_at;
@@ -2095,12 +2095,13 @@ fn status_bar_counts_what_is_selected() {
     h.app.session.selection = bodies.into_iter().map(|name| solidcraft_engine::Sel::Body { name }).collect();
     h.settle();
     assert_eq!(crate::status_bar::contents(&h.app).selected, 2);
-    assert!(painted_texts(&h).iter().any(|t| t == "2 selected"), "{:?}", painted_texts(&h));
+    assert!(painted_texts(&h).iter().any(|t| t == "2 bodies"), "{:?}", painted_texts(&h));
     assert!(handle_at("status/selection").unwrap().x < handle_at("status:units").unwrap().x);
     h.app.session.clear_selection();
     crate::browser::pick_weld(&mut h.app, weld, false);
     h.settle();
     assert_eq!(crate::status_bar::contents(&h.app).selected, 1);
+    assert!(painted_texts(&h).iter().any(|t| t == "1 selected"), "{:?}", painted_texts(&h));
 }
 
 #[test]
