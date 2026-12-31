@@ -4930,20 +4930,17 @@ fn a_round_past_a_ball_at_its_end_names_where_it_stays_on_its_faces() {
 }
 
 /// #10843: the overflow of a round past its faces whose trim fails names the size at which the
-/// round stays on them, which builds: a box whose end a ball hollows out, a box cut by a cone, and
-/// a bar whose end is a leaning arc. Each round is wider than the part, so its rail leaves the top
-/// face at the far side, and its size there is the part's width, less the fit margin. On the old
+/// round stays on them, which builds: a box whose end a ball hollows out and a box cut by a cone.
+/// Each round is wider than the part, so its rail leaves the top face at the far side, and its size
+/// there is the part's width, less the fit margin. On the old
 /// code each is a failure with no size ("a blend past its faces would take off part of the body
 /// beyond its sheet"), as it still is to a caller that does not ask ([`with_failures_sized`]).
 #[test]
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
 fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
     use solidcore::boolean::api_brep::boolean_difference;
-    use solidcore::primitive::api_curves::create_arc;
     use solidcore::primitive::api_primitives::{create_box, create_cone, create_sphere};
-    use solidcore::sweep::api_brep::create_linear_sweep;
     all_fixes();
-    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
     let hollowed = built(|k| {
         let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 39.0, 8.0, 12.0)?;
         let ball = create_sphere(k, Vec3::new(39.0, 0.0, 4.0), 11.0)?;
@@ -4954,24 +4951,9 @@ fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
         let cone = create_cone(k, Vec3::new(35.0, 1.0, -1.0), 12.0, 4.0, 9.0)?;
         boolean_difference(k, block, cone)
     });
-    let arced = built(|k| {
-        // through (30, 0), (31, 3) and (29, 5)
-        let from = det::atan2(-2.25, 1.75).to_degrees();
-        let to = det::atan2(2.75, 0.75).to_degrees();
-        let line = |a, b| create_line_segment(a, b).map(Curve::from);
-        let sides = [
-            line(p(0.0, 0.0), p(30.0, 0.0))?,
-            Curve::from(create_arc(p(28.25, 2.25), det::sqrt(8.125), from, to)?),
-            line(p(29.0, 5.0), p(0.0, 5.0))?,
-            line(p(0.0, 5.0), p(0.0, 0.0))?,
-        ];
-        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
-        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 25.0, true)
-    });
     for (what, b, at, r, width) in [
         ("hollowed", hollowed, [12.0, 0.0, 12.0], 16.0, 8.0),
         ("coned", coned, [10.0, 0.0, 7.0], 24.0, 9.0),
-        ("arced", arced, [9.0, 0.0, 25.0], 10.0, 5.0),
     ] {
         let e = edge_at(&b, at);
         let round = || blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled);
@@ -4990,6 +4972,60 @@ fn an_overflow_that_does_not_trim_names_where_it_stays_on_its_faces() {
             }) => assert!(size > 0.5 * width && size < width, "{what}: {size}"),
             other => panic!("{what}: not refused with a size that builds: {other:?}"),
         }
+    }
+}
+
+/// A bar 5 wide and 25 high whose end is a leaning arc, rounded wider than its top at the front:
+/// the round rolls past the top and takes all of it. The bar is `x(y) = 28.25 + sqrt(8.125 - (y -
+/// 2.25)^2)` long at `y`, and what is left under the ball is `h(y) = 25 - r + sqrt(r^2 - (r - y)^2)`
+/// high, so its volume is the integral of `h(y) x(y)` over `y` from 0 to 5. With `y = t^2` that is
+/// smooth at the front too, where the round stands upright.
+#[test]
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn a_round_wider_than_a_bars_top_builds_to_its_end_that_is_a_leaning_arc() {
+    use solidcore::primitive::api_curves::create_arc;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    all_fixes();
+    let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+    let bar = built(|k| {
+        // through (30, 0), (31, 3) and (29, 5)
+        let from = det::atan2(-2.25, 1.75).to_degrees();
+        let to = det::atan2(2.75, 0.75).to_degrees();
+        let line = |a, b| create_line_segment(a, b).map(Curve::from);
+        let sides = [
+            line(p(0.0, 0.0), p(30.0, 0.0))?,
+            Curve::from(create_arc(p(28.25, 2.25), det::sqrt(8.125), from, to)?),
+            line(p(29.0, 5.0), p(0.0, 5.0))?,
+            line(p(0.0, 5.0), p(0.0, 0.0))?,
+        ];
+        let sides: Vec<Option<&Curve>> = sides.iter().map(Some).collect();
+        create_linear_sweep(k, &sides, Vec3::new(0.0, 0.0, 1.0), 25.0, true)
+    });
+    for r in [5.1, 7.5, 10.0, 24.0] {
+        let slice = |t: f64| {
+            let y = t * t;
+            let long = 28.25 + det::sqrt(8.125 - (y - 2.25) * (y - 2.25));
+            let high = 25.0 - r + det::sqrt(y * (2.0 * r - y));
+            2.0 * t * high * long
+        };
+        // Simpson's rule
+        let steps = 4000;
+        let step = det::sqrt(5.0) / f64::from(steps);
+        let inner: f64 = (1..steps)
+            .map(|i| f64::from(2 + 2 * (i % 2)) * slice(f64::from(i) * step))
+            .sum();
+        let want = step / 3.0 * (slice(0.0) + inner + slice(f64::from(steps) * step));
+        let b = bar.copy().unwrap();
+        let e = edge_at(&b, [9.0, 0.0, 25.0]);
+        if let Err(e) = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled) {
+            panic!("r {r}: {e:?}");
+        }
+        let left = b.volume(1e-12).unwrap();
+        assert!(
+            (left - want).abs() < 1e-9 * want,
+            "r {r}: {left}, want {want}"
+        );
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
     }
 }
 
