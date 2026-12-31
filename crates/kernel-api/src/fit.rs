@@ -17,11 +17,14 @@ pub const CHAMFER_BUILD_LIMIT: &str = "SolidCraft can't build a chamfer of this 
 /// runs on past the face, can build again, so the size named with it is one it builds at, not the
 /// largest.
 pub const TOO_LARGE_FOR_ROUND_FACE: &str = "it is too large for the round face beside the edge";
+/// The kernel's reason where the chamfer's offset has no place on a face: it doesn't say how large a
+/// chamfer that face holds, so the size a search built is not named as the largest.
+const OFFSET_DOES_NOT_FIT: &str = "the chamfer's offset does not fit a face it runs along";
 const BUILD_DISTANCE: &str = "the largest distance it can build is ";
 
 /// Keep the original distinction when a search supplies or replaces a distance.
 pub fn chamfer_distance_note(why: &str, distance: f64) -> String {
-    if why.contains(TOO_LARGE_FOR_ROUND_FACE) {
+    if why.contains(TOO_LARGE_FOR_ROUND_FACE) || why.contains(OFFSET_DOES_NOT_FIT) {
         built_fit_note("distance", distance)
     } else if why.contains(CHAMFER_BUILD_LIMIT) || why.contains(BUILD_DISTANCE) {
         format!("{BUILD_DISTANCE}{} mm", trimmed_mm(distance))
@@ -36,14 +39,10 @@ pub fn scale_fit_note(scale: f64) -> String {
     format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
 }
 
-/// The note naming a scale of a two-sided chamfer's distances that was built, refused as `why` says:
-/// [`scale_fit_note`], or "it builds at 0.6 times the distances given" where a larger one can too.
-pub fn chamfer_scale_note(why: &str, scale: f64) -> String {
-    if why.contains(TOO_LARGE_FOR_ROUND_FACE) {
-        format!("{BUILDS_AT_SCALE}{}{TIMES_THE_DISTANCES}", trimmed_mm(scale))
-    } else {
-        scale_fit_note(scale)
-    }
+/// The note naming a scale of a two-sided chamfer's distances that was built, with no word on larger
+/// ones: "it builds at 0.6 times the distances given".
+pub fn built_scale_note(scale: f64) -> String {
+    format!("{BUILDS_AT_SCALE}{}{TIMES_THE_DISTANCES}", trimmed_mm(scale))
 }
 
 /// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
@@ -56,11 +55,11 @@ pub fn built_fit_note(size: &str, built: f64) -> String {
 
 /// The words before the size [`built_fit_note`] names.
 const BUILDS_AT: &str = "it builds at a ";
-/// The words before and after the scale [`chamfer_scale_note`] names as one that was built.
+/// The words before and after the scale [`built_scale_note`] names as one that was built.
 const BUILDS_AT_SCALE: &str = "it builds at ";
 const TIMES_THE_DISTANCES: &str = " times the distances given";
 
-/// The scale of a two-sided chamfer's distances `why` says it builds at ([`chamfer_scale_note`]).
+/// The scale of a two-sided chamfer's distances `why` says it builds at ([`built_scale_note`]).
 fn built_scale(why: &str) -> Option<f64> {
     let (_, after) = why.split_once(BUILDS_AT_SCALE)?;
     let (number, _) = after.split_once(TIMES_THE_DISTANCES)?;
@@ -231,9 +230,11 @@ mod tests {
         assert_eq!(refusal, format!("{why}; it builds at a distance of 3.0081 mm"));
         assert_eq!(named_fit(&refusal), Some(3.0081));
         assert_eq!(with_fit_note(&refusal, "distance", 3.008), format!("{why}; it builds at a distance of 3.008 mm"));
-        assert_eq!(chamfer_scale_note(&why, 0.875), "it builds at 0.875 times the distances given");
-        assert_eq!(chamfer_scale_note("too large", 0.875), scale_fit_note(0.875));
-        let refusal = format!("{why}; {}", chamfer_scale_note(&why, 0.875));
+        let offset = "too large: the chamfer's offset does not fit a face it runs along";
+        assert_eq!(chamfer_distance_note(offset, 6.888), "it builds at a distance of 6.888 mm");
+        assert_eq!(chamfer_distance_note("too large", 6.888), largest_fit_note("distance", 6.888));
+        assert_eq!(built_scale_note(0.875), "it builds at 0.875 times the distances given");
+        let refusal = format!("{why}; {}", built_scale_note(0.875));
         assert!(names_largest_fit(&refusal));
         assert_eq!(named_blend_fit(&refusal), Some(BlendFit::Scale(0.875)));
         assert_eq!(named_fit(&refusal), None);

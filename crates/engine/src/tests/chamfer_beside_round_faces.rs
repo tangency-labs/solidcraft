@@ -172,7 +172,7 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
             let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
             if blocked {
                 let refused = made.unwrap_err().to_string();
-                assert!(refused.contains("the largest that fits is"), "{refused}");
+                assert!(refused.contains("; it builds at ") && refused.contains(" times the distances given"), "{refused}");
                 assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
             } else {
                 made.unwrap();
