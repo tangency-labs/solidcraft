@@ -277,6 +277,28 @@ local refinement, dissolved seams, Match or Form Surface. Each click is one Undo
 Scripts use `form.prototype.topology` with `tool: "spin_edge"` and `edges`; the reply's
 `spun_edges` tells where the edges went.
 
+**Join triangles** makes four-sided faces of a cage that has triangles, two by two. Most
+Form tools take only four-sided faces, and triangles smooth unevenly. Select some
+triangles, or nothing for the whole Form; four-sided faces among the selected ones are left
+alone.
+
+- Two triangles that share an edge become one face. The flattest pairs that come nearest to
+  a rectangle go first, so a rectangle that was cut along a diagonal comes back.
+- **Angle** (40° by default, 0° to 90°) is the largest angle between two triangles that are
+  joined. It keeps the sharp edges of a model.
+- Triangles also stay apart on two sides of a crease, where the new face would have a corner
+  below 20° or above 160°, and where a point inside the Form would keep fewer than three
+  edges.
+- No point moves and none is added or removed, so frozen points stay frozen, though the
+  surface changes where faces are joined. A triangle whose neighbours are all taken stays.
+  The panel tells how many faces are new and how many triangles are left.
+
+With symmetry on, the mirror image or the turned copies of a pair are joined too, or none of
+them where they need the same triangle. Join triangles takes a Form without local refinement,
+dissolved seams, Match or Form Surface. Apply keeps one Undo step. Scripts use
+`form.prototype.topology` with `tool: "join_triangles"`, `faces` (none for the whole Form) and
+`angle` in degrees; the reply's `joined` has the number of new `faces` and of triangles `left`.
+
 **Add face** builds one face between points the Form already has, to close a
 gap or join two sheets. Click 3 points for a triangle or 4 for a quad, in order
 around the new face. Lines join them in that order, and once three are
@@ -956,7 +978,8 @@ without changing the Form. It counts four kinds and marks them in the view:
   rim (three is regular there, two is a corner). The patches around one cannot meet as smoothly
   as elsewhere (see the seam kinds below). They are ringed in the warning colour.
 - **Faces with other than four sides**, such as a triangle or a pentagon. Subdivision turns the
-  middle of each into a star point. Their sides are drawn in the warning colour.
+  middle of each into a star point. Their sides are drawn in the warning colour. **Join
+  triangles** makes four-sided faces of neighbouring triangles.
 - **T-points**, which only refining makes: a point on the side of a face, where an edge of a
   finer neighbour ends. The surface stays regular there; the mark shows where the refinement
   changes depth. They are ringed in the accent colour. The ends of a dissolved edge are not

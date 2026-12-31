@@ -11,6 +11,7 @@ pub use kernel::chain_curve::MAX_HANDLES as MAX_CURVE_HANDLES;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};
+pub use kernel::triangle_pair::PairShape;
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
 use solidcore::geom::spline_interpolation;
@@ -85,6 +86,18 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Join triangles: how each of `pairs` of triangles would look as one four-sided face, given its
+/// corners in order from an end of the edge the two share; none where a triangle has no area.
+///
+/// # Errors
+/// As the kernel's.
+pub fn pair_shapes(
+    points: &[Vec3],
+    pairs: &[[usize; 4]],
+) -> solidcore::Result<Vec<Option<PairShape>>> {
+    kernel::triangle_pair::pair_shapes(&checked_controls(points)?, pairs)
 }
 
 /// Where interpolated points end ([`interpolate`]).
