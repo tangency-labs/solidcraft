@@ -787,6 +787,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 named_selections: bool,
                 /// Write the GD&T and dimensions on the model (`pmi`).
                 pmi: bool,
+                /// What is written of each of them: an index into `toolbar::STEP_PMI_FORMS`.
+                pmi_form: usize,
                 /// The AP242 edition declared: an index into `toolbar::STEP_EDITIONS`.
                 edition: usize,
                 /// Write the curves of the visible sketches beside the bodies.
@@ -11791,8 +11793,8 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
             return Err(tr!(app, "a file operation is in progress").to_string());
         }
         match d.kind {
-            Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
-                crate::toolbar::export_step(app, named_selections, pmi, edition, sketch_curves);
+            Kind::StepExport { named_selections, pmi, pmi_form, edition, sketch_curves } => {
+                crate::toolbar::export_step(app, named_selections, pmi.then_some(pmi_form), edition, sketch_curves);
             }
             Kind::IgesExport { sketch_curves } => crate::toolbar::export_iges(app, sketch_curves),
             _ => {}

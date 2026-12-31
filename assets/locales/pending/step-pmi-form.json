@@ -1,0 +1,74 @@
+{
+  "en": {
+    "step_export.pmi_both": "Data and drawings",
+    "step_export.pmi_data": "Data only",
+    "step_export.pmi_drawings": "Drawings only",
+    "step_export.pmi_form": "Write as",
+    "step_export.pmi_form_help": "Data is what other programs calculate with. Drawings are only looked at, on the plane you placed them on. With both, each drawing is linked to its data.",
+    "ui.exported_pmi_drawings": "Drawings {drawings}, linked to their data {linked}.",
+    "ui.exported_pmi_drawings_only": "GD&T written as drawings only: {drawings}."
+  },
+  "de": {
+    "step_export.pmi_both": "Daten und Zeichnungen",
+    "step_export.pmi_data": "Nur Daten",
+    "step_export.pmi_drawings": "Nur Zeichnungen",
+    "step_export.pmi_form": "Schreiben als",
+    "step_export.pmi_form_help": "Mit Daten rechnen andere Programme. Zeichnungen sind nur zum Ansehen da, auf der Ebene, auf der Sie die Angaben platziert haben. Bei beidem ist jede Zeichnung mit ihren Daten verknüpft.",
+    "ui.exported_pmi_drawings": "Zeichnungen {drawings}, davon mit ihren Daten verknüpft {linked}.",
+    "ui.exported_pmi_drawings_only": "Form- und Lagetoleranzen und Maße nur als Zeichnungen geschrieben: {drawings}."
+  },
+  "ar": {
+    "step_export.pmi_both": "بيانات ورسومات",
+    "step_export.pmi_data": "بيانات فقط",
+    "step_export.pmi_drawings": "رسومات فقط",
+    "step_export.pmi_form": "الكتابة كـ",
+    "step_export.pmi_form_help": "البيانات هي ما تحسب به البرامج الأخرى. أما الرسومات فللعرض فقط، على المستوى الذي وضعتها عليه. عند اختيار الاثنين، يرتبط كل رسم ببياناته.",
+    "ui.exported_pmi_drawings": "الرسومات {drawings}، المرتبطة ببياناتها {linked}.",
+    "ui.exported_pmi_drawings_only": "كُتب GD&T كرسومات فقط: {drawings}."
+  },
+  "he": {
+    "step_export.pmi_both": "נתונים ושרטוטים",
+    "step_export.pmi_data": "נתונים בלבד",
+    "step_export.pmi_drawings": "שרטוטים בלבד",
+    "step_export.pmi_form": "כתיבה בתור",
+    "step_export.pmi_form_help": "בנתונים תוכנות אחרות משתמשות לחישוב. שרטוטים מיועדים לצפייה בלבד, על המישור שבו מיקמת אותם. כששניהם נכתבים, כל שרטוט מקושר לנתונים שלו.",
+    "ui.exported_pmi_drawings": "שרטוטים {drawings}, מקושרים לנתונים שלהם {linked}.",
+    "ui.exported_pmi_drawings_only": "GD&T נכתב כשרטוטים בלבד: {drawings}."
+  },
+  "ja": {
+    "step_export.pmi_both": "データと図",
+    "step_export.pmi_data": "データのみ",
+    "step_export.pmi_drawings": "図のみ",
+    "step_export.pmi_form": "書き出し形式",
+    "step_export.pmi_form_help": "データは他のプログラムが計算に使うものです。図は見るためだけのもので、配置した平面上に表示されます。両方を書き出すと、各図はそのデータにリンクされます。",
+    "ui.exported_pmi_drawings": "図 {drawings}、データにリンク済み {linked}。",
+    "ui.exported_pmi_drawings_only": "GD&T を図のみで書き出しました: {drawings}。"
+  },
+  "ko": {
+    "step_export.pmi_both": "데이터와 도면 표시",
+    "step_export.pmi_data": "데이터만",
+    "step_export.pmi_drawings": "도면 표시만",
+    "step_export.pmi_form": "쓰기 형식",
+    "step_export.pmi_form_help": "데이터는 다른 프로그램이 계산에 사용합니다. 도면 표시는 보기 위한 것이며 배치한 평면에 나타납니다. 둘 다 쓰면 각 도면 표시가 해당 데이터에 연결됩니다.",
+    "ui.exported_pmi_drawings": "도면 표시 {drawings}, 데이터에 연결됨 {linked}.",
+    "ui.exported_pmi_drawings_only": "GD&T를 도면 표시로만 썼습니다: {drawings}."
+  },
+  "vi": {
+    "step_export.pmi_both": "Dữ liệu và hình vẽ",
+    "step_export.pmi_data": "Chỉ dữ liệu",
+    "step_export.pmi_drawings": "Chỉ hình vẽ",
+    "step_export.pmi_form": "Ghi dưới dạng",
+    "step_export.pmi_form_help": "Dữ liệu là phần các chương trình khác dùng để tính toán. Hình vẽ chỉ để xem, nằm trên mặt phẳng nơi bạn đã đặt chúng. Khi ghi cả hai, mỗi hình vẽ được liên kết với dữ liệu của nó.",
+    "ui.exported_pmi_drawings": "Hình vẽ {drawings}, đã liên kết với dữ liệu {linked}.",
+    "ui.exported_pmi_drawings_only": "GD&T chỉ được ghi dưới dạng hình vẽ: {drawings}."
+  },
+  "zh": {
+    "step_export.pmi_both": "数据和图形",
+    "step_export.pmi_data": "仅数据",
+    "step_export.pmi_drawings": "仅图形",
+    "step_export.pmi_form": "写入方式",
+    "step_export.pmi_form_help": "数据供其他程序计算使用。图形仅供查看，位于您放置它们的平面上。两者都写入时，每个图形都链接到其数据。",
+    "ui.exported_pmi_drawings": "图形 {drawings}，已链接到数据 {linked}。",
+    "ui.exported_pmi_drawings_only": "GD&T 仅以图形写入：{drawings}。"
+  }
+}

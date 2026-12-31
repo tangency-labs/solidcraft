@@ -1179,7 +1179,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections, pmi, edition, sketch_curves } => {
+        Kind::StepExport { named_selections, pmi, pmi_form, edition, sketch_curves } => {
             let mut fields = Vec::new();
             if app.session.named_face_selections().next().is_some() {
                 fields.push(
@@ -1197,8 +1197,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             } else {
                 tr!(app, "step_export.pmi_components")
             };
+            let written = *pmi;
             fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
             fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            let forms = ["step_export.pmi_both", "step_export.pmi_data", "step_export.pmi_drawings"];
+            fields.push(
+                Field::choice("step_pmi_form", tr!(app, "step_export.pmi_form"), pmi_form, &forms).enabled(written).target("dialog:step:pmi_form"),
+            );
+            fields.push(Field::content("step_pmi_form_help", crate::tool_form::Content::Note(tr!(app, "step_export.pmi_form_help"))));
             let editions = ["step_export.edition_1", "step_export.edition_2", "step_export.edition_3", "step_export.edition_4"];
             fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
             fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
