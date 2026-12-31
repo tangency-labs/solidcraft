@@ -172,6 +172,27 @@ fn a_side_that_falls_apart_does_not_move_the_name() {
     }
 }
 
+/// Both sides fall apart, the front first: the name stays behind the plane, on one of the two pieces there, and is on
+/// the whole of it again. (In 0.78.0 it goes to a piece of the front.)
+#[test]
+fn a_named_side_that_falls_apart_keeps_the_name_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "8 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "28 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Bar", "name": "Box"}));
+    for (name, corner, width) in [("Gap", json!([18, -5, -5]), json!("D+5")), ("Back gap", json!([10, "E", -5]), json!(30))] {
+        let gap = json!({"corner": corner, "length": 4, "width": width, "height": 40, "operation": "cut", "targets": ["Bar"], "name": name});
+        run(&mut s, "solid.box", gap);
+    }
+    let across = json!([{"origin": [0, 12, 0], "normal": [0, -1, 0]}]);
+    run(&mut s, "solid.split_body", json!({"body": "Bar", "trim_planes": across, "name": "Split"}));
+    for (name, mm, behind) in [("D", 13.0, vec![7080.0]), ("E", 11.0, vec![4640.0, 1800.0]), ("E", 28.0, vec![7080.0]), ("D", 8.0, vec![7120.0])] {
+        set(&mut s, name, mm);
+        let named = bodies(&s).remove(0);
+        assert!(named.0 == "Bar" && behind.iter().any(|volume: &f64| (named.1[0] - volume).abs() < 1e-6), "{name} = {mm}: {named:?}");
+    }
+}
+
 /// Edits of the split: planes that move keep the piece, and a pick that is given and taken away leaves it.
 #[test]
 fn an_edit_of_the_split_keeps_the_piece_between_the_planes() {
