@@ -103,7 +103,10 @@ pub(super) fn included<'a>(s: &mut Session, p: &'a Value, cmd: &str) -> Result<C
         centerline_of_edges(line).map_err(|e| bad(cmd, e))?;
     }
     // A sweep that names no profile takes the sketch it would take without the edges, not theirs.
-    let unnamed = matches!(cmd, "solid.sweep" | "surface.sweep") && p.get("sketch").is_none() && p.get("face").is_none_or(Value::is_null);
+    // One with a body's edges as its profile makes its own sketch (`edge_profile`).
+    let unnamed = matches!(cmd, "solid.sweep" | "surface.sweep")
+        && p.get("sketch").is_none()
+        && ["face", "profile_edges"].iter().all(|k| p.get(*k).is_none_or(Value::is_null));
     let profile = if unnamed { Some(super::features::feature_sketch(s, p, cmd)?) } else { None };
     let (sketch, curves) = sketch_of_edges(s, &edges, cmd)?;
     let curves_of = |piece: &Value| -> Option<&Vec<String>> {

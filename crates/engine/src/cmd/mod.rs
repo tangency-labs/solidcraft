@@ -109,6 +109,7 @@ mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
+mod drawing_compare;
 mod drawing_dimension;
 pub(crate) mod drawing_export;
 pub mod drawing_file;
@@ -129,6 +130,7 @@ mod drawing_table;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
+mod edge_profile;
 mod edge_rail;
 mod edit;
 pub use edit::convert_blend_refusal;
@@ -136,6 +138,7 @@ pub use mesh::SECTION_STACK_END;
 mod edit_face;
 mod envelopes;
 mod export_curves;
+pub(crate) mod export_guard;
 mod export_parts;
 mod export_stamp;
 mod extrude_component;
@@ -308,6 +311,7 @@ pub use joints::reach_preview;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
+pub(crate) use open_on_kernel::opened_from_text;
 pub use parameters::{completion_catalog, completion_rank, completion_word, is_taper_dimension, parameter_completions};
 pub use parts::{part_diameter_mm, part_length_label};
 pub use section::BOX_SPACE_MM;
@@ -422,6 +426,7 @@ mod notes;
 pub(crate) mod old_sections;
 #[cfg(test)]
 mod open_kept_tests;
+mod open_on_kernel;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
@@ -448,6 +453,7 @@ mod section;
 mod selection;
 pub mod settings;
 mod shaft_spline;
+pub use clipboard::CopiedFeatures;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
 pub(crate) use clipboard::{CopiedProfile, MadeIn};
@@ -1229,6 +1235,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
+    v.extend(drawing_compare::COMMANDS.iter());
     v.extend(drawing_gdt::COMMANDS.iter());
     v.extend(drawing_manual_weld::COMMANDS.iter());
     v.extend(drawing_image::COMMANDS.iter());
