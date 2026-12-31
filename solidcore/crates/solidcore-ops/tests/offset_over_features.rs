@@ -896,10 +896,11 @@ fn tops_moved_beside_holes_across_a_slopes_edge_are_the_blocks_made_there() {
 /// stayed behind with nothing said.
 #[test]
 fn a_top_moved_with_the_end_of_a_pin_or_a_hole_takes_the_end_along() {
+    type Tool = fn([f64; 3], f64) -> (BooleanOp, Body);
+
     let [x, y, _] = HOLE;
     let part = Sloped::PART;
     let top = [part.long - 0.5, part.wide - 0.6, part.top];
-    type Tool = fn([f64; 3], f64) -> (BooleanOp, Body);
     let tools: [(&str, Tool, f64); 2] = [("a pin", pin, 25.0), ("a blind hole", bore, 6.0)];
     for (what, tool, end) in tools {
         for d in [-2.725_763, -0.3, 1.0, 3.5] {
