@@ -1,1 +1,0 @@
-blend: a fillet corner setback stays on the corner its picked edges meet at, where the saved point is now nearer another corner (#37630)

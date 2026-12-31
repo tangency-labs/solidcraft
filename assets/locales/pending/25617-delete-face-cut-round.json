@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.delete_face_grew_continued": "Delete Face: also removed {count} faces (the rest of the same curved face)",
+    "diagnostic.delete_face_grew_continued_one": "Delete Face: also removed 1 face (the rest of the same curved face)"
+  },
+  "ar": {
+    "diagnostic.delete_face_grew_continued": "حذف وجه: أُزيلت أيضًا {count} وجوه (بقية الوجه المنحني نفسه)",
+    "diagnostic.delete_face_grew_continued_one": "حذف وجه: أُزيل أيضًا وجه واحد (بقية الوجه المنحني نفسه)"
+  },
+  "de": {
+    "diagnostic.delete_face_grew_continued": "Fläche löschen: {count} weitere Flächen entfernt (der Rest derselben gekrümmten Fläche)",
+    "diagnostic.delete_face_grew_continued_one": "Fläche löschen: 1 weitere Fläche entfernt (der Rest derselben gekrümmten Fläche)"
+  },
+  "he": {
+    "diagnostic.delete_face_grew_continued": "מחיקת פאה: הוסרו גם {count} פאות (שאר אותה פאה מעוקלת)",
+    "diagnostic.delete_face_grew_continued_one": "מחיקת פאה: הוסרה גם פאה אחת (שאר אותה פאה מעוקלת)"
+  },
+  "ja": {
+    "diagnostic.delete_face_grew_continued": "面を削除: さらに {count} 個の面を削除しました (同じ曲面の残りの部分)",
+    "diagnostic.delete_face_grew_continued_one": "面を削除: さらに 1 個の面を削除しました (同じ曲面の残りの部分)"
+  },
+  "ko": {
+    "diagnostic.delete_face_grew_continued": "면 삭제: 면 {count}개를 추가로 삭제함 (같은 곡면의 나머지 부분)",
+    "diagnostic.delete_face_grew_continued_one": "면 삭제: 면 1개를 추가로 삭제함 (같은 곡면의 나머지 부분)"
+  },
+  "vi": {
+    "diagnostic.delete_face_grew_continued": "Xóa mặt: đã xóa thêm {count} mặt (phần còn lại của cùng mặt cong)",
+    "diagnostic.delete_face_grew_continued_one": "Xóa mặt: đã xóa thêm 1 mặt (phần còn lại của cùng mặt cong)"
+  },
+  "zh": {
+    "diagnostic.delete_face_grew_continued": "删除面：另外删除了 {count} 个面（同一曲面的其余部分）",
+    "diagnostic.delete_face_grew_continued_one": "删除面：另外删除了 1 个面（同一曲面的其余部分）"
+  }
+}
