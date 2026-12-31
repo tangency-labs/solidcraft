@@ -20,8 +20,8 @@ use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance,
-    WithoutGap,
+    matched_tolerances, matched_tolerances_or_without_gap, sized_tolerances, tightened_together,
+    CoarserTolerance, WithoutGap,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -1098,6 +1098,27 @@ pub fn union_after_leak(a: &Body, b: &Body, by_rule: bool) -> Result<Option<Body
             | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
             Ok(Done::Empty | Done::Refused(_)) | Err(_) => Ok(Done::Empty),
         }
+    })?;
+    result(d, Ok(None))
+}
+
+/// The union of copies of two solids whose [`boolean`] was refused, both at a finer tolerance
+/// ([`tightened_together`]): `None` unless that gives a proved solid that holds the operands' whole
+/// boundaries ([`Held::holds_all`]).
+///
+/// # Errors
+/// The cancellation, the session running out of fuel, and those of copying and checking the bodies.
+pub(crate) fn union_at_a_finer_tolerance(a: &Body, b: &Body) -> Result<Option<Body>> {
+    let d = run_on("SmApiBoolean", &[("a", a), ("b", b)], |k| {
+        let ca = read_locked(a, |a| brep_copy(k, a))?;
+        let cb = read_locked(b, |b| brep_copy(k, b))?;
+        let mut operands = [(ca, Proof::default()), (cb, Proof::default())];
+        let expect = expect_of(k, &mut operands, Contract::Closed)?;
+        let [(mut ca, _), (mut cb, _)] = operands;
+        if !expect.solid() || !tightened_together(k, &mut ca, &mut cb)? {
+            return Ok(Done::Empty);
+        }
+        Ok(union_other_way_round(k, ca, cb, expect, true)?.unwrap_or(Done::Empty))
     })?;
     result(d, Ok(None))
 }

@@ -1410,7 +1410,21 @@ fn build_once(
     // the part's material within each column given back
     let mut out = without;
     for kept in back.into_iter().chain(leaning) {
-        let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
+        let joined = match crate::boolean::boolean(out.copy()?, kept.copy()?, BooleanOp::Union) {
+            // the new blend's edge crosses that of a round carried on a few tolerances from the
+            // corner both run to: once more at a finer tolerance, where the crossing is clear of it
+            Err(
+                refused @ (Error::SolidLeaks { .. }
+                | Error::NotSolid
+                | Error::NoSectorForNewEdgeuse),
+            ) => match crate::boolean::union_at_a_finer_tolerance(&out, &kept) {
+                Ok(Some(joined)) => Some(joined),
+                Err(stop @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(stop),
+                Ok(None) | Err(_) => return Err(refused),
+            },
+            joined => joined?,
+        };
+        let Some(joined) = joined else {
             return Ok(None);
         };
         out = joined;

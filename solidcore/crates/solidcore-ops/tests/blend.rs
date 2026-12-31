@@ -58259,6 +58259,135 @@ fn a_recess_rim_beside_a_concave_round_ends_on_the_rounds_beside_it() {
     }
 }
 
+/// A 40 by 30 by 12 block with a recess 6 deep in its top, 10 < x < 30, whose front wall runs from
+/// y = `front[0]` to `front[1]`, so the wall before it gets thinner; the top edges of its two side
+/// walls are rounded at `first`. Its faces, edges and vertices hold to `tolerance`, where one is
+/// given.
+fn recess_behind_a_tapering_wall(front: [f64; 2], first: f64, tolerance: Option<f64>) -> Body {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let corners = [
+        [10.0, front[0], 12.0],
+        [30.0, front[1], 12.0],
+        [30.0, 11.0, 12.0],
+        [10.0, 11.0, 12.0],
+    ];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let down = [0.0, 0.0, -1.0];
+    let tool = extrude(&sides, down, 6.0, 0.0, DraftCorner::default(), true).unwrap();
+    let block = make_box([0.0; 3], [40.0, 30.0, 12.0]).unwrap();
+    let b = boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let beside =
+        [(10.0, front[0]), (30.0, front[1])].map(|(x, y)| edge_at(&b, [x, 0.5 * (y + 11.0), 12.0]));
+    blend(&b, Blend::Round, &beside, &[first; 2], &[], Corners::Filled).unwrap();
+    let Some(tolerance) = tolerance else {
+        return b;
+    };
+    let mut record = b.to_record().unwrap().0;
+    record.tolerance = tolerance;
+    record
+        .edges
+        .iter_mut()
+        .for_each(|e| e.tolerance = tolerance);
+    record
+        .vertices
+        .iter_mut()
+        .for_each(|v| v.tolerance = tolerance);
+    Body::from_record(&record, true).unwrap().0
+}
+
+/// What a round of `r` on the front rim of [`recess_behind_a_tapering_wall`] takes away, `r` larger
+/// than `first`.
+///
+/// At the distance u from the rim, square to it, the round is r - sqrt(r^2 - (r - u)^2) deep. It
+/// ends at u = r or at the block's front face y = 0, whichever comes first. Past the recess's side
+/// walls it takes no more than the first rounds carried on do: at the distance v past the wall they
+/// are s - sqrt(s^2 - (s - v)^2) deep, s = `first`. The area of the section at x is in closed form,
+/// from the primitive of sqrt(r^2 - w^2). It is summed over x, past the walls over the angle t in
+/// v = s (1 - cos t).
+fn round_behind_a_tapering_wall_takes(front: [f64; 2], first: f64, r: f64) -> f64 {
+    let slope = (front[1] - front[0]) / 20.0;
+    let cos = 1.0 / slope.hypot(1.0);
+    let primitive = |w: f64| {
+        let share = (w / r).clamp(-1.0, 1.0);
+        0.5 * (w * (r * r - w * w).max(0.0).sqrt() + r * r * share.asin())
+    };
+    let section = |x: f64, cap: f64| {
+        let end = r.min((front[0] + slope * (x - 10.0)) * cos);
+        // the round is deeper than `cap` up to `from`
+        let from = if cap < r {
+            (r - (r * r - (r - cap).powi(2)).sqrt()).min(end)
+        } else {
+            0.0
+        };
+        let capped = if cap < r { cap * from } else { 0.0 };
+        (capped + r * (end - from) - primitive(r - from) + primitive(r - end)) / cos
+    };
+    let n = 4000;
+    let middles = || (0..n).map(|i| (f64::from(i) + 0.5) / f64::from(n));
+    let between: f64 = middles()
+        .map(|m| 20.0 * section(10.0 + 20.0 * m, f64::INFINITY))
+        .sum();
+    let past: f64 = middles()
+        .map(|m| {
+            let (sin, cos) = (0.5 * PI * m).sin_cos();
+            let (v, cap) = (first * (1.0 - cos), first * (1.0 - sin));
+            0.5 * PI * first * sin * (section(10.0 - v, cap) + section(30.0 + v, cap))
+        })
+        .sum();
+    (between + past) / f64::from(n)
+}
+
+/// The front rim of a recess whose front wall gets thinner, its two neighbours rounded before, at
+/// sizes about the wall's least thickness: the round just runs out over the block's front face at
+/// one end. There its edge crosses that of the first round carried on, a few tolerances below the
+/// block's top, and the sizes with the crossing 2.4 to 3.8 tolerances down were refused. The sizes
+/// beside that band built before; the band moves with the part's tolerance.
+#[test]
+fn a_recess_rim_rounded_out_over_a_thinning_wall_builds_at_every_size() {
+    for (front, first, tolerance, sizes) in [
+        ([2.8, 1.9], 0.8, None, [1.87, 1.8766, 1.879, 1.883]),
+        ([1.9, 2.8], 0.8, None, [1.87, 1.8766, 1.879, 1.883]),
+        ([2.8, 1.9], 0.8, Some(2e-4), [1.89, 1.908, 1.915, 1.93]),
+    ] {
+        let part = recess_behind_a_tapering_wall(front, first, tolerance);
+        let before = part.volume(1e-10).unwrap();
+        for r in sizes {
+            let b = part.copy().unwrap();
+            let rim = edge_at(&b, [20.0, 0.5 * (front[0] + front[1]), 12.0]);
+            let case = format!("wall {front:?}, first {first}, {tolerance:?}, radius {r}");
+            blend(&b, Blend::Round, &[rim], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let taken = before - b.volume(1e-10).unwrap();
+            let want = round_behind_a_tapering_wall_takes(front, first, r);
+            assert!(
+                (taken - want).abs() < 2e-6 * want,
+                "{case}: {taken}, want {want}"
+            );
+            // and the part made is good for more: the rim across, behind 19 of material, where the
+            // round takes what one behind an even wall does
+            let before = b.volume(1e-10).unwrap();
+            let across = edge_at(&b, [20.0, 11.0, 12.0]);
+            blend(&b, Blend::Round, &[across], &[1.5], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}, the rim across: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let taken = before - b.volume(1e-10).unwrap();
+            let want = round_behind_a_tapering_wall_takes([19.0; 2], first, 1.5);
+            assert!(
+                (taken - want).abs() < 2e-6 * want,
+                "{case}, the rim across: {taken}, want {want}"
+            );
+        }
+    }
+}
+
 /// A plate with its top at z = 0 and a recess in it at x < 0, whose end wall leans: at the depth
 /// u it stands at x = u tan(`lean`), so the material's angle at the rim, x = 0 for |y| < `q`, is
 /// 90 degrees less `lean`. Its side walls stand upright and run off the rim's ends at the angles

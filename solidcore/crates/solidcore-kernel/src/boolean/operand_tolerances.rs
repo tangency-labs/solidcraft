@@ -774,6 +774,27 @@ fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: 
     Ok(())
 }
 
+/// `a` and `b` both at [`FEATURE_MARGIN`] of the finer one's tolerance, for a union refused at the
+/// tolerances they came with: where the edges of the two cross a few tolerances from a corner, the
+/// imprint takes the crossing for the corner on one face and not on the next. `false`, both as they
+/// came, where one of them does not pass the full check at that tolerance. The union keeps the finer
+/// tolerance: its edge from the crossing to the corner is that short.
+///
+/// # Errors
+/// Those of the check and of the tolerance updates.
+pub fn tightened_together(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<bool> {
+    let zone = FEATURE_MARGIN * a.tolerance().min(b.tolerance());
+    if zone.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater)
+        || !valid_at_zone(k, a, zone)?
+        || !valid_at_zone(k, b, zone)?
+    {
+        return Ok(false);
+    }
+    tightened(k, a, zone)?;
+    tightened(k, b, zone)?;
+    Ok(true)
+}
+
 fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
     valid_when_tightened(k, body, (zone < body.tolerance()).then_some(zone))
 }
