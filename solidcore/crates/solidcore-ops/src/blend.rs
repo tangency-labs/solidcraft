@@ -1791,29 +1791,37 @@ impl ConcaveTrim {
     /// (other than cancellation or fuel exhaustion), runs `f` again with the trim off on the
     /// untouched body so the caller gets the pre-trim refusal (a named size, not a bare corner
     /// failure). All of it with the sides at joints as [`with_joint_sides`] says, and once more
-    /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]).
+    /// at a looser tolerance where that is what is left to try ([`or_at_a_looser_tolerance`]):
+    /// always, since these blends (a radius law, a conic, a chamfer of two sizes) have no one
+    /// size to hold against the room beside their edges.
     fn run_or_retry<T>(f: impl Fn(&Self) -> Result<T>) -> Result<T> {
         then_at_end_rims(
             || {
-                or_at_a_looser_tolerance(|| {
-                    with_joint_sides(|sides| {
-                        let trim = Self::on().joining(sides);
-                        let mut kept = false;
-                        let made = match f(&trim) {
-                            Err(e)
-                                if trim.taken.get()
-                                    && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
-                            {
-                                let untrimmed = Self::with(false).joining(sides);
-                                let made = f(&untrimmed);
-                                kept = untrimmed.kept_at_a_joint.get();
-                                made
-                            }
-                            other => other,
-                        };
-                        (made, kept || trim.kept_at_a_joint.get())
-                    })
-                })
+                or_at_a_looser_tolerance(
+                    || {
+                        with_joint_sides(|sides| {
+                            let trim = Self::on().joining(sides);
+                            let mut kept = false;
+                            let made = match f(&trim) {
+                                Err(e)
+                                    if trim.taken.get()
+                                        && !matches!(
+                                            e,
+                                            Error::Cancelled | Error::OutOfFuel { .. }
+                                        ) =>
+                                {
+                                    let untrimmed = Self::with(false).joining(sides);
+                                    let made = f(&untrimmed);
+                                    kept = untrimmed.kept_at_a_joint.get();
+                                    made
+                                }
+                                other => other,
+                            };
+                            (made, kept || trim.kept_at_a_joint.get())
+                        })
+                    },
+                    || Ok(false),
+                )
             },
             ends_the_work,
         )
@@ -6158,25 +6166,28 @@ fn chords_as_balls(
         let want = read_body("rounds_beside", &copy, |_, b| {
             RoundsBeside::asked(b, &picked)
         })?;
-        let made = or_at_a_looser_tolerance(|| {
-            blend_session(
-                &copy,
-                Some(&order),
-                Blend::Round,
-                edges,
-                &each,
-                &[],
-                &[],
-                Corners::Filled,
-                options,
-                &mut Vec::new(),
-                &std::cell::Cell::new(false),
-                &std::cell::Cell::new(false),
-                &std::cell::Cell::new(false),
-                &std::cell::Cell::new(PolygonLimit::default()),
-                SplitEnds::No,
-            )
-        })?;
+        let made = or_at_a_looser_tolerance(
+            || {
+                blend_session(
+                    &copy,
+                    Some(&order),
+                    Blend::Round,
+                    edges,
+                    &each,
+                    &[],
+                    &[],
+                    Corners::Filled,
+                    options,
+                    &mut Vec::new(),
+                    &std::cell::Cell::new(false),
+                    &std::cell::Cell::new(false),
+                    &std::cell::Cell::new(false),
+                    &std::cell::Cell::new(PolygonLimit::default()),
+                    SplitEnds::No,
+                )
+            },
+            || Ok(false),
+        )?;
         let found = read_body("rounds_beside", &copy, |_, b| {
             RoundsBeside::built(b, &made.made)
         })?;
@@ -7280,6 +7291,28 @@ thread_local! {
         const { std::cell::Cell::new(ToleranceTry::Outside) };
 }
 
+thread_local! {
+    static ON_A_CARRIED_FACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the blend running is one of a body with a face carried on ([`on_a_carried_face`]).
+fn on_a_carried_face_now() -> bool {
+    ON_A_CARRIED_FACE
+        .try_with(std::cell::Cell::get)
+        .unwrap_or(false)
+}
+
+/// `run`, the blend of a body with the face beside its edge carried on ([`carry_on`]), the state
+/// before put back after it.
+fn on_a_carried_face<T>(run: impl FnOnce() -> T) -> T {
+    let was = ON_A_CARRIED_FACE.try_with(|c| c.replace(true));
+    let made = run();
+    if let Ok(was) = was {
+        let _ = ON_A_CARRIED_FACE.try_with(|c| c.set(was));
+    }
+    made
+}
+
 fn tolerance_try() -> ToleranceTry {
     TOLERANCE_TRY
         .try_with(std::cell::Cell::get)
@@ -7332,8 +7365,20 @@ fn apart_at_a_corner(e: &Error) -> bool {
 ///
 /// A failure after a round rolled past the end of its wall is refused as without that roll, both
 /// tries included ([`or_refused_at_the_wall`]).
-fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
-    or_refused_at_the_wall(|| tight_then_looser(&run))
+///
+/// On a body with a face carried on ([`on_a_carried_face`]) there is no looser try where
+/// `past_its_faces`, asked right before it, says that the blend is known not to fit
+/// (#38487, [`lone_fill_past_its_faces`]): it took 4 minutes there to come back with nothing where
+/// the first took seconds. On the body itself such a blend is tried again: a round that reaches a
+/// little way into a pin or a block standing on its face merges with it, and some build only so.
+///
+/// # Errors
+/// Those of `run`; a cancellation, a spent budget or a change of the body from `past_its_faces`.
+fn or_at_a_looser_tolerance<T>(
+    run: impl Fn() -> Result<T>,
+    past_its_faces: impl Fn() -> Result<bool>,
+) -> Result<T> {
+    or_refused_at_the_wall(|| tight_then_looser(&run, &past_its_faces))
 }
 
 /// The tries of [`or_at_a_looser_tolerance`], and between them, where a contact line of the first
@@ -7345,7 +7390,10 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// The finer tolerance is known before the blend, but can't be all it is worked at: it holds for the
 /// whole body, and what else is picked with the edge that passes the corner (a boss's foot, an edge
 /// it meets there) may build at the body's own tolerance only.
-fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
+fn tight_then_looser<T>(
+    run: impl Fn() -> Result<T>,
+    past_its_faces: impl Fn() -> Result<bool>,
+) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside || in_a_last_try() {
         return run();
     }
@@ -7375,7 +7423,15 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
         let asked = match try_ {
             ToleranceTry::Finer => met,
             ToleranceTry::AsItIs => left_out,
-            _ => apart_at_a_corner(&refused),
+            _ => {
+                apart_at_a_corner(&refused) && {
+                    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+                    let known_not_to_fit = on_a_carried_face_now() && past_its_faces()?;
+                    crate::session::note_back(note);
+                    crate::session::failure_back(failed);
+                    !known_not_to_fit
+                }
+            }
         };
         if !asked {
             continue;
@@ -7394,12 +7450,65 @@ fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     Err(refused)
 }
 
+/// (not upstream, #38487) Whether the blend of `edges` at `sizes` is one round, chord blend or
+/// curvature-continuous round that adds material along an open edge, and is known to be larger
+/// than the faces beside that edge allow: its size is past the one the kernel names where it
+/// refuses such a blend for running off its face
+/// ([`FilletSession::lone_fill_past_its_faces`]). Read on a copy of `body`, from a session that
+/// is only prepared. `false` for every other blend, and where the question cannot be asked: it
+/// is asked only of a blend that has been refused, and decides whether that is built once more.
+///
+/// # Errors
+/// A cancellation, the fuel run out, or the body changed meanwhile.
+fn lone_fill_past_its_faces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    kind: Blend,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<bool> {
+    let (&[edge], &[size]) = (edges, sizes) else {
+        return Ok(false);
+    };
+    let one = [size];
+    let section = match kind {
+        Blend::Round => Section::Round(&one),
+        Blend::Curvature => Section::Curvature(&one),
+        Blend::Chord => Section::Chord(&one),
+        Blend::Chamfer => return Ok(false),
+    };
+    let read = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
+        let Some(&e) = list.get(edge) else {
+            return Ok(false);
+        };
+        let mut s = FilletSession::new(k, b)?;
+        prepare(k, &mut s, &[e], section, Vec::new())?;
+        s.lone_fill_past_its_faces(k, size)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("lone_fill_past_its_faces", &copy, |k, b| {
+                read(k, b, &mapped.edges)
+            })
+        }),
+        None => measure_body("lone_fill_past_its_faces", body, |k, b| {
+            let list = b.edge_list().to_vec();
+            read(k, b, &list)
+        }),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
+    }
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`]. Every
 /// route of [`blend_routes`] runs first as it does without the split; only where they all
 /// refuse and a session saw a round whose contact may cross a seam does the blend run again
 /// with the split as the last thing tried. Where that does not build either, the first
 /// refusal stands, and the whole of it may be tried once more at a looser tolerance
-/// ([`or_at_a_looser_tolerance`]).
+/// ([`or_at_a_looser_tolerance`]), unless a face is carried on and it is
+/// known not to fit ([`lone_fill_past_its_faces`]).
 ///
 /// All of that runs with a cylinder's seam that lies inside the blend's band left where it is, as
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
@@ -7428,12 +7537,13 @@ fn blend_impl_in(
                 split,
             )
         };
+        let past_its_faces = || lone_fill_past_its_faces(body, order, kind, edges, sizes);
         if band_seams_asked() {
-            return or_split_at_crossings(run);
+            return or_split_at_crossings(run, past_its_faces);
         }
-        match with_band_seams(false, || or_split_at_crossings(run)) {
+        match with_band_seams(false, || or_split_at_crossings(run, past_its_faces)) {
             (Err(refused), true) if !stops(&refused) => {
-                match with_band_seams(true, || or_split_at_crossings(run)).0 {
+                match with_band_seams(true, || or_split_at_crossings(run, past_its_faces)).0 {
                     Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
                     made => made,
                 }
@@ -7584,9 +7694,13 @@ fn picked_ends(body: &Body, edges: &[usize]) -> PickedEnds {
 
 /// What `run` ([`blend_routes`]) makes, and where it is refused and a session saw a round whose
 /// contact may cross a seam, what it makes with the split ([`blend_impl_in`]); the whole of it
-/// perhaps once more at a looser tolerance ([`or_at_a_looser_tolerance`]).
-fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
-    or_at_a_looser_tolerance(|| {
+/// perhaps once more at a looser tolerance, where `past_its_faces` does not say that it cannot
+/// fit ([`or_at_a_looser_tolerance`]).
+fn or_split_at_crossings(
+    run: impl Fn() -> Result<Blended>,
+    past_its_faces: impl Fn() -> Result<bool>,
+) -> Result<Blended> {
+    let whole = || {
         if seam_split() != SeamSplit::Off {
             return run();
         }
@@ -7607,7 +7721,8 @@ fn or_split_at_crossings(run: impl Fn() -> Result<Blended>) -> Result<Blended> {
             }
             (made, _) => made,
         }
-    })
+    };
+    or_at_a_looser_tolerance(whole, past_its_faces)
 }
 
 /// Whether any vertex of the picked edges has three or more incident edges, all of which are
