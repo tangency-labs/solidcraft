@@ -1143,6 +1143,10 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 if self.salt == "fav" {
                     crate::scenario::publish_handle(&format!("param:favorite:{}", r.name), response.rect.center());
                 }
+                // The open box shows it through `complete`.
+                if !editing {
+                    crate::parameter_hover::show(ui, response, self.expression(r), is_text_param(r));
+                }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
             _ => {}
@@ -2098,6 +2102,8 @@ struct Cache {
     doc_revision: u64,
     state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
+    /// The parameters in `all`, for the value of one ([`with_parameter`]).
+    rows: Arc<Vec<solidcraft_engine::doc::ParamRow>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
 }
@@ -2215,7 +2221,8 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
     publish_count::record();
     use solidcraft_engine::schema::parameters::CompletionKind;
     let mut seen = std::collections::HashSet::new();
-    let all = solidcraft_engine::cmd::completion_catalog(&app.session)
+    let (catalog, rows) = solidcraft_engine::cmd::completion_catalog(&app.session);
+    let all = catalog
         .into_iter()
         .filter(|s| seen.insert(s.text.clone()))
         .map(|s| {
@@ -2230,7 +2237,7 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
         })
         .collect();
     ctx.data_mut(|d| {
-        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), rows: Arc::new(rows), every });
     });
 }
 
@@ -2287,6 +2294,13 @@ pub(crate) fn suggestions_for(ctx: &egui::Context, word: &str, explicit: bool) -
 pub(crate) fn every_parameter(ctx: &egui::Context) -> Vec<Suggestion> {
     let Some(cache) = ctx.data(|d| d.get_temp::<Cache>(cache_id())) else { return Vec::new() };
     cache.all.iter().filter(|s| matches!(s.kind.as_str(), "parameter" | "group")).take(cache.every).cloned().collect()
+}
+
+/// What `read` makes of the parameter called `name`; nothing while there is none, or the list is
+/// not made yet (see [`request_completions`]).
+pub(crate) fn with_parameter<R>(ctx: &egui::Context, name: &str, read: impl FnOnce(&solidcraft_engine::doc::ParamRow) -> R) -> Option<R> {
+    let rows = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.rows)?;
+    rows.iter().find(|r| r.name == name).map(read)
 }
 
 /// Is `word` itself one of the known tokens (a parameter or dimension name, a constant or a

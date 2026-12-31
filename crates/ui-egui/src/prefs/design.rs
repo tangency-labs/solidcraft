@@ -111,6 +111,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
             for (setting, help, target, legacy) in [
                 (
+                    setting::default_units_for_imports as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
+                    "prefs.default_units_for_imports_tip",
+                    "default_units_for_imports",
+                    "Open STEP and other files in the units of new designs",
+                ),
+                (
                     setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
                     "ui.step_values_tip",
                     "step_values",
@@ -146,6 +152,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                     }
                 });
+                if target == "step_values" {
+                    fine_step_key(app, ui);
+                }
             }
         });
         // When SMLib's full check runs while features are computed (`diagnostics.validation`).
@@ -176,6 +185,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui_kit::segmented(ui, &mut selected, &labels, ui_kit::Segments { intrinsic: true, ..Default::default() });
                     if let Some(projection) = projections.get(selected) {
                         app.preferences.default_projection = *projection;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let help = tr!(app, "prefs.warn_other_projection_help");
+                    let response = setting::warn_other_projection(app, ui).backing_on_hover_text(help);
+                    crate::scenario::publish_target("prefs:warn_other_projection", response.rect);
+                    if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                        ui_kit::help_icon(ui, help);
                     }
                 });
                 // Each kind's built-ins, by size: the kind is the row's, so each shows its paper's title.
@@ -633,4 +650,25 @@ fn origin_plane_names(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
 /// The Length decimals example: 12.5 in `units` (not 12.5 mm), with `decimals`.
 pub(super) fn length_decimals_sample(units: &str, decimals: u8) -> String {
     format_length(12.5 / unit_scale(units).0, units, decimals)
+}
+
+/// The key held for fine steps, under the stepping it belongs to (#37117). Shown with stepping off
+/// too: the dimension window steps then as well.
+fn fine_step_key(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let help = if app.preferences.fine_step_key == FineStepKey::Shift {
+        tr!(app, "prefs.fine_step_key_tip_alt", alt = &FineStepKey::Alt.label()).to_string()
+    } else {
+        tr!(app, "prefs.fine_step_key_tip", shift = &FineStepKey::Shift.label()).to_string()
+    };
+    ui_kit::settings_row_help(ui, tr!(app, "prefs.fine_step_key"), &help, |ui| {
+        let labels = FineStepKey::ALL.map(FineStepKey::label);
+        let options = labels.each_ref().map(String::as_str);
+        let mut choice = FineStepKey::ALL.iter().position(|k| *k == app.preferences.fine_step_key).unwrap_or(0);
+        let targets = &["prefs:fine_step_key:alt", "prefs:fine_step_key:shift", "prefs:fine_step_key:ctrl"];
+        if ui_kit::segmented(ui, &mut choice, &options, ui_kit::Segments { intrinsic: true, targets, ..Default::default() })
+            && let Some(key) = FineStepKey::ALL.get(choice)
+        {
+            app.preferences.fine_step_key = *key;
+        }
+    });
 }
