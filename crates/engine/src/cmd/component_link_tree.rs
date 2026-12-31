@@ -588,8 +588,8 @@ pub(super) fn reroute_measurements(
     }
 }
 
-/// A canvas or decal on a face of the bodies a link's Import feature makes, as it was before the
-/// link's components changed ([`pictures_on_link`]).
+/// A canvas or decal on a face of a body inside a linked component, as it was before the link's
+/// components changed ([`pictures_on_link`]).
 struct LinkPicture {
     id: solidcraft_doc::ids::ObjectId,
     /// The way to the body's component: down to an occurrence of the linked component, then on from it.
@@ -602,21 +602,19 @@ struct LinkPicture {
     plane: Option<cad_values::Plane>,
 }
 
-/// The canvases and decals on the faces of the bodies linked component `top`'s Import `feature` makes,
-/// for [`keep_link_pictures`]. `shown` is the model those faces were found in.
-fn pictures_on_link(d: &Document, top: u64, feature: u64, shown: Option<&ModelState>) -> Vec<LinkPicture> {
-    if !d.has_canvas_on_linked_face(feature) {
+/// The canvases and decals on faces of the bodies inside linked component `top`, whichever feature
+/// made the face, for [`keep_link_pictures`]. `shown` is the model those faces were found in.
+fn pictures_on_link(d: &Document, top: u64, shown: Option<&ModelState>) -> Vec<LinkPicture> {
+    let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
+    let through = |c: &solidcraft_doc::canvas::Canvas| face::anchor(&c.plane)?.path.iter().position(|id| tops.contains(id));
+    if d.canvases.iter().all(|c| through(c).is_none()) {
         return Vec::new();
     }
     let values = d.param_values().0;
     let within = d.placements_within(top);
-    let tops: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
     let on_link = |c: &solidcraft_doc::canvas::Canvas| {
-        // A body that a later step moved into another component is not where the link has it.
-        let anchor = face::anchor(&c.plane)
-            .filter(|a| a.target.origin_feature == feature && a.component == d.legacy_body_component(&a.target.body, feature))?;
-        let through = anchor.path.iter().position(|id| tops.contains(id))?;
-        let (above, below) = anchor.path.split_at_checked(through + 1)?;
+        let anchor = face::anchor(&c.plane)?;
+        let (above, below) = anchor.path.split_at_checked(through(c)? + 1)?;
         let component = within.iter().find(|(id, path, _)| *id == anchor.component && path == below)?.2;
         Some(LinkPicture {
             id: c.id,
@@ -635,18 +633,22 @@ fn body_frame(d: &Document, component: &Mat, name: &str) -> Mat {
     d.body_offsets.get(name).map_or(*component, |offset| solidcraft_doc::mat_mul(component, offset))
 }
 
-/// `pictures` stay on their faces once each body of link `top` is in the component that has it now,
-/// `bodies` being the names of those the link's Import `feature` makes: a picture names the way to its
-/// body, so it is given the way there is to that body in the same place. Where there is none and the
-/// link has started or stopped keeping components (`switched`), the body was one of several placements
-/// of a part that are one body in the other form: the picture keeps its place on a fixed plane. Returns
-/// whether any changed, and the names of those now on a fixed plane.
+/// `pictures` stay on their faces once each body of link `top` is in the component that has it now: a
+/// picture names the way to its body, so it is given the way there is now. That is the way to the same
+/// occurrence, else to the placement that has the body in the same place, but not for an occurrence
+/// the design has taken out: its picture goes on no other. `bodies` are the names of the bodies the
+/// link's Import `feature` makes, and `state` the model with them.
+///
+/// Where the link has started or stopped keeping components (`switched`) and there is no such way, the
+/// body was one of several placements of a part, which are one body in the one form and a body each in
+/// the other: the picture keeps its place on a fixed plane. Returns whether any changed, and the names
+/// of those now on a fixed plane.
 fn keep_link_pictures(
     d: &mut Document,
-    top: u64,
-    feature: u64,
+    (top, feature): (u64, u64),
     pictures: &[LinkPicture],
     bodies: &BTreeSet<&str>,
+    state: Option<&ModelState>,
     switched: bool,
 ) -> (bool, Vec<String>) {
     let (mut changed, mut fixed) = (false, Vec::new());
@@ -658,19 +660,34 @@ fn keep_link_pictures(
         let Some(at) = d.canvases.iter().position(|c| c.id == picture.id) else { continue };
         let Some(mut anchor) = d.canvases.get(at).and_then(|c| face::anchor(&c.plane)).cloned() else { continue };
         let name = anchor.target.body.clone();
-        let owner = d.legacy_body_component(&name, feature);
-        let there = bodies.contains(name.as_str());
+        let built = state.and_then(|state| state.body(&name));
+        let owner = built.map_or_else(|| d.legacy_body_component(&name, feature), |body| d.model_body_component(body));
+        let there = built.is_some() || bodies.contains(name.as_str());
         if there && owner == anchor.component && within.iter().any(|(id, path, _)| *id == owner && *path == picture.below) {
             continue;
         }
-        let same = |component: &Mat| face::same_place(&body_frame(d, component, &name), &picture.body);
-        let way = within.iter().find(|(id, _, component)| there && *id == owner && same(component));
+        let ways = || within.iter().filter(move |(id, _, _)| there && *id == owner);
+        let last = picture.below.last();
+        let mut same_occurrence = ways().filter(|(_, path, _)| last.is_some() && path.last() == last);
+        let way = match (same_occurrence.next(), same_occurrence.next()) {
+            (Some(way), None) => Some(way),
+            _ if switched || last.is_none_or(|last| d.occurrences.iter().any(|o| o.id == *last)) => {
+                ways().find(|(_, _, component)| face::same_place(&body_frame(d, component, &name), &picture.body))
+            }
+            _ => None,
+        };
         let attached = way.is_some_and(|(_, below, component)| {
-            anchor.component = owner;
             anchor.path = picture.above.iter().chain(below).copied().collect();
-            // A picture of a part that is placed on its own holds where that component was from it.
-            let moved = solidcraft_doc::mat_inverse(component).map(|inverse| solidcraft_doc::mat_mul(&inverse, &picture.component));
-            moved.is_some_and(|moved| anchor.reframe_placement(&solidcraft_doc::IDENTITY, &moved).is_ok()) && anchor.validate().is_ok()
+            if anchor.component != owner {
+                anchor.component = owner;
+                // A picture of a part that is placed on its own holds where that component was from it.
+                let Some(inverse) = solidcraft_doc::mat_inverse(component) else { return false };
+                let moved = solidcraft_doc::mat_mul(&inverse, &picture.component);
+                if anchor.reframe_placement(&solidcraft_doc::IDENTITY, &moved).is_err() {
+                    return false;
+                }
+            }
+            anchor.validate().is_ok()
         });
         let Some(canvas) = d.canvases.get_mut(at) else { continue };
         if attached {
@@ -781,7 +798,7 @@ fn sync_doc_inner(
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
-    let pictures = pictures_on_link(d, top, feature, as_it_was.or(state));
+    let pictures = pictures_on_link(d, top, as_it_was.or(state));
     let switched = d.links.get(&top).is_some_and(|link| link.tree.is_some() != keep.structure());
     // A link that kept its design in one component and now keeps its components: the bodies
     // leave the linked component for the ones kept inside it. A joint side or a joint origin
@@ -1237,13 +1254,17 @@ fn sync_doc_inner(
             || old_bo.iter().any(|(n, prev)| d.body_offsets.get(*n).copied() != *prev);
     }
     let bodies: BTreeSet<&str> = by_slot.iter().map(|(name, _)| name.as_str()).collect();
-    let (pictures_changed, fixed_pictures) = keep_link_pictures(d, top, feature, &pictures, &bodies, switched);
+    let (pictures_changed, fixed_pictures) = keep_link_pictures(d, (top, feature), &pictures, &bodies, state, switched);
     changed |= pictures_changed;
-    if !fixed_pictures.is_empty() {
-        warnings.push(format!(
-            "{top_name}: {} stay where they are, on fixed planes, and no longer follow the faces they were on: put them on those faces again",
-            fixed_pictures.iter().map(|name| format!("image `{name}`")).collect::<Vec<_>>().join(", ")
-        ));
+    match fixed_pictures.as_slice() {
+        [] => {}
+        [one] => warnings.push(format!(
+            "{top_name}: image `{one}` stays where it is, on a fixed plane, and no longer follows the face it was on: put it on that face again"
+        )),
+        several => warnings.push(format!(
+            "{top_name}: images {} stay where they are, on fixed planes, and no longer follow the faces they were on: put them on those faces again",
+            several.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ")
+        )),
     }
 
     // Each flexible occurrence of the linked component has the design's joints for itself. A

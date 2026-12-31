@@ -2242,7 +2242,7 @@ fn pictures_stay_on_their_faces_when_a_link_starts_or_stops_keeping_components()
         pictures_in_place(&s, &was, (&[], 0.0), &format!("kept {keeps}, then {}", !keeps));
         assert_eq!(on_faces(&s), ["Label", "Side", "First", "Second unit", "Cover's"]);
         let warnings = switched["warnings"].to_string();
-        assert!(warnings.contains("image `Second plate` stay where they are") && warnings.matches("image `").count() == 1, "{warnings}");
+        assert!(warnings.contains("image `Second plate` stays where it is"), "{warnings}");
 
         // They follow the unit's first placement: all but the one on a fixed plane, and the one of a
         // component placed on its own, which keeps where the plate was from it.
@@ -2257,26 +2257,70 @@ fn pictures_stay_on_their_faces_when_a_link_starts_or_stops_keeping_components()
     }
 }
 
-/// A picture of this design on a part its linked design moves into another component stays on that
-/// placement of it (the same move as a joint's and a measurement's here): the first pin's top face,
-/// at (107, 8, 15).
+/// So does a picture on a face this design made on such a body: the floor of a pocket 4 mm deep.
 #[test]
-fn a_picture_follows_a_part_its_design_moves_into_another_component() {
-    let dir = scratch("picture-moved-in");
-    let (unit, picture) = (save_unit(&dir), save_picture(&dir));
+fn a_picture_in_a_pocket_cut_here_stays_when_the_link_starts_to_keep_components() {
+    let dir = scratch("picture-pocket");
+    let (picture, unit) = (save_picture(&dir), dir.join("unit.sc"));
+    let mut source = Session::default();
+    run(&mut source, "component.create", json!({"name": "Plate"}));
+    run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "file.save", json!({"path": unit}));
     let mut s = Session::default();
-    run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
-    run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [107, 8, 15]}, "width": 2, "name": "Pin's"}));
+    let unit_here = run(&mut s, "component.insert_design", json!({"path": unit, "structure": false}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": unit_here}));
+    let pocket = json!({"corner": [5, 5, 6], "length": 10, "width": 10, "height": 10, "operation": "cut", "targets": ["Block"]});
+    run(&mut s, "solid.box", pocket);
+    run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": [10, 10, 6]}, "width": 4, "name": "Floor"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
     let was = picture_corners(&s);
-    let mut source = open(&unit);
-    run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
-    run(&mut source, "occurrence.reparent", json!({"occurrence": "pin:1", "parent": "Cell"}));
-    run(&mut source, "file.save", json!({}));
-    let updated = run(&mut s, "component.update_links", json!({}));
-    assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
-    pictures_in_place(&s, &was, (&[], 0.0), "the pin moved into the cell");
+    let switched = run(&mut s, "component.link_mode", json!({"component": unit_here, "structure": true}));
+    assert_eq!(switched["warnings"], json!([]), "{switched}");
+    assert!((volume(&mut s) - 11600.0).abs() < 1e-6, "the pocket is still cut");
+    pictures_in_place(&s, &was, (&[], 0.0), "in the pocket");
     assert!(s.doc.canvases[0].on_face());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture of this design on a part its linked design moves into another component stays on that
+/// placement of it (the same move as a joint's and a measurement's here), also when the same edit
+/// raises the other placement. The pins' top faces are at (107, 8, 15) and, turned, at (127, 7, 15).
+/// A picture on a placement the design takes out goes on no other.
+#[test]
+fn a_picture_follows_a_part_its_design_moves_into_another_component() {
+    let edits = [("moved", 0.0), ("moved past a raised one", 20.0), ("taken out", 0.0)];
+    for (edit, raised) in edits {
+        let dir = scratch(&format!("picture-{}", edit.replace(' ', "-")));
+        let (unit, picture) = (save_unit(&dir), save_picture(&dir));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": unit, "translate": [100, 0, 0], "structure": true}));
+        for (name, at) in [("First pin", [107, 8, 15]), ("Second pin", [127, 7, 15])] {
+            run(&mut s, "canvas.insert", json!({"path": picture, "plane": {"face": at}, "width": 2, "name": name}));
+        }
+        let was = picture_corners(&s);
+        let mut source = open(&unit);
+        if edit == "taken out" {
+            run(&mut source, "selection.delete", json!({"occurrences": ["pin:1"]}));
+        } else {
+            let pin = if raised == 0.0 { "pin:1" } else { "pin:2" };
+            run(&mut source, "component.create", json!({"name": "Cell", "activate": false}));
+            run(&mut source, "occurrence.reparent", json!({"occurrence": pin, "parent": "Cell"}));
+        }
+        if raised != 0.0 {
+            run(&mut source, "occurrence.move", json!({"occurrence": "pin:1", "translate": [0, 0, raised]}));
+        }
+        run(&mut source, "file.save", json!({}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"], json!(["unit"]), "{updated}");
+        if edit == "taken out" {
+            assert_eq!(picture_corners(&s)["First pin"], None);
+        } else {
+            pictures_in_place(&s, &was, (&["First pin"], raised), edit);
+            assert!(s.doc.canvases.iter().all(|c| c.on_face()), "{edit}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A kept measurement (#39287) of a part its design moves into another component stays on that
