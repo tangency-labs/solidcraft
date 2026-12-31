@@ -2,8 +2,10 @@
 //! ready ([`Query`]) answers where its edges run, where a point lies on its faces and which way
 //! they face, how far a point is from an edge, which faces a ray meets, and its outline.
 
+use std::borrow::Cow;
+
 use solidcraft_kernel_api::record::Vec3;
-use solidcraft_kernel_api::record::brep::Brep;
+use solidcraft_kernel_api::record::brep::{Brep, Curve};
 use solidcraft_kernel_api::{OpKind, Queries};
 
 pub use solidcraft_kernel_api::query::{AxialExtent, OutlineStretch, QueryRefused, SurfacePoint};
@@ -126,6 +128,23 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// The curve edge `e`'s parameter is on: the one its intervals and [`Query::outline_stretches`]
+    /// are on. A kernel may give a curve on a parameter of its own, so where the record answers these
+    /// queries, the curve is the record's, whatever the kernel holding the body gives. Where that
+    /// kernel answers them, the curve is its own, never the record's in its place
+    /// ([`crate::Body::edge_exact`] takes that one): `None` when it gives no exact curve, or one over
+    /// another interval than it answers here.
+    #[must_use]
+    pub fn edge_parameters(&self, e: usize) -> Option<Cow<'a, Curve>> {
+        match &self.form {
+            Form::Record { record, .. } => record.edges.get(e).map(|x| Cow::Borrowed(x.parameters())),
+            Form::Held { body, held } => {
+                let exact = body.edge_curve(e)?.exact().filter(|x| held.edge_interval(e) == Some(x.interval))?;
+                Some(Cow::Owned(exact.form.unwrap_or(exact.curve)))
+            }
+        }
+    }
+
     /// The faces edge `e` bounds, once for each time a loop uses it.
     #[must_use]
     pub fn edge_faces(&self, e: usize) -> Vec<usize> {
@@ -174,6 +193,18 @@ impl<'a> Query<'a> {
     pub fn edge_distance(&self, e: usize, p: Vec3, sag: f64) -> Option<f64> {
         match &self.form {
             Form::Record { form, .. } => kernel().query_edge_distance(form, e, p, sag),
+            Form::Held { held, .. } => held.edge_distance(e, p, sag),
+        }
+    }
+
+    /// As [`Query::edge_distance`], from `points`, the edge's own [`Query::edge_points`] at `sag`
+    /// taken once by a caller measuring many points from one edge: the same answer, bit for bit.
+    /// A body another kernel holds is asked of that kernel ([`Query::edge_distance`]), its points
+    /// unused.
+    #[must_use]
+    pub fn edge_distance_from(&self, e: usize, points: &[(f64, Vec3)], p: Vec3, sag: f64) -> Option<f64> {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_edge_distance_from(form, e, points, p),
             Form::Held { held, .. } => held.edge_distance(e, p, sag),
         }
     }
@@ -265,7 +296,7 @@ impl<'a> Query<'a> {
     pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         match &self.form {
             Form::Record { form, .. } => kernel().query_ray_known_in_segment(form, o, d, accept, reach),
-            Form::Held { held, .. } => held.ray_known(o, d, accept, reach),
+            Form::Held { held, .. } => held.ray_known_in_segment(o, d, accept, reach),
         }
     }
 
@@ -471,6 +502,12 @@ mod tests {
             assert_eq!(got.edge_points(e, sag), want.edge_points(e, sag), "edge {e}");
             let p = Vec3::new(5.0, 5.0, 15.0);
             assert_eq!(got.edge_distance(e, p, sag), want.edge_distance(e, p, sag), "edge {e}");
+            // From the edge's points on the record path; asked of the kernel holding it, whatever
+            // points it is given.
+            let distance = want.edge_distance(e, p, sag).map(f64::to_bits);
+            let points = want.edge_points(e, sag).unwrap_or_default();
+            assert_eq!(want.edge_distance_from(e, &points, p, sag).map(f64::to_bits), distance, "edge {e}");
+            assert_eq!(got.edge_distance_from(e, &[], p, sag).map(f64::to_bits), distance, "edge {e}");
         }
         let points = [Vec3::new(5.0, 5.0, 30.0), Vec3::new(8.0, 5.0, 12.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(50.0, 0.0, 0.0)];
         for p in points {
@@ -490,6 +527,7 @@ mod tests {
         assert!(hits.as_ref().is_ok_and(|h| !h.is_empty()), "the ray meets the block");
         assert_eq!(got.ray(o, d, 1e-6, f64::INFINITY), hits);
         assert_eq!(got.ray_known(o, d, 1e-6, f64::INFINITY), want.ray_known(o, d, 1e-6, f64::INFINITY));
+        assert_eq!(got.ray_known_in_segment(o, d, 1e-6, 20.0), want.ray_known_in_segment(o, d, 1e-6, 20.0));
         let view = Vec3::new(0.0, 0.0, 1.0);
         let outline = want.outline_stretches(view, 40.0);
         assert!(outline.as_ref().is_ok_and(|o| !o.is_empty()), "the block has an outline");

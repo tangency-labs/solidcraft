@@ -1,1 +1,0 @@
-offset: a surface intersection curve that leaves a face's end at less than the tangent-boundary angle, the surfaces crossing, is traced instead of being taken for two touching points at its ends (#35332), and a face drafted or moved a hair into a hole, its walls meeting a hair along the moved face's edge from where its loops cross, builds where it was refused (#35332)

@@ -1,5 +1,5 @@
 //! STEP (ISO 10303-21) export of SolidCraft bodies: AP242 product structure, assemblies, names,
-//! colours, layers and physical materials, written by solidcore-step
+//! colours, layers, physical materials and the curves of sketches, written by solidcore-step
 //! ([`solidcore_step::write::product`]) from each body's record, paint and material.
 
 use solidcore_step::write::product::{self, Colour, ExportError, Material};
@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, CurveSet, SetCurve, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -55,7 +55,7 @@ fn export_body<'a>(b: &ExportBody<'a>) -> product::ExportBody<'a> {
 
 fn kernel_error(e: ExportError) -> KernelError {
     match e {
-        ExportError::Body { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
+        ExportError::Body { .. } | ExportError::Curves { .. } | ExportError::Record { .. } => KernelError::Failed(e.to_string()),
         ExportError::Nothing
         | ExportError::BadReference
         | ExportError::Recursive
@@ -70,6 +70,13 @@ fn kernel_error(e: ExportError) -> KernelError {
 /// STEP text (AP242) for products with bodies and assembly placements; `root` is the top product.
 /// A mesh body is refused before anything is written.
 pub fn step_export_products(products: &[ExportProduct], root: usize, header: &StepHeader) -> Result<String> {
+    step_export_products_with_curves(products, &[], root, header)
+}
+
+/// [`step_export_products`] with curves: `curves` holds each product's sets, in the product's
+/// coordinates and in the order of `products` (a product past its end has none), so that a set is
+/// at each place its product is. A product may have curves and no body.
+pub fn step_export_products_with_curves(products: &[ExportProduct], curves: &[Vec<CurveSet>], root: usize, header: &StepHeader) -> Result<String> {
     let _span = solidcraft_profile::span("kernel", "step_export_products");
     for b in products.iter().flat_map(|p| &p.bodies) {
         b.body.require_brep("STEP export")?;
@@ -84,7 +91,7 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
             children: p.children.clone(),
         })
         .collect();
-    product::products(&list, root, &product_header(header)).map_err(kernel_error)
+    product::products_with_curves(&list, curves, root, &product_header(header)).map(|written| written.text).map_err(kernel_error)
 }
 
 /// STEP text for bodies of one part, named after the file.
@@ -107,9 +114,20 @@ pub fn step_export_bodies_with_face_names(
 }
 
 /// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
-/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+/// index) written even where it is a whole sphere's seam ([`product::bodies_with_curves`]).
 fn export_bodies_keeping(
     bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<StepExport> {
+    export_part(bodies, &[], header, face_name, keep_edge)
+}
+
+/// [`export_bodies_keeping`] with `curves` beside the bodies.
+fn export_part(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
     keep_edge: impl Fn(usize, usize) -> bool,
@@ -118,8 +136,8 @@ fn export_bodies_keeping(
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
-        .map_err(kernel_error)?;
+    let list = bodies.iter().map(export_body).collect();
+    let written = product::bodies_with_curves(list, curves.to_vec(), &product_header(header), face_name, keep_edge).map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -136,9 +154,21 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
+    step_export_bodies_with_curves(bodies, &[], header, face_name, pmi)
+}
+
+/// [`step_export_bodies_with_pmi`] with the sets `curves` beside the bodies, in the coordinates of
+/// the bodies. There may be curves and no body; with neither the export is refused.
+pub fn step_export_bodies_with_curves(
+    bodies: &[ExportBody],
+    curves: &[CurveSet],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    pmi: &StepPmi,
+) -> Result<StepExport> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
     let kept = pmi::edges_named(&records, pmi);
-    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let written = export_part(bodies, curves, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
     let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
@@ -300,6 +330,53 @@ mod tests {
             let read = crate::step_import(&written.text).unwrap();
             let paint = read.bodies[0].body.paint().unwrap();
             assert_eq!(paint.faces.iter().map(|f| (f.face, f.color)).collect::<Vec<_>>(), [(0, [1.0, 0.0, 0.0])], "{items:?}");
+        }
+    }
+
+    /// #42895: the writer emits a box in each edition. Add an angle to its
+    /// distance context, then change just the angle's name. Reading the solid
+    /// still succeeds, but both directions must report the same WR1 failure.
+    #[test]
+    fn uncertainty_names_are_checked_on_the_emitted_and_imported_exchange() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let bodies = [ExportBody { name: "Block".into(), body: &body, color: None }];
+        for edition in [Ap242Edition::First, Ap242Edition::Second, Ap242Edition::Third, Ap242Edition::Fourth] {
+            let text = step_export_bodies(&bodies, &StepHeader { edition, ..Default::default() }).unwrap();
+            crate::step_check_uncertainty(&text, edition).unwrap();
+            let other = if edition == Ap242Edition::First { Ap242Edition::Second } else { Ap242Edition::First };
+            assert!(crate::step_check_uncertainty(&text, other).unwrap_err().to_string().contains("expected AP242 edition"));
+            let ex = p21::parse(&text).unwrap();
+            let (&context, entity) = ex.entities.iter().find(|(_, e)| e.has("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT")).unwrap();
+            let first = entity.record("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT").unwrap()[0].as_list().unwrap()[0].as_ref_id().unwrap();
+            let rad = ex.entities.iter().find(|(_, e)| e.has("PLANE_ANGLE_UNIT")).unwrap().0;
+            let next = ex.entities.keys().next_back().unwrap() + 1;
+            let distinct = text
+                .replace(
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first}))"),
+                    &format!("GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{first},#{next}))"),
+                )
+                .replace("DATA;", &format!("DATA;\n#{next}=UNCERTAINTY_MEASURE_WITH_UNIT(PLANE_ANGLE_MEASURE(0.1),#{rad},'angle_accuracy','');"));
+            crate::step_check_uncertainty(&distinct, edition).unwrap();
+            let clean = crate::step_import(&distinct).unwrap();
+            assert!(clean.warnings.is_empty(), "{:?}", clean.warnings);
+
+            let conflict = distinct.replace("'angle_accuracy'", "'distance_accuracy_value'");
+            let refused = crate::step_check_uncertainty(&conflict, edition).unwrap_err().to_string();
+            let read = crate::step_import(&conflict).unwrap();
+            assert_eq!(read.bodies.len(), 1);
+            let expected = format!(
+                "AP242 edition {} consistent_uncertainty WR1 failed: context #{context} gives measures #{first} and #{next}",
+                edition.number()
+            );
+            assert!(refused.contains(&expected), "{refused}");
+            assert!(
+                read.report
+                    .issues
+                    .iter()
+                    .any(|i| i.kind == crate::IssueKind::File && i.item == Some(read.bodies[0].source_item) && i.detail.contains(&expected)),
+                "{:?}",
+                read.warnings
+            );
         }
     }
 
@@ -641,8 +718,7 @@ mod tests {
         // The geometric tolerance's own attributes: name, description, magnitude, toleranced aspect.
         let gt = |e: &p21::Entity| e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params()).to_vec();
         assert_eq!(tolerances[1].params().len(), 5, "perpendicularity carries its datum system");
-        assert_eq!(tolerances[3].params().len(), 6, "circular runout: datum system and its unset angle");
-        assert_eq!(tolerances[3].params()[5], p21::Param::Null);
+        assert_eq!(tolerances[3].params().len(), 5, "circular runout carries its datum system and no attribute of its own");
         let value = |e: &p21::Entity| {
             let m = ex.get(gt(e)[2].as_ref_id().unwrap()).unwrap();
             assert_eq!(m.name(), "LENGTH_MEASURE_WITH_UNIT");
@@ -1035,8 +1111,9 @@ mod tests {
 
     /// A size whose feature is a datum (RFC 0025 S3): the pin's Ø10 with datum A is one
     /// `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` naming the pin's cylinder face, related to datum A,
-    /// with its own value; a frame may name A. A datum on a distance, or a letter used twice,
-    /// refuses the export.
+    /// with its own value; a frame may name A. It applies to itself, as WR1 of the entity in the
+    /// AP242 schema asks from edition 2 on. A datum on a distance, or a letter used twice, refuses
+    /// the export.
     #[test]
     fn a_size_on_a_datum_feature_is_one_dimensional_size_with_datum_feature() {
         let with_datum = |p: &mut StepPmi| {
@@ -1061,7 +1138,7 @@ mod tests {
         let sized = named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE");
         let [(feature, entity)] = sized.as_slice() else { panic!("one size with datum feature\n{}", written.text) };
         let p = entity.params();
-        assert_eq!((p[0].as_str(), p[3].as_enum(), &p[4], p[5].as_str()), (Some("A"), Some("T"), &p21::Param::Derived, Some("diameter")));
+        assert_eq!((p[0].as_str(), p[3].as_enum(), p[4].as_ref_id(), p[5].as_str()), (Some("A"), Some("T"), Some(*feature), Some("diameter")));
         let side = (0..pin.face_count()).find(|f| matches!(crate::face_surface(&pin, *f), Some(crate::FaceSurface::Cylinder { .. }))).unwrap();
         let faces: Vec<u64> = named("GEOMETRIC_ITEM_SPECIFIC_USAGE")
             .iter()
