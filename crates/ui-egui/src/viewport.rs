@@ -1815,6 +1815,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
         hash_shadow_casts(app, &mut h);
     }
     app.preferences.sketch_halo.hash(&mut h);
+    app.preferences.sketch_line_scale.to_bits().hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
     app.preferences.fade_other_component_sketches.hash(&mut h);
@@ -6388,6 +6389,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // All the halos go first, so one curve's halo never cuts into another where they meet.
         let unit = dash_unit(app.cam.half_height());
         let mut strokes = Vec::new();
+        // As thick as Preferences › Sketch sets them (#12374).
+        let solid = crate::prefs::sketch_line_width(&app.preferences, crate::prefs::SKETCH_CURVE_WIDTH);
+        let thin = crate::prefs::sketch_line_width(&app.preferences, 1.2);
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
         let host = if frames.len() == 1 && own.contains(&sid) { sketch_host_colour(app, &st, &host_names, sid) } else { None };
@@ -6425,7 +6429,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
-            strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
+            strokes.push((segs, sc.color(colour), if cons { thin } else { solid }, haloed));
         }
         // A shown sketch's curves are drawn on top of the model, x-rayed through every body, the
         // open one and the finished ones alike (owner, 0.67): one shown behind or inside a body,
@@ -9765,6 +9769,27 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             planes.push((t, Hit::Plane { name, point: o + d * t, feature }));
         }
     }
+    // A plane seen edge-on is a line with no area to hit. The tools that take that line, the one
+    // where the plane cuts the sketch, pick it within an axis's reach (#7705).
+    if active_tool.is_some_and(crate::tools::takes_plane_line) && crate::sketch_view::active_sketch(app).is_some() {
+        let quads = origin_planes(app).into_iter().map(|(name, n, q)| (name.to_string(), None, n, q)).chain(construction_quads_in(&shown_session));
+        for (name, feature, normal, q) in quads {
+            if !edge_on(normal, d) {
+                continue;
+            }
+            let sides = (0..4).filter_map(|i| {
+                let (a, b) = (q[i], q[(i + 1) % 4]);
+                if seg_dist(pos, proj.to_screen(a)?, proj.to_screen(b)?) >= 5.0 {
+                    return None;
+                }
+                let point = cad_geom::vec_geom::axis_line_nearest_ray((a + b) * 0.5, b - a, o, d, 1.0 - 1e-9, a.dist(b) * 0.5)?;
+                Some((point.dist(o), point))
+            });
+            if let Some((t, point)) = sides.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                planes.push((t, Hit::Plane { name, point, feature }));
+            }
+        }
+    }
     planes.sort_by(|a, b| a.0.total_cmp(&b.0));
     // Planes give way to a face or profile at the same depth (a floor on the XZ plane). While a
     // dialog waits for a plane they are drawn over the bodies, so when the nearest face hides the
@@ -11282,8 +11307,13 @@ pub(crate) fn component_selection(app: &SolveApp, body: &str) -> Sel {
     Sel::Body { name: body.to_string() }
 }
 
-/// A pick for the open dialog's active input (a click, or a Select Other row).
+#[cfg(test)]
 pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
+    dialog_pick_with_add(app, hit, sel, false);
+}
+
+/// A pick for the open dialog's active input (a click, or a Select Other row).
+pub(crate) fn dialog_pick_with_add(app: &mut SolveApp, hit: &Hit, sel: Sel, add: bool) {
     // While OK computes, the dialog's inputs hold.
     if app.applying.is_some() {
         return;
@@ -11321,7 +11351,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     // Oriented frame picks remember the face that supplied the point (#11476).
-    let snaps = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::takes_snaps(d) || crate::dialogs_align::frames::picking(d));
+    let snaps = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::takes_snaps(d) || crate::pick_frame::picking(d));
     let mut from_face = crate::dialogs_assembly::face_point_source(app, snaps, &sel);
     let Some(mut d) = app.dialog.take() else { return };
     let mut sel = sel;
@@ -11369,6 +11399,7 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
             d.pick(&app.session, sel.clone());
             d.active = on;
         }
+        crate::hole_place::PickMove::No if matches!(d.kind, crate::dialogs::Kind::Measure { .. }) => d.pick_with_add(&app.session, sel.clone(), add),
         crate::hole_place::PickMove::No => crate::dialogs_frame::pick_hit(app, &mut d, hit, sel.clone()),
         crate::hole_place::PickMove::Moved | crate::hole_place::PickMove::Spent => {
             // A hole added, moved or taken out by the pick goes back with Undo as a pick does.
@@ -12085,6 +12116,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.preferences.show_selected_hidden_edges.hash(&mut h);
     // The edge under the pointer is drawn at the width Preferences › Appearance sets (#22042).
     crate::prefs::hover_edge_width(&app.preferences).to_bits().hash(&mut h);
+    // Lit sketch curves are as much wider as the curves beneath them (#12374).
+    app.preferences.sketch_line_scale.to_bits().hash(&mut h);
     app.viewport.hover_feature.hash(&mut h);
     app.viewport.hover_bodies.hash(&mut h);
     crate::browser::selected_weld(app).hash(&mut h);
@@ -13240,6 +13273,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         return (sc, follows_view);
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
+    // A picked sketch curve is lit over the curve, however thick that is drawn (#12374).
+    let curve_lit = crate::prefs::sketch_highlight_width(&app.preferences, 3.5);
     let (hover_edge, selected_edge) =
         (EdgeColours::new(&mut feedback, t.hover_edge, t.hover_edge_halo), EdgeColours::new(&mut feedback, t.sel_edge, t.sel_edge_rim));
     let mut hover_instances = HighlightInstances::default();
@@ -13492,7 +13527,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 for ss in st.sketches.iter().filter(|ss| sketch.is_none_or(|k| ss.feature == k)) {
                     if let Some(w) = ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)) {
                         for q in w.pts.windows(2) {
-                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                            feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, curve_lit, true);
                         }
                     }
                 }
@@ -13509,14 +13544,14 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
                         for (a, b) in sketch_segments(pts, mode, dash_unit(app.cam.half_height()), phase) {
-                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                            feedback.line(a.to_f32(), b.to_f32(), sel_edge, curve_lit, true);
                         }
                     }
                 } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i)))
                     && w.ink_diameter.is_none()
                 {
                     for q in w.pts.windows(2) {
-                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, 3.5, true);
+                        feedback.line(q[0].to_f32(), q[1].to_f32(), sel_edge, curve_lit, true);
                     }
                 }
             }
@@ -13540,7 +13575,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
     }
     // Draw every rim before any core so adjacent selected curves meet without a gap.
-    for (colour, width) in selected_edge.strokes(3.5) {
+    for (colour, width) in selected_edge.strokes(curve_lit) {
         for (a, b) in &selected_curve_segments {
             feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
         }
@@ -13620,7 +13655,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
+                feedback.line(a.to_f32(), b.to_f32(), sel_edge, curve_lit, true);
             }
         }
     }
@@ -13639,7 +13674,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, curve, &ss.plane, &pts)
             });
             for (a, b) in sketch_segments(&pts, mode, unit, phase) {
-                feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, 3.0, true);
+                feedback.line(a.to_f32(), b.to_f32(), hover_edge_col, crate::prefs::sketch_highlight_width(&app.preferences, 3.0), true);
             }
         }
     }
@@ -14169,6 +14204,11 @@ pub(crate) fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     p.distance(a + ab * t)
 }
 
+/// Whether a plane with the unit normal `normal` shows as a line along the view ray `d`.
+pub(crate) fn edge_on(normal: Vec3, d: Vec3) -> bool {
+    cad_geom::axis_geom::is_square_to(normal, d, 1e-2 * d.len())
+}
+
 /// Raw point on the active sketch plane under screen `pos` without snapping.
 pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Vec2> {
     let sid = app.session.active_sketch?;
@@ -14570,7 +14610,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.preview.rolled_back = preview_should_roll_back(app, preview_held, platform, busy_dragging);
     }
     let proj = projection(app, rect);
-    crate::snap_cycle::update(app, &proj, app.viewport.mouse);
+    crate::snap_cycle::update(app, ui.ctx(), &proj, app.viewport.mouse);
     let skip_picking = crate::pattern_skip::active(app);
     let skip_markers = crate::pattern_skip::project(app, &proj);
     if let Ok(mut cache) = app.viewport.display.lock() {
@@ -14605,6 +14645,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         || app.cam_anim.is_some();
     let joint_handle_pointer = hover.is_some_and(|p| inside && crate::joint_handles::owns_pointer(app, &proj, p));
     let canvas_handle_pointer = hover.is_some_and(|p| inside && crate::browser_canvas::owns_pointer(app, &proj, p));
+    // The box of the frame or datum open in its tool covers what is behind it.
+    let annotation_pointer = hover.is_some_and(|p| inside && crate::model_gdt::owns_pointer(app, &proj, p));
     // Calibration, straighten, and trace markers keep their own click path. Only Edit Canvas grips block a click here.
     let canvas_grip_pointer = (canvas_handle_pointer || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some()))
         && !app.tree.canvas_panel.as_ref().is_some_and(|panel| panel.picks_points() || panel.trace);
@@ -14636,6 +14678,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !canvas_handle_pointer
+            && !annotation_pointer
             && !navigating
             && !dragging_layer
             // A part dragged in from the parts library lands in the design, not on a face.
@@ -14864,6 +14907,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let edge_px = edge_px(app, ui.ctx(), paint_vp.to_f32(), size_px);
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
+        crate::ref_images::report_decode_errors(app);
         images.extend(crate::plugin_screens::gpu_images(app));
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
@@ -15529,7 +15573,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
-            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p) {
+            } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p, resp.double_clicked()) {
                 // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
                 // placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
@@ -15621,7 +15665,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         let before = crate::dialogs_move::before_model_pick(app);
                         let point = before.as_ref().and_then(|_| crate::dialogs_move::snapped_point(app, &hit, &proj, p));
-                        dialog_pick(app, &hit, sel);
+                        dialog_pick_with_add(app, &hit, sel, add);
                         crate::dialogs_move::after_model_pick(app, point, before);
                     }
                 } else if body_row_click(app, add && allow_toggle) {
@@ -16596,6 +16640,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && rect.contains(a)
             && !crate::shell::covered(app, a)
             && !axes.contains(a)
+            && !crate::model_gdt::owns_pointer(app, &proj, a)
         {
             // The lasso (#4376) follows the pointer from the press; the rectangle spans it.
             let lasso_mode = app.ui.lasso_select;
@@ -16630,6 +16675,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::select_other::show_area_chips(app, ui.ctx());
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
+    crate::ref_images::report_decode_errors(app);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
     crate::dialogs_assembly::origins(app, &painter, &proj, &marker_frames);
@@ -18298,21 +18344,22 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             if crate::sketch_tools::trim_hover_piece(app, *sketch, id).is_some()
                 || crate::sketch_tools::trim_hover_piece_3d(app, *sketch, id, *point).is_some() => {}
         Some(Hit::SketchCurve { sketch, id, .. }) => {
+            let lit = Stroke::new(crate::prefs::sketch_highlight_width(&app.preferences, 3.0), col);
             if let Some(ss) = st.sketch(*sketch)
                 && let Some(ci) = ss.sketch.curve_index(id)
             {
                 if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                     let part = [ss.plane.to_world(a), ss.plane.to_world(b)];
                     let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &part);
-                    crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                    crate::tools::paint_sketch_path(&part, mode, phase, painter, proj, lit);
                 } else {
                     for part in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, proj).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, part);
-                        crate::tools::paint_sketch_path(part, mode, phase, painter, proj, Stroke::new(3.0, col));
+                        crate::tools::paint_sketch_path(part, mode, phase, painter, proj, lit);
                     }
                 }
             } else if let Some(w) = st.sketch(*sketch).and_then(|ss| ss.sketch.wire_index(id).and_then(|i| ss.sketch.wires.get(i))) {
-                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, Stroke::new(3.0, col));
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, lit);
             }
         }
         Some(Hit::SketchMidpoint { sketch, at, .. }) => {

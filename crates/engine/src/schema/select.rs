@@ -1,6 +1,6 @@
 //! Contracts and result types for the selection commands in `cmd/edit.rs`: `select.set`,
-//! `select.filter`, `select.clear`, `select.same_look`, `select.edge_loop`, `select.sharp_edges` and
-//! `select.parallel_edges`.
+//! `select.filter`, `select.clear`, `select.same_look`, `select.same_surface`, `select.edge_loop`,
+//! `select.sharp_edges` and `select.parallel_edges`.
 //!
 //! `select.set` reads `items` and `add` from the raw JSON. Each item reads as the handler reads
 //! it ([`read_item`] is the handler's own first step, so a call the handler takes is a call the
@@ -158,6 +158,47 @@ pub struct SameLookParams {
     pub face: Option<usize>,
 }
 
+/// Select every face of a body that lies on the same kind of surface as one of its faces (that face
+/// included), whatever its size, place or radius: all the cylinders of a plate with holes, say. The
+/// kind is the one the kernel holds the face on, never read off the mesh. `body` and `face` name the
+/// face together, or `kind` names the kind. Without `face` and `kind` the selected faces give them:
+/// several selected faces each add their own kind on their own body. Without `body`, `kind` searches
+/// the bodies selected, or whose faces are. When nothing is of that kind, nothing is selected. A mesh
+/// body is refused, as is more than 10,000 faces. What it selects is `select.set`'s own reply. Not an
+/// undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SameSurfaceParams {
+    /// The name of a solid or surface body in the design. Default: the bodies of the selection.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// The index of a face of `body`, which must be named too. Default: the selected faces.
+    #[serde(default)]
+    pub face: Option<usize>,
+    /// The kind of surface to select, instead of a `face` that shows it.
+    #[serde(default)]
+    pub kind: Option<SurfaceType>,
+}
+
+/// A kind of surface, as Select Same Surface Type tells faces apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceType {
+    /// A flat face.
+    Plane,
+    /// A round face of one radius: a hole, a shaft, a fillet along a straight edge.
+    Cylinder,
+    /// A face that narrows evenly round an axis: a countersink, a chamfer round a hole.
+    Cone,
+    /// Part of a ball.
+    Sphere,
+    /// Part of a ring: a fillet round a hole or a shaft.
+    Torus,
+    /// Any other surface, such as a loft's walls or a flat face the kernel holds as a spline.
+    Freeform,
+}
+
 /// Select every straight edge of a solid body that runs parallel to one straight edge of it (the
 /// edge itself included): four on a box. Directions are the edges' exact lines, never the mesh,
 /// and parallel means within a hundredth of a degree, either way along. `edge` is an edge index of
@@ -247,7 +288,9 @@ pub enum EdgeConvexity {
 /// name the edge together; without them, the last selected edge. `face` says which of the edge's
 /// faces gives the loop. Without it, a flat face comes before a curved one (a fillet or a hole's
 /// wall), then a face with more than one loop (the edge bounds a pocket, a hole or a boss on it),
-/// then the face with the lowest index. The loop follows the face, so a vertex where three or more
+/// then the face with the lowest index. A free edge of a sheet, with only one face, gives without
+/// `face` the loop of free edges round the opening it bounds, across as many faces as it takes, as
+/// Patch closes it. The loop follows the face, so a vertex where three or more
 /// edges meet does not make the choice ambiguous. A mesh body has no edge loops and is refused.
 /// Not an undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -258,7 +301,8 @@ pub struct EdgeLoopParams {
     pub body: Option<String>,
     /// The index of an edge of that body. Given with `body`; default: the last selected edge.
     pub edge: Option<usize>,
-    /// The index of the face whose loop is selected: one of the edge's faces.
+    /// The index of the face whose loop is selected: one of the edge's faces. Give it to take the
+    /// loop round a sheet's face from one of its free edges.
     pub face: Option<usize>,
     /// Add the loop to the current selection instead of replacing it. Default: false.
     pub add: Option<bool>,
@@ -269,7 +313,7 @@ pub struct EdgeLoopParams {
 pub struct EdgeLoopResult {
     /// How many items are selected now.
     pub selected: usize,
-    /// The face whose loop was selected.
+    /// The face whose loop was selected; for a sheet's opening, the face of the edge given.
     pub face: usize,
     /// The loop's edges, in the order the loop runs, each once.
     pub edges: Vec<usize>,
