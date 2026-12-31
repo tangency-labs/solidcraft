@@ -334,6 +334,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                 }
                 group_checkbox(app, ui);
                 only_unused(app, ui, d, all);
+                super::variants::entry(app, ui, d, all);
                 if d.redesign.selected.len() >= 2 {
                     ui_kit::divider(ui, "bulk_naming");
                     let selected: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
