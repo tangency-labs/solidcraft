@@ -13,6 +13,7 @@ annotation.begin                  model annotations: no geometry, tested in crat
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check.audit            model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.check.compare          model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.choices                model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.add              model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.datum.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
@@ -79,6 +80,7 @@ browser.find                      the browser tree: search by name; crates/engin
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
 browser.move                      the browser tree: order, groups and folding
+browser.name_order                display order only, tested in crates/ui-egui/src/occurrence_ui_tests.rs
 browser.opacity                   display only: crates/engine/src/cmd/browser.rs tests
 browser.order                     the browser tree: order, groups and folding
 browser.rename_group              the browser tree: order, groups and folding
@@ -799,6 +801,7 @@ sketch.slot.arc_center            2D sketch only (the sketch solver and engine t
 sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.snap.hold                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.next                  2D sketch only (the window's drawing snap); no kernel operation
 sketch.snap.previous              2D sketch only (the window's drawing snap); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation

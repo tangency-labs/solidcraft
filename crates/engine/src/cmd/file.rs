@@ -2151,7 +2151,33 @@ struct KicadRead {
     imported: solidcraft_io::KicadImport,
     board_path: String,
     bytes: Vec<u8>,
-    refused: Vec<String>,
+    refused: RefusedModels,
+}
+
+/// The folders of component models that the caller's own folders refused.
+#[derive(Default)]
+struct RefusedModels {
+    folders: Vec<String>,
+    /// A plugin a person runs was refused, not an agent (#43666).
+    plugin: bool,
+}
+
+impl RefusedModels {
+    /// The one warning for all of them; nothing when none was refused. `again`: how to get the
+    /// models is said too, for whoever can open the board again.
+    fn warning(&self, again: bool) -> Option<String> {
+        if self.folders.is_empty() {
+            return None;
+        }
+        let folders = self.folders.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+        let (who, how) = if self.plugin {
+            ("plugin", "to choose another folder, install the plugin again in Preferences > Plugins, then open the board again")
+        } else {
+            ("agent", "allow a folder with `--allow-path <folder>` in the MCP server's arguments, then open the board again")
+        };
+        let text = format!("component models in {folders} are outside the folders this {who} may use, so those components have no model");
+        Some(if again { format!("{text}: {how}") } else { text })
+    }
 }
 
 fn read_board(path: &str, options: &solidcraft_io::KicadOptions, paths: &KicadPaths) -> Result<KicadRead> {
@@ -2171,20 +2197,21 @@ fn board_from_bytes(board_path: String, bytes: Vec<u8>, options: &solidcraft_io:
     let access = KicadModelAccess { board: board_path.as_str(), libraries: &libraries };
     // The folders of the models the agent's folders refused: the warning a model gets is a few
     // words, so the folders and how to allow them are told once, by the caller.
-    let refused_folders = std::cell::RefCell::new(Vec::<String>::new());
+    let refused_folders = std::cell::RefCell::new(RefusedModels::default());
     let mut load = |model: &str| {
         let resolved = paths.resolve(model, &model_dir).map_err(|e| e.to_string())?;
         read_kicad_model(&resolved, &access).map_err(|e| {
             if e.kind() != std::io::ErrorKind::PermissionDenied {
                 return format!("{resolved}: {e}");
             }
-            if e.to_string().contains("outside the folders this agent may use")
+            if solidcraft_io::vfs::outside_scope(&e)
                 && let Some(folder) = std::path::Path::new(&resolved).parent()
-                && let Ok(mut folders) = refused_folders.try_borrow_mut()
+                && let Ok(mut refused) = refused_folders.try_borrow_mut()
             {
+                refused.plugin |= solidcraft_io::vfs::outside_plugin_scope(&e);
                 let folder = folder.display().to_string();
-                if !folders.contains(&folder) {
-                    folders.push(folder);
+                if !refused.folders.contains(&folder) {
+                    refused.folders.push(folder);
                 }
             }
             e.to_string()
@@ -2252,13 +2279,8 @@ fn add_kicad_with(
     }
     let bodies: Vec<String> = features.iter().flat_map(|feature| created_bodies(s, *feature)).collect();
     let mut warnings = json!(feature.warnings);
-    if !refused.is_empty()
-        && let Some(list) = warnings.as_array_mut()
-    {
-        let folders = refused.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-        list.push(json!(format!(
-            "component models in {folders} are outside the folders this agent may use, so those components have no model: allow a folder with `--allow-path <folder>` in the MCP server's arguments, then open the board again"
-        )));
+    if let (Some(warning), Some(list)) = (refused.warning(true), warnings.as_array_mut()) {
+        list.push(json!(warning));
     }
     let mut out = json!({"path": path, "board_path": board_path, "feature": id, "name": feature_name, "bodies": bodies, "created_bodies": bodies, "warnings": warnings});
     // The component the board was placed in, as the other imports report theirs.
@@ -2338,10 +2360,7 @@ pub(super) fn replace_kicad(s: &mut Session, comp: u64, board: &str, bytes: Vec<
     match built {
         Ok(_) => {
             let mut warnings = warnings;
-            if !refused.is_empty() {
-                let folders = refused.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
-                warnings.push(format!("component models in {folders} are outside the folders this agent may use, so those components have no model"));
-            }
+            warnings.extend(refused.warning(false));
             Ok(KicadReplaced { digest: solidcraft_doc::DesignLink::file_digest(&bytes), warnings })
         }
         Err(e) => {
@@ -3549,12 +3568,17 @@ fn opened_design(
     } else {
         Vec::new()
     };
-    // A saved model another build computed: a body the rebuild changed is kept as it was saved.
-    let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+    // Both on the kernel of the design just opened: the command runs on that of the design it
+    // replaced.
+    let runs_on = s.doc.runs_on.clone();
+    let (kept, kernel) = runs_on.run(|| {
+        // A saved model another build computed: a body the rebuild changed is kept as it was saved.
+        let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+        // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It
+        // opens all the same.
+        (kept, solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model))
+    });
     let as_saved = kept.is_empty();
-    // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
-    // all the same.
-    let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     let now = solidcraft_io::design_lock::now_secs();
     // A lock left behind by an app that is gone is cleared before the question of who has the
@@ -4821,12 +4845,16 @@ impl Session {
 
     /// Whether a rolled-back design has unpinned or colliding body names past the marker (e.g.
     /// linked or imported bodies saved with empty or un-disambiguated `body_names`, or
-    /// body-producing features past the marker whose stored names are still empty), so
-    /// [`Self::pin_rolled_back_body_names`] should pin their evaluated names.
+    /// body-producing features past the marker whose stored names are still empty), or refers past
+    /// the marker to numbered face pieces without the direction they are counted along, so
+    /// [`Self::pin_rolled_back_body_names`] should pin what the whole timeline gives.
     fn needs_rolled_back_body_name_pinning(&self) -> bool {
         let Some(marker) = self.doc.marker.filter(|&m| m < self.doc.features.len()) else {
             return false;
         };
+        if super::piece_axes::rolled_back_pieces_uncounted(&self.doc, marker) {
+            return true;
+        }
         let state = self.model.state();
         let mut seen: std::collections::HashSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
         for (i, f) in self.doc.features.iter().enumerate() {
@@ -4903,14 +4931,27 @@ impl Session {
             .filter(|f| f.name_kept_by.as_ref().is_none_or(|kept_by| !kept_by.is_empty()))
             .map(|f| (f.id, f.name_kept_by.clone()))
             .collect();
+        // How the numbered face pieces a step past the marker refers to are counted (#38805).
+        let axis_pins: Vec<(u64, Vec<solidcraft_doc::PieceAxis>)> = whole
+            .doc
+            .features
+            .iter()
+            .filter(|f| self.doc.feature(f.id).is_some_and(|mine| mine.piece_axes != f.piece_axes))
+            .map(|f| (f.id, f.piece_axes.clone()))
+            .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        if pins.is_empty() && piece_pins.is_empty() && axis_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> =
-            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> = pins
+            .iter()
+            .map(|(id, ..)| *id)
+            .chain(piece_pins.iter().map(|(id, _)| *id))
+            .chain(axis_pins.iter().map(|(id, _)| *id))
+            .chain(link_pins.iter().map(|(id, ..)| *id))
+            .collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, [in_order, by_place]) in pins {
@@ -4924,6 +4965,11 @@ impl Session {
         for (id, kept_by) in piece_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.name_kept_by = kept_by;
+            }
+        }
+        for (id, axes) in axis_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.piece_axes = axes;
             }
         }
         store_link_names(doc, link_pins);
@@ -8609,15 +8655,17 @@ mod tests {
             .unwrap();
         };
         let paths = KicadPaths { configured: vec![("KICAD9_3DMODEL_DIR".into(), library.to_string_lossy().into_owned())], ..Default::default() };
-        let open = |model: &str| {
+        let open_as = |model: &str, plugin: bool| {
             write_board(model);
             let scope = PathScope::new([]).with_design_file(&board.to_string_lossy());
+            let scope = if plugin { scope.for_plugin() } else { scope };
             let mut s = Session::default();
             let reply = scoped(Some(scope), || {
                 add_kicad_with(&mut s, &board.to_string_lossy(), None, &solidcraft_io::KicadOptions::default(), false, &paths).unwrap()
             });
             reply["warnings"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w.as_str().map(str::to_owned)).collect::<Vec<_>>()
         };
+        let open = |model: &str| open_as(model, false);
         // The library's model comes in, with no warning.
         let warnings = open("${KICAD9_3DMODEL_DIR}/part.wrl");
         assert!(warnings.iter().all(|w| !w.contains("part.wrl")), "{warnings:?}");
@@ -8634,6 +8682,10 @@ mod tests {
                 assert!(warnings.iter().any(|w| w.contains("--allow-path <folder>")), "the refusal names how to allow it: {warnings:?}");
             }
         }
+        // A plugin a person runs has no server arguments: the advice is the plugin's (#43666).
+        let warnings = open_as(&outside, true);
+        assert!(warnings.iter().any(|w| w.starts_with("component models in") && w.contains("Preferences > Plugins")), "{warnings:?}");
+        assert!(warnings.iter().all(|w| !w.contains("--allow-path") && !w.contains("this agent")), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10973,6 +11025,31 @@ Shape { geometry Box { size 2 2 2 } }",
         let b = std::fs::read(&path).unwrap();
         assert_eq!(u32::from_le_bytes([b[80], b[81], b[82], b[83]]), 12);
         assert!(s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "flat"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #11654: `file.save_mesh` takes the chord tolerance `file.export` takes, also under strict
+    /// checking: a finer one writes more triangles. One out of range, or beside `quality`, is refused.
+    #[test]
+    fn save_mesh_takes_a_chord_under_strict_checking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-chord-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30})).unwrap();
+        let path = dir.join("pin.stl").to_string_lossy().to_string();
+        let mut facets = |p: Value| {
+            let mut params = json!({"path": path});
+            params.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+            s.execute("file.save_mesh", &params).map(|_| {
+                let b = std::fs::read(&path).unwrap();
+                u32::from_le_bytes([b[80], b[81], b[82], b[83]])
+            })
+        };
+        let (coarse, fine) = (facets(json!({"chord": 0.5})).unwrap(), facets(json!({"chord": 0.02})).unwrap());
+        assert!(coarse < fine, "{coarse} at 0.5 mm, {fine} at 0.02 mm");
+        for bad in [json!({"chord": 0.0005}), json!({"chord": 1001}), json!({"chord": "fine"}), json!({"chord": 0.5, "quality": "fine"})] {
+            assert!(facets(bad.clone()).is_err(), "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

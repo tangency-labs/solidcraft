@@ -8352,3 +8352,27 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
 }
+
+#[test]
+fn the_quarter_turn_button_adds_90_degrees_to_the_angle() {
+    let mut angle = "0 deg".to_string();
+    for want in ["90 deg", "180 deg", "270 deg", "0 deg"] {
+        angle = quarter_turn(&angle);
+        assert_eq!(angle, want);
+    }
+    assert_eq!(quarter_turn("-180"), "-90 deg");
+    assert_eq!(quarter_turn(" "), "90 deg");
+    assert_eq!(quarter_turn("tilt"), "tilt + 90 deg");
+    assert_eq!(quarter_turn("tilt + 90 deg"), "tilt + 180 deg");
+    assert_eq!(quarter_turn("tilt + 270 deg"), "tilt");
+    assert_eq!(quarter_turn("inf"), "inf + 90 deg");
+    assert_eq!(quarter_turn("269.99999 deg"), "359.99999 deg");
+    assert_eq!(quarter_turn("tilt + 0.00001 deg"), "tilt + 0.00001 deg + 90 deg");
+    assert_eq!(quarter_turn("2 * + 90 deg"), "2 * + 90 deg + 90 deg");
+    assert_eq!(quarter_turn("2 * + 30 deg"), "2 * + 30 deg + 90 deg");
+    let mut typed = "12.34567".to_string();
+    for _ in 0..4 {
+        typed = quarter_turn(&typed);
+    }
+    assert_eq!(typed, "12.34567 deg");
+}
