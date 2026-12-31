@@ -527,7 +527,11 @@ fn messages_context(messages: &crate::messages::Messages, now: f64, home: Option
     for m in all.skip(total.saturating_sub(shown)) {
         let level = if m.error { "error" } else { "info" };
         let repeats = if m.count > 1 { format!(" (×{})", m.count) } else { String::new() };
-        out.push_str(&format!("    {} {level}: {}{repeats}\n", report_ago(now, m.at), report_text(&m.text, home)));
+        out.push_str(&format!(
+            "    {} {level}: {}{repeats}\n",
+            report_ago(now, m.at),
+            report_text(&solidcraft_display_units::unshown(&m.text), home)
+        ));
     }
     out
 }
@@ -1877,15 +1881,18 @@ mod tests {
             app.messages.push(&format!("message number {i:02}"), i % 2 == 0, at);
         }
         app.messages.push("message number 11", false, at);
+        app.messages.push("offset −5 mm in /tmp/Rib −5.step", true, at);
         let draft = draft_for(&app, None, None);
         let line = format!("Feature {} \"Fillet1\" (FilletFeature): {:?}", fillet.id, error);
         assert!(draft.body.contains("Failing features (1):") && draft.body.contains(&line), "missing {line}: {}", draft.body);
-        assert!(draft.body.contains("Messages (last 8 of 12):"), "{}", draft.body);
-        for i in 0..4 {
+        assert!(draft.body.contains("Messages (last 8 of 13):"), "{}", draft.body);
+        for i in 0..5 {
             assert!(!draft.body.contains(&format!("message number {i:02}")), "only the last 8 messages: {}", draft.body);
         }
         assert!(draft.body.contains("2 min ago error: \"message number 10\"\n"), "{}", draft.body);
         assert!(draft.body.contains("2 min ago info: \"message number 11\" (×2)\n"), "{}", draft.body);
+        // The number has the engine's `-`, and the file keeps its name (#40332).
+        assert!(draft.body.contains("error: \"offset -5 mm in /tmp/Rib −5.step\"\n"), "{}", draft.body);
         let latest = draft.body.find("Latest modeling operation").unwrap();
         assert!(latest < draft.body.find("Failing features").unwrap() && latest < draft.body.find("Messages (").unwrap());
         assert!(draft.body.find("Messages (").unwrap() < draft.body.find("## Environment").unwrap());

@@ -232,7 +232,11 @@ impl RegionRows {
         };
         // As the break card shows its numbers: the shortest text that reads back as the value, so a
         // region placed by clicks shows 18, not 18.00000599470451, and 0, not -0.000000.
-        let text = |v: f64| egui::emath::format_with_decimals_in_range(if (v * 1e6).round() == 0.0 { 0.0 } else { v }, 0..=6);
+        let text = |v: f64| {
+            let text = egui::emath::format_with_decimals_in_range(v, 0..=6);
+            // Read back rather than rounded here: -0.0000005 is written as -0.000000.
+            if text.parse() == Ok(0.0) { "0".to_owned() } else { text }
+        };
         RegionRows { circle, centre: centre.map(text), size: size.map(text) }
     }
 
@@ -459,5 +463,10 @@ mod tests {
         assert_eq!(edit.set(), None, "the untouched card saves nothing");
         let exact = RegionRows::of(DetailBoundary::Rectangle { min: [-1.25, 0.0], max: [11.25, 4.5] });
         assert_eq!((exact.centre, exact.size), (["5", "2.25"].map(String::from), ["12.5", "4.5"].map(String::from)));
+        // Nothing that is written as a zero has a sign, half of the last digit included (#40332).
+        for v in [-0.0, -4e-7, -5e-7] {
+            let zero = RegionRows::of(DetailBoundary::Circle { centre: [v, v], radius: 1.0 });
+            assert_eq!(zero.centre, ["0", "0"].map(String::from), "{v}");
+        }
     }
 }

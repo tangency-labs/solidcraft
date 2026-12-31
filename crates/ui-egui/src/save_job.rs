@@ -372,7 +372,7 @@ fn finish_control(app: &mut SolveApp, command: &'static str, outcome: Option<(Se
     let ended = match &r {
         Ok(_) => crate::operations::Outcome::Done,
         Err(_) if cancelled => crate::operations::Outcome::Cancelled,
-        Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
+        Err(e) => crate::operations::Outcome::Failed(crate::friendly_words(command, e)),
     };
     crate::operations::ended(app, &format!("save:{command}"), ended);
     let _ = reply.send(crate::control::save_reply(batch_reply.map_or(r, Ok), check));
@@ -655,7 +655,7 @@ fn take_up_saves(app: &mut SolveApp, wait: bool) {
             let outcome = match &r {
                 Ok(_) => crate::operations::Outcome::Done,
                 Err(_) if cancelled => crate::operations::Outcome::Cancelled,
-                Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(command, e)),
+                Err(e) => crate::operations::Outcome::Failed(crate::friendly_words(command, e)),
             };
             crate::operations::ended(app, &format!("save:{command}"), outcome);
             let try_folder = save_as.filter(|_| !cancelled).and_then(|path| save_as_ended(app, &path, r.as_ref().err().map(String::as_str)));
@@ -885,7 +885,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
         }
     }
     let op_outcome = if let Some((_, first_err)) = errors.first() {
-        crate::operations::Outcome::Failed(crate::friendly_error("file.save", first_err))
+        crate::operations::Outcome::Failed(crate::friendly_words("file.save", first_err))
     } else if cancelled_count > 0 && saved_paths.is_empty() {
         crate::operations::Outcome::Cancelled
     } else {

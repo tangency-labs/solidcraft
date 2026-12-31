@@ -8,7 +8,7 @@
 //! shows. An unknown column is refused, so a misspelt one is not skipped without a word. A missing
 //! diameter is an error: none is assumed and none is computed.
 
-use solidcraft_display_units::typed;
+use solidcraft_display_units::typed_word;
 
 use crate::weld::{MAX_PICKS, MAX_WELDS, WeldPick, WeldSettings};
 
@@ -194,7 +194,7 @@ fn point(row: usize, cells: &[String], columns: &[(usize, &'static str)]) -> Res
             return f64::NAN;
         }
         // Rust reads `nan`, `inf` and `infinity` as numbers; a file's cell must be a finite one.
-        match typed(text).parse::<f64>() {
+        match typed_word(text).parse::<f64>() {
             Ok(v) if v.is_finite() => v,
             Ok(_) => {
                 err(name, format!("`{}` is not a finite number", shown(text)));

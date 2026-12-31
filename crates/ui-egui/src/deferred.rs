@@ -436,7 +436,7 @@ impl SolveApp {
                 // One that waited its turn (a row) and then ran at once ends here.
                 let outcome = match &r {
                     Ok(_) => crate::operations::Outcome::Done,
-                    Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(id, e)),
+                    Err(e) => crate::operations::Outcome::Failed(crate::friendly_words(id, e)),
                 };
                 crate::operations::ended(self, &format!("history:{serial}"), outcome);
                 r
@@ -675,7 +675,7 @@ impl SolveApp {
                     }
                     let outcome = match r {
                         Ok(_) => crate::operations::Outcome::Done,
-                        Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
+                        Err(e) => crate::operations::Outcome::Failed(crate::friendly_words(&id, &e)),
                     };
                     crate::operations::ended(self, &key, outcome);
                 } else {

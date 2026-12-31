@@ -124,7 +124,7 @@ fn wide_cell_editor_has_one_inside_ring_around_the_editor_and_note() {
             last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
                 scope(ui, |ui| {
                     ui.set_width(100.0);
-                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false), false);
+                    wide_cell_editor(ui, id, &mut value, "", invalid, 460.0, ("Live value", false), CellText::Value);
                 });
             });
         }
@@ -190,7 +190,7 @@ fn cell_editor_error_text_reads_over_the_background_its_fill_is_painted_on() {
                 scope(ui, |ui| {
                     ui.set_width(100.0);
                     if wide {
-                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false), false);
+                        wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("", false), CellText::Value);
                     } else {
                         cell_editor(ui, id, &mut value, "", true);
                     }
@@ -241,7 +241,7 @@ fn error_values_and_the_larger_editors_error_note_read_without_a_box() {
         last = raw_frame(&ctx, egui::RawInput::default(), |ui| {
             scope(ui, |ui| {
                 ui.set_width(100.0);
-                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true), false);
+                wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true), CellText::Value);
                 text(ui, "Error value", Text::Value("error_value", true));
             });
         });
@@ -2124,7 +2124,7 @@ fn a_minus_pasted_into_a_value_field_is_a_typed_one_and_words_keep_theirs() {
                         value_cell_editor(ui, id, value, "", false);
                     }
                     "wide cell" | "wide cell of words" => {
-                        wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), !is_value);
+                        wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), if is_value { CellText::Value } else { CellText::Words });
                     }
                     "canvas" => {
                         canvas_value_field(ui, id, value, false, "");
@@ -2846,11 +2846,11 @@ fn draw_editor(ui: &mut Ui, kind: &str, id: egui::Id, value: &mut String) -> egu
         "draft number" => super::buffered_field(ui, id, value, false, true),
         "draft expression" => super::buffered_field(ui, id, value, true, false),
         "cell" => value_cell_editor(ui, id, value, "", false),
-        "wide" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), false)).inner,
+        "wide" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), CellText::Value)).inner,
         // Too narrow for its text: it opens over the cells to its right while it has the keyboard.
         "wide open" => {
             let cell = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(24.0, 24.0));
-            let edit = |ui: &mut Ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), false);
+            let edit = |ui: &mut Ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), CellText::Value);
             ui.scope_builder(egui::UiBuilder::new().max_rect(cell), edit).inner
         }
         "placement" => placement_field(ui, id, value, ""),
@@ -2858,7 +2858,7 @@ fn draw_editor(ui: &mut Ui, kind: &str, id: egui::Id, value: &mut String) -> egu
         "text" => super::editor(ui, value, "", false).2,
         "draft text" => super::buffered_field(ui, id, value, false, false),
         "word cell" => cell_editor(ui, id, value, "", false),
-        "wide words" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), true)).inner,
+        "wide words" => ui.scope(|ui| wide_cell_editor(ui, id, value, "", false, 300.0, ("", false), CellText::Words)).inner,
         _ => inline_name(ui, egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(200.0, 22.0)), id, value),
     }
 }

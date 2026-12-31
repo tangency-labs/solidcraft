@@ -53,6 +53,15 @@ fn shown(v: &Json) -> String {
     }
 }
 
+/// [`shown`] for the window: a number has a real minus sign, and none on a zero. A text stays as it is.
+fn window_text(v: &Json) -> String {
+    match v {
+        Json::Number(_) if v.as_f64() == Some(0.0) => "0".to_owned(),
+        Json::Number(n) => solidcraft_display_units::shown(&n.to_string()).into_owned(),
+        _ => shown(v),
+    }
+}
+
 /// Where a row's numbers come from, as one line: `Catalog, page 12; Verified`.
 fn row_line(r: &Resolved) -> Option<String> {
     let row = r.row.as_ref()?;
@@ -176,7 +185,7 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
                         }
                     }
                     None => {
-                        host.show([Field::value(&format!("generator_field_{name}"), name, &solidcraft_display_units::shown(&shown(value)))]);
+                        host.show([Field::value(&format!("generator_field_{name}"), name, &window_text(value))]);
                     }
                 }
             }
@@ -194,7 +203,11 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Gen) -> bool {
                 let line = r
                     .parameters
                     .iter()
-                    .map(|(n, v)| format!("{n} = {}", solidcraft_display_units::shown(&v.to_string())))
+                    .map(|(n, v)| {
+                        // Expressions, or the words of a text parameter, which stay as they are.
+                        let value = v.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.' | '('));
+                        format!("{n} = {}", if value { solidcraft_display_units::shown(v) } else { v.into() })
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 host.show([Field::value("generator_parameters", tr!(app, "ui.generator.parameters"), &line)]);

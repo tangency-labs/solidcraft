@@ -30,7 +30,10 @@ impl AgentView {
         let mut messages = BTreeMap::new();
         let mut descriptions = Vec::new();
         for (module, visible) in modules {
-            let root = serde_json::to_value(&module.root).map_err(|e| e.to_string())?;
+            let mut root = serde_json::to_value(&module.root).map_err(|e| e.to_string())?;
+            if matches!(module.module.as_str(), "notices" | "status" | "viewport_overlay") {
+                write_hyphens(&mut root);
+            }
             collect_messages(&root, &mut messages);
             descriptions.push(json!({"id": module.module, "role": module.role, "instance": module.instance, "visible": visible, "root": root}));
         }
@@ -127,6 +130,30 @@ fn same_shape(input: &Value, wire: &Value) -> bool {
         (Value::Object(a), Value::Object(b)) => a.len() == b.len() && b.iter().all(|(k, v)| a.get(k).is_some_and(|x| same_shape(x, v))),
         (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_shape(x, y)),
         _ => std::mem::discriminant(input) == std::mem::discriminant(wire),
+    }
+}
+
+/// The texts of the window in a module that shows messages and readouts, with the `-` a program reads
+/// on their numbers. Params and data already hold what a command takes.
+fn write_hyphens(root: &mut Value) {
+    let mut pending = vec![root];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(o) => {
+                for (key, value) in o.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "params" | "data")) {
+                    match value {
+                        Value::String(text) if key == "user" => {
+                            if let std::borrow::Cow::Owned(plain) = solidcraft_display_units::unshown(text) {
+                                *text = plain;
+                            }
+                        }
+                        _ => pending.push(value),
+                    }
+                }
+            }
+            Value::Array(a) => pending.extend(a),
+            _ => {}
+        }
     }
 }
 

@@ -385,3 +385,19 @@ fn the_installed_folders_are_walked_at_most_once_a_second() {
         assert_ne!(g.fingerprint.as_ref(), Some(&unwalked), "not walked after the second");
     });
 }
+
+/// A number of the generator is shown with a real minus sign and none on a zero. A text of it is no
+/// number, so its characters stay (#40332).
+#[test]
+fn only_the_numbers_of_a_generator_get_a_minus_sign() {
+    for (value, read) in [
+        (json!(-5), "−5"),
+        (json!(-1.5), "−1.5"),
+        (json!(-0.0), "0"),
+        (json!("STRIP -4"), "STRIP -4"),
+        (json!("-5"), "-5"),
+        (json!("Alloy −5"), "Alloy −5"),
+    ] {
+        assert_eq!(window_text(&value), read);
+    }
+}

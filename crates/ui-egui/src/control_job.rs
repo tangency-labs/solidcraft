@@ -2843,7 +2843,7 @@ impl SolveApp {
                         let label = crate::agent_label::name_in(locale, "plugin.run");
                         slot.session.echo(tr!(locale, "ui.command_done", command = label.as_str()));
                     } else if let Err(error) = &result {
-                        slot.session.echo(solidcraft_display_units::unshown(&crate::friendly_error("plugin.run", error)));
+                        slot.session.echo(crate::friendly_words("plugin.run", error));
                     }
                     let mut reply = match result {
                         Ok(result) => json!({"ok":true,"result":result}),
@@ -3199,7 +3199,7 @@ impl SolveApp {
                     // A batch stopped by a failing step answers `ok` with that step in `failed`.
                     let failed_step = reply["result"]["failed"].as_object().map(|step| {
                         let (command, error) = (step.get("command").and_then(Value::as_str), step.get("error").and_then(Value::as_str));
-                        error.map_or_else(|| "a step failed".to_string(), |e| command.map_or_else(|| e.to_string(), |c| crate::friendly_error(c, e)))
+                        error.map_or_else(|| "a step failed".to_string(), |e| command.map_or_else(|| e.to_string(), |c| crate::friendly_words(c, e)))
                     });
                     let outcome = if let Some(why) = failed_step {
                         crate::operations::Outcome::Failed(why)
@@ -3787,7 +3787,7 @@ fn finish_background_break_link_job(
             }
         }
         Err(error) => {
-            slot.session.echo(solidcraft_display_units::unshown(&crate::friendly_error("component.break_link", error)));
+            slot.session.echo(crate::friendly_words("component.break_link", error));
         }
     }
     let mut reply = match result {

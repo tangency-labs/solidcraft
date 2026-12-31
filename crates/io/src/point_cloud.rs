@@ -5,7 +5,7 @@
 //! evenly (every n-th point). The points are kept relative to the first one, in single precision.
 
 use cad_values::Vec3;
-use solidcraft_display_units::typed;
+use solidcraft_display_units::typed_word;
 use solidcraft_doc::point_cloud::{MAX_COORD, MAX_POINTS};
 
 use crate::{IoError, Result};
@@ -147,7 +147,7 @@ fn numbers(line: &str, out: &mut Vec<f64>) -> bool {
         return false;
     }
     for tok in line.split([' ', '\t', ',', ';']).filter(|t| !t.is_empty()) {
-        match tok.parse::<f64>().or_else(|_| typed(tok).parse()) {
+        match tok.parse::<f64>().or_else(|_| typed_word(tok).parse()) {
             Ok(v) if out.len() < 16 => out.push(v),
             Ok(_) => {}
             Err(_) => return false,
@@ -294,6 +294,9 @@ mod tests {
         assert_eq!(c.warnings.len(), 1, "the line that isn't a point");
         // Coordinates with real minus signs are points, not lines to leave out (#40331).
         let typed = read_point_cloud(b"0 0 0\n-1.5 2 -4e-1\n", "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
+        // A damaged word longer than any number is no point, and is not copied to find that out.
+        let damaged = format!("1 2 3\n{} 5 6\n", "−".repeat(1 << 20));
+        assert_eq!(read_point_cloud(damaged.as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap().points.len(), 3);
         let pasted = read_point_cloud("0 0 0\n−1.5 2 −4e−1\n".as_bytes(), "a.xyz", 1.0, DEFAULT_MAX_POINTS).unwrap();
         assert_eq!((&pasted.points, pasted.warnings.len()), (&typed.points, 0));
         assert_eq!(&pasted.points[3..], [-1.5, 2.0, -0.4]);

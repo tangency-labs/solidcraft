@@ -997,7 +997,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         .map(|f| {
             let mut v = json!({"key": f.key, "label": f.label, "outcome": f.outcome.id(), "ms_ago": (now - f.at).max(0.0).round()});
             if let Outcome::Failed(why) = &f.outcome {
-                v["error"] = json!(solidcraft_display_units::unshown(why));
+                v["error"] = json!(why);
             }
             v
         })
@@ -1232,6 +1232,11 @@ mod tests {
         h.app.run_heavy("edit.undo", json!({})).unwrap();
         let listed = control(&mut h.app, &json!({})).unwrap();
         assert_eq!(listed["finished"].as_array().unwrap().len(), 2, "{listed}");
+        // The reason is the engine's own text: a `-` on its number, and a path as it is (#40332).
+        let why = "could not write /tmp/Rib −5.step: offset -5 mm";
+        record(&mut h.app.operations, "refused", "Export".into(), Outcome::Failed(crate::friendly_words("file.export", why)));
+        let refused = outcome(&mut h, "refused").expect("listed once it ended");
+        assert!(refused["error"].as_str().is_some_and(|error| error.ends_with(why)), "{refused}");
     }
 
     /// The panel shows the rows in the view's corner, above the frame-rate readout, the newer

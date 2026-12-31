@@ -147,36 +147,50 @@ pub fn typed(text: &str) -> Cow<'_, str> {
     rewritten(text, |cs, i, c| if is_minus(c) || (is_dash(c) && (sign_goes(cs, i) || exponent_sign(cs, i))) { '-' } else { c })
 }
 
+/// The bytes of the longest word a file's number is read from. An `f64` written out in full has
+/// fewer.
+const LONGEST_NUMBER: usize = 2048;
+
+/// [`typed`] for a word of a file that may be a number. A word longer than any number comes back as
+/// it is, without a copy, so a damaged file cannot make its reader use a multiple of its size.
+pub fn typed_word(word: &str) -> Cow<'_, str> {
+    if word.len() > LONGEST_NUMBER { Cow::Borrowed(word) } else { typed(word) }
+}
+
 /// A finished text for people, with a real minus sign on its negative numbers: `-` right before a
-/// number becomes `−` at the start and after a space, an opening bracket, a comma or an operator.
-/// A hyphen anywhere else stays (`10-20`, `1/4-20`, `ISO 7380-1`, `B-B`, `box/-x`), and so does
-/// everything in quotes or backticks.
+/// number becomes `−` at the start and after a space, an opening bracket, a colon, a comma or an
+/// operator. A hyphen anywhere else stays (`10-20`, `1/4-20`, `ISO 7380-1`, `B-B`, `box/-x`), and so
+/// does everything in quotes or backticks, in a path ([`path_places`]) and in a file name
+/// (`-5.step`).
 ///
 /// [`unshown`] turns the text back.
 pub fn shown(text: &str) -> Cow<'_, str> {
     if !text.contains('-') {
         return Cow::Borrowed(text);
     }
-    rewritten(text, |cs, i, c| if c == '-' && starts_number(cs, i + 1) && follows_a_break(cs, i) { MINUS } else { c })
+    let mut in_path = path_places(text);
+    rewritten(text, |cs, i, c| if c == '-' && signs_number(cs, i) && !in_path(i) { MINUS } else { c })
 }
 
 /// A finished text for people with the `-` of its negative numbers again, as a reply or the
 /// clipboard writes them: each minus sign where [`shown`] or [`Signed`] puts one, on a number or in
-/// its exponent. One in a name stays (`part−A`), where [`typed`], which reads a value, folds every
-/// minus.
+/// its exponent. One in a name, a path or a file name stays (`part−A`, `/tmp/Rib −5/a.step`), where
+/// [`typed`], which reads a value, folds every minus. A name that ends like a number (`Rib −5`)
+/// cannot be told from one unless it is in quotes.
 pub fn unshown(text: &str) -> Cow<'_, str> {
     if !text.contains(MINUS) {
         return Cow::Borrowed(text);
     }
+    let mut in_path = path_places(text);
     rewritten(text, |cs, i, c| {
-        let sign = c == MINUS && ((starts_number(cs, i + 1) && follows_a_break(cs, i)) || exponent_sign(cs, i));
+        let sign = c == MINUS && (signs_number(cs, i) || exponent_sign(cs, i)) && !in_path(i);
         if sign { '-' } else { c }
     })
 }
 
 /// `text` with each character outside quotes replaced by what `with` gives for it (all characters,
 /// its place among them, itself).
-fn rewritten(text: &str, with: impl Fn(&[char], usize, char) -> char) -> Cow<'_, str> {
+fn rewritten(text: &str, mut with: impl FnMut(&[char], usize, char) -> char) -> Cow<'_, str> {
     let cs: Vec<char> = text.chars().collect();
     let mut closes: Option<&[char]> = None;
     let mut doubled = false;
@@ -249,8 +263,103 @@ fn digit(cs: &[char], i: usize) -> bool {
     cs.get(i).is_some_and(char::is_ascii_digit)
 }
 
+/// Whether the minus at `i` is the sign of a number, and not part of a file name that starts like
+/// one (`-5.step`, `-5_rev`).
+fn signs_number(cs: &[char], i: usize) -> bool {
+    if !starts_number(cs, i + 1) || !follows_a_break(cs, i) {
+        return false;
+    }
+    let mut after = cs.iter().skip(i + 1).skip_while(|c| c.is_ascii_digit() || **c == ',').peekable();
+    match after.next() {
+        Some('_') => false,
+        Some('.') => !after.peek().is_some_and(|c| c.is_alphabetic()),
+        _ => true,
+    }
+}
+
+/// Tells, for the places of a text in rising order, which of them are in a path: `/tmp/Rib -5/a.step`,
+/// `C:\\Rib -5\\a.step`, `~/a -2.step`. A path may have spaces, so it goes to its file extension, or
+/// without one to the word after its last separator, but not past a quote, a line end or a comma,
+/// colon or semicolon with a space after it.
+fn path_places(text: &str) -> impl FnMut(usize) -> bool {
+    let cs: Vec<char> = if text.contains(['/', '\\']) { text.chars().collect() } else { Vec::new() };
+    let mut paths: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut i, mut limit) = (0, 0);
+    while i < cs.len() {
+        if !path_starts(&cs, i) {
+            i += 1;
+            continue;
+        }
+        if limit <= i {
+            limit = (i..cs.len()).find(|&k| path_stops(&cs, k)).unwrap_or(cs.len());
+        }
+        match path_end(&cs, i, limit) {
+            Some(end) => {
+                paths.push(i..end);
+                i = end.max(i + 1);
+            }
+            // Nothing before the limit ends a path, so none starts there either.
+            None => i = limit.max(i + 1),
+        }
+    }
+    let mut paths = paths.into_iter().peekable();
+    move |at| {
+        while paths.next_if(|path| path.end <= at).is_some() {}
+        paths.peek().is_some_and(|path| path.contains(&at))
+    }
+}
+
+fn is_separator(c: Option<&char>) -> bool {
+    matches!(c, Some('/' | '\\'))
+}
+
+/// Whether an absolute path, or one from the home folder or from here, starts at `i`.
+fn path_starts(cs: &[char], i: usize) -> bool {
+    let fresh = i.checked_sub(1).and_then(|k| cs.get(k)).is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '/' | '\\' | '.' | '_' | '-' | ')'));
+    if !fresh {
+        return false;
+    }
+    let next = |n: usize| cs.get(i + n);
+    match cs.get(i) {
+        // `1 / 2` and `2 /-3` are divisions.
+        Some('/' | '\\') => next(1).is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '_' | '~')),
+        Some('~') => is_separator(next(1)),
+        Some('.') => is_separator(next(1)) || (next(1) == Some(&'.') && is_separator(next(2))),
+        Some(c) if c.is_ascii_alphabetic() => next(1) == Some(&':') && is_separator(next(2)),
+        _ => false,
+    }
+}
+
+/// Whether no path goes past `i`.
+fn path_stops(cs: &[char], i: usize) -> bool {
+    match cs.get(i) {
+        Some('"' | '`' | '\n' | '\r' | '“' | '”' | '»' | '：' | '，' | '；' | '。') => true,
+        Some(':' | ',' | ';') => cs.get(i + 1).is_none_or(|c| c.is_whitespace()),
+        _ => false,
+    }
+}
+
+/// Where the path from `start` ends: after its file extension, or else after the word its last
+/// separator is before. None when it is a single name (`/tmp`), which holds no sign.
+fn path_end(cs: &[char], start: usize, limit: usize) -> Option<usize> {
+    let mut last = None;
+    for i in start + 1..limit {
+        match cs.get(i) {
+            Some('/' | '\\') => last = Some(i),
+            Some('.') if cs.get(i + 1).is_some_and(char::is_ascii_alphabetic) => {
+                let end = (i + 1..limit).find(|&k| cs.get(k).is_none_or(|c| !c.is_ascii_alphanumeric())).unwrap_or(limit);
+                if cs.get(end).is_none_or(|c| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | ')' | ']') || path_stops(cs, end)) {
+                    return Some(end);
+                }
+            }
+            _ => {}
+        }
+    }
+    last.map(|last| (last..limit).find(|&k| cs.get(k).is_none_or(|c| c.is_whitespace())).unwrap_or(limit))
+}
+
 /// Whether the character at `i` starts something new: it stands first, or after a space, an
-/// opening bracket, a comma, an operator or the mark of a range. A `/` after a letter is no
+/// opening bracket, a colon, a comma, an operator or the mark of a range. A `/` after a letter is no
 /// operator but part of a name (`box/-2`), and a `-` right after a `%` joins a range (`10%-20%`).
 fn follows_a_break(cs: &[char], i: usize) -> bool {
     let before = |n: usize| i.checked_sub(n).and_then(|k| cs.get(k)).copied();
@@ -258,15 +367,20 @@ fn follows_a_break(cs: &[char], i: usize) -> bool {
         None => true,
         Some('/') => before(2).is_some_and(|c| !c.is_alphabetic() && c != '_'),
         Some('%' | '％') => false,
-        Some(c) => c.is_whitespace() || expects_value(c) || matches!(c, ':' | '|' | '±' | '≤' | '≥' | '≈' | '…' | '–'),
+        Some(c) => c.is_whitespace() || expects_value(c) || matches!(c, ':' | '|' | '±' | '≤' | '≥' | '≈' | '…' | '–') || wide_break(c),
     }
+}
+
+/// The full-width marks of Chinese and Japanese text, which take no space after them (`偏移：−5`).
+fn wide_break(c: char) -> bool {
+    matches!(c, '：' | '；' | '、' | '。' | '｜' | '＝' | '＜' | '＞' | '［' | '｛' | '【' | '〔' | '《' | '〈' | '～')
 }
 
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
 
-    use super::{Signed, format_length, length_number, length_precision, shown, typed, unit_scale, unshown};
+    use super::{Signed, format_length, length_number, length_precision, shown, typed, typed_word, unit_scale, unshown};
 
     #[test]
     fn signed_numbers_have_a_real_minus_and_none_on_a_rounded_zero() {
@@ -384,6 +498,20 @@ mod tests {
             ("-90…-45", "−90…−45"),
             ("5\" -3", "5\" −3"),
             ("it can't be -5", "it can't be −5"),
+            // Full-width marks have no space after them.
+            ("偏移：-5 mm", "偏移：−5 mm"),
+            ("（-5，-3）、-2。-1；-4", "（−5，−3）、−2。−1；−4"),
+            // Paths and file names, and a number after one.
+            ("/tmp/Rib -5/a.step", "/tmp/Rib -5/a.step"),
+            ("/tmp/Rib -5.step: offset -5 mm", "/tmp/Rib -5.step: offset −5 mm"),
+            ("saved /tmp/a.b/c -5.step at -5 mm/min", "saved /tmp/a.b/c -5.step at −5 mm/min"),
+            ("C:\\Rib -5\\a -2.step, -5", "C:\\Rib -5\\a -2.step, −5"),
+            ("~/a -2/b is -3 mm off", "~/a -2/b is −3 mm off"),
+            ("Rib -5.step", "Rib -5.step"),
+            ("-5_rev2 -5", "-5_rev2 −5"),
+            ("in /tmp, -5", "in /tmp, −5"),
+            ("6 / -3 or 6 /-3", "6 / −3 or 6 /−3"),
+            ("-5. Then", "−5. Then"),
             // Hyphens, not signs.
             ("10-20", "10-20"),
             ("10%-20%", "10%-20%"),
@@ -429,6 +557,11 @@ mod tests {
             // Names and paths.
             ("part−A", "part−A"),
             ("/tmp/part−5/B−2.sc", "/tmp/part−5/B−2.sc"),
+            ("Saved /tmp/Rib −5/part −2.step", "Saved /tmp/Rib −5/part −2.step"),
+            ("C:\\Rib −5\\a.step: −5 mm", "C:\\Rib −5\\a.step: -5 mm"),
+            ("could not read Teil −5.step (−1.5e−3 mm)", "could not read Teil −5.step (-1.5e-3 mm)"),
+            ("/tmp/−5/1e−3/a", "/tmp/−5/1e−3/a"),
+            ("偏移：−5，角度：−3.5°", "偏移：-5，角度：-3.5°"),
             ("d1e−3", "d1e−3"),
             ("10−20", "10−20"),
             ("10–20 mm", "10–20 mm"),
@@ -442,6 +575,16 @@ mod tests {
             assert_eq!(unshown(&format!("({:.3e}, {:e})", Signed(v), Signed(v))), format!("({v:.3e}, {v:e})"));
         }
         assert!(matches!(unshown("-5 mm"), Cow::Borrowed("-5 mm")));
+    }
+
+    #[test]
+    fn a_word_longer_than_any_number_is_not_copied() {
+        assert_eq!(typed_word("−5"), "-5");
+        // The longest `f64`, written out in full, is still read.
+        let least = format!("−{:.1074}", f64::from_bits(1));
+        assert_eq!(typed_word(&least).parse(), Ok(-f64::from_bits(1)));
+        let damaged = "−".repeat(1 << 20);
+        assert!(matches!(typed_word(&damaged), Cow::Borrowed(word) if word == damaged));
     }
 
     #[test]

@@ -2414,14 +2414,26 @@ pub fn close_larger_cell_editor(ctx: &egui::Context) -> bool {
     true
 }
 
+/// What the text of a [`wide_cell_editor`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellText {
+    /// Words, which stay as typed.
+    Words,
+    /// A value: a typed minus sign becomes the `-` its reader knows.
+    Value,
+    /// A value that may still turn into words, as in a row whose unit is chosen after it. It is
+    /// painted as a value and stays as typed; the owner folds it ([`solidcraft_display_units::typed`])
+    /// once it is one.
+    Undecided,
+}
+
 /// Table cell editor that opens wide while it has the focus and its text no longer fits
 /// (#9358): over the cells to its right up to `right`, wrapping onto as many lines as the text
 /// needs, with `note` (the live value, or an error when its flag is set) under it. Otherwise,
 /// when there is no room to its right, and once [`close_larger_cell_editor`] closed it (until
 /// that edit of the cell ends), it is [`cell_editor`]. Enter does not break the
-/// line: the caller commits on it as for the cell. The text is a value, as in
-/// [`value_cell_editor`], unless `words` says it is a text, which stays as typed. Tokens:
-/// cell_editor tokens, popup frame.
+/// line: the caller commits on it as for the cell. `holds` says whether the text is a value, as in
+/// [`value_cell_editor`], or words, which stay as typed. Tokens: cell_editor tokens, popup frame.
 pub fn wide_cell_editor(
     ui: &mut Ui,
     id: egui::Id,
@@ -2430,8 +2442,9 @@ pub fn wide_cell_editor(
     invalid: bool,
     right: f32,
     note: (&str, bool),
-    words: bool,
+    holds: CellText,
 ) -> Response {
+    let words = holds == CellText::Words;
     let t = Tokens::get();
     let height = super::table::cell_control_height(ui);
     let inset = super::table::cell_inset(ui);
@@ -2456,7 +2469,11 @@ pub fn wide_cell_editor(
         ui.data_mut(|d| d.remove::<u64>(compact_id));
     }
     if !focused || fits || compact || right <= cell.right() || !ui.is_rect_visible(cell) {
-        return if words { cell_editor(ui, id, value, hint, invalid) } else { value_cell_editor(ui, id, value, hint, invalid) };
+        return match holds {
+            CellText::Words => cell_editor(ui, id, value, hint, invalid),
+            CellText::Value => value_cell_editor(ui, id, value, hint, invalid),
+            CellText::Undecided => cell_editor_frame(ui, id, value, hint, invalid, usize::MAX, EditorSurface::Value, 0.0),
+        };
     }
     note_larger_cell_editor(ui.ctx(), id);
     // The cell keeps its place in the row; the editor itself floats over it.
@@ -2515,7 +2532,7 @@ pub fn wide_cell_editor(
                     response.surrender_focus();
                 }
                 super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
-                if !words {
+                if holds == CellText::Value {
                     super::fold_typed_minus(&response, value);
                 }
                 publish(ui, &response, egui::Role::TextInput);

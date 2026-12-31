@@ -51,6 +51,8 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "kernel-solidcore",
     "kernel-api",
     "derive",
+    // `doc` reads the numbers of expressions with it.
+    "display-units",
     "doc",
     "format",
     "image-orientation",

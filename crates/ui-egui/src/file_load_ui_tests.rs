@@ -3169,7 +3169,7 @@ impl log::Log for ThreadLog {
 }
 
 /// The lines this thread logged since its last call; the first call starts keeping them.
-fn logged() -> Vec<String> {
+pub(crate) fn logged() -> Vec<String> {
     static LOGGER: ThreadLog = ThreadLog;
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {

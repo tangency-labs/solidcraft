@@ -3507,7 +3507,7 @@ impl SolveApp {
                 // the error would be translated with the thread default.
                 let _language = solidcraft_ui_text::scope(&self.preferences.language);
                 let msg = friendly_error(id, e);
-                self.session.echo(solidcraft_display_units::unshown(&msg));
+                self.session.echo(friendly_words(id, e));
                 match try_folder {
                     Some(folder) => save_job::say_try_folder(self, &msg, folder),
                     None => self.set_status(msg, true),
@@ -8076,15 +8076,10 @@ fn unground_joint_status(app: &mut SolveApp, language: solidcraft_ui_text::Local
         let (Some(joint), Some(reason)) = (problem.get("name").and_then(Value::as_str), problem.get("why").and_then(Value::as_str)) else {
             continue;
         };
-        let msg = tr!(
-            language,
-            "joint.unground_issue",
-            occurrence = &occurrence,
-            joint = &language.given_name(joint),
-            reason = &language.diagnostic(reason)
-        );
-        app.session.echo(solidcraft_display_units::unshown(&msg));
-        app.set_status(msg, false);
+        let joint = language.given_name(joint);
+        let said = |reason: &str| tr!(language, "joint.unground_issue", occurrence = &occurrence, joint = &joint, reason = reason);
+        app.session.echo(said(&language.diagnostic_words(reason)));
+        app.set_status(said(&language.diagnostic(reason)), false);
     }
 }
 
@@ -8169,16 +8164,23 @@ pub fn display_user_path(path: &str) -> &str {
 /// An engine error with the command's label instead of its id: "Shell: offset must be …".
 /// The command label and catalogued engine messages follow the interface language.
 /// A panel or layout command's structured error reads as a sentence, not as its JSON (#31020).
-/// It is a text for the window: its negative numbers have a real minus sign.
+/// It is a text for the window: its negative numbers have a real minus sign. [`friendly_words`] is the
+/// one for a reply or the command log.
 pub fn friendly_error(id: &str, e: &str) -> String {
+    solidcraft_display_units::shown(&friendly_words(id, e)).into_owned()
+}
+
+/// [`friendly_error`] with the characters of the engine's own text, for programs: a negative number
+/// has a `-`, and a name or a path in it is exactly the one the engine wrote.
+pub(crate) fn friendly_words(id: &str, e: &str) -> String {
     if let Some(message) = panel_runtime::panel_command_message(id, e) {
         return message;
     }
     let label = solidcraft_ui_text::tr_command(id, command_label(id));
     let msg = e.replace(&format!("invalid parameters for `{id}`: "), "").replace(&format!("{id}: "), "").replace(&format!("`{id}`"), label);
     let msg = i18n::tr_engine_error(&msg);
-    let msg = solidcraft_display_units::shown(solidcraft_ui_text::tr_label(&msg));
-    if msg.starts_with(label) { msg.into_owned() } else { format!("{label}: {msg}") }
+    let msg = solidcraft_ui_text::tr_label(&msg);
+    if msg.starts_with(label) { msg.to_owned() } else { format!("{label}: {msg}") }
 }
 
 pub fn now_ms() -> f64 {

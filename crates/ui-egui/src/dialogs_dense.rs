@@ -3024,7 +3024,7 @@ fn area_moment_rows(app: &SolveApp, host: &mut impl ToolBody, moments: &Value, d
                 name: name.to_owned(),
                 value: crate::prefs::show_mm(app, value, 4),
                 secondary: dual.then(|| crate::prefs::show_measure_secondary(app, value, 4)),
-                copy_text: crate::prefs::show_measure(app, value, 4, dual),
+                copy_text: typed(&crate::prefs::show_measure(app, value, 4, dual)).into_owned(),
                 selected: None,
                 copy: true,
                 flagged: false,
@@ -3434,6 +3434,32 @@ mod tests {
                     |command| matches!(command, egui::OutputCommand::CopyText(text) if text == &crate::prefs::show_measure(&h.app, 4.0, 1, dual))
                 )
             );
+            // A second moment of area may be negative: it is copied with the `-` a spreadsheet reads.
+            let face = json!({"items":[{"type":"face"}], "area_moments":{"ixx_mm4":4.0,"iyy_mm4":4.0,"ixy_mm4":-2.5}});
+            for _ in 0..3 {
+                draw(&h.app, &mut shown, &face, vec![]);
+            }
+            // The section opens on the first pass and stays open for the second.
+            let copy = || scenario::handle_at("measure_moment:copy:ixy_mm4");
+            if copy().is_none() {
+                let pos = scenario::handle_at(&format!("dialog:section:{}", tr!("measure.area_moments"))).unwrap();
+                for pressed in [true, false] {
+                    draw(&h.app, &mut shown, &face, solidcraft_ui_kit::test_support::pointer(pos, pressed));
+                }
+                for _ in 0..60 {
+                    draw(&h.app, &mut shown, &face, vec![]);
+                }
+            }
+            let pos = copy().unwrap_or_else(|| panic!("no copy button, dual {dual}"));
+            draw(&h.app, &mut shown, &face, solidcraft_ui_kit::test_support::pointer(pos, true));
+            let output = draw(&h.app, &mut shown, &face, solidcraft_ui_kit::test_support::pointer(pos, false));
+            let copied: Vec<_> = output
+                .platform_output
+                .commands
+                .iter()
+                .filter_map(|command| if let egui::OutputCommand::CopyText(text) = command { Some(text.as_str()) } else { None })
+                .collect();
+            assert_eq!(copied, [crate::prefs::show_measure(&h.app, -2.5, 4, dual).replace('−', "-")]);
             // The offsets and the angle copy their own values; angle leaves the second length unit column blank.
             let angled = json!({"items":[{"type":"edge"},{"type":"edge"}], "distance_mm":13,"from":[0,0,0],"to":[3,4,12],"angle_deg":30.0});
             for _ in 0..3 {

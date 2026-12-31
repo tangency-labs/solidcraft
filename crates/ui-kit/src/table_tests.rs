@@ -340,7 +340,7 @@ fn cell_selection_leaves_buttons_and_editors_in_charge_of_their_clicks() {
                     });
                     row.cell(|ui| {
                         copy_rect.set(ui.max_rect());
-                        let activated = crate::copy_cell(ui, "40 mm", "Width", true, "");
+                        let activated = crate::copy_cell(ui, "40 mm", "Width", false, true, "");
                         copied.set(copied.get() || activated);
                     });
                 });
@@ -1669,13 +1669,18 @@ fn compact_table_skip_rows_reveal_and_cell_selection_use_compact_height() {
 /// name keeps its characters.
 #[test]
 fn a_copied_cell_writes_a_hyphen_for_its_minus_sign() {
-    for (shown, copied) in [("−40.5 mm", "-40.5 mm"), ("(−1, 2, −3) mm", "(-1, 2, -3) mm"), ("0.00 mm", "0.00 mm"), ("Alloy−A", "Alloy−A")]
-    {
+    for (shown, words, copied) in [
+        ("−40.5 mm", false, "-40.5 mm"),
+        ("(−1, 2, −3) mm", false, "(-1, 2, -3) mm"),
+        ("0.00 mm", false, "0.00 mm"),
+        ("Alloy−A", true, "Alloy−A"),
+        ("Alloy −5", true, "Alloy −5"),
+    ] {
         let ctx = crate::test_support::context();
         let corner = std::cell::Cell::new(egui::Pos2::ZERO);
         let mut draw = |ui: &mut egui::Ui| {
             corner.set(ui.available_rect_before_wrap().left_top());
-            crate::copy_cell(ui, shown, "Position", true, "");
+            crate::copy_cell(ui, shown, "Position", words, true, "");
         };
         harness::frame(&ctx, vec![], &mut draw);
         let mut texts = Vec::new();

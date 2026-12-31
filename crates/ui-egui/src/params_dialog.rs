@@ -816,6 +816,12 @@ pub(super) fn check_cached(app: &mut SolveApp, d: &mut ParamsDialog, e: &str, un
     result
 }
 
+/// The expression of a parameter not added yet, now that its unit is known: a text keeps its
+/// characters, a value gets the `-` its readers know for a minus sign.
+fn draft_expression<'a>(expression: &'a str, unit: &str) -> std::borrow::Cow<'a, str> {
+    if unit.eq_ignore_ascii_case("text") { expression.into() } else { solidcraft_display_units::typed(expression) }
+}
+
 /// The add row's check of its expression, kept until the design, unit or text changes.
 fn new_check(app: &mut SolveApp, d: &mut ParamsDialog, unit: &str) -> Result<String, String> {
     let key = ((app.session.document_id.clone(), app.session.model_revision()), unit.to_string(), d.new_expr.clone());
@@ -824,7 +830,7 @@ fn new_check(app: &mut SolveApp, d: &mut ParamsDialog, unit: &str) -> Result<Str
     {
         return r.clone();
     }
-    let r = check(app, &d.new_expr, unit);
+    let r = check(app, &draft_expression(&d.new_expr, unit), unit);
     d.checks += 1;
     d.new_check = Some((key, r.clone()));
     r
@@ -1111,7 +1117,8 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     (Some(Ok(value)), _) => (value.clone(), false),
                     (None, None) => (show_value(&r), false),
                 };
-                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error), is_text_param(&r));
+                let holds = if is_text_param(&r) { ui_kit::CellText::Words } else { ui_kit::CellText::Value };
+                let response = ui_kit::wide_cell_editor(ui, id, text, "Expression", error, self.right, (&shown, error), holds);
                 let taken = complete(ui, &response, text);
                 // Held edits (#9279) preview nothing: the preview is a rebuild too.
                 if self.app.preferences.parameters_apply_live && response.has_focus() {
@@ -1559,7 +1566,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         let unit = unit.unwrap_or("mm");
         // The grid hands a new row over as pasted; only here its unit is known. A text keeps its
         // characters, a value gets the typed `-`.
-        let expression = if unit == "text" { expression } else { solidcraft_display_units::typed(&expression).into_owned() };
+        let expression = draft_expression(&expression, unit).into_owned();
         let group = group_id(salt);
         let name = draft_name(app, group, name.trim());
         add_steps(&mut all, group, &name, &expression, unit, &comment);
@@ -1938,7 +1945,7 @@ fn draft_name(app: &SolveApp, group: Option<u64>, name: &str) -> String {
 fn add_parameter(app: &mut SolveApp, d: &ParamsDialog, unit: &str) -> Result<(), String> {
     let mut steps = Vec::new();
     let name = draft_name(app, d.new_group, d.new_name.trim());
-    add_steps(&mut steps, d.new_group, &name, &d.new_expr, unit, &d.new_comment);
+    add_steps(&mut steps, d.new_group, &name, &draft_expression(&d.new_expr, unit), unit, &d.new_comment);
     app.run_as_one(&steps)
 }
 
@@ -1986,8 +1993,10 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                         Err(e) => (e, true),
                     };
                     if col == EXPRESSION {
-                        let words = unit.eq_ignore_ascii_case("text");
-                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid), words);
+                        // A unit chosen later may make the draft a text, so it stays as typed until
+                        // it is checked or added ([`draft_expression`]).
+                        let holds = if unit.eq_ignore_ascii_case("text") { ui_kit::CellText::Words } else { ui_kit::CellText::Undecided };
+                        let response = ui_kit::wide_cell_editor(ui, expr_id, &mut d.new_expr, "Expression", invalid, right, (&value, invalid), holds);
                         crate::scenario::publish_handle("param:new:expression", response.rect.center());
                         let completed = complete(ui, &response, &mut d.new_expr);
                         submit = !completed && enter_for(ui, focused_id.is_some());
@@ -4142,6 +4151,30 @@ mod tests {
         h.step(&json!({"click": {"handle": "dialog:Filter"}})).unwrap();
         assert_eq!(h.app.session.doc.param("width").unwrap().unit, "cm");
         assert!(h.app.params.as_ref().unwrap().banner().is_none());
+    }
+
+    /// A draft typed before its unit is chosen stays as typed, so a text keeps its minus sign, while
+    /// a value is saved with the `-` its readers know (#40332).
+    #[test]
+    fn a_new_text_keeps_its_minus_sign_when_its_unit_is_chosen_last() {
+        for (typed, unit, saved) in [("STRIP−4", "text", "STRIP−4"), ("−4", "text", "−4"), ("−4 mm", "cm", "-4 mm")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.step(&json!({"start": "parameters.change"})).unwrap();
+            h.step(&json!({"click": {"handle": "dialog:table:user:add"}})).unwrap();
+            h.step(&json!({"text": "label"})).unwrap();
+            h.step(&json!({"click": {"handle": "param:new:expression"}})).unwrap();
+            h.step(&json!({"text": typed})).unwrap();
+            let at = UNITS.iter().position(|u| *u == unit).unwrap();
+            h.app.params.as_mut().unwrap().new_unit = at;
+            h.frames(2);
+            assert_eq!(h.app.params.as_ref().unwrap().new_expr, typed);
+            h.step(&json!({"click": {"handle": "param:new:comment"}})).unwrap();
+            h.step(&json!({"key": "Enter"})).unwrap();
+            let doc = &h.app.session.doc;
+            let kept = if unit == "text" { doc.text_param("label").map(|p| p.text.as_str()) } else { doc.param("label").map(|p| p.expr.as_str()) };
+            assert_eq!(kept, Some(saved), "{typed} {unit}: {:?}", h.app.params.as_ref().and_then(|d| d.banner()));
+        }
     }
 
     /// A refused add's message is about the draft it ran with: correcting the draft takes the

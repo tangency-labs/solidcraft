@@ -792,9 +792,11 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Window::new(egui::Id::unique("sc_props"), "settings", &heading).actions("", "ui.close", None).show(ctx, true, |ui| {
             // Each value copies itself as shown, unit and all, when clicked (#12218).
             for (label, value) in &rows {
+                // Not a number: copied character by character.
+                let words = matches!(*label, "Material" | "");
                 let label = solidcraft_ui_text::tr_label(label);
                 let name = format!("{label}: {value}");
-                ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
+                ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, words, false, &copy_hint));
             }
             if let Some(text) = &unmeasured_text {
                 ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
@@ -807,13 +809,13 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             }
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
-                ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
+                ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, false, &copy_hint));
             }
             if !together.is_empty() {
                 ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
                     for (name, value) in &together {
                         let cell = format!("{name}: {value}");
-                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, false, &copy_hint));
                     }
                 });
             }
@@ -832,7 +834,7 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                             ui.columns(cells.len(), |columns| {
                                 for (i, (column, cell)) in columns.iter_mut().zip(cells).enumerate() {
                                     let name = cell_name(label, cells.len(), i, cell);
-                                    copied |= ui_kit::copy_cell(column, cell, &name, true, &copy_hint);
+                                    copied |= ui_kit::copy_cell(column, cell, &name, false, true, &copy_hint);
                                 }
                             })
                         });
@@ -878,14 +880,14 @@ fn show_placement(app: &SolveApp, ui: &mut egui::Ui, placement: &Value, copy_hin
         let label = tr!(app, "ui.properties.position");
         let text = format!("({}) {unit}", [p.x, p.y, p.z].map(|x| crate::prefs::show_mm_bare(app, x)).join(", "));
         let name = format!("{label}: {text}");
-        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, copy_hint));
+        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, false, copy_hint));
     }
     if let (Some(axis), Some(angle)) = (point(&pose["axis"]), pose.get("angle_deg").and_then(Value::as_f64)) {
         let label = tr!(app, "ui.properties.rotation");
         let a = [axis.x, axis.y, axis.z].map(|x| number_text(app, x)).join(", ");
         let text = format!("{}° · ({a})", number_text(app, angle));
         let name = format!("{label}: {text}");
-        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, copy_hint));
+        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, &text, &name, false, false, copy_hint));
     }
     let Some(text) = matrix_copy(&pose["matrix"]) else { return copied };
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
@@ -1157,6 +1159,21 @@ mod tests {
             }));
         }
         assert_eq!(copied.last(), Some(&mass), "the mass cell copies its text");
+        // A material's name is no number: it is copied character by character (#40332).
+        h.app.menu.props.as_mut().unwrap().1["bodies"][0]["material"] = json!("Alloy −5");
+        h.frame();
+        let [x, y] = h.widget("Material: Alloy −5").expect("the material cell");
+        let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
+        crate::control::handle(&mut h.app, &h.ctx, &request);
+        let mut copied = Vec::new();
+        for _ in 0..4 {
+            h.frame();
+            copied.extend(h.output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+        }
+        assert_eq!(copied, ["Alloy −5"]);
         assert_eq!(h.app.status.as_ref().map(|(text, ..)| text.as_str()), Some("Value copied"));
         h.step(&json!({"widget": "Close"})).unwrap();
         assert!(h.app.menu.props.is_none());

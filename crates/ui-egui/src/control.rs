@@ -2149,7 +2149,7 @@ fn ui_start(app: &mut SolveApp, q: params::Start) -> Outcome {
             return err("Drive Joints waits for the Capture Position question (ui.capture)");
         }
         let Some(crate::dialogs::Kind::Assembly(k)) = app.dialog.as_mut().map(|d| &mut d.kind) else {
-            let why = app.status.as_ref().filter(|s| s.2).map(|s| s.0.clone());
+            let why = status_state(app).filter(|status| status["error"] == true).and_then(|status| status["text"].as_str().map(str::to_owned));
             return err(why.unwrap_or_else(|| "Drive Joints did not open".into()));
         };
         crate::dialogs_assembly::preset(&app.session, k, &params)
@@ -3197,7 +3197,7 @@ fn execute_background(
             }
         }
         Err(e) => {
-            session.echo(solidcraft_display_units::unshown(&crate::friendly_error(id, e)));
+            session.echo(crate::friendly_words(id, e));
         }
     }
     result
@@ -3457,6 +3457,10 @@ pub(crate) mod tests {
         app.set_status("Opened /tmp/part−A.sc at X −5.00 mm", false);
         let status = super::status_state(&app).unwrap();
         assert_eq!(status, json!({"text":"Opened /tmp/part−A.sc at X -5.00 mm","error":false}));
+        // A path keeps its minus sign, and a Chinese sentence has no space before its number.
+        app.set_localized_status("/tmp/Teil −5/Rib −2.step：偏移：−5 mm".into(), true);
+        let status = super::status_state(&app).unwrap();
+        assert_eq!(status, json!({"text":"/tmp/Teil −5/Rib −2.step：偏移：-5 mm","error":true}));
     }
 
     #[test]
@@ -3481,6 +3485,12 @@ pub(crate) mod tests {
                 .unwrap()
                 .clone()
         };
+        // A description is read by programs: the number the window shows as −5 is -5 in it.
+        let painted = h.app.status.replace(("offset −5 mm in /tmp/Rib −5.step".into(), h.app.status_now_ms(), false));
+        h.frame();
+        status(&describe(&mut h), "offset -5 mm in /tmp/Rib −5.step");
+        h.app.status = painted;
+        h.frame();
         let module = describe(&mut h);
         let first = status(&module, "Box created");
         assert_eq!(first["hints"]["anchor"], json!({"viewport":"bottom_trailing"}));

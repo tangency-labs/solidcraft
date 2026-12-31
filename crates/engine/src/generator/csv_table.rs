@@ -83,7 +83,7 @@ fn typed(raw: &str) -> Json {
     if t.is_empty() {
         return Json::Null;
     }
-    let read = solidcraft_display_units::typed(t);
+    let read = solidcraft_display_units::typed_word(t);
     let plain_int = read.strip_prefix('-').unwrap_or(&read);
     if !plain_int.is_empty() && plain_int.chars().all(|c| c.is_ascii_digit()) {
         // Leading zeros (a part number such as 007) stay text.

@@ -1723,7 +1723,7 @@ pub const ELEMENTS: &[Element] = &[
         value_cell_with_tooltip(ui, "80.0000", "value_tip", false, "80.0000 mm");
     }),
     element!("copy_cell", |ui, _| {
-        copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
+        copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, false, "Click to copy");
     }),
     element!("search_field", |ui, s| {
         search_field(ui, ui.scope_id().with("search"), &mut s.value, "Search");

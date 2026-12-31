@@ -38,11 +38,13 @@ pub struct Messages {
 impl Messages {
     /// Keep a message: the same one again in a row counts up instead.
     pub fn push(&mut self, text: &str, error: bool, at: f64) {
-        // The log on disk keeps what the person was told (`log_file`).
+        // The log on disk keeps what the person was told (`log_file`), its numbers with the `-` that
+        // programs read.
+        let logged = solidcraft_display_units::unshown(text);
         if error {
-            log::warn!("{text}");
+            log::warn!("{logged}");
         } else {
-            log::info!("{text}");
+            log::info!("{logged}");
         }
         if let Some(last) = self.list.back_mut()
             && last.text == text
@@ -169,7 +171,11 @@ mod tests {
     fn a_message_shows_a_minus_sign_and_copies_and_reports_a_hyphen() {
         let mut h = crate::scenario::Harness::new();
         let (engine, window) = ("the offset -5 mm is too small for \"Rib -5\"", "the offset −5 mm is too small for \"Rib -5\"");
+        crate::file_load_ui_tests::logged();
         h.app.set_status(engine, true);
+        h.frames(1);
+        let on_disk = crate::file_load_ui_tests::logged();
+        assert!(on_disk.iter().any(|line| line == engine), "the log on disk: {on_disk:?}");
         for (open, place) in [(false, "the status line"), (true, "the message list")] {
             h.app.messages.open = open;
             h.frames(3);
