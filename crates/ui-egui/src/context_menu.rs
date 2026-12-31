@@ -3906,6 +3906,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         id @ ("solid.convert_blend" | "timeline.move_to_group") => {
             let _ = app.run_heavy(id, p);
         }
+        crate::paste_job::FEATURES => {
+            crate::paste_job::features(app, None, p, None);
+        }
         crate::break_links::COMMAND if p.get("component").is_some_and(Value::is_u64) => {
             crate::break_links::start(app, p.get("component").and_then(Value::as_u64).into_iter().collect(), true);
         }
