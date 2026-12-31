@@ -125,6 +125,91 @@ fn a_cylinder_form_is_its_cylinder_far_from_the_origin() {
     }
 }
 
+/// The cylinder of radius `r` about `z` through `origin`, `half` to each side of it, from
+/// `-past` to `90 + past` degrees: its quarter turn and an arc past each end, on one spline.
+fn quarter_and_past(
+    origin: Vec3,
+    (x, y, z): (Vec3, Vec3, Vec3),
+    r: f64,
+    half: f64,
+    past: f64,
+) -> BSplineSurface {
+    let turns = [-past, 0.0, 90.0, 90.0 + past].map(f64::to_radians);
+    let mut circle = vec![(det::cos(turns[0]), det::sin(turns[0]), 1.0)];
+    for arc in turns.windows(2) {
+        let (middle, w) = (0.5 * (arc[0] + arc[1]), det::cos(0.5 * (arc[1] - arc[0])));
+        circle.push((det::cos(middle) / w, det::sin(middle) / w, w));
+        circle.push((det::cos(arc[1]), det::sin(arc[1]), 1.0));
+    }
+    let rows: Vec<Vec<CPoint>> = [-half, half]
+        .iter()
+        .map(|&h| {
+            circle
+                .iter()
+                .map(|&(a, b, w)| {
+                    let p = origin + x * (r * a) + y * (r * b) + z * h;
+                    CPoint::new(p.x * w, p.y * w, p.z * w, w)
+                })
+                .collect()
+        })
+        .collect();
+    let nurb = solidcore::nurbs::srf_basic::Surface::new(
+        rows,
+        1,
+        2,
+        vec![0.0, 0.0, 1.0, 1.0],
+        vec![0.0, 0.0, 0.0, 0.1, 0.1, 0.9, 0.9, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    BSplineSurface::from_nurb(nurb, true)
+}
+
+/// Two lines answer the search for a cylinder's axis equally well: the axis, and one at
+/// infinity. Rounding alone says which comes first, so a cylinder is met at many sizes and
+/// places, along the world's axes and off them.
+#[test]
+fn a_cylinder_form_is_its_cylinder_whichever_line_the_search_meets_first() {
+    let k = Kernel::default();
+    let world = (
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, -1.0, 0.0),
+    );
+    for frame in [world, tilted()] {
+        for origin in [Vec3::new(4.0, 0.0, 4.0), Vec3::new(-20.0, 11.0, 40.0)] {
+            for r in [1.0, 4.0, 12.5] {
+                for half in [2.0, 7.0, 30.0] {
+                    for past in [2.0, 7.0, 30.0] {
+                        let at = format!("{frame:?} {origin:?} r {r} half {half} past {past}");
+                        let form = quarter_and_past(origin, frame, r, half, past);
+                        let found = analytic_of_form(&k, &form, 1e-6).unwrap();
+                        let found = found.unwrap_or_else(|| panic!("{at}: not recognised"));
+                        assert!(found.exact, "{at}: {found:?}");
+                        let Implicit::Cone {
+                            origin: o,
+                            axis,
+                            radius,
+                            tan_angle,
+                        } = found.implicit
+                        else {
+                            panic!("{at}: not a cylinder: {found:?}");
+                        };
+                        assert!(
+                            tan_angle == 0.0 && close(radius, r, 60.0),
+                            "{at}: {found:?}"
+                        );
+                        assert!(axis.cross(frame.2).length() < 1e-9, "{at}: {found:?}");
+                        assert!(
+                            (o - origin).cross(frame.2).length() < 1e-7,
+                            "{at}: {found:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_cone_form_is_its_cone() {
     let k = Kernel::default();

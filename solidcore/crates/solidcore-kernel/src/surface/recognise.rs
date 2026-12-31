@@ -596,12 +596,11 @@ impl Samples {
         if let Some(a) = self.sphere()?.and_then(fits) {
             return Ok(Some(a));
         }
-        let Some((origin, axis)) = self.axis()? else {
-            return Ok(None);
-        };
-        for candidate in self.revolved(origin, axis)? {
-            if let Some(a) = fits(candidate) {
-                return Ok(Some(a));
+        for (origin, axis) in self.axes()?.into_iter().flatten() {
+            for candidate in self.revolved(origin, axis)? {
+                if let Some(a) = fits(candidate) {
+                    return Ok(Some(a));
+                }
             }
         }
         Ok(None)
@@ -646,6 +645,15 @@ impl Samples {
     /// The axis every normal line meets, least squares (the eigenvector of the normals' line
     /// complex of least eigenvalue): a point of it and its unit direction.
     fn axis(&self) -> Result<Option<(Vec3, Vec3)>> {
+        let [least, _] = self.axes()?;
+        Ok(least)
+    }
+
+    /// [`Samples::axis`], and the same read off the eigenvector of the second least eigenvalue.
+    /// A cylinder's normals have two null vectors: its axis, and the line at infinity square to
+    /// all of them, which has no direction. Rounding alone orders the two, so the axis can be
+    /// the second. Neither is trusted here: whoever fits a shape about one checks every sample.
+    fn axes(&self) -> Result<[Option<(Vec3, Vec3)>; 2]> {
         let mut m = [0.0_f64; 36];
         for &(p, n) in &self.normals {
             let q = (p - self.centroid) * (1.0 / self.size);
@@ -660,18 +668,21 @@ impl Samples {
             }
         }
         let Ok(eig) = Matrix::from_row_major(6, 6, m.to_vec())?.eigen_system_jacobi() else {
-            return Ok(None);
+            return Ok([None, None]);
         };
         // the eigenvalues ascend: column 0 is the least's
-        let v = |r| eig.vectors.at(r, 0);
-        let a = Vec3::new(v(0)?, v(1)?, v(2)?);
-        let b = Vec3::new(v(3)?, v(4)?, v(5)?);
-        let Some((len, axis)) = a.length_and_unit() else {
-            return Ok(None);
+        let read = |column| -> Result<Option<(Vec3, Vec3)>> {
+            let v = |r| eig.vectors.at(r, column);
+            let a = Vec3::new(v(0)?, v(1)?, v(2)?);
+            let b = Vec3::new(v(3)?, v(4)?, v(5)?);
+            let Some((len, axis)) = a.length_and_unit() else {
+                return Ok(None);
+            };
+            // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
+            let near = axis.cross(b * (1.0 / len));
+            Ok(Some((self.centroid + near * self.size, axis)))
         };
-        // the axis's point nearest the centroid, `a x b / |a|^2`, back in place
-        let near = axis.cross(b * (1.0 / len));
-        Ok(Some((self.centroid + near * self.size, axis)))
+        Ok([read(0)?, read(1)?])
     }
 
     /// The cylinder, cone and torus about the axis through `origin` along the unit `axis`
