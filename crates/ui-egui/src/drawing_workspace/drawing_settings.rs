@@ -114,7 +114,7 @@ pub(super) fn open(app: &SolveApp) -> Option<Settings> {
     Some(Settings { owner: (app.session.uid, drawing.id), font_filter: String::new(), weights: Default::default(), colour: None, font_note: None })
 }
 
-/// Draw the window when it is open, and run the change a row asked for. Called once per frame.
+/// Draw the window when it is open, and run the changes its rows asked for. Called once per frame.
 pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut settings) = app.drawing_workspace.drawing_settings.take() else { return };
     let Ok(drawing) = app.session.drawing(COMMAND).cloned() else { return };
@@ -123,14 +123,13 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let note = settings.note(ctx, &drawing.font);
     let inks = sheet_colours(app).2;
-    let mut change = None;
+    // One frame can ask for two: a click on another control also sets the weight it leaves.
+    let mut changes = Vec::new();
     let closed = ui_kit::Window::new(egui::Id::unique("sc_drawing_settings"), "settings", tr!("cmd.drawing_set")).cards(2.0).show_body(ctx, |ui| {
-        change = rows(ui, &drawing, &mut settings.font_filter, note.as_deref());
-        if let Some(asked) = layer_rows(ui, &drawing, &inks, &mut settings) {
-            change = Some(asked);
-        }
+        rows(ui, &drawing, &mut settings.font_filter, note.as_deref(), &mut changes);
+        layer_rows(ui, &drawing, &inks, &mut settings, &mut changes);
     });
-    if let Some((key, value)) = change {
+    for (key, value) in changes {
         apply(app, &mut settings, key, value);
     }
     if !closed {
@@ -153,16 +152,18 @@ fn apply(app: &mut SolveApp, settings: &mut Settings, key: &str, value: Value) {
     }
 }
 
-/// The window's rows, and the change one of them asks for: the key and value `drawing.set` takes.
-fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Option<&str>) -> Option<(&'static str, Value)> {
-    let mut change = None;
+/// The changes the window's rows ask for in a frame: the key and value `drawing.set` takes for each.
+type Changes = Vec<(&'static str, Value)>;
+
+/// The window's rows, and onto `changes` what they ask for.
+fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Option<&str>, changes: &mut Changes) {
     let projections = [(Projection::First, "ui.first_angle", "first"), (Projection::Third, "ui.third_angle", "third")];
     if let Some(projection) = segments(ui, tr!("ui.drawing_settings.projection"), "projection", drawing.projection, &projections) {
-        change = Some(("projection", json!(projection)));
+        changes.push(("projection", json!(projection)));
     }
 
     if let Some(font) = font_row(ui, drawing, font_filter, note) {
-        change = Some(("font", json!(font)));
+        changes.push(("font", json!(font)));
     }
 
     let label = tr!("ui.drawing_settings.language");
@@ -175,7 +176,7 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     if let Some(index) = pick(ui, label, "drawing_settings_language", &current, options, selected)
         && let Some(locale) = locales.get(index)
     {
-        change = Some(("language", json!(locale.id)));
+        changes.push(("language", json!(locale.id)));
     }
     help(ui, label, "ui.drawing_settings.language_help");
 
@@ -192,14 +193,14 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
     if let Some(index) = pick(ui, label, "drawing_settings_dates", name(drawing.dates), options, selected)
         && let Some(format) = formats.get(index)
     {
-        change = Some(("dates", json!(format)));
+        changes.push(("dates", json!(format)));
     }
     help(ui, label, if older { "ui.drawing_settings.dates_computer_help" } else { "ui.drawing_settings.dates_help" });
 
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];
     if let Some(updates) = segments(ui, label, "updates", drawing.updates, &updates) {
-        change = Some(("updates", json!(updates)));
+        changes.push(("updates", json!(updates)));
     }
     if drawing.updates == Updates::Deferred {
         help(ui, label, "ui.drawing_settings.deferred_help");
@@ -207,13 +208,12 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
 
     ui.separator();
     ui_kit::text(ui, tr!("ui.drawing_settings.drawing_immediate"), ui_kit::Text::Note("drawing_settings_immediate"));
-    change
 }
 
 /// The lines' section: the line group, then a table of the layers, each with the weight that goes
 /// over the group's (#25625) and its colour (#33220). A layer with no weight of its own yet says it
-/// is automatic. The key and value `drawing.set` takes for the one changed.
-fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: &mut Settings) -> Option<(&'static str, Value)> {
+/// is automatic. What is changed goes onto `changes`.
+fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: &mut Settings, changes: &mut Changes) {
     let Settings { weights: (texts, filled), colour: picking, .. } = settings;
     // Only a field whose saved weight changed is refilled, so text typed in another and not yet
     // entered stays. A saved weight fills its field in full (`0.3556 mm`, not rounded), so entering
@@ -229,7 +229,7 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
     }
     ui.separator();
     ui_kit::text(ui, tr!("ui.drawing_settings.layers"), ui_kit::Text::Note("drawing_settings_layers"));
-    let mut change = line_group_row(ui, drawing);
+    changes.extend(line_group_row(ui, drawing));
     let group = Pens::from(drawing.line_group);
     ui_kit::text(ui, tr!("ui.drawing_settings.layer_overrides"), ui_kit::Text::Note("drawing_settings_layer_overrides"));
     let t = solidcraft_theme::Tokens::get();
@@ -262,17 +262,16 @@ fn layer_rows(ui: &mut egui::Ui, drawing: &Drawing, inks: &SheetInks, settings: 
                     })
                 });
                 if let Some(weight) = weight {
-                    change = Some(("line_weights", weight));
+                    changes.push(("line_weights", weight));
                 }
                 if let Some(colour) = row.cell(|ui| ui_kit::named_control(ui, label, |ui| layer_colour(ui, drawing, inks, layer, picking))) {
-                    change = Some(("line_colours", json!({ layer.name(): colour })));
+                    changes.push(("line_colours", json!({ layer.name(): colour })));
                 }
             });
         }
     });
     help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_weights_help");
     help(ui, tr!("ui.drawing_settings.layers"), "ui.drawing_settings.line_colours_help");
-    change
 }
 
 /// The line group's row: the widths every layer without a weight of its own draws at. The group picked,

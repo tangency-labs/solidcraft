@@ -222,16 +222,11 @@ impl From<Layer> for MarkInk {
 }
 
 impl MarkInk {
-    /// A mark of `shape` in a group of `kind`, `on` the layer its stroke names, when it names one. A sketch's
-    /// line put on another layer has that layer's role too, so it looks as that layer's lines do.
+    /// A mark of `shape` in a group of `kind`, `on` the layer its stroke names, when it names one. The
+    /// layer gives only the drawing's own colour: without one, a sketch's line put on another layer
+    /// keeps the colour it had before layers had colours.
     pub fn new(kind: ObjectKind, shape: Shape, on: Option<Layer>) -> MarkInk {
-        let role = match (kind, on) {
-            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Hidden))) => LineRole::Hidden,
-            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Centre))) => LineRole::Centre,
-            (ObjectKind::Sketch, Some(Layer::Pen(Pen::Dimension))) => LineRole::Line,
-            _ => line_role(kind, shape),
-        };
-        MarkInk { role, layer: layer(kind, shape, on) }
+        MarkInk { role: line_role(kind, shape), layer: layer(kind, shape, on) }
     }
 
     /// `item`'s in a group of `kind`.

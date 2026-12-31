@@ -390,8 +390,14 @@ fn a_layers_own_colour_goes_over_its_kinds() {
         },
         Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None, None)] },
         Group { object: 3, kind: ObjectKind::DrawingBorder, items: vec![line(50.0, None, None)] },
+        // Sketch lines put on other layers: ink, as before layers had colours, until the layer has one.
+        Group {
+            object: 4,
+            kind: ObjectKind::Sketch,
+            items: vec![line(60.0, None, Some(Layer::Pen(Pen::Hidden))), line(70.0, None, Some(Layer::Pen(Pen::Dimension)))],
+        },
     ];
-    let scene = Scene::new(p(210.0, 297.0), groups);
+    let scene = Scene::new(p(110.0, 80.0), groups);
     let sheet = scene.prepare().unwrap();
     let mut own = LayerColours::default();
     let kinds = Lines::Kinds(SheetLines::LIGHT);
@@ -399,11 +405,18 @@ fn a_layers_own_colour_goes_over_its_kinds() {
     let pdf = |lines| paper_pdf_pages_with(std::slice::from_ref(&sheet), &NONE, lines, None).unwrap().0;
     let png = |lines| {
         let mut out = Vec::new();
-        paper_png_with(&sheet, PngOptions { dpi: 60.0, colour: PngColour::Rgb }, lines, &NoPictures, &mut out).unwrap();
+        paper_png_with(&sheet, PngOptions { dpi: 254.0, colour: PngColour::Rgb }, lines, &NoPictures, &mut out).unwrap();
         out
     };
     let none = Lines::Layers(SheetLines::LIGHT, own);
     assert!(svg(none) == svg(kinds) && pdf(none) == pdf(kinds) && png(none) == png(kinds), "no colours, the same files");
+    // The colour each line is drawn in, 1 mm along it: 10 pixels a millimetre, from the top.
+    let pixels = |lines| {
+        let image = crate::paper::png_tests::read(&png(lines));
+        [10, 20, 30, 40, 50, 60, 70].map(|y| <[u8; 3]>::try_from(image.at(110, (80 - y) * 10)).unwrap())
+    };
+    let SheetLines { hidden, line: annotation, .. } = SheetLines::LIGHT;
+    assert_eq!(pixels(none), [[0; 3], hidden, [0; 3], annotation, [0; 3], [0; 3], [0; 3]]);
 
     let set = [
         (Layer::Pen(Pen::Visible), [200, 0, 0]),
@@ -418,16 +431,17 @@ fn a_layers_own_colour_goes_over_its_kinds() {
     let written = svg(layers);
     let hex = |[r, g, b]: [u8; 3]| format!("#{r:02X}{g:02X}{b:02X}");
     for (layer, rgb) in set {
-        assert_eq!(written.matches(&hex(rgb)).count(), 1, "{layer:?}: {written}");
+        let count = if layer == Layer::Pen(Pen::Dimension) { 2 } else { 1 };
+        assert_eq!(written.matches(&hex(rgb)).count(), count, "{layer:?}: {written}");
     }
     assert_eq!(written.matches(&hex(SheetLines::LIGHT.hidden)).count(), 1, "the hidden line keeps its kind's: {written}");
     let stroked: Vec<_> = ops(&content(&pdf(layers))).into_iter().filter(|(op, _)| op == "RG").map(|(_, n)| n).collect();
-    let want = [[200, 0, 0], SheetLines::LIGHT.hidden, [0, 200, 0], [0, 0, 200], [200, 0, 200]];
+    let want = [[200, 0, 0], hidden, [0, 200, 0], [0, 0, 200], [200, 0, 200], [0; 3], [0, 0, 200]];
     assert_eq!(stroked.len(), want.len(), "{stroked:?}");
     for (n, rgb) in stroked.iter().zip(want) {
         assert!(n.iter().zip(rgb).all(|(a, b)| (a - f64::from(b) / 255.0).abs() < 1e-3), "{n:?} is not {rgb:?}");
     }
-    assert!(png(layers) != png(kinds));
+    assert_eq!(pixels(layers), want, "the PNG's pixels");
 }
 
 /// Each kind of line is stroked in its colour on white paper, and back in black after it (#18989);

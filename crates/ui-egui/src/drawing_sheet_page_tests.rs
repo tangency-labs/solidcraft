@@ -8800,6 +8800,19 @@ fn a_typed_line_weight_is_set_when_its_field_is_left() {
     assert_eq!(state(&h), (Some(0.6), 3), "the same weight");
     enter(&mut h, "0.9", json!({"key": "Escape"}));
     assert_eq!(state(&h), (Some(0.6), 3), "Esc");
+
+    // A click that lands on another control in one frame sets the weight and does what it clicked.
+    h.app.run("drawing.set", json!({"line_colours": {"hidden": [200, 0, 0]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": field}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true, "ctrl": true})).unwrap();
+    h.step(&json!({"text": "0.8"})).unwrap();
+    let pos = crate::scenario::rect_of("drawing:drawing_settings:colour:hidden:reset").unwrap().center();
+    let press = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(pos), press(true), press(false)]);
+    h.frames(3);
+    let colour = h.app.session.drawing("test").unwrap().line_colours.get(Layer::Pen(Pen::Hidden));
+    assert_eq!((state(&h), colour), ((Some(0.8), 6), None), "both changes, a step each");
 }
 
 /// Every colour a path or mesh in `shapes` is painted in, in paint order.
