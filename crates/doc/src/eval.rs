@@ -5275,7 +5275,7 @@ impl ModelState {
     }
 
     /// The state's visible bodies and the uncut stock kept to replay fitted ends.
-    fn retained_bodies(&self) -> impl Iterator<Item = &ModelBody> {
+    fn retained_bodies(&self) -> impl Iterator<Item = &ModelBody> + Clone {
         self.bodies.iter().chain(self.frame_members.iter().filter_map(|m| m.joint_stock.as_deref()))
     }
 
@@ -5335,12 +5335,8 @@ impl ModelState {
     /// to the budget keep only its last few states, so setting a parameter back recomputed what
     /// had dropped out.
     fn added_bytes(&self, before: &ModelState) -> usize {
-        // `before`'s bodies by shape keys, and its sketches by address: looked up per body and
-        // sketch, not searched (every feature's result is charged, so searching was bodies² per
-        // feature). Bodies sharing a key are still told apart by `same_shape` (the mesh as well).
-        let solids = ShapeIndex::new(before.retained_bodies());
         let bodies: usize =
-            self.retained_bodies().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
+            new_shapes(before.retained_bodies(), self.retained_bodies()).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
         // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
@@ -8755,6 +8751,28 @@ pub(crate) fn heal_digest(heal: bool) -> u64 {
     h.finish()
 }
 
+/// Bodies in result order whose shapes were absent before. Most features keep the other
+/// bodies in their slots and change or append just one. Check that one against the full
+/// input directly. From the second mismatch on, index once so reordering stays linear.
+fn new_shapes<'a>(
+    before: impl Iterator<Item = &'a ModelBody> + Clone,
+    after: impl Iterator<Item = &'a ModelBody>,
+) -> impl Iterator<Item = &'a ModelBody> {
+    let mut slots = before.clone();
+    let mut scanned = false;
+    let mut index = None;
+    after.filter(move |b| {
+        if slots.next().is_some_and(|old| old.body.same_shape(&b.body)) {
+            return false;
+        }
+        if !scanned {
+            scanned = true;
+            return !before.clone().any(|old| old.body.same_shape(&b.body));
+        }
+        !index.get_or_insert_with(|| ShapeIndex::new(before.clone())).contains(&b.body)
+    })
+}
+
 /// Index bodies by the shape keys implied by [`Body::same_shape`] so shape-membership checks
 /// stay O(1) in the common case while remaining equivalent to `Body::same_shape` across ready
 /// records, lazily moved records sharing a source and motion, and a materialized lazy move
@@ -8792,11 +8810,7 @@ impl<'a> ShapeIndex<'a> {
 /// state it started from), once its steps left their checks to its end: the first that fails is
 /// the feature's error, naming the body.
 fn check_kept(before: &ModelState, after: &ModelState) -> kernel::Result<()> {
-    let prior = ShapeIndex::new(&before.bodies);
-    for b in &after.bodies {
-        if prior.contains(&b.body) {
-            continue;
-        }
+    for b in new_shapes(before.bodies.iter(), after.bodies.iter()) {
         // A thread output already checked (only successful checks are recorded) passed.
         if checked_thread_output(&b.body) {
             #[cfg(test)]
@@ -8823,8 +8837,7 @@ fn check_every_side(before: &ModelState, after: &ModelState) -> Result<()> {
         }
         kernel::Validation::EachStep => return Ok(()),
     }
-    let prior = ShapeIndex::new(&before.bodies);
-    for b in after.bodies.iter().filter(|b| !prior.contains(&b.body)) {
+    for b in new_shapes(before.bodies.iter(), after.bodies.iter()) {
         match check_feature_body(&b.body) {
             Ok(()) => remember_checked_thread_output(&b.name, &b.body),
             Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),

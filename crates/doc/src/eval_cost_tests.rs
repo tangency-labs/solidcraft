@@ -11329,6 +11329,31 @@ fn name_feature_inputs_and_param_defs_preserve_order_and_units() {
     assert_eq!(mm.literal_reads, 0);
 }
 
+#[test]
+fn new_shapes_preserves_order_and_checks_other_slots_before_charging() {
+    let make = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+    let before = ModelState { bodies: vec![make("A", 1.0), make("B", 2.0), make("C", 3.0)], ..ModelState::default() };
+    let a = &before.bodies[0];
+    let b = &before.bodies[1];
+    let c = &before.bodies[2];
+    let x = make("X", 4.0);
+    let y = make("Y", 5.0);
+    for bodies in [
+        vec![a.clone(), b.clone(), c.clone()],
+        vec![a.clone(), b.clone(), c.clone(), x.clone()],
+        vec![a.clone(), b.clone(), a.clone()],
+        vec![c.clone(), x.clone(), b.clone(), y.clone(), a.clone(), x.clone()],
+        vec![x.clone(), a.clone(), y.clone()],
+        vec![],
+    ] {
+        let after = ModelState { bodies, ..ModelState::default() };
+        let expected: Vec<_> = after.bodies.iter().filter(|b| !before.bodies.iter().any(|old| old.body.same_shape(&b.body))).collect();
+        let actual: Vec<_> = super::new_shapes(before.bodies.iter(), after.bodies.iter()).collect();
+        assert_eq!(actual.iter().map(|b| &b.name).collect::<Vec<_>>(), expected.iter().map(|b| &b.name).collect::<Vec<_>>());
+        assert_eq!(after.added_bytes(&before), expected.iter().map(|b| b.body.retained_bytes()).sum::<usize>());
+    }
+}
+
 /// `ShapeIndex` (used by `check_kept`, `Checks::detach`, `replaced`, and `added_bytes`) matches
 /// every body pair accepted by `Body::same_shape` — including two distinct lazily moved wrappers
 /// sharing a source and rigid motion (without materializing either), and a materialized lazy move

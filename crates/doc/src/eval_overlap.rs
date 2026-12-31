@@ -328,11 +328,7 @@ impl Checks {
         // two nested: a token made between them would go with this scope, and with it the link.
         self.on.then(|| {
             self.cancel.pass().within(|| {
-                let prior = super::ShapeIndex::new(&before.bodies);
-                after
-                    .bodies
-                    .iter()
-                    .filter(|b| !prior.contains(&b.body))
+                super::new_shapes(before.bodies.iter(), after.bodies.iter())
                     .filter(|b| {
                         let reused = super::checked_thread_output(&b.body);
                         #[cfg(test)]
