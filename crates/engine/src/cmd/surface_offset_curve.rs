@@ -38,7 +38,11 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         num(p, "distance").filter(|d| d.is_finite() && *d > 0.0).ok_or_else(|| bad(cmd, "`distance` must be a number of mm more than 0"))?;
     let tolerance = match p.get("tolerance") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_f64().filter(|t| t.is_finite() && *t > 0.0).ok_or_else(|| bad(cmd, "`tolerance` must be a number of mm more than 0"))?),
+        Some(v) => Some(
+            v.as_f64()
+                .filter(|t| t.is_finite() && *t > 0.0 && *t < 1e9)
+                .ok_or_else(|| bad(cmd, "`tolerance` must be a number of mm more than 0 and below 1e9"))?,
+        ),
     };
     let flip = match p.get("flip") {
         None | Some(Value::Null) => false,

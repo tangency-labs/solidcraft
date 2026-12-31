@@ -19,9 +19,12 @@
 //!    (`SmBrep::GlueEdgesGeneral`: at least twice the gap); the body's tolerance, and every other
 //!    edge's, stays as it was.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
-//!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
-//!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
-//!    are the edges of one flat face with holes. Extending the neighbours is not done.
+//!    made, and sewn in, when asked), positional (G0 — the loop's plane when planar, else a height
+//!    field over it) when every face around it is a plane, and tangent (G1) where any face around
+//!    it is curved. Loops in one plane, one around the others,
+//!    are the edges of one flat face with holes. Patches that would only double a loose flat sheet
+//!    (they close its whole edge) are refused before they are sewn, the part unchanged. Extending
+//!    the neighbours is not done.
 //!
 //! Past step 0, nothing is moved: a face rebuilt keeps its surface, a sewn edge keeps its curve (SMLib keeps
 //! one of the pair), a patch is a new face. What was done comes back in [`RepairReport`].
@@ -76,6 +79,9 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         largest_edge_tolerance: [largest_tolerance(body.record()), 0.0],
         ..RepairReport::default()
     };
+    // For each face of the part as it stands, the face of the part given it is: a heal can remove
+    // faces and the stitch reorders them, and a refusal names faces the user can pick.
+    let mut source: Vec<Option<usize>> = (0..body.record().faces.len()).map(Some).collect();
 
     // 0. A part SMLib takes whose check fails: its tolerance-scale defects healed first (on a
     // copy, kept only when SMLib takes the healed body and its check fails fewer tests and no
@@ -104,6 +110,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     };
     let body = match healed {
         Some((healed, heal)) => {
+            source = carried_faces(&source, heal.face_source.iter().copied().map(Some));
             report.healed = Some(heal);
             std::borrow::Cow::Owned(healed)
         }
@@ -119,7 +126,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     let gap_repaired = if body_step0.smlib().is_ok() && report.healed.as_ref().is_none_or(|h| h.check.is_some()) {
         let own = report.healed.as_ref().and_then(|h| h.check.as_ref());
         match crate::tolerance_heal::repair_bad_gaps(body_step0, opts.gap, own) {
-            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, _)) => Some((*repaired, gap_report)),
+            Ok(crate::tolerance_heal::GapRepairOutcome::Healed(repaired, gap_report, faces)) => Some((*repaired, gap_report, faces)),
             Ok(crate::tolerance_heal::GapRepairOutcome::Unchanged { refused }) => {
                 gap_refused = refused;
                 gap_unchanged = true;
@@ -142,7 +149,8 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         None
     };
     let body = match gap_repaired {
-        Some((repaired, gap_report)) => {
+        Some((repaired, gap_report, faces)) => {
+            source = carried_faces(&source, faces.into_iter().map(Some));
             report.gap_repaired = Some(gap_report);
             std::borrow::Cow::Owned(repaired)
         }
@@ -179,6 +187,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     };
     let body = match cusp_healed {
         Some((repaired, cusp_report)) => {
+            source = carried_faces(&source, cusp_report.face_source.iter().copied().map(Some));
             report.cusp_healed = Some(cusp_report);
             std::borrow::Cow::Owned(repaired)
         }
@@ -222,6 +231,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     };
     let body = match seam_repaired {
         Some((repaired, seam_report)) => {
+            source = carried_faces(&source, seam_report.face_source.iter().copied().map(Some));
             report.seam_healed = Some(seam_report);
             std::borrow::Cow::Owned(repaired)
         }
@@ -261,6 +271,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
     };
     let body = match loops_healed {
         Some((repaired, loop_report)) => {
+            source = carried_faces(&source, loop_report.face_source.iter().copied().map(Some));
             report.loop_healed = Some(loop_report);
             std::borrow::Cow::Owned(repaired)
         }
@@ -270,6 +281,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
 
     // 0a. A closed solid proved inside out (a negative volume, #21738), healed as step 0 says,
     // is turned outward: SMLib takes it and its AssertValid passes, so nothing below would find it.
+    // (Closed, it has no hole to patch: `source` is not read for it.)
     let turned = turned_outward(body);
     report.reoriented = turned.is_some();
     let body: &Body = turned.as_ref().unwrap_or(body);
@@ -310,6 +322,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         let tol = (widest * 1.05).max(current.tolerance() * 2.0);
         let (stitched, post_gap) = crate::surfaces::stitch_no_worse(&[&current], tol, opts.gap, &TOLERANCE_BOUND_TESTS)?;
         current = stitched;
+        source = current.history().map_or_else(Vec::new, |h| carried_faces(&source, h.faces.iter().map(sewn_from)));
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
     // Compute holes from the post-stitch free edges: stitch_no_worse can close additional
@@ -320,7 +333,7 @@ pub fn repair(body: &Body, opts: &RepairOptions) -> Result<(Body, RepairReport)>
         report.holes.push(hole(current.record(), l));
     }
     if opts.patch_holes && !report.holes.is_empty() {
-        let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap)?;
+        let (patched, post_gap) = patch_holes(current, &loops, &mut report.holes, opts.gap, &source)?;
         current = patched;
         merge_gap_report(&mut report.gap_repaired, post_gap);
     }
@@ -422,7 +435,14 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
-    let mut record = r.clone();
+    let turned = turned_over(body).ok()?;
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
+}
+
+/// `body` with every face used on its other side, its volume negated.
+pub(crate) fn turned_over(body: &Body) -> Result<Body> {
+    let mut record = body.record().clone();
     for shell in &mut record.shells {
         if let b::Shell::Faces { faces, .. } = shell {
             for side in faces {
@@ -431,10 +451,8 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
         }
     }
     // The edges' uses follow the faces' sides: canonical order walks them again.
-    let record = record.canonical().ok()?.brep;
-    let turned = Body::from_record(record).ok()?.with_color(body.color());
-    turned.ops_body()?.0.check_solid().ok()?;
-    Some(turned)
+    let record = record.canonical().map_err(|e| KernelError::Invalid(format!("turning a body over: {e}")))?.brep;
+    Ok(Body::from_record(record)?.with_color(body.color()))
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {
@@ -532,7 +550,7 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
             };
             *end = u32::try_from(k).map_err(|_| invalid("too many vertices"))?;
         }
-        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_ref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
+        edges.push(TrimEdge { curve: &edge.curve, nurbs: edge.nurbs.as_deref(), interval: edge.interval, vertices: ends, tolerance: edge.tolerance });
     }
     let points = vertices
         .iter()
@@ -559,14 +577,14 @@ fn rebuilt_face(r: &Brep, f: usize) -> Result<Option<b::Face>> {
     };
     let pcurves = solidcraft_smlib::pcurves::SmlibTrims.trims(&trim).map_err(KernelError::Failed)?;
     let mut out = face.clone();
-    out.nurbs = Some(form);
+    out.nurbs = Some(form.into());
     out.domain = domain;
     let mut it = pcurves.into_iter();
     for l in &mut out.loops {
         let b::Loop::Edges { edges } = l else { continue };
         let pcs = it.next().ok_or_else(|| invalid("pcurves of a loop"))?;
         for (u, pc) in edges.iter_mut().zip(pcs) {
-            u.pcurve = pc;
+            u.pcurve = pc.into();
         }
     }
     Ok(Some(out))
@@ -848,18 +866,17 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
     out
 }
 
-/// The hole a loop of free edges bounds, and how a patch would meet the faces around it: flat
-/// (the loop's plane) when the loop is planar and every face around it is a plane, else tangent
-/// to them.
+/// The hole a loop of free edges bounds, and how a patch would meet the faces around it:
+/// positional (G0 — the loop's plane when planar, else a smooth height field over it) when every
+/// face around it is a plane, else tangent (G1) to them. Forcing G1 along planar walls that meet
+/// the opening at an angle turns a slightly bowed or twisted rim into a tall dome.
 fn hole(r: &Brep, edges: &[u32]) -> Hole {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
     faces.sort_unstable();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
-    let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
-    let planes = faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
-    let flat = planes && crate::fill::planar_boundary(r, edges, tol);
-    Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
+    let planes = !faces.is_empty() && faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
+    Hole { faces, edges: at, continuity: if planes { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
 }
 
 /// A plane surface's point and unit normal.
@@ -911,8 +928,18 @@ fn merge_gap_report(slot: &mut Option<crate::GapRepair>, next: Option<crate::Gap
 /// along the hole's own edges; a hole whose patch fails keeps why. `loops` are the holes' edges, one
 /// for one. A flat loop around others in its plane bounds one face with them
 /// ([`crate::fill::holed_loops`]): a patch on each loop alone would cover the inner ones twice.
-fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f64) -> Result<(Body, Option<crate::GapRepair>)> {
+/// Patches that would only double a loose flat sheet are refused ([`refuse_doubled_sheet`], which
+/// `source` is for).
+fn patch_holes(
+    body: Body,
+    loops: &[Vec<u32>],
+    holes: &mut [Hole],
+    repair_gap: f64,
+    source: &[Option<usize>],
+) -> Result<(Body, Option<crate::GapRepair>)> {
     let mut patches = Vec::new();
+    // The body's edges each patch runs along, one for one with `patches`.
+    let mut along: Vec<Vec<usize>> = Vec::new();
     let mut tol = body.tolerance();
     let edges: Vec<Vec<usize>> = loops.iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect();
     let mut together = std::collections::HashSet::new();
@@ -930,6 +957,7 @@ fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f
         if let Ok(p) = made {
             tol = tol.max(largest_tolerance(p.record()));
             patches.push(p);
+            along.push(group.loops.iter().filter_map(|&k| edges.get(k)).flatten().copied().collect());
         }
     }
     for (k, h) in holes.iter_mut().enumerate() {
@@ -941,18 +969,54 @@ fn patch_holes(body: Body, loops: &[Vec<u32>], holes: &mut [Hole], repair_gap: f
             Ok(p) => {
                 tol = tol.max(largest_tolerance(p.record()));
                 patches.push(p);
+                along.push(edges.get(k).cloned().unwrap_or_default());
                 h.patched = true;
             }
+            // A cancel is no reason of the hole's: it ends the repair.
+            Err(e @ KernelError::Stopped(_)) => return Err(e),
             Err(e) => h.why = Some(e.to_string()),
         }
     }
     if patches.is_empty() {
         return Ok((body, None));
     }
+    refuse_doubled_sheet(&body, &along, &patches, source)?;
     let mut all: Vec<&Body> = vec![&body];
     all.extend(patches.iter());
     // A patch's edges are the hole's own: they meet within those edges' tolerances.
     crate::surfaces::stitch_no_worse(&all, tol * 2.0, repair_gap, &TOLERANCE_BOUND_TESTS)
+}
+
+/// Refuses patches (`along`: the edges of `body` each runs along) that would only double a loose
+/// flat sheet, which encloses no volume ([`solidcore_ops::record_check::sheet_doubled_by`]). Asked
+/// before they are sewn in: SMLib cannot sew a sheet and a patch lying on it when they are all
+/// there is, and beside another shell the closed pair hides behind that shell's volume. `source`
+/// is, for each face of `body`, the face of the part given to the repair it is.
+fn refuse_doubled_sheet(body: &Body, along: &[Vec<usize>], patches: &[Body], source: &[Option<usize>]) -> Result<()> {
+    let at = body.outline_bounds();
+    let (min, max) = ([at.min.x, at.min.y, at.min.z], [at.max.x, at.max.y, at.max.z]);
+    let fills: Vec<_> = patches.iter().map(Body::record).collect();
+    let doubled = solidcore_ops::record_check::sheet_doubled_by(body.record(), along, &fills, min, max)
+        .map_err(|e| crate::body::ops_failure("patch holes", e))?;
+    let Some(doubled) = doubled else { return Ok(()) };
+    let mut faces: Vec<usize> = doubled.iter().filter_map(|&f| source.get(f).copied().flatten()).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    Err(RepairRefusal::LooseFaces { faces }.into())
+}
+
+/// `source` (for each face of a body, the face of the part given to the repair it is) carried over
+/// a step whose result's faces were the faces `was` of that body; `None` where either is not known.
+fn carried_faces(source: &[Option<usize>], was: impl IntoIterator<Item = Option<usize>>) -> Vec<Option<usize>> {
+    was.into_iter().map(|f| source.get(f?).copied().flatten()).collect()
+}
+
+/// The face of the one body sewn that a sewn face is; `None` where the history does not name one.
+fn sewn_from(face: &crate::history::FaceProv) -> Option<usize> {
+    match face.origins.as_slice() {
+        [crate::history::FaceOrigin::Face { operand: 0, face }] => Some(*face),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1039,7 +1103,7 @@ mod tests {
     #[track_caller]
     fn comes_back(solid: &Body, gone: &[[f64; 3]], holes: usize) {
         let want = measure(solid).unwrap();
-        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::picked_face(solid, v3(*p)).unwrap()).collect();
+        let gone: std::collections::BTreeSet<usize> = gone.iter().map(|p| crate::surfaces::nearest_face(solid, v3(*p)).unwrap()).collect();
         let kept: Vec<Vec3> = (0..solid.face_count()).filter(|f| !gone.contains(f)).map(|f| on_face(solid, f)).collect();
         let open = copy_faces(solid, &kept).unwrap();
         assert_eq!(open.face_count() + gone.len(), solid.face_count());
@@ -1093,13 +1157,93 @@ mod tests {
     #[test]
     fn a_planar_rim_on_a_curved_wall_still_calls_for_a_tangent_patch() {
         let cylinder = bore(0.0, 0.0, 0.0, 5.0, 10.0);
-        let top = crate::surfaces::picked_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
+        let top = crate::surfaces::nearest_face(&cylinder, Vec3::new(0.0, 0.0, 10.0)).unwrap();
         let kept: Vec<_> = (0..cylinder.face_count()).filter(|&f| f != top).map(|f| on_face(&cylinder, f)).collect();
         let open = copy_faces(&cylinder, &kept).unwrap();
         let record = open.record();
         let edges = free_edges(record).unwrap();
         assert!(!edges.is_empty());
         assert_eq!(hole(record, &edges).continuity, Continuity::G1);
+    }
+
+    /// #40418: a missing face bounded only by planar walls whose rim is slightly off flat (arched
+    /// or twisted) must close smoothly near the rim, not bulge into a tall G1 dome.
+    #[test]
+    fn a_slightly_off_flat_rim_on_planar_walls_closes_without_a_dome() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        // Independently derived circular-arc fixtures for chord 40 (h = 20) over a 40 × 20 × 10 mm
+        // block: `(rise, cy, radius, a_start, sweep, want_volume)` where
+        // `r = (h^2 + rise^2) / (2 rise)`, `cy = 10 + rise - r`, and
+        // `V = 8000 + 20 * (r^2 * asin(h / r) - h * (r - rise))`.
+        let arches: [(f64, f64, f64, f64, f64, f64); 5] = [
+            (0.000_01, -19_999_989.999_995, 20_000_000.000_005, 1.570_795_326_794_896_6, 2.000_000_000_057_511_3e-6, 8_000.005_334_615_707),
+            (0.000_015, -13_333_323.333_325_833, 13_333_333.333_340_833, 1.570_794_826_794_896_6, 2.999_999_999_975_244_7e-6, 8_000.008_000_731_468),
+            (0.001, -199_989.999_5, 200_000.000_5, 1.570_696_326_794_98, 0.000_199_999_999_833_222_47, 8_000.533_333_327_621),
+            (0.01, -19_989.995, 20_000.004_999_999_997, 1.569_796_326_878_23, 0.001_999_999_833_333_321_3, 8_005.333_333_599_847),
+            (0.5, -389.75, 400.25, 1.520_806_739_557_056_4, 0.099_979_174_475_680_61, 8_266.699_997_024_425),
+        ];
+        for (rise, cy, r, a_start, sweep, want) in arches {
+            let region = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(0.0, 0.0) },
+                        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                        Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 10.0) },
+                        Seg2::Arc { center: Vec2::new(20.0, cy), radius: r, start: a_start, sweep },
+                    ],
+                },
+                holes: Vec::new(),
+            };
+            let solid = crate::extrude(&xz, &[region], -20.0, 0.0).unwrap().pop().unwrap();
+            let top = crate::surfaces::nearest_face(&solid, Vec3::new(20.0, 10.0, 10.0 + rise)).unwrap();
+            let kept: Vec<_> = (0..solid.face_count()).filter(|&f| f != top).map(|f| on_face(&solid, f)).collect();
+            let open = copy_faces(&solid, &kept).unwrap();
+            let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+            assert!(report.closed && report.modelling && report.check.is_none(), "rise={rise}: {report:?}");
+            assert_eq!(report.holes.len(), 1, "rise={rise}: {report:?}");
+            assert_eq!(report.holes[0].continuity, Continuity::G0, "rise={rise}: {report:?}");
+            let got = measure(&fixed).unwrap().volume;
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
+            let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+            let mesh_z_max = m.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+            assert!((mesh_z_max - (10.0 + rise)).abs() < 0.02, "rise={rise}: mesh z_max={mesh_z_max:.6}, expected ~{}", 10.0 + rise);
+        }
+
+        // Nonplanar twisted 25 × 18 × 10 block: 4 upright planar walls whose top corners form a
+        // true saddle at z = (10.0, 10.001, 10.0, 10.001) (alternating sum -0.002 mm != 0, so the
+        // four corners lie ±0.0005 mm off their mean plane z = 10.0005, well past edge tolerance).
+        // Exact bilinear saddle volume: 25 * 18 * (10.0 + 10.001 + 10.0 + 10.001) / 4 = 4500.225.
+        let base = Plane::XY;
+        let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let back = Plane { origin: Vec3::new(0.0, 18.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let left = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let right = Plane { origin: Vec3::new(25.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let quad = |plane: &Plane, pts: [[f64; 2]; 4]| {
+            let region = Region2 { outer: Loop2::polygon(&pts.map(|[u, v]| Vec2::new(u, v))), holes: Vec::new() };
+            Body::from_record(crate::build::planar_face_record(plane, &region).unwrap()).unwrap()
+        };
+        let f_bot = quad(&base, [[0.0, 0.0], [25.0, 0.0], [25.0, 18.0], [0.0, 18.0]]);
+        let f_front = quad(&front, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.001], [0.0, 10.0]]);
+        let f_back = quad(&back, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.0], [0.0, 10.001]]);
+        let f_left = quad(&left, [[0.0, 0.0], [18.0, 0.0], [18.0, 10.001], [0.0, 10.0]]);
+        let f_right = quad(&right, [[0.0, 0.0], [18.0, 0.0], [18.0, 10.0], [0.0, 10.001]]);
+        let open = stitch(&[&f_bot, &f_front, &f_back, &f_left, &f_right], 1e-6).unwrap();
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling && report.check.is_none(), "twisted: {report:?}");
+        assert_eq!(report.holes.len(), 1, "twisted: {report:?}");
+        assert_eq!(report.holes[0].continuity, Continuity::G0, "twisted: {report:?}");
+        // Verify the repaired top face is genuinely nonplanar (B-spline saddle, not a Plane).
+        assert!(
+            fixed.record().faces.iter().any(|f| !matches!(f.surface, b::Surface::Plane { .. } | b::Surface::PlaneThrough { .. })),
+            "twisted rim must produce a nonplanar patch surface"
+        );
+        let want = 4_500.225_f64;
+        let got = measure(&fixed).unwrap().volume;
+        assert!((got - want).abs() < 1e-3 * want, "twisted: got {got:.6}, want {want:.6}");
+        let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+        let mesh_z_max = m.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((mesh_z_max - 10.001).abs() < 0.01, "twisted: mesh z_max={mesh_z_max:.6}, expected ~10.001");
     }
 
     /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and
@@ -1714,6 +1858,155 @@ mod tests {
     }
 
     #[test]
+    fn patching_a_loose_lid_cannot_hide_behind_the_volume_of_the_box() {
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let top = copy_faces(&solid, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap();
+        let lid = transform(&top, Vec3::new(0.0, 0.0, 0.5), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let part = stitch(&[&open, &lid], 0.001).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for input in [&part, &lid] {
+            let loose = face_at_height(input.record(), 10.5);
+            let before = input.record().clone();
+            let err = repair(input, &opts).unwrap_err();
+            assert!(err.to_string().contains(&format!("face {} before patching", loose + 1)), "{err}");
+            let KernelError::Repair(RepairRefusal::LooseFaces { faces, .. }) = err else { panic!("{err}") };
+            assert_eq!(faces, [loose]);
+            assert_eq!(input.record(), &before);
+        }
+        // Without the loose sheet the box really closes, with no doubled area.
+        let (fixed, report) = repair(&open, &opts).unwrap();
+        assert!(report.closed && report.modelling);
+        assert_eq!((fixed.face_count(), fixed.record().shells.len()), (6, 1));
+        let m = measure(&fixed).unwrap();
+        assert!((m.volume - 4000.0).abs() < 1e-6);
+        assert!((m.area - 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_thin_box_and_a_real_inner_shell_are_not_loose_faces() {
+        let sheet = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 0.05)).unwrap();
+        let open = crate::surfaces::remove_faces(&sheet, &[face_at_height(sheet.record(), 0.05)]).unwrap();
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling);
+        assert_eq!(fixed.face_count(), 6);
+        assert!((measure(&fixed).unwrap().volume - 20.0).abs() < 1e-6);
+
+        let outer = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let inner = box_solid(Vec3::new(5.0, 5.0, 2.0), Vec3::new(15.0, 15.0, 8.0)).unwrap();
+        let hollow = cut(&outer, &inner);
+        assert_eq!(hollow.record().shells.len(), 2);
+        // The same void with its top missing: the patch closes round a volume.
+        let open = crate::surfaces::remove_faces(&hollow, &[face_at_height(hollow.record(), 8.0)]).unwrap();
+        let loops = free_loops(&open);
+        assert_eq!(loops.len(), 1);
+        refuse_doubled_sheet(&open, &loops, &[], &[]).unwrap();
+        assert!((measure(&hollow).unwrap().volume - 3400.0).abs() < 1e-6);
+    }
+
+    /// The loops of `body`'s free edges.
+    fn free_loops(body: &Body) -> Vec<Vec<usize>> {
+        let r = body.record();
+        loops_of(r, &free_edges(r).unwrap()).iter().map(|l| l.iter().map(|&e| e as usize).collect()).collect()
+    }
+
+    /// Converting the loose sheet to a spline keeps its two trims. Their common patch
+    /// duplicates 10 × 10 − 4 × 4 mm² without enclosing any volume, even beside a real box.
+    #[test]
+    fn a_loose_spline_sheet_with_a_hole_is_not_its_own_lid() {
+        let block = box_solid(Vec3::new(5.0, 5.0, 0.0), Vec3::new(15.0, 15.0, 10.5)).unwrap();
+        let plate = cut(&block, &box_solid(Vec3::new(8.0, 8.0, -1.0), Vec3::new(12.0, 12.0, 11.0)).unwrap());
+        let sheet = copy_faces(&plate, &[Vec3::new(6.0, 6.0, 10.5)]).unwrap();
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let part = stitch(&[&open, &sheet], 0.001).unwrap();
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        for input in [&sheet, &part] {
+            let loose = face_at_height(input.record(), 10.5);
+            let (record, _) = solidcore_ops::surface_cvs::convert_faces(input.record(), &[loose]).unwrap();
+            assert!(matches!(record.faces[loose].surface, b::Surface::Spline { .. }));
+            assert_eq!(record.faces[loose].loops.len(), 2);
+            let converted = Body::from_record(record.clone()).unwrap();
+            let err = repair(&converted, &opts).unwrap_err();
+            assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [loose]), "{err}");
+            assert_eq!(converted.record(), &record);
+        }
+    }
+
+    /// A loose sheet with a hole in it: patches that close both its loops only double it, a patch on
+    /// one of them does not. In the box's opening it is part of the missing top, and the box closes.
+    #[test]
+    fn a_loose_sheet_with_a_hole_is_refused_only_when_patches_close_all_of_it() {
+        let block = box_solid(Vec3::new(5.0, 5.0, 0.0), Vec3::new(15.0, 15.0, 10.0)).unwrap();
+        let plate = cut(&block, &box_solid(Vec3::new(8.0, 8.0, -1.0), Vec3::new(12.0, 12.0, 11.0)).unwrap());
+        let sheet = copy_faces(&plate, &[Vec3::new(6.0, 6.0, 10.0)]).unwrap();
+        let loops = free_loops(&sheet);
+        assert_eq!((sheet.face_count(), loops.len()), (1, 2));
+        for alone in &loops {
+            refuse_doubled_sheet(&sheet, std::slice::from_ref(alone), &[], &[Some(0)]).unwrap();
+        }
+        let opts = RepairOptions { gap: 0.2, patch_holes: true, heal_first: true };
+        // A patch on each loop, and the one patch with the hole in it that the repair makes.
+        for err in [refuse_doubled_sheet(&sheet, &loops, &[], &[Some(0)]).unwrap_err(), repair(&sheet, &opts).unwrap_err()] {
+            assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [0]), "{err}");
+        }
+
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let part = stitch(&[&open, &sheet], 0.001).unwrap();
+        let (fixed, report) = repair(&part, &opts).unwrap();
+        assert!(report.closed && report.modelling, "{report:?}");
+        assert!(report.holes.len() == 3 && report.holes.iter().all(|h| h.patched), "{report:?}");
+        // The box's five, the sheet, the patch round it and the one in its hole.
+        assert_eq!((fixed.face_count(), fixed.record().shells.len()), (8, 1));
+        let m = measure(&fixed).unwrap();
+        assert!((m.volume - 4000.0).abs() < 1e-6, "{}", m.volume);
+        assert!((m.area - 1600.0).abs() < 1e-6, "{}", m.area);
+    }
+
+    /// The refusal numbers a loose sheet as the part given does, not as the part sewn just before
+    /// patching: between an open box and its lid 0.05 mm up, the sheet is face 6 of 7; with the lid
+    /// sewn on, the box's six faces stand together, so the sheet is the first face or the last.
+    #[test]
+    fn a_loose_sheet_keeps_the_parts_own_face_number_when_a_gap_is_sewn_first() {
+        let solid = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let open = crate::surfaces::remove_faces(&solid, &[face_at_height(solid.record(), 10.0)]).unwrap();
+        let top = copy_faces(&solid, &[Vec3::new(10.0, 10.0, 10.0)]).unwrap();
+        let up = |by: f64| transform(&top, Vec3::new(0.0, 0.0, by), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+        let mut record = stitch(&[&open, &up(0.5), &up(0.05)], 1e-6).unwrap().record().clone();
+        let loose = face_at_height(&record, 10.5);
+        // The open box's shell first, the loose sheet's second, the lid's last.
+        let place = |s: &u32| match &record.shells[*s as usize] {
+            b::Shell::Faces { faces, .. } if faces.len() == 5 => 0,
+            b::Shell::Faces { faces, .. } if faces[0].face as usize == loose => 1,
+            _ => 2,
+        };
+        let mut shells = record.regions[0].shells.clone();
+        shells.sort_by_key(place);
+        record.regions[0].shells = shells;
+        let part = Body::from_record(record.canonical().unwrap().brep).unwrap();
+        let loose = face_at_height(part.record(), 10.5);
+        assert_eq!((part.face_count(), loose), (7, 5));
+
+        let opts = RepairOptions { gap: 0.2, patch_holes: false, heal_first: true };
+        let (sewn, report) = repair(&part, &opts).unwrap();
+        assert_eq!((report.sewn.len(), sewn.face_count()), (4, 7), "{report:?}");
+        assert_ne!(face_at_height(sewn.record(), 10.5), loose);
+
+        let err = repair(&part, &RepairOptions { patch_holes: true, ..opts }).unwrap_err();
+        assert!(err.to_string().contains("face 6 before patching"), "{err}");
+        assert!(matches!(&err, KernelError::Repair(RepairRefusal::LooseFaces { faces }) if *faces == [loose]), "{err}");
+    }
+
+    #[test]
+    fn a_face_number_is_carried_over_each_step_or_not_known() {
+        // A heal that removed face 1, then a stitch that listed the last face first.
+        let healed = carried_faces(&[Some(0), Some(1), Some(2), Some(3)], [Some(0), Some(2), Some(3)]);
+        assert_eq!(healed, [Some(0), Some(2), Some(3)]);
+        assert_eq!(carried_faces(&healed, [Some(2), Some(0), None, Some(9)]), [Some(3), Some(0), None, None]);
+    }
+
+    #[test]
     fn stitching_that_closes_unpaired_free_edges_clears_holes_from_report() {
         let faces = box_faces();
         let open = open_box(&faces);
@@ -1841,7 +2134,7 @@ mod tests {
                         if let Loop::Edges { edges: loop_edges } = l {
                             for oe in loop_edges {
                                 if oe.edge == ei {
-                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() };
+                                    oe.pcurve = Curve2::Spline { knots: knots.clone(), points: pts.clone() }.into();
                                 }
                             }
                         }
@@ -1934,7 +2227,7 @@ mod tests {
                     if let Loop::Edges { edges } = l {
                         for oe in edges {
                             if oe.edge == ei3 {
-                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] };
+                                oe.pcurve = Curve2::Spline { knots: vec![t30, t30, t31, t31], points: vec![project(a3), project(b3)] }.into();
                             }
                         }
                     }
@@ -2013,7 +2306,7 @@ mod tests {
         let wall_face =
             stale_rec.faces.iter_mut().find(|f| !matches!(f.surface, solidcore_record::brep::Surface::Plane { .. })).expect("cylindrical wall face");
         if let solidcore_record::brep::Loop::Edges { edges } = &mut wall_face.loops[0] {
-            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut edges[0].pcurve {
+            if let solidcore_record::brep::Curve2::Spline { points, .. } = &mut *edges[0].pcurve {
                 points[0][0] += 0.25;
             } else {
                 panic!("expected spline pcurve");
@@ -2088,7 +2381,7 @@ mod tests {
                 frame.y_axis = rot(frame.y_axis);
             }
             let mut nurbs = cyl_side.nurbs.clone();
-            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = &mut nurbs {
+            let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline { u_knots, v_knots, homogeneous }) = nurbs.as_deref_mut() {
                 for row in homogeneous.iter_mut() {
                     for h in row.iter_mut() {
                         let nx = h[0] * c - h[1] * s;
@@ -2121,7 +2414,7 @@ mod tests {
                     let p0 = record.vertices[ed.vertices[0] as usize].point;
                     let p1 = record.vertices[ed.vertices[1] as usize].point;
                     let [t0, t1] = ed.interval;
-                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] };
+                    oe.pcurve = Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![uv_of(p0), uv_of(p1)] }.into();
                 }
             }
         }
@@ -2241,7 +2534,7 @@ mod tests {
             .map(|u| t0 + u * (t1 - t0))
             .collect();
         rec.edges[ei].curve = Curve::Circle { frame: Frame { origin: frame.origin, x_axis: x_rot, y_axis: y_rot }, radius };
-        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h });
+        rec.edges[ei].nurbs = Some(Curve::RationalSpline { knots: bad_knots, homogeneous: bad_h }.into());
         rec.edges[ei].tolerance = 1e-4;
         rec.vertices[v_idx].tolerance = 1e-4;
 
@@ -2309,7 +2602,10 @@ mod tests {
         });
         let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
         r.faces[top].loops.push(b::Loop::Edges {
-            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+            edges: vec![
+                b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone().into() },
+                b::OrientedEdge { edge, forward: false, pcurve: pcurve.into() },
+            ],
         });
         let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
         assert!(bad.smlib_refusal().is_none(), "SMLib takes the part");
@@ -2366,7 +2662,10 @@ mod tests {
         });
         let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
         r.faces[top].loops.push(b::Loop::Edges {
-            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+            edges: vec![
+                b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone().into() },
+                b::OrientedEdge { edge, forward: false, pcurve: pcurve.into() },
+            ],
         });
         r.faces[top].loops.push(b::Loop::Vertex { vertex: first });
         let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();

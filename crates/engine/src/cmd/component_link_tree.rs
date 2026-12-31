@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size};
+use solidcraft_doc::joints::{Coupling, Joint, JointOrigin, MotionLink, Size, SolvedSide};
 use solidcraft_doc::{Document, LinkTree, Mat, Metadata, ModelState};
 
 use crate::{EngineError, Result, Session};
@@ -56,6 +56,52 @@ pub(super) struct SourceOccurrence {
     pub transform: Mat,
     /// How it counts in the design's bill of materials, in place of its component's type.
     pub bom_type: Option<solidcraft_doc::BomType>,
+}
+
+/// Why one side of a linked design's joint could not be carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SideProblem {
+    NotFound,
+    SecondPlace,
+}
+
+/// Why a linked design's joint cannot be carried into a flexible occurrence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UncarriedReason {
+    BothSidesMoveAsOne,
+    SideA(SideProblem),
+    SideB(SideProblem),
+    BothSides(SideProblem, SideProblem),
+}
+
+impl UncarriedReason {
+    fn description(self) -> &'static str {
+        match self {
+            Self::BothSidesMoveAsOne => "both sides are on what moves as one",
+            Self::SideA(SideProblem::NotFound) => "side a can't be found",
+            Self::SideB(SideProblem::NotFound) => "side b can't be found",
+            Self::BothSides(SideProblem::NotFound, SideProblem::NotFound) => "both sides can't be found",
+            Self::SideA(SideProblem::SecondPlace) => "side a is on a second place of what a flexible occurrence's joints move",
+            Self::SideB(SideProblem::SecondPlace) => "side b is on a second place of what a flexible occurrence's joints move",
+            Self::BothSides(SideProblem::SecondPlace, SideProblem::SecondPlace) => {
+                "both sides are on a second place of what a flexible occurrence's joints move"
+            }
+            Self::BothSides(SideProblem::NotFound, SideProblem::SecondPlace) => {
+                "side a can't be found; side b is on a second place of what a flexible occurrence's joints move"
+            }
+            Self::BothSides(SideProblem::SecondPlace, SideProblem::NotFound) => {
+                "side a is on a second place of what a flexible occurrence's joints move; side b can't be found"
+            }
+        }
+    }
+}
+
+/// A joint of the linked design that a flexible link cannot carry, with its exact reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UncarriedJoint {
+    pub id: u64,
+    pub name: String,
+    pub reason: UncarriedReason,
 }
 
 /// The structure of a linked design: the components it places, where, and which of them each
@@ -90,8 +136,8 @@ pub(super) struct SourceTree {
     /// The design's occurrences that are flexible in it, at any depth ([`Self::with_joints`]):
     /// a link's flexible occurrence has a copy of what is inside each of them.
     pub nested: Vec<u64>,
-    /// What of the design's joints a flexible link cannot carry, in words.
-    pub notes: Vec<String>,
+    /// The design's joints that a flexible link cannot carry, each with its id, name, and reason.
+    pub uncarried: Vec<UncarriedJoint>,
     /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
     /// hides them here too (#29358).
     pub hidden: Vec<Vec<u64>>,
@@ -151,6 +197,13 @@ impl Keep {
 }
 
 impl SourceTree {
+    /// One warning for each joint that a flexible occurrence of linked component `top` can't have.
+    fn uncarried_warnings(&self, top_name: &str, top: u64) -> Vec<String> {
+        let line =
+            |j: &UncarriedJoint| format!("{top_name} (component {top}): joint {} (id {}) is not carried: {}", j.name, j.id, j.reason.description());
+        self.uncarried.iter().map(line).collect()
+    }
+
     /// The components `doc` places and their placements, found from the design down: a
     /// component nothing places is not part of what the design shows. `bodies` is left empty.
     pub(super) fn of(doc: &Document) -> SourceTree {
@@ -225,28 +278,32 @@ impl SourceTree {
         let mut seen = BTreeSet::new();
         let joints: Vec<&Joint> = doc.assembly.joints.iter().take(solidcraft_doc::joints::MAX_JOINTS).filter(|j| seen.insert(j.id)).collect();
         let sides: Vec<&JointOrigin> = joints.iter().flat_map(|j| [&j.a, &j.b]).collect();
-        let solved = doc.sides_as_solved(st, &sides);
-        let mut left = 0usize;
+        let solved = doc.sides_as_solved_with_reason(st, &sides);
         for (k, j) in joints.iter().enumerate() {
-            let side = |at: usize| solved.get(at).cloned().flatten().filter(|o| known(o));
-            match (side(2 * k), side(2 * k + 1)) {
+            let side = |at: usize| match solved.get(at) {
+                Some(SolvedSide::Resolved(o)) if known(o) => Ok(o.clone()),
+                Some(SolvedSide::Elsewhere) => Err(SideProblem::SecondPlace),
+                _ => Err(SideProblem::NotFound),
+            };
+            let reason = match (side(2 * k), side(2 * k + 1)) {
                 // Both sides on what moves as one: nothing for the joint to move here.
-                (Some(a), Some(b)) if a.occurrence == b.occurrence && a.inside == b.inside => left += 1,
-                (Some(a), Some(b)) => {
+                (Ok(a), Ok(b)) if a.occurrence == b.occurrence && a.inside == b.inside => Some(UncarriedReason::BothSidesMoveAsOne),
+                (Ok(a), Ok(b)) => {
                     // A side read as a frame is no datum plane or axis any more, which is what
                     // `flip` counts from: it turns with that, so the joint does what it did.
                     let flip = j.flip != solidcraft_doc::joints::both_datums(&j.a.snap, &j.b.snap);
                     // What Capture Position saved in the linked design is that design's: here
                     // a joint has none until this design captures its own.
                     self.joints.push(Joint { a, b, flip, exprs: Default::default(), captured: None, ..(*j).clone() });
+                    None
                 }
-                _ => left += 1,
+                (Err(a), Ok(_)) => Some(UncarriedReason::SideA(a)),
+                (Ok(_), Err(b)) => Some(UncarriedReason::SideB(b)),
+                (Err(a), Err(b)) => Some(UncarriedReason::BothSides(a, b)),
+            };
+            if let Some(reason) = reason {
+                self.uncarried.push(UncarriedJoint { id: j.id, name: j.name.clone(), reason });
             }
-        }
-        if left > 0 {
-            self.notes.push(format!(
-                "{left} of the linked design's joints are not carried: a side can't be found, both sides are on what moves as one, or a side is on a second place of what a flexible occurrence's joints move"
-            ));
         }
         self.nested = doc.flexible_at_any_depth().into_iter().filter(|o| placed.contains(o)).collect();
         let carried: BTreeSet<u64> = self.joints.iter().map(|j| j.id).collect();
@@ -478,6 +535,58 @@ pub(super) fn admit(top_name: &str, source: &SourceTree) -> Result<()> {
     Ok(())
 }
 
+/// Kept measurements of parts in the occurrences `moved` inside linked component `top` take the
+/// way down to them as it is now, where there was one way before and there is one now.
+/// `moved_parents` has each one's place in the list, the component it was in and the one it is in.
+/// The list has the occurrences gained and still those that go: the ways before are through those
+/// that `was` there, the ways now through those `placed`. With several ways, or in a component with
+/// more placements than are looked through, where one more way can be out of sight, which of the
+/// placements was measured can't be told: the measurement keeps its way, which is no longer there,
+/// and is lost.
+pub(super) fn reroute_measurements(
+    d: &mut Document,
+    top: u64,
+    moved: &BTreeSet<u64>,
+    moved_parents: &[(usize, u64, u64)],
+    was: &BTreeSet<u64>,
+    placed: &BTreeSet<u64>,
+) {
+    if !d.measurements.iter().flat_map(|m| &m.items).any(|item| item.path.iter().any(|id| moved.contains(id))) {
+        return;
+    }
+    let ways = |d: &Document, without: &BTreeSet<u64>| {
+        let mut ways: BTreeMap<u64, Option<Vec<u64>>> = BTreeMap::new();
+        for (_, path, _) in d.all_placements_within(top)? {
+            if path.iter().any(|id| without.contains(id)) {
+                continue;
+            }
+            if let Some(id) = path.last().copied().filter(|id| moved.contains(id)) {
+                ways.entry(id).and_modify(|way| *way = None).or_insert(Some(path));
+            }
+        }
+        Some(ways)
+    };
+    let now = ways(d, &(was - placed));
+    let place = |d: &mut Document, old: bool| {
+        for &(at, before, after) in moved_parents {
+            if let Some(o) = d.occurrences.get_mut(at) {
+                o.parent = if old { before } else { after };
+            }
+        }
+    };
+    place(d, true);
+    let before = ways(d, &(placed - was));
+    place(d, false);
+    let (Some(before), Some(now)) = (before, now) else { return };
+    for item in d.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let Some(last) = item.path.iter().rposition(|id| moved.contains(id)) else { continue };
+        let Some((down, below)) = item.path.split_at_checked(last + 1) else { continue };
+        let Some((Some(Some(was)), Some(Some(is)))) = down.last().map(|id| (before.get(id), now.get(id))) else { continue };
+        let Some(above) = down.strip_suffix(was.as_slice()) else { continue };
+        item.path = above.iter().chain(is).chain(below).copied().collect();
+    }
+}
+
 /// The way from linked component `top` down to occurrence `inner`: the occurrences from the one
 /// placed in `top` to `inner`, each placed in the component of the one before. A component on
 /// the way is reached through the occurrence of it among `named`, when there is one, else
@@ -552,9 +661,12 @@ fn sync_doc_inner(
     let fail = |e: solidcraft_doc::DocError| EngineError::Other(format!("{top_name}: {e}"));
     fits_doc(d, top, source, keep)?;
     let kept = d.links.get(&top).and_then(|link| link.tree.clone()).unwrap_or_default();
+    let asked = keep.flexible_in(d, top);
+    // Said also when no joint can be carried any more, which leaves the occurrence rigid.
+    let uncarried = if asked.is_empty() { Vec::new() } else { source.uncarried_warnings(&top_name, top) };
     // An occurrence is flexible by the joints it has from the linked design: a design without
     // any that can be carried leaves every occurrence rigid.
-    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { keep.flexible_in(d, top) };
+    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { asked };
     let recorded: BTreeSet<u64> = kept.flexible.values().flat_map(|joints| joints.values().copied()).collect();
     // A design without components, linked by a link that keeps none (a part): nothing to make
     // or to remove, and only whether the link keeps structure can change.
@@ -565,6 +677,7 @@ fn sync_doc_inner(
         if changed && let Some(link) = d.links.get_mut(&top) {
             link.tree = tree;
         }
+        warnings.extend(uncarried);
         return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
     let mut changed = false;
@@ -801,6 +914,7 @@ fn sync_doc_inner(
         occurrences.insert(o.id, id);
     }
 
+    reroute_measurements(d, top, &moved, &moved_parents, &was_placed, &placed);
     // A joint side or a joint origin of this design that reaches a part through an occurrence
     // the design has moved names the way down to it, and that is another way now. It is given
     // the way there is: through the occurrences it named where they still lead there, else
@@ -1118,9 +1232,7 @@ fn sync_doc_inner(
     if full {
         warnings.push(format!("{top_name}: this design has no room for all of the linked design's joints"));
     }
-    if !flexible.is_empty() {
-        warnings.extend(source.notes.iter().cloned());
-    }
+    warnings.extend(uncarried);
     // A joint the design no longer has, or of an occurrence that is rigid again, goes: one the
     // record names that is on an occurrence of the linked component, and no other.
     let dropped: BTreeSet<u64> = d.assembly.joints.iter().filter(|j| theirs(j) && !carried.contains(&j.id)).map(|j| j.id).collect();

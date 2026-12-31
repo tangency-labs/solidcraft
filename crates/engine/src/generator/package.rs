@@ -750,7 +750,7 @@ fn read_tables(dir: &Path) -> Result<Arc<BTreeMap<String, Table>>, GeneratorErro
         // Hidden files are not tables: macOS leaves `._<name>.csv` beside a file on a USB stick
         // or network share, and an editor keeps its lock as `.#<name>.csv`.
         let hidden = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'));
-        if !hidden && path.extension().is_some_and(|x| x == "csv") {
+        if !hidden && path.extension().is_some_and(|x| x.eq_ignore_ascii_case("csv")) {
             files.push(path);
         }
     }
@@ -758,11 +758,16 @@ fn read_tables(dir: &Path) -> Result<Arc<BTreeMap<String, Table>>, GeneratorErro
     if files.len() > MAX_TABLES {
         return Err(GeneratorError::Limit { what: "table files", limit: MAX_TABLES });
     }
+    // The file each table came from, so that a second one of the same name is not put over it.
+    let mut sources = BTreeMap::new();
     for path in files {
         let Some(name) = path.file_stem().and_then(|n| n.to_str()).filter(|n| is_name(n)).map(str::to_string) else {
             return pkg(format!("`{}` is not a plain table name", path.display()));
         };
         let relative = format!("tables/{}", path.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+        if let Some(first) = sources.insert(name.clone(), relative.clone()) {
+            return pkg(format!("`{first}` and `{relative}` are both the table `{name}`: keep one of them"));
+        }
         let real = inside(dir, &relative)?;
         let text = read_limited(&real, MAX_TABLE_BYTES, "a table")?;
         let table = Table::parse(&text).map_err(|e| GeneratorError::Package(format!("table `{name}`: {e}")))?;
