@@ -4016,6 +4016,17 @@ fn a_curve_on_a_further_placement_is_copied_in_its_parents_second_placement() {
             run(&mut s, "component.paste_new", json!({"component": asm, "occurrence": placed, "path": [second, placed], "translate": [0, 100, 0]}));
         assert_eq!(r["notices"], json!([]), "{command}");
         let copy = r["component"].as_u64().unwrap();
+        // A projection keeps its placements by their paths: they go through the parent's second one, as the copy does.
+        if command == "sketch.include_3d" {
+            let root = r["occurrence"].as_u64().unwrap();
+            let bar = s.doc.occurrences.iter().filter(|o| o.parent == copy).nth(1).unwrap().id;
+            let sketch = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } if f.component == copy => Some(sketch),
+                _ => None,
+            });
+            let placement = sketch.unwrap().links[0].placement.as_ref().unwrap();
+            assert_eq!((&placement.source, &placement.author), (&vec![second, root, bar], &vec![second, root]));
+        }
         near(curves_end_at(&mut s, copy), end);
         if follows {
             set_bar_height(&mut s, "Bar (2)", 50.0);
@@ -4043,5 +4054,28 @@ fn a_curve_on_a_placement_outside_the_copy_stays_outside() {
         assert!(refused.contains(&format!("Lines uses linked body {body}")), "{refused}");
         let r = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
         assert_eq!(r["notices"], json!([format!("Lines retains external linked body {body}")]));
+    }
+}
+
+/// A disc extruded from the rim of the second part, projected. With that part moved but not captured, the original's
+/// disc still stands where the part was, and the copy is made with the disc there as well. Once the move is captured the
+/// disc goes along, and so does the copy's: that paste was refused, as the copy's disc stayed behind.
+#[test]
+fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
+    for (capture, moved) in [(false, 0.0), (true, 50.0)] {
+        let mut s = Session::default();
+        let (asm, _, second) = assembly_of_two_bars(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [110, 0, 40], "body": "Body1 (Asm:1/Part:2)"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": -5, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 50, 0], "capture": capture}));
+        run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        for (disc, beside) in [("Disc", 0.0), ("Disc (2)", 300.0)] {
+            let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!(disc)).unwrap();
+            near(body["center_of_mass"][1].as_f64().unwrap(), beside + moved);
+        }
     }
 }
