@@ -332,12 +332,22 @@ fn child_camera(h: &Harness) -> solidcraft_viewport::Camera {
 fn a_popped_out_browser_and_the_main_window_each_keep_their_own_keys() {
     let (mut h, browser) = popped_out_browser();
     h.app.preferences.navigation.look_at_anim = false;
+    h.app.tree.expanded.insert("origin".into());
     h.call("ui.prefs", json!({"open": "General"}));
     for _ in 0..3 {
         frame(&mut h, Vec::new());
     }
-    let on_xy = |h: &Harness| h.app.tree.content.keyboard_in(browser).is_some() && format!("{:?}", h.app.session.selection).contains("XY");
-    assert!(click_a_row(&mut h, browser, 80.0, on_xy), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    // One click on the plane's row where it is drawn: "Precision" above it closes Preferences.
+    let rows = crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).rows;
+    let xy = rows.into_iter().find(|(name, ..)| name == "XY").expect("the popped-out Browser shows the XY plane's row").1.center();
+    for events in [click(xy, egui::PointerButton::Primary), release(xy, egui::PointerButton::Primary), Vec::new()] {
+        send(browser, events);
+        frame(&mut h, Vec::new());
+    }
+    assert!(h.app.tree.content.keyboard_in(browser).is_some(), "a click on the XY plane's row gives the popped-out Browser the keyboard");
+    let selected = format!("{:?}", h.app.session.selection);
+    assert!(selected.contains("XY"), "and selects the plane: {selected}");
+    assert!(h.app.prefs_window.shell.open, "and leaves Preferences open");
     let before = h.app.cam;
     arrow_in(&mut h, browser, egui::Key::ArrowDown, egui::Modifiers::NONE);
     assert!(h.app.prefs_window.shell.open);
