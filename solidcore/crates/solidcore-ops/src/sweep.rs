@@ -56,9 +56,8 @@ use solidcore::sweep::api_brep::{
     CornerRefusal as KRefusal, OffsetCornerType, TaperExtrude,
 };
 use solidcore::sweep::api_surfaces::{
-    create_loft_primitive, create_skin_primitive, create_skin_primitive_with_ends,
-    create_skin_primitive_with_sources, create_skin_primitive_with_sources_and_ends,
-    refuse_folded_wall, SkinSources,
+    create_loft_primitive, create_skin_primitive, create_skin_primitive_with_sources,
+    create_skin_primitive_with_sources_and_ends, refuse_folded_wall, SkinSources,
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
@@ -3730,7 +3729,8 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (an end section or its neighbour that does not span a unique plane, open sections when
 /// `cap` is true or a drafted end is asked, an end whose next section's centre lies in its
-/// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// plane, walls that cross or meet in one point between two sections); [`Error::Refused`] for
+/// walls that fold; [`Error::Empty`], [`Error::NotSolid`].
 pub fn loft_with_ends(
     sections: &[Vec<Curve>],
     cap: bool,
@@ -3753,7 +3753,7 @@ pub fn loft_with_ends(
         match skin_with_ends(k, &counts, &made.refs(), cap, ends, homogeneous_spacing) {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
@@ -3764,7 +3764,8 @@ pub fn loft_with_ends(
 /// for an application that runs its sweeps on its own kernel.
 ///
 /// # Errors
-/// The kernel's, as it reports them; inside, [`Error::Argument`] for both ends free, a weight
+/// The kernel's, as it reports them, a skin whose walls cross or meet in one point between two
+/// sections among them; inside, [`Error::Argument`] for both ends free, a weight
 /// that is not a number above 0, an order outside 1 to [`LOFT_END_MOST_ORDER`] and a draft
 /// that is not a number within [`LOFT_END_MOST_DRAFT`].
 pub fn skin_with_ends(
@@ -3779,7 +3780,7 @@ pub fn skin_with_ends(
         Ok(e) => e,
         Err(e) => return Ok(Err(e)),
     };
-    create_skin_primitive_with_ends(
+    create_loft_primitive(
         k,
         counts,
         curves,
@@ -5226,6 +5227,7 @@ mod tests {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::geom::tol::ANG_TOL_DEG;
     use solidcore::surface::surface::Surface as KSurface;
+    use solidcore::sweep::api_surfaces::create_skin_primitive_with_ends;
     use solidcore_record::profile::Seg2;
 
     #[test]

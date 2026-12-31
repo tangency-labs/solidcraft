@@ -25,6 +25,7 @@ use solidcraft_kernel_api::op_values::BoundaryNote;
 
 use crate::body::Body;
 use crate::continuity_order::{Construction, Continuity};
+use crate::history::FaceOrigin;
 use crate::surfaces::{Parts, spline_curve, spline_surface, surface_body, uv_line};
 use crate::text::point_text;
 use crate::{KernelError, PathSeg, PointPath, Result};
@@ -1033,10 +1034,33 @@ pub fn boundary_join_with(target: &Body, made: &Body, stitch: impl FnOnce(&[&Bod
 /// `target` and `made` sewn by `stitch`, refused where no edge of one joined the other's.
 fn sewn_along_an_edge(target: &Body, made: &Body, stitch: impl FnOnce(&[&Body], f64) -> Result<Body>) -> Result<Body> {
     let joined = stitch(&[target, made], CROSS_TOLERANCE)?;
-    if joined.edge_count() == target.edge_count() + made.edge_count() {
+    // A kernel that doesn't say which body each face is from leaves only the edges to count.
+    let together = sewn_together(&joined).unwrap_or_else(|| joined.edge_count() != target.edge_count() + made.edge_count());
+    if !together {
         return Err(KernelError::Invalid("the surface shares no edge with the body it joins".into()));
     }
     Ok(joined)
+}
+
+/// Whether some edge of `joined`, sewn from two bodies, has faces of both beside it. The numbers of
+/// edges don't tell: a surface sewn on from one end of a longer edge takes one edge away and splits
+/// that one in two (#44508). `None` where the body doesn't say of every face which of the two it is
+/// from (another kernel's stitch may keep no history).
+fn sewn_together(joined: &Body) -> Option<bool> {
+    let history = joined.history()?;
+    let operand = |origin: &FaceOrigin| match origin {
+        FaceOrigin::Face { operand, .. } => Some(*operand),
+        _ => None,
+    };
+    let from: Vec<Vec<usize>> = history.faces.iter().map(|f| f.origins.iter().filter_map(operand).collect()).collect();
+    if from.len() != joined.face_count() || from.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let topology = joined.topology();
+    Some((0..topology.edge_count()).any(|edge| {
+        let faces = topology.edge_faces(edge);
+        [0, 1].into_iter().all(|body| faces.iter().any(|face| from.get(*face).is_some_and(|f| f.contains(&body))))
+    }))
 }
 
 /// The tolerance an edge of a face `size` across has where nothing asks for more (record units).
@@ -2982,5 +3006,65 @@ mod tests {
         }
         within_crossing("rim", 0.0025).unwrap();
         within_crossing("rim", CROSS_TOLERANCE).unwrap();
+    }
+
+    /// The flat sheet with the corners `corners` in z = 0.
+    fn flat_sheet(corners: &[[f64; 2]]) -> Body {
+        let corners: Vec<Vec2> = corners.iter().map(|[x, y]| Vec2::new(*x, *y)).collect();
+        patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap()
+    }
+
+    /// `joined` has two faces of `area` together and one edge between them, its middle at `middle`.
+    fn joined_along_one_edge(joined: &Body, area: f64, middle: Vec3) {
+        let got = crate::measure_mass(joined).unwrap().area;
+        assert_eq!(joined.face_count(), 2);
+        assert!((got - area).abs() < 1e-9 * area, "{got}, by hand {area}");
+        let topology = joined.topology();
+        let shared: Vec<usize> = (0..topology.edge_count()).filter(|e| topology.edge_faces(*e).len() == 2).collect();
+        assert_eq!(shared.len(), 1, "{shared:?}");
+        let at = crate::edge_middle(joined, shared[0]).unwrap().unwrap();
+        assert!((at - middle).length() < 1e-9, "{at:?}, by hand {middle:?}");
+    }
+
+    /// A strip on half of a square's side, in either order (#44508): 1 + 0.5 of area. The square's
+    /// side is split in two (5 edges), and one of its halves is an edge of the strip's 4 as well: 8
+    /// edges, as many as the two had apart, 7 of them open.
+    #[test]
+    fn a_strip_on_half_of_a_squares_side_is_joined_in_either_order() {
+        let square = flat_sheet(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let strip = flat_sheet(&[[0.0, -1.0], [0.5, -1.0], [0.5, 0.0], [0.0, 0.0]]);
+        for (target, made) in [(&square, &strip), (&strip, &square)] {
+            let joined = boundary_join(target, made).unwrap();
+            joined_along_one_edge(&joined, 1.5, Vec3::new(0.25, 0.0, 0.0));
+            assert_eq!((joined.edge_count(), target.edge_count() + made.edge_count()), (8, 8));
+        }
+    }
+
+    /// An arch on one edge of a flat L with a corner on another (#44508): half a cylinder of radius
+    /// 5 from the L's edge y = 20 (x from 20 to 40) to the line y = 30, its corner (20, 30) on the
+    /// L's edge x = 20. The L has 40·20 + 20·20 = 1200, the arch π·5·20 = 100π.
+    #[test]
+    fn an_arch_with_a_corner_on_another_edge_is_joined() {
+        use std::f64::consts::PI;
+        let l = flat_sheet(&[[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 40.0], [0.0, 40.0]]);
+        let across = Plane::new(Vec3::new(20.0, 25.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+        let half = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: PI };
+        let arch = crate::extrude_sheet(&across, &[vec![half]], 0.0, 20.0).unwrap();
+        joined_along_one_edge(&boundary_join(&l, &arch).unwrap(), 1200.0 + 100.0 * PI, Vec3::new(30.0, 20.0, 0.0));
+    }
+
+    /// A kernel whose stitch keeps no history: two sheets with one whole edge in common still join,
+    /// and two apart are still refused, by the numbers of their edges.
+    #[test]
+    fn a_stitch_without_history_still_joins() {
+        let silent = |bodies: &[&Body], tolerance: f64| crate::surfaces::stitch(bodies, tolerance).map(Body::without_history);
+        let square = flat_sheet(&[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let beside = flat_sheet(&[[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [0.0, 0.0]]);
+        let joined = boundary_join_with(&square, &beside, silent).unwrap();
+        assert!(joined.history().is_none());
+        joined_along_one_edge(&joined, 2.0, Vec3::new(0.5, 0.0, 0.0));
+        let apart = flat_sheet(&[[0.0, -3.0], [1.0, -3.0], [1.0, -2.0], [0.0, -2.0]]);
+        let e = boundary_join_with(&square, &apart, silent).unwrap_err();
+        assert!(e.to_string().contains("shares no edge"), "{e}");
     }
 }

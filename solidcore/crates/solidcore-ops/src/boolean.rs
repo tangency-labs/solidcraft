@@ -21,7 +21,8 @@ use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
     has_sunk_cylinder as kernel_has_sunk_cylinder, matched_tolerances,
-    matched_tolerances_or_without_gap, sized_tolerances, CoarserTolerance, WithoutGap,
+    matched_tolerances_or_without_gap, sized_tolerances, CarriedEdges, CoarserTolerance,
+    WithoutGap,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -208,7 +209,8 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
 /// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
 /// ([`CoarserTolerance::cover`]), and a zone made finer for the boolean alone is given back
-/// ([`CoarserTolerance::give_back`]).
+/// ([`CoarserTolerance::give_back`]). A result that is no operand of a further union then gets
+/// [`CarriedEdges::allow_in`].
 fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
@@ -847,6 +849,7 @@ fn matched_pair(
         .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, op, expect)?;
     let coarser = CoarserTolerance::of([&a, &b]).back_to(came);
+    let carried = CarriedEdges::of([&a, &b])?;
     let held = if op == BooleanOp::Union {
         Held::of(k, &[&a, &b], expect)?
     } else {
@@ -864,7 +867,7 @@ fn matched_pair(
         expect,
         contract,
         primary_orig_slots,
-        coarser,
+        (coarser, carried),
     )
     .and_then(|d| held.refute(k, d));
     let done = match op {
@@ -1312,8 +1315,10 @@ fn united(
 ) -> KernelResult<(Held, Done)> {
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]).back_to(came);
+    let carried = CarriedEdges::of([&a, &b])?;
     let done = sm::boolean_union(k, a, b).and_then(|mut r| {
         after_boolean(k, &mut r, coarser)?;
+        carried.allow_in(k, &mut r)?;
         finished(k, r, expect, contract)
     });
     let done = misplaced_as_refusal(done)?;
@@ -1346,8 +1351,10 @@ fn united_constrained(
 ) -> KernelResult<Done> {
     let held = Held::of(k, &[&a, &b], expect)?;
     let coarser = CoarserTolerance::of([&a, &b]).back_to(came);
+    let carried = CarriedEdges::of([&a, &b])?;
     let done = sm::boolean_union_constrained(k, a, b).and_then(|mut r| {
         after_boolean(k, &mut r, coarser)?;
+        carried.allow_in(k, &mut r)?;
         finished(k, r, expect, contract)
     });
     let done = misplaced_as_refusal(done)?;
@@ -1534,6 +1541,7 @@ fn intersect_pair(
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
         let coarser = CoarserTolerance::of([&a, &b]).back_to(came);
+        let carried = CarriedEdges::of([&a, &b])?;
         let res =
             sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
         finish_or_refute_empty(
@@ -1543,7 +1551,7 @@ fn intersect_pair(
             expect,
             contract,
             primary_orig_slots,
-            coarser,
+            (coarser, carried),
         )
     })
 }
@@ -1560,7 +1568,7 @@ fn finish_or_refute_empty(
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
-    coarser: CoarserTolerance,
+    (coarser, carried): (CoarserTolerance, CarriedEdges),
 ) -> KernelResult<Done> {
     let (mut r, empty_crossing) = match res {
         Ok(r) => r,
@@ -1581,6 +1589,7 @@ fn finish_or_refute_empty(
         Err(e) => return Err(e),
     };
     after_boolean(k, &mut r, coarser)?;
+    carried.allow_in(k, &mut r)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => {
             if let Some(missed) = witnesses.missed(k, &b, primary_orig_slots)? {
@@ -2333,7 +2342,8 @@ fn cusps_healed(k: &mut Kernel, b: &mut Brep) -> KernelResult<bool> {
 }
 
 /// [`union_all`] under `contract`. Each pairwise result gets [`after_boolean`]'s update as
-/// it is made, so a later level unions repaired operands.
+/// it is made, so a later level unions repaired operands; the last gets
+/// [`CarriedEdges::allow_in`] where a pair took a boolean.
 ///
 /// # Errors
 /// As [`union_all`]; under [`Contract::Proved`], [`Error::NotSolidBecause`] too for a result of
@@ -2357,6 +2367,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         }
         let done = past_leaning_walls(k, breps, |k, breps| {
             let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;
+            let carried = CarriedEdges::of(&breps)?;
             let booleans = AtomicBool::new(false);
             let united = sm::union_all_breps_with(k, breps, |kernel, pairs| {
                 crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
@@ -2369,6 +2380,9 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                     done => Ok(done),
                 },
                 Ok(Some(mut r)) => {
+                    if booleans.load(Ordering::Relaxed) {
+                        carried.allow_in(k, &mut r)?;
+                    }
                     // a pairwise boolean can build geometry the check refuses (#26689), which the
                     // topology tests of `Contract::Closed` let through
                     if contract == Contract::Closed
@@ -3334,6 +3348,111 @@ mod tests {
             Err(_) => true,
         };
         assert!(refused);
+    }
+
+    /// A 20 mm cube at `at` with body tolerance 1e-4, each of its edges bowed out by `bow` in the
+    /// plane of one of its two faces (so it lies `bow` off the other), at a tolerance a
+    /// thousandth over `2 bow` with its corners: a record's tolerance is twice the kernel's, so
+    /// each edge just covers its gap, as a file read at 1e-4 gives it.
+    fn cube_with_bowed_edges(at: [f64; 3], bow: f64) -> Body {
+        let (mut r, _) = make_box(at, [20.0; 3]).unwrap().to_record().unwrap();
+        let points: Vec<[f64; 3]> = r.vertices.iter().map(|v| v.point).collect();
+        let width = 2.002 * bow;
+        for e in &mut r.edges {
+            let [p, q] = e.vertices.map(|v| points[v as usize]);
+            let across = usize::from((p[0] - q[0]).abs() > 1.0);
+            let out = if p[across] > at[across] + 10.0 {
+                bow
+            } else {
+                -bow
+            };
+            // the middle control point of a parabola lies twice as far out as its middle
+            let mut mid = [0, 1, 2].map(|i| (p[i] + q[i]) / 2.0);
+            mid[across] += 2.0 * out;
+            let [t0, t1] = e.interval;
+            e.curve = solidcore_record::brep::Curve::Spline {
+                knots: vec![t0, t0, t0, t1, t1, t1],
+                points: vec![p, mid, q],
+            };
+            e.nurbs = None;
+            e.tolerance = width;
+        }
+        r.vertices.iter_mut().for_each(|v| v.tolerance = width);
+        r.tolerance = 1e-4;
+        Body::from_record(&r, true).unwrap().0
+    }
+
+    /// A 20 mm cube whose edges bow 0.0363, 0.02 or 0.006 mm off a face, each just covered by
+    /// its own tolerance, stands with one corner 12 x 11 x 10 mm deep in a 20 mm box: box less
+    /// cube 8000 - 1320 = 6680, both 1320, either 8000 + 8000 - 1320 = 14680. A trim built on an
+    /// edge raises it to twice its gap, past what the box's 2e-5 (and at 0.0363 the cube's 1e-4)
+    /// allows, and the check refused the result (tangency-labs/solidcraft#38224). The result's
+    /// tolerance now allows that edge.
+    ///
+    /// No edge comes out wider than twice what it went in with: its width going in is a
+    /// thousandth over its gap (`2.002 bow` in a record, which holds twice the kernel's
+    /// tolerance), and a trim raises it to twice the gap, `4 bow` in a record, once; the next
+    /// trim finds that wide enough.
+    ///
+    /// Bound on the volume: a bow moves a face's outline by `bow` at most, so the areas of the
+    /// faces across one axis by `bow` times the length of the edges round them, and the volume by
+    /// that times the result's length on the axis. The edges the result can have on the cube are
+    /// its own, 240 long, and as much again for the crossing; the result is 30 long at most:
+    /// `480 x 30 = 14400` bows. For the shared corner, `4 x (12 + 11 + 10) x 12 = 1584` bows.
+    #[test]
+    fn an_edge_that_covers_its_gap_is_allowed_twice_its_width_after_a_boolean() {
+        use BooleanOp::{Intersect, Subtract, Union};
+        all_fixes();
+        let block = || make_box([0.0; 3], [20.0; 3]).unwrap();
+        let mut wrong = Vec::new();
+        for (bow, box_first, op, volume, within) in [
+            (0.0363, true, Subtract, 6680.0, 14400.0),
+            (0.0363, true, Intersect, 1320.0, 1584.0),
+            (0.0363, true, Union, 14680.0, 14400.0),
+            (0.0363, false, Subtract, 6680.0, 14400.0),
+            (0.0363, false, Intersect, 1320.0, 1584.0),
+            (0.0363, false, Union, 14680.0, 14400.0),
+            (0.02, true, Subtract, 6680.0, 14400.0),
+            (0.02, true, Intersect, 1320.0, 1584.0),
+            (0.006, true, Subtract, 6680.0, 14400.0),
+            (0.006, true, Union, 14680.0, 14400.0),
+        ] {
+            let what = format!("{op:?}, bow {bow}, box first {box_first}");
+            let part = cube_with_bowed_edges([8.0, 9.0, 10.0], bow);
+            assert_eq!(part.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+            let (a, b) = if box_first {
+                (block(), part)
+            } else {
+                (part, block())
+            };
+            let r = match boolean(a, b, op) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    wrong.push(format!("{what}: nothing left"));
+                    continue;
+                }
+                Err(e) => {
+                    wrong.push(format!("{what}: {e}"));
+                    continue;
+                }
+            };
+            let check = r.check(CheckLevel::All).unwrap();
+            let v = r.volume(1e-6).unwrap();
+            let (record, _) = r.to_record().unwrap();
+            let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+            if check.failures > 0 || (v - volume).abs() > within * bow || widest > 2.0 * 2.002 * bow
+            {
+                wrong.push(format!("{what}: {v}, widest edge {widest}, {check}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        // a union of a list, whose pairs' results are one another's operands
+        let part = cube_with_bowed_edges([8.0, 9.0, 10.0], 0.0363);
+        let all = union_all(vec![block(), part]).unwrap();
+        let check = all.check(CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{check}");
+        let v = all.volume(1e-6).unwrap();
+        assert!((v - 14680.0).abs() < 14400.0 * 0.0363, "{v}");
     }
 
     /// The vertices of a record as points, sorted, with their tolerances.
