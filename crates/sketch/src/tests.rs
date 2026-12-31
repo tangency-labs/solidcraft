@@ -8937,3 +8937,17 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
 }
+
+#[test]
+fn three_point_angle_with_collapsed_arm_is_not_solved() {
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let vertex = sk.add_point(v(0.0, 0.0), None).unwrap();
+    let b = sk.add_point(v(1.0, 0.0), None).unwrap();
+    for p in [a, vertex, b] {
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::AnglePoints { a, vertex, b, value: 0.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(!rep.ok(), "collapsed arm must not report solved: {rep:?}");
+}
