@@ -61,14 +61,6 @@ pub const ALLOWED: &[(&str, &str)] = &[
     ("records_noted", READS),
     ("splitface::curves3d_on_faces", CURVES),
     ("splitface::curves3d_tool", CURVES),
-    ("step_import", READS),
-    ("step_import_of_design", READS),
-    ("step_import_selection_shared", READS),
-    ("step_import_selection_shared_mode", READS),
-    ("step_import_shared", READS),
-    ("step_import_shared_with_workers", READS),
-    ("step_import_shared_with_workers_mode", READS),
-    ("step_import_unchecked", READS),
     ("transform_matrix", "asks the kernel that holds the body itself"),
 ];
 

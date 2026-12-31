@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use solidcraft_kernel_api::asked::{active_for, held_to};
 use solidcraft_kernel_api::import::nodes;
 use solidcraft_kernel_api::{HeldKernel, StepNode, StepReadMode, StepSource};
-use solidcraft_kernel_solidcore as solidcore;
+use solidcraft_kernel_solidcore as adapter;
 
 use crate::{Result, StepImport};
 
@@ -62,7 +62,7 @@ fn by_its_kernel(source: &StepSource<'_>) -> Option<Result<Arc<StepImport>>> {
         return Some(Ok(import));
     }
     let made = crate::held_kernel::ask(WHAT, |k| k.step_importer().map(|reader| reader.read(source)))?;
-    Some(made.and_then(solidcore::adopt::imported).map(|import| {
+    Some(made.and_then(adapter::adopt::imported).map(|import| {
         let import = Arc::new(import);
         remember(key, &import, source.text.len() <= KEEP_SMALL_BYTES);
         import
@@ -74,29 +74,29 @@ fn source<'a>(text: &'a str, body_index: Option<usize>, mode: StepReadMode, kept
     StepSource { text, body_index, mode, kept, heal: crate::heals_tolerance_defects(), workers }
 }
 
-/// [`solidcore::step_import`], by the kernel the work runs on.
+/// [`adapter::step_import`], by the kernel the work runs on.
 ///
 /// # Errors
 /// The text does not read, or that kernel has no reader.
 pub fn step_import(text: &str) -> Result<StepImport> {
     match by_its_kernel(&source(text, None, StepReadMode::default(), None, None)) {
         Some(import) => import.map(Arc::unwrap_or_clone),
-        None => solidcore::step_import(text),
+        None => adapter::step_import(text),
     }
 }
 
-/// [`solidcore::step_import_unchecked`]; a kernel's own reader checks while it reads.
+/// [`adapter::step_import_unchecked`]; a kernel's own reader checks while it reads.
 ///
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     match by_its_kernel(&source(text, None, StepReadMode::default(), None, None)) {
         Some(import) => import.map(Arc::unwrap_or_clone),
-        None => solidcore::step_import_unchecked(text),
+        None => adapter::step_import_unchecked(text),
     }
 }
 
-/// [`solidcore::step_import_shared`], by the kernel the work runs on.
+/// [`adapter::step_import_shared`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
@@ -104,7 +104,7 @@ pub fn step_import_shared(text: &str) -> Result<Arc<StepImport>> {
     step_import_selection_shared(text, None)
 }
 
-/// [`solidcore::step_import_selection_shared`], by the kernel the work runs on.
+/// [`adapter::step_import_selection_shared`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
@@ -112,15 +112,15 @@ pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Re
     step_import_selection_shared_mode(text, body_index, StepReadMode::default())
 }
 
-/// [`solidcore::step_import_selection_shared_mode`], by the kernel the work runs on.
+/// [`adapter::step_import_selection_shared_mode`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, mode: StepReadMode) -> Result<Arc<StepImport>> {
-    by_its_kernel(&source(text, body_index, mode, None, None)).unwrap_or_else(|| solidcore::step_import_selection_shared_mode(text, body_index, mode))
+    by_its_kernel(&source(text, body_index, mode, None, None)).unwrap_or_else(|| adapter::step_import_selection_shared_mode(text, body_index, mode))
 }
 
-/// [`solidcore::step_import_of_design`], by the kernel the work runs on.
+/// [`adapter::step_import_of_design`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
@@ -132,10 +132,10 @@ pub fn step_import_of_design(
     saved: &[StepNode],
 ) -> Result<Arc<StepImport>> {
     by_its_kernel(&source(text, body_index, read, Some(saved), workers))
-        .unwrap_or_else(|| solidcore::step_import_of_design(text, workers, body_index, read, saved))
+        .unwrap_or_else(|| adapter::step_import_of_design(text, workers, body_index, read, saved))
 }
 
-/// [`solidcore::step_import_shared_with_workers`], by the kernel the work runs on.
+/// [`adapter::step_import_shared_with_workers`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
@@ -143,32 +143,32 @@ pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc
     step_import_shared_with_workers_mode(text, workers, StepReadMode::default())
 }
 
-/// [`solidcore::step_import_shared_with_workers_mode`], by the kernel the work runs on.
+/// [`adapter::step_import_shared_with_workers_mode`], by the kernel the work runs on.
 ///
 /// # Errors
 /// As [`step_import`].
 pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, mode: StepReadMode) -> Result<Arc<StepImport>> {
     by_its_kernel(&source(text, None, mode, None, Some(workers)))
-        .unwrap_or_else(|| solidcore::step_import_shared_with_workers_mode(text, workers, mode))
+        .unwrap_or_else(|| adapter::step_import_shared_with_workers_mode(text, workers, mode))
 }
 
-/// [`solidcore::forget_recent_step_imports`], those other kernels read too.
+/// [`adapter::forget_recent_step_imports`], those other kernels read too.
 pub fn forget_recent_step_imports() {
     RECENT.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    solidcore::forget_recent_step_imports();
+    adapter::forget_recent_step_imports();
 }
 
-/// [`solidcore::StepReading`], a file read a piece at a time. A kernel's own reader reads it whole in
+/// [`adapter::StepReading`], a file read a piece at a time. A kernel's own reader reads it whole in
 /// [`StepReading::new_selection`].
 pub struct StepReading(Reading);
 
 enum Reading {
-    Solidcore(solidcore::StepReading),
+    Solidcore(adapter::StepReading),
     Read(Arc<StepImport>),
 }
 
 impl StepReading {
-    /// [`solidcore::StepReading::new`].
+    /// [`adapter::StepReading::new`].
     ///
     /// # Errors
     /// As [`step_import`].
@@ -176,18 +176,18 @@ impl StepReading {
         Self::new_selection(text, None)
     }
 
-    /// [`solidcore::StepReading::new_selection`].
+    /// [`adapter::StepReading::new_selection`].
     ///
     /// # Errors
     /// As [`step_import`].
     pub fn new_selection(text: &str, body_index: Option<usize>) -> Result<StepReading> {
         Ok(StepReading(match by_its_kernel(&source(text, body_index, StepReadMode::default(), None, None)) {
             Some(import) => Reading::Read(import?),
-            None => Reading::Solidcore(solidcore::StepReading::new_selection(text, body_index)?),
+            None => Reading::Solidcore(adapter::StepReading::new_selection(text, body_index)?),
         }))
     }
 
-    /// [`solidcore::StepReading::step`].
+    /// [`adapter::StepReading::step`].
     pub fn step(&mut self) -> bool {
         match &mut self.0 {
             Reading::Solidcore(reading) => reading.step(),
@@ -195,7 +195,7 @@ impl StepReading {
         }
     }
 
-    /// [`solidcore::StepReading::progress`].
+    /// [`adapter::StepReading::progress`].
     pub fn progress(&self) -> (usize, usize) {
         match &self.0 {
             Reading::Solidcore(reading) => reading.progress(),
@@ -206,7 +206,7 @@ impl StepReading {
         }
     }
 
-    /// [`solidcore::StepReading::finish`].
+    /// [`adapter::StepReading::finish`].
     ///
     /// # Errors
     /// As [`step_import`].
@@ -217,7 +217,7 @@ impl StepReading {
         }
     }
 
-    /// [`solidcore::StepReading::finish_shared`].
+    /// [`adapter::StepReading::finish_shared`].
     ///
     /// # Errors
     /// As [`step_import`].
