@@ -3162,7 +3162,7 @@ fn scalar_field_impl(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusi
 pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> Response {
     let step_changed = super::step_f64(ui, value, None, 0.5);
     let typed = std::cell::Cell::new(None);
-    let mut response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, decimals, &typed);
+    let mut response = add_length(ui, egui::DragValue::new(value).speed(0.5), units, |host, mm, unit| length_text(host, mm, unit, decimals), &typed);
     if step_changed {
         response.mark_changed();
     }
@@ -3175,9 +3175,27 @@ pub fn length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8) -> 
 
 /// A model-space length with tool-specific bounds and drag step, shown in design units.
 pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
+    bounded_length(ui, value, units, range, speed, |host, mm, unit| length_text(host, mm, unit, decimals))
+}
+
+/// [`bounded_length_field`] for a length that may be very small: shown to `least` decimal places, or
+/// to its own size where they round it away ([`small_length_text`]).
+pub(crate) fn small_length_field(ui: &mut Ui, value: &mut f64, units: &str, least: u8, range: std::ops::RangeInclusive<f64>, speed: f64) -> Response {
+    bounded_length(ui, value, units, range, speed, |host, mm, unit| small_length_text(host, mm, unit, least))
+}
+
+/// `show` gives the number for a length in millimetres in the unit named.
+fn bounded_length(
+    ui: &mut Ui,
+    value: &mut f64,
+    units: &str,
+    range: std::ops::RangeInclusive<f64>,
+    speed: f64,
+    show: impl Fn(Option<&dyn Expressions>, f64, &str) -> String,
+) -> Response {
     let step_changed = super::step_f64(ui, value, Some(range.clone()), speed);
     let typed = std::cell::Cell::new(None);
-    let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, decimals, &typed);
+    let mut response = add_length(ui, egui::DragValue::new(value).range(range).speed(speed), units, show, &typed);
     if step_changed {
         response.mark_changed();
     }
@@ -3185,6 +3203,30 @@ pub fn bounded_length_field(ui: &mut Ui, value: &mut f64, units: &str, decimals:
     super::note_numeric_edit(ui, &response, typed.as_deref(), typed.is_some(), typed.is_none() && response.changed());
     solidcraft_ui_registry::publish_target(&format!("dialog:length:{}", label(ui)), response.rect);
     response
+}
+
+/// `mm` in `unit` with `decimals` places, as `host` shows lengths; millimetres without one.
+fn length_text(host: Option<&dyn Expressions>, mm: f64, unit: &str, decimals: u8) -> String {
+    match host {
+        Some(host) => host.length_number(mm, unit, decimals),
+        None => format!("{mm:.*}", usize::from(decimals.min(8))),
+    }
+}
+
+/// The most decimal places a small length is shown to; a smaller one reads as `1.00e-13`.
+const SMALL_LENGTH_PLACES: u8 = 12;
+
+/// [`length_text`] with `least` places, or as many more as leave no more than half a percent out.
+/// Lengths are shown to eight places at most, so more are written here.
+fn small_length_text(host: Option<&dyn Expressions>, mm: f64, unit: &str, least: u8) -> String {
+    let value = mm * host.map_or(1.0, |host| host.unit_scale(unit).0);
+    let shows = |text: &str| text.parse::<f64>().is_ok_and(|shown| (shown - value).abs() <= value.abs() * 0.005);
+    let usual = length_text(host, mm, unit, least);
+    if shows(&usual) {
+        return usual;
+    }
+    let more = (least..=SMALL_LENGTH_PLACES).map(|places| format!("{value:.*}", usize::from(places))).find(|text| shows(text));
+    more.unwrap_or_else(|| format!("{value:.2e}"))
 }
 
 /// Angle in degrees, dragged or typed. Tokens: control_height, scope control/font tokens.
@@ -3497,12 +3539,17 @@ pub fn message_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) 
 /// Keep the stored value untouched unless the user actually changes the field.
 /// The units, formatting and parsing come from the host's [`Expressions`]; without one the
 /// field edits plain millimetres.
-/// A length `drag` in millimetres, shown in `units` with `decimals` places. `typed` takes the
+/// A length `drag` in millimetres, shown in `units` as `show` writes its number. `typed` takes the
 /// text when it was edited; shown text left as it was keeps the exact value (`add_number`).
-fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8, typed: &std::cell::Cell<Option<String>>) -> Response {
+fn add_length(
+    ui: &mut Ui,
+    drag: egui::DragValue<'_>,
+    units: &str,
+    show: impl Fn(Option<&dyn Expressions>, f64, &str) -> String,
+    typed: &std::cell::Cell<Option<String>>,
+) -> Response {
     let Some(host) = expressions(ui.ctx()) else {
-        let places = usize::from(decimals.min(8));
-        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| format!("{mm:.places$}"), parse_number);
+        return super::add_number(ui, drag.suffix(" mm"), move |mm, _| show(None, mm, "mm"), parse_number);
     };
     let (scale, unit) = host.unit_scale(units);
     let parser = Arc::clone(&host);
@@ -3510,7 +3557,7 @@ fn add_length(ui: &mut Ui, drag: egui::DragValue<'_>, units: &str, decimals: u8,
         typed.set(Some(text.to_owned()));
         parser.parse_length_mm(text, scale)
     };
-    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| host.length_number(mm, unit, decimals), parse)
+    super::add_number(ui, drag.suffix(format!(" {unit}")), move |mm, _| show(Some(host.as_ref()), mm, unit), parse)
 }
 
 /// Small model-anchored value editor. Retains its focus ID and native hit height so it does

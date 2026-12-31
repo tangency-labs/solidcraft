@@ -1611,6 +1611,10 @@ pub const ELEMENTS: &[Element] = &[
     element!("password_field", |ui, s| {
         password_field(ui, ui.scope_id().with("secret"), &mut s.value, "API key");
     }),
+    element!("small_length_field", |ui, _| {
+        let mut value = 0.001;
+        super::fields::small_length_field(ui, &mut value, "mm", 2, 0.0..=1.0, 1e-5);
+    }),
     element!("number_field", |ui, _| {
         number_field(ui, &mut 3_u32, 1..=200, 1.0, "");
     }),

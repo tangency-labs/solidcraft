@@ -189,16 +189,6 @@ fn quantity_step(value: f64) -> f64 {
     format!("1e{}", (exponent - 2).clamp(-12, 0)).parse().unwrap_or(0.01)
 }
 
-/// The decimal places that show `value` to its own size: `least`, or as many more as leave no more
-/// than half a percent out.
-fn places_for(value: f64, least: u8) -> u8 {
-    let shows = |places: &u8| {
-        let shown = format!("{value:.*}", usize::from(*places)).parse::<f64>().unwrap_or(value);
-        (shown - value).abs() <= value.abs() * 0.005
-    };
-    (least..=12).find(shows).unwrap_or(least)
-}
-
 fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> Option<DetailEvent> {
     let mut value = field.value.clone();
     let mut changed = false;
@@ -213,9 +203,8 @@ fn setting_row(ui: &mut Ui, field: &DetailSetting, label: &str, focus: bool) -> 
                 }
                 DetailValue::Length { value, units, decimals } => Some(super::length_field(ui, value, units, *decimals)),
                 DetailValue::SmallLength { value, max, units, decimals } => {
-                    let scale = super::fields::expressions(ui.ctx()).map_or(1.0, |host| host.unit_scale(units).0);
-                    let (step, places) = (quantity_step(*value), places_for(*value * scale, *decimals));
-                    Some(super::bounded_length_field(ui, value, units, places, 0.0..=*max, step))
+                    let step = quantity_step(*value);
+                    Some(super::fields::small_length_field(ui, value, units, *decimals, 0.0..=*max, step))
                 }
                 DetailValue::Angle(value) => Some(super::angle_field(ui, value)),
                 DetailValue::Slider { value, min, max } => Some(super::slider(ui, value, *min..=*max, Default::default())),
