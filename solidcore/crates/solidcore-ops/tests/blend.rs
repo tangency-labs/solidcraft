@@ -27865,8 +27865,7 @@ fn a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall() {
         // on the wall's front too
         (2.0, 3.0, 3.0),
         (0.5, 0.7, 0.6),
-        // where the next wall holds the end of the upright's round
-        (0.5, 1.0, 4.0),
+        (0.5, 1.0, 2.0),
     ] {
         for hand in [-1.0, 1.0] {
             let what = format!("upright {upright} inner {inner} r {r} hand {hand}");
@@ -27894,22 +27893,91 @@ fn a_slot_rim_round_past_the_slot_s_inner_corner_ends_on_the_next_wall() {
     }
 }
 
-/// The slot of tangency-labs/solidcore#3750's plate is narrow: its side, the plane of the rim's
-/// round on the slot, stops at the slot's inner corner before the round's end on the upright's
-/// round run on. Such a round is not divided at the seam, and its rim alone builds as it did.
+/// tangency-labs/solidcore#3750: at the mouth of a narrow slot the rim's round and the round along
+/// the foot of the wall and of the upright's round, in one step. The foot's round runs over the
+/// rim's round and ends on the slot's next wall too, where the upright's round and the rim's do:
+/// that end has an arc, its two corners in place of their one.
+///
+/// The fill expected is the quadrature of the ball's sections along its centre's path, as beside a
+/// wide slot, with what lies behind the next wall run on left out.
 #[test]
-fn a_slot_rim_round_past_the_slot_s_inner_corner_still_builds_alone() {
+fn a_foot_round_at_a_narrow_slot_ends_on_the_slot_s_next_wall() {
+    rig_fixes();
+    let (lean, half) = (-0.75, det::sqrt(0.5));
+    for (upright, inner, r, fill) in [
+        (0.5, 0.7, 0.2, 0.709_539),
+        (0.5, 0.7, 0.3, 1.592_711),
+        (2.0, 3.0, 0.8, 11.124_985),
+        (2.0, 3.0, 1.0, 17.294_792),
+    ] {
+        for hand in [-1.0, 1.0] {
+            let what = format!("upright {upright} inner {inner} r {r} hand {hand}");
+            let b = narrow_slot_mouth(upright, lean, hand, inner);
+            let before = volume(&b);
+            let on_foot = upright * (1.0 - half);
+            let picked = [
+                edge_at(&b, [0.0, -10.0, 0.0]),
+                edge_at(&b, [hand * on_foot, 1.25 * on_foot, 0.0]),
+                edge_at(&b, [hand * 11.0, 0.0, 0.0]),
+            ];
+            let out = blend(&b, Blend::Round, &picked, &[r], &[], Corners::Filled);
+            assert_eq!(out.expect(&what).dropped, [false; 3], "{what}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let record = b.to_record().unwrap().0;
+            assert_eq!(record.shells.len(), 1, "{what}");
+            assert_eq!(faces_edges_vertices(&record), (16, 40, 26), "{what}");
+            let removed = narrow_slot_rim_round_takes_off(upright, lean, inner, r);
+            let filled = volume(&b) - before + removed;
+            assert!(
+                (filled - fill).abs() < 2e-5 * fill,
+                "{what}: filled {filled}, expected {fill}"
+            );
+        }
+    }
+}
+
+/// The slot of tangency-labs/solidcore#3750's plate is narrow: its side stops at the slot's inner
+/// corner before the rim's round of 0.17 and more ends on the wall's rounded foot run on. The rim
+/// alone ends on the slot's next wall there. The volume it takes off is a quadrature over the
+/// round's section: at each of its points the round runs from the plane across the rim's other end
+/// to the first of the next wall, the rounded foot and the wall, all run on. The new face, one more
+/// part of the slot's side, and the corners there are all that is added.
+#[test]
+fn a_slot_rim_round_on_the_reported_plate_ends_on_the_slot_s_next_wall() {
     rig_fixes();
     let (plate, _) = slotted_plate_and_top_edges();
     let record = plate.to_record().unwrap().0;
-    for r in [0.4, 0.5, 0.7] {
+    let (faces, edges, vertices) = faces_edges_vertices(&record);
+    for (r, expected) in [
+        (0.17, 0.132_573_1),
+        (0.2, 0.183_446_6),
+        (0.3, 0.413_388_4),
+        (0.4, 0.737_556_7),
+        (0.5, 1.157_917_4),
+        (0.7, 2.295_393_7),
+    ] {
         let b = Body::from_record(&record, true).unwrap().0;
-        let before = volume(&b);
+        let before = b.volume(1e-10).unwrap();
         let out = blend(&b, Blend::Round, &[407], &[r], &[], Corners::Filled).unwrap();
         assert_eq!(out.dropped, [false], "r {r}");
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
-        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "r {r}");
-        assert!(volume(&b) < before, "r {r}");
+        let after = b.to_record().unwrap().0;
+        assert_eq!(after.shells.len(), 1, "r {r}");
+        assert_eq!(
+            faces_edges_vertices(&after),
+            (faces + 2, edges + 6, vertices + 4),
+            "r {r}"
+        );
+        assert_eq!(
+            faces_on_cylinders_of(&after, r),
+            faces_on_cylinders_of(&record, r) + 1,
+            "r {r}"
+        );
+        let removed = before - b.volume(1e-10).unwrap();
+        assert!(
+            (removed - expected).abs() < 1e-6 * expected,
+            "r {r}: took {removed}, expected {expected}"
+        );
     }
 }
 
