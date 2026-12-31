@@ -2267,9 +2267,12 @@ mod tests {
     /// with a wider head and a rib that slants 4 in 24 leave sheet behind them and are refused.
     #[test]
     fn an_extension_from_a_rounded_end_runs_beside_a_rib_to_the_wall() {
+        use solidcore_record::brep;
+
         all_fixes();
         let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
-        let start = line([0.0, -6.0, 0.0], [0.0, 6.0, 0.0]);
+        let side = |start: [f64; 3], end: [f64; 3]| brep::Curve::Line { start, end };
+        let start = side([0.0, -6.0, 0.0], [0.0, 6.0, 0.0]);
         let wall = || make_box([40.0, -90.0, -5.0], [5.0, 180.0, 10.0]).unwrap();
         let rib = |x: f64, y0: f64, y1: f64, to: f64| {
             make_box([x, y0, -5.0], [to - x, y1 - y0, 10.0]).unwrap()
@@ -2285,7 +2288,7 @@ mod tests {
             extrude(&sides, up, 10.0, 0.0, DraftCorner::Curvature, true).unwrap()
         };
         let long = {
-            let end = line([50.0, -6.0, 0.0], [50.0, 6.0, 0.0]);
+            let end = side([50.0, -6.0, 0.0], [50.0, 6.0, 0.0]);
             let sheet = crate::surface::ruled(&start, &end, false).unwrap();
             Body::from_record(&sheet, true).unwrap().0
         };
@@ -2297,14 +2300,13 @@ mod tests {
             let bulge: f64 = middle - 10.0;
             let weight = (36.0 - bulge * bulge) / (36.0 + bulge * bulge);
             let corner = (middle * (1.0 + weight) - 10.0) / weight;
-            let end = Curve::Nurbs {
-                degree: 2,
-                points: vec![
+            let end = brep::Curve::RationalSpline {
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                homogeneous: vec![
                     [10.0, -6.0, 0.0, 1.0],
-                    [corner, 0.0, 0.0, weight],
+                    [corner * weight, 0.0, 0.0, weight],
                     [10.0, 6.0, 0.0, 1.0],
                 ],
-                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
             };
             let short = crate::surface::ruled(&start, &end, false).unwrap();
             let short = Body::from_record(&short, true).unwrap().0;
