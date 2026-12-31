@@ -81,6 +81,7 @@ solidcraft-feature-mesh-fit = { workspace = true }
 solidcraft-feature-plastic = { workspace = true }
 solidcraft-feature-drawing = { workspace = true }
 solidcraft-feature-route = { workspace = true }
+solidcraft-feature-tolerance = { workspace = true }
 craft-plugin = { workspace = true }
 solidcraft-viewport = { workspace = true }
 # The printed look of an inserted circuit board (src/cmd/board_layers.rs): its layers drawn
@@ -135,6 +136,8 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 solidcraft-weld-curved = { workspace = true }
+# A kernel that is not solidcore, for tests of a design that runs on one of its own.
+solidcraft-kernel-probe = { workspace = true }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
