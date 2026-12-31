@@ -2780,7 +2780,7 @@ pub struct ModelState {
     /// suppressed keeps its name once it is back (#4302). The counter starts over at every
     /// evaluation, so without these a design that is evaluated again hands such a name to the next
     /// body.
-    pub reserved_body_names: std::collections::BTreeSet<String>,
+    pub reserved_body_names: crate::ReservedBodyNames,
     /// Bodies converted to sheet metal (#6748): their flat patterns. Such a
     /// body is the folded sheet. Shared between states, as the sketches are: a feature that does
     /// not change a sheet keeps it as it was.
@@ -4905,7 +4905,7 @@ struct CacheEntry {
 /// made before it.
 fn start_from(
     state: &ModelState,
-    reserved: &std::collections::BTreeSet<String>,
+    reserved: &crate::ReservedBodyNames,
     frame_bodies: &Arc<std::sync::Mutex<FrameBodies>>,
     steps: &ImportDigests,
 ) -> ModelState {
