@@ -383,39 +383,68 @@ pub(in crate::cmd) fn name_pieces_by_target(s: &mut Session, joins: &[(u64, Vec<
     }
 }
 
-/// Take the names of its picks off each feature of `made` that does not build with them, or is not built
-/// (suppressed, so nothing shows whether they are there). The copy's own face or edge can be gone
-/// where the original's is not: pasted in place, the copied body joins the original and takes on
-/// its faces. Such a pick is found by its point, as every pasted pick was before #43004. A cylinder
-/// Emboss keeps its name, the only way it finds its face. Whether any was taken off; `s` is
-/// evaluated.
+/// Whether `f` picks a face or an edge by a name a paste may take off again. A cylinder Emboss
+/// keeps its name, the only way it finds its face.
+fn picks_by_name(f: &solidcraft_doc::Feature) -> bool {
+    !(f.face_names.is_empty() && f.edge_names.is_empty()) && !matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. })
+}
+
+/// Whether `id` picks by name and does not build with it, or is not built (suppressed, so nothing
+/// shows whether the face or edge is there). `s` is evaluated.
+fn lost_its_picks(s: &Session, id: u64) -> bool {
+    s.doc.feature(id).is_some_and(picks_by_name) && !s.model.result(id).is_some_and(|r| !r.skipped && r.error.is_none())
+}
+
+/// Take the names of its picks off `id`, so that they are found by their points.
+fn drop_pick_names(s: &mut Session, id: u64) {
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.face_names = Vec::new();
+        f.edge_names = Vec::new();
+        f.old_cap_names = Vec::new();
+        f.plain_face_names = false;
+        f.piece_face_names = false;
+    }
+}
+
+/// Take the names of its picks off each feature of `made` that does not build with them, or is not
+/// built. The copy's own face or edge can be gone where the original's is not: pasted in place, the
+/// copied body joins the original and takes on its faces. Such a pick is found by its point, as
+/// every pasted pick was before #43004. Whether any was taken off; `s` is evaluated.
 fn picks_by_point_where_lost(s: &mut Session, made: &[Pasted]) -> bool {
-    let named = |f: &solidcraft_doc::Feature| {
-        !(f.face_names.is_empty() && f.edge_names.is_empty()) && !matches!(f.kind, FeatureKind::Emboss { face: Some(_), .. })
-    };
     let mut any = false;
     // All at once, as each evaluation can take seconds. What builds again can take a face from a
     // later feature that had it: another turn, and each takes the names off one more at least.
     loop {
-        let lost: Vec<u64> = made
-            .iter()
-            .map(|pasted| pasted.id)
-            .filter(|id| s.doc.feature(*id).is_some_and(named) && !s.model.result(*id).is_some_and(|r| !r.skipped && r.error.is_none()))
-            .collect();
+        let lost: Vec<u64> = made.iter().map(|pasted| pasted.id).filter(|id| lost_its_picks(s, *id)).collect();
         if lost.is_empty() {
             return any;
         }
         for id in lost {
-            if let Some(f) = s.doc_mut().feature_mut(id) {
-                f.face_names = Vec::new();
-                f.edge_names = Vec::new();
-                f.old_cap_names = Vec::new();
-                f.plain_face_names = false;
-                f.piece_face_names = false;
-            }
+            drop_pick_names(s, id);
         }
         s.refresh();
         any = true;
+    }
+}
+
+/// [`picks_by_point_where_lost`] for each feature as it is first built: the history marker goes up
+/// to one feature of `made` that picks by name after another, so a pick is known to be lost before
+/// anything is built on the feature. Taken off after a whole evaluation, the names had everything
+/// from the first such feature built twice (#43814). The marker is where it was on return, and `s`
+/// is left to be evaluated.
+fn picks_by_point_in_turn(s: &mut Session, made: &[Pasted]) {
+    let marker = s.doc.marker;
+    for pasted in made {
+        let end = marker.unwrap_or(usize::MAX);
+        let Some(at) = s.doc.features.iter().take(end).position(|f| f.id == pasted.id && picks_by_name(f)) else { continue };
+        s.doc_mut().marker = Some(at + 1);
+        s.refresh();
+        if lost_its_picks(s, pasted.id) {
+            drop_pick_names(s, pasted.id);
+        }
+    }
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
     }
 }
 
@@ -1233,6 +1262,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for t in &mut turned {
         t.original.clone_expressions(&parameters);
+    }
+    // Turned axes and split pieces are settled after a whole evaluation, and can move what a pick
+    // lies on: with any of them, nothing is known to be lost before then.
+    if turned.is_empty() && splits.is_empty() {
+        picks_by_point_in_turn(s, &made);
     }
     s.refresh();
     keep_axes_with_profiles(s, &turned);
@@ -2645,6 +2679,32 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #43814: pasted in place, the copy of a box that joins merges with the original and the edge
+    /// its round names is gone. The name is taken off as the round is built, so only the round is
+    /// built a second time and not what is pasted after it, the round is found by its point, and
+    /// the history marker is where it belongs afterwards, at the end or rolled back.
+    #[test]
+    fn a_lost_pick_is_settled_in_turn_and_the_marker_stays() {
+        for rolled_back in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "join", "name": "Peg"}));
+            run(&mut s, "solid.fillet", json!({"edges": [[5, 0, 10]], "radius": 2, "name": "Round"}));
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "name": "Tail"}));
+            if rolled_back {
+                run(&mut s, "timeline.roll_to", json!({"position": 2}));
+            }
+            run(&mut s, "timeline.copy", json!({"features": ["Peg", "Round", "Tail"]}));
+            let before = s.model.recomputed;
+            let r = run(&mut s, "timeline.paste", json!({}));
+            assert_eq!(r["errors"], json!([]), "rolled back {rolled_back}: {r}");
+            // Peg, Round by name and by point, Tail.
+            assert_eq!(s.model.recomputed - before, 4, "rolled back {rolled_back}");
+            let round = s.doc.find_feature(r["pasted"][1]["name"].as_str().unwrap()).unwrap();
+            assert!(round.edge_names.is_empty(), "rolled back {rolled_back}: {:?}", round.edge_names);
+            assert_eq!(s.doc.marker, rolled_back.then_some(5), "rolled back {rolled_back}");
+        }
     }
 
     /// A feature pasted with no body, or with a body something it leaves behind made or changed,
