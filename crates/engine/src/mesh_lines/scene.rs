@@ -1351,6 +1351,7 @@ mod tests {
             tangent: Vec::new(),
             joins: Vec::new(),
             reference: false,
+            edgeless: false,
         };
         let triangles = sheet.triangles.len() + 12;
         assert!(triangles > 2_000_000);
@@ -1397,6 +1398,7 @@ mod tests {
             tangent: Vec::new(),
             joins: Vec::new(),
             reference: false,
+            edgeless: false,
         };
         Scene {
             placements: (0..meshes.len()).map(place).collect(),
