@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcraft_doc::display_quality::DisplayQuality;
-use solidcraft_doc::kernel_stamp::{InsteadOf, RunsOn};
+use solidcraft_doc::kernel_stamp::{InsteadOf, RunsOn, leaves_steps_out};
 use solidcraft_doc::progress::{Progress, watch};
 use solidcraft_doc::{Document, Model, ModelState};
 use solidcraft_kernel::held_kernel::WorkKernel;
@@ -262,11 +262,14 @@ fn outcome_of(
         }
         Ok(Answer::Built { doc, model }) => on.clone().run(|| {
             let there = Arc::new(doc.clone().map_or_else(|| Document { runs_on: on, ..of.clone() }, |doc| *doc));
-            if let Some(stays) = instead_of_moving(kernel, &there, &model, here) {
+            // Compared as the design takes it: the refresh solves the joints on this kernel, and builds again
+            // what reads where a part is placed.
+            let ahead = taken_ahead(there.clone(), &model);
+            let taken = ahead.as_ref().unwrap_or(&model);
+            if let Some(stays) = instead_of_moving(kernel, &there, taken, here) {
                 return Some(Outcome::Stays(stays));
             }
-            let ahead = taken_ahead(there, &model);
-            ahead.as_ref().unwrap_or(&model).state().warm_display_at(quality, || !watched.is_cancelled());
+            taken.state().warm_display_at(quality, || !watched.is_cancelled());
             Some(Outcome::Moves(Box::new(Moved { doc: doc.map(|doc| *doc), model: *model, ahead })))
         }),
     };
@@ -338,7 +341,8 @@ impl Session {
     /// build began is built again as it is now, after such a pause. Returns whether the window is to call again without being woken.
     ///
     /// It waits for the rebuild of another version's saved model ([`Session::settle_recheck`]), and does
-    /// nothing during a live edit or an open sketch.
+    /// nothing during a live edit or an open sketch, nor while the design leaves steps out ([`leaves_steps_out`]) or once
+    /// it was opened or changed within some folders only.
     pub fn tick_kernel_trial(&mut self, quality: DisplayQuality, pause: std::time::Duration, wake: Arc<dyn Fn() + Send + Sync>) -> bool {
         self.settle_kernel_trial(false);
         if self.kernel_trial_held() {
@@ -351,6 +355,11 @@ impl Session {
         }
         let Some(mut trial) = self.kernel_trial.take() else { return false };
         let altered = trial.altered(&self.doc, &self.model.state());
+        if trial.build.is_none() && (leaves_steps_out(&self.doc) || self.changed_in_scope) {
+            // The change that builds those steps again brings the window back here.
+            self.kernel_trial = Some(trial);
+            return false;
+        }
         let waits = trial.since.elapsed() < pause;
         if trial.build.is_none() && (!altered || waits) {
             self.kernel_trial = Some(trial);

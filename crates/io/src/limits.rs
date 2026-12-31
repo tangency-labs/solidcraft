@@ -139,10 +139,15 @@ thread_local!(static READING_BACK: std::cell::Cell<bool> = const { std::cell::Ce
 /// ones this save just wrote, so what they expand to is already bounded. So it is with a design that one
 /// process of this program hands to another: a build's result is never refused for its size.
 pub fn reading_back<T>(f: impl FnOnce() -> T) -> T {
-    let before = READING_BACK.with(|r| r.replace(true));
-    let out = f();
-    READING_BACK.with(|r| r.set(before));
-    out
+    /// Puts the limits back, also where `f` panics and the thread goes on.
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            READING_BACK.with(|r| r.set(self.0));
+        }
+    }
+    let _before = Before(READING_BACK.with(|r| r.replace(true)));
+    f()
 }
 
 fn is_reading_back() -> bool {
@@ -480,6 +485,13 @@ mod tests {
         assert_eq!((max_step_bytes(), max_design_bytes()), (crate::MAX_STEP_BYTES, crate::MAX_DESIGN_BYTES));
         assert_eq!(FileLimits::from_mb(512, 256), FileLimits::DEFAULT);
         assert!(FileLimits::DEFAULT.validate().is_ok());
+    }
+
+    #[test]
+    fn a_panic_while_reading_back_leaves_the_limits_on() {
+        let panicked = std::panic::catch_unwind(|| reading_back(|| assert!(!is_reading_back(), "it reads back")));
+        assert!(panicked.is_err());
+        assert!(!is_reading_back());
     }
 
     /// A save reading back what it wrote has no size limit, not even the ceiling (in the browser

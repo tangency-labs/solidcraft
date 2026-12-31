@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use solidcraft_doc::kernel_stamp::{Finding, InsteadOf};
+use solidcraft_doc::kernel_stamp::{Finding, InsteadOf, builds_as_then};
 use solidcraft_doc::{Document, ModelState};
 use solidcraft_kernel::held_kernel::WorkKernel;
 use solidcraft_kernel::{ImportStore, Validation};
@@ -40,29 +40,9 @@ impl Asked<'_> {
         Some((store, key))
     }
 
-    /// Whether what was found of a step holds for both designs: nothing up to that step was changed, nor
-    /// anything else its build reads. A step added since brings parameters, components and bodies of
-    /// its own.
+    /// Whether what was found of a step holds for both designs.
     fn step_untouched(&self, found: &Finding) -> bool {
-        let (opened, now) = (self.opened.0, self.now.0);
-        let up_to = |doc: &Document| doc.features.iter().position(|f| f.id == found.feature);
-        let Some(last) = up_to(now).filter(|last| up_to(opened) == Some(*last)) else { return false };
-        let box_pick = |doc: &Document, step: u64| doc.first_box_picks.contains(&step);
-        let components = |doc: &Document| doc.components.iter().map(|c| (c.id, c.name.clone(), c.parent)).collect::<Vec<_>>();
-        now.params.starts_with(&opened.params)
-            && now.text_params.starts_with(&opened.text_params)
-            && (&now.units, now.marker, now.certify_geometry) == (&opened.units, opened.marker, opened.certify_geometry)
-            && now.links == opened.links
-            && now.configs == opened.configs
-            && now.sheet == opened.sheet
-            && now.plastic == opened.plastic
-            && now.occurrences == opened.occurrences
-            && now.assembly == opened.assembly
-            && now.body_offsets == opened.body_offsets
-            && now.cable_routes == opened.cable_routes
-            && components(now).starts_with(&components(opened))
-            && opened.body_components.iter().all(|(body, component)| now.body_components.get(body) == Some(component))
-            && now.features.iter().zip(&opened.features).take(last + 1).all(|(a, b)| a == b && box_pick(now, a.id) == box_pick(opened, b.id))
+        builds_as_then(self.opened.0, self.now.0, found.feature)
     }
 
     /// Whether what was found of a body holds for both designs. It names the step that made the body, and

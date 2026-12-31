@@ -4274,10 +4274,10 @@ fn a_design_moves_to_the_designs_kernel_once_idle_with_nothing_selected() {
     change(&mut w);
     w.app.session.tick_kernel_trial(Default::default(), std::time::Duration::ZERO, std::sync::Arc::new(|| {}));
     let rows = crate::operations::current(&w.app);
-    drop(go);
     let row = rows.iter().find(|row| row.key.starts_with("kernel-trial:")).unwrap();
     assert!(row.cancellable());
     crate::operations::cancel(&mut w.app, &row.key).unwrap();
+    drop(go);
     assert_eq!((w.app.session.kernel_trial_pending(), w.app.session.doc.runs_on.name()), (false, Some("solidcore")));
     let _ = std::fs::remove_dir_all(&dir);
 }

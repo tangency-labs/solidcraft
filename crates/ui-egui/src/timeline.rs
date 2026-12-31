@@ -1401,7 +1401,7 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
     if !rechecking && !app.session.kernel_trial_pending() {
         return;
     }
-    let picks = app.dialog.is_some() || app.tool.is_some() || !app.session.selection.is_empty() || crate::operations::builds_for_the_person(app);
+    let picks = app.dialog.is_some() || app.tool.is_some() || app.session.has_selection() || crate::operations::builds_for_the_person(app);
     if editing || (!rechecking && picks) {
         // Looked at again once the editor has closed, without asking for frames meanwhile: the
         // click or key that closes it asks for the next frame, which waits out the idle time.

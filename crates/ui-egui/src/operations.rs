@@ -402,6 +402,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
 /// gives way to. A save is not: it waits for the disk.
 pub(crate) fn builds_for_the_person(app: &SolveApp) -> bool {
     app.applying.is_some()
+        || app.preview.busy
         || app.deferred.is_some()
         || app.delete_check.is_some()
         || app.sketch_refreshes.contains_key(&app.session.uid)
