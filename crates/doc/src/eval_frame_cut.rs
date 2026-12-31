@@ -534,7 +534,7 @@ fn cut_lines(before: &Sketch, after: &Sketch, cuts: &[(String, Vec<String>)]) ->
 }
 
 /// [`cut_lines`] as each line with its pieces, for what stands on a line beside frames.
-pub fn cut_pieces(before: &Sketch, after: &Sketch, cuts: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)> {
+pub fn line_pieces_cut(before: &Sketch, after: &Sketch, cuts: &[(String, Vec<String>)]) -> Vec<(String, Vec<String>)> {
     cut_lines(before, after, cuts).into_iter().map(|cut| (cut.line, cut.pieces)).collect()
 }
 

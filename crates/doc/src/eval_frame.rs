@@ -24,7 +24,7 @@ use crate::{DocError, Document, Feature, FeatureId, FeatureKind, ProfileSel, Res
 
 #[path = "eval_frame_cut.rs"]
 mod cut;
-pub use cut::{CutFrames, Followed, copy_body_columns, cut_pieces};
+pub use cut::{CutFrames, Followed, copy_body_columns, line_pieces_cut};
 #[path = "frame_earlier.rs"]
 mod earlier;
 #[path = "frame_paths.rs"]

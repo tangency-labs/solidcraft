@@ -48,7 +48,7 @@ impl Watch {
             }
             lost.extend(followed.lost);
         }
-        doc.follow_cut_sides(sketch, &frame::cut_pieces(before, after, cuts), &|line| after.curve_index(line).is_some());
+        doc.follow_cut_sides(sketch, &frame::line_pieces_cut(before, after, cuts), &|line| after.curve_index(line).is_some());
         lost
     }
 
