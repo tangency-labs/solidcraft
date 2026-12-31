@@ -55,11 +55,12 @@ fn a_rounds_edge_on_a_spline_rim_is_skipped_beside_a_notchs_edges() {
 /// The same volume is within `7e-5 mm³`. The edge is 11.7 mm long and the round 3.1 mm² (its radius
 /// times the turn between the walls, along the edge). A fitted face lies within 0.00001 mm of its
 /// place, so one build is off by 0.000031 mm³ at most and two builds, off to opposite sides, differ by
-/// 0.000062. solidcore and scx differ by 0.000002. By hand the round takes 0.32 mm³ off; 0.05 mm all
-/// along would take 0.11. The body shown first is the saved one, not a build, so its volume is
-/// off only by measuring: solidcore measures to a hundred-millionth of the volume, 0.00000030 mm³
-/// here, and scx to a tenth of that, so the two differ by 0.00000034 at most. Shown in its place,
-/// scx's own build, 0.0000020 away, would fail.
+/// 0.000062. solidcore and scx differ by 0.000002. The part with its sharp edge is 30.7585 mm³ by
+/// hand, so the round takes 0.303 off; 0.05 mm all along would take 0.11. The body shown first is
+/// the saved one, not a build, so its volume is off only by measuring: solidcore measures to a
+/// hundred-millionth of the volume, 0.00000030 mm³ here, and scx to a tenth of that, so the two
+/// differ by 0.00000034 at most. Shown in its place, scx's own build, 0.0000020 away, would fail.
+/// After the recheck the body is this kernel's build, the same as the fresh one to the last digits.
 #[test]
 fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_saved() {
     let saved_volume = 30.455676612157376;
@@ -85,7 +86,7 @@ fn a_variable_fillet_on_the_knife_edge_saved_by_0_69_0_open_and_rechecks_as_save
     assert!((shown - saved_volume).abs() < 4e-7, "shown as 0.69.0 saved it at first: {shown}, built again here {now}");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.is_empty(), "unchanged 3:1 knife-edge round should not warn: {said:?}");
-    assert!((volume(&mut opened) - now).abs() < 7e-5, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
+    assert!((volume(&mut opened) - now).abs() < 1e-9, "recheck keeps unchanged volume: {} vs {now}", volume(&mut opened));
 }
 
 /// The knife edge between crossing cylinders of radius 14 and 18, 0.1 to 0.3 mm, that 0.69.0
