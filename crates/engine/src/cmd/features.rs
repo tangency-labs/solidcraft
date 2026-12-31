@@ -6444,8 +6444,15 @@ fn names_axis(about: &Value) -> bool {
 /// The edge or round face of the model (#17974), or the construction axis (#44741), a move's turn
 /// is about (`about`), kept so the turn follows it. It needs `axis` and `angle`: the reference
 /// gives the line the move turns about, `axis` the sense of the turn, and with `origin` the line
-/// it turns about when the reference is not found.
-fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
+/// it turns about when the reference is not found. `turned` are the bodies the move turns, and
+/// `copied_at` the captured frame of the first one when it is copied.
+fn move_turn_about(
+    s: &Session,
+    p: &Value,
+    cmd: &str,
+    turned: &[BodyName],
+    copied_at: Option<&solidcraft_doc::Mat>,
+) -> Result<Option<solidcraft_doc::construct::GeoRef>> {
     use solidcraft_doc::construct::GeoRef;
     let Some(v) = p.get("about") else { return Ok(None) };
     let geo = match super::construct::model_axis_param(s, Some(v), cmd)? {
@@ -6458,17 +6465,27 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     // The turn goes the construction axis's own way, also once it has swung past a right angle,
     // so an `axis` against it would turn the bodies the other way than it says.
     if matches!(geo, GeoRef::Axis { .. }) {
-        let along = match solidcraft_doc::construct::model_axis_in(Some(&s.doc), &s.model.state(), &geo, 0) {
-            Ok((_, along)) => along,
+        let st = s.model.state();
+        let saved = saved_turn(s).filter(|(about, _)| **about == geo);
+        if let Err(e) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &st, &geo, s.active_component) {
             // An edit can change the angle of a turn whose axis is suppressed, failed or deleted:
             // it keeps the axis it was saved with, and turns about the saved line until that is back.
-            Err(_) if saved_turn_reference(s) == Some(&geo) => return Ok(Some(geo)),
-            Err(e) => return Err(bad(cmd, format!("`about`: {e}"))),
+            if saved.is_some() {
+                return Ok(Some(geo));
+            }
+            return Err(bad(cmd, format!("`about`: {e}")));
+        }
+        // Both in the frame of the bodies, as the rebuild finds the line. A right angle is neither
+        // way, so it is refused too.
+        let along = solidcraft_doc::move_turn_at(&s.doc, &st, s.active_component, turned, copied_at, &geo, axis).map(|(_, along)| along);
+        let same_way = |d: Vec3| {
+            use solidcraft_kernel::affine::same_sense;
+            same_sense((-d).into(), axis.into()) == same_sense(d.into(), d.into())
         };
-        let first = string_list(cmd, p, "bodies")?.into_iter().next();
-        let frames = s.body_frames();
-        let frame = first.and_then(|b| frames.iter().find(|(_, own, _)| *own == b)).map_or(solidcraft_doc::IDENTITY, |(.., m)| *m);
-        if solidcraft_doc::apply_vector(&frame, axis).dot(along) <= 0.0 {
+        // An edit that gives the saved direction back keeps the turn, also when the axis has swung
+        // past a right angle from it since.
+        let kept = saved.and_then(|(_, axis)| axis).is_some_and(same_way);
+        if !kept && !along.is_none_or(same_way) {
             return Err(bad(
                 cmd,
                 "`axis` must point the way the construction axis does: give its direction, and a negative `angle` to turn the other way",
@@ -6478,12 +6495,17 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     Ok(Some(geo))
 }
 
-/// What the turn of the Move being edited was picked on, as saved.
-fn saved_turn_reference(s: &Session) -> Option<&solidcraft_doc::construct::GeoRef> {
-    match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
-        Some(FeatureKind::Move { rotate_about, .. }) => rotate_about.as_ref(),
+/// What the turn of the Move being edited was picked on, and its direction, as saved.
+fn saved_turn(s: &Session) -> Option<(&solidcraft_doc::construct::GeoRef, Option<Vec3>)> {
+    match redefined(s) {
+        Some(FeatureKind::Move { rotate_about: Some(about), rotate_axis, .. }) => Some((about, rotate_axis.map(Vec3::from))),
         _ => None,
     }
+}
+
+/// Whether a `solid.move` turns about a construction axis that is there.
+pub(crate) fn turns_about_axis(s: &Session, p: &serde_json::Map<String, Value>) -> bool {
+    p.contains_key("axis") && p.contains_key("angle") && p.get("about").is_some_and(|about| turn_axis(s, about, "solid.move").is_ok())
 }
 
 /// The construction axis `about` names, by its name or id or as saved.
@@ -6541,7 +6563,6 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let mut origin = point_param(s, p, "origin", cmd)?;
-    let rotate_about = move_turn_about(s, p, cmd)?;
     let follows_bodies = move_follows(s, p, &bodies, &body_features, origin.as_ref())?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
@@ -6562,13 +6583,15 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !copy_frames.is_empty() && (copy_frames.len() != bodies.len() || copy_frames.iter().any(|m| !solidcraft_doc::valid_transfer_matrix(m))) {
         return Err(bad(cmd, "invalid copy placements"));
     }
+    let turned = |s: &Session| -> Vec<BodyName> { resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect() };
+    let rotate_about = move_turn_about(s, p, cmd, &turned(s), copy_frames.first())?;
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
     // A turn about an edge keeps where that edge is, for when it is gone: without an `origin` it
     // would turn about the design's origin (#17974).
     if let (Some(about), None, Some(axis)) = (&rotate_about, &origin, p.get("axis").and_then(direction3)) {
         s.flush_deferred_edits();
-        let names: Vec<BodyName> = resolved_body_names(s, &bodies, &body_features).into_iter().map(BodyName).collect();
-        origin = solidcraft_doc::move_turn_point(&s.doc, &s.model.state(), s.active_component, &names, about, axis).map(point_expr);
+        let line = solidcraft_doc::move_turn_at(&s.doc, &s.model.state(), s.active_component, &turned(s), copy_frames.first(), about, axis);
+        origin = line.map(|(at, _)| point_expr(at));
     }
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the
     // refresh that adds the feature solves them.

@@ -1096,6 +1096,98 @@ fn a_turn_keeps_its_sense_when_its_construction_axis_swings_past_a_right_angle()
     let by_hand = Vec3::new(3.415063509, 4.084936491, -6.830127019);
     assert!((centre(&s) - by_hand).len() < 1e-6, "{:?}", centre(&s));
     assert_eq!(move1_notes(&s), (None, None));
+    // An edit that gives the saved direction back, more than a right angle from the axis now,
+    // keeps the turn.
+    let (id, spoke) = (s.doc.find_feature("Move1").unwrap().id, s.doc.find_feature("Spoke").unwrap().id);
+    let kept = json!({"bodies": ["Cube"], "axis": [1, 0, 0], "origin": [0, 0, 0], "angle": "90 deg", "about": {"type": "axis", "feature": spoke}});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": kept, "world": true}));
+    assert!((centre(&s) - by_hand).len() < 1e-6, "{:?}", centre(&s));
+}
+
+/// `Block`, 10 x 6 x 4 mm at the origin of `Part`, placed there and, as the second placement, 100 mm
+/// along X, and `Post`, an axis of the design along Z at x = `post`. The root is active. Gives the
+/// two placements and the names the block has at them.
+fn block_placed_twice(post: i32) -> (Session, [u64; 2], [String; 2]) {
+    let mut s = Session::default();
+    let first = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [post, 0, 0]}, "b": {"point": [post, 0, 10]}, "name": "Post"}));
+    let name = |o: u64| s.occurrence_bodies(&[o], true).unwrap().remove(0);
+    let names = [name(first), name(second)];
+    (s, [first, second], names)
+}
+
+/// The turn of `body` about `Post`, at x = `post`.
+fn about_post(body: &str, post: i32, angle: &str, copy: bool) -> Value {
+    json!({"bodies": [body], "origin": [post, 0, 0], "axis": [0, 0, 1], "angle": angle, "about": {"axis": "Post"}, "copy": copy})
+}
+
+#[test]
+fn a_copy_turned_about_a_construction_axis_goes_by_the_placement_it_was_picked_at() {
+    // Half a turn about x = 50 takes x to 100 - x and y to -y.
+    // The second placement, x 100 to 110, goes to -10 to 0.
+    let (mut s, _, [_, second]) = block_placed_twice(50);
+    let copy = created(&run(&mut s, "solid.move", about_post(&second, 50, "180 deg", true)));
+    let b = world_box(&s, &copy);
+    assert!(same_box(b, (Vec3::new(-10.0, -6.0, 0.0), Vec3::new(0.0, 0.0, 4.0))), "{b:?}");
+    // The first, x 0 to 10, goes to 90 to 100, and stays there when its part moves 10 mm: a copy
+    // is made of the block where it stood when it was copied.
+    let (mut s, [first, _], [name, _]) = block_placed_twice(50);
+    let copy = created(&run(&mut s, "solid.move", about_post(&name, 50, "180 deg", true)));
+    let by_hand = (Vec3::new(90.0, -6.0, 0.0), Vec3::new(100.0, 0.0, 4.0));
+    let b = world_box(&s, &copy);
+    assert!(same_box(b, by_hand), "{b:?}");
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [10, 0, 0]}));
+    let live = world_box(&s, &copy);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let opened = world_box(&reopened, &copy);
+    assert!(same_box(live, by_hand) && same_box(opened, by_hand), "live {live:?}, opened again {opened:?}");
+}
+
+#[test]
+fn a_turn_about_a_construction_axis_is_taken_for_a_part_that_is_turned_over() {
+    // The second placement turned half round about X: x 100 to 110, y -6 to 0, z -4 to 0. Its copy a
+    // quarter about x = 50: x becomes 50 - y and y becomes x - 50.
+    let (mut s, [_, second], _) = block_placed_twice(50);
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [1, 0, 0], "angle": "180 deg"}));
+    let name = s.occurrence_bodies(&[second], true).unwrap().remove(0);
+    let copy = created(&run(&mut s, "solid.move", about_post(&name, 50, "90 deg", true)));
+    let b = world_box(&s, &copy);
+    assert!(same_box(b, (Vec3::new(50.0, 50.0, -4.0), Vec3::new(56.0, 60.0, 0.0))), "{b:?}");
+
+    // A part turned a quarter about X, its block picked by the step that made it: x 0 to 10,
+    // y -4 to 0, z 0 to 6. A quarter about x = 20: x becomes 20 - y and y becomes x - 20.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let made = run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block"}))["feature"].clone();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"}));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [20, 0, 0]}, "b": {"point": [20, 0, 10]}, "name": "Post"}));
+    let mut turn = about_post("Block", 20, "90 deg", false);
+    turn["bodies"] = json!([]);
+    turn["body_features"] = json!([made]);
+    run(&mut s, "solid.move", turn);
+    let b = world_box(&s, "Block");
+    assert!(same_box(b, (Vec3::new(20.0, -20.0, 0.0), Vec3::new(24.0, -10.0, 6.0))), "{b:?}");
+}
+
+#[test]
+fn a_turn_in_place_picked_at_a_second_placement_turns_about_the_axis_seen_there() {
+    // Half a turn about x = 50 takes the second placement's block, x 100 to 110, to -10 to 0. The
+    // block is one body of the part, so at the first placement it goes 100 mm less: -110 to -100.
+    let (mut s, _, [first, second]) = block_placed_twice(50);
+    run(&mut s, "solid.move", about_post(&second, 50, "180 deg", false));
+    let b = world_box(&s, &second);
+    assert!(same_box(b, (Vec3::new(-10.0, -6.0, 0.0), Vec3::new(0.0, 0.0, 4.0))), "{b:?}");
+    let b = world_box(&s, &first);
+    assert!(same_box(b, (Vec3::new(-110.0, -6.0, 0.0), Vec3::new(-100.0, 0.0, 4.0))), "{b:?}");
+    // An axis that isn't there is still refused.
+    let mut wrong = about_post(&second, 50, "180 deg", false);
+    wrong["about"] = json!({"axis": "Nothing"});
+    let e = s.execute("solid.move", &wrong).unwrap_err().to_string();
+    assert!(e.contains("no axis `Nothing`"), "{e}");
 }
 
 #[test]

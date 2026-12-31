@@ -2507,14 +2507,43 @@ fn map_local_with_input(
     } else {
         obj
     };
+    // A Move in place turns the body in its first placement's frame, and finds a construction axis
+    // from there on each rebuild. Picked at another placement, the turn is about the line as seen
+    // from that one: it keeps the line it is given, and not the axis (#44741).
+    let elsewhere = id == "solid.move"
+        && obj.get("copy").and_then(Value::as_bool) != Some(true)
+        && obj.contains_key("about")
+        && first.zip(first_moved_body(s, input, obj)).is_some_and(|(used, name)| {
+            let bodies = command_frames.bodies(s);
+            let own = bodies.iter().find(|(world, own, _)| *world == name || *own == name).map(|(_, own, _)| own);
+            bodies.iter().find(|(world, body, _)| world == body && Some(body) == own).is_some_and(|(.., canonical)| *canonical != used)
+        })
+        && crate::cmd::turns_about_axis(s, obj);
+    let given_line;
+    let obj = if elsewhere {
+        let mut without = obj.clone();
+        without.remove("about");
+        given_line = without;
+        &given_line
+    } else {
+        obj
+    };
     let face_captures = if matches!(id, "solid.extrude" | "solid.revolve") { face_captured_bodies(s, world, &command_frames, obj) } else { None };
     let design = if matches!(id, "solid.extrude" | "solid.revolve") && !face_profile(obj) {
         sketch_component(s, obj).and_then(|c| pending_component_frame(s, c))
     } else {
         None
     };
-    let mut m =
-        Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
+    let mut m = Mapper {
+        s,
+        world,
+        f: command_frames,
+        first,
+        changed: id == TRANSFORM_FACE || elsewhere,
+        here: false,
+        design,
+        face_captured_bodies: face_captures,
+    };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.

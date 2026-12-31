@@ -17039,7 +17039,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about, origin, angle, copy_frames, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -17050,7 +17050,10 @@ pub(crate) fn move_motion(
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
     let (origin, axis) = match rotate_about {
-        Some(about) => move_turn_line(doc, st, f.component, &move_turn_bodies(doc, st, bodies, body_features), about, origin, axis, warning)?,
+        Some(about) => {
+            let turned = move_turn_bodies(doc, st, bodies, body_features);
+            move_turn_line(doc, st, f.component, &turned, copy_frames.first(), about, origin, axis, warning)?
+        }
         // A turn about the bodies' own centre goes where the earlier steps leave them.
         None if angle != 0.0 => (followed_turn_point(doc, st, &f.kind)?.map_or(origin, |(at, _)| at), axis),
         None => (origin, axis),
@@ -47508,20 +47511,22 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
 
 /// The line a Move's turn picked on the edge, round face or construction axis `about` turns about
 /// now: where `about` is in the model before the move, pointing the way the saved `axis` does, so
-/// the turn keeps its sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
-/// bodies it moves.
+/// the turn keeps its sense (#17974). `origin` and `axis` are the line saved when it was picked,
+/// in the frame of the bodies it moves.
 ///
 /// The edge is found in the Move's own component's frame, as a construction's references are
 /// (`construction_state`), while the Move turns its bodies in their own frame. The two differ for
 /// a Move made with the design or another component active on the bodies of a moved component:
 /// the line is taken from the one frame into the other, or the bodies would turn about the edge's
-/// place in the wrong frame.
+/// place in the wrong frame. A copy is placed by the frame it captured (`copied_at`, its first
+/// body's `copy_frames` entry), not where its source stands now, which can be another placement.
 #[allow(clippy::too_many_arguments)]
 fn move_turn_line(
     doc: &Document,
     st: &ModelState,
     comp: u64,
     bodies: &[crate::BodyName],
+    copied_at: Option<&Mat>,
     about: &crate::construct::GeoRef,
     origin: Vec3,
     axis: Vec3,
@@ -47537,8 +47542,16 @@ fn move_turn_line(
         construction_state(doc, st, comp).and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp))
     };
     let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
-    let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
-    let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
+    let into_bodies = match copied_at {
+        // The captured frame goes from the copied body's frame to the Move's component's, where the
+        // axis is found. An edge is left to its body's live frame: one of the copied body moves with
+        // the source, and the copy must not.
+        Some(copied_at) if construction => crate::mat_inverse(copied_at),
+        _ => {
+            let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
+            bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame))
+        }
+    };
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
         Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
         None => (o, d),
@@ -47556,23 +47569,26 @@ fn move_turn_line(
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
-/// [`move_turn_line`] finds it on each rebuild; `None` when it is not found. A Move made without an
-/// `origin` keeps this line's point as the one it turns about once the edge is gone.
-pub fn move_turn_point(
+/// [`move_turn_line`] finds it on each rebuild, as its point and direction; `None` when it is not
+/// found. A Move made without an `origin` keeps this line's point as the one it turns about once
+/// the edge or axis is gone.
+pub fn move_turn_at(
     doc: &Document,
     st: &ModelState,
     comp: u64,
     bodies: &[crate::BodyName],
+    copied_at: Option<&Mat>,
     about: &crate::construct::GeoRef,
     axis: Vec3,
-) -> Option<Vec3> {
+) -> Option<(Vec3, Vec3)> {
     let mut lost = None;
-    let found = move_turn_line(doc, st, comp, bodies, about, Vec3::ZERO, axis, &mut lost).ok();
-    found.filter(|_| lost.is_none()).map(|(at, _)| at)
+    let found = move_turn_line(doc, st, comp, bodies, copied_at, about, Vec3::ZERO, axis, &mut lost).ok();
+    found.filter(|_| lost.is_none())
 }
 
-/// What a Move does when the edge its turn was picked on is not found: it turns about the line
-/// saved when it was picked and says so (#17974). The one place to change to refuse instead.
+/// What a Move does when the edge or axis (`what`) its turn was picked on is not found: it turns
+/// about the line saved when it was picked and says so (#17974). The one place to change to refuse
+/// instead.
 fn lost_turn_line(origin: Vec3, axis: Vec3, what: &str, why: String, warning: &mut Option<String>) -> Result<(Vec3, Vec3)> {
     append_warning(warning, format!("the {what} this turn was picked on was not found ({why}): it turns about where that {what} was"));
     Ok((origin, axis))
