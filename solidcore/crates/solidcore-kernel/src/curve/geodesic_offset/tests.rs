@@ -615,13 +615,12 @@ fn a_geodesic_round_a_cylinder_runs_on_past_a_full_turn() {
     let on_circle = |th: f64| Vec3::new(r * det::cos(th), r * det::sin(th), 0.0);
     let tangent = Vec3::new(-det::sin(a), det::cos(a), 0.0);
     // 1.08 turns
-    for length in [63.6] {
-        let g = geodesic_from(&k, &s, &dom, on_circle(a), tangent, length, 1e-6).unwrap();
-        assert!(g.worst <= 1e-6, "{length}: {}", g.worst);
-        let end = g.curve.evaluate_point(&k, length).unwrap();
-        let want = on_circle(a + length / r);
-        assert!(end.distance(want) <= 1e-6, "{length}: {end:?} vs {want:?}");
-    }
+    let length = 63.6;
+    let g = geodesic_from(&k, &s, &dom, on_circle(a), tangent, length, 1e-6).unwrap();
+    assert!(g.worst <= 1e-6, "{length}: {}", g.worst);
+    let end = g.curve.evaluate_point(&k, length).unwrap();
+    let want = on_circle(a + length / r);
+    assert!(end.distance(want) <= 1e-6, "{length}: {end:?} vs {want:?}");
 }
 
 /// The circle at z = 5 round the cylinder of radius 5: the geodesic 2 across it at its point
