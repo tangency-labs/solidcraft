@@ -18,6 +18,7 @@ use solidcraft_sketch::{
 };
 
 use super::sketch::edit;
+use super::sketch_cut_notes as cut_notes;
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
 use crate::params::{bad, string_list, vec3};
@@ -200,8 +201,9 @@ fn in_sketch_3d(s: &Session) -> std::result::Result<(), String> {
 /// `sketch.break` on a drawn 3D line or arc (#23110): each place in `at`, on the sketch plane,
 /// picks the point of the curve that lies over it (the nearest, seen along the plane's normal),
 /// and [`solidcraft_sketch::Sketch::break_drawn_wire_over`] splits the curve there. The pieces are
-/// joined end to end, as curves drawn that way are. Returns the pieces' ids in order.
-pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at: &[Vec2]) -> Result<(Vec<String>, Value)> {
+/// joined end to end, as curves drawn that way are. Returns the pieces' ids in order, the solve, and
+/// what to say of the features left on one piece (`cut_notes::notes`).
+pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at: &[Vec2]) -> Result<(Vec<String>, Value, Vec<String>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let world = s.world_state()?.sketch(id).map(|ss| ss.plane).ok_or_else(|| bad(cmd, "the sketch has no plane"))?;
     let inverse = inverse_owner_frame(s, p, cmd)?;
@@ -210,15 +212,18 @@ pub(super) fn break_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, at:
         x: solidcraft_doc::apply_vector(&inverse, world.x),
         y: solidcraft_doc::apply_vector(&inverse, world.y),
     };
-    edit(s, p, cmd, false, |sk, doc| {
+    let ((pieces, notes), info) = edit(s, p, cmd, false, |sk, doc| {
         off_traces(doc, id, std::iter::once(wire), cmd)?;
+        let watch = cut_notes::watch(sk, doc, Some(id));
         let w = sk.wire_index(wire).and_then(|i| sk.wires.get(i)).ok_or_else(|| bad(cmd, format!("unknown curve `{wire}`")))?;
         let plane = if w.space == WireSpace::Component { component } else { world };
         let pieces = sk.break_drawn_wire_over(wire, &plane, at).map_err(|e| bad(cmd, e.to_string()))?;
         join_in(sk, doc, id, &pieces)?;
         doc.follow_split_curve(id, wire, &pieces);
-        Ok(pieces)
-    })
+        let notes = cut_notes::notes(doc, watch.as_ref(), sk, &[(wire.to_string(), pieces.clone())]);
+        Ok((pieces, notes))
+    })?;
+    Ok((pieces, info, notes))
 }
 
 /// Build the component/world coordinate frame and planes for 3D wire operations on `id`.
@@ -236,11 +241,13 @@ fn wire_frame_for(s: &Session, id: u64, cmd: &str) -> Result<WireFrame> {
 }
 
 /// `sketch.trim` on a drawn 3D line or arc (#25678).
-pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick: WirePick) -> Result<(TrimOutcome, Value)> {
+pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick: WirePick) -> Result<(TrimOutcome, Value, Vec<String>)> {
     let id = sketch_store::target(s, p, cmd)?;
     let frame = wire_frame_for(s, id, cmd)?;
-    edit(s, p, cmd, false, |sk, doc| {
+    let ((out, notes), info) = edit(s, p, cmd, false, |sk, doc| {
         off_traces(doc, id, std::iter::once(wire), cmd)?;
+        let watch = cut_notes::watch(sk, doc, Some(id));
+        let mut notes = Vec::new();
         let outcome = sk.trim_drawn_wire(wire, &frame, pick).map_err(|e| bad(cmd, e.to_string()))?;
         let out = match outcome {
             WireTrimOutcome::Deleted(deleted) => TrimOutcome::Deleted { deleted, offset_released: Vec::new() },
@@ -252,12 +259,14 @@ pub(super) fn trim_drawn(s: &mut Session, p: &Value, cmd: &str, wire: &str, pick
                 let pieces = [kept.clone(), created];
                 join_in(sk, doc, id, &pieces)?;
                 doc.follow_split_curve(id, wire, &pieces);
+                notes = cut_notes::notes(doc, watch.as_ref(), sk, &[(wire.to_string(), pieces.to_vec())]);
                 TrimOutcome::Trimmed { trimmed: kept, offset_released: Vec::new(), follows: None }
             }
         };
         doc.prune_model_params();
-        Ok(out)
-    })
+        Ok((out, notes))
+    })?;
+    Ok((out, info, notes))
 }
 
 /// `sketch.extend` (single-curve form) on a drawn 3D line or arc (#25678).
@@ -1481,6 +1490,9 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             ([a, b], None, None) if matches!(ty.as_str(), "auto" | "angle") && sk.is_drawn_line(a) && sk.is_drawn_line(b) => {
                 sk.angle_kind(a, b).ok_or_else(|| bad(cmd, "an angle needs two drawn 3D lines"))?
             }
+            ([a, b], None, None) if matches!(ty.as_str(), "auto" | "distance") && sk.line_distance_kind(a, b).is_some() => {
+                sk.line_distance_kind(a, b).ok_or_else(|| bad(cmd, "a distance from a line needs a point and a straight line"))?
+            }
             ([arc], None, None) if matches!(ty.as_str(), "auto" | "radius") => WireConstraintKind::Radius { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if ty == "diameter" => WireConstraintKind::Diameter { arc: arc.clone(), value: 0.0 },
             ([arc], None, None) if matches!(ty.as_str(), "arc_length" | "arclength") => {
@@ -1489,7 +1501,7 @@ pub(super) fn dimension_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opti
             _ => {
                 return Err(bad(
                     cmd,
-                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
+                    "3D dimensions: a drawn 3D line (length; distance_x/y/z for its run along an axis), two points at least one a 3D point (distance, or distance_x/y/z; the other may be an included model point or a 2D point), a point and a straight line, at least one of them 3D (distance; either may be included or 2D), two drawn 3D lines (angle), a drawn 3D arc (radius, diameter or arc_length), or a 3D point or line and a plane (xy/yz/xz, a construction plane's name, or {face: [x,y,z], body?})",
                 ));
             }
         }
@@ -2032,6 +2044,7 @@ pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[s
             created_sketch: created,
             curves: total_curves,
             texts: 0,
+            text_sketch: None,
             fixed: None,
             group: None,
             info,

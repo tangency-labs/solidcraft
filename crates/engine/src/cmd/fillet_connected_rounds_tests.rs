@@ -290,6 +290,36 @@ fn rounding_the_upright_between_unequal_rims_matches_its_mirror() {
     }
 }
 
+/// #43664. A 30 x 20 x 12 block with a 4 mm hole, its top rim rounded 5 and its bottom rim 2.5, and
+/// then its uprights rounded 5 one Fillet after another, each of which blends the earlier rounds
+/// again. The rims take what the closed form at solidcore-ops' `uprights_between_rims` gives, and
+/// every upright the same 52.881904 mm3 more, whichever comes first and however many stand already.
+#[test]
+fn uprights_between_unequal_rims_one_fillet_after_another() {
+    use std::f64::consts::PI;
+    let (k, t) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    let rims = |a: f64, b: f64| 12.0 * (600.0 - 4.0 * PI) - 100.0 * k * (a * a + b * b) + 4.0 * t * (a * a * a + b * b * b);
+    let zone = |r: f64| 25.0 * r - 10.0 * k * r * r + t * r * r * r;
+    let corner = k * (zone(5.0) + zone(2.5) + 25.0 * 4.5);
+    assert!((corner - 52.881904).abs() < 1e-6, "{corner}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":20,"height":12,"body_name":"P"}));
+    run(&mut s, "solid.cylinder", json!({"base":[15,10,-1],"radius":2,"height":14,"operation":"cut","targets":["P"]}));
+    for (z, radius) in [(12.0, 5.0), (0.0, 2.5)] {
+        let edges = [[15.0, 0.0, z], [30.0, 10.0, z], [15.0, 20.0, z], [0.0, 10.0, z]];
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":edges,"radius":radius,"tangent_chain":false}));
+    }
+    let mut want = rims(5.0, 2.5);
+    let got = valid_volume(&mut s, "P");
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    for [x, y] in [[30, 20], [0, 0], [0, 20], [30, 0]] {
+        run(&mut s, "solid.fillet", json!({"body":"P","edges":[[x,y,4.75]],"radius":5,"tangent_chain":true}));
+        want -= corner;
+        let got = valid_volume(&mut s, "P");
+        assert!((got - want).abs() < 1e-6, "{x} {y}: {got} against {want}");
+    }
+}
+
 /// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
 /// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
 /// must retain that bound without offering it as a size that builds.
@@ -953,11 +983,11 @@ fn bottom_notch_edges_fillet_at_matching_radius_between_outline_fillets() {
 }
 
 /// #26082: cutting a target with a tab whose rounded rod tongue carries an exact-round cylinder
-/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (`12` faces,
-/// closed) and match its `solid.mirror` image's volume.
+/// support rotated 90° from the recogniser's x-axis must certify on boolean re-import (one closed
+/// body) and match its `solid.mirror` image's volume.
 #[test]
 fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
-    let build_and_cut = |use_mirror: bool| -> (f64, u64, bool) {
+    let build_and_cut = |use_mirror: bool| -> (f64, [f64; 3]) {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 4.6, "width": 6.4, "height": 3.0, "corner": [16.5, 5.55, 0.0], "body_name": "Tab"}));
         run(
@@ -1001,20 +1031,32 @@ fn combine_cut_with_rounded_rod_tongue_tab_certifies_and_matches_mirror() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Ear", "profiles": [0], "operation": "join", "targets": ["Disc"], "distance": "4 mm"}));
         run(&mut s, "solid.combine", json!({"target": "Disc", "tools": [tool_name], "operation": "cut", "keep_tools": true}));
-        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}));
-        let body = &m["bodies"][0];
-        (body["volume_mm3"].as_f64().unwrap(), body["faces"].as_u64().unwrap(), body["closed"].as_bool().unwrap())
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Disc"]}))["bodies"][0].clone();
+        assert!(measured["closed"] == true, "the cut result must be closed, mirrored: {use_mirror}");
+        let center = [0, 1, 2].map(|i| measured["center_of_mass"][i].as_f64().unwrap());
+        (valid_volume(&mut s, "Disc"), center)
     };
 
     solidcraft_kernel::rigor::following_designs(|| {
-        let (vol, faces, closed) = build_and_cut(false);
-        let (mir_vol, mir_faces, mir_closed) = build_and_cut(true);
-        assert!(closed, "cut result must be closed");
-        assert!(mir_closed, "mirrored cut result must be closed");
-        assert_eq!(faces, 12, "cut result face count");
-        assert_eq!(mir_faces, 9, "mirrored cut result face count");
-        assert!((vol - 2858.306).abs() < 1e-2, "expected ~2858.306 mm³, got {vol}");
+        let ((vol, center), (mir_vol, mir_center)) = (build_and_cut(false), build_and_cut(true));
+        // The disc and the ear, 4 high, less what the tab takes. The ear's slanted edges touch the disc
+        // at (x, y), so the two share the disc's segment beyond that chord. The tab's box only
+        // touches the ear; the tongue, 1.7 x 1.7 x 0.85 with every edge rounded 0.85, is half a ball.
+        use std::f64::consts::PI;
+        let (x, y) = (8.018_636_363_540_313_f64, 11.476_126_126_411_692_f64);
+        let ear = (16.5 - x) * (y + 5.55) + 4.6 * 11.1;
+        let shared = 14.0 * 14.0 * y.det_atan2(x) - x * y;
+        let half_ball = 2.0 / 3.0 * PI * 0.85 * 0.85 * 0.85;
+        let want = 4.0 * (14.0 * 14.0 * PI - shared + ear) - half_ball;
+        // a thousandth of the half ball, 1.2862
+        assert!((vol - want).abs() < 1e-3 * half_ball, "expected {want} mm³, got {vol}");
         assert!((vol - mir_vol).abs() < 1e-4, "original volume {vol} must match mirrored volume {mir_vol}");
+        // The disc and its ear are the same on both sides of y = 0. The half ball's own centre lies 3/8
+        // of its radius inside the ear, so the first cut moves the centre off y = 0 by -0.002354 mm and
+        // the mirrored one by as much the other way.
+        let off = half_ball * (5.55 - 0.375 * 0.85) / want;
+        assert!((center[1] + off).abs() < 1e-6 && (mir_center[1] - off).abs() < 1e-6, "{center:?} and {mir_center:?}, {off} off y = 0");
+        assert!((center[0] - mir_center[0]).abs() < 1e-6 && (center[2] - mir_center[2]).abs() < 1e-6, "{center:?} and {mir_center:?}");
     });
 }
 
@@ -2579,8 +2621,8 @@ fn narrow_shoulder_round_commutes_with_through_holes() {
 /// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
 /// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
-/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
-/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// The rebuild now makes the rounds and shows the body rounded, which is said; Undo shows it as saved.
+/// It is at the volume of the same rail rounded first and drilled after (the
 /// rounds and the holes take the same material off in either order).
 #[test]
 fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
@@ -2593,10 +2635,10 @@ fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
     assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
     let saved = valid_volume(&mut s, "Rail");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Rail came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "Rail");
     assert_eq!(error(&s), None, "the rounds build now");
-    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "Undo: as saved");
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     let rounded = valid_volume(&mut s, "Rail");
     let expected = valid_volume(&mut drilled_rail(false), "Rail");
@@ -2870,6 +2912,29 @@ fn rounded_pocket_plate() -> Session {
 /// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
 const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
 
+/// #11335: the reported steps. A 100 x 60 plate, 20 mm high, its four top edges rounded 10 mm, then
+/// its four bottom ones, then the corner 2 mm at the three places picked in the report: on its
+/// upper mitre, just below where the mitres meet, and on its lower mitre. The corner is rounded all
+/// the way up (10.942129 mm³ less, worked out in the kernel's test of it).
+#[test]
+fn the_corner_of_a_plate_with_fully_rounded_sides_takes_a_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-10, -450, 0], "length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    let rim = |z: f64| json!([[40, -450, z], [90, -420, z], [40, -390, z], [-10, -420, z]]);
+    for (z, name) in [(20.0, "Top"), (0.0, "Bottom")] {
+        run(&mut s, "solid.fillet", json!({"edges": rim(z), "radius": "10 mm", "body": "Block", "name": name}));
+    }
+    let before = volume(&mut s);
+    let picks = json!([
+        [-6.417231970900403, -446.41723197090045, 17.500542662473794],
+        [-10.0, -450.0, 9.95],
+        [-6.453059651191413, -446.4530596511914, 2.474462764150937]
+    ]);
+    run(&mut s, "solid.fillet", json!({"edges": picks, "radius": "2 mm", "body": "Block", "name": "Corner"}));
+    let taken = before - volume(&mut s);
+    assert!((taken - 10.942129).abs() < 2e-5, "{taken}");
+}
+
 /// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
 /// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).
 /// On a copy, moved (by nothing or by 10 mm) or mirrored, 0.69.0 and main kept no rounds on
@@ -3041,18 +3106,17 @@ fn total_volume(s: &mut Session) -> f64 {
 /// 0.3 mm round on the wall's rim up the tunnel's side and arch, which 0.69.0 refused ("the
 /// fillet is larger than the faces beside its edges allow"): along the sliver behind x = 0 the
 /// ball's contact crosses the seam between the side and the arch. Opened now, the round builds
-/// (each piece of the rim edge rolls over whole): the rebuild says the body came out differently,
-/// keeps it as saved, and Undo shows the rounded one, about 0.1176 mm3 smaller, with the round's
-/// two new faces.
+/// (each piece of the rim edge rolls over whole): the rebuild says so and shows the rounded body, about
+/// 0.1176 mm3 smaller, with the round's two new faces; Undo shows it as saved.
 #[test]
 fn a_rim_round_across_a_climbing_tunnel_seam_saved_by_0_69_0_now_builds() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": fixture("tunnel-rim-round-0.69.0.sc")}));
     let saved = total_volume(&mut opened);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Body1 came out differently") && said.contains("9 faces saved, 11 rebuilt"), "{said}");
-    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Body1");
+    assert!((total_volume(&mut opened) - saved).abs() < 1e-9, "Undo: as saved");
+    run(&mut opened, "edit.redo", json!({}));
     let round = opened.doc.features.iter().find(|f| f.name == "Rim round").map(|f| f.id).unwrap();
     assert!(opened.model.result(round).is_some_and(|r| r.error.is_none()));
     let state = opened.model.state();
@@ -3450,4 +3514,82 @@ fn a_round_wider_than_a_notchs_chamfer_on_a_spline_side_builds() {
         let v = volume(&mut s);
         assert!((v - 13_968.616_885).abs() < 1e-4, "{v}");
     });
+}
+
+/// #42253: the reported 60 x 40 x 30 part, R5 upright corner and R > 5 top round.
+/// Volumes are integrals of exact horizontal sections, not a kernel run's output.
+/// Write s=sin(a), c=cos(a), t=tan(a), b=30t, q=b+R(1-s)/c,
+/// h=R(1-s), d=c/sqrt(1+s*s), theta=acos(s*s), E=25(1-theta/(2d)).
+/// Before the top round, Vd=72000-45000t+9000t*t-30E.
+/// At depth x below the top, D=sqrt(2Rx-x*x), l=q-D, and
+/// lambda=(D-t*x)/(R(1-s)/c). For 0 <= x <= h the remaining section is
+/// (60-l)(40-l)-E*lambda*lambda; below it the drafted section is unchanged.
+/// The antiderivatives needed are J=int(D)=R*R*(acos(s)-s*c)/2,
+/// K=int(D*D)=R*h*h-h*h*h/3, M=int(x*D)=R*J-R*R*R*c*c*c/3,
+/// I=int(lambda*lambda)=(K-2tM+t*t*h*h*h/3)/(R(1-s)/c)^2.
+/// Thus V=Vd-100*(q*h-J-b*h+t*h*h/2)
+/// +(q*q*h-2qJ+K-b*b*h+b*t*h*h-t*t*h*h*h/3)+E*(h-I).
+/// Between straight walls (a=0) the corner is the rolling ball's own surface since #42251, not the
+/// conic patch these sections describe. V0-(1-pi/4)*R^2*(100-2R)-c is the volume there, with V0 the
+/// block with its upright round and c=ball_corner(pi/2, 5, R) of solidcore-ops tests/blend.rs:
+/// 61.0733 for R6 and 155.7701 for R8.
+/// The ball C=(q,q,30-R) stands R from the top and both drafted walls. Let O be
+/// the upright round's axis point on the top and n0,n1 its inward wall normals.
+/// Then n0.(C-O)=n1.(C-O)=R-5. Every intermediate cylinder tangent normal is
+/// n=(alpha*n0+beta*n1)/|alpha*n0+beta*n1| with alpha,beta >= 0. Its plane's
+/// distance from C is 5+(R-5)*(alpha+beta)/|alpha*n0+beta*n1| >= R by the
+/// triangle inequality. Thus the ball fits the whole rounded corner for either
+/// draft sign; it need not touch the original R5 cylinder. At -2 degrees, R8,
+/// h=8*(1-sin(-2 degrees)) is about 8.279 mm, below the 30 mm wall height;
+/// q+R is below 40 mm and the ball's bottom is z=14, clearing the other faces.
+/// Each orientation pairs the working straight neighbors with the drafted cases.
+/// The outward R8 row also requires the cylinder to cover the seam's axial turn.
+/// With Vx=30t+5c, A=(q-Vx)/(q-30t), B=t*(1-A), the seam's plane is
+/// x=Vx+A*(y-30t)+B*(z-30). Its minimum x on the flanking circle is
+/// q-R*B-R*sqrt(A*A+B*B)=4.2261628763, behind Ux=4.2384469445.
+/// Without the domain extension the bridge is accepted, then disarmed when the
+/// lift clamps that interior excursion to its end section. Each orientation fails
+/// at the outward row; its six preceding working neighbors must stay unchanged.
+fn check_top_round_over_drafted_corner(x_sign: f64, y_sign: f64) {
+    for (angle, radius, want) in [
+        (0.0, 6.0, 71_098.116_698_515_8),
+        (0.0, 8.0, 70_529.579_078_896_2),
+        (2.0, 6.0, 69_609.817_694_883_3),
+        (2.0, 5.1, 69_794.861_720_017_3),
+        (2.0, 8.0, 69_095.394_908_915_3),
+        (0.5, 6.0, 70_724.532_172_057_3),
+        (-2.0, 8.0, 71_973.638_022_600_7),
+    ] {
+        let mut s = Session::default();
+        let x0 = if x_sign < 0.0 { -60.0 } else { 0.0 };
+        let y0 = if y_sign < 0.0 { -40.0 } else { 0.0 };
+        run(&mut s, "solid.box", json!({"corner":[x0,y0,0],"length":60,"width":40,"height":30,"operation":"new","body_name":"Block"}));
+        run(&mut s, "solid.fillet", json!({"edges":[[0,0,15]],"radius":5}));
+        if angle != 0.0 {
+            run(
+                &mut s,
+                "solid.draft",
+                json!({"body":"Block","faces":[[30.0*x_sign,0,15],[0,20.0*y_sign,15]],"angle":angle,"neutral":{"origin":[0,0,0],"normal":[0,0,1]}}),
+            );
+        }
+        s.execute("solid.fillet", &json!({"edges":[[30.0*x_sign,0,30]],"radius":radius}))
+            .unwrap_or_else(|error| panic!("top round: draft {angle}, R{radius}, signs {x_sign},{y_sign}: {error}"));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "draft {angle}, R{radius}, signs {x_sign},{y_sign}: {got}, exact {want}");
+    }
+}
+
+#[test]
+fn larger_top_round_over_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(1.0, 1.0);
+}
+
+#[test]
+fn larger_top_round_over_mirrored_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(-1.0, 1.0);
+}
+
+#[test]
+fn larger_top_round_over_turned_drafted_corner_keeps_straight_neighbors() {
+    check_top_round_over_drafted_corner(-1.0, -1.0);
 }
