@@ -2775,24 +2775,69 @@ mod tests {
         }
     }
 
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    }
+
+    /// The plate as an extrude of the sketch `Outline`, with the pocket `Box1` suppressed, so that `Fillet1` fails.
+    fn plate_from_a_sketch_whose_round_fails() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Plate"}));
+        let pocket = json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.box", pocket);
+        run(&mut s, "solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2}));
+        assert_eq!(run(&mut s, "timeline.suppress", json!({"feature": "Box1"}))["failing"][0]["feature"], "Fillet1");
+        s
+    }
+
+    fn failing_now(s: &Session) -> Vec<&str> {
+        s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect()
+    }
+
     /// While a sketch is open the features after it are not built. An Undo that closes it builds them again and
     /// names none that failed when the sketch was opened.
     #[test]
     fn an_undo_that_closes_a_sketch_names_nothing_that_failed_before() {
-        let mut s = Session::default();
-        let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        run("sketch.create", json!({"plane": "XY", "name": "Outline"}));
-        run("sketch.rectangle.two_point", json!({"p0": [-20, -15], "p1": [20, 15]}));
-        run("sketch.finish", json!({}));
-        run("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Plate"}));
-        let pocket = json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]});
-        run("solid.box", pocket);
-        run("solid.fillet", json!({"edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2}));
-        assert_eq!(run("timeline.suppress", json!({"feature": "Box1"}))["failing"][0]["feature"], "Fillet1");
-        run("sketch.edit", json!({"sketch": "Outline"}));
-        assert_eq!(run("edit.undo", json!({})), json!({"undone": "Edit Sketch"}));
-        let failing = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect::<Vec<_>>();
-        assert_eq!(failing, ["Fillet1"]);
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+        assert_eq!(run(&mut s, "edit.undo", json!({})), json!({"undone": "Edit Sketch"}));
+        assert_eq!(failing_now(&s), ["Fillet1"]);
+    }
+
+    /// The round was after the marker when the sketch was opened, so it was not built. An Undo that closes the
+    /// sketch and puts the marker at the end builds it, and names it.
+    #[test]
+    fn an_undo_that_closes_a_sketch_names_what_was_after_the_marker() {
+        let mut s = plate_from_a_sketch_whose_round_fails();
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "sketch.edit", json!({"sketch": "Outline", "restore_marker": null}));
+        let undone = run(&mut s, "edit.undo", json!({}));
+        assert_eq!((&undone["undone"], &undone["failing"][0]["feature"]), (&json!("Edit Sketch"), &json!("Fillet1")), "{undone}");
+        assert_eq!(undone["failing"].as_array().map(Vec::len), Some(1), "{undone}");
+    }
+
+    /// Closing the view a sketch is edited in finishes it, and the features after it wait for the next
+    /// evaluation. An Undo that comes first names what it breaks, not what failed when the sketch was opened.
+    #[test]
+    fn an_undo_right_after_a_sketchs_view_closed_names_nothing_that_failed_before() {
+        for (step, breaks) in [
+            (("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "operation": "new"})), false),
+            (("timeline.suppress", json!({"feature": "Box1", "suppressed": false})), true),
+        ] {
+            let mut s = plate_from_a_sketch_whose_round_fails();
+            run(&mut s, step.0, step.1);
+            run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+            let view = s.sketching_view.unwrap_or(1) + 99;
+            s.sketching_view = Some(view);
+            assert!(s.prepare_view_close(view).unwrap().is_some() && s.needs_sketch_finish_evaluation());
+            assert!(failing_now(&s).is_empty(), "the round waits");
+            let undone = run(&mut s, "edit.undo", json!({}));
+            assert_eq!(undone.get("failing").is_some(), breaks, "{undone}");
+            assert_eq!(failing_now(&s), ["Fillet1"]);
+        }
     }
 
     #[test]

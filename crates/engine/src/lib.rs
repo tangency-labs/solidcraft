@@ -1359,6 +1359,8 @@ pub(crate) struct SketchEntry {
     pub(crate) doc: Arc<Document>,
     /// Features that worked at entry. Each new edit owns one set, shared with its snapshots and workers.
     pub(crate) working_features: Arc<std::collections::BTreeSet<u64>>,
+    /// Features that failed at entry. One that was skipped then, as it was after the marker, is in neither set.
+    pub(crate) failed_features: Arc<std::collections::BTreeSet<u64>>,
     /// The features' warnings when Edit Sketch opened the sketch, by id, for Finish to say which
     /// changed. `None` for a sketch just created, which no feature uses yet.
     pub(crate) warned: Option<Arc<std::collections::HashMap<u64, Option<String>>>>,
@@ -1945,6 +1947,9 @@ pub struct Session {
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
+    /// While `sketch_finish_pending`: the features that failed when the finished sketch was opened. The
+    /// model still has those after the sketch as skipped.
+    sketch_finish_failed: Arc<std::collections::BTreeSet<u64>>,
     /// The commands that leave the evaluation of their change to the next command that reads
     /// the model: a standard part's drawing commands while `parts.insert` or `parts.resize`
     /// builds it. None otherwise.
@@ -3561,6 +3566,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -8448,6 +8454,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
+            sketch_finish_failed: self.sketch_finish_failed.clone(),
             leaves_evaluation: &[],
             sketch_by_person: self.sketch_by_person,
             edit_source_sketch: self.edit_source_sketch,
@@ -8765,6 +8772,7 @@ impl Session {
             numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
+            sketch_finish_failed: Arc::default(),
             leaves_evaluation: &[],
             sketch_by_person: None,
             edit_source_sketch: None,
@@ -9874,6 +9882,7 @@ impl Session {
         self.sync_section_sources();
         merge_view(&mut self.visibility, &start, own);
         self.sketch_finish_pending = computed.sketch_finish_pending;
+        self.sketch_finish_failed = computed.sketch_finish_failed;
         self.noted_patterns = computed.noted_patterns;
         self.sketch_by_person = computed.sketch_by_person;
         self.sheet_holds = std::mem::take(&mut computed.sheet_holds);

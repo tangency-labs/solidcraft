@@ -2166,9 +2166,18 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
+        let failed_features = continuing.map_or_else(|| std::sync::Arc::new(super::failed_features(s)), |entry| entry.failed_features.clone());
         let warned = continuing.map_or_else(|| Some(std::sync::Arc::new(WarnedFeature::before(&s.model.results))), |entry| entry.warned.clone());
         let model = continuing.map_or_else(|| restore_marker.map(|_| s.model.state()), |entry| entry.model.clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), warned, model, ..entry_point(s, worked) });
+        s.sketch_entry = Some(SketchEntry {
+            sketch: id,
+            restore_marker,
+            edit_redo_len: Some(s.redo.len()),
+            failed_features,
+            warned,
+            model,
+            ..entry_point(s, worked)
+        });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -2201,6 +2210,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         sketch: 0,
         doc: s.doc.clone(),
         working_features: std::sync::Arc::new(working_features),
+        failed_features: std::sync::Arc::default(),
         warned: None,
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
