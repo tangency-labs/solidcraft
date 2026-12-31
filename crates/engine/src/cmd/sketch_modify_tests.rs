@@ -7814,6 +7814,93 @@ fn an_offset_side_takes_a_driving_dimension_and_its_source_follows() {
     follows(&s, 86.0);
 }
 
+/// A rectangle drawn 40 by 30 with its outline offset 3 outward: a corner or the sides of the
+/// offset go on the origin and the axes, or are dimensioned to it, and the rectangle goes along,
+/// its size kept (#45177). The offset's lines are held in place while a sketch solves, so with
+/// two freedoms left every one of them was refused as fully constrained.
+#[test]
+fn an_offsets_corner_and_sides_are_placed_by_the_origin_and_the_outline_follows() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [45, 35]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "value": 30}));
+        let o = run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [0, 0]}));
+        assert_eq!(o["sketch"]["dof"], 2, "{o}");
+        s
+    };
+    // The lower left corners of the rectangle (`p1`) and of its offset (`p5`).
+    let placed = |s: &Session, outer: Vec2| {
+        let sk = sketch(s);
+        let at = |id: &str| sk.point(sk.point_index(id).unwrap()).unwrap();
+        for (id, want) in [("p5", (0.0, 0.0)), ("p1", (3.0, 3.0)), ("p3", (43.0, 33.0)), ("p7", (46.0, 36.0))] {
+            let want = outer + Vec2::new(want.0, want.1);
+            assert!(at(id).dist(want) < 1e-6, "{id} at {:?}, not {want:?}", at(id));
+        }
+    };
+    for (a, b) in [("p5", "origin"), ("origin", "p5")] {
+        let mut s = start();
+        let c = run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+        assert_eq!(c["sketch"]["dof"], 0, "{c}");
+        placed(&s, Vec2::ZERO);
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        reopened.active_sketch = s.active_sketch;
+        placed(&reopened, Vec2::ZERO);
+        // The rectangle has its place by its offset now.
+        assert!(s.execute("sketch.constraint.coincident", &json!({"a": "p1", "b": "origin"})).is_err());
+        // Without the constraint it is free again.
+        let gone = run(&mut s, "sketch.delete", json!({"entities": [c["constraint"]]}));
+        assert_eq!(gone["sketch"]["dof"], 2, "{gone}");
+        placed(&s, Vec2::ZERO);
+    }
+    // The two sides on the axes.
+    let mut s = start();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": "l5"}));
+    let c = run(&mut s, "sketch.constraint.coincident", json!({"a": "l8", "b": "origin"}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::ZERO);
+    // Dimensioned to the origin.
+    let mut s = start();
+    run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_x", "value": 10}));
+    let c = run(&mut s, "sketch.dimension", json!({"entities": ["origin", "p5"], "type": "distance_y", "value": 20}));
+    assert_eq!(c["sketch"]["dof"], 0, "{c}");
+    placed(&s, Vec2::new(10.0, 20.0));
+}
+
+/// A triangle's offset side made horizontal turns the triangle's side with it. A free point put
+/// on an offset corner still goes to the corner, and the triangle stays as drawn.
+#[test]
+fn an_offset_side_takes_a_constraint_only_it_can_meet() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[5, 5], [45, 12], [40, 40]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+        run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+        s
+    };
+    let ends = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+        (sk.point(a).unwrap(), sk.point(b).unwrap())
+    };
+    let mut s = start();
+    let outer = sketch(&s).offsets[0].outputs[0].clone();
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": outer, "mode": "horizontal"}));
+    for id in [outer.as_str(), "l1"] {
+        let (a, b) = ends(&s, id);
+        assert!((a.y - b.y).abs() < 1e-6 && a.dist(b) > 30.0, "{id}: {a:?} {b:?}");
+    }
+    let mut s = start();
+    let drawn = ["l1", "l2", "l3"].map(|id| ends(&s, id));
+    let corner = ends(&s, &outer).0;
+    let p = run(&mut s, "sketch.point", json!({"point": [-30, -20]}))["point"].as_str().unwrap().to_owned();
+    let sk = sketch(&s);
+    let id = sk.points.iter().find(|q| q.pos.dist(corner) < 1e-9).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": id, "b": p}));
+    assert_eq!(["l1", "l2", "l3"].map(|id| ends(&s, id)), drawn);
+}
+
 #[test]
 fn a_projected_outlines_offset_takes_its_distance_from_a_dimension_across_it() {
     let mut s = Session::default();

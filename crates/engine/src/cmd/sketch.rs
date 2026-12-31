@@ -4325,6 +4325,12 @@ fn apply_in_order_with_size(
     new: &[String],
     keep_size_first: bool,
 ) -> Result<()> {
+    // An offset's curve that only this constraint asks to move goes with its source (#45177).
+    let mut freed = (!sk.offsets.is_empty()).then(|| rep.clone());
+    if let Some(report) = &mut freed {
+        sk.free_offsets_for(new, report)?;
+    }
+    let rep = freed.as_ref().unwrap_or(rep);
     let second_locked = ent_locked(sk, rep, second);
     // (held geometry, temporary size constraints) to try in turn.
     let mut tries: Vec<(Hold, Vec<ConstraintKind>)> = Vec::new();
